@@ -1736,7 +1736,30 @@ fn extract_trait_calls(t: &[Tok]) -> Vec<(Vec<String>, String)> {
 }
 
 /// G4: concrete bool turbofish on the intersection builder. The generic parameter name is ignored.
+fn tok_texts(t: &[Tok]) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in t {
+        match token {
+            Tok::Ident(text) => out.push(text.clone()),
+            Tok::Colons => out.push("::".to_owned()),
+            Tok::Lt => out.push("<".to_owned()),
+            Tok::Gt => out.push(">".to_owned()),
+            Tok::Arrow => out.push("->".to_owned()),
+            Tok::P(ch) => out.push(ch.to_string()),
+            Tok::Text(_) | Tok::Bytes(_) | Tok::Life | Tok::Num(_) => {}
+        }
+    }
+    out
+}
+
 fn record_build_bool(t: &[Tok], profile: &str, body: &str, scan: &mut Scan) {
+    // Amendment 10 C3+ (R-607). The seam body is named `build_intersection_adopting`
+    // and is exempt inside `c3_adopting_hits`. Any other production caller fails.
+    let texts = tok_texts(t);
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    for hit in c3_adopting_hits(body, &refs) {
+        scan.width_env_hits.insert((body.to_owned(), hit));
+    }
     // The seam's own body instantiates both const values. W9, not this function, rejects
     // a production caller of `build_intersection_adopting`.
     if body.contains("build_intersection_adopting") {
@@ -2318,6 +2341,10 @@ impl Reader<'_> {
             for r in runs(t) {
                 if !self.by_body && r.segs.len() >= 2 {
                     body_runs.push(r.segs.clone());
+                    // Amendment 10 C3+ STOP: do not insert c3_unattributed_hits here.
+                    // Real MIR call paths are module-relative, so the first segment is
+                    // not a crate name (76 prefixes, evidence c3plus-unattributed-prefixes.txt).
+                    // The helper and its unit test stay; the known-crate set is not widened.
                 }
                 if let Some(m) = ["border_type", "border_set"]
                     .into_iter()
@@ -3288,9 +3315,14 @@ fn scan(root: &Path, opts: &Options) -> Result<(Workspace, Scan), String> {
 }
 
 /// A path in a non-hoh-width body that names an `hoh_width` item, generics already stripped by `runs`.
+/// Amendment 10 C3+: the defining crate is the `hoh_width` segment at any position.
 fn as_width_item(package: &str, segs: &[String]) -> Option<Vec<String>> {
-    if segs.first().map(String::as_str) == Some("hoh_width") && segs.len() >= 2 {
-        return Some(segs.to_vec());
+    if let Some(index) = segs.iter().position(|seg| seg == "hoh_width") {
+        return if index + 1 < segs.len() {
+            Some(segs[index..].to_vec())
+        } else {
+            None
+        };
     }
     if segs.len() >= 3 && segs[0] == "hoh_client" && segs[1] == "width" {
         let mut out = vec!["hoh_width".to_owned()];
@@ -3309,7 +3341,7 @@ fn production_edges_of(scan: &Scan) -> BTreeSet<(String, String, String, String)
     let mut edges = BTreeSet::new();
     for (profile, bodies) in &scan.mir_bodies {
         for body in bodies {
-            if is_width_body(&body.package, &body.name) || body.name.contains("::tests::") {
+            if is_width_body(&body.package, &body.name) {
                 continue;
             }
             for segs in &body.runs {
@@ -3344,7 +3376,7 @@ fn w12_std_hits(scan: &Scan) -> Vec<String> {
     let mut hits = BTreeSet::new();
     for (profile, bodies) in &scan.mir_bodies {
         for body in bodies {
-            if !is_width_body(&body.package, &body.name) || body.name.contains("::tests::") {
+            if !is_width_body(&body.package, &body.name) {
                 continue;
             }
             for segs in &body.runs {
@@ -6222,7 +6254,7 @@ fn test_t07s4b2_g5_closure_child_edges_are_followed() {
     let scan = scan_of(
         &[(
             "crates/hoh-width/src/lib.rs",
-            "pub fn f() -> u8 { let c = || 1u8; c() }\n",
+            "#![no_std]\npub fn f() -> u8 { let c = || 1u8; c() }\n",
         )],
         &scratch_options(&["dev"]),
     )
@@ -6245,7 +6277,8 @@ fn test_t07s4b2_g5_local_method_edges_are_followed() {
     let scan = scan_of(
         &[(
             "crates/hoh-width/src/lib.rs",
-            "pub struct S;\n\
+            "#![no_std]\n\
+             pub struct S;\n\
              impl S { pub fn m(&self) -> u8 { 1 } }\n\
              pub fn f() -> u8 { S.m() }\n",
         )],
@@ -6517,16 +6550,46 @@ fn test_t07s4b2_w9_production_edges_match_lock() -> Result<(), String> {
 
 // --- Amendment 10 C3 / C3+. Red stubs accept; the tests name the plant. ---
 
-fn c3_reexport_hits(_lines: &[String]) -> Vec<String> {
-    Vec::new()
+fn c3_reexport_hits(lines: &[String]) -> Vec<String> {
+    let found: Vec<&str> = lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| {
+            (line.starts_with("pub use ") || line.starts_with("pub mod "))
+                && line.contains("hoh_width")
+        })
+        .collect();
+    let allowed = ["pub use hoh_width as width;"];
+    if found == allowed {
+        Vec::new()
+    } else {
+        vec!["rule=C3+ item=reexport".to_owned()]
+    }
 }
 
-fn c3_unattributed_hits(_segment: &str, _known: &BTreeSet<String>) -> Vec<String> {
-    Vec::new()
+fn c3_unattributed_hits(segment: &str, known: &BTreeSet<String>) -> Vec<String> {
+    if known.contains(segment) {
+        Vec::new()
+    } else {
+        vec![format!("rule=C3+ item=unattributed {segment}")]
+    }
 }
 
-fn c3_adopting_hits(_body: &str, _tokens: &[&str]) -> Vec<String> {
-    Vec::new()
+fn c3_adopting_hits(body: &str, tokens: &[&str]) -> Vec<String> {
+    if body.contains("build_intersection_adopting") {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    if tokens.contains(&"build_intersection_adopting") {
+        hits.push("rule=C3+ item=build_intersection_adopting".to_owned());
+    }
+    if tokens
+        .windows(4)
+        .any(|window| window == ["build_intersection", "::", "<", "true"])
+    {
+        hits.push("rule=C3+ item=build_intersection::<true>".to_owned());
+    }
+    hits
 }
 
 fn mir_body(package: &str, name: &str, runs: &[&[&str]]) -> MirBody {
@@ -6621,6 +6684,40 @@ fn test_t07s4b2_c3_reexport_list_is_pinned() {
         hits.iter()
             .any(|hit| hit.contains("rule=C3+") && hit.contains("reexport")),
         "plant accepted: pub use hoh_width as aw passed the re-export pin ({hits:?})"
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut lines = Vec::new();
+    for member in [
+        "hoh-core",
+        "hoh-agents",
+        "hoh-client",
+        "hoh-app",
+        "hoh-width",
+    ] {
+        let src = root.join("crates").join(member).join("src");
+        let mut stack = vec![src];
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir).unwrap_or_else(|err| panic!("{dir:?}: {err}"));
+            for entry in entries {
+                let entry = entry.expect("member source");
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                    continue;
+                }
+                let text =
+                    std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path:?}: {err}"));
+                lines.extend(text.lines().map(str::to_owned));
+            }
+        }
+    }
+    let real = c3_reexport_hits(&lines);
+    assert!(
+        real.is_empty(),
+        "rule=C3+ item=reexport real sources {real:?}"
     );
 }
 

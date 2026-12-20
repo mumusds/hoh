@@ -343,16 +343,6 @@ impl Intersection {
         })
     }
 
-    /// Client tests outside `width` instantiate both const values through this name.
-    /// `cfg(test)` keeps it out of production builds, and W9 locks production edges.
-    #[cfg(test)]
-    pub(crate) fn build_for_client_tests<const ADOPT_LAST_COLUMN: bool>(
-        platforms: &[&str],
-        tables: &[PathTable],
-    ) -> Result<Self, TableError> {
-        Self::build::<ADOPT_LAST_COLUMN>(platforms, tables)
-    }
-
     /// The span of `cluster` if it qualifies for the CR-048 decision-2 last-column exception
     /// (computed regardless of `ADOPTS_LAST_COLUMN_EXCEPTION`), or `None` if it is already
     /// rule-3 safe or ineligible.
@@ -467,6 +457,19 @@ impl Intersection {
         }
         rows.push(row);
         rows
+    }
+}
+
+/// Client tests outside `width` instantiate both const values through this name.
+/// `cfg(test)` keeps it out of production builds, and W9 locks production edges.
+/// Amendment 10 C1: the attribute stays on an item at brace depth 0.
+#[cfg(test)]
+impl Intersection {
+    pub(crate) fn build_for_client_tests<const ADOPT_LAST_COLUMN: bool>(
+        platforms: &[&str],
+        tables: &[PathTable],
+    ) -> Result<Self, TableError> {
+        Self::build::<ADOPT_LAST_COLUMN>(platforms, tables)
     }
 }
 

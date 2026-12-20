@@ -7,8 +7,9 @@
 //!
 //! W4 reads rustdoc JSON (`format_version` 61) from
 //! `RUSTC_BOOTSTRAP=hoh_width cargo rustdoc --offline --locked -p hoh-width --lib -- -Z unstable-options --output-format json`,
-//! and a second run with `--document-private-items`. `--offline` is not a selection flag; it keeps
-//! the check from downloading. The bootstrap value is set only in the check's child environment.
+//! and a second run with `--document-private-items` and `--document-hidden-items` (Amendment 10 C7).
+//! `--offline` is not a selection flag; it keeps the check from downloading. The bootstrap value is
+//! set only in the check's child environment.
 //! `StructuralPartialEq` is allowed: rustc emits it beside `derive(PartialEq)` / `Eq` and it is
 //! not `is_synthetic`. A body-only closure is not in this JSON; the closure bullet is an `Fn`,
 //! `FnMut` or `FnOnce` bound in a public signature.
@@ -1925,7 +1926,9 @@ const W4_FORMAT_VERSION: u64 = 61;
 const W4_BOOTSTRAP: &str = "hoh_width";
 
 /// Trait impls the surface allows. `StructuralPartialEq` is the compiler marker rustc emits
-/// beside `derive(PartialEq)` / `Eq`. It is not a behaviour impl and is not `is_synthetic`.
+/// beside `derive(PartialEq)` / `Eq`. `TrivialClone` is the `#[doc(hidden)]` marker rustc emits
+/// beside `derive(Clone)` (Amendment 10 C7 reads `--document-hidden-items`). Neither is a
+/// behaviour impl and neither is `is_synthetic`.
 const W4_TRAIT_ALLOW: &[&str] = &[
     "Debug",
     "Clone",
@@ -1941,6 +1944,7 @@ const W4_TRAIT_ALLOW: &[&str] = &[
     "Serialize",
     "Deserialize",
     "StructuralPartialEq",
+    "TrivialClone",
 ];
 
 const W4_TYPE_ALLOW: &[&str] = &["Result", "Option", "Vec", "String", "BTreeMap", "BTreeSet"];
@@ -2204,10 +2208,8 @@ fn walk_type(
         "resolved_path" => {
             let path = body.get("path").and_then(Value::as_str).unwrap_or("");
             let local = body.get("id").is_some_and(|id| is_local_id(index, id));
-            // Question for the lead: Measure::UnsafeCases holds alloc::sync::Arc.
-            // Allow that one full path. Any other unknown path, including a bare
-            // last-segment "Arc", still fails.
-            let arc = path == "alloc::sync::Arc";
+            // Amendment 10 R-603. alloc::sync::Arc is allowed only on Measure::UnsafeCases.
+            let arc = path == "alloc::sync::Arc" && arc_is_measure_unsafe_cases(item);
             if unknown && !arc && !W4_TYPE_ALLOW.contains(&last_segment(path)) && !local {
                 lines.insert(format!("W4 unknown-type: item={item} type={path}"));
             }
@@ -2507,6 +2509,33 @@ fn judge_format_version(doc: &Value) -> Result<(), String> {
     }
 }
 
+/// Amendment 10 C7. A where-predicate that is not a lifetime form fails closed.
+fn judge_where_predicates(preds: Option<&Value>, item: &str) -> Vec<String> {
+    let Some(preds) = preds else {
+        return vec![format!("rule=C7 item=impl-form where={item}")];
+    };
+    let Some(list) = preds.as_array() else {
+        return vec![format!("rule=C7 item=impl-form where={item}")];
+    };
+    let mut lines = Vec::new();
+    for pred in list {
+        let Some(obj) = pred.as_object() else {
+            lines.push(format!("rule=C7 item=impl-form where={item}"));
+            continue;
+        };
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        match keys.as_slice() {
+            ["lifetime_predicate"] | ["region_predicate"] => {}
+            ["bound_predicate"] | ["eq_predicate"] => {
+                lines.push(format!("W4 generic: item={item}"));
+            }
+            _ => lines.push(format!("rule=C7 item=impl-form where={item}")),
+        }
+    }
+    lines
+}
+
 fn judge_w4_doc(doc: &Value, private_items: bool) -> Result<(), String> {
     judge_format_version(doc)?;
     if private_items && doc.get("includes_private") != Some(&Value::Bool(true)) {
@@ -2578,17 +2607,46 @@ fn judge_w4_doc(doc: &Value, private_items: bool) -> Result<(), String> {
                 walk_owned_types(body, &name, index, &mut lines);
             }
             "impl" => {
+                // Amendment 10 C7. Blanket and synthetic impls stay out. Every other impl
+                // is judged: generics, where-predicates and trait arguments. Only an
+                // automatically derived serde Serialize/Deserialize impl skips that walk.
                 if blanket_or_synthetic(body) {
                     continue;
                 }
+                let generics = body.get("generics");
+                for line in judge_where_predicates(
+                    generics.and_then(|one| one.get("where_predicates")),
+                    &name,
+                ) {
+                    lines.insert(line);
+                }
                 let Some(path) = body.pointer("/trait/path").and_then(Value::as_str) else {
+                    if let Some(generics) = generics {
+                        judge_generics(generics, &name, false, false, &mut lines);
+                    } else {
+                        lines.insert(format!("rule=C7 item=impl-form name={name}"));
+                    }
                     continue;
                 };
-                if W4_TRAIT_ALLOW.contains(&last_segment(path)) {
+                let segment = last_segment(path);
+                if !W4_TRAIT_ALLOW.contains(&segment) {
+                    let for_path = type_path_of(body.get("for").unwrap_or(&Value::Null));
+                    lines.insert(format!("W4 trait-impl: item={path} for {for_path}"));
+                }
+                let derived = item_derived(item);
+                let trait_obj = body.get("trait");
+                let allow_serde = trait_obj.is_some_and(|obj| serde_trait_allowed(doc, obj));
+                if derived && allow_serde && matches!(segment, "Serialize" | "Deserialize") {
                     continue;
                 }
-                let for_path = type_path_of(body.get("for").unwrap_or(&Value::Null));
-                lines.insert(format!("W4 trait-impl: item={path} for {for_path}"));
+                if let Some(generics) = generics {
+                    judge_generics(generics, &name, allow_serde && derived, derived, &mut lines);
+                } else {
+                    lines.insert(format!("rule=C7 item=impl-form name={name}"));
+                }
+                if let Some(args) = trait_obj.and_then(|obj| obj.get("args")) {
+                    walk_generic_args(args, &name, true, index, &mut lines);
+                }
             }
             "function" => {
                 let public = is_public_item(item);
@@ -2611,7 +2669,8 @@ fn judge_w4_doc(doc: &Value, private_items: bool) -> Result<(), String> {
                 let label = rooted_item_label(index, key, &name);
                 walk_owned_types(body, &label, index, &mut lines);
             }
-            "struct" | "union" | "enum" | "type_alias" | "constant" | "assoc_type" => {
+            "struct" | "union" | "enum" | "type_alias" | "constant" | "assoc_type"
+            | "assoc_const" => {
                 walk_owned_types(body, &name, index, &mut lines);
             }
             _ => {}
@@ -2877,9 +2936,7 @@ fn patched_crate_names(text: &str) -> Vec<String> {
 }
 
 fn check_w5_patch(root: &Path) -> Result<(), String> {
-    // Amendment 10 C5. Header, subtable and .cargo checks live here so a mutant that
-    // deletes this call (M3) no longer names those plants. The red stub accepts.
-    c5_closed_world(root)?;
+    // Direct-dep wording stays first so existing W5 tests still see `W5 source: patch crate=`.
     let path = root.join("Cargo.toml");
     let text = fs::read_to_string(&path).map_err(|err| format!("W5 source: {err}"))?;
     let names = patched_crate_names(&text);
@@ -2888,6 +2945,9 @@ fn check_w5_patch(root: &Path) -> Result<(), String> {
             return Err(format!("W5 source: patch crate={name}"));
         }
     }
+    // Amendment 10 C5. Header, subtable and .cargo checks live in this call so a mutant
+    // that deletes it (M3) no longer names those plants.
+    c5_closed_world(root)?;
     Ok(())
 }
 
@@ -3377,8 +3437,15 @@ hoh-width = { path = \"../hoh-width\" }\n\n[lints]\nworkspace = true\n";
 
 #[test]
 fn test_015_w2_shipped_invocation_is_the_release_script() -> Result<(), String> {
-    let text = fs::read_to_string(repo_root().join("scripts/product/release-exe.sh"))
-        .map_err(|err| format!("W2 selection: {err}"))?;
+    let path = repo_root().join("scripts/product/release-exe.sh");
+    let bytes = fs::read(&path).map_err(|err| format!("W2 selection: {err}"))?;
+    // Amendment 10 C4. The pin is the closed world; the word check rejects the named bypasses.
+    release_exe_pin(&bytes)?;
+    let text = String::from_utf8(bytes).map_err(|err| format!("W2 selection: {err}"))?;
+    let hits = c4_word_hits(&text);
+    if !hits.is_empty() {
+        return Err(hits.join("\n"));
+    }
     judge_selection(&shipped_invocation(&text)?)
 }
 
@@ -3903,6 +3970,8 @@ fn token_violations(file: &str, src: &str) -> Vec<String> {
         let item = t4_item_name(&tokens, index, &enclosing[index]);
         hits.push(format!("rule=T4 file={file} item={item}"));
     }
+    // Amendment 10 C1. The old tokenizer still names T4; the closed lexer adds anything it refuses.
+    hits.extend(c1_hits(file, src));
     hits
 }
 
@@ -3921,6 +3990,7 @@ fn g4_hits(file: &str, src: &str) -> Vec<String> {
         let item = t4_item_name(&tokens, index, &enclosing[index]);
         hits.push(format!("rule=G4 file={file} item={item}"));
     }
+    hits.extend(c1_hits(file, src));
     hits
 }
 
@@ -4093,7 +4163,7 @@ use std::process::ExitCode;
 
 use hoh_width::classify::CaseResult;
 use hoh_width::{
-    ADOPTS_LAST_COLUMN_EXCEPTION, Cell, Drawn, Intersection, Measure, PathTable, Placed,
+    fallback, ADOPTS_LAST_COLUMN_EXCEPTION, Cell, Drawn, Intersection, Measure, PathTable, Placed,
     TerminalPath,
 };
 use serde_json::Value;
@@ -4132,7 +4202,51 @@ fn write_payload() -> Result<(), &'static str> {
     write_corpus(&mut out, &corpus, &intersection)?;
     write_lines(&mut out, &corpus, &intersection)?;
     write_last_column(&mut out, &tables, &intersection)?;
+    write_scalars(&mut out, &tables, &intersection)?;
     out.flush().map_err(|_| "write")
+}
+
+fn write_scalars(
+    out: &mut impl Write,
+    tables: &[PathTable],
+    intersection: &Intersection,
+) -> Result<(), &'static str> {
+    let mut count = 0u32;
+    let mut point = 0u32;
+    loop {
+        if !(0xD800..0xE000).contains(&point) {
+            let cluster = scalar(point)?;
+            let cells = intersection.cells(&cluster);
+            let columns = intersection.columns(&cluster);
+            let el = intersection.last_column_eligible_cells(&cluster);
+            let drawn = drawn_text(&intersection.draw(&cluster));
+            let mut cases = 0u32;
+            for table in tables {
+                if table.case_results(&cluster).is_some() {
+                    cases += 1;
+                }
+            }
+            let fb = fallback(&cluster).len();
+            writeln!(
+                out,
+                "scalar {point:06X} cells={cells:?} columns={columns} el={el:?} drawn={drawn} cases={cases} fb={fb}"
+            )
+            .map_err(|_| "write")?;
+            count += 1;
+        }
+        if point == 0x10FFFF {
+            break;
+        }
+        point += 1;
+    }
+    if count != 1112064 {
+        return Err("scalars");
+    }
+    writeln!(out, "scalars 1112064").map_err(|_| "write")?;
+    let check = intersection.check_fallback();
+    let eligible_count = intersection.last_column_eligible_count();
+    writeln!(out, "scalar-fns check={} count={eligible_count}", check.len()).map_err(|_| "write")?;
+    Ok(())
 }
 
 fn write_tables(
@@ -4253,16 +4367,32 @@ fn write_last_column(
     tables: &[PathTable],
     intersection: &Intersection,
 ) -> Result<(), &'static str> {
-    let mut clusters = std::collections::BTreeMap::<String, ()>::new();
+    let mut points = std::collections::BTreeSet::<u32>::new();
+    let mut sequences = std::collections::BTreeSet::<String>::new();
     for table in tables {
         for range in &table.ranges {
-            clusters.insert(scalar(range.first)?, ());
+            if range.last < range.first {
+                return Err("range");
+            }
+            let mut at = range.first;
+            loop {
+                points.insert(at);
+                if at == range.last {
+                    break;
+                }
+                at += 1;
+            }
         }
         for cluster in table.sequences.keys() {
-            clusters.insert(cluster.clone(), ());
+            sequences.insert(cluster.clone());
         }
     }
-    for cluster in clusters.keys() {
+    let mut clusters = Vec::new();
+    for point in points {
+        clusters.push(scalar(point)?);
+    }
+    clusters.extend(sequences);
+    for cluster in &clusters {
         match intersection.last_column_eligible_cells(cluster) {
             Some(span) => writeln!(out, "last-column {cluster} eligible={span}"),
             None => writeln!(out, "last-column {cluster} eligible=none"),
@@ -4416,8 +4546,13 @@ fn test_015_t6_dev_and_release_digests_match() -> Result<(), String> {
     build_w11(&probe, &target, false)?;
     build_w11(&probe, &target, true)?;
     let corpus = root.join("tests/fixtures/terminal-width/corpus.json");
+    let dev_started = std::time::Instant::now();
     let dev_bytes = payload_of(&target.join("debug/w11_probe"), &corpus)?;
+    let dev_secs = dev_started.elapsed().as_secs_f64();
+    let release_started = std::time::Instant::now();
     let release_bytes = payload_of(&target.join("release/w11_probe"), &corpus)?;
+    let release_secs = release_started.elapsed().as_secs_f64();
+    eprintln!("c2-time dev_s={dev_secs:.3} release_s={release_secs:.3}");
     let dev_hash = sha256_hex(&dev_bytes);
     let release_hash = sha256_hex(&release_bytes);
     if dev_hash != release_hash {
@@ -4434,6 +4569,8 @@ fn test_015_t6_dev_and_release_digests_match() -> Result<(), String> {
     {
         return Err("rule=T6 file=width_digest item=grapheme".to_owned());
     }
+    // Amendment 10 C2. M4 on the real payload fails here when a section is missing.
+    w11_self_check(&text)?;
     let mutated = text.replacen(needle, "itself(\u{4e8c},cells=2)", 1);
     if mutated == text || sha256_hex(mutated.as_bytes()) == dev_hash {
         return Err("rule=T6 file=width_digest item=same-width".to_owned());
@@ -4919,8 +5056,9 @@ fn test_t07s4b2_w13_print_surface_lock() -> Result<(), String> {
     if std::env::var_os("HOH_W13_LOCK_PRINT").is_none() {
         return Ok(());
     }
-    let (public, _) = rustdoc_pair(&repo_root())?;
-    let body = surface_lock_text(&public)?;
+    // Amendment 10 C7. The lock is the private and hidden rustdoc, not the public one.
+    let (_, private) = rustdoc_pair(&repo_root())?;
+    let body = surface_lock_text(&private)?;
     println!("HOH_W13_LOCK_BEGIN");
     print!("{body}");
     println!("HOH_W13_LOCK_END");
@@ -4933,8 +5071,9 @@ fn test_t07s4b2_w13_surface_lock_matches() -> Result<(), String> {
     if !path.is_file() {
         return Err("W13 surface: lock missing".to_owned());
     }
-    let (public, _) = rustdoc_pair(&repo_root())?;
-    let rendered = surface_lock_text(&public)?;
+    // Amendment 10 C7. Same private and hidden document the print test emits.
+    let (_, private) = rustdoc_pair(&repo_root())?;
+    let rendered = surface_lock_text(&private)?;
     let locked = fs::read_to_string(&path).map_err(|err| format!("W13 surface: {err}"))?;
     if !locked.starts_with(W13_LOCK_HEADER) {
         return Err("W13 surface: header".to_owned());
@@ -4972,59 +5111,88 @@ fn test_015_w3_jobs_are_lib_test_release() -> Result<(), String> {
     w3_product().jobs.clone()
 }
 
-fn release_only_dep(root: &Path, release: bool) -> Result<BTreeSet<String>, String> {
-    let dep = root.join(if release { "release.d" } else { "debug.d" });
-    let manifest = root.join("Cargo.toml");
-    let manifest_text = manifest.to_string_lossy().into_owned();
-    let emit = format!("--emit=dep-info={}", dep.display());
-    let mut args = vec![
-        "rustc",
-        "--offline",
-        "--lib",
-        "--manifest-path",
-        manifest_text.as_str(),
-    ];
-    if release {
-        args.push("--release");
-    }
-    args.push("--");
-    args.push(emit.as_str());
-    cargo_success(root, Some(&root.join("target")), &args)?;
-    let text = fs::read_to_string(&dep).map_err(|err| format!("W3 jobs: {err}"))?;
-    Ok(parse_dep_info(&text).0)
-}
-
-/// R-506. A file referenced only from the release build is absent from the debug dep-info.
-#[test]
-fn test_015_w3_release_only_include_is_in_release_dep_info() -> Result<(), String> {
+/// Amendment 10 C6 (R-657). A copy of `hoh-width` whose release build includes one extra file.
+/// `compute_w3` already rejects a dep-info file outside the allowed set. The old test called
+/// `release_only_dep` (a direct `cargo rustc --emit=dep-info`) and never entered `compute_w3`.
+fn stage_w3_release_only(root: &Path) -> Result<Scratch, String> {
     let scratch = scratch_dir()?;
-    fs::create_dir_all(scratch.path.join("src")).map_err(|err| err.to_string())?;
     fs::write(
         scratch.path.join("Cargo.toml"),
-        "[package]\nname = \"w3plant\"\nversion = \"0.0.0\"\nedition = \"2024\"\nlicense = \"MIT\"\npublish = false\n\n[workspace]\n",
+        "\
+[workspace]\n\
+resolver = \"3\"\n\
+members = [\"crates/hoh-width\"]\n\
+\n\
+[workspace.package]\n\
+version = \"0.0.0\"\n\
+edition = \"2024\"\n\
+rust-version = \"1.99\"\n\
+license = \"MIT\"\n\
+publish = false\n\
+\n\
+[workspace.lints.rust]\n\
+unsafe_code = \"forbid\"\n\
+missing_debug_implementations = \"warn\"\n\
+unexpected_cfgs = { level = \"warn\", check-cfg = [\"cfg(hoh_clippy_canary)\"] }\n\
+\n\
+[workspace.lints.clippy]\n\
+unwrap_used = \"deny\"\n\
+expect_used = \"deny\"\n\
+todo = \"deny\"\n\
+unimplemented = \"deny\"\n\
+dbg_macro = \"deny\"\n\
+",
     )
     .map_err(|err| err.to_string())?;
+    copy_dir(
+        &root.join("crates/hoh-width"),
+        &scratch.path.join("crates/hoh-width"),
+    )?;
+    let tables = scratch
+        .path
+        .join("tests/fixtures/terminal-width/ubuntu-26.04-x86_64");
+    fs::create_dir_all(&tables).map_err(|err| err.to_string())?;
+    for name in TABLES {
+        let from = root
+            .join("tests/fixtures/terminal-width/ubuntu-26.04-x86_64")
+            .join(name);
+        fs::copy(&from, tables.join(name)).map_err(|err| format!("{name}: {err}"))?;
+    }
+    let manifest = scratch.path.join("Cargo.toml");
+    let manifest_text = manifest.to_string_lossy().into_owned();
+    cargo_success(
+        &scratch.path,
+        Some(&scratch.path.join("lock-target")),
+        &[
+            "generate-lockfile",
+            "--offline",
+            "--manifest-path",
+            manifest_text.as_str(),
+        ],
+    )?;
+    let lib = scratch.path.join("crates/hoh-width/src/lib.rs");
+    let mut text = fs::read_to_string(&lib).map_err(|err| err.to_string())?;
+    text.push_str(
+        "\n#[cfg(not(debug_assertions))]\nconst _: &[u8] = include_bytes!(\"release-only.bin\");\n",
+    );
+    fs::write(&lib, text).map_err(|err| err.to_string())?;
     fs::write(
-        scratch.path.join("src/lib.rs"),
-        "#[cfg(not(debug_assertions))]\nconst _: &[u8] = include_bytes!(\"release-only.bin\");\n",
+        scratch.path.join("crates/hoh-width/src/release-only.bin"),
+        b"x",
     )
     .map_err(|err| err.to_string())?;
-    fs::write(scratch.path.join("src/release-only.bin"), b"x").map_err(|err| err.to_string())?;
-    let debug = release_only_dep(&scratch.path, false)?;
-    let release = release_only_dep(&scratch.path, true)?;
-    let named =
-        |files: &BTreeSet<String>| files.iter().any(|file| file.ends_with("release-only.bin"));
-    if named(&debug) && named(&release) {
-        return Err("W3 jobs: release-only file listed in both dep-infos".to_owned());
+    Ok(scratch)
+}
+
+/// R-506 / Amendment 10 C6. The release-only file must fail `compute_w3`'s file verdict by name.
+#[test]
+fn test_015_w3_release_only_include_is_in_release_dep_info() -> Result<(), String> {
+    let scratch = stage_w3_release_only(&repo_root())?;
+    let verdict = compute_w3(&scratch.path);
+    match verdict.files {
+        Err(err) if err.contains("release-only.bin") => Ok(()),
+        other => Err(format!("rule=C6 item=release-only.bin got {other:?}")),
     }
-    if !named(&release) || named(&debug) {
-        return Err(format!(
-            "W3 jobs: release-only debug={} release={}",
-            named(&debug),
-            named(&release)
-        ));
-    }
-    Ok(())
 }
 
 #[test]
@@ -5253,45 +5421,751 @@ const C5_WIDTH_HEADERS: &[&str] = &[
     "lints",
 ];
 
-fn c1_hits(_file: &str, _src: &str) -> Vec<String> {
-    Vec::new()
+// Amendment 10 green bodies. Copied into width_crate.rs after the red commit.
+
+#[derive(Clone)]
+struct C1Token {
+    line: usize,
+    text: String,
+    depth: i32,
 }
 
-fn c1_pub_items(_file: &str, _src: &str) -> BTreeSet<String> {
-    BTreeSet::new()
+fn c1_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
 }
 
-fn w11_self_check(_payload: &str) -> Result<(), String> {
+fn c1_ident_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '_'
+}
+
+fn c1_is_ident(text: &str) -> bool {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) if c1_ident_start(first) => chars.all(c1_ident_char),
+        _ => false,
+    }
+}
+
+const C1_SUFFIXES: &[&str] = &[
+    "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32",
+    "f64",
+];
+
+fn c1_hits(file: &str, src: &str) -> Vec<String> {
+    let (tokens, found) = c1_scan(src);
+    found
+        .into_iter()
+        .map(|(line, item)| format!("rule=C1 file={file}:{line} item={item}"))
+        .chain(c1_post(&tokens, file))
+        .collect()
+}
+
+fn c1_pub_items(file: &str, src: &str) -> BTreeSet<String> {
+    let (mut tokens, _) = c1_scan(src);
+    c1_assign_depth(&mut tokens);
+    c1_public_items(file, &tokens)
+}
+
+fn c1_scan(src: &str) -> (Vec<C1Token>, Vec<(usize, &'static str)>) {
+    let chars: Vec<char> = src.chars().collect();
+    let mut line_of = vec![1usize; chars.len() + 1];
+    let mut line = 1usize;
+    for (idx, ch) in chars.iter().enumerate() {
+        line_of[idx] = line;
+        if *ch == '\n' {
+            line += 1;
+        }
+    }
+    line_of[chars.len()] = line;
+    let mut tokens = Vec::new();
+    let mut hits = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        let at = line_of[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch == '/' && chars.get(i + 1) == Some(&'/') {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && chars.get(i + 1) == Some(&'*') {
+            hits.push((at, "block-comment"));
+            i = c1_skip_block(&chars, i, &line_of, &mut hits);
+            continue;
+        }
+        if ch == '\'' {
+            i = c1_char_or_life(&chars, i, at, &mut hits);
+            continue;
+        }
+        if ch == '"' {
+            i = c1_cooked(&chars, i, false, &line_of, &mut hits);
+            continue;
+        }
+        if c1_ident_start(ch) {
+            if let Some(next) = c1_prefixed(&chars, i, at, &line_of, &mut hits) {
+                i = next;
+                continue;
+            }
+            let start = i;
+            i += 1;
+            while i < chars.len() && c1_ident_char(chars[i]) {
+                i += 1;
+            }
+            tokens.push(C1Token {
+                line: at,
+                text: chars[start..i].iter().collect(),
+                depth: 0,
+            });
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            i = c1_number(&chars, i, at, &mut tokens, &mut hits);
+            continue;
+        }
+        if ch == '$' {
+            hits.push((at, "dollar"));
+            i += 1;
+            continue;
+        }
+        if !ch.is_ascii() {
+            hits.push((at, "non-ascii"));
+            i += 1;
+            continue;
+        }
+        if let Some(next) = c1_punct(&chars, i, at, &mut tokens) {
+            i = next;
+            continue;
+        }
+        hits.push((at, "unknown"));
+        i += 1;
+    }
+    (tokens, hits)
+}
+
+fn c1_skip_block(
+    chars: &[char],
+    mut i: usize,
+    line_of: &[usize],
+    hits: &mut Vec<(usize, &'static str)>,
+) -> usize {
+    let mut depth = 0i32;
+    while i + 1 < chars.len() {
+        if chars[i] == '/' && chars[i + 1] == '*' {
+            if depth > 0 {
+                hits.push((line_of[i], "block-comment"));
+            }
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        if chars[i] == '*' && chars[i + 1] == '/' {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return i;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    hits.push((line_of[i.min(chars.len())], "unterminated"));
+    chars.len()
+}
+
+fn c1_prefixed(
+    chars: &[char],
+    i: usize,
+    at: usize,
+    line_of: &[usize],
+    hits: &mut Vec<(usize, &'static str)>,
+) -> Option<usize> {
+    let c0 = chars[i];
+    let c1 = chars.get(i + 1).copied();
+    let c2 = chars.get(i + 2).copied();
+    if c0 == 'b' && c1 == Some('r') && matches!(c2, Some('"' | '#')) {
+        hits.push((at, "raw-string"));
+        return Some(c1_skip_raw(chars, i + 2, line_of, hits));
+    }
+    if c0 == 'b' && c1 == Some('\'') {
+        return Some(c1_one_char(chars, i + 1, at, true, hits));
+    }
+    if c0 == 'b' && c1 == Some('"') {
+        return Some(c1_cooked(chars, i + 1, true, line_of, hits));
+    }
+    if c0 == 'c' && c1 == Some('r') && matches!(c2, Some('"' | '#')) {
+        hits.push((at, "c-string"));
+        return Some(c1_skip_raw(chars, i + 2, line_of, hits));
+    }
+    if c0 == 'c' && c1 == Some('"') {
+        hits.push((at, "c-string"));
+        return Some(c1_cooked(chars, i + 1, false, line_of, hits));
+    }
+    if c0 == 'r' && c1 == Some('#') && c2.is_some_and(c1_ident_start) {
+        hits.push((at, "raw-ident"));
+        let mut j = i + 2;
+        while j < chars.len() && c1_ident_char(chars[j]) {
+            j += 1;
+        }
+        return Some(j);
+    }
+    if c0 == 'r' && matches!(c1, Some('"' | '#')) {
+        hits.push((at, "raw-string"));
+        return Some(c1_skip_raw(chars, i + 1, line_of, hits));
+    }
+    None
+}
+
+fn c1_skip_raw(
+    chars: &[char],
+    mut i: usize,
+    line_of: &[usize],
+    hits: &mut Vec<(usize, &'static str)>,
+) -> usize {
+    let mut hashes = 0usize;
+    while chars.get(i) == Some(&'#') {
+        hashes += 1;
+        i += 1;
+    }
+    if chars.get(i) != Some(&'"') {
+        hits.push((line_of[i.min(chars.len())], "raw-string"));
+        return i.min(chars.len());
+    }
+    i += 1;
+    while i < chars.len() {
+        if chars[i] == '"' && (0..hashes).all(|h| chars.get(i + 1 + h) == Some(&'#')) {
+            return i + 1 + hashes;
+        }
+        i += 1;
+    }
+    hits.push((line_of[chars.len()], "unterminated"));
+    chars.len()
+}
+
+fn c1_cooked(
+    chars: &[char],
+    mut i: usize,
+    byte: bool,
+    line_of: &[usize],
+    hits: &mut Vec<(usize, &'static str)>,
+) -> usize {
+    if chars.get(i) != Some(&'"') {
+        hits.push((line_of[i.min(chars.len())], "unterminated"));
+        return (i + 1).min(chars.len());
+    }
+    i += 1;
+    while i < chars.len() {
+        if chars[i] == '"' {
+            return i + 1;
+        }
+        if chars[i] == '\\' {
+            i = c1_escape(chars, i, line_of[i], byte, hits);
+            continue;
+        }
+        i += 1;
+    }
+    hits.push((line_of[chars.len()], "unterminated"));
+    chars.len()
+}
+
+fn c1_escape(
+    chars: &[char],
+    i: usize,
+    at: usize,
+    byte: bool,
+    hits: &mut Vec<(usize, &'static str)>,
+) -> usize {
+    let Some(next) = chars.get(i + 1).copied() else {
+        hits.push((at, "unterminated"));
+        return chars.len();
+    };
+    if next == '\n' {
+        return i + 2;
+    }
+    if next == 'u' {
+        if byte {
+            hits.push((at, "escape"));
+        }
+        if chars.get(i + 2) != Some(&'{') {
+            hits.push((at, "escape"));
+            return i + 2;
+        }
+        let mut j = i + 3;
+        let start = j;
+        while j < chars.len() && chars[j].is_ascii_hexdigit() {
+            j += 1;
+        }
+        if j == start || chars.get(j) != Some(&'}') {
+            hits.push((at, "escape"));
+            return (j + 1).min(chars.len());
+        }
+        return j + 1;
+    }
+    if matches!(next, '\\' | '"' | '\'' | 'n' | 'r' | 't' | '0') {
+        i + 2
+    } else {
+        hits.push((at, "escape"));
+        i + 2
+    }
+}
+
+fn c1_char_or_life(
+    chars: &[char],
+    i: usize,
+    at: usize,
+    hits: &mut Vec<(usize, &'static str)>,
+) -> usize {
+    let Some(next) = chars.get(i + 1).copied() else {
+        hits.push((at, "unterminated"));
+        return chars.len();
+    };
+    let closed = chars.get(i + 2) == Some(&'\'');
+    if next == '\\' || closed || !c1_ident_start(next) {
+        return c1_one_char(chars, i, at, false, hits);
+    }
+    let mut j = i + 1;
+    while j < chars.len() && c1_ident_char(chars[j]) {
+        j += 1;
+    }
+    j
+}
+
+fn c1_one_char(
+    chars: &[char],
+    i: usize,
+    at: usize,
+    byte: bool,
+    hits: &mut Vec<(usize, &'static str)>,
+) -> usize {
+    if chars.get(i) != Some(&'\'') {
+        hits.push((at, "unterminated"));
+        return (i + 1).min(chars.len());
+    }
+    let mut j = i + 1;
+    if chars.get(j) == Some(&'\\') {
+        j = c1_escape(chars, j, at, byte, hits);
+    } else if j < chars.len() {
+        j += 1;
+    }
+    if chars.get(j) == Some(&'\'') {
+        j + 1
+    } else {
+        hits.push((at, "unterminated"));
+        (j + 1).min(chars.len())
+    }
+}
+
+fn c1_number(
+    chars: &[char],
+    i: usize,
+    at: usize,
+    tokens: &mut Vec<C1Token>,
+    hits: &mut Vec<(usize, &'static str)>,
+) -> usize {
+    let mut j = i;
+    if chars.get(i) == Some(&'0') && matches!(chars.get(i + 1), Some('x' | 'b' | 'o')) {
+        let kind = chars[i + 1];
+        j = i + 2;
+        while j < chars.len() {
+            let c = chars[j];
+            let ok = c == '_'
+                || (kind == 'x' && c.is_ascii_hexdigit())
+                || (kind == 'b' && (c == '0' || c == '1'))
+                || (kind == 'o' && c.is_ascii_digit() && c < '8');
+            if !ok {
+                break;
+            }
+            j += 1;
+        }
+    } else {
+        while j < chars.len() && (chars[j].is_ascii_digit() || chars[j] == '_') {
+            j += 1;
+        }
+        if chars.get(j) == Some(&'.') && chars.get(j + 1).is_some_and(|c| c.is_ascii_digit()) {
+            j += 1;
+            while j < chars.len() && (chars[j].is_ascii_digit() || chars[j] == '_') {
+                j += 1;
+            }
+        }
+    }
+    if j < chars.len() && c1_ident_start(chars[j]) {
+        let start = j;
+        while j < chars.len() && c1_ident_char(chars[j]) {
+            j += 1;
+        }
+        let suffix: String = chars[start..j].iter().collect();
+        if !C1_SUFFIXES.contains(&suffix.as_str()) {
+            hits.push((at, "unknown"));
+        }
+    }
+    tokens.push(C1Token {
+        line: at,
+        text: chars[i..j].iter().collect(),
+        depth: 0,
+    });
+    j
+}
+
+fn c1_punct(chars: &[char], i: usize, at: usize, tokens: &mut Vec<C1Token>) -> Option<usize> {
+    let three: String = chars[i..].iter().take(3).collect();
+    let two: String = chars[i..].iter().take(2).collect();
+    let op = if three == "..=" {
+        Some("..=")
+    } else if matches!(
+        two.as_str(),
+        "::" | "->"
+            | "=>"
+            | ".."
+            | "<="
+            | ">="
+            | "=="
+            | "!="
+            | "&&"
+            | "||"
+            | "+="
+            | "-="
+            | "<<"
+            | ">>"
+            | "|="
+    ) {
+        Some(two.as_str())
+    } else if "!#%&()*+,-./:;<=>?[]{|}".contains(chars[i]) {
+        None
+    } else {
+        return None;
+    };
+    let (text, len) = match op {
+        Some(text) => (text.to_owned(), text.chars().count()),
+        None => (chars[i].to_string(), 1),
+    };
+    tokens.push(C1Token {
+        line: at,
+        text,
+        depth: 0,
+    });
+    Some(i + len)
+}
+
+fn c1_assign_depth(tokens: &mut [C1Token]) {
+    let mut depth = 0i32;
+    for tok in tokens.iter_mut() {
+        if tok.text == "}" {
+            depth -= 1;
+        }
+        tok.depth = depth;
+        if tok.text == "{" {
+            depth += 1;
+        }
+    }
+}
+
+fn c1_window(tokens: &[C1Token], at: usize, pattern: &[&str]) -> bool {
+    tokens.get(at..at + pattern.len()).is_some_and(|window| {
+        window
+            .iter()
+            .zip(pattern)
+            .all(|(tok, want)| tok.text == *want)
+    })
+}
+
+fn c1_post(tokens: &[C1Token], file: &str) -> Vec<String> {
+    let mut owned = tokens.to_vec();
+    c1_assign_depth(&mut owned);
+    let mut hits = Vec::new();
+    for idx in 0..owned.len() {
+        if c1_window(&owned, idx, &["#", "[", "cfg", "(", "test", ")", "]"])
+            && owned[idx].depth != 0
+        {
+            hits.push(format!(
+                "rule=C1 file={file}:{} item=cfg-test",
+                owned[idx].line
+            ));
+        }
+        if c1_window(&owned, idx, &["#", "[", "doc", "(", "hidden", ")", "]"])
+            || c1_window(
+                &owned,
+                idx,
+                &["#", "!", "[", "doc", "(", "hidden", ")", "]"],
+            )
+        {
+            hits.push(format!(
+                "rule=C1 file={file}:{} item=doc-hidden",
+                owned[idx].line
+            ));
+        }
+    }
+    hits
+}
+
+fn c1_file_module(file: &str) -> String {
+    let norm = file.replace('\\', "/");
+    let rest = norm
+        .rsplit_once("hoh-width/src/")
+        .map(|(_, rest)| rest)
+        .unwrap_or(norm.as_str());
+    let rest = rest.trim_end_matches(".rs");
+    if rest.is_empty() || rest == "lib" {
+        String::new()
+    } else {
+        rest.replace('/', "::")
+    }
+}
+
+fn c1_scope_name(tokens: &[C1Token], brace: usize) -> Option<String> {
+    let depth = tokens[brace].depth;
+    let mut buf = Vec::new();
+    let mut idx = brace;
+    while idx > 0 {
+        idx -= 1;
+        if tokens[idx].depth != depth {
+            break;
+        }
+        if matches!(tokens[idx].text.as_str(), ";" | "{" | "}") {
+            break;
+        }
+        buf.push(tokens[idx].text.as_str());
+    }
+    buf.reverse();
+    if let Some(at) = buf.iter().position(|tok| *tok == "mod") {
+        return buf
+            .get(at + 1)
+            .copied()
+            .filter(|name| c1_is_ident(name))
+            .map(str::to_owned);
+    }
+    let at = buf.iter().position(|tok| *tok == "impl")?;
+    if let Some(for_at) = buf.iter().rposition(|tok| *tok == "for") {
+        let mut name = None;
+        for tok in &buf[for_at + 1..] {
+            if c1_is_ident(tok) {
+                name = Some((*tok).to_owned());
+            }
+        }
+        return name;
+    }
+    buf[at + 1..]
+        .iter()
+        .find(|tok| c1_is_ident(tok))
+        .map(|tok| (*tok).to_owned())
+}
+
+fn c1_public_items(file: &str, tokens: &[C1Token]) -> BTreeSet<String> {
+    let module = c1_file_module(file);
+    let mut scopes: Vec<(String, i32)> = Vec::new();
+    let mut items = BTreeSet::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.text == "{"
+            && let Some(name) = c1_scope_name(tokens, idx)
+        {
+            scopes.push((name, tok.depth));
+        } else if tok.text == "}" {
+            scopes.retain(|scope| scope.1 != tok.depth);
+        }
+        if tok.text != "pub" || tokens.get(idx + 1).is_some_and(|next| next.text == "(") {
+            continue;
+        }
+        let mut cursor = idx + 1;
+        if tokens
+            .get(cursor)
+            .is_some_and(|next| next.text == "unsafe" || next.text == "async")
+        {
+            cursor += 1;
+        }
+        let const_fn = tokens.get(cursor).is_some_and(|next| next.text == "const")
+            && tokens.get(cursor + 1).is_some_and(|next| next.text == "fn");
+        let name_at = if const_fn {
+            cursor + 2
+        } else if tokens
+            .get(cursor)
+            .is_some_and(|next| next.text == "fn" || next.text == "const")
+        {
+            cursor + 1
+        } else {
+            continue;
+        };
+        let Some(name) = tokens.get(name_at).map(|next| next.text.as_str()) else {
+            continue;
+        };
+        if !c1_is_ident(name) {
+            continue;
+        }
+        let mut parts = Vec::new();
+        if !module.is_empty() {
+            parts.push(module.as_str());
+        }
+        for (scope, outer) in &scopes {
+            if tok.depth > *outer {
+                parts.push(scope.as_str());
+            }
+        }
+        parts.push(name);
+        items.insert(parts.join("::"));
+    }
+    items
+}
+
+fn c5_header_set(text: &str) -> Vec<String> {
+    let mut headers = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        let Some(rest) = line.strip_prefix('[') else {
+            continue;
+        };
+        let Some(end) = rest.find(']') else {
+            continue;
+        };
+        headers.push(rest[..end].to_owned());
+    }
+    headers
+}
+
+fn c5_closed_world(root: &Path) -> Result<(), String> {
+    fn walk(dir: &Path) -> Result<(), String> {
+        let entries =
+            fs::read_dir(dir).map_err(|err| format!("rule=C5 item=.cargo/config.toml {err}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("rule=C5 item=.cargo/config.toml {err}"))?;
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .map_err(|err| format!("rule=C5 item=.cargo/config.toml {err}"))?;
+            if kind.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if kind.is_dir() {
+                if name == ".git" || name == "target" {
+                    continue;
+                }
+                walk(&path)?;
+                continue;
+            }
+            if (name == "config" || name == "config.toml")
+                && path
+                    .parent()
+                    .and_then(|parent| parent.file_name())
+                    .and_then(|parent| parent.to_str())
+                    == Some(".cargo")
+            {
+                return Err("rule=C5 item=.cargo/config.toml".to_owned());
+            }
+        }
+        Ok(())
+    }
+    walk(root)?;
+    let check = |rel: &str, allowed: &[&str]| -> Result<(), String> {
+        let text = fs::read_to_string(root.join(rel))
+            .map_err(|err| format!("rule=C5 item={rel} {err}"))?;
+        for header in c5_header_set(&text) {
+            if !allowed.contains(&header.as_str()) {
+                return Err(format!("rule=C5 item=[{header}]"));
+            }
+        }
+        Ok(())
+    };
+    check("Cargo.toml", C5_ROOT_HEADERS)?;
+    check("crates/hoh-width/Cargo.toml", C5_WIDTH_HEADERS)?;
     Ok(())
 }
 
-fn release_exe_pin(_bytes: &[u8]) -> Result<(), String> {
-    Ok(())
+fn release_exe_pin(bytes: &[u8]) -> Result<(), String> {
+    let got = sha256_hex(bytes);
+    if got == RELEASE_EXE_SHA256 {
+        Ok(())
+    } else {
+        Err(format!(
+            "rule=C4 file=scripts/product/release-exe.sh item=pin sha256={got}; re-judge the cargo invocation and update the pin"
+        ))
+    }
 }
 
-fn c4_word_hits(_text: &str) -> Vec<String> {
-    Vec::new()
+fn c4_word_hits(text: &str) -> Vec<String> {
+    let Ok(cmds) = lex_shell(text) else {
+        return Vec::new();
+    };
+    let mut hits = Vec::new();
+    for cmd in &cmds {
+        if cmd.words.first().is_some_and(|word| word.text == "export") {
+            hits.push("rule=C4 item=export".to_owned());
+        }
+        if cmd.words.first().is_some_and(|word| word.text == "env") {
+            hits.push("rule=C4 item=env".to_owned());
+        }
+        // `RUSTFLAGS=--cfg plant cargo build` is not a contiguous assignment prefix:
+        // the value is split on the space, and `cargo` is a later word. Any assignment
+        // in a command that also names cargo is the bypass.
+        let mentions_cargo = cmd.words.iter().any(|word| word.text == "cargo");
+        if mentions_cargo {
+            for word in &cmd.words {
+                if !is_env_assignment(word) {
+                    continue;
+                }
+                let name = word.text.split('=').next().unwrap_or("");
+                hits.push(format!("rule=C4 item=assignment {name}"));
+            }
+        }
+        let Some(first) = command_after_assignments(cmd).first() else {
+            continue;
+        };
+        if first.text != "cargo" {
+            continue;
+        }
+        for word in command_after_assignments(cmd) {
+            if word.quoted {
+                hits.push(format!("rule=C4 item=quoted {}", word.text));
+            }
+        }
+    }
+    hits
+}
+
+fn w11_self_check(payload: &str) -> Result<(), String> {
+    let mut missing = Vec::new();
+    for needle in [
+        "scalars 1112064",
+        "eligible=",
+        "last-column ",
+        "itself(\u{4e00},cells=2)",
+        "..",
+        "H(",
+        "cells=",
+    ] {
+        if !payload.contains(needle) {
+            missing.push(needle);
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "rule=C2 item=self-check missing {}",
+            missing.join(",")
+        ))
+    }
 }
 
 fn rustdoc_unstable_args(private: bool) -> Vec<&'static str> {
     let mut args = vec!["-Z", "unstable-options", "--output-format", "json"];
     if private {
         args.push("--document-private-items");
+        args.push("--document-hidden-items");
     }
     args
 }
 
-fn c5_header_set(_text: &str) -> Vec<String> {
-    Vec::new()
-}
-
-fn c5_closed_world(_root: &Path) -> Result<(), String> {
-    Ok(())
-}
-
+/// Amendment 10 R-603. Arc is allowed only on the field Measure::UnsafeCases.
 fn arc_is_measure_unsafe_cases(item: &str) -> bool {
-    let _ = item;
-    false
+    let parts: Vec<&str> = item
+        .split(['.', ':'])
+        .filter(|part| !part.is_empty() && !part.chars().all(|ch| ch.is_ascii_digit()))
+        .collect();
+    parts.last().copied() == Some("UnsafeCases") && parts.contains(&"Measure")
 }
 
 fn c1_must(file: &str, src: &str, item: &str) -> Vec<String> {

@@ -135,26 +135,55 @@ mod tests {
         );
     }
 
-    macro_rules! mutation_test {
-        ($name:ident, $fault:literal) => {
-            #[test]
-            fn $name() {
-                reject_mutation($fault);
-            }
-        };
+    // Amendment 10 C1: a macro metavariable is not an accepted form, so these are ordinary tests.
+    #[test]
+    fn reject_repetitions_below_two() {
+        reject_mutation("repetitions");
     }
-    mutation_test!(reject_repetitions_below_two, "repetitions");
-    mutation_test!(reject_missing_raw_file, "raw-file");
-    mutation_test!(reject_missing_raw_key, "raw-key");
-    mutation_test!(reject_empty_raw_file, "empty-raw-file");
-    mutation_test!(reject_empty_raw_key, "empty-raw-key");
-    mutation_test!(reject_empty_cases, "cases");
-    mutation_test!(reject_missing_cases, "missing-cases");
-    mutation_test!(reject_truncated_cases, "truncated-cases");
-    mutation_test!(reject_empty_table, "empty");
-    mutation_test!(reject_unreferenced_observations, "unreferenced");
-    mutation_test!(reject_changed_last_case_start, "case-start");
-    mutation_test!(reject_changed_concatenation_copies, "case-copies");
+    #[test]
+    fn reject_missing_raw_file() {
+        reject_mutation("raw-file");
+    }
+    #[test]
+    fn reject_missing_raw_key() {
+        reject_mutation("raw-key");
+    }
+    #[test]
+    fn reject_empty_raw_file() {
+        reject_mutation("empty-raw-file");
+    }
+    #[test]
+    fn reject_empty_raw_key() {
+        reject_mutation("empty-raw-key");
+    }
+    #[test]
+    fn reject_empty_cases() {
+        reject_mutation("cases");
+    }
+    #[test]
+    fn reject_missing_cases() {
+        reject_mutation("missing-cases");
+    }
+    #[test]
+    fn reject_truncated_cases() {
+        reject_mutation("truncated-cases");
+    }
+    #[test]
+    fn reject_empty_table() {
+        reject_mutation("empty");
+    }
+    #[test]
+    fn reject_unreferenced_observations() {
+        reject_mutation("unreferenced");
+    }
+    #[test]
+    fn reject_changed_last_case_start() {
+        reject_mutation("case-start");
+    }
+    #[test]
+    fn reject_changed_concatenation_copies() {
+        reject_mutation("case-copies");
+    }
 
     #[test]
     fn per_case_results_are_derived_from_committed_snapshots_for_all_four_cases() {
