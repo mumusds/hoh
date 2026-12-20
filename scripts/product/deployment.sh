@@ -42,24 +42,119 @@ v2="$work/v2"
 mkdir "$v2"
 git ls-files -z | tar --null -T - -cf - | tar -xf - -C "$v2"
 python3 - "$v2" <<'PY'
-import pathlib, re, sys
+import pathlib, re, sys, tomllib
 
 root = pathlib.Path(sys.argv[1])
 contract = root / "resources/prompts/developer.md"
-contract.write_text(contract.read_text(encoding="utf-8") + "\n<!-- v2: 部署检查升级夹具（TEST-047-03）的内置契约变更 -->\n", encoding="utf-8")
-manifest = root / "Cargo.toml"
-text = manifest.read_text(encoding="utf-8")
-match = re.search(r'(?m)^\[workspace\.package\]\nversion = "(\d+)\.(\d+)\.(\d+)"$', text)
+contract.write_text(
+    contract.read_text(encoding="utf-8")
+    + "\n<!-- v2: 部署检查升级夹具（TEST-047-03）的内置契约变更 -->\n",
+    encoding="utf-8",
+)
+manifest_path = root / "Cargo.toml"
+text = manifest_path.read_text(encoding="utf-8")
+match = re.search(
+    r'(?m)^\[workspace\.package\]\nversion = "(\d+)\.(\d+)\.(\d+)"$', text
+)
 if not match:
     sys.exit("deployment: no [workspace.package] version in Cargo.toml")
 old = ".".join(match.groups())
 new = f"{match[1]}.{match[2]}.{int(match[3]) + 1}"
-manifest.write_text(text[: match.start()] + f'[workspace.package]\nversion = "{new}"' + text[match.end() :], encoding="utf-8")
-lock = root / "Cargo.lock"
-text, count = re.subn(r'(?m)^(name = "hoh-(?:core|agents|client|app)"\nversion = )"' + re.escape(old) + '"$', rf'\g<1>"{new}"', lock.read_text(encoding="utf-8"))
-if count != 4:
-    sys.exit(f"deployment: {count} workspace packages of version {old} in Cargo.lock, not 4")
-lock.write_text(text, encoding="utf-8")
+manifest_path.write_text(
+    text[: match.start()]
+    + f'[workspace.package]\nversion = "{new}"'
+    + text[match.end() :],
+    encoding="utf-8",
+)
+try:
+    workspace = tomllib.loads(text)
+    members = workspace["workspace"]["members"]
+except (tomllib.TOMLDecodeError, KeyError) as exc:
+    sys.exit(f"deployment: no [workspace] members ({exc})")
+if not isinstance(members, list) or not members:
+    sys.exit("deployment: no [workspace] members")
+
+
+def version_form(src: str) -> str:
+    """Classify the [package] version from source text.
+
+    tomllib collapses `version.workspace = true` and `version = { workspace = true }`
+    to the same table, so the dotted key is read from the [package] section only.
+    """
+    lines = src.splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        if line.strip() == "[package]":
+            start = index + 1
+            break
+    if start is None:
+        return "other"
+    section = []
+    for line in lines[start:]:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if stripped == "[package.version]":
+                return "other"
+            break
+        section.append(stripped)
+    dotted = [line for line in section if line.startswith("version.workspace")]
+    literal = [line for line in section if re.match(r'^version\s*=\s*".*"$', line)]
+    other = [
+        line
+        for line in section
+        if line.startswith("version") and line not in dotted and line not in literal
+    ]
+    if len(dotted) == 1 and not literal and not other:
+        if dotted[0].replace(" ", "") == "version.workspace=true":
+            return "workspace"
+        return "other"
+    if len(literal) == 1 and not dotted and not other:
+        return "literal"
+    return "other"
+
+
+bumped = []
+for member in members:
+    if not isinstance(member, str) or member.startswith(("/", ".")) or ".." in member:
+        sys.exit(f"deployment: {member}: manifest missing")
+    manifest = root / member / "Cargo.toml"
+    if not manifest.is_file():
+        sys.exit(f"deployment: {member}: manifest missing")
+    src = manifest.read_text(encoding="utf-8")
+    try:
+        package = tomllib.loads(src)["package"]["name"]
+    except (tomllib.TOMLDecodeError, KeyError):
+        sys.exit(f"deployment: {member}: no package name")
+    if not isinstance(package, str) or not package:
+        sys.exit(f"deployment: {member}: no package name")
+    form = version_form(src)
+    if form == "workspace":
+        bumped.append(package)
+    elif form == "literal":
+        continue
+    else:
+        sys.exit(f"deployment: {member}: version form {form}")
+
+lock_path = root / "Cargo.lock"
+lock_text = lock_path.read_text(encoding="utf-8")
+count = 0
+for name in bumped:
+    pattern = (
+        r'(?m)^(name = "'
+        + re.escape(name)
+        + r'"\nversion = )"'
+        + re.escape(old)
+        + r'"$'
+    )
+    lock_text, found = re.subn(pattern, rf'\g<1>"{new}"', lock_text, count=0)
+    if found != 1:
+        sys.exit(f"deployment: {found} lock entries for {name} of version {old}, not 1")
+    count += found
+if count != len(bumped):
+    sys.exit(
+        f"deployment: {count} workspace packages of version {old} in Cargo.lock, not {len(bumped)}"
+    )
+lock_path.write_text(lock_text, encoding="utf-8")
 PY
 executable2="$(cd "$v2" && CARGO_TARGET_DIR="$target" HOH_BUILD_COMMIT="${HOH_BUILD_COMMIT%-dirty}-dirty" bash scripts/product/release-exe.sh)"
 (cd "$v2" && HOH_BUILD_COMMIT="${HOH_BUILD_COMMIT%-dirty}-dirty" bash scripts/product/bundle.sh "$work/hoh-release-v2.tar.gz" "$executable2")
