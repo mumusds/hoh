@@ -2416,6 +2416,72 @@ def fixture_db_opens(source):
     found.sort(key=lambda r:r[0]);bad.sort(key=lambda r:r[0])
     return found,bad
 
+# M4T03F1-108, DC-PK2A-108 Amendment 1 (PK2A-R-150): the closed world of fixture/. (A1) The sha256 of every *.py under
+# fixture/ (the name set too). A mismatch: re-review every launch site of that file and every value its argvs receive for
+# M4T03F1-108, then update LAUNCH_CENSUS and FIXTURE_SHA256 in the same commit as the change.
+FIXTURE_SHA256={'build.py':'a623ae8706dbe2020dd5df11e402f697a528ed2fac6f34283bcaad6f3ca43c92',
+                'disk.py':'da7ce59d32cb7dc0405f5cf5bc220a84d495d85a482002f48f757b01028ba08a',
+                'pin.py':'f2c6e776560a7a510796fdcbc227de307dc05f86057465f5d7135942443068c7',
+                'prepare.py':'abce939fa8ecdef62779edcea605866917a282d20f0edf6fed8de59e85633ca5'}
+# (A2) A process launch is every call whose callee's last name is one of LAUNCHERS or starts with one of
+# LAUNCHER_PREFIXES.
+LAUNCHERS=('run','Popen','call','check_call','check_output','system','popen','getoutput','getstatusoutput')
+LAUNCHER_PREFIXES=('exec','spawn','posix_spawn','fork')
+# Every launch of fixture/*.py as (file, enclosing def qualname, the callee, the first argument, role), reviewed on the
+# pinned bytes. helper-store: the one store open (prepare.run's readback, A3); helper-other: the helper's cargo build and
+# its 'version' (main.rs:72: no store); boundary: build.Children.run's Popen, through which every children.run goes;
+# the others by the tool they start (toolchain's argv is rustc -vV and cargo -V; cli-entry: main's call of prepare.run).
+LAUNCH_CENSUS=(
+    ('build.py','Children.run','subprocess.Popen','argv','boundary'),
+    ('build.py','blobs','subprocess.run',"['git', '-C', str(repo), 'ls-tree', '-r', '-z', commit, '--', rel]",'git'),
+    ('build.py','blobs','subprocess.run',"['git', '-C', str(repo), 'cat-file', 'blob', blob]",'git'),
+    ('build.py','build_helper','children.run','list(HELPER_ARGV)','helper-other'),
+    ('build.py','build_helper','children.run',"[binary, 'version']",'helper-other'),
+    ('prepare.py','git','subprocess.run',"['git', '-C', str(REPO), *args]",'git'),
+    ('prepare.py','unpack','children.run',"['git', '-C', REPO, 'archive', '--format=tar', '-o', archive, PIN['commit']]",
+     'git'),
+    ('prepare.py','unpack','children.run',"['tar', '-x', '-f', archive, '-C', old]",'tar'),
+    ('prepare.py','unpack','children.run',"['git', 'init', '--quiet', '--bare', index]",'git'),
+    ('prepare.py','unpack','children.run',"[*tree_of, 'add', '--all', '--force', '.']",'git'),
+    ('prepare.py','unpack','children.run',"[*tree_of, 'write-tree']",'git'),
+    ('prepare.py','build_old','children.run','list(OLD_ARGV)','cargo'),
+    ('prepare.py','toolchain','children.run','argv','rustc, cargo'),
+    ('prepare.py','toolchain','children.run',"[cc, '--version']",'cc'),
+    ('prepare.py','run','children.run','argv','driver'),
+    ('prepare.py','run','children.run',"[root / 'bin/m4-sqlite', 'readback', '--fixture', '--immutable', root / DB, "
+     "'--ranges', ranges, '--objects', root / OBJECTS]",'helper-store'),
+    ('prepare.py','main','run','Path(os.path.abspath(a.root))','cli-entry'))
+
+def fixture_sources():
+    """(A1) Every *.py under fixture/ by its path relative to fixture/, its text decoded from its bytes unchanged."""
+    return {p.relative_to(FIXTURE).as_posix():p.read_bytes().decode() for p in sorted(FIXTURE.rglob('*.py'))}
+
+def fixture_launch_problems(sources):
+    """PK2A-R-150 RED: the 108 guard of fa426273b, its check of prepare.py (bad rows, no found row) as problems."""
+    found,bad=fixture_db_opens(sources['prepare.py'])
+    return [f'store: bad row {row}' for row in bad]+([] if found else ['store: no store open found'])
+
+# PK2A-R-100 (DC-PK2A-108): helper argvs the 108 guard reads as bad rows beside the valid readback, each (name, source,
+# why); PK2A-R-150: each amended into prepare.py is a census row added and a digest mismatch.
+HELPER_BESIDE=[('concatenated subcommand',"children.run([root / 'bin/m4-sqlite', 'sel' + 'ect', '--readonly', root / DB,"
+                " 'SELECT 1'])",'subcommand not a known constant (BinOp)'),
+               ('starred subcommand',"children.run([root / 'bin/m4-sqlite', *'select --readonly'.split(), root / DB,"
+                " 'SELECT 1'])",'subcommand not a known constant (Starred)'),
+               ('variable subcommand',"children.run([root / 'bin/m4-sqlite', mode, '--immutable', root / DB, 'SELECT 1'])",
+                'subcommand not a known constant (Name)'),
+               ('unknown subcommand',"children.run([root / 'bin/m4-sqlite', 'vacuum', '--immutable', root / DB])",
+                "subcommand not a known constant ('vacuum')"),
+               ('tuple, computed subcommand',"children.run((root / 'bin/m4-sqlite', 'sel' + 'ect', '--readonly', root / DB,"
+                " 'SELECT 1'))",'subcommand not a known constant (BinOp)'),
+               ('helper path bound to a name',"helper = root / 'bin/m4-sqlite'\n"
+                "children.run([helper, 'sel' + 'ect', '--readonly', root / DB, 'SELECT 1'])",
+                'helper path outside an argv head (Assign)'),
+               ('helper name bound to a name',"name = 'm4-sqlite'\n"
+                "children.run([root / 'bin' / name, 'sel' + 'ect', '--readonly', root / DB, 'SELECT 1'])",
+                'helper path outside an argv head (Assign)'),
+               ('helper path built in a call',"children.run([str(root / 'bin/m4-sqlite'), 'sel' + 'ect', '--readonly',"
+                " root / DB, 'SELECT 1'])",'helper path outside an argv head (Call)')]
+
 class FixturePrepare(unittest.TestCase):
     """The preparation command of the prebuilt fixture (docs/adr/ADR-042.md decision 3 "准备命令", slice F1): pure
     checks of its source, no build and no fixture."""
@@ -2468,25 +2534,7 @@ class FixturePrepare(unittest.TestCase):
         # m4-sqlite, so a subcommand that is no constant cannot hide it (the review's two forms); a tuple headed by it
         # is a helper argv too; and every constant naming m4-sqlite is the head of such an argv: a helper path bound to
         # a name or built in a call is a bad row. Each beside the valid readback: one more found row, one bad row.
-        beside=[('concatenated subcommand',"children.run([root / 'bin/m4-sqlite', 'sel' + 'ect', '--readonly', root / DB,"
-                 " 'SELECT 1'])",'subcommand not a known constant (BinOp)'),
-                ('starred subcommand',"children.run([root / 'bin/m4-sqlite', *'select --readonly'.split(), root / DB,"
-                 " 'SELECT 1'])",'subcommand not a known constant (Starred)'),
-                ('variable subcommand',"children.run([root / 'bin/m4-sqlite', mode, '--immutable', root / DB, 'SELECT 1'])",
-                 'subcommand not a known constant (Name)'),
-                ('unknown subcommand',"children.run([root / 'bin/m4-sqlite', 'vacuum', '--immutable', root / DB])",
-                 "subcommand not a known constant ('vacuum')"),
-                ('tuple, computed subcommand',"children.run((root / 'bin/m4-sqlite', 'sel' + 'ect', '--readonly', root / DB,"
-                 " 'SELECT 1'))",'subcommand not a known constant (BinOp)'),
-                ('helper path bound to a name',"helper = root / 'bin/m4-sqlite'\n"
-                 "children.run([helper, 'sel' + 'ect', '--readonly', root / DB, 'SELECT 1'])",
-                 'helper path outside an argv head (Assign)'),
-                ('helper name bound to a name',"name = 'm4-sqlite'\n"
-                 "children.run([root / 'bin' / name, 'sel' + 'ect', '--readonly', root / DB, 'SELECT 1'])",
-                 'helper path outside an argv head (Assign)'),
-                ('helper path built in a call',"children.run([str(root / 'bin/m4-sqlite'), 'sel' + 'ect', '--readonly',"
-                 " root / DB, 'SELECT 1'])",'helper path outside an argv head (Call)')]
-        for name,src,why in beside:
+        for name,src,why in HELPER_BESIDE:
             with self.subTest(name):
                 found,bad=fixture_db_opens(call.format('')+'\n'+src)
                 self.assertEqual((len(found),len(bad)),(2,1),(found,bad))
@@ -2504,6 +2552,88 @@ class FixturePrepare(unittest.TestCase):
                 self.assertEqual((len(found),len(bad)),(1,0),(found,bad))
         found,bad=fixture_db_opens((FIXTURE/'prepare.py').read_text())
         self.assertEqual(bad,[]);self.assertGreaterEqual(len(found),1,'the readback of the root\'s store is found')
+    def test_m4t03f1_108_the_fixture_launches_are_a_closed_world(self):
+        """M4T03F1-108, DC-PK2A-108 Amendment 1 (PK2A-R-150): the launches of fixture/*.py are a closed world.
+
+        fixture_db_opens classifies the helper argvs it can read; it does not prove there is no other. (A1)
+        FIXTURE_SHA256 pins every *.py under fixture/ (the name set too), (A2) LAUNCH_CENSUS is the reviewed list of
+        their process launches, (A3) its one helper-store launch is the only store open of prepare.py, readback with
+        --immutable and no --readonly. A new launch is a census row added and a digest mismatch; an argv value changed
+        outside any launch is a digest mismatch alone (A1's role).
+        Limits: launches outside fixture/ (fixture_verify, release: build.Children on clones) and the Rust driver
+        m4_fixture.rs (the writer) are outside M4T03F1-108; the census recognises a launch by its callee's last name
+        (LAUNCHERS), so its completeness over the pinned bytes rests on the review that pinned them (they import no
+        asyncio, multiprocessing or pty, and every callee there is a name or an attribute), and any later edit is caught
+        by A1."""
+        import textwrap
+        sources=fixture_sources()
+        marker='    calls, pragmas = batches(report)'
+        self.assertEqual(sources['prepare.py'].count(marker),1)
+        def amended(snippet):
+            # The snippet in prepare.run, right before the readback (the review's insertion point, exemptions.py).
+            src=sources['prepare.py'].replace(marker,textwrap.indent(snippet,'    ')+'\n'+marker)
+            return dict(sources,**{'prepare.py':src})
+        def has(problems,prefix):return any(p.startswith(prefix) for p in problems)
+        with self.subTest('the real sources'):
+            self.assertEqual(fixture_launch_problems(sources),[])
+        with self.subTest('the census'):
+            self.assertEqual([r[:3] for r in LAUNCH_CENSUS if r[4]=='helper-store'],[('prepare.py','run','children.run')])
+            for row in LAUNCH_CENSUS:
+                if row[4]=='helper-other':self.assertEqual(fixture_db_opens(f'children.run({row[3]})'),([],[]),row)
+        # PK2A-R-150: the review's ten forms (exemptions.py): five helper paths, each with a constant select --readonly
+        # and with a table dispatching integrity and select --readonly; four of them the 108 guard accepts.
+        checks=("checks = {'integrity': [root / DB], 'select': ['--readonly', root / DB, 'SELECT 1']}\n"
+                "for command, args in checks.items():\n"
+                "    build.checked(children.run([EXE, command, *args],\n"
+                "                               stdout=logs / (command + '.stdout'), stderr=logs / (command + '.stderr')),"
+                " command)")
+        direct=("build.checked(children.run([EXE, 'select', '--readonly', root / DB, 'SELECT 1'],\n"
+                "                           stdout=logs / 'extra.out', stderr=logs / 'extra.err'), 'extra')")
+        forms=[('inline','',"root / 'bin/m4-sqlite'"),
+               ('index','',"root / binaries['m4-sqlite']['path']"),
+               ('dict-key-index',"paths = {'m4-sqlite': binaries['m4-sqlite']['path']}\nexe = root / paths['m4-sqlite']\n",
+                'exe'),
+               ('for-row',"for name, target in (('m4-sqlite', root / DB),):\n    ","root / 'bin' / name"),
+               ('docstring','def tool():\n    """m4-sqlite"""\n',"root / 'bin' / tool.__doc__")]
+        new=[(f'R-150 {form}-{cmd}',prefix+template.replace('EXE',exe).replace('\n','\n    ' if form=='for-row' else '\n'))
+             for form,prefix,exe in forms for cmd,template in (('constant',direct),('mapping',checks))]
+        new+=[(f'R-100 beside: {name}',src) for name,src,_ in HELPER_BESIDE]
+        # Every launcher name, as a call of the helper's name.
+        new+=[(f'launcher {callee}',f"{callee}('m4-sqlite')") for callee in
+              ('subprocess.run','subprocess.Popen','subprocess.call','subprocess.check_call','subprocess.check_output',
+               'os.system','os.popen','subprocess.getoutput','subprocess.getstatusoutput','os.execv','os.spawnv',
+               'os.posix_spawn','os.fork','pty.fork','os.forkpty')]
+        for name,snippet in new:
+            with self.subTest(name):
+                problems=fixture_launch_problems(amended(snippet))
+                self.assertTrue(has(problems,'census: added launch'),problems)
+                self.assertTrue(has(problems,'digest: prepare.py:'),problems)
+        with self.subTest('an argv value changed outside any launch'):
+            old="ranges = root / 'report' / 'ranges.txt'"
+            self.assertEqual(sources['prepare.py'].count(old),1)
+            problems=fixture_launch_problems(dict(sources,**{'prepare.py':sources['prepare.py'].replace(
+                old,"ranges = root / 'report' / 'other.txt'")}))
+            self.assertEqual(len(problems),1,problems);self.assertTrue(has(problems,'digest: prepare.py:'),problems)
+        with self.subTest('a .py added to fixture/'):
+            problems=fixture_launch_problems(dict(sources,**{'extra.py':'X = 1\n'}))
+            self.assertEqual(len(problems),1,problems);self.assertTrue(has(problems,'digest: extra.py:'),problems)
+        with self.subTest('a pinned .py gone'):
+            problems=fixture_launch_problems({k:v for k,v in sources.items() if k!='pin.py'})
+            self.assertEqual(len(problems),1,problems);self.assertTrue(has(problems,'digest: pin.py:'),problems)
+        with self.subTest('A3: a second store open, --immutable'):
+            problems=fixture_launch_problems(amended("children.run([root / 'bin/m4-sqlite', 'select', '--immutable',"
+                                                     " root / DB, 'SELECT 1'])"))
+            self.assertTrue(has(problems,'store:'),problems)
+        with self.subTest('R-151: a bare list in place of the readback'):
+            readback=("    rb_row = build.checked(children.run([root / 'bin/m4-sqlite', 'readback', '--fixture', '--immutable',"
+                      " root / DB,\n")
+            src=sources['prepare.py'];tail="'the readback')\n"
+            start=src.index(readback);end=src.index(tail,start)+len(tail)
+            orphan=("    [root / 'bin/m4-sqlite', 'readback', '--fixture', '--immutable', root / DB, '--ranges', ranges,"
+                    " '--objects', root / OBJECTS]\n    rb_row = {'stdout': logs / 'readback.stdout'}\n")
+            problems=fixture_launch_problems(dict(sources,**{'prepare.py':src[:start]+orphan+src[end:]}))
+            for prefix in ('census: removed launch','digest: prepare.py:','store:'):
+                self.assertTrue(has(problems,prefix),problems)
     def test_fixture_prepare_imports_stay_in_fixture(self):
         # Every module of fixture/ imports only the standard library and modules of fixture/ itself, and none reaches
         # around that (no sys.path change, no importlib, no __import__).
