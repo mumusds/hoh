@@ -1569,6 +1569,10 @@ fn judge_cargo_cmd(cmd: &ShCmd) -> Result<(), String> {
 }
 
 fn shipped_invocation(text: &str) -> Result<String, String> {
+    let extra = c4_word_hits(text);
+    if !extra.is_empty() {
+        return Err(extra.join("\n"));
+    }
     let cmds = lex_shell(text)?;
     let cargo = cargo_commands(&cmds);
     if cargo.len() != 1 {
@@ -2635,10 +2639,8 @@ fn rustdoc_json(root: &Path, target: &Path, private: bool) -> Result<Value, Stri
     if root.join("Cargo.lock").is_file() {
         args.push("--locked");
     }
-    args.extend(["--", "-Z", "unstable-options", "--output-format", "json"]);
-    if private {
-        args.push("--document-private-items");
-    }
+    args.push("--");
+    args.extend(rustdoc_unstable_args(private));
     let mut cmd = Command::new("cargo");
     cmd.args(args)
         .current_dir(root)
@@ -2875,6 +2877,9 @@ fn patched_crate_names(text: &str) -> Vec<String> {
 }
 
 fn check_w5_patch(root: &Path) -> Result<(), String> {
+    // Amendment 10 C5. Header, subtable and .cargo checks live here so a mutant that
+    // deletes this call (M3) no longer names those plants. The red stub accepts.
+    c5_closed_world(root)?;
     let path = root.join("Cargo.toml");
     let text = fs::read_to_string(&path).map_err(|err| format!("W5 source: {err}"))?;
     let names = patched_crate_names(&text);
@@ -5168,5 +5173,556 @@ fn test_015_r510_guard_fixture_is_retired() {
     assert!(
         !embedded.contains("s4b2-fix1-guard-cases"),
         "R-510: exclusion still present"
+    );
+}
+
+// --- Amendment 10 (DC-T07S4B2 C1–C7, C3+, R-603). Red stubs accept; the tests name the plant. ---
+
+/// Amendment 10. Token forms the C1 lexer accepts in `crates/hoh-width`.
+const C1_ACCEPTED_FORMS: &[&str] = &[
+    "identifier",
+    "keyword",
+    "lifetime",
+    "punctuation",
+    "numeric",
+    "string",
+    "byte-string",
+    "char",
+    "byte-char",
+    "line-comment",
+    "doc-comment",
+];
+
+/// Amendment 10. `pub fn` / `pub const` items the C1 lexer finds, qualified by module and impl.
+const C2_API_CENSUS: &[&str] = &[
+    "ADOPTS_LAST_COLUMN_EXCEPTION",
+    "FALLBACK_ASCII",
+    "Intersection::cells",
+    "Intersection::check_fallback",
+    "Intersection::columns",
+    "Intersection::draw",
+    "Intersection::embedded",
+    "Intersection::last_column_eligible_cells",
+    "Intersection::last_column_eligible_count",
+    "Intersection::layout",
+    "Intersection::of",
+    "PATHS",
+    "PathTable::case_results",
+    "classify::CANONICAL_CASES",
+    "classify::COLUMNS",
+    "classify::CaseResults::all_safe",
+    "classify::CaseResults::has_any_unsafe",
+    "classify::CaseResults::is_well_formed",
+    "classify::CaseResults::union_reasons",
+    "classify::ROWS",
+    "classify::RULER",
+    "classify::classify",
+    "classify::classify_cases",
+    "classify::decode",
+    "classify::encode",
+    "classify::outer_line",
+    "classify::text",
+    "compress",
+    "embedded::EMBEDDED_PLATFORMS",
+    "embedded::build_intersection_adopting",
+    "embedded::build_production_intersection",
+    "embedded::embedded_table_bytes",
+    "embedded::load_embedded_tables",
+    "expand",
+    "fallback",
+    "observed::PathTable::from_measurements_json",
+];
+
+/// Amendment 10 C4. sha256 of `scripts/product/release-exe.sh` at 3f10cb185.
+const RELEASE_EXE_SHA256: &str = "edd242ed86791f050a70d0a7d80bb5f487ea26ae2f324328cb46c29b43ffcb4c";
+
+/// Amendment 10 C5. Root `Cargo.toml` table headers.
+const C5_ROOT_HEADERS: &[&str] = &[
+    "workspace",
+    "workspace.package",
+    "workspace.lints.rust",
+    "workspace.lints.clippy",
+];
+
+/// Amendment 10 C5. `crates/hoh-width/Cargo.toml` table headers.
+const C5_WIDTH_HEADERS: &[&str] = &[
+    "package",
+    "lib",
+    "dependencies",
+    "dev-dependencies",
+    "lints",
+];
+
+fn c1_hits(_file: &str, _src: &str) -> Vec<String> {
+    Vec::new()
+}
+
+fn c1_pub_items(_file: &str, _src: &str) -> BTreeSet<String> {
+    BTreeSet::new()
+}
+
+fn w11_self_check(_payload: &str) -> Result<(), String> {
+    Ok(())
+}
+
+fn release_exe_pin(_bytes: &[u8]) -> Result<(), String> {
+    Ok(())
+}
+
+fn c4_word_hits(_text: &str) -> Vec<String> {
+    Vec::new()
+}
+
+fn rustdoc_unstable_args(private: bool) -> Vec<&'static str> {
+    let mut args = vec!["-Z", "unstable-options", "--output-format", "json"];
+    if private {
+        args.push("--document-private-items");
+    }
+    args
+}
+
+fn c5_header_set(_text: &str) -> Vec<String> {
+    Vec::new()
+}
+
+fn c5_closed_world(_root: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+fn arc_is_measure_unsafe_cases(item: &str) -> bool {
+    let _ = item;
+    false
+}
+
+fn c1_must(file: &str, src: &str, item: &str) -> Vec<String> {
+    c1_hits(file, src)
+        .into_iter()
+        .filter(|hit| hit.contains("rule=C1") && hit.contains(&format!("item={item}")))
+        .collect()
+}
+
+#[test]
+fn test_t07s4b2_c1_accepted_forms_name_amendment_10() {
+    for form in [
+        "identifier",
+        "string",
+        "byte-string",
+        "char",
+        "byte-char",
+        "line-comment",
+        "doc-comment",
+        "numeric",
+    ] {
+        assert!(
+            C1_ACCEPTED_FORMS.contains(&form),
+            "Amendment 10 accepted form missing: {form}"
+        );
+    }
+}
+
+#[test]
+fn test_t07s4b2_c1_block_comment_fails() {
+    let src = "pub fn cells(&self) {\n    /* /* */ \" */\n    if cfg!(not(debug_assertions)) {}\n    /* \" */\n}\n";
+    let hits = c1_must("lib.rs:1", src, "block-comment");
+    assert!(
+        !hits.is_empty(),
+        "plant accepted: nested block comment passed C1"
+    );
+}
+
+#[test]
+fn test_t07s4b2_c1_cfg_test_inside_item_fails() {
+    let src = "impl Intersection {\n    pub fn columns(&self) {\n        #[cfg(test)]\n        const _: () = ();\n        #[cfg(test)]\n        fn r650_shadow() -> bool { false }\n    }\n}\n";
+    let hits = c1_must("lib.rs:1", src, "cfg-test");
+    assert!(
+        !hits.is_empty(),
+        "plant accepted: #[cfg(test)] inside columns passed C1"
+    );
+}
+
+#[test]
+fn test_t07s4b2_c1_raw_string_fails() {
+    let src = "const PLANT: &str = r#\"cfg!(not(debug_assertions))\"#;\n";
+    let hits = c1_must("lib.rs:1", src, "raw-string");
+    assert!(!hits.is_empty(), "plant accepted: raw string passed C1");
+}
+
+#[test]
+fn test_t07s4b2_c1_doc_block_comment_fails() {
+    let src = "/** hidden */\npub fn f() {}\n";
+    let hits = c1_must("lib.rs:1", src, "block-comment");
+    assert!(
+        !hits.is_empty(),
+        "plant accepted: /** */ doc comment passed C1"
+    );
+}
+
+#[test]
+fn test_t07s4b2_c1_doc_hidden_fails() {
+    let src = "#[doc(hidden)]\npub fn r6_cells_with() {}\n";
+    let hits = c1_must("lib.rs:1", src, "doc-hidden");
+    assert!(!hits.is_empty(), "plant accepted: #[doc(hidden)] passed C1");
+}
+
+#[test]
+fn test_t07s4b2_c1_dollar_fails() {
+    let src = "macro_rules! mutation_test { ($name:ident) => {}; }\n";
+    let hits = c1_must("observed.rs:139", src, "dollar");
+    assert!(!hits.is_empty(), "plant accepted: $ passed C1");
+}
+
+#[test]
+fn test_t07s4b2_c2_probe_lists_scalars_and_cluster_fns() {
+    let src = w11_probe_source();
+    let mut missing = Vec::new();
+    if !src.contains("scalars 1112064") {
+        missing.push("scalars 1112064");
+    }
+    for needle in [
+        ".cells(",
+        ".columns(",
+        ".check_fallback(",
+        ".case_results(",
+        ".last_column_eligible_count(",
+        "fallback(",
+    ] {
+        if !src.contains(needle) {
+            missing.push(needle);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "rule=C2 item=probe missing {}",
+        missing.join(",")
+    );
+}
+
+#[test]
+fn test_t07s4b2_c2_self_check_requires_last_column_section() {
+    let payload = "scalars 1112064\nitself(\u{4e00},cells=2)\n..\nH(\ncells=\n";
+    match w11_self_check(payload) {
+        Ok(()) => panic!("plant accepted: payload without eligible= passed the self-check"),
+        Err(err) => {
+            assert!(
+                err.contains("rule=C2") && err.contains("eligible="),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_t07s4b2_c2_census_matches_lexer() -> Result<(), String> {
+    let root = repo_root();
+    let mut found = BTreeSet::new();
+    for path in width_sources(&root)? {
+        let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+        let file = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
+        found.extend(c1_pub_items(&file, &text));
+    }
+    let pinned: BTreeSet<&str> = C2_API_CENSUS.iter().copied().collect();
+    let got: BTreeSet<&str> = found.iter().map(String::as_str).collect();
+    if got != pinned {
+        return Err(format!(
+            "rule=C2 item=census found={got:?} pinned={pinned:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Amendment 10 C2. Half B's combined U+E000 plant: `cells` returns `Some(2)` only in release.
+/// The exhaustive probe must change the release digest. W10 is not consulted.
+#[test]
+fn test_t07s4b2_c2_e000_release_only_cells_mismatch() -> Result<(), String> {
+    let root = repo_root();
+    let staged = stage_w11(&root)?;
+    let cells = staged.path.join("crates/hoh-width/src/lib.rs");
+    let text = fs::read_to_string(&cells).map_err(|err| err.to_string())?;
+    let needle = "pub fn cells(&self, cluster: &str) -> Option<u16> {";
+    if !text.contains(needle) {
+        return Err("rule=C2 item=U+E000 cells signature missing".to_owned());
+    }
+    let planted = text.replacen(
+        needle,
+        "pub fn cells(&self, cluster: &str) -> Option<u16> {\n        if cluster == \"\\u{E000}\" && cfg!(not(debug_assertions)) { return Some(2); }\n",
+        1,
+    );
+    fs::write(&cells, planted).map_err(|err| err.to_string())?;
+    let target = staged.path.join("target");
+    let probe = staged.path.join("probe");
+    build_w11(&probe, &target, false)?;
+    build_w11(&probe, &target, true)?;
+    let corpus = root.join("tests/fixtures/terminal-width/corpus.json");
+    let dev = sha256_hex(&payload_of(&target.join("debug/w11_probe"), &corpus)?);
+    let release = sha256_hex(&payload_of(&target.join("release/w11_probe"), &corpus)?);
+    if dev == release {
+        return Err(
+            "plant accepted: U+E000 release-only Some(2) left dev and release digests equal"
+                .to_owned(),
+        );
+    }
+    let line =
+        format!("rule=T6 file=width_digest item=profile dev={dev} release={release} plant=U+E000");
+    eprintln!("{line}");
+    Ok(())
+}
+
+#[test]
+fn test_t07s4b2_c4_pin_rejects_a_changed_script() {
+    let bytes = fs::read(repo_root().join("scripts/product/release-exe.sh")).expect("script");
+    assert_eq!(
+        sha256_hex(&bytes),
+        RELEASE_EXE_SHA256,
+        "pin is not the bytes at 3f10cb185"
+    );
+    let mut planted = bytes.clone();
+    planted.extend(b"\nexport CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu\n");
+    match release_exe_pin(&planted) {
+        Ok(()) => panic!("plant accepted: export line passed the release-exe pin"),
+        Err(err) => {
+            assert!(
+                err.contains("rule=C4") && err.contains("scripts/product/release-exe.sh"),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_t07s4b2_c4_word_check_rejects_shell_plants() {
+    let plants = [
+        (
+            "export",
+            "export CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu\n",
+            "export",
+        ),
+        (
+            "command-sub",
+            "cargo build$(printf \" --all-features\") --workspace --release --locked\n",
+            "quoted",
+        ),
+        (
+            "rustflags",
+            "RUSTFLAGS=--cfg plant cargo build --workspace --release --locked\n",
+            "RUSTFLAGS",
+        ),
+        (
+            "env",
+            "env cargo build --workspace --release --locked\n",
+            "env",
+        ),
+    ];
+    let mut accepted = Vec::new();
+    for (name, text, item) in plants {
+        let hits = c4_word_hits(text);
+        if !hits
+            .iter()
+            .any(|hit| hit.contains("rule=C4") && hit.contains(item))
+        {
+            accepted.push(name);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "plant accepted: word check missed {}",
+        accepted.join(",")
+    );
+}
+
+#[test]
+fn test_t07s4b2_c5_real_headers_are_the_listed_set() {
+    let root = fs::read_to_string(repo_root().join("Cargo.toml")).expect("root toml");
+    let width =
+        fs::read_to_string(repo_root().join("crates/hoh-width/Cargo.toml")).expect("width toml");
+    let owned =
+        |headers: &[&str]| -> Vec<String> { headers.iter().map(|s| (*s).to_owned()).collect() };
+    assert_eq!(
+        c5_header_set(&root),
+        owned(C5_ROOT_HEADERS),
+        "rule=C5 item=headers file=Cargo.toml"
+    );
+    assert_eq!(
+        c5_header_set(&width),
+        owned(C5_WIDTH_HEADERS),
+        "rule=C5 item=headers file=crates/hoh-width/Cargo.toml"
+    );
+}
+
+fn c5_plant_root(extra_root: &str, cargo_config: bool) -> Result<Scratch, String> {
+    let scratch = scratch_dir()?;
+    let mut root = workspace_toml("\"crates/hoh-width\"");
+    root.push_str(extra_root);
+    fs::write(scratch.path.join("Cargo.toml"), root).map_err(|err| err.to_string())?;
+    write_width_crate(&scratch.path, width_manifest(), "#![no_std]\n")?;
+    if cargo_config {
+        let dir = scratch.path.join(".cargo");
+        fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        fs::write(
+            dir.join("config.toml"),
+            "[source.crates-io]\nreplace-with = \"vendored\"\n",
+        )
+        .map_err(|err| err.to_string())?;
+    }
+    Ok(scratch)
+}
+
+#[test]
+fn test_t07s4b2_c5_subtable_header_fails() -> Result<(), String> {
+    let scratch = c5_plant_root(
+        "\n[patch.crates-io.unicode-segmentation]\npath = \"missing-vendor\"\n",
+        false,
+    )?;
+    let err = check_w5(&scratch.path).expect_err("plant accepted: subtable header passed C5");
+    if !err.contains("rule=C5") || !err.contains("patch.crates-io.unicode-segmentation") {
+        return Err(format!(
+            "rule=C5 item=[patch.crates-io.unicode-segmentation] got {err}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn test_t07s4b2_c5_replace_header_fails() -> Result<(), String> {
+    let scratch = c5_plant_root(
+        "\n[replace]\n\"unicode-segmentation:1.13.3\" = { path = \"missing-vendor\" }\n",
+        false,
+    )?;
+    let err = check_w5(&scratch.path).expect_err("plant accepted: [replace] passed C5");
+    if !err.contains("rule=C5") || !err.contains("[replace]") {
+        return Err(format!("rule=C5 item=[replace] got {err}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn test_t07s4b2_c5_cargo_config_fails() -> Result<(), String> {
+    let scratch = c5_plant_root("", true)?;
+    let err = check_w5(&scratch.path).expect_err("plant accepted: .cargo/config.toml passed C5");
+    if !err.contains("rule=C5") || !err.contains(".cargo/config.toml") {
+        return Err(format!("rule=C5 item=.cargo/config.toml got {err}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn test_t07s4b2_c7_rustdoc_reads_hidden_items() {
+    let args = rustdoc_unstable_args(true);
+    assert!(
+        args.contains(&"--document-private-items"),
+        "rule=C7 item=document-private-items {args:?}"
+    );
+    assert!(
+        args.contains(&"--document-hidden-items"),
+        "rule=C7 item=document-hidden-items {args:?}"
+    );
+}
+
+#[test]
+fn test_t07s4b2_c7_assoc_const_fn_pointer_fails() {
+    let doc = serde_json::json!({
+        "format_version": 61,
+        "paths": {},
+        "index": {
+            "0:3": {
+                "crate_id": 0,
+                "name": "R6_HOOK",
+                "visibility": "public",
+                "attrs": [],
+                "inner": {
+                    "assoc_const": {
+                        "type": {"function_pointer": {"sig": {"inputs": [], "output": null}}},
+                        "generics": {"params": []}
+                    }
+                }
+            }
+        }
+    });
+    match judge_w4_doc(&doc, false) {
+        Ok(()) => panic!("plant accepted: assoc const fn() -> bool passed W4"),
+        Err(err) => assert!(
+            err.contains("W4 fn-pointer") && err.contains("R6_HOOK"),
+            "{err}"
+        ),
+    }
+}
+
+#[test]
+fn test_t07s4b2_c7_impl_generic_fn_bound_fails() {
+    let doc = serde_json::json!({
+        "format_version": 61,
+        "paths": {},
+        "index": {
+            "0:4": {
+                "crate_id": 0,
+                "name": "PartialEq",
+                "visibility": "public",
+                "attrs": [],
+                "inner": {
+                    "impl": {
+                        "is_synthetic": false,
+                        "blanket_impl": null,
+                        "trait": {
+                            "path": "PartialEq",
+                            "args": {"angle_bracketed": {"args": [{"type": {"generic": "F"}}], "constraints": []}}
+                        },
+                        "for": {"resolved_path": {"path": "Intersection"}},
+                        "generics": {
+                            "params": [{
+                                "name": "F",
+                                "kind": {"type": {"bounds": [{"trait_bound": {"trait": {"path": "Fn"}}}]}}
+                            }],
+                            "where_predicates": []
+                        },
+                        "items": []
+                    }
+                }
+            }
+        }
+    });
+    match judge_w4_doc(&doc, false) {
+        Ok(()) => panic!("plant accepted: impl<F: Fn() -> bool> PartialEq<F> passed W4"),
+        Err(err) => assert!(
+            err.contains("W4 generic")
+                || err.contains("W4 closure")
+                || err.contains("W4 unknown-type"),
+            "{err}"
+        ),
+    }
+}
+
+#[test]
+fn test_t07s4b2_r603_arc_only_on_measure_unsafe_cases() {
+    let ty = serde_json::json!({
+        "resolved_path": {
+            "path": "alloc::sync::Arc",
+            "args": {"angle_bracketed": {"args": [], "constraints": []}}
+        }
+    });
+    let index = serde_json::Map::new();
+    for item in ["Measure.UnsafeCases", "Measure.UnsafeCases.0"] {
+        let mut lines = BTreeSet::new();
+        walk_type(&ty, item, true, &index, &mut lines);
+        assert!(
+            lines.is_empty(),
+            "Measure::UnsafeCases must stay allowed ({item}): {lines:?}"
+        );
+    }
+    let mut lines = BTreeSet::new();
+    walk_type(&ty, "takes_arc", true, &index, &mut lines);
+    assert!(
+        !arc_is_measure_unsafe_cases("takes_arc"),
+        "rule=C7 item=takes_arc exemption widened"
+    );
+    assert!(
+        lines.iter().any(|hit| {
+            hit.contains("W4 unknown-type")
+                && hit.contains("takes_arc")
+                && hit.contains("alloc::sync::Arc")
+        }),
+        "plant accepted: pub fn taking Arc passed W4 ({lines:?})"
     );
 }
