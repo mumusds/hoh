@@ -1062,16 +1062,12 @@ class Release(unittest.TestCase):
             stack.enter_context(patch.object(release, 'root', return_value=ev))
             return release.run('measure', None, ev, lambda _: None)
 
-    def publish_round(self, ev, rec, **context):
+    def publish_round(self, ev, rec, writer):
         """Give the serial dispatcher a successful component with a real replay binding."""
+        import os
         from unittest.mock import Mock
         import collect, measure
 
-        path = ev / 'm4/builds.json'
-        builds = collect.read_bound(ev, path)['builds']
-        builds['candidate']['binaries']['hoh'] = dict(path='hoh')
-        builds['helper'] = dict(binary='helper')
-        collect.bound_json(ev, path, dict(builds=builds))
         rec.update(mode='component', gate=False)
         del rec['measure_exec_id']
 
@@ -1088,11 +1084,17 @@ class Release(unittest.TestCase):
                 patch.object(measure, 'real_state', return_value=dict(units={}, hosts=[])), \
                 patch.object(measure.setup, 'Chain', return_value=chain), \
                 patch.object(measure.t05_round, 'run', run_round):
-            self.assertEqual(self.dispatch(ev, **context), 0)
+            if writer in ('omitted', 'no gate'):
+                kwargs = {} if writer == 'omitted' else dict(lock_context=dict(exec_id=collect.begin(ev)['exec_id']))
+                with patch.dict(os.environ, HOH_M4_FEASIBILITY='0'):
+                    self.assertEqual(measure.run(ev, lambda _: None, False, **kwargs), 0)
+            else:
+                self.assertEqual(self.dispatch(ev, fixture=writer == 'fixture', feasibility=writer == 'feasibility'), 0)
         return collect.read_bound(ev, ev / 'm4/t05/record.json')['record']
 
     def test_012_01_gate_table(self):
-        """DC-S5B4-GATE. Each row goes through collect.derive_files, including the serial writer cases."""
+        """DC-S5B4-GATE. Derive every row, then seal the serial writers' evidence without promoting components."""
+        import os
         from contextlib import nullcontext
         from test_m4measure import S0DeriveUnchanged, compared_reference
         import collect, reference
@@ -1119,8 +1121,14 @@ class Release(unittest.TestCase):
             ('serial gate', dict(writer='gate'), passed, 0, clean),
             ('fixture-locks', dict(writer='fixture'), invalid, 1, clean),
             ('not_compared', dict(writer='feasibility'), invalid, 1, clean),
+            ('lock context omitted', dict(writer='omitted'), invalid, 1, clean),
+            ('lock context without gate', dict(writer='no gate'), invalid, 1, clean),
             ('component', dict(component=True), invalid, 1, clean),
-            ('other exec', dict(record=dict(measure_exec_id='another')), invalid, 1, clean),
+            ('component with measure_exec_id', dict(record=dict(mode='component', gate=False), refuse_seal=True),
+             invalid, 1, clean),
+            ('component bad replay', dict(component=True, record=dict(replay_sha256='0' * 64), refuse_seal=True),
+             invalid, 1, clean),
+            ('other exec', dict(record=dict(measure_exec_id='another'), refuse_seal=True), invalid, 1, clean),
             ('proxy other run', dict(capture=dict(attach='other')), invalid, 1, clean),
             ('forged slow', dict(record=dict(status='FAIL', reason='FIRST_SCREEN_P95')), invalid, 1, clean),
             ('release duplicate', dict(duplicate=True), duplicate, 1, clean),
@@ -1209,11 +1217,17 @@ class Release(unittest.TestCase):
 
         def check(expected, code, digest, *, writer=None, no_round=False, component=False, record=None,
                   capture=None, phase=None, lock_failure=False, empty_verdict=False, duplicate=False,
-                  ninth=False, **options):
+                  ninth=False, refuse_seal=False, **options):
             ev, rec = self.gate(**(capture or {}))
             stamp = wanted = None
+            if writer or refuse_seal:
+                path = ev / 'm4/builds.json'
+                builds = collect.read_bound(ev, path)['builds']
+                builds['candidate']['binaries']['hoh'] = dict(path='hoh', sha256='0' * 64)
+                builds['helper'] = dict(binary='helper')
+                collect.bound_json(ev, path, dict(builds=builds))
             if writer:
-                written = self.publish_round(ev, rec, fixture=writer == 'fixture', feasibility=writer == 'feasibility')
+                written = self.publish_round(ev, rec, writer)
                 stamp = (written['mode'], written['gate'], 'measure_exec_id' in written)
                 wanted = ('gate', True, True) if writer == 'gate' else ('component', False, False)
             elif not no_round:
@@ -1254,6 +1268,21 @@ class Release(unittest.TestCase):
                            if r['name'] == 'm4_measure::reference']
                 self.assertEqual(reasons, ['LOCK_INHERITANCE_FAILED'] * 5)
             self.assertEqual(hashlib.sha256(b''.join(other)).hexdigest(), digest)
+
+            targets = ('m4-measurements.json', 'm4-environment.json', 'm4-samples.jsonl')
+            if refuse_seal:
+                with self.assertRaises(collect.CollectError):
+                    collect.collect(ev)
+                self.assertFalse(any((ev / name).exists() for name in targets))
+            elif writer in ('gate', 'fixture', 'feasibility'):
+                with patch.dict(os.environ, HOH_M4_FEASIBILITY='1' if writer == 'feasibility' else '0'):
+                    collect.collect(ev)
+                for name in targets:
+                    self.assertTrue((ev / name).is_file(), name)
+                sealed = json.loads((ev / 'm4-measurements.json').read_text())['subcases']['t05']['record']
+                self.assertEqual(sealed['mode'], wanted[0])
+                self.assertIs(sealed['gate'], wanted[1])
+                self.assertEqual('measure_exec_id' in sealed, wanted[2])
 
         for name, changes, expected, code, digest in cases:
             with self.subTest(row=name):
