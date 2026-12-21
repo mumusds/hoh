@@ -526,6 +526,403 @@ class GroupPins(unittest.TestCase):
         notes=' '.join(getattr(error,'__notes__',()))
         self.assertIn('GroupNotProved',notes);self.assertIn(str(pgid),notes)
 
+# DC-PK9-TERMGROUP Amendment 1 (A1-1): what terminate_group returns. Only P1 proves the original group empty; P2 and
+# NO PIN kill (P2) and scan, and only say that no member was seen.
+PROVED='proved empty'
+KILLED_NO_MEMBER_SEEN='killed, no member seen'
+NO_MEMBER_SEEN='nothing sent, no member seen'
+CR_069=common.ROOT/'docs/cr/CR-069-check-group-termination-proof.md'
+
+def live_in_group(pgid):
+    """The pids /proc shows in process group `pgid` that are not zombies, read after the call under test returned."""
+    found=[]
+    for name in os.listdir('/proc'):
+        if name.isdigit() and (st:=stat_fields(int(name))) is not None and st[1]==pgid and st[0]!='Z':found.append(int(name))
+    return found
+
+def open_pidfd_of(fd,pid):
+    """Whether descriptor `fd` is still open as a pidfd of `pid`."""
+    try:return fd_target(fd)==pid
+    except FileNotFoundError:return False
+
+def file_text(path,bound=20.0):
+    """The text of `path` (written whole under another name, then renamed) once it appears."""
+    deadline=time.monotonic()+bound
+    while not path.exists():
+        if time.monotonic()>=deadline:raise AssertionError(f'{path.name} did not appear within {bound} s')
+        time.sleep(.01)
+    return path.read_text()
+
+# A member that, once SIGTERM reaches it, becomes a fork/exit chain: each process forks a same-group child and exits,
+# so the group's members change all through the cleanup (PK9-R-202). Each forked process appends its pid to
+# <pidfile>.pids; a chain nobody kills ends by itself after 30 s.
+CHAIN_MEMBER=('import os,signal,sys,time\n'
+              'go=[];signal.signal(signal.SIGTERM,lambda *a:go.append(1))\n'
+              'p=sys.argv[1];log=os.open(p+".pids",os.O_WRONLY|os.O_APPEND|os.O_CREAT,0o600)\n'
+              'open(p+".tmp","w").write(str(os.getpid()));os.replace(p+".tmp",p)\n'
+              'while not go:time.sleep(.005)\n'
+              'end=time.monotonic()+30\n'
+              'while time.monotonic()<end:\n'
+              '    if os.fork():os._exit(0)\n'
+              '    os.write(log,b"%d\\n"%os.getpid());time.sleep(.002)\n')
+
+# A leader whose forked child leaves the group for its own one in the same session (setpgid) and, on a byte from the
+# test through fd argv[1], rejoins the original group (PK9-R-203); argv[2] is its pid file, <pidfile>.joined its group
+# after the rejoin.
+REJOIN=('import os,sys,time\n'
+        'r=int(sys.argv[1]);p=sys.argv[2]\n'
+        'if os.fork()==0:\n'
+        '    old=os.getpgrp();os.setpgid(0,0)\n'
+        '    open(p+".tmp","w").write(str(os.getpid()));os.replace(p+".tmp",p)\n'
+        '    if os.read(r,1)==b"j":\n'
+        '        os.setpgid(0,old)\n'
+        '        open(p+".j","w").write(str(os.getpgrp()));os.replace(p+".j",p+".joined")\n'
+        '    time.sleep(60);os._exit(0)\n'
+        'time.sleep(60)\n')
+
+# A leader that exits at once; its child m stays in the group and, on a byte from the test through fd argv[1], forks a
+# same-group child n and exits: the group passes from m to n (PK9-R-202). argv[2] is m's pid file, <pidfile>.n n's.
+HANDOFF=('import os,sys,time\n'
+         'r=int(sys.argv[1]);p=sys.argv[2]\n'
+         'if os.fork():os._exit(0)\n'
+         'open(p+".tmp","w").write(str(os.getpid()));os.replace(p+".tmp",p)\n'
+         'if os.read(r,1)==b"f":\n'
+         '    if os.fork():os._exit(0)\n'
+         '    open(p+".m","w").write(str(os.getpid()));os.replace(p+".m",p+".n")\n'
+         'time.sleep(60)\n')
+
+class AmendmentOne(unittest.TestCase):
+    """DC-PK9-TERMGROUP Amendment 1 (PK9-R-200..206): only P1 claims the proof (A1-1); group_pin holds Popen's reap
+    lock over its returncode check, pidfd_open and waitid and closes the pidfd on every exit before it hands it over
+    (A1-2); precondition P0, checked where cheap: SIGCHLD ignored trusts no pin and uses no P2, and P2 re-reads the leader
+    before each signal by number (A1-3); a signal recorded in the cleanup is a note whatever the exception (A1-4); the
+    pin's tests (A1-5); the R-202/R-203 scenarios with real processes: proved under P1, documented limits under P2/NO PIN."""
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(prefix='pk9-a1-');self.root=Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+    def group(self,**kw):
+        g=Group(self.root,**kw);self.addCleanup(g.close);return g
+    spawned=GroupPins.spawned
+    member=GroupPins.member
+    def leader(self,argv,**kw):
+        """A leader in its own session, ended by its pid and start time and waited for at cleanup."""
+        p=subprocess.Popen(argv,start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,**kw)
+        self.addCleanup(p.wait,10);self.addCleanup(end_if_alive,(p.pid,stat_fields(p.pid)[2]))
+        return p
+    def exited_leader(self):
+        """A leader that exited and is not reaped yet (a zombie: a Popen.poll() would reap it)."""
+        p=self.leader([sys.executable,'-c','pass']);until_exited(p.pid);return p
+
+    # A1-1: P1 proves; P2 and NO PIN never claim it.
+    def test_pk9_f2_a1_1_p1_returns_the_proof(self):
+        g=self.group();pgid=g.proc.pid
+        with p1(self):outcome=terminate_group(g.proc,grace=0.3)
+        self.assertEqual(live_in_group(pgid),[],f'a live process in group {pgid} after P1 returned')
+        self.assertEqual(outcome,PROVED,f'P1 (the group pidfd) does not say it proved the group empty: {outcome!r}')
+
+    def test_pk9_f2_a1_1_p2_kills_and_scans_and_never_claims_the_proof(self):
+        g=self.group()
+        with p2():outcome=terminate_group(g.proc,grace=0.3)
+        self.assertFalse(alive(g.member),'premise: P2 killed the member')
+        self.assertEqual(outcome,KILLED_NO_MEMBER_SEEN,f'P2 (kill and scan) does not say what it did: {outcome!r}')
+
+    def test_pk9_f2_a1_1_no_pin_sends_nothing_and_never_claims_the_proof(self):
+        leader=self.exited_leader();leader.wait(timeout=20)
+        wire=Wire(leader);a,b,c=wire.patches()
+        with a,b,c:outcome=terminate_group(leader,grace=0.3)
+        self.assertEqual(wire.sent,[],'NO PIN sends nothing, signal 0 included')
+        self.assertEqual(outcome,NO_MEMBER_SEEN,f'NO PIN (a scan, nothing sent) does not say what it did: {outcome!r}')
+
+    # A1-2 (PK9-R-200, PK9-R-205) and A1-5 (PK9-R-206): the pin.
+    def test_pk9_f2_r200_a_poll_in_the_pin_window_cannot_reap_the_leader(self):
+        leader=self.exited_leader();real_open=os.pidfd_open;window=[]
+        def opening(pid):
+            # Another thread's Popen.poll() between group_pin's returncode check and its pidfd_open, run to its end.
+            reap_in_other_thread(leader);window.append((leader.returncode,leader_state(leader.pid)))
+            return real_open(pid)
+        with patch.object(os,'pidfd_open',opening):fd=common.group_pin(leader)
+        if fd is not None:self.addCleanup(os.close,fd)
+        self.assertEqual(window,[(None,'exited')],"another thread's Popen.poll() reaped the leader between group_pin's "
+                                                   'returncode check and its pidfd_open: the number was free for reuse')
+        self.assertIsNotNone(fd,'no pin although the leader was provably unreaped')
+        self.assertEqual(fd_target(fd),leader.pid)
+
+    def test_pk9_f2_r200_the_pin_never_addresses_a_child_that_reused_the_number(self):
+        # Codex's model (pk9-review2-codex-evidence/recheck.py:180-211): once a poll in the pin window reaped the first
+        # leader, its number names a same-parent child in another group (the second Group's leader), whose waitid passes.
+        first=self.exited_leader();second=self.group();others={second.proc.pid,second.member[0]}
+        real_open,real_waitid=os.pidfd_open,os.waitid
+        def opening(pid):
+            reap_in_other_thread(first)
+            return real_open(second.proc.pid if first.returncode is not None else pid)
+        def waitid(idtype,pid,options):
+            return real_waitid(idtype,second.proc.pid if pid==first.pid and first.returncode is not None else pid,options)
+        wire=Wire(first,drop=lambda pid:pid in others);a,b,c=wire.patches();outcome=None
+        with p1(self),a,b,c,patch.object(os,'pidfd_open',opening),patch.object(os,'waitid',waitid):
+            try:outcome=terminate_group(first,grace=0,empty_timeout=0.25)
+            except GroupNotProved as exc:outcome=exc
+        self.assertEqual([s for s in wire.sent if s[1] in others],[],
+                         f'signals through a pin of the child that reused the number {first.pid}: {wire.sent}')
+        self.assertTrue(alive(second.member),'the second group lost its member')
+        self.assertEqual(outcome,PROVED,f'the first group was not proved empty through its own pin: {outcome!r}')
+
+    def test_pk9_f2_r200_no_pin_while_another_holds_the_reap_lock(self):
+        g=self.group();opened=[];real_open=os.pidfd_open
+        def opening(pid):opened.append(pid);return real_open(pid)
+        lock=g.proc._waitpid_lock;lock.acquire()  # held by someone else: a Popen.wait() blocked on the leader
+        try:
+            start=time.monotonic()
+            with patch.object(os,'pidfd_open',opening):fd=common.group_pin(g.proc)
+            took=time.monotonic()-start
+        finally:lock.release()
+        if fd is not None:os.close(fd)
+        self.assertIsNone(fd,"group_pin pinned without Popen's reap lock: a Popen method could reap in its window")
+        self.assertEqual(opened,[],"pidfd_open ran without Popen's reap lock")
+        self.assertLess(took,5.0,"group_pin waited for Popen's reap lock without a short bound")
+
+    def test_pk9_f2_r206_a_number_held_by_a_non_child_is_no_pin(self):
+        # The model: the leader's number names a process this one did not start (the member, the leader's child), so
+        # waitid answers ECHILD. The mutant without the waitid check (pk9-review2-codex-evidence/mut-skip-waitid.diff)
+        # keeps that pidfd.
+        g=self.group();member=g.member[0];real_open,real_waitid=os.pidfd_open,os.waitid;opened=[]
+        def opening(pid):
+            fd=real_open(member);opened.append(fd);return fd
+        def waitid(idtype,pid,options):
+            return real_waitid(idtype,member if pid==g.proc.pid else pid,options)
+        with patch.object(os,'pidfd_open',opening),patch.object(os,'waitid',waitid):fd=common.group_pin(g.proc)
+        if fd is not None:self.addCleanup(os.close,fd)
+        self.assertIsNone(fd,f'group_pin kept a pidfd of {member}, which is not its child: the waitid identity check is gone')
+        self.assertEqual(len(opened),1,'premise: the pidfd was opened')
+        self.assertFalse(open_pidfd_of(opened[0],member),'the refused pidfd was left open')
+
+    def test_pk9_f2_r205_an_interrupt_in_the_pin_window_closes_the_pidfd(self):
+        g=self.group();real_open=os.pidfd_open;opened=[]
+        def opening(pid):
+            fd=real_open(pid);opened.append(fd);return fd
+        def interrupted(*args):raise KeyboardInterrupt('injected between pidfd_open and waitid')
+        with patch.object(os,'pidfd_open',opening),patch.object(os,'waitid',interrupted):
+            with self.assertRaises(KeyboardInterrupt,msg='group_pin swallowed the interrupt'):common.group_pin(g.proc)
+        self.assertEqual(len(opened),1,'premise: the pidfd was opened')
+        leaked=open_pidfd_of(opened[0],g.proc.pid)
+        if leaked:os.close(opened[0])  # the leaked pidfd of our own leader
+        self.assertFalse(leaked,'group_pin left its pidfd open when the interrupt came before it handed the pidfd over')
+        self.assertFalse(g.proc._waitpid_lock.locked(),"group_pin kept Popen's reap lock")
+
+    # A1-3 (PK9-R-201): precondition P0.
+    def test_pk9_f2_r201_sigchld_ignored_trusts_no_pin_and_sends_nothing(self):
+        g=self.group();pgid=g.proc.pid
+        fd=os.pidfd_open(pgid);self.addCleanup(os.close,fd)  # a pin opened while SIGCHLD was still at its default
+        wire=Wire(g.proc);a,b,c=wire.patches();own=None
+        previous=signal.signal(signal.SIGCHLD,signal.SIG_IGN)  # the kernel reaps children: P0 cannot hold
+        try:
+            own=common.group_pin(g.proc)
+            if own is not None:os.close(own)
+            with a,b,c:
+                try:outcome=terminate_group(g.proc,grace=0,empty_timeout=0.2,pin=fd)
+                except GroupNotProved as exc:outcome=exc
+        finally:signal.signal(signal.SIGCHLD,previous)
+        self.assertEqual(wire.sent,[],f'signals while SIGCHLD is ignored (precondition P0 cannot hold): {wire.sent}')
+        self.assertIsNone(own,'group_pin pinned while SIGCHLD is ignored')
+        self.assertIsInstance(outcome,GroupNotProved,f'the group is not addressable, yet {outcome!r}')
+        self.assertIn('SIGCHLD',str(outcome))
+        self.assertTrue(alive(g.leader) and alive(g.member),'a process of the group was signalled')
+
+    def sigchld_ignored_timeout(self,pin):
+        """execute's timeout cleanup while SIGCHLD is ignored (Codex's integration case, PK9-R-201)."""
+        wire=Wire(None)
+        class Seen(subprocess.Popen):
+            def __init__(self,*args,**kwargs):
+                super().__init__(*args,**kwargs);wire.proc=self
+        spawn,started=self.spawned(Seen);a,b,c=wire.patches();error=None
+        previous=signal.signal(signal.SIGCHLD,signal.SIG_IGN)
+        try:
+            with spawn,pin,a,b,c:
+                try:execute([sys.executable,'-c','import time;time.sleep(60)'],self.root,self.root/'out',self.root/'err',0.3,grace=0.3)
+                except BaseException as exc:error=exc
+        finally:signal.signal(signal.SIGCHLD,previous)
+        self.assertEqual(wire.sent,[],f'signals while SIGCHLD is ignored (precondition P0 cannot hold): {wire.sent}')
+        self.assertIsInstance(error,GroupNotProved,f'{error!r}')
+        self.assertIn('SIGCHLD',str(error))
+
+    def test_pk9_f2_r201_p1_execute_timeout_with_sigchld_ignored_sends_nothing(self):
+        self.sigchld_ignored_timeout(p1(self))
+
+    def test_pk9_f2_r201_p2_execute_timeout_with_sigchld_ignored_sends_nothing(self):
+        self.sigchld_ignored_timeout(p2())
+
+    def outside_reaper(self,grace,deny):
+        """P2 (forced) on a Group whose leader dies of the TERM (its member ignores it); an outside reaper -- os.waitpid
+        on the leader's pid, which Popen's reap lock does not stop: precondition P0 broken -- takes the leader during
+        P2's first /proc scan: after the TERM (grace > 0) or after the first KILL (grace 0, the member denied SIGKILL so
+        a second KILL is due). Nothing may go by number after that."""
+        g=self.group();pgid=g.proc.pid;real_listdir=os.listdir;reaped=[]
+        def listing(path):
+            if path=='/proc' and not reaped:
+                until_exited(pgid);reaped.append(os.waitpid(pgid,0)[0])
+            return real_listdir(path)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(p2())
+            if deny:
+                for cm in deny_member_kill(lambda:{pgid}):stack.enter_context(cm)
+            wire=Wire(g.proc)
+            for cm in wire.patches():stack.enter_context(cm)
+            stack.enter_context(patch.object(os,'listdir',listing))
+            try:outcome=terminate_group(g.proc,grace=grace,empty_timeout=0.5)
+            except GroupNotProved as exc:outcome=exc
+        self.assertEqual(reaped,[pgid],'premise: the outside reaper took the leader')
+        self.assertEqual([s for s in wire.by_number() if s[3]=='reaped'],[],
+                         f'signals by number after an outside reaper took the leader {pgid}: {wire.sent}')
+        self.assertIsInstance(outcome,GroupNotProved,f'P2 went on after the leader was reaped outside Popen: {outcome!r}')
+        self.assertIn('P0',str(outcome))
+
+    def test_pk9_f2_r201_p2_no_kill_by_number_after_an_outside_reap_following_the_term(self):
+        self.outside_reaper(0.5,deny=False)
+
+    def test_pk9_f2_r201_p2_no_second_kill_by_number_after_an_outside_reap(self):
+        self.outside_reaper(0,deny=True)
+
+    # A1-4 (PK9-R-204): a signal recorded during the cleanup is a note, whatever the in-flight exception.
+    def recorded_in_cleanup(self,pin,argv,deny=False):
+        """execute with a SIGHUP recorded in on_spawn (its next poll raises Terminated('SIGHUP')) and a SIGTERM recorded
+        inside the cleanup that follows (Codex's integration case). Returns (error, record, leader pid)."""
+        spawn,started=self.spawned();real=common.terminate_group;pidfile=self.root/'member.pid'
+        def cleanup(*args,**kwargs):
+            if deny:file_text(pidfile)
+            signal.raise_signal(signal.SIGTERM);return real(*args,**kwargs)
+        record=install_interrupt_handlers();error=None
+        try:
+            with contextlib.ExitStack() as stack:
+                for cm in (spawn,pin,patch.object(common,'terminate_group',cleanup),patch.object(common,'GROUP_EMPTY_TIMEOUT',0.5,create=True),
+                           *(deny_member_kill(lambda:{p.pid for p in started}) if deny else ())):
+                    stack.enter_context(cm)
+                try:execute(argv,self.root,self.root/'out',self.root/'err',30,grace=0.3,
+                            on_spawn=lambda:signal.raise_signal(signal.SIGHUP))
+                except BaseException as exc:error=exc
+        finally:restore_handlers(record)
+        return error,record,started[0].pid
+
+    def test_pk9_f2_r204_a_signal_recorded_in_the_cleanup_is_noted_on_an_in_flight_terminated(self):
+        for name,pin in (('P1',lambda:p1(self)),('P2',p2)):
+            with self.subTest(name):
+                error,record,_=self.recorded_in_cleanup(pin(),[sys.executable,'-c','import time;time.sleep(60)'])
+                self.assertEqual(record.received,[signal.SIGHUP,signal.SIGTERM],'premise: SIGHUP, then SIGTERM in the cleanup')
+                self.assertIsInstance(error,Terminated,f'the first signal is no longer the outcome: {error!r}')
+                self.assertEqual(str(error),'SIGHUP')
+                notes=getattr(error,'__notes__',[])
+                self.assertEqual(notes,['Terminated: SIGTERM'],
+                                 f'the SIGTERM recorded in the cleanup is lost, or the SIGHUP the exception names repeated: {notes}')
+
+    def test_pk9_f2_r204_a_cleanup_signal_and_an_unproved_group_are_both_noted(self):
+        error,record,pgid=self.recorded_in_cleanup(contextlib.nullcontext(),member_leader_argv(self.root),deny=True)
+        member=self.member()
+        self.assertTrue(alive(member),'premise: the member outlived every SIGKILL')
+        self.assertEqual(record.received,[signal.SIGHUP,signal.SIGTERM],'premise: SIGHUP, then SIGTERM in the cleanup')
+        self.assertIsInstance(error,Terminated,f'the first signal is no longer the outcome: {error!r}')
+        notes=getattr(error,'__notes__',[])
+        self.assertTrue(any(n.startswith('GroupNotProved') and str(pgid) in n for n in notes),f'no unproved group note: {notes}')
+        self.assertIn('Terminated: SIGTERM',notes,f'the SIGTERM recorded in the cleanup is lost: {notes}')
+
+    # PK9-R-202 and PK9-R-203 with real processes: P1 proves the group empty; under P2 and NO PIN they are the limits
+    # CR-069 names, never claimed as fixed.
+    def rejoin_group(self):
+        """A REJOIN leader. Returns (leader, the outside process's identity, the trigger's write end, its pid file)."""
+        r,w=os.pipe();self.addCleanup(os.close,w);pidfile=self.root/'outside.pid'
+        try:leader=self.leader([sys.executable,'-c',REJOIN,str(r),str(pidfile)],pass_fds=(r,))
+        finally:os.close(r)
+        pid=int(file_text(pidfile));st=stat_fields(pid)
+        self.assertIsNotNone(st,f'the outside process {pid} ended before it was recorded')
+        outside=(pid,st[2]);self.addCleanup(end_if_alive,outside)
+        self.assertEqual(st[1],pid,'premise: the outside process left the group for its own')
+        return leader,outside,w,pidfile
+
+    def test_pk9_f2_r202_p1_a_fork_exit_chain_in_the_cleanup_leaves_no_live_member(self):
+        pin=p1(self);pidfile=self.root/'member.pid'
+        leader=self.leader([sys.executable,'-c',f'import subprocess,sys,time\nsubprocess.Popen([sys.executable,"-c",'
+                            f'{CHAIN_MEMBER!r},{str(pidfile)!r}])\ntime.sleep(60)\n'])
+        pgid=leader.pid;member=int(file_text(pidfile))
+        # Whatever the outcome, the chain never outlives the test: SIGKILL to the original group through a pidfd of
+        # its leader, opened while the leader is our unreaped child.
+        fd=os.pidfd_open(pgid);self.addCleanup(os.close,fd)
+        def stop_chain():
+            end=time.monotonic()+10
+            while time.monotonic()<end:
+                try:signal.pidfd_send_signal(fd,signal.SIGKILL,None,GROUP_FLAG)
+                except ProcessLookupError:return
+                time.sleep(.02)
+        self.addCleanup(stop_chain)
+        self.assertEqual(stat_fields(member)[1],pgid,'premise: the member is in the group')
+        with pin:outcome=terminate_group(leader,grace=0.3)
+        chain=Path(str(pidfile)+'.pids').read_text().split()
+        self.assertTrue(chain,'premise: the member forked no same-group child during the cleanup')
+        self.assertEqual(live_in_group(pgid),[],f'a live process in group {pgid} after P1 returned ({len(chain)} forks)')
+        self.assertEqual(outcome,PROVED,f'P1 does not say it proved the group empty: {outcome!r}')
+
+    def test_pk9_f2_r203_p1_a_rejoin_before_the_leader_reap_leaves_no_live_member(self):
+        pin=p1(self);leader,outside,trigger,pidfile=self.rejoin_group();pgid=leader.pid;real_wait=leader.wait;seen=[]
+        def wait(timeout=None):
+            # P1 reaps the leader after its group SIGKILL; right before, the leader is a zombie, so its group can still
+            # be joined: the outside process rejoins it now.
+            if not seen:
+                until_exited(pgid);os.write(trigger,b'j')
+                seen.append((int(file_text(Path(str(pidfile)+'.joined'))),stat_fields(outside[0])))
+            return real_wait(timeout=timeout)
+        leader.wait=wait
+        try:
+            with pin:outcome=terminate_group(leader,grace=0)
+        finally:del leader.wait
+        self.assertTrue(seen and seen[0][0]==pgid and seen[0][1][1]==pgid,
+                        f'premise: the outside process rejoined group {pgid} before the leader reap: {seen}')
+        self.assertEqual(live_in_group(pgid),[],f'a live process in group {pgid} after P1 returned')
+        self.assertFalse(alive(outside),f'the process {outside[0]} that rejoined group {pgid} is alive after P1 returned')
+        self.assertEqual(outcome,PROVED,f'P1 does not say it proved the group empty: {outcome!r}')
+
+    def test_pk9_f2_r202_limit_a_member_handoff_racing_the_no_pin_scan_is_documented(self):
+        # PK9-R-202, a limit of the kill-and-scan paths (not fixed): a member forks a same-group child and exits while
+        # the /proc scan runs, so the scan may see no member although one lives. NO PIN never claims the proof here.
+        r,w=os.pipe();self.addCleanup(os.close,w);pidfile=self.root/'m.pid'
+        try:leader=self.leader([sys.executable,'-c',HANDOFF,str(r),str(pidfile)],pass_fds=(r,))
+        finally:os.close(r)
+        pgid=leader.pid;m=int(file_text(pidfile));st=stat_fields(m)
+        self.assertIsNotNone(st,f'the member {m} ended before it was recorded');self.addCleanup(end_if_alive,(m,st[2]))
+        leader.wait(timeout=20)  # NO PIN: the leader was reaped before the call; m keeps the group
+        real_listdir=os.listdir;handed=[]
+        def listing(path):
+            names=real_listdir(path)
+            if path=='/proc' and not handed:
+                # The listing is in hand; before any stat read m hands the group to n and exits.
+                os.write(w,b'f');n=int(file_text(Path(str(pidfile)+'.n')));nst=stat_fields(n)
+                self.addCleanup(end_if_alive,(n,nst[2]));handed.append((n,nst[1]))
+                end=time.monotonic()+10
+                while stat_fields(m) is not None and time.monotonic()<end:time.sleep(.01)
+            return names
+        wire=Wire(leader);a,b,c=wire.patches()
+        with a,b,c,patch.object(os,'listdir',listing):
+            try:outcome=terminate_group(leader,grace=0,empty_timeout=0.2)
+            except GroupNotProved as exc:outcome=exc
+        self.assertEqual(handed[:1] and handed[0][1],pgid,f'premise: m handed group {pgid} to a child during the scan: {handed}')
+        self.assertEqual(wire.sent,[],'NO PIN sends nothing, signal 0 included')
+        self.assertNotEqual(outcome,PROVED,'NO PIN claimed the proof')
+        self.assertTrue(outcome==NO_MEMBER_SEEN or isinstance(outcome,GroupNotProved),
+                        f'NO PIN does not say it only scanned: {outcome!r}')
+        self.assertIn('PK9-R-202',CR_069.read_text(encoding='utf-8'),'CR-069 does not name the limit PK9-R-202')
+
+    def test_pk9_f2_r203_limit_a_rejoin_before_the_p2_reap_is_documented(self):
+        # PK9-R-203, a limit of P2 (not fixed): after P2's last scan, before its reap of the zombie leader, a same-session
+        # process that had left the group rejoins it. P2 never claims the proof here.
+        leader,outside,trigger,pidfile=self.rejoin_group();pgid=leader.pid;real_waitpid=os.waitpid;seen=[]
+        def waitpid(pid,options):
+            if pid==pgid and not seen:
+                until_exited(pgid);os.write(trigger,b'j');seen.append(int(file_text(Path(str(pidfile)+'.joined'))))
+            return real_waitpid(pid,options)
+        with p2(),patch.object(os,'waitpid',waitpid):
+            try:outcome=terminate_group(leader,grace=0,empty_timeout=0.5)
+            except GroupNotProved as exc:outcome=exc
+        self.assertEqual(seen,[pgid],'premise: the outside process rejoined the group before P2 reaped the leader')
+        self.assertNotEqual(outcome,PROVED,'P2 claimed the proof')
+        self.assertTrue(outcome==KILLED_NO_MEMBER_SEEN or isinstance(outcome,GroupNotProved),
+                        f'P2 does not say it only killed and scanned: {outcome!r}')
+        self.assertIn('PK9-R-203',CR_069.read_text(encoding='utf-8'),'CR-069 does not name the limit PK9-R-203')
+
 class ParentSessionVariables(unittest.TestCase):
     def test_pk9_low16_s1b_3_child_env_drops_the_parent_session_notes_and_cwd_variables(self):
         # LOW16-S1B-3: two more variables a parent Claude Code session gives its children (T11 S1-b launch plan).
