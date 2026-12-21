@@ -588,24 +588,24 @@ class AdapterLiveS2d0(Harness):
         path.mkdir()
         self.addCleanup(shutil.rmtree,path)
         return path
-    def xdg_cache_that_fits(self)->Path:
-        """The xdg-cache sub-case's XDG_CACHE_HOME. When the fixture root is long enough that the companion socket
-        would pass 107 bytes, use a short unique directory instead, and keep every assertion that the scenario runs
-        under that cache (S2D0-R-203)."""
-        candidate=self.root/'xdg-cache'
-        if len(os.fsencode(self.companion_socket(candidate)))<=SOCKET_PATH_MAX:
+    def cache_root_that_fits(self,candidate:Path,suffix:str='')->Path:
+        """Fall back to a short unique XDG_CACHE_HOME or HOME. Count the default .cache suffix
+        against the same 107-byte socket limit (S2D0-R-203, S2D0F-L1)."""
+        if len(os.fsencode(self.companion_socket(candidate/suffix)))<=SOCKET_PATH_MAX:
             return candidate
         path=Path('/tmp')/('s2d0f-'+os.urandom(4).hex())
         path.mkdir()
         self.addCleanup(shutil.rmtree,path)
-        self.assertLessEqual(len(os.fsencode(self.companion_socket(path))),SOCKET_PATH_MAX,path)
+        self.assertLessEqual(len(os.fsencode(self.companion_socket(path/suffix))),SOCKET_PATH_MAX,path)
         return path
     def test_017_02_s2d0_the_scenarios_tmpdir_is_short_and_check_owned_whatever_the_evidence_directory(self):
         self.long_evidence()
         # S2D0F-L1: exercise a long fixture root even on a machine with a short temporary directory.
-        for home,cache in ((self.root,None),(self.root,self.xdg_cache_that_fits()),(self.root/('h'*48),None)):
+        xdg=self.cache_root_that_fits(self.root/'xdg-cache')
+        for home,cache in ((self.root,None),(self.root,xdg),(self.root/('h'*48),None)):
             with self.subTest(xdg=cache is not None,long_home=home!=self.root):
                 self.fresh()
+                if cache is None:home=self.cache_root_that_fits(home,'.cache')
                 env={'XDG_CACHE_HOME':str(cache)} if cache else {'HOME':str(home)}
                 base=cache or home/'.cache'
                 self.assertLessEqual(len(os.fsencode(self.companion_socket(base))),SOCKET_PATH_MAX,
@@ -831,7 +831,7 @@ if agent=='claude':
         open(os.path.join(hold,'ready'),'w').close()
         while True:time.sleep(.05)
     while not os.path.exists(os.path.join(hold,'ready')):time.sleep(.005)
-    if os.environ['FAKE_ORPHAN_MODE'] not in ('normal','between'):
+    if os.environ['FAKE_ORPHAN_MODE'] not in ('normal','between','normal-deadline'):
         while True:time.sleep(.05)
 """
 
@@ -878,8 +878,10 @@ try:
             (hold/'lock.json').write_text(json.dumps({'group_exists':group_exists(member['pgid'])}))
         os._exit(0)
     owned.append(stat(watcher))
+    # I2: even a full drain budget spent before TERM must not shorten the handler's own 1.4 s.
+    if mode=='late':time.sleep(1.6)
     began=time.monotonic()
-    if mode not in ('normal','between'):send(owner,signal.SIGTERM)
+    if mode not in ('normal','between','normal-deadline'):send(owner,signal.SIGTERM)
     died=None;watchdog=False
     while p.poll() is None:
         now=time.monotonic();state=stat(member['pid'])
@@ -896,7 +898,7 @@ try:
                     except ChildProcessError:pass
         if state and state['state']=='Z':
             if died is None:died=now
-            if mode!='deadline' and now-died>=.3 and not reaped:
+            if mode not in ('deadline','normal-deadline') and now-died>=.3 and not reaped:
                 os.waitpid(member['pid'],0);reaped=True
         if now-began>5:
             watchdog=True;send(owner,signal.SIGKILL);p.wait(timeout=2);break
@@ -1203,7 +1205,10 @@ fi''')
         self.assertEqual(result.returncode,0,result.stderr)
         return json.loads(result.stdout)
     def test_053_05_low11_fix1_i2_lock_waits_for_delayed_zombie_reap(self):
-        r=self.orphan_run('delay')
+        self.assert_delayed_reap(self.orphan_run('delay'))
+    def test_053_05_low11_r300_i2_bound_starts_at_the_interrupt(self):
+        self.assert_delayed_reap(self.orphan_run('late'))
+    def assert_delayed_reap(self,r):
         self.assertFalse(r['lock']['group_exists'],'I2: lock released while the scenario group still existed')
         self.assertTrue(r['zombie_observed'],'the subreaper must observe the unreaped member')
         self.assertTrue(r['reaped_before_exit'],'M2 prime: drain waits for the delayed reap')
@@ -1229,6 +1234,17 @@ fi''')
         self.assertEqual(row['status'],'FAIL','M5: leaving a group cannot pass')
         self.assertIn(f"leftover scenario group {r['member']['pgid']}",row['detail'],'M5: failure names the group')
         self.assertEqual(r['rc'],1,'M5: scenario failure uses the existing nonzero result path')
+
+    def test_053_05_low11_r403_m5_unreaped_group_keeps_the_directory_and_fails(self):
+        r=self.orphan_run('normal-deadline')
+        self.assertFalse(r['watchdog'],'M5: the drain must have a deadline')
+        self.assertTrue(r['zombie_observed'] and r['remaining'],'M5: withhold the reap until exit')
+        self.assertTrue(r['lock']['group_exists'],'M5: the group still exists at lock release')
+        self.assertTrue(r['tmpdir_kept'],'M5: keep the directory for an undrained group')
+        self.assertEqual(r['rc'],1,'M5: deadline must fail the check')
+        self.assertTrue(re.search(rf"scenario group {r['member']['pgid']} not empty at exit: .*\b{r['member']['pid']}\b",
+                                  r['stderr']),'M5: name the unreaped member at the deadline')
+        self.assertEqual(len(self.all_calls()),1,'M5: do not start another scenario')
 
     def test_053_05_low11_r302_interrupt_between_scenarios_reports_no_running_group(self):
         r=self.orphan_run('between')
