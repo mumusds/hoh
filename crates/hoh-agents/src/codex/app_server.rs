@@ -3101,6 +3101,41 @@ mod toolstream_c2a {
         drove_lines(Some(thread), &lines).expect("a turn")
     }
 
+    /// PK4A-R-150: a late notification can repeat the same counters, but cannot
+    /// establish growth for this turn or the next turn's subtractable baseline.
+    #[test]
+    fn pk4c_unattributed_growth_after_the_first_turn_sample_is_unknown() {
+        let thread = "thread-window";
+        let own = token_line(thread, "turn-2", 510_000);
+        let known = json!({"total":{"totalTokens":10_000}, "native":block(thread, Some(510_000))});
+        let unknown = json!({"native":with_total(block(thread, None), 510_000)});
+        assert_eq!(
+            resumed_at_500000(thread, &[], std::slice::from_ref(&own)),
+            Some(known.clone())
+        );
+        let mut wrong = Vec::new();
+        for total in [500_000, 510_000, 530_000] {
+            for scoped in [true, false] {
+                let mut late = token_line(thread, "turn-1", total);
+                if !scoped {
+                    late["params"]
+                        .as_object_mut()
+                        .expect("params")
+                        .remove("turnId");
+                }
+                let pair = [own.clone(), late];
+                for split in 0..=pair.len() {
+                    let got = resumed_at_500000(thread, &pair[..split], &pair[split..]);
+                    let want = if total == 510_000 { &known } else { &unknown };
+                    if got.as_ref() != Some(want) {
+                        wrong.push((total, scoped, split, got));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "unattributed usage: {wrong:?}");
+    }
+
     /// PK4A-R-100, M1T04R-01, BNTK-R-400. A usage notification counts for this thread and this turn only, and so does
     /// the diagnostic `codex_thread_total`. After this turn's rewrite to the window, 258400, turn-1's 500000 sent again,
     /// or a notification of the thread at 500000 without a turnId, is not this turn's last total: neither after the
