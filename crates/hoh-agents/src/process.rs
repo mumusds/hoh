@@ -1867,6 +1867,55 @@ mod tests {
         }
     }
 
+    /// PK4A-R-101: only this transport's end can suppress the EOF gap.
+    #[tokio::test]
+    async fn test_011_05_pk4c_turn_ends_only_in_its_own_protocol() {
+        use crate::public_stream::Mode::*;
+        let protocols = [
+            (
+                Claude,
+                r#"{"type":"system","subtype":"init"}"#,
+                r#"{"type":"result"}"#,
+            ),
+            (
+                CodexExec,
+                r#"{"type":"turn.started"}"#,
+                r#"{"type":"turn.completed"}"#,
+            ),
+            (
+                CodexAppServer,
+                r#"{"method":"turn/started"}"#,
+                r#"{"method":"turn/completed"}"#,
+            ),
+            (
+                Pi,
+                r#"{"type":"agent_start"}"#,
+                r#"{"type":"agent_settled"}"#,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (mode, start, _) in protocols {
+            for (source, _, end) in protocols {
+                let (publisher, receiver) = crate::public_stream::channel(
+                    mode,
+                    &crate::compat::admission::testing::admitted(mode.transport()),
+                );
+                let bytes = format!("{start}\n{end}\n");
+                let (events, parts) =
+                    read_stdout_for_test(bytes.as_bytes(), publisher, Some(receiver)).await;
+                assert_eq!(events.len(), 2);
+                let gaps = parts
+                    .iter()
+                    .filter(|p| p.activity.as_deref() == Some("native_stream_unfinished"))
+                    .count();
+                if gaps != usize::from(mode != source) {
+                    wrong.push((mode, end, gaps));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "unexpected EOF gap counts: {wrong:?}");
+    }
+
     #[tokio::test]
     async fn test_011_05_low10_t09r107_claude_current_turn_gap() {
         low10_current_turn_gap(
@@ -2645,6 +2694,78 @@ mod tests {
         )
     }
 
+    /// TS4-H3: the public queue is full while a non-candidate is being published. Its driver
+    /// still needs the frame, even when the driver queue itself has no room at abandonment.
+    #[tokio::test]
+    async fn test_011_05_pk4c_abandon_during_publish_delivers_pending_frame() {
+        use tokio::io::AsyncWriteExt as _;
+        let mode = crate::public_stream::Mode::CodexAppServer;
+        let (publisher, _receiver) = crate::public_stream::channel(
+            mode,
+            &crate::compat::admission::testing::admitted(mode.transport()),
+        );
+        let pressure = publisher.backpressure();
+        crate::public_stream::try_publish(
+            &publisher,
+            (0..64)
+                .map(|i| crate::public_stream::gap(mode, 1000 + i, "filler"))
+                .collect(),
+        );
+        let line = r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m","text":"first\n"}}}"#;
+        let (mut write, read) = tokio::io::duplex(4096);
+        write
+            .write_all(format!("{line}\n{{}}\n").as_bytes())
+            .await
+            .expect("frames");
+        let (events, mut rx) = mpsc::channel(1);
+        events
+            .send((
+                Event::Frame(Frame::Line(Vec::new())),
+                None,
+                Routing::default(),
+            ))
+            .await
+            .expect("fill driver queue");
+        let (stop, abandon) = watch::channel(false);
+        let reader = read_stdout(duplex_reader(read), events, abandon, Some(publisher), None);
+        tokio::pin!(reader);
+        // FrameReader yields after a read. Poll up to the actual blocked send.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        tokio::select! {
+            biased;
+            _ = &mut reader => panic!("reader ended before abandon"),
+            () = tokio::time::sleep_until(deadline) => panic!("publish never blocked"),
+            () = async {
+                while !pressure.snapshot().1 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        assert!(pressure.snapshot().1, "publish blocked on the public queue");
+        stop.send_replace(true);
+        tokio::select! {
+            biased;
+            _ = &mut reader => panic!("abandon skipped the pending frame's driver send"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(!pressure.snapshot().1, "public send was cancelled");
+        assert!(rx.recv().await.is_some());
+        let report = tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .expect("reader ends");
+        assert!(!report.eof);
+        let Ok((Event::Frame(Frame::Line(bytes)), _, route)) = rx.try_recv() else {
+            panic!("missing pending frame");
+        };
+        assert_eq!(bytes, line.as_bytes());
+        assert_eq!(route.seq, Some(0));
+        assert!(route.ask.is_none());
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)),
+            "no frame after abandon"
+        );
+    }
+
     #[tokio::test]
     async fn test_011_05_batch_dropped_by_a_latched_abandon_is_counted_lost()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2684,7 +2805,16 @@ mod tests {
         assert_eq!(first.part.text, "first\n");
         stop.send_replace(true);
         assert!(rx.recv().await.is_some(), "the consumer catches up");
+        // Make room for the second frame, whose publish met the latched abandon.
+        assert!(matches!(
+            rx.recv().await,
+            Some((Event::Frame(_), _, Routing { seq: Some(0), .. }))
+        ));
         let report = tokio::time::timeout(Duration::from_secs(5), task).await??;
+        assert!(matches!(
+            rx.recv().await,
+            Some((Event::Frame(_), _, Routing { seq: Some(1), .. }))
+        ));
         drop((write, stop, rx));
         assert!(!report.eof);
         let mut queued = Vec::new();
