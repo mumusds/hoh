@@ -957,8 +957,15 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
      字节的 sha256、每个捕获的 sha256。
   5. `derive.bound_replay(evidence, name)` 是唯一的读取处，取任何事实之前把绑定重新核对一遍（C16）：`m4/<name>/` 里没有拒绝标记；链条上每个文件
      仍是只有一个名字的普通文件；记录属于本次执行，报告的摘要对解析的那些字节本身计算；`m4/builds.json` 现在写的摘要等于记录里的，也等于此刻
-     从那个路径上的二进制重新算出的；捕获恰是两半的全部封存文件、就是报告自己的 `sources`，每个的摘要重新计算；报告发布的每一行与封存的
-     `proxy.jsonl`、`driver.jsonl` 逐字节相同（C5），`capture` 按第 4 步的同一规则核对。`tui_path.read_run(evidence, name)` 只由它建模型。
+     从那个路径上的二进制重新算出的（`derive.measured_now`）。那个路径上什么都没有、`lstat` 只得到 ENOENT 时，只有一种情形成立
+     （DC-S5B4-BIN 选项 A）：`cargo-tests.sh` 的 EXIT 顺序是 `teardown --group release`、`verdict --final`、`derive`、`collect`，
+     发布根连同其中的二进制在 `derive` 之前已被移除；所以须有本次执行的 `m4/release-root.json`，这个路径在字面上位于这个根之内
+     （两者都是绝对路径、都不含 `..`），并且本次执行的 `m4/teardown/record.json` 的 `steps.roots` 恰好列出这个根一次、结果为 `removed`；
+     这两个记录也是只有一个名字的普通文件。其余情形都不绑定，各有闭合的原因：那里有文件但摘要不同、是链接或不是普通文件；不在本次执行的发布根之内；
+     没有拆除记录或发布根记录，或它们属于别的执行；根的结果是 `refused`、`not_proven`、`error`、`absent` 或没有列出、列出不止一次；ENOENT
+     以外的 errno。二进制的身份仍是它的摘要，`m4/builds.json` 的摘要仍须等于记录里的。捕获恰是两半的全部封存文件、就是报告自己的 `sources`，
+     每个的摘要重新计算；报告发布的每一行与封存的 `proxy.jsonl`、`driver.jsonl` 逐字节相同（C5），`capture` 按第 4 步的同一规则核对。
+     `tui_path.read_run(evidence, name)` 只由它建模型。
   没有绑定、属于先前的执行、别的构建写的、或绑定之后改过一个字节的报告都是 OBSERVATION_INVALID（C12）。不成立的运行也绑定，但记录只有
   闭合的原因（`executable`、`replay_time`、`replay_exit`、`refusal`、`copy`、`proxy`、`driver`）与计数，不复制任何封存文件（C11）；报告
   只在它是这一次启动了的重放写下的、只含诊断的 INVALID 报告时留下。`executable` 也包括二进制或 `m4/builds.json` 是链接；`replay_exit` 也包括二进制没有启动（不是
