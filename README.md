@@ -8,9 +8,9 @@
 
 | 项 | 状态 |
 |---|---|
-| 基线 | HOH-BASELINE-1.1 revision 43（已批准的 CR 见 `contracts/baseline-lock.json` 与 [docs/cr/](docs/cr/)） |
-| 任务 | 73 个任务中 53 个已验收（`python3 tools/taskboard.py list`） |
-| 已验收 | M0–M3 全部任务；v0.1 中间版本（V01-T01、V01-T02，INTERIM_RELEASED）；M4 中 4 项：M4-T01、M4-T02、M4-T03、M4-T09 |
+| 基线 | HOH-BASELINE-1.1 revision 47（已批准的 CR 见 `contracts/baseline-lock.json` 与 [docs/cr/](docs/cr/)） |
+| 任务 | 73 个任务中 54 个已验收（`python3 tools/taskboard.py list`） |
+| 已验收 | M0–M3 全部任务；v0.1 中间版本（V01-T01、V01-T02，INTERIM_RELEASED）；M4 中 5 项：M4-T01、M4-T02、M4-T03、M4-T05、M4-T09 |
 | 进行中 | M4 其余任务：部分切片已合入 main，但任务尚未验收 |
 | 下一步 | M4 主线，最后由 M4-T04（同一冻结候选上的独立 QA 与审查）验收里程碑；然后 M5–M7 |
 | 产品验收 | v1 未完成；只有 `release_gate.py --profile v1` 通过才算完成 |
