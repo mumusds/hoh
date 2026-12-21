@@ -602,13 +602,17 @@ class AdapterLiveS2d0(Harness):
         return path
     def test_017_02_s2d0_the_scenarios_tmpdir_is_short_and_check_owned_whatever_the_evidence_directory(self):
         self.long_evidence()
-        for cache in (None,self.xdg_cache_that_fits()):
-            with self.subTest(xdg_cache=cache):
+        # S2D0F-L1: exercise a long fixture root even on a machine with a short temporary directory.
+        for home,cache in ((self.root,None),(self.root,self.xdg_cache_that_fits()),(self.root/('h'*48),None)):
+            with self.subTest(xdg=cache is not None,long_home=home!=self.root):
                 self.fresh()
-                env={'XDG_CACHE_HOME':str(cache)} if cache else {}
+                env={'XDG_CACHE_HOME':str(cache)} if cache else {'HOME':str(home)}
+                base=cache or home/'.cache'
+                self.assertLessEqual(len(os.fsencode(self.companion_socket(base))),SOCKET_PATH_MAX,
+                                     'the fixture must reach the scenario before checking its TMPDIR')
                 p,_,_=self.run_script(env=env,verdicts=QA_BLOCKED)
                 self.assertEqual(p.returncode,3,p.stderr)
-                base=(cache or self.root/'.cache')/'hoh-live'
+                base=base/'hoh-live'
                 calls=self.all_calls();self.assertEqual(len(calls),8)
                 tmpdirs={c['facts']['tmpdir'] for c in calls};self.assertEqual(len(tmpdirs),1,tmpdirs)
                 tmpdir=Path(tmpdirs.pop())
@@ -827,7 +831,7 @@ if agent=='claude':
         open(os.path.join(hold,'ready'),'w').close()
         while True:time.sleep(.05)
     while not os.path.exists(os.path.join(hold,'ready')):time.sleep(.005)
-    if os.environ['FAKE_ORPHAN_MODE']!='normal':
+    if os.environ['FAKE_ORPHAN_MODE'] not in ('normal','between'):
         while True:time.sleep(.05)
 """
 
@@ -875,10 +879,13 @@ try:
         os._exit(0)
     owned.append(stat(watcher))
     began=time.monotonic()
-    if mode!='normal':send(owner,signal.SIGTERM)
+    if mode not in ('normal','between'):send(owner,signal.SIGTERM)
     died=None;watchdog=False
     while p.poll() is None:
         now=time.monotonic();state=stat(member['pid'])
+        if mode=='between' and (hold/'between').exists() and not (hold/'sent').exists():
+            send(owner,signal.SIGTERM)
+            (hold/'sent').touch()
         # Only the nominated member has a delayed reap. Reap other adopted children normally, or a TERM-killed
         # stand-in cargo would create a second, unintended held zombie in the same group.
         for r in owned:
@@ -1172,6 +1179,23 @@ class AdapterLiveInterrupted(Harness):
         with (self.root/'cargo.py').open('a') as f:f.write(ORPHAN_CARGO)
         hold=self.root/'orphan';hold.mkdir()
         env=self.script_env(verdicts=QA_BLOCKED)|{'FAKE_ORPHAN_DIR':str(hold),'FAKE_ORPHAN_MODE':mode}
+        if mode=='between':
+            # Block the next scenario's mkdir until the subreaper has signalled the driver. Bash runs
+            # its trap when the foreground command returns, before the next scenario has a pid.
+            self.script('mkdir',f'''set -e
+{shlex.quote(str(self.tools/'mkdir'))} "$@"
+if [ "$2" = "$HOH_EVIDENCE_DIR/codex" ]; then
+    python3 - <<'PY'
+import os,time
+from pathlib import Path
+hold=Path(os.environ['FAKE_ORPHAN_DIR'])
+(hold/'between').touch()
+until=time.monotonic()+3
+while not (hold/'sent').exists():
+    assert time.monotonic()<until,'missing inter-scenario signal'
+    time.sleep(.005)
+PY
+fi''')
         helper=self.root/'subreaper.py';helper.write_text(SUBREAPER_RUN)
         result=subprocess.run([sys.executable,str(helper),str(self.root/'scripts/product/adapter-live.sh'),str(hold),
                                str(self.root/'snaps/.locks'/f'{SNAPSHOT_ID}.lock'),mode],
@@ -1205,6 +1229,15 @@ class AdapterLiveInterrupted(Harness):
         self.assertEqual(row['status'],'FAIL','M5: leaving a group cannot pass')
         self.assertIn(f"leftover scenario group {r['member']['pgid']}",row['detail'],'M5: failure names the group')
         self.assertEqual(r['rc'],1,'M5: scenario failure uses the existing nonzero result path')
+
+    def test_053_05_low11_r302_interrupt_between_scenarios_reports_no_running_group(self):
+        r=self.orphan_run('between')
+        self.assertTrue(r['reaped_before_exit'],'M5: the first group must drain')
+        self.assertFalse(r['remaining'])
+        self.assertEqual(len(self.all_calls()),1,'only the first scenario ran')
+        self.assertEqual(r['rc'],143,'I6: TERM status')
+        self.assertTrue(r['tmpdir_kept'])
+        self.assertTrue('(pgid=none; no running scenario)' in r['stderr'],'M5: stale ending after the drain')
 
 class AdapterLiveResultsFile(Harness):
     """S2C-R-107: post appends its rows after the bytes test-results.jsonl already has (S2D-R-306); when those bytes do
