@@ -27,7 +27,7 @@ REPORT_ROLES={'qa','reviewer'}
 # (ANTHROPIC_*, CLAUDE_CODE_USE_BEDROCK, CLAUDE_CODE_EXPERIMENTAL_*, ...) are kept.
 PARENT_SESSION_VARS=frozenset({'AI_AGENT','CLAUDECODE','CLAUDE_PID','CLAUDE_EFFORT','CLAUDE_CODE_SESSION_ID','CLAUDE_CODE_CHILD_SESSION',
     'CLAUDE_CODE_MESSAGING_SOCKET','CLAUDE_CODE_MESSAGING_TOKEN','CLAUDE_CODE_SESSION_ATTENDED','CLAUDE_CODE_ENTRYPOINT',
-    'CLAUDE_CODE_EXECPATH','CODEX_SANDBOX','CODEX_SANDBOX_NETWORK_DISABLED'})
+    'CLAUDE_CODE_EXECPATH','CLAUDE_CODE_CHILD_NOTES_DIR','CLAUDE_CODE_HIDE_CWD','CODEX_SANDBOX','CODEX_SANDBOX_NETWORK_DISABLED'})
 
 # What tools/run_check.py sets for the check it runs (tests/bundle/test_tools.py keeps the two equal). Only the check's
 # own processes see them: the bridge records the session there, but the agent it starts and the bundle self-test run
