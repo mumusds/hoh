@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -3708,6 +3708,28 @@ fn skip_trivia_or_literal(src: &str, index: usize) -> Option<usize> {
     if index >= bytes.len() {
         return None;
     }
+    // R-750. rustc strips a first-line `#!` that is not `#![`. Leaving the line for the
+    // string lexer lets `#!/ "` swallow the rest of the file, including `cfg!`.
+    if index == 0
+        && bytes.first() == Some(&b'#')
+        && bytes.get(1) == Some(&b'!')
+        && bytes.get(2) != Some(&b'[')
+    {
+        let mut next = 0;
+        while next < bytes.len() && bytes[next] != b'\n' {
+            next += 1;
+        }
+        if next < bytes.len() && bytes[next] == b'\n' {
+            next += 1;
+        }
+        return Some(next);
+    }
+    if bytes[index] == b'#'
+        && bytes.get(index + 1) == Some(&b'!')
+        && bytes.get(index + 2) != Some(&b'[')
+    {
+        return Some(index + 2);
+    }
     if bytes[index].is_ascii_whitespace() {
         return Some(index + 1);
     }
@@ -4226,10 +4248,10 @@ fn write_scalars(
                     cases += 1;
                 }
             }
-            let fb = fallback(&cluster).len();
+            let fb = fallback(&cluster);
             writeln!(
                 out,
-                "scalar {point:06X} cells={cells:?} columns={columns} el={el:?} drawn={drawn} cases={cases} fb={fb}"
+                "scalar {point:06X} cells={cells:?} columns={columns} el={el:?} drawn={drawn} cases={cases} fb={fb:?}"
             )
             .map_err(|_| "write")?;
             count += 1;
@@ -5461,7 +5483,7 @@ fn c1_hits(file: &str, src: &str) -> Vec<String> {
         .collect()
 }
 
-fn c1_pub_items(file: &str, src: &str) -> BTreeSet<String> {
+fn c1_pub_items(file: &str, src: &str) -> Result<BTreeSet<String>, String> {
     let (mut tokens, _) = c1_scan(src);
     c1_assign_depth(&mut tokens);
     c1_public_items(file, &tokens)
@@ -5469,17 +5491,168 @@ fn c1_pub_items(file: &str, src: &str) -> BTreeSet<String> {
 
 /// Amendment 12 R-752. RED: the open-world census, which never fails an unmodelled `pub`.
 fn c2_closed_pub(file: &str, src: &str) -> Result<BTreeSet<String>, String> {
-    Ok(c1_pub_items(file, src))
+    c1_pub_items(file, src)
 }
 
-/// Amendment 12 E1. RED: no compiler comparison, so a plant is reported as not compared.
+fn e1_lock() -> std::sync::MutexGuard<'static, ()> {
+    static GATE: Mutex<()> = Mutex::new(());
+    GATE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn e1_clip(text: &str) -> String {
+    text.chars().take(160).collect()
+}
+
+fn e1_first_diff(dev: &[u8], rel: &[u8]) -> String {
+    let dev_s = String::from_utf8_lossy(dev);
+    let rel_s = String::from_utf8_lossy(rel);
+    let mut dev_lines = dev_s.lines();
+    let mut rel_lines = rel_s.lines();
+    let mut line = 1usize;
+    loop {
+        match (dev_lines.next(), rel_lines.next()) {
+            (None, None) => {
+                return format!(
+                    "dev_bytes={} rel_bytes={} text_equal_bytes_differ",
+                    dev.len(),
+                    rel.len()
+                );
+            }
+            (left, right) if left == right => line += 1,
+            (left, right) => {
+                return format!(
+                    "line={line} dev_bytes={} rel_bytes={} dev={:?} rel={:?}",
+                    dev.len(),
+                    rel.len(),
+                    e1_clip(left.unwrap_or("")),
+                    e1_clip(right.unwrap_or(""))
+                );
+            }
+        }
+    }
+}
+
+/// `cargo rustc -p hoh-width --lib --profile {dev|release} -- -Zunpretty=expanded`,
+/// with the same nightly mechanism as `ui_glyph_inventory::cargo_rustc`: `RUSTC` is the
+/// sibling of `CARGO`, and `RUSTC_BOOTSTRAP` names only `hoh_width`.
+fn e1_expand(
+    manifest_dir: &Path,
+    target_dir: &Path,
+    profile: &str,
+    locked: bool,
+) -> Result<(bool, Vec<u8>, String), String> {
+    let cargo = std::env::var_os("CARGO").ok_or("E1 harness: CARGO is not set")?;
+    let cargo = PathBuf::from(cargo);
+    let rustc = cargo.with_file_name("rustc");
+    let manifest = manifest_dir.join("Cargo.toml");
+    let mut cmd = Command::new(&cargo);
+    cmd.current_dir(manifest_dir)
+        .args(["rustc", "--quiet", "--offline", "--manifest-path"])
+        .arg(&manifest)
+        .args([
+            "-p",
+            "hoh-width",
+            "--lib",
+            "--profile",
+            profile,
+            "--target-dir",
+        ])
+        .arg(target_dir)
+        .args(["--config", "build.rustc-wrapper=\"\""])
+        .args(["--config", "build.rustc-workspace-wrapper=\"\""]);
+    if locked {
+        cmd.arg("--locked");
+    }
+    cmd.arg("--")
+        .arg("--cap-lints=allow")
+        .arg("-Zunpretty=expanded")
+        .env("RUSTC", &rustc)
+        .env("RUSTC_BOOTSTRAP", "hoh_width")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("CARGO_BUILD_RUSTFLAGS")
+        .stdin(Stdio::null());
+    let output = cmd
+        .output()
+        .map_err(|err| format!("E1 harness: cargo spawn: {err}"))?;
+    let stderr = scrub(&output.stderr);
+    let lines: Vec<&str> = stderr.lines().collect();
+    let start = lines.len().saturating_sub(12);
+    Ok((
+        output.status.success(),
+        output.stdout,
+        lines[start..].join("\n"),
+    ))
+}
+
+fn e1_compare(
+    plant: &str,
+    dev: (bool, Vec<u8>, String),
+    rel: (bool, Vec<u8>, String),
+) -> Result<(), String> {
+    let (dev_ok, dev_out, dev_err) = dev;
+    let (rel_ok, rel_out, rel_err) = rel;
+    if dev_ok && rel_ok && dev_out == rel_out {
+        return Ok(());
+    }
+    if dev_out != rel_out || dev_ok != rel_ok {
+        return Err(format!(
+            "rule=E1 item={plant} {}",
+            e1_first_diff(&dev_out, &rel_out)
+        ));
+    }
+    Err(format!(
+        "E1 harness: item={plant} both profiles failed\ndev:\n{dev_err}\nrel:\n{rel_err}"
+    ))
+}
+
+const E1_PLANT_MANIFEST: &str = "\
+[workspace]\n\
+\n\
+[package]\n\
+name = \"hoh-width\"\n\
+version = \"0.0.0\"\n\
+edition = \"2024\"\n\
+\n\
+[lib]\n\
+name = \"hoh_width\"\n\
+path = \"src/lib.rs\"\n";
+
 fn e1_expansion_difference(plant: &str, src: &str) -> Result<(), String> {
-    let _ = (plant, src);
-    Err("plant accepted: E1 comparison is not implemented".to_owned())
+    let _guard = e1_lock();
+    let safe: String = plant
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("s4b2f4g-e1-{safe}"));
+    fs::create_dir_all(root.join("src")).map_err(|err| format!("E1 harness: {err}"))?;
+    fs::write(root.join("Cargo.toml"), E1_PLANT_MANIFEST)
+        .map_err(|err| format!("E1 harness: {err}"))?;
+    fs::write(root.join("src/lib.rs"), src).map_err(|err| format!("E1 harness: {err}"))?;
+    let dev_dir = root.join("target-dev");
+    let rel_dir = root.join("target-rel");
+    let dev = e1_expand(&root, &dev_dir, "dev", false)?;
+    let rel = e1_expand(&root, &rel_dir, "release", false)?;
+    e1_compare(plant, dev, rel)
 }
 
 fn e1_product_expansion() -> Result<(), String> {
-    Err("plant accepted: E1 comparison is not implemented".to_owned())
+    let _guard = e1_lock();
+    let root = repo_root();
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("s4b2f4g-e1-product");
+    let dev = e1_expand(&root, &base.join("dev"), "dev", true)?;
+    let rel = e1_expand(&root, &base.join("release"), "release", true)?;
+    e1_compare("unplanted", dev, rel)
 }
 
 fn c1_scan(src: &str) -> (Vec<C1Token>, Vec<(usize, &'static str)>) {
@@ -5499,7 +5672,28 @@ fn c1_scan(src: &str) -> (Vec<C1Token>, Vec<(usize, &'static str)>) {
     while i < chars.len() {
         let ch = chars[i];
         let at = line_of[i];
+        // R-750. A `#!` that is not `#![` is a shebang, at column 0 (consume the line so a
+        // quote cannot open a string) and anywhere else (consume the two characters).
+        if ch == '#' && chars.get(i + 1) == Some(&'!') && chars.get(i + 2) != Some(&'[') {
+            hits.push((at, "shebang"));
+            if i == 0 {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == '\n' {
+                    i += 1;
+                }
+            } else {
+                i += 2;
+            }
+            continue;
+        }
+        if ch.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
         if ch.is_whitespace() {
+            hits.push((at, "non-ascii-ws"));
             i += 1;
             continue;
         }
@@ -5741,6 +5935,15 @@ fn c1_char_or_life(
         return chars.len();
     };
     let closed = chars.get(i + 2) == Some(&'\'');
+    // R-751. `'r#...` is a raw lifetime. An ordinary `'r` is not.
+    if next == 'r' && chars.get(i + 2) == Some(&'#') {
+        hits.push((at, "raw-lifetime"));
+        let mut j = i + 3;
+        while j < chars.len() && c1_ident_char(chars[j]) {
+            j += 1;
+        }
+        return j;
+    }
     if next == '\\' || closed || !c1_ident_start(next) {
         return c1_one_char(chars, i, at, false, hits);
     }
@@ -5902,12 +6105,9 @@ fn c1_post(tokens: &[C1Token], file: &str) -> Vec<String> {
                 owned[idx].line
             ));
         }
-        if c1_window(&owned, idx, &["#", "[", "doc", "(", "hidden", ")", "]"])
-            || c1_window(
-                &owned,
-                idx,
-                &["#", "!", "[", "doc", "(", "hidden", ")", "]"],
-            )
+        // R-751. hoh-width has no `#[doc(` attribute, so every `#[doc(` / `#![doc(` is refused.
+        if c1_window(&owned, idx, &["#", "[", "doc", "("])
+            || c1_window(&owned, idx, &["#", "!", "[", "doc", "("])
         {
             hits.push(format!(
                 "rule=C1 file={file}:{} item=doc-hidden",
@@ -5970,7 +6170,95 @@ fn c1_scope_name(tokens: &[C1Token], brace: usize) -> Option<String> {
         .map(|tok| (*tok).to_owned())
 }
 
-fn c1_public_items(file: &str, tokens: &[C1Token]) -> BTreeSet<String> {
+fn c1_unmodelled_pub(file: &str, line: usize, what: &str) -> String {
+    let what = if what.is_empty() { "end" } else { what };
+    format!("rule=C2 file={file}:{line} item=unmodelled pub {what}")
+}
+
+/// What a `pub` item contributes to the census. `Ok(Some(name))` is a fn or const.
+/// `Ok(None)` is a modelled form that is not a census item (struct, enum, mod, use, field).
+/// Anything else is an unmodelled token after `pub` (R-752).
+fn c1_pub_recorded_name(
+    tokens: &[C1Token],
+    file: &str,
+    idx: usize,
+) -> Result<Option<String>, String> {
+    let line = tokens[idx].line;
+    if tokens[idx].text != "pub" || tokens.get(idx + 1).is_some_and(|next| next.text == "(") {
+        return Ok(None);
+    }
+    let mut cursor = idx + 1;
+    let text_at = |at: usize| tokens.get(at).map(|next| next.text.as_str()).unwrap_or("");
+    let fail = |at: usize| Err(c1_unmodelled_pub(file, line, text_at(at)));
+    if text_at(cursor) == "extern" {
+        cursor += 1;
+        if text_at(cursor) != "fn" {
+            return fail(cursor);
+        }
+        cursor += 1;
+        let name = text_at(cursor);
+        if c1_is_ident(name) {
+            return Ok(Some(name.to_owned()));
+        }
+        return fail(cursor);
+    }
+    if text_at(cursor) == "const" {
+        cursor += 1;
+        if text_at(cursor) == "unsafe" || text_at(cursor) == "async" {
+            cursor += 1;
+            if text_at(cursor) == "unsafe" || text_at(cursor) == "async" {
+                cursor += 1;
+            }
+            if text_at(cursor) != "fn" {
+                return fail(cursor);
+            }
+            cursor += 1;
+        } else if text_at(cursor) == "fn" {
+            cursor += 1;
+        }
+        let name = text_at(cursor);
+        if c1_is_ident(name) {
+            return Ok(Some(name.to_owned()));
+        }
+        return fail(cursor);
+    }
+    if text_at(cursor) == "unsafe" || text_at(cursor) == "async" {
+        while text_at(cursor) == "unsafe" || text_at(cursor) == "async" {
+            cursor += 1;
+        }
+        if text_at(cursor) != "fn" {
+            return fail(cursor);
+        }
+        cursor += 1;
+        let name = text_at(cursor);
+        if c1_is_ident(name) {
+            return Ok(Some(name.to_owned()));
+        }
+        return fail(cursor);
+    }
+    match text_at(cursor) {
+        "fn" => {
+            let name = text_at(cursor + 1);
+            if c1_is_ident(name) {
+                Ok(Some(name.to_owned()))
+            } else {
+                fail(cursor + 1)
+            }
+        }
+        "struct" | "enum" | "mod" | "use" => Ok(None),
+        other if c1_is_ident(other) => {
+            let after = text_at(cursor + 1);
+            if matches!(after, ":" | "," | ")" | "<" | ";" | "=") {
+                Ok(None)
+            } else {
+                fail(cursor)
+            }
+        }
+        _ => fail(cursor),
+    }
+}
+
+fn c1_public_items(file: &str, tokens: &[C1Token]) -> Result<BTreeSet<String>, String> {
     let module = c1_file_module(file);
     let mut scopes: Vec<(String, i32)> = Vec::new();
     let mut items = BTreeSet::new();
@@ -5982,34 +6270,9 @@ fn c1_public_items(file: &str, tokens: &[C1Token]) -> BTreeSet<String> {
         } else if tok.text == "}" {
             scopes.retain(|scope| scope.1 != tok.depth);
         }
-        if tok.text != "pub" || tokens.get(idx + 1).is_some_and(|next| next.text == "(") {
-            continue;
-        }
-        let mut cursor = idx + 1;
-        if tokens
-            .get(cursor)
-            .is_some_and(|next| next.text == "unsafe" || next.text == "async")
-        {
-            cursor += 1;
-        }
-        let const_fn = tokens.get(cursor).is_some_and(|next| next.text == "const")
-            && tokens.get(cursor + 1).is_some_and(|next| next.text == "fn");
-        let name_at = if const_fn {
-            cursor + 2
-        } else if tokens
-            .get(cursor)
-            .is_some_and(|next| next.text == "fn" || next.text == "const")
-        {
-            cursor + 1
-        } else {
+        let Some(name) = c1_pub_recorded_name(tokens, file, idx)? else {
             continue;
         };
-        let Some(name) = tokens.get(name_at).map(|next| next.text.as_str()) else {
-            continue;
-        };
-        if !c1_is_ident(name) {
-            continue;
-        }
         let mut parts = Vec::new();
         if !module.is_empty() {
             parts.push(module.as_str());
@@ -6019,10 +6282,10 @@ fn c1_public_items(file: &str, tokens: &[C1Token]) -> BTreeSet<String> {
                 parts.push(scope.as_str());
             }
         }
-        parts.push(name);
+        parts.push(&name);
         items.insert(parts.join("::"));
     }
-    items
+    Ok(items)
 }
 
 fn c5_header_set(text: &str) -> Vec<String> {
@@ -6040,16 +6303,44 @@ fn c5_header_set(text: &str) -> Vec<String> {
     headers
 }
 
-/// Directories the C5 walk does not enter. RED: empty, so the walk still skips every
-/// directory named `target`. GREEN fills the canonical build directories.
+fn c5_canon(path: &Path) -> Option<PathBuf> {
+    path.canonicalize().ok()
+}
+
+/// Directories C5 does not enter: canonical `CARGO_TARGET_DIR`, canonical
+/// `CARGO_TARGET_TMPDIR`, and the workspace `target/` (cargo's default artifact
+/// directory when the variable is unset). A directory that is merely named `target`
+/// is not in this list.
 fn c5_build_dirs(root: &Path) -> Vec<PathBuf> {
-    let _ = root;
-    Vec::new()
+    let mut dirs = Vec::new();
+    if let Some(value) = std::env::var_os("CARGO_TARGET_DIR")
+        && let Some(canon) = c5_canon(Path::new(&value))
+    {
+        dirs.push(canon);
+    }
+    if let Some(value) = std::env::var_os("CARGO_TARGET_TMPDIR")
+        && let Some(canon) = c5_canon(Path::new(&value))
+    {
+        dirs.push(canon);
+    }
+    let workspace_target = root.join("target");
+    if let Some(canon) = c5_canon(&workspace_target) {
+        dirs.push(canon);
+    }
+    dirs
+}
+
+fn c5_skipped(path: &Path, skip: &[PathBuf]) -> bool {
+    if skip.is_empty() {
+        return false;
+    }
+    let canon = c5_canon(path);
+    skip.iter()
+        .any(|dir| Some(dir) == canon.as_ref() || dir == path)
 }
 
 fn c5_walk(root: &Path, skip: &[PathBuf]) -> Result<(), String> {
-    let _ = skip;
-    fn walk(dir: &Path) -> Result<(), String> {
+    fn walk(dir: &Path, skip: &[PathBuf]) -> Result<(), String> {
         let entries =
             fs::read_dir(dir).map_err(|err| format!("rule=C5 item=.cargo/config.toml {err}"))?;
         for entry in entries {
@@ -6064,10 +6355,10 @@ fn c5_walk(root: &Path, skip: &[PathBuf]) -> Result<(), String> {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if kind.is_dir() {
-                if name == ".git" || name == "target" {
+                if name == ".git" || c5_skipped(&path, skip) {
                     continue;
                 }
-                walk(&path)?;
+                walk(&path, skip)?;
                 continue;
             }
             if (name == "config" || name == "config.toml")
@@ -6082,7 +6373,7 @@ fn c5_walk(root: &Path, skip: &[PathBuf]) -> Result<(), String> {
         }
         Ok(())
     }
-    walk(root)
+    walk(root, skip)
 }
 
 fn c5_closed_world(root: &Path) -> Result<(), String> {
@@ -6172,16 +6463,7 @@ const W11_SELF_CHECK_NEEDLES: &[&str] = &[
 
 fn w11_self_check(payload: &str) -> Result<(), String> {
     let mut missing = Vec::new();
-    // RED: the previous needle list. GREEN switches this loop to W11_SELF_CHECK_NEEDLES.
-    for needle in [
-        "scalars 1112064",
-        "eligible=",
-        "last-column ",
-        "itself(\u{4e00},cells=2)",
-        "..",
-        "H(",
-        "cells=",
-    ] {
+    for needle in W11_SELF_CHECK_NEEDLES.iter().copied() {
         if !payload.contains(needle) {
             missing.push(needle);
         }
@@ -6342,7 +6624,7 @@ fn test_t07s4b2_c2_census_matches_lexer() -> Result<(), String> {
             .unwrap_or(&path)
             .to_string_lossy()
             .into_owned();
-        found.extend(c1_pub_items(&file, &text));
+        found.extend(c1_pub_items(&file, &text)?);
     }
     let pinned: BTreeSet<&str> = C2_API_CENSUS.iter().copied().collect();
     let got: BTreeSet<&str> = found.iter().map(String::as_str).collect();
@@ -6941,7 +7223,7 @@ fn test_t07s4b2_r752_self_check_one_mutant_per_assertion() {
     w11_self_check(&payload).unwrap_or_else(|err| {
         panic!("plant accepted: complete W11 payload failed the self-check ({err})")
     });
-    for needle in W11_SELF_CHECK_NEEDLES {
+    for needle in W11_SELF_CHECK_NEEDLES.iter().copied() {
         let mutated = payload.replace(needle, "REMOVED");
         assert_ne!(mutated, payload, "needle absent from the fixture: {needle}");
         let err = match w11_self_check(&mutated) {

@@ -1768,9 +1768,44 @@ fn tok_texts(t: &[Tok]) -> Vec<String> {
     out
 }
 
-/// Amendment 12 F1 (R-700). RED: a const-bool generic is not yet refused.
+/// Builders quoted from hoh-width dev MIR. Match the path before `<const `, not a prefix:
+/// `embedded::build_intersection_adopting` is not `embedded::build_intersection`.
+/// The impl header is monomorphized (`fn embedded::build_intersection()`), and that body
+/// calls `Intersection::build::<ADOPT_LAST_COLUMN>`. The parameter name is not a literal;
+/// the call is inside the builder, so it is not a second production choice.
+const R700_BUILDERS: &[&str] = &[
+    "embedded::build_intersection",
+    "<impl at crates/hoh-width/src/lib.rs:266:1: 266:18>::build",
+    "intersect_ranges",
+    "intersect_sequences",
+];
+
+fn r700_path(name: &str) -> &str {
+    match name.find("<const ") {
+        Some(at) => name[..at].trim_end(),
+        None => name,
+    }
+}
+
+fn r700_is_builder(name: &str) -> bool {
+    R700_BUILDERS.contains(&r700_path(name))
+}
+
+/// Amendment 12 F1 (R-700). A const-bool generic on any hoh-width fn other than the
+/// builders fails closed.
 fn record_const_bool_generic(header: &str, body: &str, scan: &mut Scan) {
-    let _ = (header, body, scan);
+    let name = body_name(header);
+    if !name.contains("<const ") || !name.contains(": bool") || r700_is_builder(&name) {
+        return;
+    }
+    scan.width_env_hits.insert((
+        body.to_owned(),
+        format!("rule=C3+ item={body} const-bool-generic"),
+    ));
+    scan.width_env_hits.insert((
+        body.to_owned(),
+        format!("rule=G4 item={body} const-bool-generic"),
+    ));
 }
 
 fn record_build_bool(t: &[Tok], profile: &str, package: &str, body: &str, scan: &mut Scan) {
@@ -1795,15 +1830,30 @@ fn record_build_bool(t: &[Tok], profile: &str, package: &str, body: &str, scan: 
         if !builder || t.get(i + 1) != Some(&Tok::Colons) || t.get(i + 2) != Some(&Tok::Lt) {
             continue;
         }
-        let bit = match ident(t.get(i + 3)) {
-            Some("true") => true,
-            Some("false") => false,
-            _ => continue,
-        };
-        scan.width_build_bools
-            .entry(profile.to_owned())
-            .or_default()
-            .insert(bit);
+        match ident(t.get(i + 3)) {
+            Some("true") => {
+                scan.width_build_bools
+                    .entry(profile.to_owned())
+                    .or_default()
+                    .insert(true);
+            }
+            Some("false") => {
+                scan.width_build_bools
+                    .entry(profile.to_owned())
+                    .or_default()
+                    .insert(false);
+            }
+            _ => {
+                // The builder forwards its own const parameter under that parameter's name.
+                if r700_is_builder(body) {
+                    continue;
+                }
+                scan.width_env_hits
+                    .insert((body.to_owned(), format!("rule=C3+ item={body} non-literal")));
+                scan.width_env_hits
+                    .insert((body.to_owned(), format!("rule=G4 item={body} non-literal")));
+            }
+        }
     }
 }
 
@@ -2331,6 +2381,9 @@ impl Reader<'_> {
                     ));
                 }
             }
+        }
+        if check_width_no_env {
+            record_const_bool_generic(header, &name, self.scan);
         }
         let mut body_runs: Vec<Vec<String>> = Vec::new();
         let mut body_trait_calls: Vec<(Vec<String>, String)> = Vec::new();
@@ -6702,8 +6755,14 @@ const SEAM_PROMOTED_CONST: [&str; 2] = [
 
 /// Amendment 11 D2. A substring of the seam name is not the seam. The two promoted
 /// constants are separate MIR bodies of that one function, not another function.
+/// Amendment 12 F2 (R-701): the exemption is these two MIR literals, not
+/// `SEAM_PROMOTED_CONST`. Widening that array (mutant m15) does not exempt the
+/// production entry.
 fn is_adopting_seam(package: &str, body: &str) -> bool {
-    package == "hoh-width" && (body == SEAM_MIR_BODY || SEAM_PROMOTED_CONST.contains(&body))
+    package == "hoh-width"
+        && (body == SEAM_MIR_BODY
+            || body == "embedded::build_intersection_adopting::{constant#0}"
+            || body == "embedded::build_intersection_adopting::{constant#1}")
 }
 
 fn c3_adopting_hits(package: &str, body: &str, tokens: &[&str]) -> Vec<String> {
