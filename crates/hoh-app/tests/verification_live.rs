@@ -1372,34 +1372,60 @@ impl Executor for Recording {
 
 const RUNNER: &str = include_str!("../src/host/runner.rs");
 
-fn forwarded_methods(_runner: &str, _role: &str) -> Vec<&'static str> {
-    vec![
-        "registry",
-        "check_gate",
-        "deliver",
-        "start",
-        "open_session",
-        "steer",
-        "cancel",
-        "release_public_stream",
-        "local_backpressure",
-        "output_bytes",
-        "stop",
-    ]
+const EXECUTOR_HEADER: &str = "pub trait Executor: Send + Sync + std::fmt::Debug {";
+
+/// Read the trait itself, including methods with defaults that a wrapper can silently inherit.
+/// Accept the current declarations and single-level default bodies. Unexpected items (including
+/// a macro invocation) fail the guard so a new form cannot silently disappear from the call list.
+fn forwarded_methods<'a>(runner: &'a str, role: &str) -> R<Vec<&'a str>> {
+    let (_, tail) = runner
+        .split_once(EXECUTOR_HEADER)
+        .ok_or("missing Executor")?;
+    let (body, _) = tail.split_once("\n}").ok_or("unterminated Executor")?;
+    let mut rest = body.trim_start();
+    let mut methods = Vec::new();
+    while !rest.is_empty() {
+        if rest.starts_with("//") {
+            rest = rest
+                .split_once('\n')
+                .map_or("", |(_, next)| next.trim_start());
+            continue;
+        }
+        let declaration = rest.strip_prefix("fn ").ok_or("unexpected Executor item")?;
+        let (name, signature) = declaration.split_once('(').ok_or("missing parameters")?;
+        let end = signature.find([';', '{']).ok_or("missing method end")?;
+        let tail = &signature[end..];
+        rest = if let Some(default) = tail.strip_prefix('{') {
+            default.split_once('}').ok_or("unterminated default")?.1
+        } else {
+            &tail[1..]
+        }
+        .trim_start();
+        if role != "commander" || !matches!(name, "start" | "cancel") {
+            methods.push(name);
+        }
+    }
+    Ok(methods)
 }
 
 #[test]
-fn test_053_05_a_new_default_requires_another_forwarded_call() {
-    let extended = RUNNER.replacen(
-        "pub trait Executor: Send + Sync + std::fmt::Debug {",
-        "pub trait Executor: Send + Sync + std::fmt::Debug {\n    fn flush(&self) {}",
-        1,
-    );
+fn test_053_05_a_new_default_requires_another_forwarded_call() -> R {
+    let insert = |item: &str| {
+        RUNNER.replacen(
+            EXECUTOR_HEADER,
+            &format!("{EXECUTOR_HEADER}\n    {item}"),
+            1,
+        )
+    };
+    let extended = insert("fn flush(&self) {}");
     assert_ne!(extended, RUNNER);
     for role in hoh_core::config::BUILTIN_ROLES {
-        let methods = forwarded_methods(&extended, role);
+        let methods = forwarded_methods(&extended, role)?;
         assert!(methods.contains(&"flush"), "{role}: missed new default");
+        assert_eq!(methods[1..], forwarded_methods(RUNNER, role)?);
     }
+    assert!(forwarded_methods(&insert("more_methods!();"), "developer").is_err());
+    Ok(())
 }
 
 /// TEST-053-05 offline (S2D-RCA-004): the live drivers' executor hands every Executor method of a non-Commander attempt
@@ -1407,7 +1433,10 @@ fn test_053_05_a_new_default_requires_another_forwarded_call() {
 /// watched, steered, drained, held at the check gate and stopped as the product's are.
 #[tokio::test]
 async fn test_053_05_the_live_wrapper_forwards_every_executor_method() -> R {
-    for role in hoh_core::config::BUILTIN_ROLES {
+    for role in hoh_core::config::BUILTIN_ROLES
+        .into_iter()
+        .chain(["custom"])
+    {
         check_forwarding(role).await?;
     }
     Ok(())
@@ -1520,7 +1549,7 @@ async fn check_forwarding(role: &str) -> R {
     live.stop().await;
     let mut calls = recording.calls();
     calls.sort_unstable();
-    let mut every = forwarded_methods(RUNNER, role);
+    let mut every = forwarded_methods(RUNNER, role)?;
     every.sort_unstable();
     assert_eq!(
         calls, every,
