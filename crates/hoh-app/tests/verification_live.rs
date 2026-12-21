@@ -1370,11 +1370,50 @@ impl Executor for Recording {
     }
 }
 
+const RUNNER: &str = include_str!("../src/host/runner.rs");
+
+fn forwarded_methods(_runner: &str, _role: &str) -> Vec<&'static str> {
+    vec![
+        "registry",
+        "check_gate",
+        "deliver",
+        "start",
+        "open_session",
+        "steer",
+        "cancel",
+        "release_public_stream",
+        "local_backpressure",
+        "output_bytes",
+        "stop",
+    ]
+}
+
+#[test]
+fn test_053_05_a_new_default_requires_another_forwarded_call() {
+    let extended = RUNNER.replacen(
+        "pub trait Executor: Send + Sync + std::fmt::Debug {",
+        "pub trait Executor: Send + Sync + std::fmt::Debug {\n    fn flush(&self) {}",
+        1,
+    );
+    assert_ne!(extended, RUNNER);
+    for role in hoh_core::config::BUILTIN_ROLES {
+        let methods = forwarded_methods(&extended, role);
+        assert!(methods.contains(&"flush"), "{role}: missed new default");
+    }
+}
+
 /// TEST-053-05 offline (S2D-RCA-004): the live drivers' executor hands every Executor method of a non-Commander attempt
 /// to the product's as it is (only the Commander's start and cancel are its own), so a live run's attempts are
 /// watched, steered, drained, held at the check gate and stopped as the product's are.
 #[tokio::test]
 async fn test_053_05_the_live_wrapper_forwards_every_executor_method() -> R {
+    for role in hoh_core::config::BUILTIN_ROLES {
+        check_forwarding(role).await?;
+    }
+    Ok(())
+}
+
+async fn check_forwarding(role: &str) -> R {
     let recording = Arc::new(Recording {
         calls: std::sync::Mutex::default(),
         registry: Arc::new(hoh_app::host::agents::Registry::with_pi_dir(
@@ -1392,7 +1431,7 @@ async fn test_053_05_the_live_wrapper_forwards_every_executor_method() -> R {
         run_id: "R".to_owned(),
         task_id: "T1".to_owned(),
         attempt_id: "T1/attempt-1".to_owned(),
-        role: "developer".to_owned(),
+        role: role.to_owned(),
         effect_key: "T1/attempt-1/work".to_owned(),
         assignment: Default::default(),
         run_dir: None,
@@ -1402,17 +1441,17 @@ async fn test_053_05_the_live_wrapper_forwards_every_executor_method() -> R {
         input_id: "I1".to_owned(),
         run_id: "R".to_owned(),
         kind: "STEER".to_owned(),
-        target_role: Some("developer".to_owned()),
+        target_role: Some(role.to_owned()),
         state: hoh_core::lifecycle::InputState::Queued,
         payload: json!({"text": "steer"}),
     };
     let start = hoh_core::persistence::SessionStart {
         message_id: "R/session-start".to_owned(),
         run_id: "R".to_owned(),
-        role: "developer".to_owned(),
+        role: role.to_owned(),
         role_epoch: 1,
         package: serde_json::from_value(json!({
-            "schema_version": "1.0", "run_id": "R", "task_id": null, "goal": "g", "role": "developer",
+            "schema_version": "1.0", "run_id": "R", "task_id": null, "goal": "g", "role": role,
             "role_epoch": 1, "spec_sha256": null, "candidate": null, "acceptance_ids": [], "references": [],
             "output_contract": "TaskResult", "budget_tokens": 1, "handoff_kind": "role_change",
             "spec_revision": null
@@ -1436,11 +1475,20 @@ async fn test_053_05_the_live_wrapper_forwards_every_executor_method() -> R {
         Err("recorded deliver".to_owned()),
         "deliver"
     );
-    assert!(
-        live.start(&work)
-            .is_err_and(|r| r.reason.contains("recorded start")),
-        "start"
-    );
+    if role == "commander" {
+        // No supervision input: the local Commander refuses before spawning a process.
+        assert!(
+            live.start(&work)
+                .is_err_and(|r| r.reason == "NOT_SUPERVISION")
+        );
+        assert_eq!(live.turns.load(Ordering::SeqCst), 1);
+    } else {
+        assert!(
+            live.start(&work)
+                .is_err_and(|r| r.reason.contains("recorded start")),
+            "start"
+        );
+    }
     assert_eq!(
         live.open_session(&start).await?,
         Err("recorded open_session".to_owned()),
@@ -1453,7 +1501,11 @@ async fn test_053_05_the_live_wrapper_forwards_every_executor_method() -> R {
         },
         "steer"
     );
-    assert!(live.cancel(&work), "cancel");
+    if role == "commander" {
+        assert!(!live.cancel(&work), "Commander cancel is local");
+    } else {
+        assert!(live.cancel(&work), "cancel");
+    }
     live.release_public_stream(&work);
     assert_eq!(
         live.local_backpressure(&work),
@@ -1468,20 +1520,11 @@ async fn test_053_05_the_live_wrapper_forwards_every_executor_method() -> R {
     live.stop().await;
     let mut calls = recording.calls();
     calls.sort_unstable();
-    let mut every = vec![
-        "registry",
-        "check_gate",
-        "deliver",
-        "start",
-        "open_session",
-        "steer",
-        "cancel",
-        "release_public_stream",
-        "local_backpressure",
-        "output_bytes",
-        "stop",
-    ];
+    let mut every = forwarded_methods(RUNNER, role);
     every.sort_unstable();
-    assert_eq!(calls, every, "the methods the product's executor was asked");
+    assert_eq!(
+        calls, every,
+        "{role}: the methods the product's executor was asked"
+    );
     Ok(())
 }
