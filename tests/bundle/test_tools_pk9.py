@@ -492,12 +492,13 @@ class GroupPins(unittest.TestCase):
     def signal_after_communicate(self,pin):
         """execute's signal-after-communicate path: communicate reaps the leader (it exits once its member runs), then a
         SIGTERM is recorded and execute's next poll raises it, its cleanup finding the leader reaped."""
-        wire=Wire(None)
+        wire=Wire(None);test=self;box={}
         class Late(subprocess.Popen):
             def __init__(self,*args,**kwargs):
                 super().__init__(*args,**kwargs);wire.proc=self
             def communicate(self,*args,**kwargs):
                 result=super().communicate(*args,**kwargs)
+                box['member']=test.member()  # recorded before the cleanup can end it
                 signal.raise_signal(signal.SIGTERM);return result
         spawn,started=self.spawned(Late);a,b,c=wire.patches()
         record=install_interrupt_handlers();error=None
@@ -506,9 +507,8 @@ class GroupPins(unittest.TestCase):
                 try:execute(member_leader_argv(self.root,leader_exits=True),self.root,self.root/'out',self.root/'err',30,grace=0.3)
                 except BaseException as exc:error=exc
         finally:restore_handlers(record)
-        member=self.member()
         self.assertIsInstance(error,Terminated,f'the signal is not the outcome: {error!r}')
-        return error,wire,member,started[0].pid
+        return error,wire,box['member'],started[0].pid
 
     def test_pk9_f1_i2_p1_the_spawn_pin_cleans_the_group_after_communicate(self):
         error,wire,member,pgid=self.signal_after_communicate(p1(self))
