@@ -309,7 +309,7 @@ fn step_names(steps: &[StopStep]) -> Vec<hoh_core::reconcile::SettleStep> {
         .collect()
 }
 
-/// `row`'s disposition and the process found applied in one transaction (`Store::reconcile_apply`), after its stop:
+/// `row`'s disposition and the process found applied in one transaction (`Store::reconcile_apply_with_gap`), after its stop:
 /// an interrupted end of the writer lease's holder with the workspace's record of `project`, taken when the store asks
 /// for it (REQ-019 behaviour 6, docs/adr/ADR-024.md decision 9). A writer whose work was observed done is then
 /// completed from its bridge, its attempt RUNNING with its lease until that commit (docs/adr/ADR-028.md decision 4); a
@@ -318,7 +318,11 @@ pub(super) async fn apply(
     store: &Store,
     project: &std::path::Path,
     mut row: UnfinishedRow,
-    (disposition, process): (Disposition, reconcile::Process),
+    (disposition, process, public_end_gap): (
+        Disposition,
+        reconcile::Process,
+        Option<hoh_core::public_output::PublicEndGap>,
+    ),
     cause: &'static str,
     at: std::time::SystemTime,
     draw: u32,
@@ -356,7 +360,14 @@ pub(super) async fn apply(
             workspace,
             ..row.clone()
         };
-        store.reconcile_apply(row, disposition.clone(), process.clone(), cause, at, draw)
+        store.reconcile_apply_with_gap(
+            row,
+            (disposition.clone(), process.clone()),
+            cause,
+            at,
+            draw,
+            public_end_gap.clone(),
+        )
     })
     .await?;
     if complete {
@@ -517,7 +528,7 @@ pub(super) async fn run(
             store,
             project,
             row,
-            (disposition, process),
+            (disposition, process, None),
             "reconcile",
             clock.now(),
             jitter.draw(),
