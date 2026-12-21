@@ -1984,6 +1984,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pk9_r_151_a_host_found_running_under_the_start_lock_unlocks_it() -> R {
+        // PK9-R-151: a host another client started while this one waited for the start lock is taken as it is; the
+        // lock is given back there too, as after a start, not left to the caller closing the project directory.
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join(".hoh"))?;
+        let (host, served) = scripted(dir.path(), vec![(200, json!({}))])?;
+        std::fs::write(
+            dir.path().join(".hoh/host.json"),
+            serde_json::to_vec(
+                &json!({"pid": host.pid, "socket": host.socket, "token": host.token}),
+            )?,
+        )?;
+        let directory = std::fs::File::open(dir.path())?;
+        let found = under_start_lock(dir.path(), &directory, |_, _| {
+            Err(Failure::unreachable("this test starts no host"))
+        });
+        assert!(found.is_ok(), "the answering host was not taken as running");
+        let other = std::fs::File::open(dir.path())?;
+        assert!(
+            rustix::fs::flock(&other, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_ok(),
+            "the start lock is still held after under_start_lock returned the running host"
+        );
+        served.join().map_err(|_| "the scripted host panicked")?;
+        Ok(())
+    }
+
+    #[test]
     fn a_start_whose_helper_thread_cannot_be_made_starts_no_host() {
         // CLT-02: the stderr reader and the waiter are made before the host is; when either cannot be (EAGAIN), the
         // start ends with why and nothing is started, so no host is ever left without its waiter. The project does
