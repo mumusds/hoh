@@ -7245,12 +7245,14 @@ fn test_t07s4b2_d2_promoted_constants_of_the_seam_are_exempt() {
             "seam promoted constant was refused: rule=D2 item={body} ({hits:?})"
         );
     }
+    // Slices, not `[T; N]`. Widening the array (mutant m15) must stay a runtime
+    // failure. A length mismatch as a type error would also stop W9 and width_module.
     assert_eq!(
-        SEAM_PROMOTED_CONST,
+        SEAM_PROMOTED_CONST[..],
         [
             "embedded::build_intersection_adopting::{constant#0}",
             "embedded::build_intersection_adopting::{constant#1}",
-        ]
+        ][..]
     );
     for body in [
         "embedded::build_production_intersection",
