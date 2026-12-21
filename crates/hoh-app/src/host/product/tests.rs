@@ -1081,6 +1081,45 @@ fn verified_codex_with(
     Ok(Arc::new(registry))
 }
 
+/// S2D0-R-100: an abandoned blocking start drops its result before a runner can take
+/// the receiver. Nobody calls release_public_stream, even if the wrapper forwards it.
+#[tokio::test]
+async fn test_011_05_pk4c_dropped_start_leaves_no_registered_pressure()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bin = tempfile::tempdir()?;
+    fake_codex(bin.path(), "dropped start")?;
+    let project = tempfile::tempdir()?;
+    let registry = verified_codex(bin.path(), project.path())?;
+    let Some(Fact::Usable(usable)) = registry.fact(Agent::Codex) else {
+        return Err("scripted codex unavailable".into());
+    };
+    let mut w = work(None);
+    w.assignment.agent = Some("codex".into());
+    w.assignment.agent_version = Some(usable.version);
+    w.assignment.session_capabilities = Some(usable.session);
+    w.assignment.session_identity = Some(usable.identity);
+    let executor = test_executor(
+        registry,
+        project.path().to_owned(),
+        PathBuf::from("/bin/true"),
+        (Duration::ZERO, Duration::ZERO),
+    );
+    let started = executor.start(&w).map_err(|r| r.reason)?;
+    let pressure = started.gate.public_backpressure().ok_or("stream missing")?;
+    let blocked = pressure.blocked();
+    drop(started);
+    let retained = executor.local_backpressure(&w);
+    executor.stop().await;
+    assert!(pressure.snapshot().1, "the observed stream is blocked");
+    drop(blocked);
+    assert_eq!(
+        retained,
+        (Duration::ZERO, false),
+        "dropped start still registered"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn prepare_refuses_a_session_granted_for_another_identity()
 -> Result<(), Box<dyn std::error::Error>> {

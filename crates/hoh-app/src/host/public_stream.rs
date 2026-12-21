@@ -2884,6 +2884,67 @@ mod tests {
             );
         }
 
+        /// LOW17-R-101: the drain may be aborted at any diagnostic await. In particular,
+        /// even a second Busy on the single path must leave both commits ahead of that cut.
+        #[tokio::test]
+        async fn test_011_05_pk4c_fallback_stores_every_part_before_diagnostics() {
+            #[derive(Debug, Default)]
+            struct BusyFallback {
+                job: Mutex<&'static str>,
+                group: AtomicUsize,
+                single: AtomicUsize,
+                diagnostics: AtomicUsize,
+            }
+            impl FaultHooks for BusyFallback {
+                fn before_job(&self, job: &'static str) {
+                    *self.job.lock().expect("job") = job;
+                    if job == "Commit" {
+                        self.diagnostics.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                fn before_commit(&self) -> Result<(), PersistError> {
+                    match *self.job.lock().expect("job") {
+                        "PublicGroup" if self.group.fetch_add(1, Ordering::SeqCst) == 0 => {
+                            Err(PersistError::Busy("group".into()))
+                        }
+                        "PublicGroup" => Err(PersistError::Storage("fallback".into())),
+                        "Public" if self.single.fetch_add(1, Ordering::SeqCst) == 0 => {
+                            Err(PersistError::Busy("first part".into()))
+                        }
+                        _ => Ok(()),
+                    }
+                }
+            }
+            let dir = tempfile::tempdir().expect("dir");
+            let hooks = Arc::new(BusyFallback::default());
+            let (store, _) = open_store(&dir, hooks.clone()).await;
+            let before = hooks.diagnostics.load(Ordering::SeqCst);
+            let mut receiver = send_all(&[("first", "one"), ("second", "two")]).await;
+            drain_received(&store, &mut receiver, "a", 1, "p", "r")
+                .await
+                .expect("drain");
+            assert_eq!(hooks.group.load(Ordering::SeqCst), 2);
+            assert_eq!(hooks.single.load(Ordering::SeqCst), 3);
+            let events = store.reader().expect("reader").events("r").expect("events");
+            let order: Vec<_> = events
+                .iter()
+                .filter_map(|(kind, p)| match kind.as_str() {
+                    "public.message" => p["native_item_id"].as_str(),
+                    "runner.diagnostic" if p["reason"] == "public_storage_backpressure" => {
+                        Some("diagnostic")
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(order, ["first", "second", "diagnostic", "diagnostic"]);
+            assert_eq!(
+                hooks.diagnostics.load(Ordering::SeqCst) - before,
+                2,
+                "one write per diagnostic identity"
+            );
+            assert_eq!(receiver.loss.summary().unrecorded, 0);
+        }
+
         /// C5SSE-R-355: a group that hits `Busy` and then a non-`Busy` error falls back one by one and still
         /// records a `public_storage_backpressure` diagnostic for the blocked duration.
         #[tokio::test]

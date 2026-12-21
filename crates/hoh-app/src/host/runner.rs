@@ -114,6 +114,11 @@ impl Jitter {
 /// itself, so an executor that wraps another and returns its start passes it on with nothing to forward, and one that
 /// does not run that start drops it with the gate (S2D-RCA-003). A receiver nobody took is dropped when the gate
 /// opens: the queue closes and the stdout reader records the gap rather than waiting on it.
+///
+/// Only the host can attach a turn's public stream (S2D0-R-101).
+/// ```compile_fail,E0624
+/// let _ = hoh_app::host::Gate::with_public_stream;
+/// ```
 pub struct Gate {
     open: Box<dyn FnOnce() -> Result<(), String> + Send>,
     public: Option<hoh_agents::public_stream::Receiver>,
@@ -131,6 +136,11 @@ impl Gate {
     pub fn with_public_stream(mut self, receiver: hoh_agents::public_stream::Receiver) -> Gate {
         self.public = Some(receiver);
         self
+    }
+
+    #[cfg(test)]
+    pub(super) fn public_backpressure(&self) -> Option<hoh_agents::public_stream::Backpressure> {
+        self.public.as_ref().map(|r| r.backpressure.clone())
     }
 
     /// The receiver of its turn's public stream, for the attempt's drain (taken once).
