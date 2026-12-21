@@ -3334,3 +3334,130 @@ fn test_011_05_pk3a_r103_the_end_writes_the_gaps_of_a_query_per_registration() -
     );
     Ok(())
 }
+
+/// LOW17-R-155 / FLAKE25-R-101: the lost part is an empty activity retained by the drain.
+/// The writer can decide how much was really lost only after the attempt's terminal transition.
+async fn gaps_after_repair(end: crate::public_output::PublicEndGap) -> R<Vec<serde_json::Value>> {
+    use crate::persistence::{Ending, Observed};
+    let (_dir, store, _path) = open_attempt()?;
+    let now = crate::time::parse_rfc3339("2026-12-07T00:00:01Z").ok_or("time")?;
+    let mut fact = part("activity", 0, 0);
+    fact.kind = PublicKind::Activity;
+    fact.text.clear();
+    fact.received_offset = 37;
+    fact.activity = Some("auto_retry_end".into());
+    store.keep_unwritten_public("a", 1, vec![fact]);
+    assert!(
+        store
+            .runner_finished(
+                "a",
+                Ending {
+                    success: false,
+                    detail: "PROTOCOL_INCOMPLETE".into(),
+                    class: crate::retry::FailureClass::Decision,
+                    at: now,
+                    draw: 0,
+                    observed: Observed {
+                        public_end_gap: Some(end),
+                        ..Default::default()
+                    },
+                    unknown_effect: false,
+                }
+            )
+            .await?
+    );
+    let events = store.reader()?.events("r")?;
+    let activity = events
+        .iter()
+        .filter(|(kind, p)| {
+            kind == "public.activity"
+                && p["native_item_id"] == "activity"
+                && p["received_offset"] == 37
+        })
+        .count();
+    assert_eq!(activity, 1, "the previously missing fact was repaired");
+    let gaps: Vec<_> = events
+        .into_iter()
+        .filter_map(|(kind, p)| (kind == "public.gap").then_some(p))
+        .collect();
+    assert_eq!(gaps[0]["block_id"], "a/public/interrupted");
+    assert_eq!(gaps[0]["reason"], "FAILED");
+    assert_eq!(gaps[0]["current"], false);
+    assert_eq!(gaps[0]["complete"], false);
+    for gap in &gaps[1..] {
+        assert_eq!(gap["block_id"], "a/public/end");
+    }
+    Ok(gaps)
+}
+
+fn lost_fact() -> crate::public_output::PublicEndGap {
+    crate::public_output::PublicEndGap {
+        reason: "public_output_lost".into(),
+        first_dropped_offset: Some(37),
+        unrecorded_parts: 1,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn test_011_05_fully_repaired_output_omits_only_the_end_gap() -> R {
+    let gaps = gaps_after_repair(lost_fact()).await?;
+    assert_eq!(
+        gaps.len(),
+        1,
+        "nothing lost after repair, only the interrupted gap should remain: {gaps:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_011_05_repair_keeps_each_residual_loss_eviction_and_drain_failure() -> R {
+    use crate::public_output::PublicEndGap;
+    for end in [
+        PublicEndGap {
+            unrecorded_parts: 2,
+            ..lost_fact()
+        },
+        PublicEndGap {
+            dropped_parts: 1,
+            ..lost_fact()
+        },
+        PublicEndGap {
+            dropped_bytes: 4,
+            ..lost_fact()
+        },
+        PublicEndGap {
+            frames_after_close: 1,
+            ..lost_fact()
+        },
+        PublicEndGap {
+            facts_evicted: 1,
+            ..lost_fact()
+        },
+        PublicEndGap {
+            reason: "public_drain_lost".into(),
+            ..lost_fact()
+        },
+        PublicEndGap {
+            reason: "public_storage_interrupted_at_process_end".into(),
+            ..lost_fact()
+        },
+    ] {
+        let gaps = gaps_after_repair(end.clone()).await?;
+        assert_eq!(gaps.len(), 2, "{end:?}");
+        let gap = &gaps[1];
+        assert_eq!(gap["reason"], end.reason);
+        assert_eq!(gap["first_dropped_offset"], 37);
+        assert_eq!(gap["unrecorded_parts"], end.unrecorded_parts - 1);
+        assert_eq!(gap["dropped_parts"], end.dropped_parts);
+        assert_eq!(gap["dropped_bytes"], end.dropped_bytes);
+        assert_eq!(gap["frames_after_close"], end.frames_after_close);
+        assert_eq!(
+            gap.get("facts_evicted").and_then(serde_json::Value::as_u64),
+            (end.facts_evicted > 0).then_some(end.facts_evicted)
+        );
+        assert_eq!(gap["current"], false);
+        assert_eq!(gap["complete"], false);
+    }
+    Ok(())
+}
