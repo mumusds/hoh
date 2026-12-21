@@ -1789,10 +1789,144 @@ const R700_HIR_BUILDERS: &[&str] = &[
     "intersect_sequences",
 ];
 
-/// Amendment 13 G2b (R-800). RED: returns no hits until the hir-tree reader
-/// records a `GenericParam` of `kind: Const` whose type is `bool`.
-fn hir_const_bool_hits(_hir: &str) -> Vec<String> {
-    Vec::new()
+/// Amendment 13 G2b (R-800). A const-bool generic is a `GenericParam` whose
+/// `kind` is `Const` and whose type is `bool` (`ident: bool#` / `Bool`).
+/// Brace depth is counted only inside that param, so a reduced excerpt of
+/// verbatim lines and the full hir-tree stream use the same reader. `kind: Fn`
+/// is matched by `starts_with` so `fn_decl_kind: FnDeclFlags` is not a function.
+#[derive(Default)]
+struct HirBoolScan {
+    path: Option<String>,
+    /// 1 = `kind: Fn`, 2 = impl / impl item. Zero until the owner's first kind line.
+    kind: u8,
+    gp: i32,
+    const_depth: i32,
+    /// Bit 1: `kind: Const`. Bit 2: `bool` inside that const.
+    saw: u8,
+    hits: Vec<String>,
+}
+
+/// Path after `]::` of an `hoh_width` owner. `None` clears the path (another crate).
+/// `Some("")` is the hoh-width crate root (`DefId(.. ~ hoh_width[HASH])`).
+fn hir_owner_path(line: &str) -> Option<String> {
+    let (_, after) = line.split_once(" ~ hoh_width[")?;
+    let (_, after_bracket) = after.split_once(']')?;
+    if let Some(rest) = after_bracket.strip_prefix("::") {
+        Some(
+            rest.split_once(')')
+                .map(|(path, _)| path.to_owned())
+                .unwrap_or_else(|| rest.to_owned()),
+        )
+    } else {
+        Some(String::new())
+    }
+}
+
+fn brace_delta(raw: &str) -> i32 {
+    let mut delta = 0i32;
+    for ch in raw.chars() {
+        match ch {
+            '{' => delta += 1,
+            '}' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
+impl HirBoolScan {
+    fn close_param(&mut self) {
+        if (self.saw & 1) != 0
+            && (self.saw & 2) != 0
+            && let Some(path) = self.path.as_deref()
+            && !path.is_empty()
+            && self.kind != 0
+            && !R700_HIR_BUILDERS.contains(&path)
+        {
+            self.hits
+                .push(format!("rule=C3+ item={path} const-bool-generic"));
+            self.hits
+                .push(format!("rule=G4 item={path} const-bool-generic"));
+        }
+        self.saw = 0;
+        self.const_depth = 0;
+        self.gp = 0;
+    }
+
+    fn push(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.contains(" => OwnerNodes") {
+            if self.gp > 0 {
+                self.close_param();
+            }
+            self.path = hir_owner_path(trimmed);
+            self.kind = 0;
+            self.gp = 0;
+            self.const_depth = 0;
+            self.saw = 0;
+            return;
+        }
+        if self.path.is_some() && self.kind == 0 && self.gp == 0 {
+            if trimmed.starts_with("kind: Fn {") || trimmed.starts_with("kind: Fn(") {
+                self.kind = 1;
+            } else if trimmed.starts_with("node: ImplItem(")
+                || trimmed.starts_with("kind: Impl(")
+                || trimmed.starts_with("kind: Impl {")
+            {
+                self.kind = 2;
+            }
+        }
+        let entering = self.gp == 0 && trimmed.starts_with("GenericParam {");
+        if self.gp == 0 && !entering {
+            return;
+        }
+        let in_const = self.const_depth > 0;
+        let mut starting_const =
+            trimmed.starts_with("kind: Const {") || trimmed.starts_with("kind: Const(");
+        if starting_const {
+            self.saw |= 1;
+        }
+        if (in_const || starting_const)
+            && (trimmed.starts_with("ident: bool#") || trimmed == "Bool,")
+        {
+            self.saw |= 2;
+        }
+        if self.const_depth > 0 || starting_const {
+            let mut depth = self.const_depth;
+            let mut seen_start = depth > 0;
+            for ch in raw.chars() {
+                if ch == '{' {
+                    if seen_start || starting_const {
+                        depth += 1;
+                        seen_start = true;
+                        starting_const = false;
+                    }
+                } else if ch == '}' && depth > 0 {
+                    depth -= 1;
+                }
+            }
+            self.const_depth = depth;
+        }
+        self.gp += brace_delta(raw);
+        if self.gp <= 0 {
+            self.close_param();
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.gp > 0 {
+            self.close_param();
+        }
+    }
+}
+
+fn hir_const_bool_hits(hir: &str) -> Vec<String> {
+    let mut scan = HirBoolScan::default();
+    for line in hir.lines() {
+        scan.push(line);
+    }
+    scan.finish();
+    scan.hits
 }
 
 fn r700_path(name: &str) -> &str {
@@ -1806,26 +1940,11 @@ fn r700_is_builder(name: &str) -> bool {
     R700_BUILDERS.contains(&r700_path(name))
 }
 
-/// Amendment 12 F1 (R-700). A const-bool generic on any hoh-width fn other than the
-/// builders fails closed.
-fn record_const_bool_generic(header: &str, body: &str, scan: &mut Scan) {
-    let name = body_name(header);
-    if !name.contains("<const ") || !name.contains(": bool") || r700_is_builder(&name) {
-        return;
-    }
-    scan.width_env_hits.insert((
-        body.to_owned(),
-        format!("rule=C3+ item={body} const-bool-generic"),
-    ));
-    scan.width_env_hits.insert((
-        body.to_owned(),
-        format!("rule=G4 item={body} const-bool-generic"),
-    ));
-}
-
 fn record_build_bool(t: &[Tok], profile: &str, package: &str, body: &str, scan: &mut Scan) {
     // Amendment 10 C3+ (R-607). The seam body is exempt inside `c3_adopting_hits`.
     // Amendment 11 D2: that exemption is the exact MIR body name, not a substring.
+    // Amendment 13 G2c/G2d: the four builders are callees. A second const argument
+    // fails even inside a builder, and no partial bool is recorded.
     let texts = tok_texts(t);
     let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
     for hit in c3_adopting_hits(package, body, &refs) {
@@ -1836,39 +1955,11 @@ fn record_build_bool(t: &[Tok], profile: &str, package: &str, body: &str, scan: 
     if is_adopting_seam(package, body) {
         return;
     }
-    for i in 0..t.len() {
-        let name = ident(t.get(i));
-        let builder = name == Some("build_intersection")
-            || (name == Some("build")
-                && t.get(i.wrapping_sub(1)) == Some(&Tok::Colons)
-                && ident(t.get(i.wrapping_sub(2))) == Some("Intersection"));
-        if !builder || t.get(i + 1) != Some(&Tok::Colons) || t.get(i + 2) != Some(&Tok::Lt) {
-            continue;
-        }
-        match ident(t.get(i + 3)) {
-            Some("true") => {
-                scan.width_build_bools
-                    .entry(profile.to_owned())
-                    .or_default()
-                    .insert(true);
-            }
-            Some("false") => {
-                scan.width_build_bools
-                    .entry(profile.to_owned())
-                    .or_default()
-                    .insert(false);
-            }
-            _ => {
-                // The builder forwards its own const parameter under that parameter's name.
-                if r700_is_builder(body) {
-                    continue;
-                }
-                scan.width_env_hits
-                    .insert((body.to_owned(), format!("rule=C3+ item={body} non-literal")));
-                scan.width_env_hits
-                    .insert((body.to_owned(), format!("rule=G4 item={body} non-literal")));
-            }
-        }
+    for value in const_generic_calls(body, &refs).record {
+        scan.width_build_bools
+            .entry(profile.to_owned())
+            .or_default()
+            .insert(value);
     }
 }
 
@@ -2396,9 +2487,6 @@ impl Reader<'_> {
                     ));
                 }
             }
-        }
-        if check_width_no_env {
-            record_const_bool_generic(header, &name, self.scan);
         }
         let mut body_runs: Vec<Vec<String>> = Vec::new();
         let mut body_trait_calls: Vec<(Vec<String>, String)> = Vec::new();
@@ -3182,7 +3270,7 @@ fn read_hir(
     place: &str,
     root: &Path,
     package: &str,
-) -> Result<usize, String> {
+) -> Result<(usize, Vec<String>), String> {
     struct Open {
         indent: usize,
         extern_crate: bool,
@@ -3196,8 +3284,15 @@ fn read_hir(
     let mut open: Option<Open> = None;
     let mut items = 0;
     let mut allowed_width = 0usize;
+    // R-800. Stream each line. Do not buffer the hir-tree. Hits are names, not errors:
+    // `width_module` reads `width_env_hits`.
+    let mut hir_bool = HirBoolScan::default();
+    let track_hir_bool = package == "hoh-width";
     for line in out.lines() {
         let line = line.map_err(|e| format!("{place}: hir-tree: {e}"))?;
+        if track_hir_bool {
+            hir_bool.push(&line);
+        }
         let t = line.trim_start();
         let indent = line.len() - t.len();
         if let Some(o) = &mut open {
@@ -3333,7 +3428,10 @@ fn read_hir(
             "{place}: rule=D1 item=pub use hoh_width as width count={allowed_width}"
         ));
     }
-    Ok(items)
+    if track_hir_bool {
+        hir_bool.finish();
+    }
+    Ok((items, hir_bool.hits))
 }
 
 /// The introduced name of a refused width item, else the resolution path, so the error names the plant.
@@ -3717,7 +3815,10 @@ fn scan_into(
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            let items = read?;
+            let (items, hir_hits) = read?;
+            for hit in hir_hits {
+                s.width_env_hits.insert((place.clone(), hit));
+            }
             let status = child.wait().map_err(|e| e.to_string())?;
             if !status.success() {
                 return Err(format!(
@@ -6760,24 +6861,134 @@ fn test_t07s4b2_w9_production_edges_match_lock() -> Result<(), String> {
 /// `fn embedded::build_intersection_adopting(_1: bool) -> core::result::Result<Intersection, TableError> {`
 const SEAM_MIR_BODY: &str = "embedded::build_intersection_adopting";
 
-/// Promoted constants of the seam, quoted from hoh-width dev MIR (`mir-seam.txt`):
-/// `const embedded::build_intersection_adopting::{constant#0}: bool = const true;`
-/// `const embedded::build_intersection_adopting::{constant#1}: bool = const false;`
-const SEAM_PROMOTED_CONST: [&str; 2] = [
-    "embedded::build_intersection_adopting::{constant#0}",
-    "embedded::build_intersection_adopting::{constant#1}",
-];
-
 /// Amendment 11 D2. A substring of the seam name is not the seam. The two promoted
 /// constants are separate MIR bodies of that one function, not another function.
-/// Amendment 12 F2 (R-701): the exemption is these two MIR literals, not
-/// `SEAM_PROMOTED_CONST`. Widening that array (mutant m15) does not exempt the
-/// production entry.
+/// Amendment 13 G2e (R-804): the exemption is these two MIR body literals in this
+/// function. Mutant m15 is m15b, editing this function (adding the production
+/// entry). There is no `SEAM_PROMOTED_CONST` array to widen.
 fn is_adopting_seam(package: &str, body: &str) -> bool {
     package == "hoh-width"
         && (body == SEAM_MIR_BODY
             || body == "embedded::build_intersection_adopting::{constant#0}"
             || body == "embedded::build_intersection_adopting::{constant#1}")
+}
+
+struct ConstGenericCalls {
+    hits: Vec<String>,
+    record: Vec<bool>,
+}
+
+/// Arguments of one turbofish, split on commas at depth 1. A trailing comma is an
+/// empty extra argument. Running out of tokens (the 4-token `::<true` window) keeps
+/// the argument that was open.
+fn split_const_args<'a>(tokens: &[&'a str]) -> (Vec<Vec<&'a str>>, usize) {
+    let mut args: Vec<Vec<&str>> = Vec::new();
+    let mut cur: Vec<&str> = Vec::new();
+    let mut depth = 1i32;
+    let mut consumed = 0usize;
+    for tok in tokens {
+        consumed += 1;
+        if *tok == "<" {
+            depth += 1;
+            cur.push(*tok);
+        } else if *tok == ">" {
+            depth -= 1;
+            if depth == 0 {
+                if !cur.is_empty() {
+                    args.push(cur);
+                } else if !args.is_empty() {
+                    args.push(Vec::new());
+                }
+                return (args, consumed);
+            }
+            cur.push(*tok);
+        } else if *tok == "," && depth == 1 {
+            args.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(*tok);
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    } else if !args.is_empty() {
+        args.push(Vec::new());
+    }
+    (args, consumed)
+}
+
+fn classify_const_call(out: &mut ConstGenericCalls, body: &str, callee: &str, args: &[Vec<&str>]) {
+    let records_bool = callee == "build_intersection" || callee == "Intersection::build";
+    if args.len() != 1 {
+        out.hits.push("rule=C3+ item=extra-argument".to_owned());
+        out.hits.push("rule=G4 item=extra-argument".to_owned());
+        return;
+    }
+    let arg = args[0].as_slice();
+    if arg == ["true"] {
+        if callee == "build_intersection" {
+            out.hits
+                .push("rule=C3+ item=build_intersection::<true>".to_owned());
+            out.hits.push(format!("rule=D2 item={body}"));
+        } else {
+            out.hits.push(format!("rule=C3+ item={callee}::<true>"));
+            out.hits.push(format!("rule=G4 item={callee}::<true>"));
+        }
+        if records_bool {
+            out.record.push(true);
+        }
+        return;
+    }
+    if arg == ["false"] {
+        if records_bool {
+            out.record.push(false);
+        }
+        return;
+    }
+    if r700_is_builder(body) {
+        return;
+    }
+    out.hits.push(format!("rule=C3+ item={body} non-literal"));
+    out.hits.push(format!("rule=G4 item={body} non-literal"));
+}
+
+/// G2c/G2d. The four builders are callees. Literal `true` outside the seam fails
+/// by name. Literal `false` is recorded only for `build_intersection` and
+/// `Intersection::build`. A further argument fails by name and records nothing.
+/// One non-literal argument inside a builder body stays allowed.
+fn const_generic_calls(body: &str, tokens: &[&str]) -> ConstGenericCalls {
+    let mut out = ConstGenericCalls {
+        hits: Vec::new(),
+        record: Vec::new(),
+    };
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let name = tokens[i];
+        let callee = if name == "build_intersection"
+            || name == "intersect_ranges"
+            || name == "intersect_sequences"
+        {
+            Some(name)
+        } else if name == "build"
+            && i >= 2
+            && tokens[i - 1] == "::"
+            && tokens[i - 2] == "Intersection"
+        {
+            Some("Intersection::build")
+        } else {
+            None
+        };
+        if let Some(callee) = callee
+            && tokens.get(i + 1) == Some(&"::")
+            && tokens.get(i + 2) == Some(&"<")
+        {
+            let (args, consumed) = split_const_args(&tokens[i + 3..]);
+            classify_const_call(&mut out, body, callee, &args);
+            i += 3 + consumed;
+            continue;
+        }
+        i += 1;
+    }
+    out
 }
 
 fn c3_adopting_hits(package: &str, body: &str, tokens: &[&str]) -> Vec<String> {
@@ -6789,13 +7000,7 @@ fn c3_adopting_hits(package: &str, body: &str, tokens: &[&str]) -> Vec<String> {
         hits.push("rule=C3+ item=build_intersection_adopting".to_owned());
         hits.push(format!("rule=D2 item={body}"));
     }
-    if tokens
-        .windows(4)
-        .any(|window| window == ["build_intersection", "::", "<", "true"])
-    {
-        hits.push("rule=C3+ item=build_intersection::<true>".to_owned());
-        hits.push(format!("rule=D2 item={body}"));
-    }
+    hits.extend(const_generic_calls(body, tokens).hits);
     hits
 }
 
@@ -7682,7 +7887,7 @@ fn test_t07s4b2_d2_adopting_fast_is_not_the_seam() {
 
 #[test]
 fn test_t07s4b2_d2_promoted_constants_of_the_seam_are_exempt() {
-    // Literals quoted from hoh-width MIR, not read back from SEAM_PROMOTED_CONST (R-701, m15).
+    // Literals quoted from hoh-width MIR. The exemption is `is_adopting_seam` (m15b).
     // `const embedded::build_intersection_adopting::{constant#0}: bool = const true;`
     // `const embedded::build_intersection_adopting::{constant#1}: bool = const false;`
     for body in [
@@ -7695,15 +7900,6 @@ fn test_t07s4b2_d2_promoted_constants_of_the_seam_are_exempt() {
             "seam promoted constant was refused: rule=D2 item={body} ({hits:?})"
         );
     }
-    // Slices, not `[T; N]`. Widening the array (mutant m15) must stay a runtime
-    // failure. A length mismatch as a type error would also stop W9 and width_module.
-    assert_eq!(
-        SEAM_PROMOTED_CONST[..],
-        [
-            "embedded::build_intersection_adopting::{constant#0}",
-            "embedded::build_intersection_adopting::{constant#1}",
-        ][..]
-    );
     for body in [
         "embedded::build_production_intersection",
         "embedded::build_production_intersection::{constant#0}",
