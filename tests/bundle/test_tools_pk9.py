@@ -408,7 +408,7 @@ class GroupPins(unittest.TestCase):
         self.assertEqual([s for s in wire.sent if s[0]=='pidfd' or s[3]=='reaped'],[],
                          f'P2 sent after the reap or through a pidfd: {wire.sent}')
         self.assertEqual(read,[],'P2 read a pgid number after the reap')
-        self.assertIsNone(outcome,'P2 proves the group empty before the reap')
+        self.assertIsNone(outcome,'P2 sees no member before the reap (a kill and scan, A1-1)')
 
     # NO PIN and P2 without the reap lock: nothing is sent.
     def test_pk9_f1_no_pin_an_empty_group_returns_and_sends_nothing(self):
