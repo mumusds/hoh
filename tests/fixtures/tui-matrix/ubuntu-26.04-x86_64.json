@@ -418,7 +418,7 @@
       "term": "tmux-256color",
       "terminal": {
         "program": "/usr/bin/tmux",
-        "sha256": "79c1ab4e006c1e6829659443978d2db7303f5e3ab441c59b6abaf082557c658a",
+        "sha256": "16e5a035320417a1901cedeb6b9b22666c64d22f0ab272013cc42aba600cef75",
         "version": "tmux 3.6"
       },
       "tmux_config_sha256": "8bcdb498e02937666305037cfd23c01af5db7ec9d714c876d6994168f66fa5e5",
@@ -626,7 +626,7 @@
       "term": "tmux-256color",
       "terminal": {
         "program": "/usr/bin/tmux",
-        "sha256": "79c1ab4e006c1e6829659443978d2db7303f5e3ab441c59b6abaf082557c658a",
+        "sha256": "16e5a035320417a1901cedeb6b9b22666c64d22f0ab272013cc42aba600cef75",
         "version": "tmux 3.6"
       },
       "tmux_config_sha256": "8bcdb498e02937666305037cfd23c01af5db7ec9d714c876d6994168f66fa5e5"
