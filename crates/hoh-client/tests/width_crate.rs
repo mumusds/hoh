@@ -5596,7 +5596,19 @@ fn e1_compare(
 ) -> Result<(), String> {
     let (dev_ok, dev_out, dev_err) = dev;
     let (rel_ok, rel_out, rel_err) = rel;
+    // Both profiles compiled. An empty side is not a comparison, and a matching
+    // expansion must still carry hoh-width's module markers (R-852). A differing
+    // expansion, including one without those markers, keeps the first-diff error.
+    if dev_ok && rel_ok && (dev_out.is_empty() || rel_out.is_empty()) {
+        return Err(format!("rule=E1 item={plant} empty expansion"));
+    }
     if dev_ok && rel_ok && dev_out == rel_out {
+        let text = String::from_utf8_lossy(&dev_out);
+        for marker in E1_MODULE_MARKERS {
+            if !text.contains(marker) {
+                return Err(format!("rule=E1 item={plant} expansion missing {marker}"));
+            }
+        }
         return Ok(());
     }
     if dev_out != rel_out || dev_ok != rel_ok {
@@ -7188,6 +7200,13 @@ fn test_t07s4b2_e1_module_markers_are_required() {
     assert_eq!(literals.len(), E1_MODULE_MARKERS.len());
     assert_eq!(want, pinned, "rule=E1 item=module-markers");
     let full = literals.join("\n");
+    let full_bytes = full.as_bytes().to_vec();
+    e1_compare(
+        "markers-full",
+        (true, full_bytes.clone(), String::new()),
+        (true, full_bytes, String::new()),
+    )
+    .unwrap_or_else(|err| panic!("plant accepted: full module markers were refused ({err})"));
     for marker in literals {
         let dropped = full.replace(marker, "pub mod other {");
         let err = match e1_compare(
