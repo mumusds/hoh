@@ -88,7 +88,8 @@ pub fn persisted_block(attempt: &str, native_stream: &str, key: &str) -> String 
 }
 
 /// DC-S2C-SEQ: an aggregated diagnostic's summary `diagnostic/<activity>/<kind>/summary/<count>` (written at the
-/// stream's end, docs/m4-native-public-streams.md l.39-40) as (activity, kind, count); `None` for every other part.
+/// stream's end, docs/m4-native-public-streams.md, "流结束时的汇总条") as (activity, kind, count); `None` for every
+/// other part.
 fn summary_of(p: &Part) -> Option<(&str, &str, u64)> {
     if p.kind != "public.diagnostic" {
         return None;
@@ -102,7 +103,8 @@ fn summary_of(p: &Part) -> Option<(&str, &str, u64)> {
 }
 
 /// DC-S2C-SEQ: a held answer's end gap (written at the attempt's end with its registration's identity and offset,
-/// docs/m4-native-public-streams.md l.521-526, "attempt 结束时" to "恰有一个缺口、永不完整"; S2C2-R-105).
+/// docs/m4-native-public-streams.md "扣留的实现（CR-054 第 3 节）" / "完成永不到来（3.6）", "attempt 结束时" to
+/// "恰有一个缺口、永不完整"; S2C2-R-105).
 fn withheld_gap(p: &Part) -> bool {
     p.kind == "public.gap" && p.native_item_id.starts_with("withheld/")
 }
