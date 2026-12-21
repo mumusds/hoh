@@ -602,7 +602,8 @@ class AdapterLiveS2d0(Harness):
         self.long_evidence()
         # S2D0F-L1: exercise a long fixture root even on a machine with a short temporary directory.
         xdg=self.cache_root_that_fits(self.root/'xdg-cache')
-        for home,cache in ((self.root,None),(self.root,xdg),(self.root/('h'*48),None)):
+        # PK4D-R-101: a 37-byte HOME fits only without '.cache' (101 vs 108 bytes), so the suffix must be counted.
+        for home,cache in ((self.root,None),(self.root,xdg),(self.root/('h'*48),None),(self.cache_of_byte_length(37),None)):
             with self.subTest(xdg=cache is not None,long_home=home!=self.root):
                 self.fresh()
                 if cache is None:home=self.cache_root_that_fits(home,'.cache')
@@ -1241,6 +1242,8 @@ fi''')
         self.assertTrue(r['zombie_observed'] and r['remaining'],'M5: withhold the reap until exit')
         self.assertTrue(r['lock']['group_exists'],'M5: the group still exists at lock release')
         self.assertTrue(r['tmpdir_kept'],'M5: keep the directory for an undrained group')
+        self.assertRegex(r['stderr'],rf"kept the E-live TMPDIR \S+ \(pgid={r['member']['pgid']}; not empty after (?:TERM|KILL)\)",
+                         'M5: the kept directory names the undrained group and its ending (PK4D-R-100)')
         self.assertEqual(r['rc'],1,'M5: deadline must fail the check')
         self.assertTrue(re.search(rf"scenario group {r['member']['pgid']} not empty at exit: .*\b{r['member']['pid']}\b",
                                   r['stderr']),'M5: name the unreaped member at the deadline')
