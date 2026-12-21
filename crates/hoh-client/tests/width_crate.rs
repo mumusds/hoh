@@ -5467,6 +5467,21 @@ fn c1_pub_items(file: &str, src: &str) -> BTreeSet<String> {
     c1_public_items(file, &tokens)
 }
 
+/// Amendment 12 R-752. RED: the open-world census, which never fails an unmodelled `pub`.
+fn c2_closed_pub(file: &str, src: &str) -> Result<BTreeSet<String>, String> {
+    Ok(c1_pub_items(file, src))
+}
+
+/// Amendment 12 E1. RED: no compiler comparison, so a plant is reported as not compared.
+fn e1_expansion_difference(plant: &str, src: &str) -> Result<(), String> {
+    let _ = (plant, src);
+    Err("plant accepted: E1 comparison is not implemented".to_owned())
+}
+
+fn e1_product_expansion() -> Result<(), String> {
+    Err("plant accepted: E1 comparison is not implemented".to_owned())
+}
+
 fn c1_scan(src: &str) -> (Vec<C1Token>, Vec<(usize, &'static str)>) {
     let chars: Vec<char> = src.chars().collect();
     let mut line_of = vec![1usize; chars.len() + 1];
@@ -6025,7 +6040,15 @@ fn c5_header_set(text: &str) -> Vec<String> {
     headers
 }
 
-fn c5_closed_world(root: &Path) -> Result<(), String> {
+/// Directories the C5 walk does not enter. RED: empty, so the walk still skips every
+/// directory named `target`. GREEN fills the canonical build directories.
+fn c5_build_dirs(root: &Path) -> Vec<PathBuf> {
+    let _ = root;
+    Vec::new()
+}
+
+fn c5_walk(root: &Path, skip: &[PathBuf]) -> Result<(), String> {
+    let _ = skip;
     fn walk(dir: &Path) -> Result<(), String> {
         let entries =
             fs::read_dir(dir).map_err(|err| format!("rule=C5 item=.cargo/config.toml {err}"))?;
@@ -6059,7 +6082,11 @@ fn c5_closed_world(root: &Path) -> Result<(), String> {
         }
         Ok(())
     }
-    walk(root)?;
+    walk(root)
+}
+
+fn c5_closed_world(root: &Path) -> Result<(), String> {
+    c5_walk(root, &c5_build_dirs(root))?;
     let check = |rel: &str, allowed: &[&str]| -> Result<(), String> {
         let text = fs::read_to_string(root.join(rel))
             .map_err(|err| format!("rule=C5 item={rel} {err}"))?;
@@ -6126,8 +6153,26 @@ fn c4_word_hits(text: &str) -> Vec<String> {
     hits
 }
 
+/// Section headers and the scalar count the W11 payload must carry (Amendment 12 R-752).
+const W11_SELF_CHECK_NEEDLES: &[&str] = &[
+    "adopts ",
+    "table ",
+    "corpus ",
+    "line ",
+    "last-column ",
+    "scalar ",
+    "scalars 1112064",
+    "scalar-fns ",
+    "eligible=",
+    "itself(\u{4e00},cells=2)",
+    "..",
+    "H(",
+    "cells=",
+];
+
 fn w11_self_check(payload: &str) -> Result<(), String> {
     let mut missing = Vec::new();
+    // RED: the previous needle list. GREEN switches this loop to W11_SELF_CHECK_NEEDLES.
     for needle in [
         "scalars 1112064",
         "eligible=",
@@ -6683,4 +6728,294 @@ fn test_t07s4b2_d4_one_byte_expr_fails_naming_the_item() {
         err.contains("hoh_width::embedded::UBUNTU_26_04_X86_64_DIRECT"),
         "{err}"
     );
+}
+
+// --- Amendment 12 E1 / E2 (R-750..R-753). RED: the plants are still accepted. ---
+
+const E1_SHEBANG: &str = "#!/ \"\nfn prod() {\n    let _ = \"x\";\n    if cfg!(not(debug_assertions)) { let _ = 1; }\n}\n// \"\n";
+const E1_NESTED_COMMENT: &str = "fn prod() {\n    /* /* */ \" */\n    if cfg!(not(debug_assertions)) { let _ = 1; }\n    /* \" */\n}\n";
+const E1_CFG_FN: &str = "#[cfg(debug_assertions)]\nfn only_dev() {}\nfn caller() { only_dev(); }\n";
+const E1_DEBUG_ASSERT: &str = "fn prod() { debug_assert!(true); }\n";
+const E1_CFG_ATTR: &str = "#[cfg_attr(not(debug_assertions), inline)]\nfn prod() {}\n";
+const E1_GEN2: &str = "const ADOPTS_LAST_COLUMN_EXCEPTION: bool = false;\nfn build_production_intersection() {\n    build_with::<{ ADOPTS_LAST_COLUMN_EXCEPTION == cfg!(debug_assertions) }>();\n}\nfn build_with<const A: bool>() { let _ = A; }\n";
+
+fn e1_must_differ(plant: &str, src: &str) {
+    match e1_expansion_difference(plant, src) {
+        Err(err) if err.contains("rule=E1") && err.contains(plant) => eprintln!("{err}"),
+        other => panic!("plant accepted: {plant} passed E1 ({other:?})"),
+    }
+}
+
+#[test]
+fn test_t07s4b2_e1_shebang_differs_with_w10_c1_skipped() {
+    e1_must_differ("shebang", E1_SHEBANG);
+}
+
+#[test]
+fn test_t07s4b2_e1_nested_comment_differs_with_w10_c1_skipped() {
+    e1_must_differ("nested-comment", E1_NESTED_COMMENT);
+}
+
+#[test]
+fn test_t07s4b2_e1_cfg_debug_assertions_fn_differs() {
+    e1_must_differ("cfg-debug-assertions", E1_CFG_FN);
+}
+
+#[test]
+fn test_t07s4b2_e1_debug_assert_differs() {
+    e1_must_differ("debug-assert", E1_DEBUG_ASSERT);
+}
+
+#[test]
+fn test_t07s4b2_e1_gen2_differs() {
+    e1_must_differ("gen2", E1_GEN2);
+}
+
+#[test]
+fn test_t07s4b2_e1_cfg_attr_reports() {
+    match e1_expansion_difference("cfg-attr", E1_CFG_ATTR) {
+        Ok(()) => eprintln!("cfg_attr plant: dev and release expansions are identical"),
+        Err(err) if err.contains("rule=E1") && err.contains("cfg-attr") => {
+            eprintln!("cfg_attr plant fails E1: {err}");
+        }
+        Err(err) => panic!("plant accepted: cfg_attr comparison missing ({err})"),
+    }
+}
+
+#[test]
+fn test_t07s4b2_e1_unplanted_library_matches() {
+    match e1_product_expansion() {
+        Ok(()) => {}
+        Err(err) => panic!("plant accepted: unplanted E1 did not match ({err})"),
+    }
+}
+
+#[test]
+fn test_t07s4b2_r750_shebang_fails_c1_and_does_not_hide_cfg() {
+    let hits = token_violations("embedded.rs", E1_SHEBANG);
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=C1") && hit.contains("item=shebang")),
+        "plant accepted: shebang passed C1 ({hits:?})"
+    );
+    assert!(
+        hits.iter().any(|hit| hit.contains("rule=T4")),
+        "plant accepted: shebang hid cfg from W10 ({hits:?})"
+    );
+    eprintln!("{}", hits.join("\n"));
+}
+
+#[test]
+fn test_t07s4b2_r750_inner_attribute_is_not_a_shebang() {
+    let src = "#![no_std]\n#![forbid(unsafe_code)]\npub fn f() {}\n";
+    let hits = c1_hits("lib.rs", src);
+    assert!(
+        hits.iter().all(|hit| !hit.contains("item=shebang")),
+        "#![ was refused ({hits:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_r750_mid_file_hash_bang_fails_c1() {
+    let src = "fn f() { let _ = 1; #! let _ = 2; }\n";
+    let hits = c1_must("lib.rs", src, "shebang");
+    assert!(!hits.is_empty(), "plant accepted: mid-file #! passed C1");
+}
+
+#[test]
+fn test_t07s4b2_r751_nbsp_outside_string_fails_c1() {
+    let src = "fn f() { let\u{00a0}x = 1; }\n";
+    let hits = c1_must("lib.rs", src, "non-ascii-ws");
+    assert!(!hits.is_empty(), "plant accepted: U+00A0 passed C1");
+}
+
+#[test]
+fn test_t07s4b2_r751_line_separator_outside_string_fails_c1() {
+    let src = "fn f() { let\u{2028}x = 1; }\n";
+    let hits = c1_must("lib.rs", src, "non-ascii-ws");
+    assert!(!hits.is_empty(), "plant accepted: U+2028 passed C1");
+}
+
+#[test]
+fn test_t07s4b2_r751_raw_lifetime_fails_c1() {
+    let src = "fn f<'r#a>(_: &'r#a u8) {}\n";
+    let hits = c1_must("lib.rs", src, "raw-lifetime");
+    assert!(
+        !hits.is_empty(),
+        "plant accepted: raw lifetime 'r# passed C1"
+    );
+}
+
+#[test]
+fn test_t07s4b2_r751_doc_hidden_trailing_comma_fails_c1() {
+    let src = "#[doc(hidden,)]\npub fn f() {}\n";
+    let hits = c1_must("lib.rs", src, "doc-hidden");
+    assert!(
+        !hits.is_empty(),
+        "plant accepted: #[doc(hidden,)] passed C1"
+    );
+}
+
+#[test]
+fn test_t07s4b2_r751_doc_alias_hidden_fails_c1() {
+    let src = "#[doc(alias = \"x\", hidden)]\npub fn f() {}\n";
+    let hits = c1_must("lib.rs", src, "doc-hidden");
+    assert!(
+        !hits.is_empty(),
+        "plant accepted: #[doc(alias = \"x\", hidden)] passed C1"
+    );
+}
+
+#[test]
+fn test_t07s4b2_r751_inner_doc_hidden_fails_c1() {
+    let src = "#![doc(hidden)]\n";
+    let hits = c1_must("lib.rs", src, "doc-hidden");
+    assert!(
+        !hits.is_empty(),
+        "plant accepted: #![doc(hidden)] passed C1"
+    );
+}
+
+#[test]
+fn test_t07s4b2_r752_extern_and_const_unsafe_are_modelled() {
+    let src = "pub extern \"C\" fn exported() {}\npub extern fn plain() {}\npub const unsafe fn both() {}\n";
+    let items =
+        c2_closed_pub("lib.rs", src).expect("plant accepted: modelled pub forms were refused");
+    assert!(
+        items.contains("exported"),
+        "plant accepted: pub extern \"C\" fn passed C2 ({items:?})"
+    );
+    assert!(
+        items.contains("plain"),
+        "plant accepted: pub extern fn passed C2 ({items:?})"
+    );
+    assert!(
+        items.contains("both"),
+        "plant accepted: pub const unsafe fn passed C2 ({items:?})"
+    );
+    assert!(
+        !items.iter().any(|name| name == "unsafe"),
+        "plant accepted: pub const unsafe fn recorded as unsafe ({items:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_r752_unmodelled_pub_type_fails() {
+    match c2_closed_pub("lib.rs", "pub type Alias = u8;\n") {
+        Err(err) if err.contains("rule=C2") && err.contains("unmodelled") => {
+            eprintln!("{err}");
+        }
+        other => panic!("plant accepted: pub type passed C2 ({other:?})"),
+    }
+}
+
+#[test]
+fn test_t07s4b2_r752_unmodelled_pub_static_fails() {
+    match c2_closed_pub("lib.rs", "pub static VALUE: u8 = 1;\n") {
+        Err(err) if err.contains("rule=C2") && err.contains("unmodelled") => {}
+        other => panic!("plant accepted: pub static passed C2 ({other:?})"),
+    }
+}
+
+fn w11_complete_payload() -> String {
+    [
+        "adopts false",
+        "table direct 004E00..004E00 x Safe Itself",
+        "corpus x Itself",
+        "line demo 1",
+        "last-column x eligible=1",
+        "scalar 004E00 cells=Some(2) columns=2 el=None drawn=Itself cases=1 fb=\"<U+4E00>\"",
+        "scalars 1112064",
+        "scalar-fns check=0 count=1",
+        "itself(\u{4e00},cells=2)",
+        "..",
+        "H(",
+        "cells=",
+    ]
+    .join("\n")
+}
+
+#[test]
+fn test_t07s4b2_r752_self_check_one_mutant_per_assertion() {
+    let payload = w11_complete_payload();
+    w11_self_check(&payload).unwrap_or_else(|err| {
+        panic!("plant accepted: complete W11 payload failed the self-check ({err})")
+    });
+    for needle in W11_SELF_CHECK_NEEDLES {
+        let mutated = payload.replace(needle, "REMOVED");
+        assert_ne!(mutated, payload, "needle absent from the fixture: {needle}");
+        let err = match w11_self_check(&mutated) {
+            Err(err) => err,
+            Ok(()) => {
+                panic!("plant accepted: mutant dropping {needle:?} passed the self-check")
+            }
+        };
+        assert!(
+            err.contains("rule=C2") && err.contains(needle),
+            "mutant dropping {needle:?} was not killed ({err})"
+        );
+        eprintln!("killed {needle:?}: {err}");
+    }
+}
+
+#[test]
+fn test_t07s4b2_r752_write_scalars_records_fallback_text() {
+    let src = w11_probe_source();
+    assert!(
+        src.contains("fb={fb:?}"),
+        "plant accepted: write_scalars records only the fallback length"
+    );
+    assert!(
+        !src.contains("fallback(&cluster).len()"),
+        "plant accepted: write_scalars records only the fallback length"
+    );
+}
+
+#[test]
+fn test_t07s4b2_r753_non_registry_source_fails() {
+    let meta = serde_json::json!({
+        "packages": [
+            {"id": "hoh-width 0.0.0", "name": "hoh-width"},
+            {"id": "evil 1.0.0", "name": "evil", "source": "git+https://example.invalid/evil"}
+        ],
+        "resolve": {
+            "nodes": [
+                {"id": "hoh-width 0.0.0", "deps": [{"pkg": "evil 1.0.0"}]},
+                {"id": "evil 1.0.0", "deps": []}
+            ]
+        }
+    });
+    let scratch = scratch_dir().expect("scratch");
+    let err = check_w5_sources(&scratch.path, &meta)
+        .expect_err("plant accepted: non-registry source passed W5");
+    assert!(
+        err.contains("W5 source:") && err.contains("crate=evil") && err.contains("git+"),
+        "{err}"
+    );
+    eprintln!("{err}");
+}
+
+#[test]
+fn test_t07s4b2_r753_nested_directory_named_target_is_not_skipped() {
+    let scratch = scratch_dir().expect("scratch");
+    let dir = scratch.path.join("nested/target/.cargo");
+    fs::create_dir_all(&dir).expect("dir");
+    fs::write(dir.join("config.toml"), "[build]\n").expect("config");
+    let err =
+        c5_walk(&scratch.path, &[]).expect_err("plant accepted: nested target config passed C5");
+    assert!(
+        err.contains("rule=C5") && err.contains(".cargo/config.toml"),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_t07s4b2_r753_canonical_build_dir_is_skipped() {
+    let scratch = scratch_dir().expect("scratch");
+    let build = scratch.path.join("in-repo-target");
+    fs::create_dir_all(build.join(".cargo")).expect("dir");
+    fs::write(build.join(".cargo/config.toml"), "[build]\n").expect("config");
+    let canon = build.canonicalize().expect("canon");
+    c5_walk(&scratch.path, &[canon])
+        .unwrap_or_else(|err| panic!("plant accepted: canonical build dir was walked ({err})"));
 }

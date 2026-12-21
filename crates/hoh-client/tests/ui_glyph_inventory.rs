@@ -1768,6 +1768,11 @@ fn tok_texts(t: &[Tok]) -> Vec<String> {
     out
 }
 
+/// Amendment 12 F1 (R-700). RED: a const-bool generic is not yet refused.
+fn record_const_bool_generic(header: &str, body: &str, scan: &mut Scan) {
+    let _ = (header, body, scan);
+}
+
 fn record_build_bool(t: &[Tok], profile: &str, package: &str, body: &str, scan: &mut Scan) {
     // Amendment 10 C3+ (R-607). The seam body is exempt inside `c3_adopting_hits`.
     // Amendment 11 D2: that exemption is the exact MIR body name, not a substring.
@@ -6867,9 +6872,10 @@ fn test_t07s4b2_d1_as_width_item_forms() {
 
 #[test]
 fn test_t07s4b2_c3_production_adopting_caller_fails() {
+    // Real MIR body name, quoted from hoh-width dev MIR (`fn embedded::build_production_intersection`).
     let hits = c3_adopting_hits(
         "hoh-width",
-        "build_production_intersection",
+        "embedded::build_production_intersection",
         &["build_intersection_adopting", "(", "true", ")"],
     );
     assert!(
@@ -6879,7 +6885,7 @@ fn test_t07s4b2_c3_production_adopting_caller_fails() {
     );
     let turbofish = c3_adopting_hits(
         "hoh-width",
-        "build_production_intersection",
+        "embedded::build_production_intersection",
         &["build_intersection", "::", "<", "true"],
     );
     assert!(
@@ -6887,6 +6893,127 @@ fn test_t07s4b2_c3_production_adopting_caller_fails() {
             .iter()
             .any(|hit| { hit.contains("rule=C3+") && hit.contains("build_intersection::<true>") }),
         "plant accepted: build_intersection::<true> outside the seam passed C3+ ({turbofish:?})"
+    );
+}
+
+fn r700_hits(line: &str, body: &str) -> Result<Vec<String>, String> {
+    let tokens = lex(line)?;
+    let mut scan = Scan::default();
+    record_build_bool(&tokens, "dev", "hoh-width", body, &mut scan);
+    Ok(scan
+        .width_env_hits
+        .iter()
+        .map(|(_, hit)| hit.clone())
+        .collect())
+}
+
+#[test]
+fn test_t07s4b2_r700_gen_nonliteral_const_arg_fails() {
+    let hits = r700_hits(
+        "    _0 = embedded::build_intersection::<A>() -> [return: bb1, unwind continue];",
+        "embedded::build_production_intersection",
+    )
+    .expect("lex");
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=C3+") && hit.contains("non-literal")),
+        "plant accepted: build_intersection::<A> passed C3+ ({hits:?})"
+    );
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=G4") && hit.contains("non-literal")),
+        "plant accepted: build_intersection::<A> passed G4 ({hits:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_r700_gen2_const_expr_arg_fails() {
+    let hits = r700_hits(
+        "    _0 = embedded::build_intersection::<{ ADOPTS_LAST_COLUMN_EXCEPTION }>() -> bb1;",
+        "embedded::build_with",
+    )
+    .expect("lex");
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=C3+") && hit.contains("non-literal")),
+        "plant accepted: const-expr argument passed C3+ ({hits:?})"
+    );
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=G4") && hit.contains("non-literal")),
+        "plant accepted: const-expr argument passed G4 ({hits:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_r700_intersection_build_nonliteral_fails() {
+    let hits = r700_hits(
+        "    _0 = Intersection::build::<A>() -> bb1;",
+        "embedded::build_production_intersection",
+    )
+    .expect("lex");
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=C3+") && hit.contains("non-literal")),
+        "plant accepted: Intersection::build::<A> passed C3+ ({hits:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_r700_literal_false_is_not_a_nonliteral_hit() {
+    let hits = r700_hits(
+        "    _0 = embedded::build_intersection::<false>() -> [return: bb1, unwind continue];",
+        "embedded::build_production_intersection",
+    )
+    .expect("lex");
+    assert!(
+        hits.iter().all(|hit| !hit.contains("non-literal")),
+        "literal false was refused ({hits:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_r700_nested_const_bool_generic_fails() {
+    let header = "fn embedded::build_production_intersection::build_with<const A: bool>() -> () {";
+    let body = "embedded::build_production_intersection::build_with<const A: bool>";
+    let mut scan = Scan::default();
+    record_const_bool_generic(header, body, &mut scan);
+    let hits: Vec<String> = scan
+        .width_env_hits
+        .iter()
+        .map(|(_, hit)| hit.clone())
+        .collect();
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=C3+") && hit.contains("const-bool-generic")),
+        "plant accepted: nested const-bool generic passed C3+ ({hits:?})"
+    );
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=G4") && hit.contains("const-bool-generic")),
+        "plant accepted: nested const-bool generic passed G4 ({hits:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_r700_wrapper_const_bool_generic_fails() {
+    let header = "fn embedded::build_with<const A: bool>() -> () {";
+    let body = "embedded::build_with<const A: bool>";
+    let mut scan = Scan::default();
+    record_const_bool_generic(header, body, &mut scan);
+    let hits: Vec<String> = scan
+        .width_env_hits
+        .iter()
+        .map(|(_, hit)| hit.clone())
+        .collect();
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=C3+") && hit.contains(body)),
+        "plant accepted: build_with<const A: bool> passed C3+ ({hits:?})"
+    );
+    assert!(
+        hits.iter().any(|hit| hit.contains("rule=G4")),
+        "plant accepted: build_with<const A: bool> passed G4 ({hits:?})"
     );
 }
 
@@ -7046,11 +7173,35 @@ fn test_t07s4b2_d2_adopting_fast_is_not_the_seam() {
 
 #[test]
 fn test_t07s4b2_d2_promoted_constants_of_the_seam_are_exempt() {
-    for body in SEAM_PROMOTED_CONST {
+    // Literals quoted from hoh-width MIR, not read back from SEAM_PROMOTED_CONST (R-701, m15).
+    // `const embedded::build_intersection_adopting::{constant#0}: bool = const true;`
+    // `const embedded::build_intersection_adopting::{constant#1}: bool = const false;`
+    for body in [
+        "embedded::build_intersection_adopting::{constant#0}",
+        "embedded::build_intersection_adopting::{constant#1}",
+    ] {
         let hits = c3_adopting_hits("hoh-width", body, &["build_intersection_adopting"]);
         assert!(
             hits.is_empty(),
             "seam promoted constant was refused: rule=D2 item={body} ({hits:?})"
+        );
+    }
+    assert_eq!(
+        SEAM_PROMOTED_CONST,
+        [
+            "embedded::build_intersection_adopting::{constant#0}",
+            "embedded::build_intersection_adopting::{constant#1}",
+        ]
+    );
+    for body in [
+        "embedded::build_production_intersection",
+        "embedded::build_production_intersection::{constant#0}",
+    ] {
+        let hits = c3_adopting_hits("hoh-width", body, &["build_intersection_adopting"]);
+        assert!(
+            hits.iter()
+                .any(|hit| hit.contains("rule=D2") && hit.contains(body)),
+            "plant accepted: {body} was exempt ({hits:?})"
         );
     }
     for body in [
