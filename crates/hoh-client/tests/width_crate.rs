@@ -7153,6 +7153,63 @@ fn test_t07s4b2_e1_cfg_attr_reports() {
     e1_must_differ("cfg-attr", E1_CFG_ATTR);
 }
 
+fn e1_names_first_difference(err: &str, plant: &str) -> bool {
+    let prefix = format!("rule=E1 item={plant} line=");
+    err.starts_with(&prefix) && err.contains(" dev=") && err.contains(" rel=")
+}
+
+#[test]
+fn test_t07s4b2_g3a_e1_plants_name_the_first_difference() {
+    let plants = [
+        ("shebang", E1_SHEBANG),
+        ("nested-comment", E1_NESTED_COMMENT),
+        ("cfg-debug-assertions", E1_CFG_FN),
+        ("debug-assert", E1_DEBUG_ASSERT),
+        ("gen2", E1_GEN2),
+        ("cfg-attr", E1_CFG_ATTR),
+    ];
+    for (plant, src) in plants {
+        let err = match e1_expansion_difference(plant, src) {
+            Err(err) => err,
+            Ok(()) => panic!("plant accepted: {plant} passed E1 (Ok(()))"),
+        };
+        assert!(
+            e1_names_first_difference(&err, plant),
+            "plant accepted: {plant} did not name the first difference ({err})"
+        );
+    }
+}
+
+/// A plant with no dev/release difference must not satisfy the E1 negative.
+/// On the pre-G3b head the marker premise produces an E1 error and
+/// `e1_must_differ` accepts it.
+#[test]
+fn test_t07s4b2_g3a_no_difference_must_not_satisfy_e1_must_differ() {
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        e1_must_differ("nodiff-helper", "fn prod() {}\n");
+    }));
+    let payload = caught.expect_err("e1_must_differ accepted a no-difference plant");
+    let text = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        text.contains("plant accepted: nodiff-helper passed E1"),
+        "unexpected panic ({text})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_g3b_no_difference_plant_is_equal() {
+    // A plant with no dev/release difference is not an E1 failure. On the
+    // pre-G3b head the marker premise rejects it anyway.
+    match e1_expansion_difference("no-diff", "fn prod() {}\n") {
+        Ok(()) => {}
+        Err(err) => panic!("no-difference plant failed E1 ({err})"),
+    }
+}
+
 /// Module markers of the unplanted hoh-width expansion (both profiles, probe1-e1-closure.log).
 const E1_MODULE_MARKERS: [&str; 5] = [
     "pub mod classify {",

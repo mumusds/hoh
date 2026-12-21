@@ -7667,6 +7667,328 @@ fn test_t07s4b2_r800_probe_flag_const_bool_generic_fails() {
     );
 }
 
+/// Amendment 14 G3f. Real `-Zunpretty=hir-tree` lines. Plant: tiny hoh-width (trait TrMethod fn tr_default<const A: bool>, trait TrConst<const A: bool>, struct S<const A: bool = false> with impl S<true>, type Flag = bool; fn f<const A: Flag>()). Command: RUSTC_BOOTSTRAP=hoh_width cargo rustc --quiet --offline --locked --manifest-path <plant>/Cargo.toml --lib --profile dev --target-dir <own> -- --cap-lints=allow -Zunpretty=hir-tree
+/// trait default method TrMethod::tr_default. Each line is verbatim.
+const G3F_HIR_TRAIT_DEFAULT: &str = r###"DefId(0:4 ~ hoh_width[5816]::TrMethod::tr_default) => OwnerNodes {
+    node: ParentedNode {
+        parent: 4294967040,
+        node: TraitItem(
+            TraitItem {
+                ident: tr_default#0,
+                owner_id: DefId(0:4 ~ hoh_width[5816]::TrMethod::tr_default),
+                generics: Generics {
+                    params: [
+                        GenericParam {
+                            hir_id: HirId(DefId(0:4 ~ hoh_width[5816]::TrMethod::tr_default).7),
+                            def_id: DefId(0:5 ~ hoh_width[5816]::TrMethod::tr_default::A),
+                            name: Plain(
+                                A#0,
+                            ),
+                            span: src/lib.rs:4:19: 4:32 (#0),
+                            pure_wrt_drop: false,
+                            kind: Const {
+                                ty: Ty {
+                                    hir_id: HirId(DefId(0:4 ~ hoh_width[5816]::TrMethod::tr_default).5),
+                                    span: src/lib.rs:4:28: 4:32 (#0),
+                                    kind: Path(
+                                        Resolved(
+                                            None,
+                                            Path {
+                                                span: src/lib.rs:4:28: 4:32 (#0),
+                                                res: PrimTy(
+                                                    Bool,
+                                                ),
+                                                segments: [
+                                                    PathSegment {
+                                                        ident: bool#0,
+                                                        hir_id: HirId(DefId(0:4 ~ hoh_width[5816]::TrMethod::tr_default).6),
+                                                        res: PrimTy(
+                                                            Bool,
+                                                        ),
+                                                        args: None,
+                                                        infer_args: false,
+                                                        delegation_child_segment: false,
+                                                    },
+                                                ],
+                                            },
+                                        ),
+                                    ),
+                                },
+                                default: None,
+                            },
+                            colon_span: None,
+                            source: Generics,
+                        },
+"###;
+
+/// trait const parameter TrConst. Each line is verbatim.
+const G3F_HIR_TRAIT_CONST: &str = r###"DefId(0:6 ~ hoh_width[5816]::TrConst) => OwnerNodes {
+    node: ParentedNode {
+        parent: 4294967040,
+        node: Item(
+            Item {
+                owner_id: DefId(0:6 ~ hoh_width[5816]::TrConst),
+                kind: Trait {
+                    impl_restriction: ImplRestriction {
+                        kind: Unrestricted,
+                        span: src/lib.rs:9:1: 9:1 (#0),
+                    },
+                    constness: NotConst,
+                    is_auto: No,
+                    safety: Safe,
+                    ident: TrConst#0,
+                    generics: Generics {
+                        params: [
+                            GenericParam {
+                                hir_id: HirId(DefId(0:6 ~ hoh_width[5816]::TrConst).3),
+                                def_id: DefId(0:7 ~ hoh_width[5816]::TrConst::A),
+                                name: Plain(
+                                    A#0,
+                                ),
+                                span: src/lib.rs:9:15: 9:28 (#0),
+                                pure_wrt_drop: false,
+                                kind: Const {
+                                    ty: Ty {
+                                        hir_id: HirId(DefId(0:6 ~ hoh_width[5816]::TrConst).1),
+                                        span: src/lib.rs:9:24: 9:28 (#0),
+                                        kind: Path(
+                                            Resolved(
+                                                None,
+                                                Path {
+                                                    span: src/lib.rs:9:24: 9:28 (#0),
+                                                    res: PrimTy(
+                                                        Bool,
+                                                    ),
+                                                    segments: [
+                                                        PathSegment {
+                                                            ident: bool#0,
+                                                            hir_id: HirId(DefId(0:6 ~ hoh_width[5816]::TrConst).2),
+                                                            res: PrimTy(
+                                                                Bool,
+                                                            ),
+                                                            args: None,
+                                                            infer_args: false,
+                                                            delegation_child_segment: false,
+                                                        },
+                                                    ],
+                                                },
+                                            ),
+                                        ),
+                                    },
+                                    default: None,
+                                },
+                                colon_span: None,
+                                source: Generics,
+                            },
+"###;
+
+/// struct S<const A: bool = false>. Each line is verbatim.
+const G3F_HIR_STRUCT_DEFAULT: &str = r###"DefId(0:9 ~ hoh_width[5816]::S) => OwnerNodes {
+    node: ParentedNode {
+        parent: 4294967040,
+        node: Item(
+            Item {
+                owner_id: DefId(0:9 ~ hoh_width[5816]::S),
+                kind: Struct(
+                    S#0,
+                    Generics {
+                        params: [
+                            GenericParam {
+                                hir_id: HirId(DefId(0:9 ~ hoh_width[5816]::S).6),
+                                def_id: DefId(0:11 ~ hoh_width[5816]::S::A),
+                                name: Plain(
+                                    A#0,
+                                ),
+                                span: src/lib.rs:15:14: 15:35 (#0),
+                                pure_wrt_drop: false,
+                                kind: Const {
+                                    ty: Ty {
+                                        hir_id: HirId(DefId(0:9 ~ hoh_width[5816]::S).1),
+                                        span: src/lib.rs:15:23: 15:27 (#0),
+                                        kind: Path(
+                                            Resolved(
+                                                None,
+                                                Path {
+                                                    span: src/lib.rs:15:23: 15:27 (#0),
+                                                    res: PrimTy(
+                                                        Bool,
+                                                    ),
+                                                    segments: [
+                                                        PathSegment {
+                                                            ident: bool#0,
+                                                            hir_id: HirId(DefId(0:9 ~ hoh_width[5816]::S).2),
+                                                            res: PrimTy(
+                                                                Bool,
+                                                            ),
+                                                            args: None,
+                                                            infer_args: false,
+                                                            delegation_child_segment: false,
+                                                        },
+                                                    ],
+                                                },
+                                            ),
+                                        ),
+                                    },
+                                    default: Some(
+                                        ConstArg {
+                                            hir_id: HirId(DefId(0:9 ~ hoh_width[5816]::S).5),
+                                            kind: Anon(
+                                                AnonConst {
+                                                    hir_id: HirId(DefId(0:9 ~ hoh_width[5816]::S).3),
+                                                    def_id: DefId(0:12 ~ hoh_width[5816]::S::{constant#0}),
+                                                    body: BodyId {
+                                                        hir_id: HirId(DefId(0:9 ~ hoh_width[5816]::S).4),
+                                                    },
+                                                    span: src/lib.rs:15:30: 15:35 (#0),
+                                                },
+                                            ),
+                                            span: src/lib.rs:15:30: 15:35 (#0),
+                                        },
+                                    ),
+                                },
+                                colon_span: None,
+                                source: Generics,
+                            },
+"###;
+
+/// fn f<const A: Flag>(). Each line is verbatim.
+const G3F_HIR_FLAG_FN: &str = r###"DefId(0:17 ~ hoh_width[5816]::f) => OwnerNodes {
+    node: ParentedNode {
+        parent: 4294967040,
+        node: Item(
+            Item {
+                owner_id: DefId(0:17 ~ hoh_width[5816]::f),
+                kind: Fn {
+                    sig: FnSig {
+                        header: FnHeader {
+                            safety: Normal(
+                                Safe,
+                            ),
+                            constness: NotConst,
+                            asyncness: NotAsync,
+                            abi: Rust,
+                        },
+                        decl: FnDecl {
+                            inputs: [],
+                            output: Return(
+                                Ty {
+                                    hir_id: HirId(DefId(0:17 ~ hoh_width[5816]::f).8),
+                                    span: src/lib.rs:25:30: 25:34 (#0),
+                                    kind: Path(
+                                        Resolved(
+                                            None,
+                                            Path {
+                                                span: src/lib.rs:25:30: 25:34 (#0),
+                                                res: PrimTy(
+                                                    Bool,
+                                                ),
+                                                segments: [
+                                                    PathSegment {
+                                                        ident: bool#0,
+                                                        hir_id: HirId(DefId(0:17 ~ hoh_width[5816]::f).9),
+                                                        res: PrimTy(
+                                                            Bool,
+                                                        ),
+                                                        args: None,
+                                                        infer_args: false,
+                                                        delegation_child_segment: false,
+                                                    },
+                                                ],
+                                            },
+                                        ),
+                                    ),
+                                },
+                            ),
+                            fn_decl_kind: FnDeclFlags(
+                                "ImplicitSelfKind(None)",
+                                "NoLifetimeElision",
+                            ),
+                        },
+                        span: src/lib.rs:25:1: 25:34 (#0),
+                    },
+                    ident: f#0,
+                    generics: Generics {
+                        params: [
+                            GenericParam {
+                                hir_id: HirId(DefId(0:17 ~ hoh_width[5816]::f).7),
+                                def_id: DefId(0:18 ~ hoh_width[5816]::f::A),
+                                name: Plain(
+                                    A#0,
+                                ),
+                                span: src/lib.rs:25:10: 25:23 (#0),
+                                pure_wrt_drop: false,
+                                kind: Const {
+                                    ty: Ty {
+                                        hir_id: HirId(DefId(0:17 ~ hoh_width[5816]::f).5),
+                                        span: src/lib.rs:25:19: 25:23 (#0),
+                                        kind: Path(
+                                            Resolved(
+                                                None,
+                                                Path {
+                                                    span: src/lib.rs:25:19: 25:23 (#0),
+                                                    res: Def(
+                                                        TyAlias,
+                                                        DefId(0:16 ~ hoh_width[5816]::Flag),
+                                                    ),
+                                                    segments: [
+                                                        PathSegment {
+                                                            ident: Flag#0,
+                                                            hir_id: HirId(DefId(0:17 ~ hoh_width[5816]::f).6),
+                                                            res: Def(
+                                                                TyAlias,
+                                                                DefId(0:16 ~ hoh_width[5816]::Flag),
+                                                            ),
+                                                            args: None,
+                                                            infer_args: false,
+                                                            delegation_child_segment: false,
+                                                        },
+                                                    ],
+                                                },
+                                            ),
+                                        ),
+                                    },
+                                    default: None,
+                                },
+                                colon_span: None,
+                                source: Generics,
+                            },
+"###;
+
+fn assert_closed_const_generic(hir: &str, item: &str) {
+    let hits = hir_const_bool_hits(hir);
+    let c3 = format!("rule=C3+ item={item} const-bool-generic");
+    let g4 = format!("rule=G4 item={item} const-bool-generic");
+    assert!(
+        hits.iter().any(|hit| hit == &c3),
+        "plant accepted: {c3} did not fire ({hits:?})"
+    );
+    assert!(
+        hits.iter().any(|hit| hit == &g4),
+        "plant accepted: {g4} did not fire ({hits:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_g3f_trait_default_method_const_param_fails() {
+    assert_closed_const_generic(G3F_HIR_TRAIT_DEFAULT, "TrMethod::tr_default");
+}
+
+#[test]
+fn test_t07s4b2_g3f_trait_const_param_fails() {
+    assert_closed_const_generic(G3F_HIR_TRAIT_CONST, "TrConst");
+}
+
+#[test]
+fn test_t07s4b2_g3f_struct_default_with_concrete_impl_fails() {
+    // The const parameter is on `S`. The concrete `impl S<true>` has `params: []`.
+    assert_closed_const_generic(G3F_HIR_STRUCT_DEFAULT, "S");
+}
+
+#[test]
+fn test_t07s4b2_g3f_flag_alias_const_param_fails() {
+    assert_closed_const_generic(G3F_HIR_FLAG_FN, "f");
+}
+
 #[test]
 fn test_t07s4b2_r801_twoarg_second_const_arg_fails() {
     // Plant twoarg dev MIR, body embedded::build_production_intersection.
