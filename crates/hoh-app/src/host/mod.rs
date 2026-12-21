@@ -538,9 +538,10 @@ impl Host {
         .await
         .map_err(StartError::store)?;
         let socket = files.join("host.sock");
-        if socket.as_os_str().len() > SOCKET_PATH_MAX {
+        let length = socket.as_os_str().len();
+        if length > SOCKET_PATH_MAX {
             return Err(StartError::other(format!(
-                "the socket path {} is longer than {SOCKET_PATH_MAX} bytes",
+                "the socket path {} is {length} bytes, longer than {SOCKET_PATH_MAX} bytes",
                 socket.display()
             )));
         }
