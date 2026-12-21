@@ -1,4 +1,5 @@
-"""M4 pre-QA package PK9: tools/common.py terminate_group (COMMON-TERMGROUP, CR-069). Synthetic processes only; every process a test starts is ended by its recorded pid and
+"""M4 pre-QA package PK9: tools/common.py terminate_group (COMMON-TERMGROUP, CR-069) and tools/agent_task.py's parent
+session variables (LOW16-S1B-3). Synthetic processes only; every process a test starts is ended by its recorded pid and
 start time, never by name."""
 import os,signal,subprocess,sys,tempfile,threading,time,unittest
 from pathlib import Path
@@ -6,6 +7,7 @@ from unittest.mock import patch
 import helpers  # noqa: F401  (puts tools/ on sys.path)
 import common
 from common import Terminated,execute,install_interrupt_handlers,restore_handlers,terminate_group
+import agent_task
 
 def stat_fields(pid):
     """(state, pgid, start time) of `pid` from /proc, or None when it is gone."""
@@ -190,5 +192,14 @@ class TerminateGroup(unittest.TestCase):
         self.assertTrue(alive(member),'premise: the member outlived every SIGKILL')
         notes=' '.join(getattr(error,'__notes__',()))
         self.assertIn(str(pgid),notes,f'the unproved group {pgid} is not named on the outcome: notes={notes!r}')
+
+class ParentSessionVariables(unittest.TestCase):
+    def test_pk9_low16_s1b_3_child_env_drops_the_parent_session_notes_and_cwd_variables(self):
+        # LOW16-S1B-3: two more variables a parent Claude Code session gives its children (T11 S1-b launch plan).
+        names=('CLAUDE_CODE_CHILD_NOTES_DIR','CLAUDE_CODE_HIDE_CWD')
+        with patch.dict(os.environ,{n:'pk9-parent-value' for n in names}):
+            env=agent_task.child_env('pk9-attempt')
+        self.assertEqual(sorted(set(names)&env.keys()),[],'parent-session variables reach the delegated session')
+        self.assertEqual(env[agent_task.PARENT_ENV],'pk9-attempt')
 
 if __name__=='__main__':unittest.main()
