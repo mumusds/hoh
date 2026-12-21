@@ -294,7 +294,7 @@ PYFAIL
         exit 1
       fi
     fi
-    scenario_pid=""
+    scenario_pid="" ending="no running scenario"
   fi
 }
 live claude claude_live claude_live_turns_resume_and_cancel
