@@ -1688,8 +1688,24 @@ impl Store {
         at: std::time::SystemTime,
         draw: u32,
     ) -> Result<i64, PersistError> {
+        self.reconcile_apply_with_gap(row, (disposition, process), cause, at, draw, None)
+            .await
+    }
+
+    /// Like [`Self::reconcile_apply`], with the gap from a live drain when the executor lost the outcome.
+    /// The writer records it only if this disposition actually ends the attempt.
+    pub async fn reconcile_apply_with_gap(
+        &self,
+        row: UnfinishedRow,
+        (disposition, process): (crate::reconcile::Disposition, crate::reconcile::Process),
+        cause: &'static str,
+        at: std::time::SystemTime,
+        draw: u32,
+        public_end_gap: Option<crate::public_output::PublicEndGap>,
+    ) -> Result<i64, PersistError> {
         self.reconcile_event(reconcile::ReconcileJob::Apply(Box::new(reconcile::Apply {
             row,
+            public_end_gap,
             disposition,
             process,
             cause,

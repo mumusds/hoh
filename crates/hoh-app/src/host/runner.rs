@@ -853,7 +853,7 @@ async fn tick(
         let entry = common.inflight.lock().ok().and_then(|mut f| f.remove(&id));
         let last = held_back.get(&id).map(|(_, seen)| seen.clone());
         match held
-            .item(settle(common, &id, entry, "lease_expired", last.as_deref()).await)?
+            .item(settle(common, &id, entry, "lease_expired", last.as_deref(), None).await)?
             .flatten()
         {
             Some((Disposition::Unreaped, seen)) => {
@@ -1193,6 +1193,7 @@ async fn tick(
                 entry,
                 stop.reason,
                 last.as_deref(),
+                None,
             )
             .await,
         )?;
@@ -1247,7 +1248,7 @@ async fn tick(
                     let _ = writeln!(std::io::stderr(), "hoh host: an attempt of the runner: {e}");
                     let entry = Entry { work, task: None };
                     // Its run stopped meanwhile: nothing to settle and nothing to say (Held).
-                    if let Err(e) = settle(&common, &id, Some(entry), "runner_error", None)
+                    if let Err(e) = settle(&common, &id, Some(entry), "runner_error", None, None)
                         .await
                         .or_else(|e| {
                             hoh_core::persistence::hold::Failure::try_from(e).map_or(Ok(None), Err)
@@ -1901,6 +1902,7 @@ async fn attempt(
             entry.map(|e| Entry { task: None, ..e }),
             "executor_lost",
             None,
+            None,
         )
         .await?;
         use std::io::Write as _;
@@ -1961,7 +1963,7 @@ async fn attempt(
         // taken as a failure to run again (M2T05R-04). The public drain is finished first (S2BP-R-303): it stores what
         // it can within its wait and hands over the held answers' registrations it could not store, so the settle's end
         // transaction writes each with its gap (CR-054 section 3.6), as a cancel's does.
-        let _ = public.finish(Some(store)).await;
+        let public_end_gap = public.finish(Some(store)).await;
         let entry = common.inflight.lock().ok().and_then(|mut f| f.remove(&id));
         settle(
             common,
@@ -1969,6 +1971,7 @@ async fn attempt(
             entry.map(|e| Entry { task: None, ..e }),
             "executor_lost",
             None,
+            public_end_gap,
         )
         .await?;
         return Ok(());
@@ -2331,7 +2334,7 @@ async fn refuse_draft_gate(
         store,
         &common.shared.root,
         row,
-        (disposition, process),
+        (disposition, process, None),
         "draft_gate_refused",
         common.clock.now(),
         common.jitter.draw(),
@@ -2690,6 +2693,7 @@ async fn settle(
     entry: Option<Entry>,
     cause: &'static str,
     last: Option<&str>,
+    public_end_gap: Option<hoh_core::public_output::PublicEndGap>,
 ) -> Result<Option<(Disposition, String)>, PersistError> {
     common.shared.hooks.runner_of(RunnerPoint::Settling, id);
     let (work, task) = match entry {
@@ -2859,7 +2863,7 @@ async fn settle(
         store,
         &common.shared.root,
         row,
-        (disposition.clone(), process),
+        (disposition.clone(), process, public_end_gap),
         cause,
         common.clock.now(),
         common.jitter.draw(),

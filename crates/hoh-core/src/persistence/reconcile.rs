@@ -72,6 +72,7 @@ pub struct UnfinishedRow {
 #[derive(Debug, Clone)]
 pub(super) struct Apply {
     pub row: UnfinishedRow,
+    pub public_end_gap: Option<crate::public_output::PublicEndGap>,
     pub disposition: Disposition,
     pub process: Process,
     pub cause: &'static str,
@@ -336,6 +337,7 @@ fn apply(
 ) -> Result<ReconcileDone, PersistError> {
     let Apply {
         row,
+        public_end_gap,
         disposition,
         process,
         cause,
@@ -583,6 +585,14 @@ fn apply(
             kind: crate::kinds::ProducedEventKind::ReconcileDiagnostic,
             payload,
         });
+    }
+    // Use the transition in this transaction, including cancellation. Only an actual end has
+    // repaired the retained facts. In particular, an unreaped attempt is still pending.
+    if let Some(to) = attempt_to
+        && (to.is_terminal() || to == AttemptState::UnknownEffect)
+        && let Some(end) = public_end_gap
+    {
+        events.push(super::public::ended(&tx, &row.attempt_id, end, ctx)?);
     }
     events.extend(task_events);
     let done = writer::write(
