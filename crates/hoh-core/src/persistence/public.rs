@@ -937,11 +937,7 @@ impl super::Store {
         self.writer.unwritten_count(attempt)
     }
 
-    pub async fn debug_seed_public_attempt(
-        &self,
-        db: &std::path::Path,
-    ) -> Result<(), PersistError> {
-        use crate::lifecycle::AttemptState;
+    async fn prepare_public_attempt(&self, db: &std::path::Path) -> Result<(), PersistError> {
         {
             let conn = Connection::open(db).map_err(sqlite_error)?;
             conn.busy_timeout(std::time::Duration::from_secs(5))
@@ -963,7 +959,29 @@ impl super::Store {
             config_revision: 1,
             agent: None,
         })
-        .await?;
+        .await
+    }
+
+    /// The same fixture at PREPARED, with a pending dispatch for the scripted host runner.
+    pub async fn debug_dispatch_public_attempt(
+        &self,
+        db: &std::path::Path,
+    ) -> Result<(), PersistError> {
+        self.prepare_public_attempt(db).await?;
+        Connection::open(db).map_err(sqlite_error)?.execute(
+            "INSERT INTO outbox(message_id,event_seq,run_id,recipient_role,payload_json,state) \
+             SELECT 'dispatch',seq,'r','developer','{}','PENDING' FROM events WHERE event_id='a/PREPARED'",
+            [],
+        ).map_err(sqlite_error)?;
+        Ok(())
+    }
+
+    pub async fn debug_seed_public_attempt(
+        &self,
+        db: &std::path::Path,
+    ) -> Result<(), PersistError> {
+        use crate::lifecycle::AttemptState;
+        self.prepare_public_attempt(db).await?;
         for (from, to, facts) in [
             (
                 AttemptState::Prepared,

@@ -152,6 +152,7 @@ pub(super) fn end(
     tracking: &Tracking,
     settings: &ReconcileSettings,
     lineage: Option<Lineage>,
+    #[cfg(test)] proc_root: Option<std::path::PathBuf>,
 ) -> (Process, Option<Holders>) {
     // Recorded by a host that saw another world: nothing seen here is the attempt's (M2T06R-900).
     if let Tracking::Foreign(why) = tracking {
@@ -168,6 +169,10 @@ pub(super) fn end(
         .born(row.process_start_id.as_deref())
         .by_cgroup(cgroup.is_some())
         .lineage(lineage);
+    #[cfg(test)]
+    {
+        outside = outside.with_root(proc_root);
+    }
     let (term, kill) = (settings.term_grace, settings.kill_grace);
     let group = match seen {
         // Its group cannot be told apart: no signal may go to it (ADR-019 decision 8). Its cgroup, by membership, is
@@ -271,7 +276,15 @@ fn process_of(
     settings: &ReconcileSettings,
     lineage: Option<Lineage>,
 ) -> Result<(Process, Option<Holders>), PersistError> {
-    Ok(end(inspect(row), row, tracking, settings, lineage))
+    Ok(end(
+        inspect(row),
+        row,
+        tracking,
+        settings,
+        lineage,
+        #[cfg(test)]
+        None,
+    ))
 }
 
 /// A stop as the reconcile records it.
@@ -702,6 +715,7 @@ mod tests {
             &row,
             &Tracking::Foreign("elsewhere".to_owned()),
             &ReconcileSettings::default(),
+            None,
             None,
         );
         assert!(

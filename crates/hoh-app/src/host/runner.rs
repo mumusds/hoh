@@ -2277,6 +2277,8 @@ async fn refuse_draft_gate(
             &tracking,
             &settings,
             lineage,
+            #[cfg(test)]
+            None,
         )
     })
     .await
@@ -2728,6 +2730,8 @@ async fn settle(
     );
     let executor = common.executor.clone();
     let repeated = last.map(str::to_owned);
+    #[cfg(test)]
+    let proc_root = common.shared.hooks.proc_root();
     let stop = super::begun::spawn_blocking(move || {
         // A record of another world is one finding, whatever it names here: written once, not at every retry
         // (M2T06R-1054); the end keeps it uncertain.
@@ -2751,7 +2755,15 @@ async fn settle(
             found,
             finding,
             sent,
-            reconcile::end(seen, &scanned, &tracking, &settings, lineage),
+            reconcile::end(
+                seen,
+                &scanned,
+                &tracking,
+                &settings,
+                lineage,
+                #[cfg(test)]
+                proc_root,
+            ),
         ))
     })
     .await
@@ -3054,5 +3066,323 @@ mod unreaped_tests {
         let named = unreaped_payload("T1/attempt-1", &[], "d", &one);
         assert_eq!(named["holders"], one.json());
         assert_eq!(named["more"], json!(0));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hoh_agents::public_stream::{Mode, Receiver, channel};
+    use hoh_core::persistence::{FaultHooks, Options, Store, debug_count_native_parts, selftest};
+    use std::sync::mpsc;
+
+    type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    /// No drain progress, and no PublicHanded reply until finish has returned its upper bound.
+    /// The real runner uses the same process proof on an empty or unreadable fixture process tree.
+    #[derive(Debug)]
+    struct Script {
+        proc_root: std::path::PathBuf,
+        stream: Mutex<Option<Receiver>>,
+        release: mpsc::Sender<()>,
+        released: Mutex<mpsc::Receiver<()>>,
+        normal: bool,
+    }
+
+    impl HostHooks for Script {
+        fn public_drain_gate(&self, _: &str) -> Option<Arc<tokio::sync::Notify>> {
+            Some(Arc::new(tokio::sync::Notify::new()))
+        }
+
+        fn proc_root(&self) -> Option<std::path::PathBuf> {
+            Some(self.proc_root.clone())
+        }
+    }
+
+    impl FaultHooks for Script {
+        fn before_job(&self, job: &'static str) {
+            if job == "PublicHanded" {
+                self.released
+                    .lock()
+                    .expect("gate")
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("drain dropped");
+            }
+        }
+    }
+
+    impl Executor for Script {
+        fn deliver(&self, _: &Work) -> oneshot::Receiver<Result<(), String>> {
+            let (ack, taken) = oneshot::channel();
+            ack.send(Ok(())).expect("receipt");
+            taken
+        }
+
+        fn start(&self, _: &Work) -> Result<Started, Refusal> {
+            use std::os::unix::process::CommandExt as _;
+            // Own a real leader until the runner records its identity. Reap it before losing the end.
+            let mut child = std::process::Command::new("true")
+                .process_group(0)
+                .spawn()
+                .expect("leader");
+            let pid = child.id();
+            let (send, ended) = oneshot::channel();
+            let normal = self.normal;
+            let mut gate = Gate::new(move || {
+                assert!(child.wait().expect("reap").success());
+                if normal {
+                    send.send(Outcome {
+                        success: false,
+                        detail: "PROTOCOL_INCOMPLETE".into(),
+                        class: FailureClass::Decision,
+                        group_gone: true,
+                        observed: Default::default(),
+                        unknown_effect: false,
+                        retry_at: None,
+                    })
+                    .expect("normal end");
+                }
+                Ok(())
+            });
+            if let Some(stream) = self.stream.lock().expect("stream").take() {
+                gate = gate.with_public_stream(stream);
+            }
+            Ok(Started {
+                pid,
+                gate,
+                ended,
+                prompt: None,
+                ran: None,
+            })
+        }
+
+        fn release_public_stream(&self, _: &Work) {
+            self.release.send(()).expect("release writer");
+        }
+    }
+
+    async fn queued_body() -> Receiver {
+        use hoh_agents::compat::{
+            Agent, AgentEntry, Suite, SuiteStatus, Transport, admission::Admission,
+        };
+        use hoh_core::public_output::{PublicKind, PublicPart};
+        let hash = "a".repeat(64);
+        let entry = AgentEntry {
+            cli_version: "fixture".into(),
+            launcher_path: "launcher".into(),
+            launcher_sha256: hash.clone(),
+            implementation_path: "implementation".into(),
+            implementation_sha256: hash.clone(),
+            transport: Transport::StreamJson,
+            help_sha256: hash.clone(),
+            schema_sha256: None,
+            capabilities: Default::default(),
+            suite: Suite {
+                status: SuiteStatus::NotRun,
+                fixture_set_sha256: hash,
+                run_at: None,
+                cases: None,
+            },
+        };
+        let admission = Admission::of(None, Agent::Claude, &entry, "suite", None);
+        let (publisher, receiver) = channel(Mode::Claude, &admission);
+        publisher
+            .send(PublicPart {
+                native_stream: "claude".into(),
+                native_item_id: "body".into(),
+                block_key: "body".into(),
+                stream: "text".into(),
+                part: 0,
+                received_offset: 37,
+                first_offset: 0,
+                kind: PublicKind::Message,
+                text: "body".into(),
+                speaker: Some("assistant".into()),
+                name: None,
+                activity: None,
+                model: None,
+                usage: None,
+                redacted: false,
+                complete: false,
+                frame_kind: None,
+                count: None,
+                input_id: None,
+                withheld_bytes: None,
+            })
+            .await
+            .expect("queued before start");
+        receiver
+    }
+
+    async fn run_turn(stream: Option<Receiver>, normal: bool, proof: bool) -> R<Vec<Value>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let proc_root = root.join("proc");
+        if proof {
+            std::fs::create_dir_all(proc_root.join("sys/kernel"))?;
+            std::fs::write(proc_root.join("sys/kernel/ns_last_pid"), b"1000\n")?;
+        }
+        let (release, released) = mpsc::channel();
+        let script = Arc::new(Script {
+            proc_root,
+            stream: Mutex::new(stream),
+            release,
+            released: Mutex::new(released),
+            normal,
+        });
+        let db = root.join(".hoh/state.db");
+        let store = Store::open(
+            &db,
+            Options {
+                wal_probe: Some(selftest::ProbeCommand {
+                    program: std::env::current_exe()?,
+                    args: [
+                        "host::public_stream::tests::group_commit::wal_probe_helper",
+                        "--exact",
+                        "--ignored",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ]
+                    .map(std::ffi::OsString::from)
+                    .to_vec(),
+                    env: Vec::new(),
+                    answer_timeout: Duration::from_secs(10),
+                }),
+                faults: script.clone(),
+                ..Options::new(hoh_core::spawn::Direct::shared())
+            },
+        )?;
+        store.debug_dispatch_public_attempt(&db).await?;
+        let shared = Arc::new(Shared {
+            store,
+            root: root.to_path_buf(),
+            project_id: "p".into(),
+            hooks: script.clone(),
+            artifact_cache: Default::default(),
+            readers: Default::default(),
+            token: String::new(),
+            port: 0,
+            stop: watch::channel(false).1,
+            subscribers: Default::default(),
+            opened: Default::default(),
+            commands_posted: Default::default(),
+            cgroups: None,
+            me: None,
+            held: Default::default(),
+            search_cache: crate::host::artifact_search::SearchValidationCache::new(),
+            sse_stats: Default::default(),
+            collect_in_artifact_search: Default::default(),
+            before_artifact_search_file_open: Default::default(),
+            input_file_before_verify: Default::default(),
+        });
+        let common = Arc::new(Common {
+            shared: shared.clone(),
+            executor: script,
+            host_epoch: 1,
+            passes: AtomicU64::new(0),
+            settings: ReconcileSettings {
+                term_grace: Duration::ZERO,
+                kill_grace: Duration::ZERO,
+                ..Default::default()
+            },
+            clock: Arc::new(hoh_core::delivery::SystemClock),
+            jitter: Arc::new(Jitter::new(1)),
+            inflight: Default::default(),
+            undelivered: Default::default(),
+            unsupervised: Default::default(),
+            runs: root.join("runs"),
+            watchdog: Default::default(),
+            latching: Default::default(),
+        });
+        let notice = DispatchNotice {
+            message_id: "dispatch".into(),
+            run_id: "r".into(),
+            task_id: "t".into(),
+            attempt_id: "a".into(),
+            role: "developer".into(),
+            assignment: hoh_core::persistence::Assignment {
+                role_epoch: 1,
+                config_revision: 1,
+                ..Default::default()
+            },
+        };
+        let work = Work {
+            project_id: "p".into(),
+            run_id: notice.run_id.clone(),
+            task_id: notice.task_id.clone(),
+            attempt_id: notice.attempt_id.clone(),
+            role: notice.role.clone(),
+            effect_key: work_key("a"),
+            assignment: notice.assignment.clone(),
+            run_dir: None,
+            helpers: None,
+        };
+        attempt(&common, work, notice).await?;
+        assert_eq!(debug_count_native_parts(&db, "a")?, 0);
+        let events = shared.store.reader()?.events("r")?;
+        if !normal {
+            let (_, settled) = events
+                .iter()
+                .find(|(kind, _)| kind == "reconcile.attempt")
+                .ok_or("missing settle")?;
+            assert_eq!(settled["cause"], "executor_lost");
+            assert_eq!(
+                settled["disposition"],
+                if proof { "unknown_effect" } else { "unreaped" }
+            );
+            let rows = shared.store.reconcile_scan("p", common.clock.now()).await?;
+            if proof {
+                assert!(rows.is_empty());
+                assert_eq!(settled["attempt"]["to"], "UNKNOWN_EFFECT");
+            } else {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].state, hoh_core::lifecycle::AttemptState::Running);
+                assert_eq!(rows[0].effects[0].state, EffectState::Started);
+                assert!(settled["attempt"]["to"].is_null());
+            }
+        }
+        Ok(events
+            .into_iter()
+            .filter_map(|(kind, p)| (kind == "public.gap").then_some(p))
+            .collect())
+    }
+
+    /// LOW17-R-102: a dropped outcome sender must not discard the stream's loss accounting.
+    #[tokio::test]
+    async fn test_011_05_executor_lost_keeps_the_same_end_gap_as_normal_finish() -> R {
+        let normal = run_turn(Some(queued_body().await), true, true).await?;
+        assert_eq!(normal.len(), 1);
+        let gap = &normal[0];
+        assert_eq!(gap["block_id"], "a/public/end");
+        assert_eq!(gap["reason"], "public_storage_interrupted_at_process_end");
+        assert_eq!(
+            gap["unrecorded_upper_bound"],
+            "reconciliation_deadline_passed"
+        );
+        assert_eq!(gap["unrecorded_parts"], 1);
+        assert_eq!(gap["first_dropped_offset"], 37);
+        assert_eq!(gap["dropped_bytes"], 4);
+        assert_eq!(gap["current"], false);
+        assert_eq!(gap["complete"], false);
+        let lost = run_turn(Some(queued_body().await), false, true).await?;
+        assert_eq!(lost, normal, "executor_lost must persist the drain's gap");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_011_05_executor_lost_without_proof_stays_pending_without_a_gap() -> R {
+        assert!(
+            run_turn(Some(queued_body().await), false, false)
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_011_05_executor_lost_without_a_stream_writes_no_gap() -> R {
+        assert!(run_turn(None, false, true).await?.is_empty());
+        Ok(())
     }
 }
