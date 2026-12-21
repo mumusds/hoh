@@ -566,6 +566,7 @@ fn under_start_lock(
     }
     // Under the lock: a host another client started meanwhile is the one.
     if let Some(host) = running(project) {
+        let _ = rustix::fs::flock(directory, rustix::fs::FlockOperation::Unlock);
         return Ok(host);
     }
     // The start waits its own WAIT for the host it starts, the 10 s its failures name, from now: `end` bounds the
