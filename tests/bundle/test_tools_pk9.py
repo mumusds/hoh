@@ -21,6 +21,13 @@ def alive(identity):
     pid,start=identity;st=stat_fields(pid)
     return st is not None and st[2]==start and st[0]!='Z'
 
+def end_if_alive(identity):
+    """SIGKILL to the process recorded as (pid, start time) while it is still that process. One that exits between the
+    check and the signal is already what this wants (FLAKE-51): ESRCH is not an error, every other error raises."""
+    if alive(identity):
+        try:os.kill(identity[0],signal.SIGKILL)
+        except ProcessLookupError:pass
+
 def leader_state(pid):
     """The leader as waitid sees it without reaping it: running, exited (unreaped) or reaped."""
     try:info=os.waitid(os.P_PID,pid,os.WEXITED|os.WNOHANG|os.WNOWAIT)
@@ -54,9 +61,7 @@ class Group:
         """SIGKILL to what is still ours by pid and start time, the leader reaped, the member waited for (its parent
         is the reaper it was given)."""
         for ident in (self.member,self.leader):
-            if ident and alive(ident):
-                try:os.kill(ident[0],signal.SIGKILL)
-                except ProcessLookupError:pass
+            if ident:end_if_alive(ident)
         try:self.proc.wait(timeout=10)
         except subprocess.TimeoutExpired:pass
         deadline=time.monotonic()+10
@@ -156,7 +161,7 @@ class TerminateGroup(unittest.TestCase):
             member=None
             if pidfile.exists():
                 pid=int(pidfile.read_text());st=stat_fields(pid)
-                if st is not None:member=(pid,st[2]);self.addCleanup(lambda:alive(member) and os.kill(member[0],signal.SIGKILL))
+                if st is not None:member=(pid,st[2]);self.addCleanup(end_if_alive,member)
                 if when_ready is not None:when_ready()
             t.join(60)
         self.assertIsNotNone(member,'the member did not start')
