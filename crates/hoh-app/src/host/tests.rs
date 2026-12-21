@@ -82,14 +82,21 @@ fn s2d_rca_010_a_socket_path_too_long_names_its_length_and_the_limit()
     std::fs::create_dir_all(&project)?;
     let length = project.join(".hoh").join("host.sock").as_os_str().len();
     assert!(length > super::SOCKET_PATH_MAX, "premise: {length} bytes");
+    let mut config = super::HostConfig::new(&project);
+    // The store's WAL self-test runs before the socket is checked; its second process is this test binary.
+    config.store.wal_probe = Some(wal_probe()?);
     let runtime = tokio::runtime::Runtime::new()?;
-    let message = match runtime.block_on(super::Host::start(super::HostConfig::new(&project))) {
+    let message = match runtime.block_on(super::Host::start(config)) {
         Ok(host) => {
             runtime.block_on(host.shutdown());
             return Err("a host started whose socket path does not fit".into());
         }
         Err(e) => e.to_string(),
     };
+    assert!(
+        message.contains("the socket path"),
+        "premise: the start was not refused for its socket path: {message}"
+    );
     assert!(
         message.contains(&format!("is {length} bytes")),
         "the path's length {length} is not named: {message}"
@@ -99,4 +106,29 @@ fn s2d_rca_010_a_socket_path_too_long_names_its_length_and_the_limit()
         "the limit is not named: {message}"
     );
     Ok(())
+}
+
+/// The WAL self-test's second process for a host a unit test starts: this test binary running [`wal_probe_helper`]
+/// (as `verify::freeze::tests` does for its store).
+fn wal_probe() -> std::io::Result<hoh_core::persistence::selftest::ProbeCommand> {
+    Ok(hoh_core::persistence::selftest::ProbeCommand {
+        program: std::env::current_exe()?,
+        args: [
+            "host::tests::wal_probe_helper",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ]
+        .map(Into::into)
+        .to_vec(),
+        env: vec![],
+        answer_timeout: std::time::Duration::from_secs(10),
+    })
+}
+
+#[test]
+#[ignore]
+fn wal_probe_helper() {
+    std::process::exit(hoh_core::persistence::selftest::probe_main());
 }
