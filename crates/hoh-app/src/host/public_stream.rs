@@ -343,22 +343,21 @@ async fn store_group(
             }
             Err(_) => {
                 drop(blocked.take());
-                if let Some(since) = since {
-                    // The drain can be aborted at any await. Store the whole fallback before
-                    // diagnostics, counting a second Busy under the same part's event id.
-                    let group_delay = since.elapsed();
-                    let mut delays = Vec::with_capacity(pending.len());
-                    for mut item in pending {
-                        let extra = store_pending(store, receiver, attempt, epoch, &mut item).await;
-                        delays.push(group_delay + extra.unwrap_or_default());
-                    }
-                    for (part, delay) in parts.iter().zip(delays) {
-                        record_backpressure(store, attempt, epoch, project, run, part, delay).await;
-                    }
-                } else {
-                    for item in pending {
-                        store_one(store, receiver, attempt, epoch, project, run, item).await;
-                    }
+                // The drain can be aborted at any await. Finish every fallback write before
+                // reporting Busy, even when only a single part encountered it.
+                let group_delay = since.map(|start| start.elapsed());
+                let mut diagnostics = Vec::new();
+                for (part, mut item) in parts.iter().zip(pending) {
+                    let extra = store_pending(store, receiver, attempt, epoch, &mut item).await;
+                    let delay = match (group_delay, extra) {
+                        (Some(group), Some(single)) => group + single,
+                        (Some(delay), None) | (None, Some(delay)) => delay,
+                        (None, None) => continue,
+                    };
+                    diagnostics.push((part, delay));
+                }
+                for (part, delay) in diagnostics {
+                    record_backpressure(store, attempt, epoch, project, run, part, delay).await;
                 }
                 return;
             }
