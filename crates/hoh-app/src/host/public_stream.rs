@@ -2910,9 +2910,32 @@ mod tests {
         /// even a second Busy on the single path must leave both commits ahead of that cut.
         #[tokio::test]
         async fn test_011_05_pk4c_fallback_stores_every_part_before_diagnostics() {
+            let delays = fallback_delays(true).await;
+            // PK4C-R-131: both share the group's 50 ms retry. Only the first retries
+            // another 50 ms, even if the group wait alone already exceeded 100 ms.
+            let [first, second] = delays.as_slice() else {
+                panic!("expected both diagnostics: {delays:?}");
+            };
+            assert!(*second >= 50, "group wait: {delays:?}");
+            assert!(*first >= *second + 50, "group plus first part: {delays:?}");
+        }
+
+        /// PK4C-R-130: a direct group refusal can still meet Busy on the first part.
+        #[tokio::test]
+        async fn test_011_05_pk4c_fallback_without_group_busy_stores_every_part_before_diagnostics()
+        {
+            let delays = fallback_delays(false).await;
+            assert!(
+                matches!(delays.as_slice(), [first] if *first >= 50),
+                "{delays:?}"
+            );
+        }
+
+        async fn fallback_delays(group_busy: bool) -> Vec<u64> {
             #[derive(Debug, Default)]
             struct BusyFallback {
                 job: Mutex<&'static str>,
+                group_busy: bool,
                 group: AtomicUsize,
                 single: AtomicUsize,
                 diagnostics: AtomicUsize,
@@ -2926,7 +2949,10 @@ mod tests {
                 }
                 fn before_commit(&self) -> Result<(), PersistError> {
                     match *self.job.lock().expect("job") {
-                        "PublicGroup" if self.group.fetch_add(1, Ordering::SeqCst) == 0 => {
+                        "PublicGroup"
+                            if self.group.fetch_add(1, Ordering::SeqCst) == 0
+                                && self.group_busy =>
+                        {
                             Err(PersistError::Busy("group".into()))
                         }
                         "PublicGroup" => Err(PersistError::Storage("fallback".into())),
@@ -2938,33 +2964,46 @@ mod tests {
                 }
             }
             let dir = tempfile::tempdir().expect("dir");
-            let hooks = Arc::new(BusyFallback::default());
+            let hooks = Arc::new(BusyFallback {
+                group_busy,
+                ..BusyFallback::default()
+            });
             let (store, _) = open_store(&dir, hooks.clone()).await;
             let before = hooks.diagnostics.load(Ordering::SeqCst);
             let mut receiver = send_all(&[("first", "one"), ("second", "two")]).await;
             drain_received(&store, &mut receiver, "a", 1, "p", "r")
                 .await
                 .expect("drain");
-            assert_eq!(hooks.group.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                hooks.group.load(Ordering::SeqCst),
+                if group_busy { 2 } else { 1 }
+            );
             assert_eq!(hooks.single.load(Ordering::SeqCst), 3);
             let events = store.reader().expect("reader").events("r").expect("events");
+            let mut delays = Vec::new();
             let order: Vec<_> = events
                 .iter()
                 .filter_map(|(kind, p)| match kind.as_str() {
                     "public.message" => p["native_item_id"].as_str(),
                     "runner.diagnostic" if p["reason"] == "public_storage_backpressure" => {
+                        delays.push(p["blocked_ms"].as_u64().expect("blocked_ms"));
                         Some("diagnostic")
                     }
                     _ => None,
                 })
                 .collect();
-            assert_eq!(order, ["first", "second", "diagnostic", "diagnostic"]);
+            if group_busy {
+                assert_eq!(order, ["first", "second", "diagnostic", "diagnostic"]);
+            } else {
+                assert_eq!(order, ["first", "second", "diagnostic"]);
+            }
             assert_eq!(
                 hooks.diagnostics.load(Ordering::SeqCst) - before,
-                2,
+                if group_busy { 2 } else { 1 },
                 "one write per diagnostic identity"
             );
             assert_eq!(receiver.loss.summary().unrecorded, 0);
+            delays
         }
 
         /// C5SSE-R-355: a group that hits `Busy` and then a non-`Busy` error falls back one by one and still

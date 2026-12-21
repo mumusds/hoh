@@ -2761,7 +2761,7 @@ mod tests {
             .await
             .expect("reader ends");
         assert!(!report.eof);
-        let Ok((Event::Frame(Frame::Line(bytes)), _, route)) = rx.try_recv() else {
+        let Ok((Event::Frame(Frame::Line(bytes)), verdict, route)) = rx.try_recv() else {
             panic!("missing pending frame");
         };
         assert_eq!(bytes, line.as_bytes());
@@ -2771,6 +2771,19 @@ mod tests {
             matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)),
             "no frame after abandon"
         );
+
+        // PK4C-R-101: abandoning the public send must not change the driver's verdict.
+        let (publisher, receiver) = crate::public_stream::channel(
+            mode,
+            &crate::compat::admission::testing::admitted(mode.transport()),
+        );
+        let (delivered, _) =
+            read_stdout_for_test(json_line(line).as_bytes(), publisher, Some(receiver)).await;
+        let [(Event::Frame(Frame::Line(control)), Some(expected))] = delivered.as_slice() else {
+            panic!("expected one judged frame without abandon");
+        };
+        assert_eq!(control, &bytes);
+        assert_eq!(verdict, Some(*expected));
     }
 
     #[tokio::test]
@@ -2845,6 +2858,19 @@ mod tests {
             ),
             (1, "hello world\n".len() as u64, Some(1), 0),
             "the batch dropped by abandon is counted for the process-end gap: {summary:?}"
+        );
+        // PK4C-R-100: driver delivery does not advance the abandoned public offset.
+        let unfinished: Vec<_> = queued
+            .iter()
+            .filter(|p| {
+                p.kind == hoh_core::public_output::PublicKind::Gap
+                    && p.activity.as_deref() == Some("native_stream_unfinished")
+            })
+            .map(|p| (p.native_item_id.as_str(), Some(p.received_offset)))
+            .collect();
+        assert_eq!(
+            unfinished,
+            [("gap/1/native_stream_unfinished", summary.first_offset)]
         );
         Ok(())
     }
