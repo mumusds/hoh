@@ -324,7 +324,8 @@ def main(argv=None)->int:
         if report_error:return 65
         return 0 if ok else (rc if 1<=rc<=125 else 1)
     except (KeyboardInterrupt,Terminated) as exc:
-        record.update(status='INTERRUPTED',finished_at=utcnow(),error=type(exc).__name__);atomic_json(out/'attempt.json',record);return 130
+        # Its notes stay with it: an unproved process group, a recorded signal (CR-069, PK9-R-152).
+        record.update(status='INTERRUPTED',finished_at=utcnow(),error='; '.join([type(exc).__name__,*getattr(exc,'__notes__',())]));atomic_json(out/'attempt.json',record);return 130
     except Exception as exc:
         record.update(status='BRIDGE_FAILED',finished_at=utcnow(),error=f'{type(exc).__name__}: {exc}');atomic_json(out/'attempt.json',record)
         print(str(exc),file=sys.stderr);return 1
