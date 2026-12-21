@@ -6505,21 +6505,25 @@ fn c1_must(file: &str, src: &str, item: &str) -> Vec<String> {
 
 #[test]
 fn test_t07s4b2_c1_accepted_forms_name_amendment_10() {
-    for form in [
+    // The lexer does not read `C1_ACCEPTED_FORMS`. Set equality is the pin:
+    // dropping, adding or renaming an entry fails by that entry's name.
+    let literals = [
         "identifier",
+        "keyword",
+        "lifetime",
+        "punctuation",
+        "numeric",
         "string",
         "byte-string",
         "char",
         "byte-char",
         "line-comment",
         "doc-comment",
-        "numeric",
-    ] {
-        assert!(
-            C1_ACCEPTED_FORMS.contains(&form),
-            "Amendment 10 accepted form missing: {form}"
-        );
-    }
+    ];
+    let pinned: BTreeSet<&str> = C1_ACCEPTED_FORMS.iter().copied().collect();
+    let want: BTreeSet<&str> = literals.into_iter().collect();
+    assert_eq!(literals.len(), C1_ACCEPTED_FORMS.len());
+    assert_eq!(want, pinned, "rule=C1 item=accepted-forms");
 }
 
 #[test]
@@ -6626,11 +6630,60 @@ fn test_t07s4b2_c2_census_matches_lexer() -> Result<(), String> {
             .into_owned();
         found.extend(c1_pub_items(&file, &text)?);
     }
+    let literals = [
+        "ADOPTS_LAST_COLUMN_EXCEPTION",
+        "FALLBACK_ASCII",
+        "Intersection::cells",
+        "Intersection::check_fallback",
+        "Intersection::columns",
+        "Intersection::draw",
+        "Intersection::embedded",
+        "Intersection::last_column_eligible_cells",
+        "Intersection::last_column_eligible_count",
+        "Intersection::layout",
+        "Intersection::of",
+        "PATHS",
+        "PathTable::case_results",
+        "classify::CANONICAL_CASES",
+        "classify::COLUMNS",
+        "classify::CaseResults::all_safe",
+        "classify::CaseResults::has_any_unsafe",
+        "classify::CaseResults::is_well_formed",
+        "classify::CaseResults::union_reasons",
+        "classify::ROWS",
+        "classify::RULER",
+        "classify::classify",
+        "classify::classify_cases",
+        "classify::decode",
+        "classify::encode",
+        "classify::outer_line",
+        "classify::text",
+        "compress",
+        "embedded::EMBEDDED_PLATFORMS",
+        "embedded::build_intersection_adopting",
+        "embedded::build_production_intersection",
+        "embedded::embedded_table_bytes",
+        "embedded::load_embedded_tables",
+        "expand",
+        "fallback",
+        "observed::PathTable::from_measurements_json",
+    ];
     let pinned: BTreeSet<&str> = C2_API_CENSUS.iter().copied().collect();
-    let got: BTreeSet<&str> = found.iter().map(String::as_str).collect();
-    if got != pinned {
+    let want: BTreeSet<&str> = literals.into_iter().collect();
+    if literals.len() != C2_API_CENSUS.len() || want != pinned {
         return Err(format!(
-            "rule=C2 item=census found={got:?} pinned={pinned:?}"
+            "rule=C2 item=census literals={want:?} pinned={pinned:?}"
+        ));
+    }
+    let got: BTreeSet<&str> = found.iter().map(String::as_str).collect();
+    for name in literals {
+        if !got.contains(name) {
+            return Err(format!("rule=C2 item=census missing {name}"));
+        }
+    }
+    if got != want {
+        return Err(format!(
+            "rule=C2 item=census found={got:?} literals={want:?}"
         ));
     }
     Ok(())
@@ -6737,6 +6790,33 @@ fn test_t07s4b2_c4_word_check_rejects_shell_plants() {
 
 #[test]
 fn test_t07s4b2_c5_real_headers_are_the_listed_set() {
+    let root_literals = [
+        "workspace",
+        "workspace.package",
+        "workspace.lints.rust",
+        "workspace.lints.clippy",
+    ];
+    let width_literals = [
+        "package",
+        "lib",
+        "dependencies",
+        "dev-dependencies",
+        "lints",
+    ];
+    let root_pinned: BTreeSet<&str> = C5_ROOT_HEADERS.iter().copied().collect();
+    let width_pinned: BTreeSet<&str> = C5_WIDTH_HEADERS.iter().copied().collect();
+    assert_eq!(root_literals.len(), C5_ROOT_HEADERS.len());
+    assert_eq!(width_literals.len(), C5_WIDTH_HEADERS.len());
+    assert_eq!(
+        BTreeSet::from(root_literals),
+        root_pinned,
+        "rule=C5 item=headers file=Cargo.toml"
+    );
+    assert_eq!(
+        BTreeSet::from(width_literals),
+        width_pinned,
+        "rule=C5 item=headers file=crates/hoh-width/Cargo.toml"
+    );
     let root = fs::read_to_string(repo_root().join("Cargo.toml")).expect("root toml");
     let width =
         fs::read_to_string(repo_root().join("crates/hoh-width/Cargo.toml")).expect("width toml");
@@ -6744,14 +6824,17 @@ fn test_t07s4b2_c5_real_headers_are_the_listed_set() {
         |headers: &[&str]| -> Vec<String> { headers.iter().map(|s| (*s).to_owned()).collect() };
     assert_eq!(
         c5_header_set(&root),
-        owned(C5_ROOT_HEADERS),
+        owned(&root_literals),
         "rule=C5 item=headers file=Cargo.toml"
     );
     assert_eq!(
         c5_header_set(&width),
-        owned(C5_WIDTH_HEADERS),
+        owned(&width_literals),
         "rule=C5 item=headers file=crates/hoh-width/Cargo.toml"
     );
+    // `check_w5` calls `check_w5_patch`, which refuses a real header missing from the allowlist.
+    check_w5_patch(&repo_root())
+        .unwrap_or_else(|err| panic!("plant accepted: real headers failed the W5 entry ({err})"));
 }
 
 fn c5_plant_root(extra_root: &str, cargo_config: bool) -> Result<Scratch, String> {
@@ -7055,13 +7138,138 @@ fn test_t07s4b2_e1_gen2_differs() {
 
 #[test]
 fn test_t07s4b2_e1_cfg_attr_reports() {
-    match e1_expansion_difference("cfg-attr", E1_CFG_ATTR) {
-        Ok(()) => eprintln!("cfg_attr plant: dev and release expansions are identical"),
-        Err(err) if err.contains("rule=E1") && err.contains("cfg-attr") => {
-            eprintln!("cfg_attr plant fails E1: {err}");
-        }
-        Err(err) => panic!("plant accepted: cfg_attr comparison missing ({err})"),
+    e1_must_differ("cfg-attr", E1_CFG_ATTR);
+}
+
+/// Module markers of the unplanted hoh-width expansion (both profiles, probe1-e1-closure.log).
+const E1_MODULE_MARKERS: [&str; 5] = [
+    "pub mod classify {",
+    "pub mod embedded {",
+    "pub mod observed {",
+    "mod width_serde {",
+    "mod client_tests {",
+];
+
+#[test]
+fn test_t07s4b2_e1_empty_expansion_is_refused() {
+    let err = e1_compare(
+        "empty",
+        (true, Vec::new(), String::new()),
+        (true, Vec::new(), String::new()),
+    )
+    .expect_err("plant accepted: two empty expansions passed E1");
+    assert!(
+        err.contains("rule=E1") && err.contains("item=empty") && err.contains("empty"),
+        "{err}"
+    );
+    let err = e1_compare(
+        "empty-dev",
+        (true, Vec::new(), String::new()),
+        (true, b"pub mod embedded {\n".to_vec(), String::new()),
+    )
+    .expect_err("plant accepted: an empty dev expansion passed E1");
+    assert!(
+        err.contains("rule=E1") && err.contains("item=empty-dev") && err.contains("empty"),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_t07s4b2_e1_module_markers_are_required() {
+    let literals = [
+        "pub mod classify {",
+        "pub mod embedded {",
+        "pub mod observed {",
+        "mod width_serde {",
+        "mod client_tests {",
+    ];
+    let pinned: BTreeSet<&str> = E1_MODULE_MARKERS.iter().copied().collect();
+    let want: BTreeSet<&str> = literals.into_iter().collect();
+    assert_eq!(literals.len(), E1_MODULE_MARKERS.len());
+    assert_eq!(want, pinned, "rule=E1 item=module-markers");
+    let full = literals.join("\n");
+    for marker in literals {
+        let dropped = full.replace(marker, "pub mod other {");
+        let err = match e1_compare(
+            "markers",
+            (true, dropped.clone().into_bytes(), String::new()),
+            (true, dropped.into_bytes(), String::new()),
+        ) {
+            Err(err) => err,
+            Ok(()) => panic!("plant accepted: expansion missing {marker} passed E1"),
+        };
+        assert!(
+            err.contains("rule=E1") && err.contains("item=markers") && err.contains(marker),
+            "missing marker {marker} was not named ({err})"
+        );
     }
+}
+
+#[test]
+fn test_t07s4b2_r850_w5_direct_deps_are_literals() {
+    let literals = ["serde", "serde_json", "unicode-segmentation"];
+    let pinned: BTreeSet<&str> = W5_DIRECT_DEPS.iter().copied().collect();
+    let want: BTreeSet<&str> = literals.into_iter().collect();
+    assert_eq!(literals.len(), W5_DIRECT_DEPS.len());
+    assert_eq!(want, pinned, "rule=W5 item=direct-deps");
+    for name in literals {
+        let scratch = scratch_dir().expect("scratch");
+        let mut root_toml = workspace_toml("\"crates/hoh-width\"");
+        root_toml.push_str(&format!(
+            "\n[patch.crates-io]\n{name} = {{ path = \"missing\" }}\n"
+        ));
+        fs::write(scratch.path.join("Cargo.toml"), &root_toml).expect("toml");
+        write_width_crate(&scratch.path, width_manifest(), width_lib()).expect("width");
+        let err =
+            check_w5(&scratch.path).expect_err("plant accepted: patch of {name} passed check_w5");
+        assert!(
+            err.contains("W5 source: patch crate=") && err.contains(name),
+            "mutant dropping {name} was not killed through check_w5 ({err})"
+        );
+    }
+}
+
+#[test]
+fn test_t07s4b2_r851_check_w5_refuses_non_registry_source() {
+    // `evil` stays outside the workspace directory. Cargo treats an in-workspace
+    // path dependency as a member, and that fails the closure bullet before sources.
+    let scratch = scratch_dir().expect("scratch");
+    let root = scratch.path.join("ws");
+    fs::create_dir_all(&root).expect("ws");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/hoh-width\", \"tools/width-oracle\"]\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+    )
+    .expect("workspace");
+    let manifest = width_manifest().replacen(
+        "[lints]\n",
+        "evil = { path = \"../../../evil\" }\n\n[lints]\n",
+        1,
+    );
+    write_width_crate(&root, &manifest, width_lib()).expect("width");
+    let oracle = root.join("tools/width-oracle");
+    fs::create_dir_all(oracle.join("src")).expect("oracle dir");
+    fs::write(
+        oracle.join("Cargo.toml"),
+        "[package]\nname = \"hoh-width-oracle\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/lib.rs\"\n",
+    )
+    .expect("oracle toml");
+    fs::write(oracle.join("src/lib.rs"), "#![no_std]\n").expect("oracle lib");
+    let evil = scratch.path.join("evil");
+    fs::create_dir_all(evil.join("src")).expect("evil dir");
+    fs::write(
+        evil.join("Cargo.toml"),
+        "[package]\nname = \"evil\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/lib.rs\"\n",
+    )
+    .expect("evil toml");
+    fs::write(evil.join("src/lib.rs"), "#![no_std]\n").expect("evil lib");
+    let err =
+        check_w5(&root).expect_err("plant accepted: non-registry path source passed check_w5");
+    assert!(
+        err.contains("W5 source:") && err.contains("crate=evil") && err.contains("source=path"),
+        "{err}"
+    );
+    eprintln!("{err}");
 }
 
 #[test]
@@ -7219,11 +7427,30 @@ fn w11_complete_payload() -> String {
 
 #[test]
 fn test_t07s4b2_r752_self_check_one_mutant_per_assertion() {
+    let literals = [
+        "adopts ",
+        "table ",
+        "corpus ",
+        "line ",
+        "last-column ",
+        "scalar ",
+        "scalars 1112064",
+        "scalar-fns ",
+        "eligible=",
+        "itself(\u{4e00},cells=2)",
+        "..",
+        "H(",
+        "cells=",
+    ];
+    let pinned: BTreeSet<&str> = W11_SELF_CHECK_NEEDLES.iter().copied().collect();
+    let want: BTreeSet<&str> = literals.into_iter().collect();
+    assert_eq!(literals.len(), W11_SELF_CHECK_NEEDLES.len());
+    assert_eq!(want, pinned, "rule=C2 item=self-check needles");
     let payload = w11_complete_payload();
     w11_self_check(&payload).unwrap_or_else(|err| {
         panic!("plant accepted: complete W11 payload failed the self-check ({err})")
     });
-    for needle in W11_SELF_CHECK_NEEDLES.iter().copied() {
+    for needle in literals {
         let mutated = payload.replace(needle, "REMOVED");
         assert_ne!(mutated, payload, "needle absent from the fixture: {needle}");
         let err = match w11_self_check(&mutated) {

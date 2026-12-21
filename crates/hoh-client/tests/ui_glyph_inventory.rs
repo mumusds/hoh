@@ -1780,6 +1780,21 @@ const R700_BUILDERS: &[&str] = &[
     "intersect_sequences",
 ];
 
+/// HIR paths of the four builders (`-Zunpretty=hir-tree`, exact path after `]::`).
+/// `{impl#1}::build` is Intersection::build. Not the MIR body spellings in `R700_BUILDERS`.
+const R700_HIR_BUILDERS: &[&str] = &[
+    "embedded::build_intersection",
+    "{impl#1}::build",
+    "intersect_ranges",
+    "intersect_sequences",
+];
+
+/// Amendment 13 G2b (R-800). RED: returns no hits until the hir-tree reader
+/// records a `GenericParam` of `kind: Const` whose type is `bool`.
+fn hir_const_bool_hits(_hir: &str) -> Vec<String> {
+    Vec::new()
+}
+
 fn r700_path(name: &str) -> &str {
     match name.find("<const ") {
         Some(at) => name[..at].trim_end(),
@@ -6968,8 +6983,9 @@ fn r700_hits(line: &str, body: &str) -> Result<Vec<String>, String> {
 
 #[test]
 fn test_t07s4b2_r700_gen_nonliteral_const_arg_fails() {
+    // Plant gen dev MIR, body embedded::build_production_intersection. Command: scripts/emit-mir.sh (the scan's MIR command): RUSTC_BOOTSTRAP=<members> cargo rustc -p hoh-width --lib --profile dev --locked -- --cap-lints=allow --emit=mir=<f> -Ztrim-diagnostic-paths=false -Zinline-mir=no -Zno-codegen
     let hits = r700_hits(
-        "    _0 = embedded::build_intersection::<A>() -> [return: bb1, unwind continue];",
+        "        _0 = embedded::build_intersection::<A>() -> [return: bb1, unwind continue];",
         "embedded::build_production_intersection",
     )
     .expect("lex");
@@ -6987,8 +7003,11 @@ fn test_t07s4b2_r700_gen_nonliteral_const_arg_fails() {
 
 #[test]
 fn test_t07s4b2_r700_gen2_const_expr_arg_fails() {
+    // Plant gen2 dev MIR, body `embedded::build_with` (not a builder).
+    // Command: scripts/emit-mir.sh (the scan's MIR command): RUSTC_BOOTSTRAP=<members> cargo rustc -p hoh-width --lib --profile dev --locked -- --cap-lints=allow --emit=mir=<f> -Ztrim-diagnostic-paths=false -Zinline-mir=no -Zno-codegen
+    // Quoted from mir-excerpts.txt. rustc prints `<A>`, not `::<{ ADOPTS_LAST_COLUMN_EXCEPTION }>`.
     let hits = r700_hits(
-        "    _0 = embedded::build_intersection::<{ ADOPTS_LAST_COLUMN_EXCEPTION }>() -> bb1;",
+        "        _0 = embedded::build_intersection::<A>() -> [return: bb1, unwind continue];",
         "embedded::build_with",
     )
     .expect("lex");
@@ -7006,8 +7025,11 @@ fn test_t07s4b2_r700_gen2_const_expr_arg_fails() {
 
 #[test]
 fn test_t07s4b2_r700_intersection_build_nonliteral_fails() {
+    // Plant: unplanted hoh-width dev MIR. The line is inside body
+    // `embedded::build_intersection`; this test attributes it to the production
+    // entry, which is not a builder. Command: scripts/emit-mir.sh (the scan's MIR command): RUSTC_BOOTSTRAP=<members> cargo rustc -p hoh-width --lib --profile dev --locked -- --cap-lints=allow --emit=mir=<f> -Ztrim-diagnostic-paths=false -Zinline-mir=no -Zno-codegen
     let hits = r700_hits(
-        "    _0 = Intersection::build::<A>() -> bb1;",
+        "        _0 = Intersection::build::<ADOPT_LAST_COLUMN>(move _7, copy _8) -> [return: bb7, unwind: bb9];",
         "embedded::build_production_intersection",
     )
     .expect("lex");
@@ -7020,8 +7042,10 @@ fn test_t07s4b2_r700_intersection_build_nonliteral_fails() {
 
 #[test]
 fn test_t07s4b2_r700_literal_false_is_not_a_nonliteral_hit() {
+    // Plant: unplanted hoh-width dev MIR, body embedded::build_production_intersection.
+    // Command: scripts/emit-mir.sh (the scan's MIR command): RUSTC_BOOTSTRAP=<members> cargo rustc -p hoh-width --lib --profile dev --locked -- --cap-lints=allow --emit=mir=<f> -Ztrim-diagnostic-paths=false -Zinline-mir=no -Zno-codegen
     let hits = r700_hits(
-        "    _0 = embedded::build_intersection::<false>() -> [return: bb1, unwind continue];",
+        "        _0 = embedded::build_intersection::<false>() -> [return: bb1, unwind continue];",
         "embedded::build_production_intersection",
     )
     .expect("lex");
@@ -7031,48 +7055,474 @@ fn test_t07s4b2_r700_literal_false_is_not_a_nonliteral_hit() {
     );
 }
 
+/// Unplanted hoh-width dev hir-tree lines for embedded::build_intersection (const param ADOPT_LAST_COLUMN: bool). Plant: unplanted hoh-width. Command: RUSTC_BOOTSTRAP=hoh_width cargo rustc --quiet --offline --locked -p hoh-width --lib --profile dev -- --cap-lints=allow -Zunpretty=hir-tree --emit=mir=<unused>. Lines between kind: Fn and GenericParam are omitted; each line is verbatim.
+const R800_HIR_BUILD_INTERSECTION: &str = r#"DefId(0:108 ~ hoh_width[e084]::embedded::build_intersection) => OwnerNodes {
+        node: Item(
+                kind: Fn {
+                            GenericParam {
+                                hir_id: HirId(DefId(0:108 ~ hoh_width[e084]::embedded::build_intersection).45),
+                                def_id: DefId(0:109 ~ hoh_width[e084]::embedded::build_intersection::ADOPT_LAST_COLUMN),
+                                name: Plain(
+                                    ADOPT_LAST_COLUMN#0,
+                                ),
+                                span: crates/hoh-width/src/embedded.rs:65:34: 65:63 (#0),
+                                pure_wrt_drop: false,
+                                kind: Const {
+                                    ty: Ty {
+                                        hir_id: HirId(DefId(0:108 ~ hoh_width[e084]::embedded::build_intersection).43),
+                                        span: crates/hoh-width/src/embedded.rs:65:59: 65:63 (#0),
+                                        kind: Path(
+                                            Resolved(
+                                                None,
+                                                Path {
+                                                    span: crates/hoh-width/src/embedded.rs:65:59: 65:63 (#0),
+                                                    res: PrimTy(
+                                                        Bool,
+                                                    ),
+                                                    segments: [
+                                                        PathSegment {
+                                                            ident: bool#0,
+                                                            hir_id: HirId(DefId(0:108 ~ hoh_width[e084]::embedded::build_intersection).44),
+                                                            res: PrimTy(
+                                                                Bool,
+                                                            ),
+                                                            args: None,
+                                                            infer_args: false,
+                                                            delegation_child_segment: false,
+                                                        },
+                                                    ],
+                                                },
+                                            ),
+                                        ),
+                                    },
+                                    default: None,
+                                },
+                                colon_span: None,
+                                source: Generics,
+                            },
+"#;
+
+/// Unplanted hoh-width dev hir-tree lines for intersect_ranges. Plant: unplanted hoh-width. Command: RUSTC_BOOTSTRAP=hoh_width cargo rustc --quiet --offline --locked -p hoh-width --lib --profile dev -- --cap-lints=allow -Zunpretty=hir-tree --emit=mir=<unused>.
+const R800_HIR_INTERSECT_RANGES: &str = r#"DefId(0:371 ~ hoh_width[e084]::intersect_ranges) => OwnerNodes {
+        node: Item(
+                kind: Fn {
+                            GenericParam {
+                                hir_id: HirId(DefId(0:371 ~ hoh_width[e084]::intersect_ranges).317),
+                                def_id: DefId(0:372 ~ hoh_width[e084]::intersect_ranges::ADOPT_LAST_COLUMN),
+                                name: Plain(
+                                    ADOPT_LAST_COLUMN#0,
+                                ),
+                                span: crates/hoh-width/src/lib.rs:540:21: 540:50 (#0),
+                                pure_wrt_drop: false,
+                                kind: Const {
+                                    ty: Ty {
+                                        hir_id: HirId(DefId(0:371 ~ hoh_width[e084]::intersect_ranges).315),
+                                        span: crates/hoh-width/src/lib.rs:540:46: 540:50 (#0),
+                                        kind: Path(
+                                            Resolved(
+                                                None,
+                                                Path {
+                                                    span: crates/hoh-width/src/lib.rs:540:46: 540:50 (#0),
+                                                    res: PrimTy(
+                                                        Bool,
+                                                    ),
+                                                    segments: [
+                                                        PathSegment {
+                                                            ident: bool#0,
+                                                            hir_id: HirId(DefId(0:371 ~ hoh_width[e084]::intersect_ranges).316),
+                                                            res: PrimTy(
+                                                                Bool,
+                                                            ),
+                                                            args: None,
+                                                            infer_args: false,
+                                                            delegation_child_segment: false,
+                                                        },
+                                                    ],
+                                                },
+                                            ),
+                                        ),
+                                    },
+                                    default: None,
+                                },
+                                colon_span: None,
+                                source: Generics,
+                            },
+"#;
+
+/// Unplanted hoh-width dev hir-tree lines for intersect_sequences. Plant: unplanted hoh-width. Command: RUSTC_BOOTSTRAP=hoh_width cargo rustc --quiet --offline --locked -p hoh-width --lib --profile dev -- --cap-lints=allow -Zunpretty=hir-tree --emit=mir=<unused>.
+const R800_HIR_INTERSECT_SEQUENCES: &str = r#"DefId(0:378 ~ hoh_width[e084]::intersect_sequences) => OwnerNodes {
+        node: Item(
+                kind: Fn {
+                            GenericParam {
+                                hir_id: HirId(DefId(0:378 ~ hoh_width[e084]::intersect_sequences).208),
+                                def_id: DefId(0:379 ~ hoh_width[e084]::intersect_sequences::ADOPT_LAST_COLUMN),
+                                name: Plain(
+                                    ADOPT_LAST_COLUMN#0,
+                                ),
+                                span: crates/hoh-width/src/lib.rs:585:24: 585:53 (#0),
+                                pure_wrt_drop: false,
+                                kind: Const {
+                                    ty: Ty {
+                                        hir_id: HirId(DefId(0:378 ~ hoh_width[e084]::intersect_sequences).206),
+                                        span: crates/hoh-width/src/lib.rs:585:49: 585:53 (#0),
+                                        kind: Path(
+                                            Resolved(
+                                                None,
+                                                Path {
+                                                    span: crates/hoh-width/src/lib.rs:585:49: 585:53 (#0),
+                                                    res: PrimTy(
+                                                        Bool,
+                                                    ),
+                                                    segments: [
+                                                        PathSegment {
+                                                            ident: bool#0,
+                                                            hir_id: HirId(DefId(0:378 ~ hoh_width[e084]::intersect_sequences).207),
+                                                            res: PrimTy(
+                                                                Bool,
+                                                            ),
+                                                            args: None,
+                                                            infer_args: false,
+                                                            delegation_child_segment: false,
+                                                        },
+                                                    ],
+                                                },
+                                            ),
+                                        ),
+                                    },
+                                    default: None,
+                                },
+                                colon_span: None,
+                                source: Generics,
+                            },
+"#;
+
+/// Unplanted hoh-width dev hir-tree lines for {impl#1}::build (Intersection::build). Plant: unplanted hoh-width. Command: RUSTC_BOOTSTRAP=hoh_width cargo rustc --quiet --offline --locked -p hoh-width --lib --profile dev -- --cap-lints=allow -Zunpretty=hir-tree --emit=mir=<unused>.
+const R800_HIR_IMPL_BUILD: &str = r#"DefId(0:347 ~ hoh_width[e084]::{impl#1}::build) => OwnerNodes {
+    node: ParentedNode {
+        parent: 4294967040,
+        node: ImplItem(
+                        GenericParam {
+                            hir_id: HirId(DefId(0:347 ~ hoh_width[e084]::{impl#1}::build).501),
+                            def_id: DefId(0:348 ~ hoh_width[e084]::{impl#1}::build::ADOPT_LAST_COLUMN),
+                            name: Plain(
+                                ADOPT_LAST_COLUMN#0,
+                            ),
+                            span: crates/hoh-width/src/lib.rs:283:14: 283:43 (#0),
+                            pure_wrt_drop: false,
+                            kind: Const {
+                                ty: Ty {
+                                    hir_id: HirId(DefId(0:347 ~ hoh_width[e084]::{impl#1}::build).499),
+                                    span: crates/hoh-width/src/lib.rs:283:39: 283:43 (#0),
+                                    kind: Path(
+                                        Resolved(
+                                            None,
+                                            Path {
+                                                span: crates/hoh-width/src/lib.rs:283:39: 283:43 (#0),
+                                                res: PrimTy(
+                                                    Bool,
+                                                ),
+                                                segments: [
+                                                    PathSegment {
+                                                        ident: bool#0,
+                                                        hir_id: HirId(DefId(0:347 ~ hoh_width[e084]::{impl#1}::build).500),
+                                                        res: PrimTy(
+                                                            Bool,
+                                                        ),
+                                                        args: None,
+                                                        infer_args: false,
+                                                        delegation_child_segment: false,
+                                                    },
+                                                ],
+                                            },
+                                        ),
+                                    ),
+                                },
+                                default: None,
+                            },
+                            colon_span: None,
+                            source: Generics,
+                        },
+"#;
+
+/// Tiny-plant hir-tree lines for embedded::build_production_intersection::build_with (cbgn shape: nested const bool generic). Plant: tiny hoh-width. Command: same cargo rustc -Zunpretty=hir-tree as the scan, on the tiny hoh-width plant (nested build_with and probe_flag); spans are src/lib.rs.
+const R800_HIR_BUILD_WITH: &str = r#"DefId(0:7 ~ hoh_width[7e6e]::embedded::build_production_intersection::build_with) => OwnerNodes {
+        node: Item(
+                kind: Fn {
+                            GenericParam {
+                                hir_id: HirId(DefId(0:7 ~ hoh_width[7e6e]::embedded::build_production_intersection::build_with).5),
+                                def_id: DefId(0:8 ~ hoh_width[7e6e]::embedded::build_production_intersection::build_with::A),
+                                name: Plain(
+                                    A#0,
+                                ),
+                                span: src/lib.rs:5:23: 5:36 (#0),
+                                pure_wrt_drop: false,
+                                kind: Const {
+                                    ty: Ty {
+                                        hir_id: HirId(DefId(0:7 ~ hoh_width[7e6e]::embedded::build_production_intersection::build_with).3),
+                                        span: src/lib.rs:5:32: 5:36 (#0),
+                                        kind: Path(
+                                            Resolved(
+                                                None,
+                                                Path {
+                                                    span: src/lib.rs:5:32: 5:36 (#0),
+                                                    res: PrimTy(
+                                                        Bool,
+                                                    ),
+                                                    segments: [
+                                                        PathSegment {
+                                                            ident: bool#0,
+                                                            hir_id: HirId(DefId(0:7 ~ hoh_width[7e6e]::embedded::build_production_intersection::build_with).4),
+                                                            res: PrimTy(
+                                                                Bool,
+                                                            ),
+                                                            args: None,
+                                                            infer_args: false,
+                                                            delegation_child_segment: false,
+                                                        },
+                                                    ],
+                                                },
+                                            ),
+                                        ),
+                                    },
+                                    default: None,
+                                },
+                                colon_span: None,
+                                source: Generics,
+                            },
+"#;
+
+/// Tiny-plant hir-tree lines for embedded::probe_flag, including the bool return type that is not a const generic. Plant: tiny hoh-width. Command: same cargo rustc -Zunpretty=hir-tree as the scan, on the tiny hoh-width plant (nested build_with and probe_flag); spans are src/lib.rs.
+const R800_HIR_PROBE_FLAG: &str = r#"DefId(0:10 ~ hoh_width[7e6e]::embedded::probe_flag) => OwnerNodes {
+    node: ParentedNode {
+        parent: 4294967040,
+        node: Item(
+            Item {
+                owner_id: DefId(0:10 ~ hoh_width[7e6e]::embedded::probe_flag),
+                kind: Fn {
+                                    hir_id: HirId(DefId(0:10 ~ hoh_width[7e6e]::embedded::probe_flag).8),
+                                    span: src/lib.rs:8:39: 8:43 (#0),
+                                    kind: Path(
+                                        Resolved(
+                                            None,
+                                            Path {
+                                                span: src/lib.rs:8:39: 8:43 (#0),
+                                                res: PrimTy(
+                                                    Bool,
+                                                ),
+                                                segments: [
+                                                    PathSegment {
+                                                        ident: bool#0,
+                                                        hir_id: HirId(DefId(0:10 ~ hoh_width[7e6e]::embedded::probe_flag).9),
+                                                        res: PrimTy(
+                                                            Bool,
+                                                        ),
+                                                        args: None,
+                                                        infer_args: false,
+                                                        delegation_child_segment: false,
+                                                    },
+                            fn_decl_kind: FnDeclFlags(
+                            GenericParam {
+                                hir_id: HirId(DefId(0:10 ~ hoh_width[7e6e]::embedded::probe_flag).7),
+                                def_id: DefId(0:11 ~ hoh_width[7e6e]::embedded::probe_flag::A),
+                                name: Plain(
+                                    A#0,
+                                ),
+                                span: src/lib.rs:8:19: 8:32 (#0),
+                                pure_wrt_drop: false,
+                                kind: Const {
+                                    ty: Ty {
+                                        hir_id: HirId(DefId(0:10 ~ hoh_width[7e6e]::embedded::probe_flag).5),
+                                        span: src/lib.rs:8:28: 8:32 (#0),
+                                        kind: Path(
+                                            Resolved(
+                                                None,
+                                                Path {
+                                                    span: src/lib.rs:8:28: 8:32 (#0),
+                                                    res: PrimTy(
+                                                        Bool,
+                                                    ),
+                                                    segments: [
+                                                        PathSegment {
+                                                            ident: bool#0,
+                                                            hir_id: HirId(DefId(0:10 ~ hoh_width[7e6e]::embedded::probe_flag).6),
+                                                            res: PrimTy(
+                                                                Bool,
+                                                            ),
+                                                            args: None,
+                                                            infer_args: false,
+                                                            delegation_child_segment: false,
+                                                        },
+                                                    ],
+                                                },
+                                            ),
+                                        ),
+                                    },
+                                    default: None,
+                                },
+                                colon_span: None,
+                                source: Generics,
+                            },
+"#;
+
 #[test]
-fn test_t07s4b2_r700_nested_const_bool_generic_fails() {
-    let header = "fn embedded::build_production_intersection::build_with<const A: bool>() -> () {";
-    let body = "embedded::build_production_intersection::build_with<const A: bool>";
-    let mut scan = Scan::default();
-    record_const_bool_generic(header, body, &mut scan);
-    let hits: Vec<String> = scan
-        .width_env_hits
-        .iter()
-        .map(|(_, hit)| hit.clone())
-        .collect();
+fn test_t07s4b2_r700_mir_builders_match_literals() {
+    let literals = [
+        "embedded::build_intersection",
+        "<impl at crates/hoh-width/src/lib.rs:266:1: 266:18>::build",
+        "intersect_ranges",
+        "intersect_sequences",
+    ];
+    let pinned: BTreeSet<&str> = R700_BUILDERS.iter().copied().collect();
+    let want: BTreeSet<&str> = literals.into_iter().collect();
+    assert_eq!(literals.len(), R700_BUILDERS.len());
+    assert_eq!(want, pinned, "rule=C3+ item=mir-builders");
+    // Real dev MIR line inside `embedded::build_intersection`. A builder body may
+    // forward its const parameter. Command: scripts/emit-mir.sh.
+    let line = "        _0 = Intersection::build::<ADOPT_LAST_COLUMN>(move _7, copy _8) -> [return: bb7, unwind: bb9];";
+    for body in literals {
+        let hits = r700_hits(line, body).expect("lex");
+        assert!(
+            hits.iter().all(|hit| !hit.contains("non-literal")),
+            "builder {body} refused its own const parameter ({hits:?})"
+        );
+    }
+    let hits = r700_hits(line, "embedded::build_production_intersection").expect("lex");
     assert!(
-        hits.iter()
-            .any(|hit| hit.contains("rule=C3+") && hit.contains("const-bool-generic")),
-        "plant accepted: nested const-bool generic passed C3+ ({hits:?})"
-    );
-    assert!(
-        hits.iter()
-            .any(|hit| hit.contains("rule=G4") && hit.contains("const-bool-generic")),
-        "plant accepted: nested const-bool generic passed G4 ({hits:?})"
+        hits.iter().any(|hit| hit.contains("non-literal")),
+        "plant accepted: non-literal outside the builders passed ({hits:?})"
     );
 }
 
 #[test]
-fn test_t07s4b2_r700_wrapper_const_bool_generic_fails() {
-    let header = "fn embedded::build_with<const A: bool>() -> () {";
-    let body = "embedded::build_with<const A: bool>";
-    let mut scan = Scan::default();
-    record_const_bool_generic(header, body, &mut scan);
-    let hits: Vec<String> = scan
-        .width_env_hits
-        .iter()
-        .map(|(_, hit)| hit.clone())
-        .collect();
+fn test_t07s4b2_r800_hir_builder_paths_match_literals() {
+    let literals = [
+        "embedded::build_intersection",
+        "{impl#1}::build",
+        "intersect_ranges",
+        "intersect_sequences",
+    ];
+    let pinned: BTreeSet<&str> = R700_HIR_BUILDERS.iter().copied().collect();
+    let want: BTreeSet<&str> = literals.into_iter().collect();
+    assert_eq!(literals.len(), R700_HIR_BUILDERS.len());
+    assert_eq!(want, pinned, "rule=C3+ item=hir-builders");
+}
+
+#[test]
+fn test_t07s4b2_r800_builders_are_exempt() {
+    let cases = [
+        ("embedded::build_intersection", R800_HIR_BUILD_INTERSECTION),
+        ("{impl#1}::build", R800_HIR_IMPL_BUILD),
+        ("intersect_ranges", R800_HIR_INTERSECT_RANGES),
+        ("intersect_sequences", R800_HIR_INTERSECT_SEQUENCES),
+    ];
+    for (path, hir) in cases {
+        let hits = hir_const_bool_hits(hir);
+        assert!(
+            hits.is_empty(),
+            "builder {path} const-bool generic was refused ({hits:?})"
+        );
+    }
+}
+
+#[test]
+fn test_t07s4b2_r800_cbgn_const_bool_generic_fails() {
+    let hits = hir_const_bool_hits(R800_HIR_BUILD_WITH);
     assert!(
-        hits.iter()
-            .any(|hit| hit.contains("rule=C3+") && hit.contains(body)),
-        "plant accepted: build_with<const A: bool> passed C3+ ({hits:?})"
+        hits.iter().any(|hit| {
+            hit.contains("rule=C3+")
+                && hit.contains("embedded::build_production_intersection::build_with")
+                && hit.contains("const-bool-generic")
+        }),
+        "plant accepted: nested build_with const-bool generic passed C3+ ({hits:?})"
     );
     assert!(
-        hits.iter().any(|hit| hit.contains("rule=G4")),
-        "plant accepted: build_with<const A: bool> passed G4 ({hits:?})"
+        hits.iter().any(|hit| {
+            hit.contains("rule=G4")
+                && hit.contains("embedded::build_production_intersection::build_with")
+                && hit.contains("const-bool-generic")
+        }),
+        "plant accepted: nested build_with const-bool generic passed G4 ({hits:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_r800_probe_flag_const_bool_generic_fails() {
+    let hits = hir_const_bool_hits(R800_HIR_PROBE_FLAG);
+    assert!(
+        hits.iter().any(|hit| {
+            hit.contains("rule=C3+")
+                && hit.contains("embedded::probe_flag")
+                && hit.contains("const-bool-generic")
+        }),
+        "plant accepted: probe_flag const-bool generic passed C3+ ({hits:?})"
+    );
+    assert!(
+        hits.iter().all(|hit| hit.contains("embedded::probe_flag")),
+        "return-type bool was recorded as its own item ({hits:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_r801_twoarg_second_const_arg_fails() {
+    // Plant twoarg dev MIR, body embedded::build_production_intersection.
+    // Command: scripts/emit-mir.sh. `::<false, true>` is the monomorphized
+    // `build_intersection::<ADOPTS_LAST_COLUMN_EXCEPTION, true>`.
+    let hits = r700_hits(
+        "        _0 = embedded::build_intersection::<false, true>() -> [return: bb1, unwind continue];",
+        "embedded::build_production_intersection",
+    )
+    .expect("lex");
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=C3+") && hit.contains("extra-argument")),
+        "plant accepted: build_intersection::<false, true> passed C3+ ({hits:?})"
+    );
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=G4") && hit.contains("extra-argument")),
+        "plant accepted: build_intersection::<false, true> passed G4 ({hits:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_r801_twoargb_second_const_arg_fails() {
+    // Plant twoargb dev MIR. The call is inside builder body embedded::build_intersection.
+    // Command: scripts/emit-mir.sh.
+    let hits = r700_hits(
+        "        _0 = Intersection::build::<ADOPT_LAST_COLUMN, true>(move _7, copy _8) -> [return: bb7, unwind: bb9];",
+        "embedded::build_intersection",
+    )
+    .expect("lex");
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=C3+") && hit.contains("extra-argument")),
+        "plant accepted: Intersection::build::<ADOPT_LAST_COLUMN, true> passed C3+ ({hits:?})"
+    );
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=G4") && hit.contains("extra-argument")),
+        "plant accepted: Intersection::build::<ADOPT_LAST_COLUMN, true> passed G4 ({hits:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_r802_p20_intersect_ranges_true_fails() {
+    // Plant probe p20 dev MIR, body embedded::probe_p20_ranges_literal.
+    // Command: scripts/emit-mir.sh.
+    let hits = r700_hits(
+        "        _18 = intersect_ranges::<true>(copy _19) -> [return: bb15, unwind: bb28];",
+        "embedded::probe_p20_ranges_literal",
+    )
+    .expect("lex");
+    assert!(
+        hits.iter()
+            .any(|hit| { hit.contains("rule=C3+") && hit.contains("intersect_ranges::<true>") }),
+        "plant accepted: intersect_ranges::<true> passed C3+ ({hits:?})"
+    );
+    assert!(
+        hits.iter()
+            .any(|hit| hit.contains("rule=G4") && hit.contains("::<true>")),
+        "plant accepted: intersect_ranges::<true> passed G4 ({hits:?})"
     );
 }
 
