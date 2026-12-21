@@ -342,11 +342,19 @@ mod thread_total {
         };
         let mut end = before;
         for sample in &samples[first..] {
-            let rewritten = |now: Total| end.is_some_and(|end| now.since(end).is_none());
-            match sample.total {
-                Some(now) if sample.calls && !rewritten(now) => end = Some(now),
-                _ => return (None, None),
+            let Some(now) = sample.total.filter(|_| sample.calls) else {
+                return (None, None);
+            };
+            // After this turn starts, an unscoped or foreign repeat adds nothing. Growth
+            // without attribution invalidates both consumption and the next baseline.
+            if let Some(previous) = end {
+                match now.since(previous) {
+                    Some(0) => continue,
+                    Some(_) if sample.turn.as_deref() == Some(turn) => {}
+                    _ => return (None, None),
+                }
             }
+            end = Some(now);
         }
         let own = end.zip(before).and_then(|(end, before)| end.since(before));
         (own, end)

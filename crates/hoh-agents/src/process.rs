@@ -994,22 +994,27 @@ pub(crate) fn normalise_parsed(
     let (mut parts, mut verdict, job) = match parsed {
         Ok(value) => {
             // Settlement belongs to the current native turn, not the lifetime of this stdout stream.
-            let started = match mode {
-                crate::public_stream::Mode::Claude => {
+            use crate::public_stream::Mode;
+            let (started, ended) = match mode {
+                Mode::Claude => (
                     value["type"] == "system"
-                        && matches!(value["subtype"].as_str(), Some("init" | "turn_starting"))
-                }
-                crate::public_stream::Mode::CodexExec => value["type"] == "turn.started",
-                crate::public_stream::Mode::CodexAppServer => value["method"] == "turn/started",
-                crate::public_stream::Mode::Pi => value["type"] == "agent_start",
+                        && matches!(value["subtype"].as_str(), Some("init" | "turn_starting")),
+                    value["type"] == "result",
+                ),
+                Mode::CodexExec => (
+                    value["type"] == "turn.started",
+                    value["type"] == "turn.completed",
+                ),
+                Mode::CodexAppServer => (
+                    value["method"] == "turn/started",
+                    value["method"] == "turn/completed",
+                ),
+                Mode::Pi => (
+                    value["type"] == "agent_start",
+                    value["type"] == "agent_settled",
+                ),
             };
-            if started {
-                *settled = false;
-            }
-            *settled |= value["type"] == "result"
-                || value["type"] == "turn.completed"
-                || value["method"] == "turn/completed"
-                || value["type"] == "agent_settled";
+            *settled = ended || (*settled && !started);
             normalizer.judge_with(&value, offset, Instant::now(), grant)
         }
         Err(why) => {
@@ -1367,10 +1372,9 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                             }
                         }
                         match state {
-                            PublishState::Abandoned => {
-                                was_abandoned = true;
-                                break;
-                            }
+                            // Only the public send was abandoned. A non-candidate still owes
+                            // the driver its frame and verdict below (TS4-H3).
+                            PublishState::Abandoned => was_abandoned = true,
                             PublishState::Sent => {}
                             PublishState::Closed => {
                                 if report.public_gap.is_none() {
@@ -1383,7 +1387,7 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                 } else {
                     pending = Some((frame, None));
                 }
-                if seq.is_some() {
+                if seq.is_some() && !was_abandoned {
                     receive_offset += 1;
                 }
                 // Waiting here for the consumer is the backpressure; it is never abandoned.
@@ -1393,6 +1397,9 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                         .await
                         .is_err()
                 {
+                    break;
+                }
+                if was_abandoned {
                     break;
                 }
             }
