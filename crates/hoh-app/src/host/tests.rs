@@ -71,3 +71,32 @@ fn the_host_socket_keeps_the_platform_default_backlog() -> std::io::Result<()> {
     );
     Ok(())
 }
+
+/// S2D-RCA-010: `.hoh/host.sock` has to fit `sockaddr_un` (107 bytes), which leaves a project path about 92. A start
+/// refused for it names the path's length beside the limit, so the user sees by how much to shorten it.
+#[test]
+fn s2d_rca_010_a_socket_path_too_long_names_its_length_and_the_limit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("p".repeat(100));
+    std::fs::create_dir_all(&project)?;
+    let length = project.join(".hoh").join("host.sock").as_os_str().len();
+    assert!(length > super::SOCKET_PATH_MAX, "premise: {length} bytes");
+    let runtime = tokio::runtime::Runtime::new()?;
+    let message = match runtime.block_on(super::Host::start(super::HostConfig::new(&project))) {
+        Ok(host) => {
+            runtime.block_on(host.shutdown());
+            return Err("a host started whose socket path does not fit".into());
+        }
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        message.contains(&format!("is {length} bytes")),
+        "the path's length {length} is not named: {message}"
+    );
+    assert!(
+        message.contains("longer than 107 bytes"),
+        "the limit is not named: {message}"
+    );
+    Ok(())
+}
