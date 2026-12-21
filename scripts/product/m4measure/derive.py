@@ -9,8 +9,8 @@ owners extend REQUIRED in code; neither a driver's claim nor the frozen environm
 in the measure phase, from the evidence directory alone, with everything the binding held held again (Amendment 8 C16).
 """
 from __future__ import annotations
-import hashlib, json, math
-from pathlib import Path
+import hashlib, json, math, os
+from pathlib import Path, PurePosixPath
 import admission, collect, tui_chain
 
 PATHS = ('service', 'scope')
@@ -70,13 +70,89 @@ def measured(evidence: Path) -> dict:
     return built
 
 
+RELEASE_ROOT, TEARDOWN = 'm4/release-root.json', 'm4/teardown/record.json'
+ROOT_RESULTS = ('refused', 'not_proven', 'error', 'absent')   # lifecycle.remove_registered_root's other results, by kind
+
+
+def measured_now(evidence: Path, built: dict) -> None:
+    """The measured m4_measure at m4/builds.json's path at derive time (DC-S5B4-BIN option A), or tui_chain.Refused with a
+    closed reason: (i) a file stands there, has one name (tui_chain.whole) and builds.json's digest now; or (ii) nothing
+    stands there (lstat's ENOENT, no other errno) because this execution's own teardown removed the release root that held
+    it (`removed`). The binary's identity stays its digest, builds.json's, which the caller held equal to the record's."""
+    path = built['path']
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        removed(evidence, path)
+        return
+    except (OSError, ValueError) as exc:
+        raise tui_chain.Refused(f'{Path(path).name}: {type(exc).__name__}') from None
+    if tui_chain.digest(path) != built['sha256']:
+        raise tui_chain.Refused('not the file m4/builds.json names')
+
+
+def removed(evidence: Path, path: str) -> None:
+    """State (ii): cargo-tests.sh integration_exit runs `teardown --group release` before `derive`, so the release root
+    (release.root) is gone with the binary in it. Admitted only when m4/release-root.json is this execution's, the path lies
+    lexically inside its root (neither path with '..', both absolute), and m4/teardown/record.json is this execution's and
+    its steps.roots list exactly that root path once, with the result 'removed'. Else tui_chain.Refused."""
+    def refuse(why):
+        raise tui_chain.Refused(f'{Path(path).name}: FileNotFoundError, and {why}')
+    root = bound_file(evidence, RELEASE_ROOT, refuse).get('path')
+    if not isinstance(root, str):
+        refuse(f'{RELEASE_ROOT} names no root')
+    binary, held = PurePosixPath(path), PurePosixPath(root)
+    if '..' in binary.parts or '..' in held.parts:
+        refuse("'..' in its path or the release root's")
+    if not (binary.is_absolute() and held.is_absolute()):
+        refuse("its path or the release root's is relative")
+    if held not in binary.parents:
+        refuse("it lay outside this execution's release root")
+    teardown = bound_file(evidence, TEARDOWN, refuse)
+    try:
+        roots = teardown['record']['steps']['roots']
+        if teardown['subcase'] != 'teardown' or not isinstance(roots, list) or not all(isinstance(r, dict) for r in roots):
+            raise TypeError
+    except (KeyError, TypeError):
+        refuse(f'{TEARDOWN} is not a teardown record')
+    listed = [r.get('result') for r in roots if r.get('path') == root]
+    if not listed:
+        refuse("this execution's teardown did not list its release root")
+    if len(listed) > 1:
+        refuse("this execution's teardown listed its release root more than once")
+    if listed[0] != 'removed':
+        kind = listed[0].partition(':')[0] if isinstance(listed[0], str) else None
+        refuse(f"this execution's teardown did not remove its release root: "
+               f"{kind if kind in ROOT_RESULTS else 'another result'}")
+
+
+def bound_file(evidence: Path, rel: str, refuse) -> dict:
+    """The JSON object at `rel`, a file of the chain (one name, tui_chain.whole) bound to this execution
+    (collect.read_bound), or refuse(<closed reason>)."""
+    at = evidence / rel
+    if not os.path.lexists(at):
+        refuse(f'no {rel}')
+    try:
+        tui_chain.whole(at)
+    except tui_chain.Refused as exc:
+        refuse(f'{PurePosixPath(rel).parent}/{exc}')
+    try:
+        data = collect.read_bound(evidence, at)
+    except collect.CollectError:
+        refuse(f"{rel} is not this execution's")
+    except (OSError, ValueError, AttributeError, RecursionError) as exc:
+        refuse(f'{rel}: {type(exc).__name__}')
+    return data
+
+
 def bound_replay(evidence: Path, name: str) -> tuple[dict, dict]:
     """(the report, its record) of the TUI run bound as `name`, or Unbound. Before any fact (Amendment 8 C16): no refusal
     marker stands in its directory; builds.json, the record, the report, the binary and each sealed file is a regular file
     with one name (tui_chain.whole); the record is this execution's (collect.read_bound); the report has the digest the
     record names, taken over the very bytes parsed here; the executable is the measured m4_measure of m4/builds.json, and
-    the file at its path has that digest now; the captures are the report's own `sources`, both halves' sealed files, each
-    beside it with that digest; every line the report publishes is the sealed journal's, byte for byte (C5)."""
+    the file at its path has that digest now, or nothing stands there because this execution's teardown removed the release
+    root that held it (measured_now, DC-S5B4-BIN); the captures are the report's own `sources`, both halves' sealed files,
+    each beside it with that digest; every line the report publishes is the sealed journal's, byte for byte (C5)."""
     evidence = Path(evidence)
     at = evidence / 'm4' / name
     try:
@@ -99,8 +175,7 @@ def bound_replay(evidence: Path, name: str) -> tuple[dict, dict]:
         if record['executable_sha256'] != built['sha256']:
             raise Unbound('written by another m4_measure than the measured one')
         try:
-            if tui_chain.digest(built['path']) != built['sha256']:
-                raise tui_chain.Refused('not the file m4/builds.json names')
+            measured_now(evidence, built)
         except tui_chain.Refused as exc:
             raise Unbound(f'the measured m4_measure: {exc}') from None
         report = json.loads(data)
