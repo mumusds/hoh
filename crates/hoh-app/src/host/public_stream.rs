@@ -302,7 +302,7 @@ async fn store_group(
     mut pending: Vec<hoh_agents::public_stream::Pending>,
 ) {
     let mut blocked = None;
-    let mut since = None;
+    let mut since: Option<std::time::Instant> = None;
     loop {
         for item in &mut pending {
             item.prepare(&receiver.loss);
@@ -316,12 +316,20 @@ async fn store_group(
                 for hit in &hits {
                     receiver.loss.committed(attempt, hit);
                 }
-                let blocked_since = since;
                 drop(blocked);
                 drop(pending);
-                if let Some(since) = blocked_since {
+                if let Some(since) = since {
                     for part in &parts {
-                        record_backpressure(store, attempt, epoch, project, run, part, since).await;
+                        record_backpressure(
+                            store,
+                            attempt,
+                            epoch,
+                            project,
+                            run,
+                            part,
+                            since.elapsed(),
+                        )
+                        .await;
                     }
                 }
                 return;
@@ -336,12 +344,21 @@ async fn store_group(
             Err(_) => {
                 drop(blocked.take());
                 if let Some(since) = since {
-                    for part in &parts {
-                        record_backpressure(store, attempt, epoch, project, run, part, since).await;
+                    // The drain can be aborted at any await. Store the whole fallback before
+                    // diagnostics, counting a second Busy under the same part's event id.
+                    let group_delay = since.elapsed();
+                    let mut delays = Vec::with_capacity(pending.len());
+                    for mut item in pending {
+                        let extra = store_pending(store, receiver, attempt, epoch, &mut item).await;
+                        delays.push(group_delay + extra.unwrap_or_default());
                     }
-                }
-                for item in pending {
-                    store_one(store, receiver, attempt, epoch, project, run, item).await;
+                    for (part, delay) in parts.iter().zip(delays) {
+                        record_backpressure(store, attempt, epoch, project, run, part, delay).await;
+                    }
+                } else {
+                    for item in pending {
+                        store_one(store, receiver, attempt, epoch, project, run, item).await;
+                    }
                 }
                 return;
             }
@@ -356,7 +373,7 @@ async fn record_backpressure(
     project: &str,
     run: &str,
     part: &hoh_core::public_output::PublicPart,
-    since: std::time::Instant,
+    delay: Duration,
 ) {
     let event = hoh_core::persistence::NewEvent {
         intent: hoh_core::persistence::Intent::Record,
@@ -374,7 +391,7 @@ async fn record_backpressure(
             "attempt_id": attempt,
             "role_epoch": epoch,
             "reason": "public_storage_backpressure",
-            "blocked_ms": u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "blocked_ms": u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
         }),
     };
     commit_best_effort(store, event, "public_storage_backpressure").await;
@@ -390,17 +407,28 @@ async fn store_one(
     run: &str,
     mut pending: hoh_agents::public_stream::Pending,
 ) {
+    if let Some(delay) = store_pending(store, receiver, attempt, epoch, &mut pending).await {
+        record_backpressure(store, attempt, epoch, project, run, &pending.part, delay).await;
+    }
+}
+
+/// Store one part or its gap and return any delay to report for a successful write.
+async fn store_pending(
+    store: &hoh_core::persistence::Store,
+    receiver: &mut hoh_agents::public_stream::Receiver,
+    attempt: &str,
+    epoch: i64,
+    pending: &mut hoh_agents::public_stream::Pending,
+) -> Option<Duration> {
     let mut blocked = None;
-    let mut since = None;
-    let mut persisted = false;
+    let mut since: Option<std::time::Instant> = None;
     loop {
         pending.prepare(&receiver.loss);
         let part = &pending.part;
         match store.record_public(attempt, epoch, part).await {
             Ok(hit) => {
                 receiver.loss.committed(attempt, &hit);
-                persisted = true;
-                break;
+                return since.map(|start| start.elapsed());
             }
             Err(PersistError::Busy(_)) => {
                 if blocked.is_none() {
@@ -446,14 +474,8 @@ async fn store_one(
             }
         }
     }
-    if !persisted {
-        receiver.loss.settled();
-    }
-    drop(blocked);
-    if persisted && let Some(since) = since {
-        record_backpressure(store, attempt, epoch, project, run, &pending.part, since).await;
-    }
-    drop(pending);
+    receiver.loss.settled();
+    None
 }
 
 /// A dropped body's gap, in its place and with its attempt's identity (M4T09R-201), tried a bounded number of times
