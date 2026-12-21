@@ -128,7 +128,7 @@ fn wal_probe() -> std::io::Result<hoh_core::persistence::selftest::ProbeCommand>
 }
 
 #[test]
-#[ignore]
+#[ignore = "invoked by the host WAL probe in s2d_rca_010_a_socket_path_too_long_names_its_length_and_the_limit"]
 fn wal_probe_helper() {
     std::process::exit(hoh_core::persistence::selftest::probe_main());
 }
