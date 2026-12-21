@@ -538,9 +538,19 @@ pub fn ensure(project: &Path) -> Result<HostInfo, Failure> {
     }
     let directory = std::fs::File::open(project)
         .map_err(|e| Failure::unreachable(format!("cannot open {}: {e}", project.display())))?;
+    under_start_lock(project, &directory, start)
+}
+
+/// [`ensure`] from the start lock on: the lock on `directory` (`project` itself), the probe under it, then `start`
+/// with its deadline. `start` is [`start`]; the unit tests give one that starts no host.
+fn under_start_lock(
+    project: &Path,
+    directory: &std::fs::File,
+    start: impl FnOnce(&Path, Instant) -> Result<HostInfo, Failure>,
+) -> Result<HostInfo, Failure> {
     let end = Instant::now() + WAIT;
     while rustix::fs::flock(
-        &directory,
+        directory,
         rustix::fs::FlockOperation::NonBlockingLockExclusive,
     )
     .is_err()
@@ -557,7 +567,7 @@ pub fn ensure(project: &Path) -> Result<HostInfo, Failure> {
         return Ok(host);
     }
     let started = start(project, end);
-    let _ = rustix::fs::flock(&directory, rustix::fs::FlockOperation::Unlock);
+    let _ = rustix::fs::flock(directory, rustix::fs::FlockOperation::Unlock);
     started
 }
 
@@ -1934,6 +1944,39 @@ pub(crate) mod tests {
             );
             assert!(shown.contains("token"), "{shown}");
         }
+    }
+
+    #[test]
+    fn fl79_r_102_a_start_after_a_hung_probe_under_the_lock_still_gets_its_own_wait() -> R {
+        // FL79-R-102 (ADR-021 decision 2, steps 3 to 6): host.json names a host that accepts and never answers, so the
+        // probe under the start lock takes a whole WAIT. The start after it still waits WAIT for the host it starts:
+        // its failure says "did not become ready in 10 s", and a host that ends first (69: another host holds the
+        // project) is seen and probed again, which a start left with nothing of its time never does.
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join(".hoh"))?;
+        let socket = dir.path().join(".hoh/host.sock");
+        // Connections wait in its backlog; nothing ever answers them.
+        let _hung = std::os::unix::net::UnixListener::bind(&socket)?;
+        std::fs::write(
+            dir.path().join(".hoh/host.json"),
+            serde_json::to_vec(
+                &json!({"pid": std::process::id(), "socket": socket, "token": "fl79"}),
+            )?,
+        )?;
+        let directory = std::fs::File::open(dir.path())?;
+        let mut given = None;
+        let started = under_start_lock(dir.path(), &directory, |_, end| {
+            given = Some(end.saturating_duration_since(Instant::now()));
+            Err(Failure::unreachable("this test starts no host"))
+        });
+        assert!(started.is_err(), "the hung host was taken as running");
+        let given = given.ok_or("the start was never reached")?;
+        assert!(
+            given >= WAIT - Duration::from_secs(1),
+            "the start was given {given:?} of its {WAIT:?}: the probe under the lock used them up, and a failure then \
+             says the host did not become ready in 10 s"
+        );
+        Ok(())
     }
 
     #[test]
