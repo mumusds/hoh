@@ -41,7 +41,7 @@ ID：CR-069
 
 达不到其中任何一项时抛出 `GroupNotProved`。
 
-**正式环境走 P1。** 正式环境是 Ubuntu 26.04、Linux 7.0（`.hoh-dev/environment.json` 记录 `Linux-7.0.0-38-generic`，本机为 `7.0.0-48-generic`）。内核接受 `PIDFD_SIGNAL_PROCESS_GROUP`（6.9 起），`execute()` 在启动时取得 P1 pin，所以正式运行的清理走 P1，得到的是证明。P2 和 NO PIN 只在内核低于 6.9 时，或者组长在任何 pin 之前已被回收时出现。
+**正式环境走 P1。** 正式环境是 Ubuntu 26.04、Linux 7.0（`.hoh-dev/environment.json` 记录 `Linux-7.0.0-38-generic`，本机为 `7.0.0-48-generic`）。内核接受 `PIDFD_SIGNAL_PROCESS_GROUP`（6.9 起），`execute()` 在启动时取得 P1 pin，所以正式运行的清理走 P1，得到的是证明。P2 和 NO PIN 只在内核低于 6.9、组长在任何 pin 之前已被回收、或者 SIGCHLD 被忽略时出现。
 
 **剩余限制（P2 与 NO PIN，不修复）。**
 - **PK9-R-202：** 派生并退出的链条与 `/proc` 扫描赛跑。扫描先列出 `/proc`，再逐个读取 `stat`，不是同一时刻的快照。成员在列出之后派生同组子进程并退出，或在扫描期间离组，扫描就可能完整却看不到仍活着的成员。P2 和 NO PIN 都受此影响。
@@ -55,7 +55,7 @@ ID：CR-069
 - 已检查 `tools/` 与 `scripts/`：没有能在调用 `terminate_group` 的进程中运行的此类回收者。命中清单与逐项结论见 `.hoh-dev/self-tests/m4-preqa/pk9/fix2/reapers.txt`。
 
 1. **P1：组长的组 pidfd。**
-   - 钉住的条件（A1-2）：`group_pin()` 在 `proc._waitpid_lock` 之内完成三步：确认 `proc.returncode` 仍为 None，`os.pidfd_open(pid)`，再 `os.waitid(P_PID, pid, WEXITED|WNOHANG|WNOWAIT)`。持锁期间任何 Popen 方法都不能回收组长；在 P0 之下，Popen 之外也没有回收者。所以 waitid 不报 ECHILD，说明组长自启动以来从未被回收，号码从未空出，先打开的 pidfd 指的就是组长。锁以非阻塞方式获取，上限 `PIN_LOCK_TIMEOUT` = 0.5 s：`Popen.poll()` 和带超时的 `Popen.wait()` 只短暂持锁；不带超时的 `Popen.wait()` 会一直持锁到组长退出，此时没有 pin。取不到锁、SIGCHLD 被忽略、waitid 报错（例如号码属于非子进程时的 ECHILD），都没有 P1 pin。pidfd 交给调用方之前的每一种退出（包括 KeyboardInterrupt 等非 OSError）都会关闭它，原异常照常抛出（PK9-R-205）。
+   - 钉住的条件（A1-2）：`group_pin()` 在 `proc._waitpid_lock` 之内完成三步：确认 `proc.returncode` 仍为 None，`os.pidfd_open(pid)`，再 `os.waitid(P_PID, pid, WEXITED|WNOHANG|WNOWAIT)`。持锁期间任何 Popen 方法都不能回收组长；在 P0 之下，Popen 之外也没有回收者。所以 waitid 不报 ECHILD，说明组长自启动以来从未被回收，号码从未空出，先打开的 pidfd 指的就是组长。取锁最多等 `PIN_LOCK_TIMEOUT` = 0.5 s，不会一直阻塞：`Popen.poll()` 和带超时的 `Popen.wait()` 只短暂持锁；不带超时的 `Popen.wait()` 会一直持锁到组长退出，此时没有 pin。取不到锁、SIGCHLD 被忽略、waitid 报错（例如号码属于非子进程时的 ECHILD），都没有 P1 pin。pidfd 交给调用方之前的每一种退出（包括 KeyboardInterrupt 等非 OSError）都会关闭它，原异常照常抛出（PK9-R-205）。
    - `execute()` 在 `Popen` 返回后、`on_spawn` 之前打开这个 pin，经新参数 `terminate_group(…, pin=)` 传入，并在自己的 `finally` 里关闭。不带 pin 调用时，`terminate_group` 按同样的条件自己钉住，用完关闭。
    - 每个组信号都经 `signal.pidfd_send_signal(fd, sig, None, PIDFD_SIGNAL_PROCESS_GROUP)` 发出。该标志值为 4，见 `linux/pidfd.h`，Linux 6.9 起支持。内核按组长的 struct pid 寻址该组；复用了号码的新组用的是另一个 struct pid，不会被寻址。组长被回收之后仍是如此，所以 pin 取得之后，谁回收组长都无妨，包括另一线程的 `Popen.poll()`。
    - 步骤：SIGTERM，最多等 `grace` s；SIGKILL；回收组长，上限 `max(grace, 1)` s；然后在 `GROUP_EMPTY_TIMEOUT` = 5 s 内（可用 `empty_timeout` 覆盖）经 pidfd 发信号 0，直到 ESRCH，其间重发组 SIGKILL。宽限期内若组长已回收、信号 0 已答 ESRCH，就提前结束。
@@ -123,13 +123,13 @@ DC-FLAKE68 S1 的字面顺序是先等到 ESRCH 再回收，这做不到：未�
   - 超时清理中记录到的信号被 `GroupNotProved` 遮蔽；工作异常上没有已记录信号的 note（PK9-R-102）。
   - `on_spawn` 抛出 `GroupNotProved` 时，本组没有被清理（PK9-R-103）。
   - `communicate()` 回收组长之后：P1 下仍按号码发信号；没有 P1 时仍发信号且没有 note（I2）。
-- **修复 2 红测：** 以修复 1 候选 `49e55f3fa` 加修复 2 红测提交运行 `tests/bundle/test_tools_pk9.py` 的 `AmendmentOne`，新测试按所述原因失败：
+- **修复 2 红测：** 以修复 1 候选 `49e55f3fa` 加修复 2 红测提交的导出副本运行整个 `tests/bundle/test_tools_pk9.py`：已有的 22 项通过，`AmendmentOne` 的新测试按所述原因失败：
   - 三条路径都不说明自己达到的结果（返回 None，A1-1）。
-  - pin 窗口内另一线程的 `Popen.poll()` 回收了组长；号码复用模型里 pin 指向第二组，第二组收到信号；别人持有回收锁时仍取得 pin（PK9-R-200）。
+  - pin 窗口内另一线程的 `Popen.poll()` 回收了组长；号码复用模型里 pin 指向第二组，候选经它向第二组请求了信号（信号 0 真实送达，非零信号由测试截获、未转发）；别人持有回收锁时仍取得 pin（PK9-R-200）。
   - SIGCHLD 被忽略时仍信任 pin 并发信号；`execute()` 超时清理在 P1 下经 pidfd、在 P2 下按号码发信号；Popen 之外的回收者取走组长后，P2 仍按号码发 SIGKILL（PK9-R-201）。
   - 清理期间记录到的 SIGTERM 没有附在在途的 Terminated 上（PK9-R-204）。
   - pin 窗口内的 KeyboardInterrupt 使 pidfd 泄漏（PK9-R-205）。
-  - PK9-R-202、PK9-R-203 的真实进程场景：P1 下返回后组内没有活进程（这一点在 `49e55f3fa` 上已经成立），红在没有返回 `proved empty`；P2 与 NO PIN 下的限制测试红在没有说明只是扫描，以及本 CR 没有写明限制编号。
+  - PK9-R-202、PK9-R-203 的真实进程场景：P1 下返回后组内没有活进程（这一点在 `49e55f3fa` 上已经成立），红在没有返回 `proved empty`；P2 与 NO PIN 下的限制测试红在没有说明只是扫描（其后的断言检查本 CR 按编号写明限制）。
   - 号码属于非子进程时 waitid 报 ECHILD、不取 pin 的测试在 `49e55f3fa` 上为绿（它固定已有行为）；审查者的变异（删除 waitid 检查，`pk9-review2-codex-evidence/mut-skip-waitid.diff`）使它失败（PK9-R-206）。
 - **修复后：** 同一模块全绿。P1 测试只在内核对该标志答 EINVAL 时跳过，跳过原因写出 `uname -r`；P2 由模块开关在本机强制运行。还要运行：`test_tools_pk9.py` 连续 20 轮；`test_tools.py`、`test_live_adapter.py`、`test_snapshot.py` 整模块；以及整个 bundle。
 - **本分支：** 保留 DRAFT 和原锁，bundle 应只报告 `tools/common.py` 的基线摘要不符。
