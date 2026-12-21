@@ -46,19 +46,93 @@ def safe_path(root: Path, rel: str) -> Path:
 def ref_for(path: Path, root: Path=ROOT) -> dict[str,str]:
     p=path.resolve()
     return {'path':str(p.relative_to(root.resolve())),'sha256':sha256(p)}
-def terminate_group(proc: subprocess.Popen, grace: float=2.0) -> None:
-    """Terminate the owned process group, including children ignoring SIGTERM."""
-    try:os.killpg(proc.pid,signal.SIGTERM)
-    except ProcessLookupError:pass
+# How long terminate_group waits, after its SIGKILL and the leader's reap, for killpg(pgid, 0) to answer ESRCH (CR-069).
+GROUP_EMPTY_TIMEOUT=5.0
+class GroupNotProved(Exception):
+    """terminate_group could not prove the owned process group ended (CR-069). Not an OSError: run_check reads an
+    OSError from execute as a command that never started."""
+
+def _leader_state(proc: subprocess.Popen) -> str:
+    """'running', 'exited' (a zombie not reaped yet: it keeps its pgid from reuse) or 'reaped', seen without reaping
+    (os.waitid WNOWAIT)."""
+    if proc.returncode is not None:return 'reaped'
+    try:info=os.waitid(os.P_PID,proc.pid,os.WEXITED|os.WNOHANG|os.WNOWAIT)
+    except ChildProcessError:return 'reaped'  # by another caller of this Popen (a thread polling it)
+    return 'running' if info is None else 'exited'
+
+def _pgid_of(pid: int) -> int:
+    """The process group /proc/<pid>/stat names; FileNotFoundError or ProcessLookupError when the task is gone."""
+    with open(f'/proc/{pid}/stat','rb') as f:data=f.read()
+    fields=data[data.rfind(b')')+2:].split()
+    return int(fields[2])
+
+def _group_members(pgid: int) -> tuple[list[int],bool]:
+    """The pids /proc shows in process group `pgid`, its leader excluded, and whether every entry was read (a task
+    that ends between the listing and its read is no member)."""
+    try:names=os.listdir('/proc')
+    except OSError:return [],False
+    members=[];complete=True
+    for name in names:
+        if not name.isdigit() or int(name)==pgid:continue
+        try:group=_pgid_of(int(name))
+        except (FileNotFoundError,ProcessLookupError):continue
+        except (OSError,ValueError,IndexError):complete=False;continue
+        if group==pgid:members.append(int(name))
+    return members,complete
+
+def _signal_members(pgid: int, sig: int, errors: list[str]) -> None:
+    """`sig` to every member /proc shows in group `pgid`, each through a pidfd whose group is read again after the
+    open, so a pid reused in between is never signalled (DC-FLAKE68 A3)."""
+    for pid in _group_members(pgid)[0]:
+        try:fd=os.pidfd_open(pid)
+        except ProcessLookupError:continue
+        except OSError as exc:errors.append(f'pidfd_open({pid}): {exc}');continue
+        try:
+            if _pgid_of(pid)==pgid:signal.pidfd_send_signal(fd,sig)
+        except (FileNotFoundError,ProcessLookupError):pass
+        except (OSError,ValueError,IndexError) as exc:errors.append(f'pid {pid}: {exc}')
+        finally:os.close(fd)
+
+def terminate_group(proc: subprocess.Popen, grace: float=2.0, empty_timeout: float|None=None) -> None:
+    """Terminate the owned process group (started with start_new_session=True, so its pgid is proc.pid), children
+    ignoring SIGTERM included, and prove it ended (DC-FLAKE68 S1 as Amendment 1/A3 refine it; CR-069):
+      1. SIGTERM to the group, then up to `grace` s until the leader has exited and /proc shows no other member. The
+         leader is seen with os.waitid(WNOWAIT), not reaped: as an unreaped zombie it keeps the pgid from reuse.
+      2. killpg(pgid, SIGKILL) while the leader is still unreaped, then its reap (up to max(grace, 1) s).
+      3. Until killpg(pgid, 0) answers ESRCH, within `empty_timeout` (GROUP_EMPTY_TIMEOUT) s: signal 0 is the only
+         signal sent to the number after the reap; a member still there gets SIGKILL through a verified pidfd.
+    A leader its caller already reaped gets no signal by number: its group's members get SIGTERM and SIGKILL through
+    verified pidfds. S1's literal order (ESRCH before the reap) cannot hold: an unreaped zombie leader keeps
+    killpg(pgid, 0) == 0 (DC-FLAKE68 Amendment 1). A process that left the group (setpgid, setsid) is outside it, as
+    before. Raises GroupNotProved when a step does not end within its bound; it never returns with the group unproved."""
+    pgid=proc.pid;bound=GROUP_EMPTY_TIMEOUT if empty_timeout is None else empty_timeout;errors:list[str]=[]
+    if _leader_state(proc)=='reaped':_signal_members(pgid,signal.SIGTERM,errors)
+    else:
+        try:os.killpg(pgid,signal.SIGTERM)
+        except ProcessLookupError:pass
     deadline=time.monotonic()+grace
     while time.monotonic()<deadline:
-        proc.poll()
-        try:os.killpg(proc.pid,0)
-        except ProcessLookupError:break
+        if _leader_state(proc)!='running':
+            members,complete=_group_members(pgid)
+            if complete and not members:break
         time.sleep(0.02)
-    try:os.killpg(proc.pid,signal.SIGKILL)
-    except ProcessLookupError:pass
-    proc.wait(timeout=max(grace,1.0))
+    if _leader_state(proc)!='reaped':
+        try:os.killpg(pgid,signal.SIGKILL)  # the unreaped leader still holds pgid
+        except ProcessLookupError:pass
+    reap=max(grace,1.0)
+    try:proc.wait(timeout=reap)
+    except subprocess.TimeoutExpired:raise GroupNotProved(f'process group {pgid}: leader {pgid} not reaped within {reap} s of SIGKILL') from None
+    end=time.monotonic()+bound
+    while True:
+        try:os.killpg(pgid,0)
+        except ProcessLookupError:return
+        except PermissionError:pass  # a member this user may not signal is still a member
+        if time.monotonic()>=end:break
+        _signal_members(pgid,signal.SIGKILL,errors)
+        time.sleep(0.02)
+    members=_group_members(pgid)[0]
+    raise GroupNotProved(f'process group {pgid} not proved empty within {bound} s of SIGKILL (killpg({pgid}, 0) != ESRCH)'
+                         +(f'; members {members}' if members else '')+(f'; {"; ".join(errors)}' if errors else ''))
 class Terminated(Exception):
     """Termination observed by execute polling, or by the legacy protocol recorder's own lifecycle."""
 
@@ -135,7 +209,12 @@ def execute(argv: Sequence[str],cwd: Path,out: Path,err: Path,timeout: float,inp
                 except subprocess.TimeoutExpired:
                     # communicate retains unsent input across retries; resubmitting it is an error.
                     data=None
-        except BaseException:
-            if p is not None:terminate_group(p,grace)
+        except BaseException as exc:
+            # A GroupNotProved comes from a terminate_group that already ran every step. Otherwise the in-flight
+            # exception stays the outcome (run_check records a signal as 130) and an unproved group is attached to it
+            # (DC-FLAKE68 A5, CR-069).
+            if p is not None and not isinstance(exc,GroupNotProved):
+                try:terminate_group(p,grace)
+                except GroupNotProved as group:exc.add_note(f'GroupNotProved: {group}')
             raise
         return (124 if timed else int(p.returncode)),timed,time.monotonic()-start
