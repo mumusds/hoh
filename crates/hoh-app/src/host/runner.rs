@@ -133,12 +133,15 @@ impl Gate {
     }
 
     /// This gate with the receiver of its turn's public stream (the product's executor's, docs/adr/ADR-043.md).
-    pub fn with_public_stream(mut self, receiver: hoh_agents::public_stream::Receiver) -> Gate {
+    pub(super) fn with_public_stream(
+        mut self,
+        receiver: hoh_agents::public_stream::Receiver,
+    ) -> Gate {
         self.public = Some(receiver);
         self
     }
 
-    #[cfg(test)]
+    /// The watchdog follows the receiver's own counter even through an executor wrapper.
     pub(super) fn public_backpressure(&self) -> Option<hoh_agents::public_stream::Backpressure> {
         self.public.as_ref().map(|r| r.backpressure.clone())
     }
@@ -252,10 +255,9 @@ pub trait Executor: Send + Sync + std::fmt::Debug {
         false
     }
 
-    /// The attempt's drain of `work`'s public stream has ended: what the executor keeps of the stream (its local
-    /// backpressure) goes. The stream's receiver itself comes with the start ([`Gate::with_public_stream`]).
+    /// The attempt's public drain has ended. An executor may release its own resources here.
     fn release_public_stream(&self, _work: &Work) {}
-    /// Cumulative local normalization-queue delay of `work`'s public stream and whether it is blocked now.
+    /// Cumulative local delay and whether blocked, for starts without a public receiver in their gate.
     fn local_backpressure(&self, _work: &Work) -> (Duration, bool) {
         (Duration::ZERO, false)
     }
@@ -1291,6 +1293,7 @@ async fn inactivity(
     watch: Option<Watch>,
     leader: (u32, Option<u64>),
     launcher: Option<Launcher>,
+    pressure: Option<hoh_agents::public_stream::Backpressure>,
 ) -> Option<Watch> {
     let mut watch = watch?;
     let executor = common.executor.clone();
@@ -1311,10 +1314,10 @@ async fn inactivity(
     let (mut watch, change, at) = super::begun::spawn_blocking(move || {
         let at = Instant::now();
         let bytes = executor.output_bytes(&held);
-        let change =
-            watch.look_with_backpressure(at, bytes, executor.local_backpressure(&held), || {
-                super::processes::tools(&root, leader, &held.marker(), lineage.as_ref())
-            });
+        let delay = pressure.map_or_else(|| executor.local_backpressure(&held), |p| p.snapshot());
+        let change = watch.look_with_backpressure(at, bytes, delay, || {
+            super::processes::tools(&root, leader, &held.marker(), lineage.as_ref())
+        });
         (watch, change, at)
     })
     .await
@@ -1796,6 +1799,7 @@ async fn attempt(
             return Ok(());
         }
     };
+    let pressure = started.gate.public_backpressure();
     let public = super::public_stream::Drain::start(
         common.shared.clone(),
         common.executor.clone(),
@@ -1936,7 +1940,9 @@ async fn attempt(
                 }
             }
             _ = looks.tick(), if look.is_none() && watch.is_some() => {
-                look = Some(Box::pin(inactivity(common, &work, watch.take(), leader, launcher.clone())));
+                look = Some(Box::pin(inactivity(
+                    common, &work, watch.take(), leader, launcher.clone(), pressure.clone(),
+                )));
             }
             next = async {
                 match look.as_mut() {

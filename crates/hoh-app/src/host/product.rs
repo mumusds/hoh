@@ -29,9 +29,6 @@ pub struct ProductExecutor {
     graces: (Duration, Duration),
     /// The native cancel of each attempt whose turn runs.
     cancels: Arc<Mutex<BTreeMap<String, Arc<Notify>>>>,
-    /// The local backpressure of each attempt's public stream until its drain ends (its receiver goes with the start's
-    /// gate, [`Gate::with_public_stream`]).
-    public_streams: Mutex<BTreeMap<String, hoh_agents::public_stream::Backpressure>>,
     steers: Arc<Mutex<BTreeMap<String, tokio::sync::mpsc::Sender<hoh_agents::codex::Steer>>>>,
     /// A test's look at each attempt's gate key as it is drawn; the product has none.
     keys: Option<KeyHook>,
@@ -118,7 +115,6 @@ impl ProductExecutor {
             graces,
             cancels: Arc::default(),
             steers: Arc::default(),
-            public_streams: Mutex::default(),
             keys: None,
             observe: None,
             reread_stats: None,
@@ -1466,7 +1462,6 @@ impl Executor for ProductExecutor {
             self.recheck_skills(work, &inputs, turn, &mut record)?;
         }
         let (public, receiver) = public_channel(&prepared, &admission);
-        let pressure = public.backpressure();
         match &mut prepared {
             Prepared::Claude(t) => t.public = Some(public),
             Prepared::Codex(t) => t.public = Some(public),
@@ -1497,10 +1492,6 @@ impl Executor for ProductExecutor {
             let class = class_of_code(Some(&r.code));
             refused(&r.code, class, r.detail)
         })?;
-        self.public_streams
-            .lock()
-            .map_err(|_| Refusal::from("public stream registry poisoned".to_owned()))?
-            .insert(work.attempt_id.clone(), pressure);
         let id = work.attempt_id.clone();
         if let Some(sender) = held.steers.clone() {
             self.steers
@@ -1615,9 +1606,6 @@ impl Executor for ProductExecutor {
     fn stop(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
             self.stopping.send_replace(true);
-            if let Ok(mut streams) = self.public_streams.lock() {
-                streams.clear();
-            }
             if let Ok(mut senders) = self.steers.lock() {
                 senders.clear();
             }
@@ -1679,18 +1667,6 @@ impl Executor for ProductExecutor {
         held.is_some()
     }
 
-    fn local_backpressure(&self, work: &Work) -> (Duration, bool) {
-        self.public_streams
-            .lock()
-            .ok()
-            .and_then(|streams| streams.get(&work.attempt_id).map(|p| p.snapshot()))
-            .unwrap_or((Duration::ZERO, false))
-    }
-    fn release_public_stream(&self, work: &Work) {
-        if let Ok(mut streams) = self.public_streams.lock() {
-            streams.remove(&work.attempt_id);
-        }
-    }
     fn output_bytes(&self, work: &Work) -> Option<u64> {
         output_bytes(&attempt_logs(&self.project, &work.attempt_id))
     }
