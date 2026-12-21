@@ -517,7 +517,9 @@ fn running_by(project: &Path, deadline: Instant) -> Option<HostInfo> {
 
 /// The project's host: the one that answers, or one started now in its own session and waited for (REQ-005
 /// behaviour 4, failure mode 4; ADR-021 decision 2). Concurrent clients take turns on a lock on the project directory,
-/// so after the first ready there is exactly one host. A location the host would refuse creates nothing (78).
+/// so after the first ready there is exactly one host. A location the host would refuse creates nothing (78). Each
+/// step has its own bound: a probe one request's [`WAIT`], the wait for the lock [`WAIT`], the start [`WAIT`] for the
+/// host it starts (FL79-R-102).
 pub fn ensure(project: &Path) -> Result<HostInfo, Failure> {
     if let Some(host) = running(project) {
         return Ok(host);
@@ -566,7 +568,9 @@ fn under_start_lock(
     if let Some(host) = running(project) {
         return Ok(host);
     }
-    let started = start(project, end);
+    // The start waits its own WAIT for the host it starts, the 10 s its failures name, from now: `end` bounds the
+    // wait for the lock (ADR-021 decision 2 step 3), and the probe above may have used it up (FL79-R-102).
+    let started = start(project, Instant::now() + WAIT);
     let _ = rustix::fs::flock(directory, rustix::fs::FlockOperation::Unlock);
     started
 }
