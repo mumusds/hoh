@@ -1,8 +1,8 @@
 # CR-069 · 检查进程组终止：只在原组被钉住时发信号；只有 P1 证明组已空
 
 ID：CR-069
-状态：DRAFT
-批准人：待独立审查后由 lead 依 CR-003 D1 批准并重锁
+状态：APPROVED
+批准人：CTO（主会话），依 CR-003 D1 预授权，2026-12-22。独立审查三轮，每轮两名互补的非 Claude 审查者：第 1 轮半 A（Codex）FAIL（PK9-R-100、R-101 high），按 DC-PK9-TERMGROUP 重写；第 2 轮半 A（Codex）FAIL（PK9-R-200～R-203 high），按 Amendment 1 修正；第 3 轮两半（Grok、agy）PASS，其 medium（PK9-R-300、R-350～R-352）与 low（R-301、R-302）按 Amendment 2 在修复 3 中处理，由 lead 核对。审查记录 `reports/reviews/M4-preqa-PK9.md`。
 日期：2026-12-21
 类别：CR-003 D1（修正受锁工具的缺陷）
 基线：`task/M4-preqa-pk9` 起点 `351cd2ee2`（第 47 版）
