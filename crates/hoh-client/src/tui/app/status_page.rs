@@ -214,4 +214,57 @@ mod tests {
             "the first draw must show the second row"
         );
     }
+
+    /// T06S4201-R-102: facts that do not wrap still overflow the body. The status row must be the
+    /// fact alone. The sizes are the ones the review drew (79×8, 60×7, 120×14).
+    #[test]
+    fn t06s4201_r102_a_status_page_that_does_not_wrap_clears_its_overflow_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new("status".into(), History::load(dir.path()));
+        app.attach("R", "RUNNING");
+        app.projection(&serde_json::json!({
+            "state": "RUNNING", "revision": 1, "watermark": 7,
+            "projection": {
+                "mode": "BUILD", "blocked_reason": "x",
+                "ui": {"task": {"task_id": "T-1", "phase": "implement"}},
+                "progress": {"spec_id": "s", "spec_revision": 1, "candidate_id": null,
+                    "requirements_total": 2, "requirements_accepted": 1, "requirements_degraded": 0,
+                    "issues_open": 1, "issues_reopened": 1, "scope_added": 0, "scope_removed": 0},
+                "status": {"blocked_tasks": 1, "budget": {"caps": [
+                    {"kind": "iterations", "used": 12345678, "limit": 98765432}
+                ]}}
+            }
+        }));
+        let mut failures = Vec::new();
+        for (w, h) in [(79u16, 8u16), (60, 7), (120, 14)] {
+            app.apply_action(Action::Status);
+            let facts = app.status_facts();
+            let wrapped = super::rows(&facts, usize::from(w)).len() > facts.len();
+            if wrapped {
+                failures.push(format!(
+                    "{w}x{h} wraps, so it is not the no-wrap residue case"
+                ));
+                continue;
+            }
+            let mut mixed = Vec::new();
+            for _ in 0..facts.len() {
+                let shown = screen(&app, w, h);
+                let last = shown.last().expect("a row").trim_end().to_owned();
+                let exact = facts.iter().any(|fact| fact.trim_end() == last);
+                let starts = facts
+                    .iter()
+                    .any(|fact| !fact.is_empty() && last.starts_with(fact.as_str()));
+                if starts && !exact {
+                    mixed.push(last);
+                }
+                app.key(key(KeyCode::Down));
+            }
+            if !mixed.is_empty() {
+                failures.push(format!(
+                    "{w}x{h}: overflow keeps the hint under a fact that fits: {mixed:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
 }
