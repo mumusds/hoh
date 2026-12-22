@@ -1716,3 +1716,110 @@ fn t08anc_r303_a_continuation_that_reads_as_a_marker_is_not_the_selection() {
     }
     assert!(failures.is_empty(), "T08ANC-R-303:\n{failures:#?}");
 }
+
+/// Answer one pending Timeline read through the product reader and a local peer, as [`Desk`] does.
+fn exchange(
+    app: &mut App,
+    peer: &crate::tui::t10tx_tests::Peer,
+    page: serde_json::Value,
+) -> String {
+    let query = app
+        .take_pending_timeline_read()
+        .expect("a Timeline read is pending");
+    let (host, asked) = (peer.conn.host(), query.clone());
+    let read = std::thread::spawn(move || {
+        crate::timeline::load_timeline(&host, &asked).map_err(|error| error.to_string())
+    });
+    let (mut socket, path) = peer.accept().expect("the read reaches the host");
+    crate::tui::t10tx_tests::reply(&mut socket, 200, page).expect("reply");
+    drop(socket);
+    let fold = read.join().expect("the reader").expect("a page");
+    app.apply_timeline_read(&query, Ok(fold));
+    path
+}
+
+fn as_page(
+    items: Vec<hoh_core::persistence::BlockDescriptor>,
+    next: Option<&str>,
+) -> serde_json::Value {
+    serde_json::to_value(hoh_core::persistence::TimelinePage {
+        items,
+        next_cursor: next.map(str::to_owned),
+        watermark: 2,
+    })
+    .expect("page json")
+}
+
+/// What an empty list must show: no anchor line, and Enter opens nothing.
+/// A detail row starts with `详情`. The list keys mention `Enter 详情` and stay.
+fn empty_list_anchor(app: &mut App) -> Result<(), String> {
+    let rows = draw(app, 80, 24);
+    let anchor_line = rows.iter().any(|row| row.starts_with("锚 "));
+    press(app, KeyCode::Enter);
+    let opened = detail_id(app);
+    let after = draw(app, 80, 24);
+    let detail = after.iter().any(|row| row.starts_with("详情"));
+    if !anchor_line && opened.is_none() && !detail {
+        Ok(())
+    } else {
+        Err(format!(
+            "anchor line {anchor_line}, Enter opened {opened:?}, detail row {detail}\n{}",
+            rows.join("\n")
+        ))
+    }
+}
+
+/// T08ANC-R-105 and T06S5-R-004: a filter or an older page with no event keeps the previous
+/// anchor line, and Enter opens that block even though it is not in the list.
+#[test]
+fn t08anc_r105_an_empty_filter_or_page_has_no_anchor_and_enter_does_nothing() {
+    let mut failures = Vec::new();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = App::new("demo".to_owned(), History::load(dir.path())).with_global_root(None);
+    app.attach("R", "RUNNING");
+    app.enter_timeline();
+    let peer = crate::tui::t10tx_tests::Peer::new().expect("peer");
+    let loaded = page_with(1, 2, |_| "word".to_owned());
+    let items: Vec<_> = loaded.blocks().cloned().collect();
+    let path = exchange(&mut app, &peer, as_page(items.clone(), Some("c-1")));
+    assert!(path.contains("level=project"), "{path}");
+    let rows = draw(&app, 80, 24);
+    assert!(
+        rows.iter().any(|row| row.starts_with("锚 ")),
+        "the project page has no anchor line:\n{}",
+        rows.join("\n")
+    );
+
+    press(&mut app, KeyCode::Char('i'));
+    let path = exchange(&mut app, &peer, as_page(items, None));
+    assert!(
+        path.contains("level=iteration") && !path.contains("iteration_id="),
+        "discovery read: {path}"
+    );
+    let path = exchange(&mut app, &peer, as_page(Vec::new(), None));
+    assert!(path.contains("iteration_id="), "filtered read: {path}");
+    if let Err(why) = empty_list_anchor(&mut app) {
+        failures.push(format!("T08ANC-R-105 empty Iteration filter: {why}"));
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = App::new("demo".to_owned(), History::load(dir.path())).with_global_root(None);
+    app.attach("R", "RUNNING");
+    app.enter_timeline();
+    let peer = crate::tui::t10tx_tests::Peer::new().expect("peer");
+    let loaded = page_with(1, 2, |_| "word".to_owned());
+    let items: Vec<_> = loaded.blocks().cloned().collect();
+    exchange(&mut app, &peer, as_page(items, Some("c-1")));
+    draw(&app, 80, 24);
+    press(&mut app, KeyCode::PageUp);
+    let path = exchange(&mut app, &peer, as_page(Vec::new(), None));
+    assert!(
+        path.contains("order=desc") || path.contains("cursor="),
+        "the older page was not read: {path}"
+    );
+    if let Err(why) = empty_list_anchor(&mut app) {
+        failures.push(format!("T06S5-R-004 empty older page: {why}"));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
