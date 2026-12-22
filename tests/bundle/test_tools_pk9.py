@@ -1268,6 +1268,11 @@ def awkward(kind,base):
                 return self.kept
             @__notes__.setter
             def __notes__(self,value):self.kept=value
+        if kind=='refuses':  # from the start: execute's add_note fails and this one escapes in its place
+            @property
+            def __notes__(self):raise base('scripted: no notes here')
+            @__notes__.setter
+            def __notes__(self,value):pass
         if kind=='denied':
             def __getattribute__(self,name):
                 if name=='__notes__' and object.__getattribute__(self,'sealed'):raise AttributeError(name)
@@ -1704,14 +1709,15 @@ class RunCheckRecord(unittest.TestCase):
 
     def test_pk10_fix3_r300_a_survivor_changes_no_record_when_the_notes_are_hard_to_read(self):
         # PK10-R-300 (A1), the reviewer's probe: NO PIN as in ..._a_surviving_member_cannot_change, and execute's exception
-        # hides, loses or refuses its notes after execute raised it. The member writes through fd 1 and fd 2 after the record.
+        # hides, loses or refuses its notes after execute raised it, or never takes one (PK10-F3-1: only the context of what
+        # escapes then says so). The member writes through fd 1 and fd 2 after the record.
         self.root=Path(self.tmp.name)/'late-repo';self.root.mkdir()
         init_repository(self.root,{'unproved':{'mode':'mock','argv':member_leader_argv(self.side,leader_exits=True,member=LATE_WRITER)}})
         go,after=(Path(f'{self.pidfile}{s}') for s in ('.go','.after'));real=subprocess.Popen.communicate;real_execute=run_check.execute
         def sealing(*args,**kwargs):
             try:return real_execute(*args,**kwargs)
             except BaseException as exc:exc.sealed=True;raise
-        for kind in ('sealed','denied','blind','once','clears'):
+        for kind in ('sealed','denied','blind','once','clears','refuses'):
             for base,fields,code in ((Terminated,(True,False,130),130),(OSError,(True,False,127),1),(RuntimeError,(True,False,127),1)):
                 with self.subTest(notes=kind,exception=base.__name__):
                     for path in (self.pidfile,go,after):path.unlink(missing_ok=True)
