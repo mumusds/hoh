@@ -7751,13 +7751,7 @@ impl App {
     }
 
     /// Continue on the status row without covering the compact editor (M4A-205).
-    fn draw_status_overflow(
-        &self,
-        frame: &mut Frame,
-        covered: Rect,
-        overflow: &[&str],
-        wrapped: bool,
-    ) {
+    fn draw_status_overflow(&self, frame: &mut Frame, covered: Rect, overflow: &[&str]) {
         let status = self.frame_body.borrow().status;
         if overflow.is_empty() || status.height == 0 || status.y < covered.bottom() {
             return;
@@ -7768,11 +7762,9 @@ impl App {
             .copied()
             .map(Line::from)
             .collect();
-        // A short continuation must not pick up the tail of the underlying hint.
-        // Keep the existing status row presentation on pages that need no wrapping.
-        if wrapped {
-            frame.render_widget(Clear, status);
-        }
+        // The status row belongs to this page. Clear it even when the fact fits, so a
+        // hint from the layer below does not stay on the same row (T06S4201-R-102).
+        frame.render_widget(Clear, status);
         frame.render_widget(Paragraph::new(lines), status);
     }
 
@@ -8000,7 +7992,7 @@ impl App {
         let lines: Vec<Line> = page.iter().copied().map(Line::from).collect();
         frame.render_widget(Clear, area);
         frame.render_widget(Paragraph::new(lines), area);
-        self.draw_status_overflow(frame, area, overflow, rows.len() > facts.len());
+        self.draw_status_overflow(frame, area, overflow);
         frame.set_cursor_position((area.x, area.y.min(area.bottom().saturating_sub(1))));
     }
 
