@@ -1,6 +1,7 @@
 """TEST-012-01. Exercise decision diagnostics and handoff expectations over public events."""
 from copy import deepcopy
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -104,6 +105,7 @@ class HandoffDispatch(unittest.TestCase):
         priv = SimpleNamespace(root=ROOT, exec_id='fixture')
         chain = self.chain = t05_setup.Blocks(priv, Path('hoh'), Path('measure'), helper=Path('helper'), ledger=None)
         chain.load_run = 'R'
+        chain.watermark = 14
         chain.spec = dict(spec_revision=1)
         before, after = chain.x + '-before', 'after-' + chain.x
         chain.initial_bindings = {'cto': dict(model=before)}
@@ -119,8 +121,8 @@ class HandoffDispatch(unittest.TestCase):
         chain.events = [self.handoff]
         self.event(1, 'supervisor.allocated')
 
-    def event(self, seq, kind, attempt='A', run='R'):
-        self.chain.events.append(dict(seq=seq, kind=kind, run_id=run, payload=dict(attempt_id=attempt)))
+    def event(self, seq, kind, attempt='A', run='R', **fields):
+        self.chain.events.append(dict(seq=seq, kind=kind, run_id=run, payload=dict(attempt_id=attempt, **fields)))
 
     def verify(self, ids, *, accepted):
         self.state['unacked_message_ids'] = ids
@@ -134,6 +136,58 @@ class HandoffDispatch(unittest.TestCase):
                 self.chain._handoff([], [])
             self.assertEqual(caught.exception.step, 'handoff.payload')
             self.chain._record.assert_not_called()
+
+    def build_fixture(self):
+        # Drive build through the real delivery wait and snapshot, stopping at directory creation.
+        chain = self.chain
+        chain.prepare = chain.command = chain._launcher = chain._configure = Mock()
+        self.enterContext(patch.object(Path, 'open', return_value=BytesIO()))
+        chain.spec.update(spec_id='S')
+        chain.prove = Mock(return_value=dict(draft='draft', approved=[dict(payload=chain.spec)]))
+        chain.cli = Mock(return_value=dict(run_id='R'))
+        reader = dict(role='t05reader', agent='codex', role_epoch=1)
+        team = [dict(role=role, agent='claude') for role in t05_setup.setup.ROLES]
+        chain.get.return_value = dict(items=[*team, reader])
+        result = dict(reader, run_id='R', task_id='R-tool', attempt_id='reader', status='COMPLETED')
+        chain.fixture_rows = Mock(side_effect=[[result], [dict(run_id='R', attempt_id='appender')]])
+        self.event(2, 'spec.changed', cause='adopted', **chain.spec)
+        self.event(3, 'readiness.passed')
+        self.event(4, 'candidate.frozen', candidate_id='C1')
+        self.event(5, 'attempt.moved', 'reader', to='SETTLED')
+        self.event(6, 'attempt.moved', 'appender', to='RUNNING')
+        self.event(7, 'public.message', 'appender', text='t05 appender ready', complete=True)
+        self.event(8, 'supervisor.allocated', 'B')
+        self.event(11, 'handoff.delivered', role='cto', role_epoch=2, message_id=self.handoff['payload']['message_id'])
+        chain.events.sort(key=lambda e: e['seq'])
+        chain.snapshot = Mock(side_effect=lambda run: dict(watermark=chain.events[-1]['seq']))
+        expected = Mock()
+        expected.mkdir.side_effect = FileExistsError
+        return expected
+
+    def test_012_01_handoff_waits_for_every_dispatch_after_delivery(self):
+        expected = self.build_fixture()
+        arrivals = iter([(12, 'runner.received', 'A'), (13, 'supervisor.withdrawn', 'B')])
+        with patch.object(t05_setup.Deadline, 'sleep', side_effect=lambda step: self.event(*next(arrivals))):
+            with self.assertRaises(FileExistsError):
+                self.chain.build(expected)
+        self.assertEqual(self.chain.watermark, 13)
+
+    def test_012_01_handoff_dispatch_timeout(self):
+        expected = self.build_fixture()
+        self.chain.snapshot.side_effect = AssertionError('snapshot before dispatch resolution')
+        with patch.object(t05_setup.Deadline, 'expired', return_value=True):
+            with self.assertRaises(t05_setup.setup.StepFailed) as caught:
+                self.chain.build(expected)
+        self.assertEqual(caught.exception.step, 'handoff.payload')
+        self.assertEqual(caught.exception.detail, 'deadline')
+        self.chain.snapshot.assert_not_called()
+
+    def test_012_01_handoff_resolution_after_watermark(self):
+        self.event(11, 'runner.received')
+        self.chain.watermark = 10
+        self.verify(['A/dispatch'], accepted=False)
+        self.chain.watermark = 11
+        self.verify(['A/dispatch'], accepted=True)
 
     def test_012_01_handoff_receipt_before_adjacent_and_after(self):
         self.event(2, 'runner.received')
@@ -151,13 +205,18 @@ class HandoffDispatch(unittest.TestCase):
     def test_012_01_handoff_unresolved_dispatch(self):
         self.event(11, 'runner.received', 'B')
         self.event(12, 'supervisor.withdrawn', run='other')
+        self.event(13, 'runner.received', run='other')
         for ids in ([], ['A/dispatch']):
             with self.subTest(ids=ids):
                 self.verify(ids, accepted=False)
 
     def test_012_01_handoff_exact_dispatch_ids(self):
+        self.event(2, 'supervisor.allocated', 'F', run='other')
         self.event(11, 'runner.received')
         self.event(12, 'supervisor.allocated', 'B')
+        self.event(13, 'runner.received', 'B')
+        self.event(14, 'runner.received', 'F', run='other')
+        self.verify(['A/dispatch'], accepted=True)
         for ids in ([], ['A/dispatch', 'B/dispatch'], ['A/dispatch', 'other'], ['A/dispatch', 'A/dispatch']):
             with self.subTest(ids=ids):
                 self.verify(ids, accepted=False)
