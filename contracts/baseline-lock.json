@@ -1,11 +1,11 @@
 {
   "schema_version": "1.1",
   "baseline_id": "HOH-BASELINE-1.1",
-  "revision": 49,
+  "revision": 50,
   "change_policy": "Formal CR + new baseline; never lower required gates to pass",
   "previous": {
     "baseline_id": "HOH-BASELINE-1.1",
-    "lock_sha256": "3d17df8b599661d9d89cfba0a8bb4c406c59f86a533098e48b5ea00a48c8e579"
+    "lock_sha256": "6c9778b3ddf42eb3780ac06528a1ad7f5b7119a8701cb021a994ea7d52a05d31"
   },
   "change_requests": [
     {
@@ -247,6 +247,11 @@
       "id": "CR-068",
       "path": "docs/cr/CR-068-hoh-width-crate.md",
       "sha256": "d5a08e6cebe701aaf6cff12a10829afbd607ffea45ae4b7e2510fec174909db0"
+    },
+    {
+      "id": "CR-070",
+      "path": "docs/cr/CR-070-run-check-unproved-group-record.md",
+      "sha256": "ed2ac72eac3156e0e43732c85d15056aa18d3675d4b5b4482c9c352df90e8533"
     }
   ],
   "files": {
@@ -282,6 +287,6 @@
     "tools/candidate.py": "83682c51735bcc84c1ac81217111f6eecd63ef660a57a9c4f182394d4001b98c",
     "tools/common.py": "edf8a4fb9759efd095bfe6fc69f2be179c74c5a98e76bd89603c6a07d24b1f5c",
     "tools/release_gate.py": "2cc0f1faf7fb25ee398a0ec2d3ca87927c98b48d8f35ce343fff479327bab4a9",
-    "tools/run_check.py": "5cce57e531fe3cf70c840975f85dfd2fa9263dff786f697322437ef930afede2"
+    "tools/run_check.py": "6ba9e1b579a818f688b4dd787743f2d5db77b5ea561d0ab2562075b3357d66d0"
   }
 }
