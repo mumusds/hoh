@@ -215,8 +215,8 @@ try:
                 failures.append('watermark before CTO delivery')
             # Replay one damaged public fact at a time, leaving the originals and files untouched.
             from unittest.mock import patch
-            def rejected(label, method, rows, verify):
-                with patch.object(chain, method, rows), patch.object(chain, '_record'):
+            def rejected(label, method, rows, verify, subject=chain):
+                with patch.object(subject, method, rows), patch.object(subject, '_record'):
                     try:
                         verify()
                     except setup.StepFailed as exc:
@@ -250,6 +250,29 @@ try:
                      lambda row: row.update(decided_at='1970-01-01T00:00:00Z')), chain._structured)
             rejected('handoff.payload', 'matching', corrupt('handoff.prepared', lambda p: p['role'] == 'cto',
                      lambda row: row.update(candidate_id='CAND-wrong', spec_revision=99)), chain._structured)
+            # FLAKE-108: leave room around H in a private replay of the captured public events.
+            from copy import copy, deepcopy
+            replay = copy(chain)
+            replay.watermark *= 2
+            replay.events = [dict(e, seq=2 * e['seq']) for e in events]
+            handoff, = replay.matching('handoff.prepared', run)
+            handoff['payload'] = deepcopy(handoff['payload'])
+            state = handoff['payload']['state']
+            attempt = run + '/replay/attempt-1'
+            state['unacked_message_ids'] = sorted([*state['unacked_message_ids'], attempt + '/dispatch'])
+            without_pair = replay.events
+            pair = [dict(run_id=run, seq=handoff['seq'] + delta, kind=kind, payload=dict(attempt_id=attempt))
+                    for delta, kind in [(-1, 'supervisor.allocated'), (1, 'runner.received')]]
+            replay.events = sorted(without_pair + pair, key=lambda e: e['seq'])
+            with patch.object(replay, '_record'):
+                try:
+                    replay._structured()
+                except setup.StepFailed as exc:
+                    assert exc.step == 'handoff.payload', 'unexpected failure step'
+                    failures.append('rejected pending dispatch at handoff.payload')
+            rejected('handoff.payload', 'events', without_pair, replay._structured, replay)
+            state['unacked_message_ids'] = []
+            rejected('handoff.payload', 'events', replay.events, replay._structured, replay)
             assert not failures, failures
             print(json.dumps(facts))
         except setup.StepFailed as error:

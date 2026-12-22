@@ -1,4 +1,4 @@
-"""TEST-012-01. Exercise decision diagnostics independently of the public plan route."""
+"""TEST-012-01. Exercise decision diagnostics and handoff expectations over public events."""
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
@@ -97,6 +97,70 @@ class DecisionDiagnostic(unittest.TestCase):
         self.tasks[-1].update(task_id='private', depends_on=[])
         self.applied['payload']['plan']['tasks'] = deepcopy(self.tasks)
         self.rejected('failed=first,last,depends_on changed=')
+
+
+class HandoffDispatch(unittest.TestCase):
+    def setUp(self):
+        priv = SimpleNamespace(root=ROOT, exec_id='fixture')
+        chain = self.chain = t05_setup.Blocks(priv, Path('hoh'), Path('measure'), helper=Path('helper'), ledger=None)
+        chain.load_run = 'R'
+        chain.spec = dict(spec_revision=1)
+        before, after = chain.x + '-before', 'after-' + chain.x
+        chain.initial_bindings = {'cto': dict(model=before)}
+        chain.next_bindings = {'cto': dict(model=after)}
+        chain.old_cto = dict(agent='claude', model=before, role_epoch=1, session_id='R/session/cto/1')
+        new_cto = dict(agent='claude', model=after, role_epoch=2)
+        chain.get = Mock(return_value=dict(items=[dict(new_cto, role='cto')]))
+        chain._record = Mock()
+        self.state = dict(applied_decision_ids=[], open_issue_ids=[], queued_input_ids=[], unacked_message_ids=[])
+        payload = {'run_id': 'R', 'role': 'cto', 'role_epoch': 2, 'message_id': 'R/session-start/cto/2',
+                   'from': chain.old_cto, 'to': new_cto, 'candidate_id': None, 'spec_revision': 1, 'state': self.state}
+        self.handoff = dict(kind='handoff.prepared', run_id='R', seq=10, payload=payload)
+        chain.events = [self.handoff]
+        self.event(1, 'supervisor.allocated')
+
+    def event(self, seq, kind, attempt='A', run='R'):
+        self.chain.events.append(dict(seq=seq, kind=kind, run_id=run, payload=dict(attempt_id=attempt)))
+
+    def verify(self, ids, *, accepted):
+        self.state['unacked_message_ids'] = ids
+        self.chain._record.reset_mock()
+        if accepted:
+            self.chain._handoff([], [])
+            self.chain._record.assert_called_once_with('handoff', self.handoff, t05_setup.pretty(self.handoff['payload']),
+                                                       role_epoch=2)
+        else:
+            with self.assertRaises(t05_setup.setup.StepFailed) as caught:
+                self.chain._handoff([], [])
+            self.assertEqual(caught.exception.step, 'handoff.payload')
+            self.chain._record.assert_not_called()
+
+    def test_012_01_handoff_receipt_before_adjacent_and_after(self):
+        self.event(2, 'runner.received')
+        for order, seq, ids in [('A', 2, []), ('B', 9, []), ('C', 11, ['A/dispatch'])]:
+            with self.subTest(order=order):
+                self.chain.events[-1]['seq'] = seq
+                self.verify(ids, accepted=True)
+
+    def test_012_01_handoff_withdrawal_before_and_after(self):
+        self.event(9, 'supervisor.withdrawn')
+        self.verify([], accepted=True)
+        self.chain.events[-1]['seq'] = 11
+        self.verify(['A/dispatch'], accepted=True)
+
+    def test_012_01_handoff_unresolved_dispatch(self):
+        self.event(11, 'runner.received', 'B')
+        self.event(12, 'supervisor.withdrawn', run='other')
+        for ids in ([], ['A/dispatch']):
+            with self.subTest(ids=ids):
+                self.verify(ids, accepted=False)
+
+    def test_012_01_handoff_exact_dispatch_ids(self):
+        self.event(11, 'runner.received')
+        self.event(12, 'supervisor.allocated', 'B')
+        for ids in ([], ['A/dispatch', 'B/dispatch'], ['A/dispatch', 'other'], ['A/dispatch', 'A/dispatch']):
+            with self.subTest(ids=ids):
+                self.verify(ids, accepted=False)
 
 
 if __name__ == '__main__':
