@@ -1204,15 +1204,16 @@ def scripted(exc,notes,spawned=True,before=None,held=None):
     return execute
 
 @contextlib.contextmanager
-def fault(op,name,code=errno.EIO,once=False):
-    """One step of publishing `name` fails with errno `code`, the first time or every time: mkstemp, write, fsync or replace of
-    the temporary file it is written to ('.<name>.*'), 'dirsync' (the fsync of the evidence directory) or 'hash' (the sha256
-    ref_for takes of `name`). Everything else is real. Yields the list of injected failures."""
-    hits=[];mkstemp,fdopen,fsync,replace,sha256=tempfile.mkstemp,os.fdopen,os.fsync,os.replace,common.sha256
+def fault(op,name,code=errno.EIO,once=False,error=None):
+    """One step of publishing `name` fails with errno `code` (or raises error()), the first time or every time: mkstemp, write,
+    fsync or replace of the temporary file it is written to ('.<name>.*'), 'unlink' of that file or of `name`, 'dirsync' (the
+    fsync of the evidence directory) or 'hash' (the sha256 ref_for takes of `name`). Everything else is real. Yields the list
+    of injected failures."""
+    hits=[];mkstemp,fdopen,fsync,replace,sha256,unlink=tempfile.mkstemp,os.fdopen,os.fsync,os.replace,common.sha256,os.unlink
     def step(which,path):
         base=os.path.basename(path)
         if which==op and (which=='dirsync' or base==name or base.startswith(f'.{name}.')) and not (once and hits):
-            hits.append(which);raise OSError(code,f'injected {which}: {os.strerror(code)}')
+            hits.append(which);raise error() if error is not None else OSError(code,f'injected {which}: {os.strerror(code)}')
     def failing_mkstemp(suffix=None,prefix=None,dir=None,text=False):
         step('mkstemp',prefix or '');return mkstemp(suffix,prefix,dir,text)
     def failing_fdopen(fd,*args,**kwargs):
@@ -1226,13 +1227,81 @@ def fault(op,name,code=errno.EIO,once=False):
         step('replace',src);return replace(src,dst,**kwargs)
     def failing_sha256(path):
         step('hash',path);return sha256(path)
+    def failing_unlink(path,**kwargs):
+        step('unlink',path);return unlink(path,**kwargs)
     with patch.object(tempfile,'mkstemp',failing_mkstemp),patch.object(os,'fdopen',failing_fdopen),\
          patch.object(os,'fsync',failing_fsync),patch.object(os,'replace',failing_replace),\
-         patch.object(common,'sha256',failing_sha256):
+         patch.object(common,'sha256',failing_sha256),patch.object(os,'unlink',failing_unlink):
         yield hits
 
+@contextlib.contextmanager
+def stderr_descriptor(into):
+    """Descriptor 2 of this process is a temporary file, whose text goes to `into` at the end: run_check writes some of its
+    own messages to the descriptor and not to sys.stderr (DC-PK10-RECORD A3)."""
+    sys.stderr.flush();saved=os.dup(2)
+    with tempfile.TemporaryFile() as f:
+        os.dup2(f.fileno(),2)
+        try:yield
+        finally:os.dup2(saved,2);os.close(saved);f.seek(0);into.write(f.read().decode('utf-8'))
+
+class BadName(type):
+    """The metaclass of an exception type whose name cannot be read (PK10-R-301)."""
+    @property
+    def __name__(cls):raise ValueError('scripted: no type name')
+
+class Blind(list):
+    def __iter__(self):raise ValueError('scripted: notes cannot be read')
+
+class Once(list):
+    def __iter__(self):
+        if vars(self).setdefault('read',False):raise ValueError('scripted: notes read twice')
+        self.read=True;return super().__iter__()
+
+def awkward(kind,base):
+    """An exception of type `base` that accepts execute's notes and is difficult to read afterwards (PK10-R-300)."""
+    class Awkward(base):
+        sealed=False  # set once execute has raised it
+        if kind=='sealed':
+            @property
+            def __notes__(self):
+                if self.sealed:raise ValueError('scripted: notes cannot be read')
+                return self.kept
+            @__notes__.setter
+            def __notes__(self,value):self.kept=value
+        if kind=='denied':
+            def __getattribute__(self,name):
+                if name=='__notes__' and object.__getattribute__(self,'sealed'):raise AttributeError(name)
+                return super().__getattribute__(name)
+        if kind=='clears':
+            def __str__(self):
+                self.__notes__.clear();return 'scripted message'
+    exc=Awkward('scripted message');exc.__notes__=Blind() if kind=='blind' else Once() if kind=='once' else []
+    return exc
+
+# A MEMBER that writes through its inherited fd 1 and fd 2 when the test says go (.go) and says so (.after).
+LATE_WRITER=('import os,signal,sys,time\n'
+             'signal.signal(signal.SIGTERM,signal.SIG_IGN); p=sys.argv[1]\n'
+             'open(p+".tmp","w").write(str(os.getpid())); os.replace(p+".tmp",p)\n'
+             'end=time.monotonic()+60\n'
+             'while not os.path.exists(p+".go") and time.monotonic()<end:time.sleep(.002)\n'
+             'os.write(1,b"L"*8192); os.write(2,b"L"*8192); open(p+".after","w").close(); time.sleep(60)\n')
+
+# `python3 -c RUNNER <repo> <evidence dir name> <outcome> <check> <what>`: run_check as a process of its own, execute
+# scripted with OUTCOMES[outcome]. <what>: 'fail' or 'large' the record cannot be written ('large' with a long error), 'close'
+# the same with descriptor 2 closed first, 'record' nothing fails.
+RUNNER=('import os,sys\nfrom pathlib import Path\nimport test_tools_pk9 as t\nimport common,run_check\n'
+        'root,out,outcome,check,what=sys.argv[1:];root=Path(root);make,notes,timeout=t.OUTCOMES[outcome][:3]\n'
+        'def atomic_json(path,record):\n'
+        '    if what=="close":os.close(2)\n'
+        '    raise OSError(5,"injected record"+"X"*(1<<20 if what=="large" else 0))\n'
+        'if what!="record":run_check.atomic_json=atomic_json\n'
+        'run_check.ROOT=root;run_check.execute=t.scripted(make(),notes);run_check.ref_for=lambda path:common.ref_for(path,root)\n'
+        'run_check.STDERR_LIMIT=1.0\n'
+        'sys.exit(run_check.main(["--check-id",check,"--candidate-file",str(root/".hoh-dev/candidate.json"),"--timeout",timeout,'
+        '"--out",str(root/".hoh-dev"/out)]))\n')
+
 class RunCheckRecord(unittest.TestCase):
-    """COMMON-TERMGROUP-RECORD (CR-070; PK9-R-250, P9F2-Q3; REQ-052 behaviour 5: every execution has a record): a planned
+    """COMMON-TERMGROUP-RECORD (CR-070; PK9-R-250, P9F2-Q3; REQ-052 behaviour 6: every execution has a record): a planned
     check whose cleanup cannot prove its process group empty -- every SIGKILL to its member dropped by
     deny_member_kill, never a real unkillable process -- still gets its execution.json, which is never a PASS, and the
     check's stderr.log names the unproved group."""
@@ -1279,7 +1348,8 @@ class RunCheckRecord(unittest.TestCase):
             with a,b,c,patch.object(common,'GROUP_EMPTY_TIMEOUT',0.5,create=True),patch.object(run_check,'CHILD_GRACE',0.3),\
                  patch.object(run_check,'execute',execute or watched),patch.object(run_check,'ROOT',self.root),\
                  patch.object(run_check,'ref_for',ref),\
-                 contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(self.runner_stderr):
+                 contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(self.runner_stderr),\
+                 stderr_descriptor(self.runner_stderr):
                 if watcher is not None:watcher.start()
                 try:rc=run_check.main(args)
                 except Exception as exc:rc,escaped=1,exc
@@ -1297,7 +1367,7 @@ class RunCheckRecord(unittest.TestCase):
     def assert_valid_record(self,escaped,record):
         self.assertIsNone(escaped,f'run_check ended by {escaped!r} (as a script: a traceback, exit code 1); execution.json '
                                   f'written: {record is not None}')
-        self.assertIsNotNone(record,'the execution has no execution.json (REQ-052 behaviour 5)')
+        self.assertIsNotNone(record,'the execution has no execution.json (REQ-052 behaviour 6)')
         errors=[e.message for e in Draft202012Validator(common.load_json(ROOT/'contracts/execution.schema.json')).iter_errors(record)]
         self.assertEqual(errors,[],'execution.json does not validate against contracts/execution.schema.json')
 
@@ -1463,7 +1533,7 @@ class RunCheckRecord(unittest.TestCase):
         _,_,_,(started,timed,exit_code),code,diagnostics=OUTCOMES[outcome]
         self.assertIsNone(escaped,f'run_check ended by {escaped!r} (as a script: a traceback, exit code 1), its outcome {outcome} lost')
         block=self.runner_stderr.getvalue()
-        self.assertEqual(block.count('EVIDENCE INCOMPLETE'),1,f'{block!r}')
+        self.assertEqual((block.count('EVIDENCE INCOMPLETE'),block.splitlines()[0]),(1,'EVIDENCE INCOMPLETE'),f'{block!r}')
         for line in ('check_id: unproved',f'exit_code: {exit_code}',f'started: {json.dumps(started)}',f'timed_out: {json.dumps(timed)}',
                      *(f'diagnostic: {d}' for d in diagnostics)):self.assertIn(line,block.splitlines())
         for start in ('duration_seconds: ','error: '):self.assertTrue(any(l.startswith(start) for l in block.splitlines()),f'{start}: {block!r}')
@@ -1631,5 +1701,172 @@ class RunCheckRecord(unittest.TestCase):
         for name in CONTENT:
             size=(out/name).stat().st_size;self.assertGreater(size,0)
             self.assertEqual(published.get(name),(size,size),f'{name}: (bytes synced before os.replace, bytes published)')
+
+    def test_pk10_fix3_r300_a_survivor_changes_no_record_when_the_notes_are_hard_to_read(self):
+        # PK10-R-300 (A1), the reviewer's probe: NO PIN as in ..._a_surviving_member_cannot_change, and execute's exception
+        # hides, loses or refuses its notes after execute raised it. The member writes through fd 1 and fd 2 after the record.
+        self.root=Path(self.tmp.name)/'late-repo';self.root.mkdir()
+        init_repository(self.root,{'unproved':{'mode':'mock','argv':member_leader_argv(self.side,leader_exits=True,member=LATE_WRITER)}})
+        go,after=(Path(f'{self.pidfile}{s}') for s in ('.go','.after'));real=subprocess.Popen.communicate;real_execute=run_check.execute
+        def sealing(*args,**kwargs):
+            try:return real_execute(*args,**kwargs)
+            except BaseException as exc:exc.sealed=True;raise
+        for kind in ('sealed','denied','blind','once','clears'):
+            for base,fields,code in ((Terminated,(True,False,130),130),(OSError,(True,False,127),1),(RuntimeError,(True,False,127),1)):
+                with self.subTest(notes=kind,exception=base.__name__):
+                    for path in (self.pidfile,go,after):path.unlink(missing_ok=True)
+                    def communicate(proc,*args,**kwargs):
+                        real(proc,timeout=20);raise awkward(kind,base)
+                    with p2(),patch.object(run_check,'execute',sealing):
+                        rc,escaped,record,out,member,pgid=self.runcheck('--timeout','60',communicate=communicate,out=f'{kind}-{base.__name__}')
+                    try:
+                        self.assertTrue(member and alive(member),'premise: the member outlived the cleanup')
+                        self.assert_valid_record(escaped,record)
+                        self.assertEqual((record['started'],record['timed_out'],record['exit_code'],rc),(*fields,code))
+                        for name in ('stdout','stderr'):self.assertEqual(self.verdict(record[name]),'ok',f'premise: the recorded {name}.log')
+                        go.touch();deadline=time.monotonic()+20
+                        while not after.exists() and time.monotonic()<deadline:time.sleep(.005)
+                        self.assertTrue(after.exists(),'premise: the member wrote through its inherited descriptors')
+                        stale=[name for name in ('stdout','stderr') if self.verdict(record[name])!='ok']
+                        self.assertEqual(stale,[],'a member changed the recorded logs through the descriptors it inherited')
+                        self.assertIn('notes unavailable' if kind=='sealed' else f'GroupNotProved: process group {pgid}',
+                                      (out/'stderr.log').read_text(encoding='utf-8'))
+                    finally:
+                        if member:end_if_alive(member)
+
+    def test_pk10_fix3_r300_what_the_notes_say_is_decided_before_they_become_text(self):
+        # A1: a note that carries the marker counts whatever its text conversion does, a note that is no str cannot be read,
+        # and neither can notes that are no list; before the spawn, unreadable notes leave run_check as before.
+        class Mute(str):
+            def __str__(self):raise ValueError('scripted: no text')
+        for name,notes,line in (('mute',[Mute(SCRIPTED)],'message unavailable'),('no-str',[42],'42'),('no-list',SCRIPTED,'notes unavailable')):
+            for spawned in (True,False):
+                with self.subTest(notes=name,spawned=spawned):
+                    exc=RuntimeError('scripted failure');exc.__notes__=notes
+                    rc,escaped,record,out,_,_=self.runcheck('--timeout','60',execute=scripted(exc,(),spawned=spawned),out=f'{name}-{spawned}')
+                    if not spawned:self.assertIs(escaped,exc);self.assertIsNone(record);continue
+                    self.assert_valid_record(escaped,record);self.assertEqual((record['exit_code'],rc),(127,1))
+                    self.assertEqual((out/'stderr.log').read_text(encoding='utf-8').splitlines()[-2:],['RuntimeError: scripted failure',line])
+
+    def test_pk10_fix3_r301_a_type_name_that_cannot_be_read_costs_no_outcome(self):
+        # PK10-R-301 (A2): in flight, then in each step that makes the evidence (once: the record stays; every time: D3).
+        for base in (RuntimeError,OSError):
+            with self.subTest(in_flight=base.__name__):
+                exc=BadName('Nameless',(base,),{})('scripted')
+                rc,escaped,record,out,_,_=self.runcheck('--timeout','60',execute=scripted(exc,BOTH),out=f'nameless-{base.__name__}')
+                self.assert_valid_record(escaped,record);self.assertEqual((record['started'],record['exit_code'],rc),(True,127,1))
+                self.assertEqual((out/'stderr.log').read_text(encoding='utf-8').splitlines()[-3:],['exception text unavailable',*BOTH])
+        nameless=lambda:BadName('Nameless',(OSError,),{})(errno.EIO,'scripted')
+        for op,name in (('mkstemp','stdout.log'),('replace','stderr.log'),('hash','stdout.log'),('replace','execution.json')):
+            with self.subTest(op=op,name=name):
+                with fault(op,name,error=nameless) as hits:rc,escaped,record,out=self.unproved('timeout',f'nameless-{op}-{name}')
+                self.assertTrue(hits,'premise: the step failed')
+                self.assert_incomplete('timeout',rc,escaped,out,'exception text unavailable')
+        def unreadable(path):
+            raise nameless();yield
+        with self.subTest(op='read'),patch.object(run_check,'log_chunks',unreadable):
+            rc,escaped,record,out=self.unproved('timeout','nameless-read')
+            self.assert_recorded('timeout',rc,escaped,record,out,*[f'{n}: content omitted: exception text unavailable' for n in CONTENT])
+        with self.subTest(op='unlink'),fault('hash','execution.json'),fault('unlink','execution.json',error=nameless):
+            rc,escaped,record,out=self.unproved('timeout','nameless-unlink')
+            self.assertEqual((escaped,rc),(None,124))
+            self.assertIn('execution.json not removed: exception text unavailable',self.runner_stderr.getvalue())
+
+    def runner(self,stderr,outcome,what='fail',check='unproved',drain=None):
+        """RUNNER in a process of its own with `stderr` as descriptor 2, ended after 15 s. Returns (its exit status or 'hung',
+        its duration, its stdout, the evidence directory)."""
+        self.cells=getattr(self,'cells',0)+1;out=f'process-{self.cells}'
+        env=os.environ|{'PYTHONPATH':os.pathsep.join((str(ROOT/'tests/bundle'),str(ROOT/'tools'))),'PYTHONDONTWRITEBYTECODE':'1'}
+        begun=time.monotonic()
+        p=subprocess.Popen([sys.executable,'-c',RUNNER,str(self.root),out,outcome,check,what],stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE,stderr=stderr,env=env)
+        try:
+            while drain is not None and p.poll() is None and time.monotonic()-begun<15:drain()
+            printed=p.communicate(timeout=max(.1,15-(time.monotonic()-begun)))[0];status=p.returncode
+        except subprocess.TimeoutExpired:
+            p.kill();printed=p.communicate()[0];status='hung'  # an unreaped child of this process: its pid is still ours
+        return status,time.monotonic()-begun,printed,self.root/'.hoh-dev'/out
+
+    @contextlib.contextmanager
+    def pipe(self,full=False,reader=True):
+        """A blocking pipe (read end, write end); `full` filled to its capacity, `reader` False without its read end."""
+        r,w=os.pipe()
+        try:
+            if full:
+                os.set_blocking(w,False)
+                with contextlib.suppress(BlockingIOError):
+                    while True:os.write(w,b'X'*4096)
+                os.set_blocking(w,True)
+            if not reader:os.close(r);r=None
+            yield r,w
+        finally:
+            for fd in (r,w):
+                if fd is not None:os.close(fd)
+
+    CODES={'timeout':124,'interrupted':130,'other':1}
+
+    def test_pk10_fix3_r302_a_full_stderr_pipe_holds_no_outcome_back(self):
+        # PK10-R-302 (A3): the pipe is full and its reader open but idle; then a reader that takes a little at a time: one
+        # total limit (STDERR_LIMIT is 1 s here), not one per write; then a reader that reads all: the whole block arrives.
+        for outcome,code in self.CODES.items():
+            with self.subTest(outcome=outcome),self.pipe(full=True) as (_,w):
+                status,took,_,out=self.runner(w,outcome)
+                self.assertEqual(status,code,'run_check waits for a reader of its stderr');self.assertLess(took,10)
+                self.assertFalse((out/'execution.json').exists())
+        with self.subTest(reader='slow'),self.pipe(full=True) as (r,w):
+            status,took,_,_=self.runner(w,'timeout','large',drain=lambda:(time.sleep(.2),os.read(r,8192)))
+            self.assertEqual(status,124,'the limit is not one total limit');self.assertLess(took,10)
+        with self.subTest(reader='all'),tempfile.TemporaryFile() as f:
+            self.assertEqual(self.runner(f,'timeout','large')[0],124);f.seek(0);block=f.read().decode('utf-8')
+            self.assertEqual(block.splitlines()[0],'EVIDENCE INCOMPLETE');self.assertIn('X'*(1<<20),block)
+
+    def test_pk10_fix3_r303_a_broken_stderr_changes_no_exit_status(self):
+        # PK10-R-303 (A3): the status its parent sees, not main()'s return value: no buffered text is left for the
+        # interpreter's exit to flush (it exits 120 when that fails).
+        for outcome,code in self.CODES.items():
+            with self.subTest(stderr='/dev/full',outcome=outcome),open('/dev/full','wb',buffering=0) as full:
+                self.assertEqual(self.runner(full,outcome)[0],code)
+            with self.subTest(stderr='closed',outcome=outcome):
+                self.assertEqual(self.runner(subprocess.DEVNULL,outcome,'close')[0],code)
+            with self.subTest(stderr='reader gone',outcome=outcome),self.pipe(reader=False) as (_,w):
+                self.assertEqual(self.runner(w,outcome)[0],code)
+
+    def test_pk10_fix3_a3_another_message_after_an_unproved_group_holds_no_outcome_back(self):
+        # A3: the record is written, and what run_check says besides (here: a declared artifact is missing) uses the writer.
+        self.root=Path(self.tmp.name)/'artifact-repo';self.root.mkdir()
+        init_repository(self.root,{'artifact':{'mode':'mock','argv':['true'],'artifacts':['none.json']}})
+        with contextlib.ExitStack() as stack:
+            cells={'full pipe':stack.enter_context(self.pipe(full=True))[1],'/dev/full':stack.enter_context(open('/dev/full','wb',buffering=0)),
+                   'file':stack.enter_context(tempfile.TemporaryFile())}
+            for name,stderr in cells.items():
+                with self.subTest(stderr=name):
+                    status,_,printed,out=self.runner(stderr,'interrupted','record','artifact')
+                    self.assertEqual(status,130);self.assertTrue((out/'execution.json').exists())
+                    self.assertEqual(json.loads(printed),common.ref_for(out/'execution.json',self.root))
+            cells['file'].seek(0);self.assertEqual(cells['file'].read(),b'Declared artifacts missing: none.json\n')
+
+    def test_pk10_fix3_r304_a_removal_that_fails_is_retried_and_what_stays_is_named(self):
+        # PK10-R-304 (A4): `name`'s temporary file or execution.json has to be removed after a failure (every time, but for
+        # 'once'), and os.unlink fails once (nothing stays) or every time (what stays is named; no line denies it).
+        for name,op,once in (('stdout.log','write',True),('stderr.log','write',True),('stdout.log','replace',False),
+                             ('stderr.log','replace',False),('execution.json','write',False),('execution.json','hash',False)):
+            for persistent in (False,True):
+                with self.subTest(name=name,op=op,once=once,unlink='every time' if persistent else 'once'):
+                    with fault('unlink',name,once=not persistent) as failed,fault(op,name,once=once):
+                        rc,escaped,record,out=self.unproved('interrupted',f'unlink-{name}-{op}-{persistent}')
+                    self.assertTrue(failed,'premise: os.unlink failed')
+                    left=sorted(p.name for p in out.iterdir() if p.name.startswith('.') or (p.name=='execution.json' and not once))
+                    if not persistent:
+                        self.assertEqual(left,[],'one failed removal leaves a file')
+                        if once:self.assert_recorded('interrupted',rc,escaped,record,out,f'{name}: snapshot failed')
+                        # atomic_json's own failed os.unlink replaces the error it cleans up after.
+                        else:self.assert_incomplete('interrupted',rc,escaped,out,'injected '+('unlink' if (name,op)==('execution.json','write') else op))
+                        continue
+                    self.assertEqual((escaped,rc),(None,130));self.assertTrue(left,'premise: a file stays')
+                    said=(out/'stderr.log').read_text(encoding='utf-8') if once else self.runner_stderr.getvalue()
+                    for file in left:self.assertTrue(any(f'{file} not removed: ' in l for l in said.splitlines()),f'{file} stays and is not named: {said!r}')
+                    if once:self.assert_valid_record(escaped,record);self.assertEqual(self.verdict(record['stderr']),'ok');continue
+                    self.assertEqual(said.splitlines()[0],'EVIDENCE INCOMPLETE')
+                    self.assertIn('an execution.json that is still here is not a complete record: do not use it',said.splitlines())
 
 if __name__=='__main__':unittest.main()
