@@ -416,10 +416,13 @@ fn record_plant(name: &str, text: &str) {
     }
 }
 
-fn assert_names(err: &str, parts: &[&str]) {
-    for part in parts {
-        assert!(err.contains(part), "missing `{part}` in {err}");
-    }
+fn must_fail(result: Result<(), String>, exact: &str) -> String {
+    let err = match result {
+        Ok(()) => panic!("plant accepted: check returned Ok"),
+        Err(err) => err,
+    };
+    assert_eq!(err, exact, "plant accepted: property text did not fire");
+    err
 }
 
 fn workspace_toml(members: &str) -> String {
@@ -3066,15 +3069,6 @@ fn plant_feature_workspace(other: &str) -> Result<Scratch, String> {
     Ok(scratch)
 }
 
-fn must_fail(result: Result<(), String>, parts: &[&str]) -> String {
-    let err = match result {
-        Ok(()) => panic!("check returned Ok"),
-        Err(err) => err,
-    };
-    assert_names(&err, parts);
-    err
-}
-
 #[test]
 fn test_015_w1_no_std() -> Result<(), String> {
     check_w1_no_std(&repo_root())
@@ -3229,7 +3223,7 @@ fn test_015_w1_planted_no_std_under_cfg_attr() {
         .expect("read")
         .replace("#![no_std]\n", "#![cfg_attr(not(test), no_std)]\n");
     fs::write(&lib, text).expect("write");
-    let err = must_fail(check_w1_no_std(&plant.path), &[BULLET_NO_STD, "cfg_attr"]);
+    let err = must_fail(check_w1_no_std(&plant.path), "W1 no_std: cfg_attr");
     record_plant("w1-no_std.txt", &err);
 }
 
@@ -3242,7 +3236,7 @@ fn test_015_w1_planted_alloc_under_cfg_attr() {
         "#[cfg(not(test))]\nextern crate alloc;\n",
     );
     fs::write(&lib, text).expect("write");
-    let err = must_fail(check_w1_alloc(&plant.path), &[BULLET_ALLOC, "cfg"]);
+    let err = must_fail(check_w1_alloc(&plant.path), "W1 extern-crate-alloc: cfg");
     record_plant("w1-alloc.txt", &err);
 }
 
@@ -3255,7 +3249,7 @@ fn test_015_w1_planted_forbid_unsafe_under_cfg_attr() {
         "#![cfg_attr(not(test), forbid(unsafe_code))]\n",
     );
     fs::write(&lib, text).expect("write");
-    let err = must_fail(check_w1_unsafe(&plant.path), &[BULLET_UNSAFE, "cfg_attr"]);
+    let err = must_fail(check_w1_unsafe(&plant.path), "W1 forbid-unsafe: cfg_attr");
     record_plant("w1-forbid-unsafe.txt", &err);
 }
 
@@ -3266,7 +3260,10 @@ fn test_015_w1_planted_extern_crate_std_outside_cfg_test() {
     let mut text = fs::read_to_string(&lib).expect("read");
     text.push_str("extern crate std;\n");
     fs::write(&lib, text).expect("write");
-    let err = must_fail(check_w1_std(&plant.path), &[BULLET_STD, "#[cfg(test)]"]);
+    let err = must_fail(
+        check_w1_std(&plant.path),
+        "W1 extern-crate-std: extern crate std is not under #[cfg(test)]",
+    );
     record_plant("w1-extern-crate-std.txt", &err);
 }
 
@@ -3278,7 +3275,7 @@ fn test_015_w1_planted_build_script() {
         "fn main() {}\n",
     )
     .expect("write");
-    let err = must_fail(check_w1_build(&plant.path), &[BULLET_BUILD, "build.rs"]);
+    let err = must_fail(check_w1_build(&plant.path), "W1 build-script: build.rs");
     record_plant("w1-build-script.txt", &err);
 }
 
@@ -3289,10 +3286,7 @@ fn test_015_w1_planted_features_table() {
     let mut text = fs::read_to_string(&manifest).expect("read");
     text.push_str("\n[features]\nunbounded = []\n");
     fs::write(&manifest, text).expect("write");
-    let err = must_fail(
-        check_w1_features(&plant.path),
-        &[BULLET_FEATURES, "unbounded"],
-    );
+    let err = must_fail(check_w1_features(&plant.path), "W1 features: unbounded");
     record_plant("w1-features.txt", &err);
 }
 
@@ -3303,7 +3297,7 @@ fn test_015_w1_planted_target_table() {
     let mut text = fs::read_to_string(&manifest).expect("read");
     text.push_str("\n[target.'cfg(unix)'.dependencies]\n");
     fs::write(&manifest, text).expect("write");
-    let err = must_fail(check_w1_target(&plant.path), &[BULLET_TARGET, "[target.*]"]);
+    let err = must_fail(check_w1_target(&plant.path), "W1 target: [target.*] table");
     record_plant("w1-target.txt", &err);
 }
 
@@ -3315,7 +3309,7 @@ fn test_015_w1_planted_links() {
         .expect("read")
         .replace("publish = false\n", "publish = false\nlinks = \"z\"\n");
     fs::write(&manifest, text).expect("write");
-    let err = must_fail(check_w1_links(&plant.path), &[BULLET_LINKS, "z"]);
+    let err = must_fail(check_w1_links(&plant.path), "W1 links: z");
     record_plant("w1-links.txt", &err);
 }
 
@@ -3330,7 +3324,7 @@ fn test_015_w1_planted_proc_macro() {
     fs::write(&manifest, text).expect("write");
     let err = must_fail(
         check_w1_proc_macro(&plant.path),
-        &[BULLET_PROC, "proc-macro"],
+        "W1 proc-macro: proc-macro target",
     );
     record_plant("w1-proc-macro.txt", &err);
 }
@@ -3346,7 +3340,7 @@ fn test_015_w1_planted_dependency_feature() {
     fs::write(&manifest, text).expect("write");
     let err = must_fail(
         check_w1_deps(&plant.path),
-        &[BULLET_DEPS, "crate=serde_json", "feature=unbounded_depth"],
+        "W1 dependencies: crate=serde_json feature=unbounded_depth",
     );
     record_plant("w1-dependencies.txt", &err);
 }
@@ -3372,7 +3366,7 @@ fn test_015_w1_planted_dev_dependency_workspace_crate() {
     fs::write(&manifest, text).expect("write");
     let err = must_fail(
         check_w1_dev_deps(&plant.path),
-        &[BULLET_DEV, "workspace crate other"],
+        "W1 dev-dependencies: workspace crate other",
     );
     record_plant("w1-dev-dependencies.txt", &err);
 }
@@ -3385,7 +3379,10 @@ fn test_015_w1_planted_lints_not_workspace() {
         .expect("read")
         .replace("[lints]\nworkspace = true\n", "");
     fs::write(&manifest, text).expect("write");
-    let err = must_fail(check_w1_lints(&plant.path), &[BULLET_LINTS]);
+    let err = must_fail(
+        check_w1_lints(&plant.path),
+        "W1 lints: workspace = true missing",
+    );
     record_plant("w1-lints.txt", &err);
 }
 
@@ -3397,7 +3394,7 @@ fn test_015_w1_planted_publish_true() {
         .expect("read")
         .replace("publish = false\n", "");
     fs::write(&manifest, text).expect("write");
-    let err = must_fail(check_w1_publish(&plant.path), &[BULLET_PUBLISH]);
+    let err = must_fail(check_w1_publish(&plant.path), "W1 publish: null");
     record_plant("w1-publish.txt", &err);
 }
 
@@ -3413,7 +3410,7 @@ fn test_015_w2_planted_unbounded_depth() {
         plant_feature_workspace(&other_manifest("\"alloc\", \"unbounded_depth\"")).expect("plant");
     let err = must_fail(
         closure_against_pin(&plant.path, false, &pin_map(PLANT_PIN)),
-        &[BULLET_W2, "crate=serde_json", "feature=unbounded_depth"],
+        "W2 feature: build=plant crate=serde_json feature=unbounded_depth",
     );
     assert!(!err.contains("secret"), "{err}");
     record_plant("w2-unbounded-depth.txt", &err);
@@ -3430,7 +3427,7 @@ hoh-width = { path = \"../hoh-width\" }\n\n[lints]\nworkspace = true\n";
         .expect("default features stay pinned");
     let err = must_fail(
         closure_against_pin(&plant.path, true, &pin_map(PLANT_PIN)),
-        &[BULLET_W2, "crate=serde_json", "feature=unbounded_depth"],
+        "W2 feature: build=plant crate=serde_json feature=unbounded_depth",
     );
     record_plant("w2-all-features.txt", &err);
 }
@@ -3455,7 +3452,7 @@ fn test_015_w2_planted_added_selection_flag() {
         judge_selection(
             "cargo build --workspace --release --locked --target x86_64-unknown-linux-gnu",
         ),
-        &["W2 selection", "--target"],
+        "W2 selection: --target\nW2 selection: x86_64-unknown-linux-gnu",
     );
     record_plant("w2-selection-target.txt", &err);
 }
@@ -3464,7 +3461,7 @@ fn test_015_w2_planted_added_selection_flag() {
 fn test_015_w2_planted_removed_selection_flag() {
     let err = must_fail(
         judge_selection("cargo build --workspace --release"),
-        &["W2 selection", "--locked"],
+        "W2 selection: --locked",
     );
     record_plant("w2-selection-locked.txt", &err);
 }
@@ -3480,7 +3477,7 @@ fn test_015_w2_planted_unix_cfg_unbounded_depth() {
             false,
             &pin_map(PLANT_PIN),
         ),
-        &[BULLET_W2, "crate=serde_json", "feature=unbounded_depth"],
+        "W2 feature: build=shipped crate=serde_json feature=unbounded_depth",
     );
     record_plant("w2-unix-cfg.txt", &err);
 }
@@ -3499,89 +3496,110 @@ fn test_015_w2_planted_wasm32_cfg_does_not_fail() -> Result<(), String> {
 
 #[test]
 fn test_015_w3_planted_extra_file() {
-    let text = "libhoh_width.rlib: src/lib.rs src/evil.rs\n\nsrc/lib.rs:\nsrc/evil.rs:\n";
-    let allowed = BTreeSet::from(["src/lib.rs".to_owned()]);
-    let (files, envs) = parse_dep_info(text);
-    assert!(envs.is_empty());
-    let err = must_fail(
-        judge_files(&files, &allowed),
-        &[BULLET_W3_FILES, "src/evil.rs"],
+    // Command: cargo generate-lockfile --offline --manifest-path <plant>/Cargo.toml
+    // Command: cargo rustc --quiet --offline --locked --manifest-path <plant>/Cargo.toml
+    //   --lib --target-dir <own> -- --cap-lints=allow --emit=dep-info=<file>
+    // The crate is `const PLANT: &str = include_str!("extra.txt");` plus
+    // `option_env!("UNBOUNDED_PROBE")` inside `fn probe`. The manifest starts
+    // with an empty `[workspace]` so the plant, which lives under the repo
+    // target temp, is not a member of the HoH workspace.
+    // Absolute paths stay in the producer output; the assertion names the path
+    // the producer printed, and the source does not embed one.
+    let text = g3e_dep_info_text().expect("dep-info");
+    let (files, _) = parse_dep_info(&text);
+    let extras: Vec<String> = files
+        .iter()
+        .filter(|path| path.ends_with("src/extra.txt"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        extras.len(),
+        1,
+        "dep-info did not name exactly one extra.txt"
     );
+    let extra = &extras[0];
+    let mut allowed = files.clone();
+    allowed.remove(extra);
+    let err = judge_files(&files, &allowed).expect_err("plant accepted: extra.txt passed W3 files");
+    assert_eq!(err, format!("{BULLET_W3_FILES}: {extra}"));
     record_plant("w3-files.txt", &err);
 }
 
 #[test]
 fn test_015_w3_planted_env_dep() {
-    let text = "libhoh_width.rlib: src/lib.rs\n\nsrc/lib.rs:\n\n# env-dep:UNBOUNDED=secret-value\n";
-    let allowed = BTreeSet::from(["src/lib.rs".to_owned()]);
-    let (files, envs) = parse_dep_info(text);
-    judge_files(&files, &allowed).expect("files");
-    let err = must_fail(judge_envs(&envs), &[BULLET_W3_ENV, "UNBOUNDED"]);
-    assert!(!err.contains("secret-value"), "{err}");
+    // Same dep-info producer as `test_015_w3_planted_extra_file`. The variable
+    // is unset, so rustc records the name and no value.
+    let text = g3e_dep_info_text().expect("dep-info");
+    let (_, envs) = parse_dep_info(&text);
+    assert_eq!(envs, vec!["UNBOUNDED_PROBE".to_owned()]);
+    let err = judge_envs(&envs).expect_err("plant accepted: UNBOUNDED_PROBE passed W3 env");
+    assert_eq!(err, format!("{BULLET_W3_ENV}: UNBOUNDED_PROBE"));
     record_plant("w3-env.txt", &err);
 }
 
 #[test]
 fn test_015_w4_planted_bullets_name_the_item() {
+    // Exact lines are the rustdoc JSON verdict recorded from `check_w4_plant`
+    // (command on `G3E_ITEM_R6_HOOK`). A fragment an item name can satisfy is not enough.
     let cases = [
         (
             "public-trait",
-            &["W4 public-trait", "item=Behaviour"][..],
+            "W4 public-trait: item=Behaviour",
             "pub trait Behaviour { fn go(&self); }\n",
         ),
         (
             "public-static",
-            &["W4 public-static", "item=FLAG"][..],
+            "W4 public-static: item=FLAG",
             "pub static FLAG: u8 = 0;\n",
         ),
         (
             "public-macro",
-            &["W4 public-macro", "item=width_plant"][..],
+            "W4 public-macro: item=width_plant",
             "#[macro_export]\nmacro_rules! width_plant { () => {}; }\n",
         ),
         (
             "generic",
-            &["W4 generic", "item=generic_item"][..],
+            "W4 generic: item=generic_item\nW4 unknown-type: item=generic_item type=T",
             "pub fn generic_item<T>(value: T) -> T { value }\n",
         ),
         (
             "impl-trait",
-            &["W4 impl-trait", "item=impl_trait_item"][..],
+            "W4 impl-trait: item=impl_trait_item",
             "pub fn impl_trait_item(value: impl core::fmt::Debug) { let _ = value; }\n",
         ),
         (
             "dyn-trait",
-            &["W4 dyn-trait", "item=dyn_trait_item"][..],
+            "W4 dyn-trait: item=dyn_trait_item",
             "pub fn dyn_trait_item(value: &dyn core::fmt::Debug) { let _ = value; }\n",
         ),
         (
             "fn-pointer",
-            &["W4 fn-pointer", "item=fn_pointer_item"][..],
+            "W4 fn-pointer: item=fn_pointer_item",
             "pub fn fn_pointer_item(value: fn()) { value(); }\n",
         ),
         (
             "closure",
-            &["W4 closure", "item=closure_item"][..],
+            "W4 closure: item=closure_item",
             "pub fn closure_item(value: impl Fn() -> u8) { let _ = value; }\n",
         ),
         (
             "unknown-type",
-            &["W4 unknown-type", "item=unknown_item"][..],
+            "W4 unknown-type: item=unknown_item type=core::time::Duration",
             "pub fn unknown_item(value: core::time::Duration) { let _ = value; }\n",
         ),
         (
             "trait-impl",
-            &["W4 trait-impl", "Write", "Plant"][..],
+            "W4 trait-impl: item=Write for Plant",
             "pub struct Plant;\nimpl core::fmt::Write for Plant {\n    fn write_str(&mut self, _: &str) -> core::fmt::Result { Ok(()) }\n}\n",
         ),
         (
             "private-static",
-            &["W4 private-static", "item=PRIVATE_FLAG"][..],
+            "W4 private-static: item=PRIVATE_FLAG",
             "static PRIVATE_FLAG: u8 = 0;\n",
         ),
     ];
-    for (bullet, parts, source) in cases {
-        let err = must_fail(check_w4_plant(bullet, source), parts);
+    for (bullet, exact, source) in cases {
+        let err = must_fail(check_w4_plant(bullet, source), exact);
         assert!(!err.contains("STOP"), "W4 {bullet} was not judged: {err}");
         record_plant(&format!("w4-{bullet}.txt"), &err);
     }
@@ -3590,15 +3608,13 @@ fn test_015_w4_planted_bullets_name_the_item() {
 /// Amendment 8 Q2. A document whose `format_version` is not 61 fails naming both numbers.
 #[test]
 fn test_015_w4_planted_format_version_names_both() {
-    let doc = serde_json::json!({
-        "format_version": 60,
-        "index": {},
-        "includes_private": false
-    });
-    let err = must_fail(
-        judge_w4_doc(&doc, false),
-        &["W4 format_version", "61", "60"],
-    );
+    // format_version 60 is not emitted by this toolchain. The item bytes are
+    // the rustdoc producer line (item 57); only this one field is planted.
+    // Command: the rustdoc command on `G3E_ITEM_R6_HOOK`.
+    let mut doc = g3e_doc(G3E_ITEM_R6_HOOK);
+    doc["format_version"] = Value::from(60u64);
+    let err = judge_w4_doc(&doc, false).expect_err("plant accepted: format_version 60 passed W4");
+    assert_eq!(err, "W4 format_version: expected 61 got 60");
     record_plant("w4-format-version.txt", &err);
 }
 
@@ -3633,10 +3649,7 @@ fn test_015_w5_planted_oracle_depends_on_client() {
         workspace_toml("\"crates/hoh-width\", \"crates/hoh-client\", \"tools/width-oracle\""),
     )
     .expect("workspace");
-    let err = must_fail(
-        check_w5(&plant.path),
-        &[BULLET_W5_ORACLE, "crate=hoh-client"],
-    );
+    let err = must_fail(check_w5(&plant.path), "W5 oracle: crate=hoh-client");
     record_plant("w5-oracle.txt", &err);
 }
 
@@ -3665,10 +3678,7 @@ fn test_015_w5_planted_width_depends_on_oracle() {
         workspace_toml("\"crates/hoh-width\", \"tools/width-oracle\""),
     )
     .expect("workspace");
-    let err = must_fail(
-        check_w5(&plant.path),
-        &[BULLET_W5_WIDTH, "crate=hoh-width-oracle"],
-    );
+    let err = must_fail(check_w5(&plant.path), "W5 width: crate=hoh-width-oracle");
     record_plant("w5-width.txt", &err);
 }
 
@@ -4042,33 +4052,37 @@ fn test_015_t4_token_rule_accepts_only_cfg_test() {
     assert!(ok.is_empty(), "{ok:?}");
     let crate_root = token_violations("sample.rs", "#![cfg(test)]\nfn kept() {}\n");
     assert!(
-        crate_root.iter().any(|hit| hit.contains("rule=T4")),
-        "{crate_root:?}"
+        crate_root
+            .iter()
+            .any(|hit| hit == "rule=T4 file=sample.rs item=kept"),
+        "plant accepted: rule=T4 file=sample.rs item=kept did not fire ({crate_root:?})"
     );
     let variant = token_violations("sample.rs", "enum E { #[cfg(test)] Hidden, Shown }\n");
     assert!(
         variant
             .iter()
-            .any(|hit| hit.contains("rule=T4") && hit.contains("item=E")),
-        "{variant:?}"
+            .any(|hit| hit == "rule=T4 file=sample.rs item=E"),
+        "plant accepted: rule=T4 file=sample.rs item=E did not fire ({variant:?})"
     );
     let other = token_violations("sample.rs", "#[cfg(debug_assertions)]\nfn kept() {}\n");
     assert!(
         other
             .iter()
-            .any(|hit| hit.contains("rule=T4") && hit.contains("item=kept")),
-        "{other:?}"
+            .any(|hit| hit == "rule=T4 file=sample.rs item=kept"),
+        "plant accepted: rule=T4 file=sample.rs item=kept did not fire ({other:?})"
     );
     assert!(
-        other.iter().all(|hit| !hit.contains("item=fn")),
+        other
+            .iter()
+            .all(|hit| hit != "rule=T4 file=sample.rs item=fn"),
         "{other:?}"
     );
     let hidden = token_violations("sample.rs", "pub fn f() { debug_assert!(true); }\n");
     assert!(
         hidden
             .iter()
-            .any(|hit| hit.contains("rule=T4") && hit.contains("item=f")),
-        "{hidden:?}"
+            .any(|hit| hit == "rule=T4 file=sample.rs item=f"),
+        "plant accepted: rule=T4 file=sample.rs item=f did not fire ({hidden:?})"
     );
     let inside_string = token_violations("sample.rs", "pub fn f() -> &'static str { \"cfg\" }\n");
     assert!(inside_string.is_empty(), "{inside_string:?}");
@@ -4103,9 +4117,11 @@ fn test_015_t4_only_t4_catches_cfg_debug_assertions() -> Result<(), String> {
     let tokens = token_violations("width.rs", &text);
     if !tokens
         .iter()
-        .any(|hit| hit.contains("rule=T4") && hit.contains("item=t4_cfg_plant"))
+        .any(|hit| hit == "rule=T4 file=width.rs item=t4_cfg_plant")
     {
-        return Err("rule=T4 file=width item=t4_cfg_plant".to_owned());
+        return Err(format!(
+            "plant accepted: rule=T4 file=width.rs item=t4_cfg_plant did not fire ({tokens:?})"
+        ));
     }
     let w1 = check_w1_std(&plant.path);
     if let Err(err) = &w1
@@ -4122,7 +4138,11 @@ fn test_t07s4b2_g4_cfg_bang_is_rejected() {
         "synthetic.rs",
         "pub fn adopts() -> bool { cfg!(not(debug_assertions)) }\n",
     );
-    assert!(hits.iter().any(|h| h.contains("rule=G4")), "{hits:?}");
+    assert!(
+        hits.iter()
+            .any(|hit| hit == "rule=G4 file=synthetic.rs item=adopts"),
+        "plant accepted: rule=G4 file=synthetic.rs item=adopts did not fire ({hits:?})"
+    );
     assert!(
         hits.iter()
             .all(|h| !h.contains("rule=G1") && !h.contains("rule=G6")),
@@ -5213,57 +5233,65 @@ fn test_015_w3_release_only_include_is_in_release_dep_info() -> Result<(), Strin
     let scratch = stage_w3_release_only(&repo_root())?;
     let verdict = compute_w3(&scratch.path);
     match verdict.files {
-        Err(err) if err.contains("release-only.bin") => Ok(()),
-        other => Err(format!("rule=C6 item=release-only.bin got {other:?}")),
+        Err(err)
+            if err.lines().any(|line| {
+                line.starts_with("W3 files: ") && line.ends_with("/src/release-only.bin")
+            }) =>
+        {
+            Ok(())
+        }
+        other => Err(format!(
+            "plant accepted: rule=W3 files item=release-only.bin did not fire ({other:?})"
+        )),
     }
 }
 
 #[test]
 fn test_015_w2_b3_forms_name_the_bypass() {
-    let forms: &[(&str, &str, &[&str])] = &[
+    let forms: &[(&str, &str, &str)] = &[
         (
             "continuation",
             "cargo build --workspace --release --locked \\\n --all-features --target wasm32-unknown-unknown\n",
-            &["W2 selection", "--all-features", "--target"],
+            "W2 selection: --all-features\nW2 selection: --target\nW2 selection: wasm32-unknown-unknown",
         ),
         (
             "quoted",
             "cargo build --workspace --release --locked \"--features=foo\"\n",
-            &["W2 selection", "quoted", "--features"],
+            "W2 selection: quoted --features",
         ),
         (
             "double-space",
             "cargo build --workspace --release --locked\ncargo  build --workspace --release --locked\n",
-            &["W2 selection", "count"],
+            "W2 selection: cargo build count 2",
         ),
         (
             "cargo-b",
             "cargo b --workspace --release --locked\n",
-            &["W2 selection: b"],
+            "W2 selection: b\nW2 selection: build",
         ),
         (
             "toolchain",
             "cargo +nightly build --workspace --release --locked\n",
-            &["W2 selection", "+nightly"],
+            "W2 selection: +nightly",
         ),
         (
             "config",
             "cargo build --workspace --release --locked --config profile.release.lto=true\n",
-            &["W2 selection", "--config"],
+            "W2 selection: --config\nW2 selection: profile.release.lto",
         ),
         (
             "cargo-env",
             "CARGO_BUILD_TARGET=wasm32-unknown-unknown cargo build --workspace --release --locked\n",
-            &["W2 selection", "CARGO_BUILD_TARGET"],
+            "W2 selection: CARGO_BUILD_TARGET",
         ),
         (
             "unbalanced",
             "cargo build --workspace --release --locked '\n",
-            &["W2 selection", "unbalanced"],
+            "W2 selection: unbalanced quote",
         ),
     ];
-    for (name, script, parts) in forms {
-        let err = must_fail(judge_selection(script), parts);
+    for (name, script, exact) in forms {
+        let err = must_fail(judge_selection(script), exact);
         record_plant(&format!("w2-b3-{name}.txt"), &err);
     }
 }
@@ -5274,47 +5302,36 @@ fn test_015_w13_type_grammar_names_the_item() {
         (
             "alias",
             "pub type R5Hook = fn() -> bool;\n",
-            &["W4 fn-pointer", "R5Hook"][..],
+            "W4 fn-pointer: item=R5Hook",
         ),
         (
             "field",
             "pub struct R5Hooks { pub adopt: fn() -> bool }\n",
-            &["W4 fn-pointer", "R5Hooks"],
+            "W4 fn-pointer: item=R5Hooks.adopt",
         ),
         (
             "variant",
             "pub enum R5Choice { Ask(fn() -> bool) }\n",
-            &["W4 fn-pointer", "R5Choice"],
+            "W4 fn-pointer: item=R5Choice.Ask",
         ),
         (
             "boxed",
             "extern crate alloc;\npub struct R5Boxed(pub alloc::boxed::Box<dyn Fn() -> bool>);\n",
-            &["R5Boxed"],
+            "W4 closure: item=R5Boxed\nW4 unknown-type: item=R5Boxed type=alloc::boxed::Box",
         ),
         (
             "generic-struct",
             "pub struct R5Hooked<F>(F);\n",
-            &["W4 generic", "item=R5Hooked"],
+            "W4 generic: item=R5Hooked",
         ),
         (
             "hash",
             "pub struct R5H2;\nimpl core::hash::Hash for R5H2 {\n    fn hash<__S>(&self, state: &mut __S) where __S: core::hash::Hasher { state.write_u8(0); }\n}\n",
-            &["W4 generic", "item=hash"],
+            "W4 generic: item=hash",
         ),
     ];
-    for (bullet, source, parts) in cases {
-        let err = check_w4_plant(bullet, source).err().unwrap_or_default();
-        for part in parts {
-            assert!(err.contains(*part), "W13 {bullet} missing `{part}`: {err}");
-        }
-        if bullet == "boxed" {
-            assert!(
-                err.contains("W4 closure")
-                    || err.contains("W4 dyn-trait")
-                    || err.contains("W4 unknown-type"),
-                "W13 boxed: {err}"
-            );
-        }
+    for (bullet, source, exact) in cases {
+        let err = must_fail(check_w4_plant(bullet, source), exact);
         record_plant(&format!("w13-{bullet}.txt"), &err);
     }
 }
@@ -5322,12 +5339,8 @@ fn test_015_w13_type_grammar_names_the_item() {
 #[test]
 fn test_015_w4_const_generic_names_the_item() {
     let err = check_w4_plant("const-generic", "pub fn f<const A: bool>() {}\n")
-        .err()
-        .unwrap_or_default();
-    assert!(
-        err.contains("W4 generic") && err.contains("item=f"),
-        "W4 generic: item=f {err}"
-    );
+        .expect_err("plant accepted: const generic passed W4");
+    assert_eq!(err, "W4 generic: item=f");
 }
 
 #[test]
@@ -5596,19 +5609,9 @@ fn e1_compare(
 ) -> Result<(), String> {
     let (dev_ok, dev_out, dev_err) = dev;
     let (rel_ok, rel_out, rel_err) = rel;
-    // Both profiles compiled. An empty side is not a comparison, and a matching
-    // expansion must still carry hoh-width's module markers (R-852). A differing
-    // expansion, including one without those markers, keeps the first-diff error.
-    if dev_ok && rel_ok && (dev_out.is_empty() || rel_out.is_empty()) {
-        return Err(format!("rule=E1 item={plant} empty expansion"));
-    }
+    // Difference only (R-900). Emptiness and module markers are product premises
+    // in `e1_product_judge`, which the product entry calls. Equality is the success.
     if dev_ok && rel_ok && dev_out == rel_out {
-        let text = String::from_utf8_lossy(&dev_out);
-        for marker in E1_MODULE_MARKERS {
-            if !text.contains(marker) {
-                return Err(format!("rule=E1 item={plant} expansion missing {marker}"));
-            }
-        }
         return Ok(());
     }
     if dev_out != rel_out || dev_ok != rel_ok {
@@ -5620,6 +5623,28 @@ fn e1_compare(
     Err(format!(
         "E1 harness: item={plant} both profiles failed\ndev:\n{dev_err}\nrel:\n{rel_err}"
     ))
+}
+
+/// Product premises, then the shared comparison. Plants do not call this.
+fn e1_product_judge(
+    plant: &str,
+    dev: (bool, Vec<u8>, String),
+    rel: (bool, Vec<u8>, String),
+) -> Result<(), String> {
+    let (dev_ok, dev_out, _) = &dev;
+    let (rel_ok, rel_out, _) = &rel;
+    if *dev_ok && *rel_ok && (dev_out.is_empty() || rel_out.is_empty()) {
+        return Err(format!("rule=E1 item={plant} empty expansion"));
+    }
+    if *dev_ok && *rel_ok && dev_out == rel_out {
+        let text = String::from_utf8_lossy(dev_out);
+        for marker in E1_MODULE_MARKERS {
+            if !text.contains(marker) {
+                return Err(format!("rule=E1 item={plant} expansion missing {marker}"));
+            }
+        }
+    }
+    e1_compare(plant, dev, rel)
 }
 
 const E1_PLANT_MANIFEST: &str = "\
@@ -5658,13 +5683,24 @@ fn e1_expansion_difference(plant: &str, src: &str) -> Result<(), String> {
     e1_compare(plant, dev, rel)
 }
 
-fn e1_product_expansion() -> Result<(), String> {
+fn e1_product_expansion(root: &Path, plant: &str) -> Result<(), String> {
     let _guard = e1_lock();
-    let root = repo_root();
-    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("s4b2f4g-e1-product");
-    let dev = e1_expand(&root, &base.join("dev"), "dev", true)?;
-    let rel = e1_expand(&root, &base.join("release"), "release", true)?;
-    e1_compare("unplanted", dev, rel)
+    let locked = root.join("Cargo.lock").is_file();
+    let safe: String = plant
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let base =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("s4b2f4i-e1-product-{safe}"));
+    let dev = e1_expand(root, &base.join("dev"), "dev", locked)?;
+    let rel = e1_expand(root, &base.join("release"), "release", locked)?;
+    e1_product_judge(plant, dev, rel)
 }
 
 fn c1_scan(src: &str) -> (Vec<C1Token>, Vec<(usize, &'static str)>) {
@@ -6509,10 +6545,18 @@ fn arc_is_measure_unsafe_cases(item: &str) -> bool {
 }
 
 fn c1_must(file: &str, src: &str, item: &str) -> Vec<String> {
-    c1_hits(file, src)
+    let prefix = format!("rule=C1 file={file}:");
+    let suffix = format!(" item={item}");
+    let hits: Vec<String> = c1_hits(file, src)
         .into_iter()
-        .filter(|hit| hit.contains("rule=C1") && hit.contains(&format!("item={item}")))
-        .collect()
+        .filter(|hit| hit.starts_with(&prefix) && hit.ends_with(&suffix))
+        .collect();
+    assert!(
+        hits.iter()
+            .any(|hit| hit.starts_with("rule=C1 ") && hit.ends_with(&suffix)),
+        "plant accepted: rule=C1 item={item} did not fire ({hits:?})"
+    );
+    hits
 }
 
 #[test]
@@ -6543,8 +6587,9 @@ fn test_t07s4b2_c1_block_comment_fails() {
     let src = "pub fn cells(&self) {\n    /* /* */ \" */\n    if cfg!(not(debug_assertions)) {}\n    /* \" */\n}\n";
     let hits = c1_must("lib.rs:1", src, "block-comment");
     assert!(
-        !hits.is_empty(),
-        "plant accepted: nested block comment passed C1"
+        hits.iter()
+            .any(|hit| hit.starts_with("rule=C1 ") && hit.ends_with(" item=block-comment")),
+        "plant accepted: rule=C1 item=block-comment did not fire ({hits:?})"
     );
 }
 
@@ -6553,8 +6598,9 @@ fn test_t07s4b2_c1_cfg_test_inside_item_fails() {
     let src = "impl Intersection {\n    pub fn columns(&self) {\n        #[cfg(test)]\n        const _: () = ();\n        #[cfg(test)]\n        fn r650_shadow() -> bool { false }\n    }\n}\n";
     let hits = c1_must("lib.rs:1", src, "cfg-test");
     assert!(
-        !hits.is_empty(),
-        "plant accepted: #[cfg(test)] inside columns passed C1"
+        hits.iter()
+            .any(|hit| hit.starts_with("rule=C1 ") && hit.ends_with(" item=cfg-test")),
+        "plant accepted: rule=C1 item=cfg-test did not fire ({hits:?})"
     );
 }
 
@@ -6562,7 +6608,11 @@ fn test_t07s4b2_c1_cfg_test_inside_item_fails() {
 fn test_t07s4b2_c1_raw_string_fails() {
     let src = "const PLANT: &str = r#\"cfg!(not(debug_assertions))\"#;\n";
     let hits = c1_must("lib.rs:1", src, "raw-string");
-    assert!(!hits.is_empty(), "plant accepted: raw string passed C1");
+    assert!(
+        hits.iter()
+            .any(|hit| hit.starts_with("rule=C1 ") && hit.ends_with(" item=raw-string")),
+        "plant accepted: rule=C1 item=raw-string did not fire ({hits:?})"
+    );
 }
 
 #[test]
@@ -6570,8 +6620,9 @@ fn test_t07s4b2_c1_doc_block_comment_fails() {
     let src = "/** hidden */\npub fn f() {}\n";
     let hits = c1_must("lib.rs:1", src, "block-comment");
     assert!(
-        !hits.is_empty(),
-        "plant accepted: /** */ doc comment passed C1"
+        hits.iter()
+            .any(|hit| hit.starts_with("rule=C1 ") && hit.ends_with(" item=block-comment")),
+        "plant accepted: rule=C1 item=block-comment did not fire ({hits:?})"
     );
 }
 
@@ -6579,14 +6630,22 @@ fn test_t07s4b2_c1_doc_block_comment_fails() {
 fn test_t07s4b2_c1_doc_hidden_fails() {
     let src = "#[doc(hidden)]\npub fn r6_cells_with() {}\n";
     let hits = c1_must("lib.rs:1", src, "doc-hidden");
-    assert!(!hits.is_empty(), "plant accepted: #[doc(hidden)] passed C1");
+    assert!(
+        hits.iter()
+            .any(|hit| hit.starts_with("rule=C1 ") && hit.ends_with(" item=doc-hidden")),
+        "plant accepted: rule=C1 item=doc-hidden did not fire ({hits:?})"
+    );
 }
 
 #[test]
 fn test_t07s4b2_c1_dollar_fails() {
     let src = "macro_rules! mutation_test { ($name:ident) => {}; }\n";
     let hits = c1_must("observed.rs:139", src, "dollar");
-    assert!(!hits.is_empty(), "plant accepted: $ passed C1");
+    assert!(
+        hits.iter()
+            .any(|hit| hit.starts_with("rule=C1 ") && hit.ends_with(" item=dollar")),
+        "plant accepted: rule=C1 item=dollar did not fire ({hits:?})"
+    );
 }
 
 #[test]
@@ -6621,9 +6680,9 @@ fn test_t07s4b2_c2_self_check_requires_last_column_section() {
     match w11_self_check(payload) {
         Ok(()) => panic!("plant accepted: payload without eligible= passed the self-check"),
         Err(err) => {
-            assert!(
-                err.contains("rule=C2") && err.contains("eligible="),
-                "{err}"
+            assert_eq!(
+                err,
+                "rule=C2 item=self-check missing adopts ,table ,corpus ,line ,last-column ,scalar ,scalar-fns ,eligible="
             );
         }
     }
@@ -6751,9 +6810,12 @@ fn test_t07s4b2_c4_pin_rejects_a_changed_script() {
     match release_exe_pin(&planted) {
         Ok(()) => panic!("plant accepted: export line passed the release-exe pin"),
         Err(err) => {
-            assert!(
-                err.contains("rule=C4") && err.contains("scripts/product/release-exe.sh"),
-                "{err}"
+            let got = sha256_hex(&planted);
+            assert_eq!(
+                err,
+                format!(
+                    "rule=C4 file=scripts/product/release-exe.sh item=pin sha256={got}; re-judge the cargo invocation and update the pin"
+                )
             );
         }
     }
@@ -6765,31 +6827,28 @@ fn test_t07s4b2_c4_word_check_rejects_shell_plants() {
         (
             "export",
             "export CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu\n",
-            "export",
+            "rule=C4 item=export",
         ),
         (
             "command-sub",
             "cargo build$(printf \" --all-features\") --workspace --release --locked\n",
-            "quoted",
+            "rule=C4 item=quoted build",
         ),
         (
             "rustflags",
             "RUSTFLAGS=--cfg plant cargo build --workspace --release --locked\n",
-            "RUSTFLAGS",
+            "rule=C4 item=assignment RUSTFLAGS",
         ),
         (
             "env",
             "env cargo build --workspace --release --locked\n",
-            "env",
+            "rule=C4 item=env",
         ),
     ];
     let mut accepted = Vec::new();
     for (name, text, item) in plants {
         let hits = c4_word_hits(text);
-        if !hits
-            .iter()
-            .any(|hit| hit.contains("rule=C4") && hit.contains(item))
-        {
+        if !hits.iter().any(|hit| hit == item) {
             accepted.push(name);
         }
     }
@@ -6874,11 +6933,7 @@ fn test_t07s4b2_c5_subtable_header_fails() -> Result<(), String> {
         false,
     )?;
     let err = check_w5(&scratch.path).expect_err("plant accepted: subtable header passed C5");
-    if !err.contains("rule=C5") || !err.contains("patch.crates-io.unicode-segmentation") {
-        return Err(format!(
-            "rule=C5 item=[patch.crates-io.unicode-segmentation] got {err}"
-        ));
-    }
+    assert_eq!(err, "rule=C5 item=[patch.crates-io.unicode-segmentation]");
     Ok(())
 }
 
@@ -6889,9 +6944,7 @@ fn test_t07s4b2_c5_replace_header_fails() -> Result<(), String> {
         false,
     )?;
     let err = check_w5(&scratch.path).expect_err("plant accepted: [replace] passed C5");
-    if !err.contains("rule=C5") || !err.contains("[replace]") {
-        return Err(format!("rule=C5 item=[replace] got {err}"));
-    }
+    assert_eq!(err, "rule=C5 item=[replace]");
     Ok(())
 }
 
@@ -6899,9 +6952,7 @@ fn test_t07s4b2_c5_replace_header_fails() -> Result<(), String> {
 fn test_t07s4b2_c5_cargo_config_fails() -> Result<(), String> {
     let scratch = c5_plant_root("", true)?;
     let err = check_w5(&scratch.path).expect_err("plant accepted: .cargo/config.toml passed C5");
-    if !err.contains("rule=C5") || !err.contains(".cargo/config.toml") {
-        return Err(format!("rule=C5 item=.cargo/config.toml got {err}"));
-    }
+    assert_eq!(err, "rule=C5 item=.cargo/config.toml");
     Ok(())
 }
 
@@ -6920,107 +6971,59 @@ fn test_t07s4b2_c7_rustdoc_reads_hidden_items() {
 
 #[test]
 fn test_t07s4b2_c7_assoc_const_fn_pointer_fails() {
-    let doc = serde_json::json!({
-        "format_version": 61,
-        "paths": {},
-        "index": {
-            "0:3": {
-                "crate_id": 0,
-                "name": "R6_HOOK",
-                "visibility": "public",
-                "attrs": [],
-                "inner": {
-                    "assoc_const": {
-                        "type": {"function_pointer": {"sig": {"inputs": [], "output": null}}},
-                        "generics": {"params": []}
-                    }
-                }
-            }
-        }
-    });
-    match judge_w4_doc(&doc, false) {
-        Ok(()) => panic!("plant accepted: assoc const fn() -> bool passed W4"),
-        Err(err) => assert!(
-            err.contains("W4 fn-pointer") && err.contains("R6_HOOK"),
-            "{err}"
-        ),
-    }
+    // Command: RUSTC_BOOTSTRAP=hoh_width cargo rustdoc --quiet --offline --locked
+    //   --manifest-path <plant>/Cargo.toml --lib --target-dir <own> --
+    //   --cap-lints=allow -Z unstable-options --output-format json
+    //   --document-private-items --document-hidden-items
+    // Verbatim index item 57 (assoc const R6_HOOK). format_version 61 is the
+    // producer document; this toolchain does not emit 60.
+    let doc = g3e_doc(G3E_ITEM_R6_HOOK);
+    let err = judge_w4_doc(&doc, false)
+        .expect_err("plant accepted: rule=W4 item=R6_HOOK fn-pointer did not fire");
+    assert_eq!(err, "W4 fn-pointer: item=R6_HOOK");
 }
 
 #[test]
 fn test_t07s4b2_c7_impl_generic_fn_bound_fails() {
-    let doc = serde_json::json!({
-        "format_version": 61,
-        "paths": {},
-        "index": {
-            "0:4": {
-                "crate_id": 0,
-                "name": "PartialEq",
-                "visibility": "public",
-                "attrs": [],
-                "inner": {
-                    "impl": {
-                        "is_synthetic": false,
-                        "blanket_impl": null,
-                        "trait": {
-                            "path": "PartialEq",
-                            "args": {"angle_bracketed": {"args": [{"type": {"generic": "F"}}], "constraints": []}}
-                        },
-                        "for": {"resolved_path": {"path": "Intersection"}},
-                        "generics": {
-                            "params": [{
-                                "name": "F",
-                                "kind": {"type": {"bounds": [{"trait_bound": {"trait": {"path": "Fn"}}}]}}
-                            }],
-                            "where_predicates": []
-                        },
-                        "items": []
-                    }
-                }
-            }
-        }
-    });
-    match judge_w4_doc(&doc, false) {
-        Ok(()) => panic!("plant accepted: impl<F: Fn() -> bool> PartialEq<F> passed W4"),
-        Err(err) => assert!(
-            err.contains("W4 generic")
-                || err.contains("W4 closure")
-                || err.contains("W4 unknown-type"),
-            "{err}"
-        ),
-    }
+    // Same rustdoc command as `G3E_ITEM_R6_HOOK`. Verbatim index item 94
+    // (impl<F: Fn() -> bool> PartialEq<F> for Intersection). The producer
+    // prints `name: null`, so the item in the diagnostic is `?`.
+    let doc = g3e_doc(G3E_ITEM_PARTIAL_EQ);
+    let err =
+        judge_w4_doc(&doc, false).expect_err("plant accepted: rule=W4 item=? generic did not fire");
+    assert_eq!(err, "W4 generic: item=?\nW4 unknown-type: item=? type=F");
 }
 
 #[test]
 fn test_t07s4b2_r603_arc_only_on_measure_unsafe_cases() {
-    let ty = serde_json::json!({
-        "resolved_path": {
-            "path": "alloc::sync::Arc",
-            "args": {"angle_bracketed": {"args": [], "constraints": []}}
-        }
-    });
+    // Same rustdoc command as `G3E_ITEM_R6_HOOK`. The Arc type is the verbatim
+    // `sig.inputs` object of item 97 (`takes_arc`). Id 98 is nested in that
+    // object and is not an index key, so `local` stays false.
+    let item: Value = serde_json::from_str(G3E_ITEM_TAKES_ARC).expect("item 97");
+    let ty = item
+        .pointer("/inner/function/sig/inputs/0/1")
+        .expect("verbatim Arc type")
+        .clone();
     let index = serde_json::Map::new();
-    for item in ["Measure.UnsafeCases", "Measure.UnsafeCases.0"] {
+    for name in ["Measure.UnsafeCases", "Measure.UnsafeCases.0"] {
         let mut lines = BTreeSet::new();
-        walk_type(&ty, item, true, &index, &mut lines);
+        walk_type(&ty, name, true, &index, &mut lines);
         assert!(
             lines.is_empty(),
-            "Measure::UnsafeCases must stay allowed ({item}): {lines:?}"
+            "Measure::UnsafeCases must stay allowed ({name}): {lines:?}"
         );
     }
-    let mut lines = BTreeSet::new();
-    walk_type(&ty, "takes_arc", true, &index, &mut lines);
     assert!(
         !arc_is_measure_unsafe_cases("takes_arc"),
         "rule=C7 item=takes_arc exemption widened"
     );
+    let mut lines = BTreeSet::new();
+    walk_type(&ty, "takes_arc", true, &index, &mut lines);
     assert!(
-        lines.iter().any(|hit| {
-            hit.contains("W4 unknown-type")
-                && hit.contains("takes_arc")
-                && hit.contains("alloc::sync::Arc")
-        }),
-        "plant accepted: pub fn taking Arc passed W4 ({lines:?})"
+        lines
+            .iter()
+            .any(|hit| hit == "W4 unknown-type: item=takes_arc type=alloc::sync::Arc"),
+        "plant accepted: rule=W4 item=takes_arc unknown-type alloc::sync::Arc did not fire ({lines:?})"
     );
 }
 
@@ -7067,11 +7070,15 @@ fn d4_surface_text(expr: &str) -> String {
     }
 }
 
+/// Command: RUSTC_BOOTSTRAP=hoh_width cargo rustdoc --quiet --offline --locked
+///   --manifest-path <plant>/Cargo.toml --lib --target-dir <own> --
+///   --cap-lints=allow -Z unstable-options --output-format json
+///   --document-private-items --document-hidden-items
+/// Item LONG (rustdoc id 99) `expr`. 300 `A` bytes between the quotes.
+const D4_LONG_EXPR: &str = "b\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"";
+
 fn d4_long_expr() -> String {
-    let mut expr = String::from("b\"");
-    expr.extend(std::iter::repeat_n('A', 300));
-    expr.push('"');
-    expr
+    D4_LONG_EXPR.to_owned()
 }
 
 #[test]
@@ -7101,9 +7108,9 @@ fn test_t07s4b2_d4_one_byte_expr_fails_naming_the_item() {
     changed.replace_range(at..at + 1, "B");
     let err = diff_surface(&d4_surface_text(&changed), &d4_surface_text(&expr))
         .expect_err("one-byte plant matched the lock");
-    assert!(
-        err.contains("hoh_width::embedded::UBUNTU_26_04_X86_64_DIRECT"),
-        "{err}"
+    assert_eq!(
+        err,
+        "W13 surface: item=hoh_width::embedded::UBUNTU_26_04_X86_64_DIRECT constant field=inner.expr.sha256"
     );
 }
 
@@ -7118,7 +7125,7 @@ const E1_GEN2: &str = "const ADOPTS_LAST_COLUMN_EXCEPTION: bool = false;\nfn bui
 
 fn e1_must_differ(plant: &str, src: &str) {
     match e1_expansion_difference(plant, src) {
-        Err(err) if err.contains("rule=E1") && err.contains(plant) => eprintln!("{err}"),
+        Err(err) if e1_names_first_difference(&err, plant) => eprintln!("{err}"),
         other => panic!("plant accepted: {plant} passed E1 ({other:?})"),
     }
 }
@@ -7210,7 +7217,9 @@ fn test_t07s4b2_g3b_no_difference_plant_is_equal() {
     }
 }
 
-/// Module markers of the unplanted hoh-width expansion (both profiles, probe1-e1-closure.log).
+/// Module markers of the unplanted hoh-width expansion, one line each.
+/// Command: `RUSTC_BOOTSTRAP=hoh_width cargo rustc --quiet --offline --locked -p hoh-width --lib --profile dev -- --cap-lints=allow -Zunpretty=expanded`
+/// (release is the same command with `--profile release`; both are `e1_expand`).
 const E1_MODULE_MARKERS: [&str; 5] = [
     "pub mod classify {",
     "pub mod embedded {",
@@ -7221,26 +7230,20 @@ const E1_MODULE_MARKERS: [&str; 5] = [
 
 #[test]
 fn test_t07s4b2_e1_empty_expansion_is_refused() {
-    let err = e1_compare(
-        "empty",
+    let err = e1_product_judge(
+        "blank-side",
         (true, Vec::new(), String::new()),
         (true, Vec::new(), String::new()),
     )
     .expect_err("plant accepted: two empty expansions passed E1");
-    assert!(
-        err.contains("rule=E1") && err.contains("item=empty") && err.contains("empty"),
-        "{err}"
-    );
-    let err = e1_compare(
-        "empty-dev",
+    assert_eq!(err, "rule=E1 item=blank-side empty expansion");
+    let err = e1_product_judge(
+        "blank-dev",
         (true, Vec::new(), String::new()),
-        (true, b"pub mod embedded {\n".to_vec(), String::new()),
+        (true, b"fn prod() {}\n".to_vec(), String::new()),
     )
     .expect_err("plant accepted: an empty dev expansion passed E1");
-    assert!(
-        err.contains("rule=E1") && err.contains("item=empty-dev") && err.contains("empty"),
-        "{err}"
-    );
+    assert_eq!(err, "rule=E1 item=blank-dev empty expansion");
 }
 
 #[test]
@@ -7256,29 +7259,18 @@ fn test_t07s4b2_e1_module_markers_are_required() {
     let want: BTreeSet<&str> = literals.into_iter().collect();
     assert_eq!(literals.len(), E1_MODULE_MARKERS.len());
     assert_eq!(want, pinned, "rule=E1 item=module-markers");
-    let full = literals.join("\n");
-    let full_bytes = full.as_bytes().to_vec();
-    e1_compare(
-        "markers-full",
-        (true, full_bytes.clone(), String::new()),
-        (true, full_bytes, String::new()),
-    )
-    .unwrap_or_else(|err| panic!("plant accepted: full module markers were refused ({err})"));
-    for marker in literals {
-        let dropped = full.replace(marker, "pub mod other {");
-        let err = match e1_compare(
-            "markers",
-            (true, dropped.clone().into_bytes(), String::new()),
-            (true, dropped.into_bytes(), String::new()),
-        ) {
-            Err(err) => err,
-            Ok(()) => panic!("plant accepted: expansion missing {marker} passed E1"),
-        };
-        assert!(
-            err.contains("rule=E1") && err.contains("item=markers") && err.contains(marker),
-            "missing marker {marker} was not named ({err})"
-        );
-    }
+    // A planted copy has no hoh-width modules. The product entry, not a joined
+    // marker document, must name the first missing marker.
+    let scratch = scratch_dir().expect("scratch");
+    fs::create_dir_all(scratch.path.join("src")).expect("src");
+    fs::write(scratch.path.join("Cargo.toml"), E1_PLANT_MANIFEST).expect("toml");
+    fs::write(scratch.path.join("src/lib.rs"), "fn prod() {}\n").expect("lib");
+    let err = e1_product_expansion(&scratch.path, "missing-marker")
+        .expect_err("plant accepted: expansion missing pub mod classify { passed E1");
+    assert_eq!(
+        err,
+        "rule=E1 item=missing-marker expansion missing pub mod classify {"
+    );
 }
 
 #[test]
@@ -7296,11 +7288,12 @@ fn test_t07s4b2_r850_w5_direct_deps_are_literals() {
         ));
         fs::write(scratch.path.join("Cargo.toml"), &root_toml).expect("toml");
         write_width_crate(&scratch.path, width_manifest(), width_lib()).expect("width");
-        let err =
-            check_w5(&scratch.path).expect_err("plant accepted: patch of {name} passed check_w5");
-        assert!(
-            err.contains("W5 source: patch crate=") && err.contains(name),
-            "mutant dropping {name} was not killed through check_w5 ({err})"
+        let err = check_w5(&scratch.path)
+            .expect_err(&format!("plant accepted: patch of {name} passed check_w5"));
+        assert_eq!(
+            err,
+            format!("W5 source: patch crate={name}"),
+            "mutant dropping {name} was not killed through check_w5"
         );
     }
 }
@@ -7341,16 +7334,12 @@ fn test_t07s4b2_r851_check_w5_refuses_non_registry_source() {
     fs::write(evil.join("src/lib.rs"), "#![no_std]\n").expect("evil lib");
     let err =
         check_w5(&root).expect_err("plant accepted: non-registry path source passed check_w5");
-    assert!(
-        err.contains("W5 source:") && err.contains("crate=evil") && err.contains("source=path"),
-        "{err}"
-    );
-    eprintln!("{err}");
+    assert_eq!(err, "W5 source: crate=evil source=path");
 }
 
 #[test]
 fn test_t07s4b2_e1_unplanted_library_matches() {
-    match e1_product_expansion() {
+    match e1_product_expansion(&repo_root(), "unplanted") {
         Ok(()) => {}
         Err(err) => panic!("plant accepted: unplanted E1 did not match ({err})"),
     }
@@ -7361,12 +7350,13 @@ fn test_t07s4b2_r750_shebang_fails_c1_and_does_not_hide_cfg() {
     let hits = token_violations("embedded.rs", E1_SHEBANG);
     assert!(
         hits.iter()
-            .any(|hit| hit.contains("rule=C1") && hit.contains("item=shebang")),
-        "plant accepted: shebang passed C1 ({hits:?})"
+            .any(|hit| hit == "rule=C1 file=embedded.rs:1 item=shebang"),
+        "plant accepted: rule=C1 file=embedded.rs:1 item=shebang did not fire ({hits:?})"
     );
     assert!(
-        hits.iter().any(|hit| hit.contains("rule=T4")),
-        "plant accepted: shebang hid cfg from W10 ({hits:?})"
+        hits.iter()
+            .any(|hit| hit == "rule=T4 file=embedded.rs item=prod"),
+        "plant accepted: rule=T4 file=embedded.rs item=prod did not fire ({hits:?})"
     );
     eprintln!("{}", hits.join("\n"));
 }
@@ -7385,21 +7375,33 @@ fn test_t07s4b2_r750_inner_attribute_is_not_a_shebang() {
 fn test_t07s4b2_r750_mid_file_hash_bang_fails_c1() {
     let src = "fn f() { let _ = 1; #! let _ = 2; }\n";
     let hits = c1_must("lib.rs", src, "shebang");
-    assert!(!hits.is_empty(), "plant accepted: mid-file #! passed C1");
+    assert!(
+        hits.iter()
+            .any(|hit| hit.starts_with("rule=C1 ") && hit.ends_with(" item=shebang")),
+        "plant accepted: rule=C1 item=shebang did not fire ({hits:?})"
+    );
 }
 
 #[test]
 fn test_t07s4b2_r751_nbsp_outside_string_fails_c1() {
     let src = "fn f() { let\u{00a0}x = 1; }\n";
     let hits = c1_must("lib.rs", src, "non-ascii-ws");
-    assert!(!hits.is_empty(), "plant accepted: U+00A0 passed C1");
+    assert!(
+        hits.iter()
+            .any(|hit| hit.starts_with("rule=C1 ") && hit.ends_with(" item=non-ascii-ws")),
+        "plant accepted: rule=C1 item=non-ascii-ws did not fire ({hits:?})"
+    );
 }
 
 #[test]
 fn test_t07s4b2_r751_line_separator_outside_string_fails_c1() {
     let src = "fn f() { let\u{2028}x = 1; }\n";
     let hits = c1_must("lib.rs", src, "non-ascii-ws");
-    assert!(!hits.is_empty(), "plant accepted: U+2028 passed C1");
+    assert!(
+        hits.iter()
+            .any(|hit| hit.starts_with("rule=C1 ") && hit.ends_with(" item=non-ascii-ws")),
+        "plant accepted: rule=C1 item=non-ascii-ws did not fire ({hits:?})"
+    );
 }
 
 #[test]
@@ -7407,8 +7409,9 @@ fn test_t07s4b2_r751_raw_lifetime_fails_c1() {
     let src = "fn f<'r#a>(_: &'r#a u8) {}\n";
     let hits = c1_must("lib.rs", src, "raw-lifetime");
     assert!(
-        !hits.is_empty(),
-        "plant accepted: raw lifetime 'r# passed C1"
+        hits.iter()
+            .any(|hit| hit.starts_with("rule=C1 ") && hit.ends_with(" item=raw-lifetime")),
+        "plant accepted: rule=C1 item=raw-lifetime did not fire ({hits:?})"
     );
 }
 
@@ -7417,8 +7420,9 @@ fn test_t07s4b2_r751_doc_hidden_trailing_comma_fails_c1() {
     let src = "#[doc(hidden,)]\npub fn f() {}\n";
     let hits = c1_must("lib.rs", src, "doc-hidden");
     assert!(
-        !hits.is_empty(),
-        "plant accepted: #[doc(hidden,)] passed C1"
+        hits.iter()
+            .any(|hit| hit.starts_with("rule=C1 ") && hit.ends_with(" item=doc-hidden")),
+        "plant accepted: rule=C1 item=doc-hidden did not fire ({hits:?})"
     );
 }
 
@@ -7427,8 +7431,9 @@ fn test_t07s4b2_r751_doc_alias_hidden_fails_c1() {
     let src = "#[doc(alias = \"x\", hidden)]\npub fn f() {}\n";
     let hits = c1_must("lib.rs", src, "doc-hidden");
     assert!(
-        !hits.is_empty(),
-        "plant accepted: #[doc(alias = \"x\", hidden)] passed C1"
+        hits.iter()
+            .any(|hit| hit.starts_with("rule=C1 ") && hit.ends_with(" item=doc-hidden")),
+        "plant accepted: rule=C1 item=doc-hidden did not fire ({hits:?})"
     );
 }
 
@@ -7437,8 +7442,9 @@ fn test_t07s4b2_r751_inner_doc_hidden_fails_c1() {
     let src = "#![doc(hidden)]\n";
     let hits = c1_must("lib.rs", src, "doc-hidden");
     assert!(
-        !hits.is_empty(),
-        "plant accepted: #![doc(hidden)] passed C1"
+        hits.iter()
+            .any(|hit| hit.starts_with("rule=C1 ") && hit.ends_with(" item=doc-hidden")),
+        "plant accepted: rule=C1 item=doc-hidden did not fire ({hits:?})"
     );
 }
 
@@ -7468,8 +7474,8 @@ fn test_t07s4b2_r752_extern_and_const_unsafe_are_modelled() {
 #[test]
 fn test_t07s4b2_r752_unmodelled_pub_type_fails() {
     match c2_closed_pub("lib.rs", "pub type Alias = u8;\n") {
-        Err(err) if err.contains("rule=C2") && err.contains("unmodelled") => {
-            eprintln!("{err}");
+        Err(err) => {
+            assert_eq!(err, "rule=C2 file=lib.rs:1 item=unmodelled pub type");
         }
         other => panic!("plant accepted: pub type passed C2 ({other:?})"),
     }
@@ -7478,7 +7484,9 @@ fn test_t07s4b2_r752_unmodelled_pub_type_fails() {
 #[test]
 fn test_t07s4b2_r752_unmodelled_pub_static_fails() {
     match c2_closed_pub("lib.rs", "pub static VALUE: u8 = 1;\n") {
-        Err(err) if err.contains("rule=C2") && err.contains("unmodelled") => {}
+        Err(err) => {
+            assert_eq!(err, "rule=C2 file=lib.rs:1 item=unmodelled pub static");
+        }
         other => panic!("plant accepted: pub static passed C2 ({other:?})"),
     }
 }
@@ -7535,11 +7543,16 @@ fn test_t07s4b2_r752_self_check_one_mutant_per_assertion() {
                 panic!("plant accepted: mutant dropping {needle:?} passed the self-check")
             }
         };
-        assert!(
-            err.contains("rule=C2") && err.contains(needle),
-            "mutant dropping {needle:?} was not killed ({err})"
+        let missing: Vec<&str> = W11_SELF_CHECK_NEEDLES
+            .iter()
+            .copied()
+            .filter(|one| !mutated.contains(one))
+            .collect();
+        assert_eq!(
+            err,
+            format!("rule=C2 item=self-check missing {}", missing.join(",")),
+            "mutant dropping {needle:?} was not killed"
         );
-        eprintln!("killed {needle:?}: {err}");
     }
 }
 
@@ -7558,26 +7571,25 @@ fn test_t07s4b2_r752_write_scalars_records_fallback_text() {
 
 #[test]
 fn test_t07s4b2_r753_non_registry_source_fails() {
-    let meta = serde_json::json!({
-        "packages": [
-            {"id": "hoh-width 0.0.0", "name": "hoh-width"},
-            {"id": "evil 1.0.0", "name": "evil", "source": "git+https://example.invalid/evil"}
-        ],
-        "resolve": {
-            "nodes": [
-                {"id": "hoh-width 0.0.0", "deps": [{"pkg": "evil 1.0.0"}]},
-                {"id": "evil 1.0.0", "deps": []}
-            ]
-        }
-    });
+    // Command: git init -q && git add && git -c user.email=hoh-width@example.invalid
+    //   -c user.name=hoh-width commit -q -m plant
+    // Command: cargo metadata --format-version 1 --manifest-path <plant>/Cargo.toml
+    //   (no --offline: a fresh file:// git dependency is not in the cargo git db)
+    // The source field cargo prints is the property. It is not copied into this file.
     let scratch = scratch_dir().expect("scratch");
-    let err = check_w5_sources(&scratch.path, &meta)
-        .expect_err("plant accepted: non-registry source passed W5");
-    assert!(
-        err.contains("W5 source:") && err.contains("crate=evil") && err.contains("git+"),
-        "{err}"
-    );
-    eprintln!("{err}");
+    let meta = g3e_evil_git_metadata(&scratch.path).expect("git metadata");
+    let source = meta["packages"]
+        .as_array()
+        .and_then(|packages| {
+            packages
+                .iter()
+                .find(|pkg| pkg["name"].as_str() == Some("evil"))
+        })
+        .and_then(|pkg| pkg["source"].as_str())
+        .expect("producer source for evil");
+    let err = check_w5_sources(&scratch.path.join("ws"), &meta)
+        .expect_err("plant accepted: non-registry git source passed W5");
+    assert_eq!(err, format!("W5 source: crate=evil source={source}"));
 }
 
 #[test]
@@ -7588,10 +7600,7 @@ fn test_t07s4b2_r753_nested_directory_named_target_is_not_skipped() {
     fs::write(dir.join("config.toml"), "[build]\n").expect("config");
     let err =
         c5_walk(&scratch.path, &[]).expect_err("plant accepted: nested target config passed C5");
-    assert!(
-        err.contains("rule=C5") && err.contains(".cargo/config.toml"),
-        "{err}"
-    );
+    assert_eq!(err, "rule=C5 item=.cargo/config.toml");
 }
 
 #[test]
@@ -7603,4 +7612,493 @@ fn test_t07s4b2_r753_canonical_build_dir_is_skipped() {
     let canon = build.canonicalize().expect("canon");
     c5_walk(&scratch.path, &[canon])
         .unwrap_or_else(|err| panic!("plant accepted: canonical build dir was walked ({err})"));
+}
+
+fn g3e_doc(item_json: &str) -> Value {
+    let item: Value =
+        serde_json::from_str(item_json).unwrap_or_else(|err| panic!("rustdoc item json: {err}"));
+    let id = item
+        .get("id")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .to_string();
+    serde_json::json!({
+        "format_version": 61,
+        "includes_private": false,
+        "paths": {},
+        "index": { id: item }
+    })
+}
+
+/// Command: `RUSTC_BOOTSTRAP=hoh_width cargo rustdoc --quiet --offline --locked --manifest-path <plant>/Cargo.toml --lib --target-dir <own> -- --cap-lints=allow -Z unstable-options --output-format json --document-private-items --document-hidden-items`
+/// Verbatim rustdoc index item 55 (`impl Deref for Plant`).
+const G3E_ITEM_DEREF: &str = r#"{"id":55,"crate_id":0,"name":null,"span":{"filename":"src/lib.rs","begin":[6,1],"end":[11,2]},"visibility":"default","docs":null,"links":{},"attrs":[],"deprecation":null,"stability":null,"const_stability":null,"inner":{"impl":{"is_unsafe":false,"generics":{"params":[],"where_predicates":[]},"provided_trait_methods":[],"trait":{"path":"Deref","id":42,"args":null},"for":{"resolved_path":{"path":"Plant","id":0,"args":null}},"items":[53,54],"is_negative":false,"is_synthetic":false,"blanket_impl":null}}}"#;
+
+/// Same command. Verbatim rustdoc index item 57 (assoc const `R6_HOOK`).
+const G3E_ITEM_R6_HOOK: &str = r#"{"id":57,"crate_id":0,"name":"R6_HOOK","span":{"filename":"src/lib.rs","begin":[16,5],"end":[16,37]},"visibility":"public","docs":null,"links":{},"attrs":[],"deprecation":null,"stability":null,"const_stability":null,"inner":{"assoc_const":{"type":{"function_pointer":{"sig":{"inputs":[],"output":null,"is_c_variadic":false},"generic_params":[],"header":{"is_const":false,"is_unsafe":false,"is_async":false,"abi":"Rust"}}},"value":"dummy","default_unstable":null}}}"#;
+
+/// Same command. Verbatim rustdoc index item 94 (`impl<F: Fn() -> bool> PartialEq<F>`).
+const G3E_ITEM_PARTIAL_EQ: &str = r#"{"id":94,"crate_id":0,"name":null,"span":{"filename":"src/lib.rs","begin":[23,1],"end":[27,2]},"visibility":"default","docs":null,"links":{},"attrs":[],"deprecation":null,"stability":null,"const_stability":null,"inner":{"impl":{"is_unsafe":false,"generics":{"params":[{"name":"F","kind":{"type":{"bounds":[{"trait_bound":{"trait":{"path":"Fn","id":95,"args":{"parenthesized":{"inputs":[],"output":{"primitive":"bool"}}}},"generic_params":[],"modifier":"none"}}],"default":null,"is_synthetic":false}}}],"where_predicates":[]},"provided_trait_methods":["ne"],"trait":{"path":"PartialEq","id":96,"args":{"angle_bracketed":{"args":[{"type":{"generic":"F"}}],"constraints":[]}}},"for":{"resolved_path":{"path":"Intersection","id":76,"args":null}},"items":[93],"is_negative":false,"is_synthetic":false,"blanket_impl":null}}}"#;
+
+/// Same command. Verbatim rustdoc index item 97 (`fn takes_arc`).
+const G3E_ITEM_TAKES_ARC: &str = r#"{"id":97,"crate_id":0,"name":"takes_arc","span":{"filename":"src/lib.rs","begin":[29,1],"end":[31,2]},"visibility":"public","docs":null,"links":{},"attrs":[],"deprecation":null,"stability":null,"const_stability":null,"inner":{"function":{"sig":{"inputs":[["value",{"resolved_path":{"path":"alloc::sync::Arc","id":98,"args":{"angle_bracketed":{"args":[{"type":{"primitive":"u8"}}],"constraints":[]}}}}]],"output":null,"is_c_variadic":false},"generics":{"params":[],"where_predicates":[]},"header":{"is_const":false,"is_unsafe":false,"is_async":false,"abi":"Rust"},"has_body":true,"default_unstable":null}}}"#;
+
+fn g3e_cargo() -> Result<PathBuf, String> {
+    let cargo = std::env::var_os("CARGO").ok_or("harness: CARGO is not set")?;
+    Ok(PathBuf::from(cargo))
+}
+
+fn g3e_output(cmd: &mut Command) -> Result<std::process::Output, String> {
+    let output = cmd
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("harness spawn: {err}"))?;
+    if output.status.success() {
+        Ok(output)
+    } else {
+        Err(format!(
+            "harness exit {}: {}",
+            output.status,
+            scrub(&output.stderr)
+        ))
+    }
+}
+
+fn g3e_build_dep_info() -> Result<Arc<String>, String> {
+    let scratch = scratch_dir()?;
+    let root = scratch.path.clone();
+    fs::create_dir_all(root.join("src")).map_err(|err| err.to_string())?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\n\n[package]\nname = \"hoh_width\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/lib.rs\"\n",
+    )
+    .map_err(|err| err.to_string())?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "const PLANT: &str = include_str!(\"extra.txt\");\nfn probe() { let _ = (PLANT, option_env!(\"UNBOUNDED_PROBE\")); }\n",
+    )
+    .map_err(|err| err.to_string())?;
+    fs::write(root.join("src/extra.txt"), "plant\n").map_err(|err| err.to_string())?;
+    let cargo = g3e_cargo()?;
+    let manifest = root.join("Cargo.toml");
+    let target = root.join("target");
+    g3e_output(
+        Command::new(&cargo)
+            .args(["generate-lockfile", "--offline", "--manifest-path"])
+            .arg(&manifest)
+            .current_dir(&root)
+            .env("CARGO_TARGET_DIR", &target)
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("CARGO_BUILD_RUSTFLAGS"),
+    )?;
+    let dep_info = root.join("hoh_width.d");
+    g3e_output(
+        Command::new(&cargo)
+            .args([
+                "rustc",
+                "--quiet",
+                "--offline",
+                "--locked",
+                "--manifest-path",
+            ])
+            .arg(&manifest)
+            .args(["--lib", "--target-dir"])
+            .arg(&target)
+            .arg("--")
+            .arg("--cap-lints=allow")
+            .arg(format!("--emit=dep-info={}", dep_info.display()))
+            .current_dir(&root)
+            .env("CARGO_TARGET_DIR", &target)
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("CARGO_BUILD_RUSTFLAGS")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER"),
+    )?;
+    let text = fs::read_to_string(&dep_info).map_err(|err| err.to_string())?;
+    Ok(Arc::new(text))
+}
+
+fn g3e_dep_info_text() -> Result<Arc<String>, String> {
+    static CELL: OnceLock<Result<Arc<String>, String>> = OnceLock::new();
+    CELL.get_or_init(g3e_build_dep_info).clone()
+}
+
+fn g3e_git(dir: &Path, args: &[&str]) -> Result<(), String> {
+    g3e_output(
+        Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env_remove("GIT_DIR"),
+    )?;
+    Ok(())
+}
+
+fn g3e_evil_git_metadata(scratch_path: &Path) -> Result<Value, String> {
+    let evil = scratch_path.join("evil");
+    fs::create_dir_all(evil.join("src")).map_err(|err| err.to_string())?;
+    fs::write(
+        evil.join("Cargo.toml"),
+        "[package]\nname = \"evil\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/lib.rs\"\n",
+    )
+    .map_err(|err| err.to_string())?;
+    fs::write(evil.join("src/lib.rs"), "pub fn plant() {}\n").map_err(|err| err.to_string())?;
+    g3e_git(&evil, &["init", "-q"])?;
+    g3e_git(&evil, &["add", "Cargo.toml", "src/lib.rs"])?;
+    g3e_git(
+        &evil,
+        &[
+            "-c",
+            "user.email=hoh-width@example.invalid",
+            "-c",
+            "user.name=hoh-width",
+            "commit",
+            "-q",
+            "-m",
+            "plant",
+        ],
+    )?;
+    let ws = scratch_path.join("ws");
+    let width = ws.join("crates/hoh-width");
+    fs::create_dir_all(width.join("src")).map_err(|err| err.to_string())?;
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/hoh-width\"]\n",
+    )
+    .map_err(|err| err.to_string())?;
+    let evil_toml = evil.join("Cargo.toml");
+    let git_url = format!("file://{}", evil_toml.parent().unwrap_or(&evil).display());
+    fs::write(
+        width.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"hoh-width\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/lib.rs\"\n\n[dependencies]\nevil = {{ git = \"{git_url}\" }}\n"
+        ),
+    )
+    .map_err(|err| err.to_string())?;
+    fs::write(
+        width.join("src/lib.rs"),
+        "pub fn plant() { let _ = evil::plant; }\n",
+    )
+    .map_err(|err| err.to_string())?;
+    let cargo = g3e_cargo()?;
+    let manifest = ws.join("Cargo.toml");
+    let target = ws.join("target");
+    let output = g3e_output(
+        Command::new(&cargo)
+            .args(["metadata", "--format-version", "1", "--manifest-path"])
+            .arg(&manifest)
+            .current_dir(&ws)
+            .env("CARGO_TARGET_DIR", &target)
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("CARGO_BUILD_RUSTFLAGS"),
+    )?;
+    let meta: Value = serde_json::from_slice(&output.stdout).map_err(|err| err.to_string())?;
+    Ok(meta)
+}
+
+fn g3d_str_set(label: &str, pinned: &[&str], literals: &[&str]) {
+    let want: BTreeSet<&str> = literals.iter().copied().collect();
+    let got: BTreeSet<&str> = pinned.iter().copied().collect();
+    assert_eq!(literals.len(), pinned.len(), "{label}");
+    assert_eq!(want, got, "{label}");
+}
+
+fn g3d_dep_specs(label: &str, specs: &[DepSpec], rows: &[(&str, bool, &[&str], &str)]) {
+    assert_eq!(specs.len(), rows.len(), "{label}");
+    for (spec, (name, default_features, features, req)) in specs.iter().zip(rows) {
+        assert_eq!(spec.name, *name, "{label}");
+        assert_eq!(spec.default_features, *default_features, "{label} {name}");
+        assert_eq!(spec.features, *features, "{label} {name}");
+        assert_eq!(spec.req, *req, "{label} {name}");
+    }
+}
+
+fn g3d_pin_rows(rows: &[(&str, &[&str])]) -> BTreeSet<(String, String)> {
+    rows.iter()
+        .map(|(name, features)| ((*name).to_owned(), features.join(",")))
+        .collect()
+}
+
+fn g3d_registry_meta() -> Value {
+    let source = "registry+https://github.com/rust-lang/crates.io-index";
+    serde_json::json!({
+        "packages": [
+            {"id": "hoh-width 0.0.0", "name": "hoh-width"},
+            {"id": "serde 1.0.0", "name": "serde", "source": source}
+        ],
+        "resolve": {
+            "nodes": [
+                {"id": "hoh-width 0.0.0", "deps": [{"pkg": "serde 1.0.0"}]},
+                {"id": "serde 1.0.0", "deps": []}
+            ]
+        }
+    })
+}
+
+#[test]
+fn test_t07s4b2_g3d_w4_trait_allow() {
+    let literals = [
+        "Debug",
+        "Clone",
+        "Copy",
+        "PartialEq",
+        "Eq",
+        "PartialOrd",
+        "Ord",
+        "Hash",
+        "Default",
+        "Display",
+        "Error",
+        "Serialize",
+        "Deserialize",
+        "StructuralPartialEq",
+        "TrivialClone",
+    ];
+    g3d_str_set("rule=W4 item=W4_TRAIT_ALLOW", W4_TRAIT_ALLOW, &literals);
+    let doc = g3e_doc(G3E_ITEM_DEREF);
+    let err = judge_w4_doc(&doc, false)
+        .expect_err("plant accepted: rule=W4 item=Deref trait-impl did not fire");
+    assert_eq!(err, "W4 trait-impl: item=Deref for Plant");
+}
+
+#[test]
+fn test_t07s4b2_g3d_w4_type_allow() {
+    let literals = ["Result", "Option", "Vec", "String", "BTreeMap", "BTreeSet"];
+    g3d_str_set("rule=W4 item=W4_TYPE_ALLOW", W4_TYPE_ALLOW, &literals);
+    let doc = g3e_doc(G3E_ITEM_TAKES_ARC);
+    let err = judge_w4_doc(&doc, false)
+        .expect_err("plant accepted: rule=W4 item=takes_arc unknown-type did not fire");
+    assert_eq!(err, "W4 unknown-type: item=takes_arc type=alloc::sync::Arc");
+}
+
+#[test]
+fn test_t07s4b2_g3d_required_selection() {
+    // `judge_cargo_cmd` consults this list only for a quoted word, and that
+    // branch is already true for every word that starts with `-`. Set equality
+    // is what a mutant of the list fails. The entry still runs.
+    let literals = ["--workspace", "--release", "--locked"];
+    g3d_str_set(
+        "rule=W2 item=REQUIRED_SELECTION",
+        REQUIRED_SELECTION,
+        &literals,
+    );
+    let err = judge_selection("cargo build --workspace --release \"--locked\"")
+        .expect_err("plant accepted: quoted --locked passed W2");
+    assert_eq!(err, "W2 selection: quoted --locked");
+}
+
+#[test]
+fn test_t07s4b2_g3d_forbidden_selection() {
+    // Same shadow as REQUIRED_SELECTION: every listed word starts with `-`,
+    // so the quoted branch does not read the list. Set equality kills a mutant.
+    let literals = [
+        "--target",
+        "--features",
+        "--all-features",
+        "-p",
+        "--package",
+        "--exclude",
+        "-F",
+        "--no-default-features",
+    ];
+    g3d_str_set(
+        "rule=W2 item=FORBIDDEN_SELECTION",
+        FORBIDDEN_SELECTION,
+        &literals,
+    );
+    let err = judge_selection("cargo build --workspace --release --locked --target")
+        .expect_err("plant accepted: --target passed W2");
+    assert_eq!(err, "W2 selection: --target");
+}
+
+#[test]
+fn test_t07s4b2_g3d_forbidden_tokens() {
+    let literals = [
+        "cfg",
+        "cfg_attr",
+        "cfg_select",
+        "debug_assertions",
+        "overflow_checks",
+        "debug_assert",
+        "debug_assert_eq",
+        "debug_assert_ne",
+    ];
+    g3d_str_set("rule=T4 item=FORBIDDEN_TOKENS", FORBIDDEN_TOKENS, &literals);
+    let hits = token_violations("sample.rs", "fn kept() { overflow_checks; }\n");
+    assert!(
+        hits.iter()
+            .any(|hit| hit == "rule=T4 file=sample.rs item=kept"),
+        "plant accepted: rule=T4 file=sample.rs item=kept did not fire ({hits:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_g3d_item_keywords() {
+    let literals = [
+        "fn",
+        "struct",
+        "enum",
+        "mod",
+        "impl",
+        "trait",
+        "type",
+        "const",
+        "static",
+        "use",
+        "union",
+        "extern",
+        "async",
+        "unsafe",
+        "macro_rules",
+    ];
+    g3d_str_set("rule=T4 item=ITEM_KEYWORDS", ITEM_KEYWORDS, &literals);
+    let hits = token_violations("sample.rs", "fn kept() { debug_assert!(true); }\n");
+    assert!(
+        hits.iter()
+            .any(|hit| hit == "rule=T4 file=sample.rs item=kept"),
+        "plant accepted: rule=T4 file=sample.rs item=kept did not fire ({hits:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_g3d_w2_exact() {
+    let literals = ["cargo", "build", "--workspace", "--release", "--locked"];
+    g3d_str_set("rule=W2 item=W2_EXACT", W2_EXACT, &literals);
+    judge_selection("cargo build --workspace --release --locked")
+        .unwrap_or_else(|err| panic!("plant accepted: shipped words failed W2 ({err})"));
+    let err = judge_selection("cargo build --workspace --release")
+        .expect_err("plant accepted: missing --locked passed W2");
+    assert_eq!(err, "W2 selection: --locked");
+}
+
+#[test]
+fn test_t07s4b2_g3d_w5_registry() {
+    let literal = "registry+https://github.com/rust-lang/crates.io-index";
+    assert_eq!(W5_REGISTRY, literal, "rule=W5 item=W5_REGISTRY");
+    let scratch = scratch_dir().expect("scratch");
+    fs::write(scratch.path.join("Cargo.toml"), "[workspace]\n").expect("toml");
+    let meta = g3d_registry_meta();
+    check_w5_sources(&scratch.path, &meta)
+        .unwrap_or_else(|err| panic!("plant accepted: registry source failed W5 ({err})"));
+}
+
+#[test]
+fn test_t07s4b2_g3d_c1_suffixes() {
+    let literals = [
+        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
+        "f32", "f64",
+    ];
+    g3d_str_set("rule=C1 item=C1_SUFFIXES", C1_SUFFIXES, &literals);
+    let hits = c1_hits("lib.rs", "const N: u8 = 1u8;\n");
+    assert!(
+        hits.iter().all(|hit| !hit.ends_with(" item=unknown")),
+        "plant accepted: 1u8 was refused ({hits:?})"
+    );
+    let unknown = c1_hits("lib.rs", "const N: u8 = 1zzz;\n");
+    assert!(
+        unknown
+            .iter()
+            .any(|hit| hit == "rule=C1 file=lib.rs:1 item=unknown"),
+        "plant accepted: rule=C1 file=lib.rs:1 item=unknown did not fire ({unknown:?})"
+    );
+}
+
+#[test]
+fn test_t07s4b2_g3d_tables() {
+    let literals = ["direct.json", "ssh.json", "tmux.json", "ssh-tmux.json"];
+    g3d_str_set("rule=W3 item=TABLES", TABLES, &literals);
+    allowed_inputs(&repo_root())
+        .unwrap_or_else(|err| panic!("plant accepted: TABLES failed allowed_inputs ({err})"));
+}
+
+#[test]
+fn test_t07s4b2_g3d_dev_deps() {
+    g3d_dep_specs(
+        "rule=W1 item=DEV_DEPS",
+        DEV_DEPS,
+        &[
+            ("proptest", false, &["std"], "^1.12.0"),
+            ("sha2", true, &[], "^0.11.1"),
+            ("tempfile", true, &[], "^3.27.0"),
+        ],
+    );
+    check_w1_dev_deps(&repo_root())
+        .unwrap_or_else(|err| panic!("plant accepted: DEV_DEPS failed check_w1_dev_deps ({err})"));
+}
+
+#[test]
+fn test_t07s4b2_g3d_normal_deps() {
+    g3d_dep_specs(
+        "rule=W1 item=NORMAL_DEPS",
+        NORMAL_DEPS,
+        &[
+            ("serde", false, &["alloc", "derive"], "^1.0.229"),
+            ("serde_json", false, &["alloc"], "^1.0.154"),
+            ("unicode-segmentation", true, &[], "^1.13.3"),
+        ],
+    );
+    check_w1_deps(&repo_root())
+        .unwrap_or_else(|err| panic!("plant accepted: NORMAL_DEPS failed check_w1_deps ({err})"));
+}
+
+fn g3d_host_pin_literals() -> Vec<(&'static str, &'static [&'static str])> {
+    vec![
+        ("itoa", &[]),
+        ("memchr", &["alloc", "default", "std"]),
+        ("proc-macro2", &["default", "proc-macro"]),
+        ("quote", &["default", "proc-macro"]),
+        (
+            "serde",
+            &["alloc", "default", "derive", "serde_derive", "std"],
+        ),
+        ("serde_core", &["alloc", "default", "result", "std"]),
+        ("serde_derive", &["default"]),
+        (
+            "serde_json",
+            &["alloc", "default", "float_roundtrip", "raw_value", "std"],
+        ),
+        (
+            "syn",
+            &[
+                "clone-impls",
+                "default",
+                "derive",
+                "extra-traits",
+                "full",
+                "parsing",
+                "printing",
+                "proc-macro",
+            ],
+        ),
+        ("unicode-ident", &[]),
+        ("unicode-segmentation", &[]),
+        ("zmij", &[]),
+    ]
+}
+
+#[test]
+fn test_t07s4b2_g3d_pin_tables() {
+    // PIN_DEV, PIN_SHIPPED, PIN_DEV_ALL and PIN_SHIPPED_ALL are the same host
+    // triple set. One literal pins all four. `check_w2_product` is the entry
+    // (`pin_map` of each table). PLANT_PIN is a different planted-workspace set
+    // and is not this list.
+    let literals = g3d_host_pin_literals();
+    let want = g3d_pin_rows(&literals);
+    assert_eq!(want, g3d_pin_rows(PIN_DEV), "rule=W2 item=PIN_DEV");
+    assert_eq!(want, g3d_pin_rows(PIN_SHIPPED), "rule=W2 item=PIN_SHIPPED");
+    assert_eq!(want, g3d_pin_rows(PIN_DEV_ALL), "rule=W2 item=PIN_DEV_ALL");
+    assert_eq!(
+        want,
+        g3d_pin_rows(PIN_SHIPPED_ALL),
+        "rule=W2 item=PIN_SHIPPED_ALL"
+    );
+    check_w2_product(false)
+        .unwrap_or_else(|err| panic!("plant accepted: host pins failed W2 ({err})"));
+    check_w2_product(true)
+        .unwrap_or_else(|err| panic!("plant accepted: all-features pins failed W2 ({err})"));
 }

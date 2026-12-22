@@ -1789,19 +1789,16 @@ const R700_HIR_BUILDERS: &[&str] = &[
     "intersect_sequences",
 ];
 
-/// Amendment 13 G2b (R-800). A const-bool generic is a `GenericParam` whose
-/// `kind` is `Const` and whose type is `bool` (`ident: bool#` / `Bool`).
+/// Amendment 14 G3f (R-950, R-951). Closed world: any `GenericParam` whose
+/// `kind` is `Const`, on any owner and any type spelling, with or without a
+/// default, fails unless its owner path is one of `R700_HIR_BUILDERS`.
 /// Brace depth is counted only inside that param, so a reduced excerpt of
-/// verbatim lines and the full hir-tree stream use the same reader. `kind: Fn`
-/// is matched by `starts_with` so `fn_decl_kind: FnDeclFlags` is not a function.
+/// verbatim lines and the full hir-tree stream use the same reader.
 #[derive(Default)]
 struct HirBoolScan {
     path: Option<String>,
-    /// 1 = `kind: Fn`, 2 = impl / impl item. Zero until the owner's first kind line.
-    kind: u8,
     gp: i32,
-    const_depth: i32,
-    /// Bit 1: `kind: Const`. Bit 2: `bool` inside that const.
+    /// Bit 1: `kind: Const` inside the current generic parameter.
     saw: u8,
     hits: Vec<String>,
 }
@@ -1837,10 +1834,8 @@ fn brace_delta(raw: &str) -> i32 {
 impl HirBoolScan {
     fn close_param(&mut self) {
         if (self.saw & 1) != 0
-            && (self.saw & 2) != 0
             && let Some(path) = self.path.as_deref()
             && !path.is_empty()
-            && self.kind != 0
             && !R700_HIR_BUILDERS.contains(&path)
         {
             self.hits
@@ -1849,7 +1844,6 @@ impl HirBoolScan {
                 .push(format!("rule=G4 item={path} const-bool-generic"));
         }
         self.saw = 0;
-        self.const_depth = 0;
         self.gp = 0;
     }
 
@@ -1860,52 +1854,16 @@ impl HirBoolScan {
                 self.close_param();
             }
             self.path = hir_owner_path(trimmed);
-            self.kind = 0;
             self.gp = 0;
-            self.const_depth = 0;
             self.saw = 0;
             return;
-        }
-        if self.path.is_some() && self.kind == 0 && self.gp == 0 {
-            if trimmed.starts_with("kind: Fn {") || trimmed.starts_with("kind: Fn(") {
-                self.kind = 1;
-            } else if trimmed.starts_with("node: ImplItem(")
-                || trimmed.starts_with("kind: Impl(")
-                || trimmed.starts_with("kind: Impl {")
-            {
-                self.kind = 2;
-            }
         }
         let entering = self.gp == 0 && trimmed.starts_with("GenericParam {");
         if self.gp == 0 && !entering {
             return;
         }
-        let in_const = self.const_depth > 0;
-        let mut starting_const =
-            trimmed.starts_with("kind: Const {") || trimmed.starts_with("kind: Const(");
-        if starting_const {
+        if trimmed.starts_with("kind: Const {") || trimmed.starts_with("kind: Const(") {
             self.saw |= 1;
-        }
-        if (in_const || starting_const)
-            && (trimmed.starts_with("ident: bool#") || trimmed == "Bool,")
-        {
-            self.saw |= 2;
-        }
-        if self.const_depth > 0 || starting_const {
-            let mut depth = self.const_depth;
-            let mut seen_start = depth > 0;
-            for ch in raw.chars() {
-                if ch == '{' {
-                    if seen_start || starting_const {
-                        depth += 1;
-                        seen_start = true;
-                        starting_const = false;
-                    }
-                } else if ch == '}' && depth > 0 {
-                    depth -= 1;
-                }
-            }
-            self.const_depth = depth;
         }
         self.gp += brace_delta(raw);
         if self.gp <= 0 {
@@ -7033,7 +6991,7 @@ fn test_t07s4b2_c3_tests_body_is_a_production_edge() {
     assert!(
         edges.iter().any(|edge| {
             edge.1 == "hoh-client"
-                && edge.2.contains("::tests::")
+                && edge.2 == "r651::tests::adopt_cells"
                 && edge.3 == "hoh_width::embedded::build_intersection_adopting"
         }),
         "plant accepted: r651::tests:: body was not a production edge ({edges:?})"
@@ -7054,7 +7012,7 @@ fn test_t07s4b2_c3_w12_tests_body_names_std() {
     let hits = w12_std_hits(&scan);
     assert!(
         hits.iter()
-            .any(|hit| hit.contains("::tests::") && hit.contains("std::env::var_os")),
+            .any(|hit| hit == "W12 std: profile=dev crate=hoh-width body=g5::tests::std_plant path=std::env::var_os"),
         "plant accepted: std path in a ::tests:: width body passed W12 ({hits:?})"
     );
 }
@@ -7159,8 +7117,8 @@ fn test_t07s4b2_c3_production_adopting_caller_fails() {
     );
     assert!(
         hits.iter()
-            .any(|hit| { hit.contains("rule=C3+") && hit.contains("build_intersection_adopting") }),
-        "plant accepted: production entry calling build_intersection_adopting(true) passed C3+ ({hits:?})"
+            .any(|hit| hit == "rule=C3+ item=build_intersection_adopting"),
+        "plant accepted: rule=C3+ item=build_intersection_adopting did not fire ({hits:?})"
     );
     let turbofish = c3_adopting_hits(
         "hoh-width",
@@ -7170,8 +7128,8 @@ fn test_t07s4b2_c3_production_adopting_caller_fails() {
     assert!(
         turbofish
             .iter()
-            .any(|hit| { hit.contains("rule=C3+") && hit.contains("build_intersection::<true>") }),
-        "plant accepted: build_intersection::<true> outside the seam passed C3+ ({turbofish:?})"
+            .any(|hit| hit == "rule=C3+ item=build_intersection::<true>"),
+        "plant accepted: rule=C3+ item=build_intersection::<true> did not fire ({turbofish:?})"
     );
 }
 
@@ -7188,28 +7146,32 @@ fn r700_hits(line: &str, body: &str) -> Result<Vec<String>, String> {
 
 #[test]
 fn test_t07s4b2_r700_gen_nonliteral_const_arg_fails() {
-    // Plant gen dev MIR, body embedded::build_production_intersection. Command: scripts/emit-mir.sh (the scan's MIR command): RUSTC_BOOTSTRAP=<members> cargo rustc -p hoh-width --lib --profile dev --locked -- --cap-lints=allow --emit=mir=<f> -Ztrim-diagnostic-paths=false -Zinline-mir=no -Zno-codegen
+    // Plant gen dev MIR. The line `_0 = embedded::build_intersection::<A>()` is inside
+    // body `embedded::build_with`. This test attributes it to the production entry,
+    // which is not a builder. Command: RUSTC_BOOTSTRAP=<members> cargo rustc --offline --locked -p hoh-width --lib --profile dev --target-dir <own> -- --cap-lints=allow --emit=mir=<f> -Ztrim-diagnostic-paths=false -Zinline-mir=no -Zno-codegen
     let hits = r700_hits(
         "        _0 = embedded::build_intersection::<A>() -> [return: bb1, unwind continue];",
         "embedded::build_production_intersection",
     )
     .expect("lex");
     assert!(
-        hits.iter()
-            .any(|hit| hit.contains("rule=C3+") && hit.contains("non-literal")),
-        "plant accepted: build_intersection::<A> passed C3+ ({hits:?})"
+        hits.iter().any(|hit| {
+            hit == "rule=C3+ item=embedded::build_production_intersection non-literal"
+        }),
+        "plant accepted: rule=C3+ item=embedded::build_production_intersection non-literal did not fire ({hits:?})"
     );
     assert!(
-        hits.iter()
-            .any(|hit| hit.contains("rule=G4") && hit.contains("non-literal")),
-        "plant accepted: build_intersection::<A> passed G4 ({hits:?})"
+        hits.iter().any(|hit| {
+            hit == "rule=G4 item=embedded::build_production_intersection non-literal"
+        }),
+        "plant accepted: rule=G4 item=embedded::build_production_intersection non-literal did not fire ({hits:?})"
     );
 }
 
 #[test]
 fn test_t07s4b2_r700_gen2_const_expr_arg_fails() {
     // Plant gen2 dev MIR, body `embedded::build_with` (not a builder).
-    // Command: scripts/emit-mir.sh (the scan's MIR command): RUSTC_BOOTSTRAP=<members> cargo rustc -p hoh-width --lib --profile dev --locked -- --cap-lints=allow --emit=mir=<f> -Ztrim-diagnostic-paths=false -Zinline-mir=no -Zno-codegen
+    // Command: RUSTC_BOOTSTRAP=<members> cargo rustc -p hoh-width --lib --profile dev --locked -- --cap-lints=allow --emit=mir=<f> -Ztrim-diagnostic-paths=false -Zinline-mir=no -Zno-codegen
     // Quoted from mir-excerpts.txt. rustc prints `<A>`, not `::<{ ADOPTS_LAST_COLUMN_EXCEPTION }>`.
     let hits = r700_hits(
         "        _0 = embedded::build_intersection::<A>() -> [return: bb1, unwind continue];",
@@ -7218,13 +7180,13 @@ fn test_t07s4b2_r700_gen2_const_expr_arg_fails() {
     .expect("lex");
     assert!(
         hits.iter()
-            .any(|hit| hit.contains("rule=C3+") && hit.contains("non-literal")),
-        "plant accepted: const-expr argument passed C3+ ({hits:?})"
+            .any(|hit| hit == "rule=C3+ item=embedded::build_with non-literal"),
+        "plant accepted: rule=C3+ item=embedded::build_with non-literal did not fire ({hits:?})"
     );
     assert!(
         hits.iter()
-            .any(|hit| hit.contains("rule=G4") && hit.contains("non-literal")),
-        "plant accepted: const-expr argument passed G4 ({hits:?})"
+            .any(|hit| hit == "rule=G4 item=embedded::build_with non-literal"),
+        "plant accepted: rule=G4 item=embedded::build_with non-literal did not fire ({hits:?})"
     );
 }
 
@@ -7232,23 +7194,24 @@ fn test_t07s4b2_r700_gen2_const_expr_arg_fails() {
 fn test_t07s4b2_r700_intersection_build_nonliteral_fails() {
     // Plant: unplanted hoh-width dev MIR. The line is inside body
     // `embedded::build_intersection`; this test attributes it to the production
-    // entry, which is not a builder. Command: scripts/emit-mir.sh (the scan's MIR command): RUSTC_BOOTSTRAP=<members> cargo rustc -p hoh-width --lib --profile dev --locked -- --cap-lints=allow --emit=mir=<f> -Ztrim-diagnostic-paths=false -Zinline-mir=no -Zno-codegen
+    // entry, which is not a builder. Command: RUSTC_BOOTSTRAP=<members> cargo rustc -p hoh-width --lib --profile dev --locked -- --cap-lints=allow --emit=mir=<f> -Ztrim-diagnostic-paths=false -Zinline-mir=no -Zno-codegen
     let hits = r700_hits(
         "        _0 = Intersection::build::<ADOPT_LAST_COLUMN>(move _7, copy _8) -> [return: bb7, unwind: bb9];",
         "embedded::build_production_intersection",
     )
     .expect("lex");
     assert!(
-        hits.iter()
-            .any(|hit| hit.contains("rule=C3+") && hit.contains("non-literal")),
-        "plant accepted: Intersection::build::<A> passed C3+ ({hits:?})"
+        hits.iter().any(|hit| {
+            hit == "rule=C3+ item=embedded::build_production_intersection non-literal"
+        }),
+        "plant accepted: rule=C3+ item=embedded::build_production_intersection non-literal did not fire ({hits:?})"
     );
 }
 
 #[test]
 fn test_t07s4b2_r700_literal_false_is_not_a_nonliteral_hit() {
     // Plant: unplanted hoh-width dev MIR, body embedded::build_production_intersection.
-    // Command: scripts/emit-mir.sh (the scan's MIR command): RUSTC_BOOTSTRAP=<members> cargo rustc -p hoh-width --lib --profile dev --locked -- --cap-lints=allow --emit=mir=<f> -Ztrim-diagnostic-paths=false -Zinline-mir=no -Zno-codegen
+    // Command: RUSTC_BOOTSTRAP=<members> cargo rustc -p hoh-width --lib --profile dev --locked -- --cap-lints=allow --emit=mir=<f> -Ztrim-diagnostic-paths=false -Zinline-mir=no -Zno-codegen
     let hits = r700_hits(
         "        _0 = embedded::build_intersection::<false>() -> [return: bb1, unwind continue];",
         "embedded::build_production_intersection",
@@ -7582,7 +7545,7 @@ fn test_t07s4b2_r700_mir_builders_match_literals() {
     assert_eq!(literals.len(), R700_BUILDERS.len());
     assert_eq!(want, pinned, "rule=C3+ item=mir-builders");
     // Real dev MIR line inside `embedded::build_intersection`. A builder body may
-    // forward its const parameter. Command: scripts/emit-mir.sh.
+    // forward its const parameter. Command: RUSTC_BOOTSTRAP=<members> cargo rustc --offline --locked -p hoh-width --lib --profile dev --target-dir <own> -- --cap-lints=allow --emit=mir=<f> -Ztrim-diagnostic-paths=false -Zinline-mir=no -Zno-codegen
     let line = "        _0 = Intersection::build::<ADOPT_LAST_COLUMN>(move _7, copy _8) -> [return: bb7, unwind: bb9];";
     for body in literals {
         let hits = r700_hits(line, body).expect("lex");
@@ -7593,8 +7556,10 @@ fn test_t07s4b2_r700_mir_builders_match_literals() {
     }
     let hits = r700_hits(line, "embedded::build_production_intersection").expect("lex");
     assert!(
-        hits.iter().any(|hit| hit.contains("non-literal")),
-        "plant accepted: non-literal outside the builders passed ({hits:?})"
+        hits.iter().any(|hit| {
+            hit == "rule=C3+ item=embedded::build_production_intersection non-literal"
+        }),
+        "plant accepted: rule=C3+ item=embedded::build_production_intersection non-literal did not fire ({hits:?})"
     );
 }
 
@@ -7634,19 +7599,15 @@ fn test_t07s4b2_r800_cbgn_const_bool_generic_fails() {
     let hits = hir_const_bool_hits(R800_HIR_BUILD_WITH);
     assert!(
         hits.iter().any(|hit| {
-            hit.contains("rule=C3+")
-                && hit.contains("embedded::build_production_intersection::build_with")
-                && hit.contains("const-bool-generic")
+            hit == "rule=C3+ item=embedded::build_production_intersection::build_with const-bool-generic"
         }),
-        "plant accepted: nested build_with const-bool generic passed C3+ ({hits:?})"
+        "plant accepted: rule=C3+ item=embedded::build_production_intersection::build_with const-bool-generic did not fire ({hits:?})"
     );
     assert!(
         hits.iter().any(|hit| {
-            hit.contains("rule=G4")
-                && hit.contains("embedded::build_production_intersection::build_with")
-                && hit.contains("const-bool-generic")
+            hit == "rule=G4 item=embedded::build_production_intersection::build_with const-bool-generic"
         }),
-        "plant accepted: nested build_with const-bool generic passed G4 ({hits:?})"
+        "plant accepted: rule=G4 item=embedded::build_production_intersection::build_with const-bool-generic did not fire ({hits:?})"
     );
 }
 
@@ -7654,15 +7615,20 @@ fn test_t07s4b2_r800_cbgn_const_bool_generic_fails() {
 fn test_t07s4b2_r800_probe_flag_const_bool_generic_fails() {
     let hits = hir_const_bool_hits(R800_HIR_PROBE_FLAG);
     assert!(
-        hits.iter().any(|hit| {
-            hit.contains("rule=C3+")
-                && hit.contains("embedded::probe_flag")
-                && hit.contains("const-bool-generic")
-        }),
-        "plant accepted: probe_flag const-bool generic passed C3+ ({hits:?})"
+        hits.iter()
+            .any(|hit| hit == "rule=C3+ item=embedded::probe_flag const-bool-generic"),
+        "plant accepted: rule=C3+ item=embedded::probe_flag const-bool-generic did not fire ({hits:?})"
     );
     assert!(
-        hits.iter().all(|hit| hit.contains("embedded::probe_flag")),
+        hits.iter()
+            .any(|hit| hit == "rule=G4 item=embedded::probe_flag const-bool-generic"),
+        "plant accepted: rule=G4 item=embedded::probe_flag const-bool-generic did not fire ({hits:?})"
+    );
+    assert!(
+        hits.iter().all(|hit| {
+            hit == "rule=C3+ item=embedded::probe_flag const-bool-generic"
+                || hit == "rule=G4 item=embedded::probe_flag const-bool-generic"
+        }),
         "return-type bool was recorded as its own item ({hits:?})"
     );
 }
@@ -7954,6 +7920,125 @@ const G3F_HIR_FLAG_FN: &str = r###"DefId(0:17 ~ hoh_width[5816]::f) => OwnerNode
                             },
 "###;
 
+/// Concrete `impl S<true>`. Same hir-tree command as `G3F_HIR_STRUCT_DEFAULT`.
+/// `params: []`. The `Const(` here is a const argument, not `kind: Const`.
+const G3F_HIR_IMPL_S: &str = r###"DefId(0:13 ~ hoh_width[5816]::{impl#0}) => OwnerNodes {
+    node: ParentedNode {
+        parent: 4294967040,
+        node: Item(
+            Item {
+                owner_id: DefId(0:13 ~ hoh_width[5816]::{impl#0}),
+                kind: Impl(
+                    Impl {
+                        generics: Generics {
+                            params: [],
+                            predicates: [],
+                            has_where_clause_predicates: false,
+                            where_clause_span: src/lib.rs:17:13: 17:13 (#0),
+                            span: src/lib.rs:17:5: 17:5 (#0),
+                        },
+                        of_trait: None,
+                        self_ty: Ty {
+                            hir_id: HirId(DefId(0:13 ~ hoh_width[5816]::{impl#0}).1),
+                            span: src/lib.rs:17:6: 17:13 (#0),
+                            kind: Path(
+                                Resolved(
+                                    None,
+                                    Path {
+                                        span: src/lib.rs:17:6: 17:13 (#0),
+                                        res: Def(
+                                            Struct,
+                                            DefId(0:9 ~ hoh_width[5816]::S),
+                                        ),
+                                        segments: [
+                                            PathSegment {
+                                                ident: S#0,
+                                                hir_id: HirId(DefId(0:13 ~ hoh_width[5816]::{impl#0}).5),
+                                                res: Def(
+                                                    Struct,
+                                                    DefId(0:9 ~ hoh_width[5816]::S),
+                                                ),
+                                                args: Some(
+                                                    GenericArgs {
+                                                        args: [
+                                                            Const(
+                                                                ConstArg {
+                                                                    hir_id: HirId(DefId(0:13 ~ hoh_width[5816]::{impl#0}).4),
+                                                                    kind: Anon(
+                                                                        AnonConst {
+                                                                            hir_id: HirId(DefId(0:13 ~ hoh_width[5816]::{impl#0}).2),
+                                                                            def_id: DefId(0:14 ~ hoh_width[5816]::{impl#0}::{constant#0}),
+                                                                            body: BodyId {
+                                                                                hir_id: HirId(DefId(0:13 ~ hoh_width[5816]::{impl#0}).3),
+                                                                            },
+                                                                            span: src/lib.rs:17:8: 17:12 (#0),
+                                                                        },
+                                                                    ),
+                                                                    span: src/lib.rs:17:8: 17:12 (#0),
+                                                                },
+                                                            ),
+                                                        ],
+                                                        constraints: [],
+                                                        parenthesized: No,
+                                                        span_ext: src/lib.rs:17:7: 17:13 (#0),
+                                                    },
+                                                ),
+                                                infer_args: false,
+                                                delegation_child_segment: false,
+                                            },
+                                        ],
+                                    },
+                                ),
+                            ),
+                        },
+                        items: [
+                            ImplItemId {
+                                owner_id: DefId(0:15 ~ hoh_width[5816]::{impl#0}::go),
+                            },
+                        ],
+                        constness: NotConst,
+                    },
+                ),
+                span: src/lib.rs:17:1: 21:2 (#0),
+                vis_span: src/lib.rs:17:1: 17:1 (#0),
+                eii: false,
+            },
+        ),
+    },
+    parents: [
+        (0, 4294967040),
+        (1, 0),
+        (2, 4),
+        (3, 2),
+        (4, 1),
+        (5, 1),
+    ],
+    bodies: {
+        3: Body {
+            params: [],
+            value: Expr {
+                hir_id: HirId(DefId(0:13 ~ hoh_width[5816]::{impl#0}).3),
+                kind: Lit(
+                    Spanned {
+                        node: Bool(
+                            true,
+                        ),
+                        span: src/lib.rs:17:8: 17:12 (#0),
+                    },
+                ),
+                span: src/lib.rs:17:8: 17:12 (#0),
+            },
+        },
+    },
+    opt_hash: Some(
+        Fingerprint(
+            12685194761011925739,
+            17162769455114535802,
+        ),
+    ),
+}
+"###;
+
 fn assert_closed_const_generic(hir: &str, item: &str) {
     let hits = hir_const_bool_hits(hir);
     let c3 = format!("rule=C3+ item={item} const-bool-generic");
@@ -7980,8 +8065,15 @@ fn test_t07s4b2_g3f_trait_const_param_fails() {
 
 #[test]
 fn test_t07s4b2_g3f_struct_default_with_concrete_impl_fails() {
-    // The const parameter is on `S`. The concrete `impl S<true>` has `params: []`.
-    assert_closed_const_generic(G3F_HIR_STRUCT_DEFAULT, "S");
+    // The const parameter is on `S`. The concrete `impl S<true>` is in the same
+    // hir-tree and must not itself be named.
+    let hir = format!("{G3F_HIR_STRUCT_DEFAULT}\n{G3F_HIR_IMPL_S}");
+    assert_closed_const_generic(&hir, "S");
+    let hits = hir_const_bool_hits(&hir);
+    assert!(
+        hits.iter().all(|hit| !hit.contains("{impl#")),
+        "concrete impl S<true> was judged as a const generic ({hits:?})"
+    );
 }
 
 #[test]
@@ -7992,7 +8084,8 @@ fn test_t07s4b2_g3f_flag_alias_const_param_fails() {
 #[test]
 fn test_t07s4b2_r801_twoarg_second_const_arg_fails() {
     // Plant twoarg dev MIR, body embedded::build_production_intersection.
-    // Command: scripts/emit-mir.sh. `::<false, true>` is the monomorphized
+    // Command: RUSTC_BOOTSTRAP=<members> cargo rustc --offline --locked -p hoh-width --lib --profile dev --target-dir <own> -- --cap-lints=allow --emit=mir=<f> -Ztrim-diagnostic-paths=false -Zinline-mir=no -Zno-codegen
+    // `::<false, true>` is the monomorphized
     // `build_intersection::<ADOPTS_LAST_COLUMN_EXCEPTION, true>`.
     let hits = r700_hits(
         "        _0 = embedded::build_intersection::<false, true>() -> [return: bb1, unwind continue];",
@@ -8000,42 +8093,38 @@ fn test_t07s4b2_r801_twoarg_second_const_arg_fails() {
     )
     .expect("lex");
     assert!(
-        hits.iter()
-            .any(|hit| hit.contains("rule=C3+") && hit.contains("extra-argument")),
-        "plant accepted: build_intersection::<false, true> passed C3+ ({hits:?})"
+        hits.iter().any(|hit| hit == "rule=C3+ item=extra-argument"),
+        "plant accepted: rule=C3+ item=extra-argument did not fire ({hits:?})"
     );
     assert!(
-        hits.iter()
-            .any(|hit| hit.contains("rule=G4") && hit.contains("extra-argument")),
-        "plant accepted: build_intersection::<false, true> passed G4 ({hits:?})"
+        hits.iter().any(|hit| hit == "rule=G4 item=extra-argument"),
+        "plant accepted: rule=G4 item=extra-argument did not fire ({hits:?})"
     );
 }
 
 #[test]
 fn test_t07s4b2_r801_twoargb_second_const_arg_fails() {
     // Plant twoargb dev MIR. The call is inside builder body embedded::build_intersection.
-    // Command: scripts/emit-mir.sh.
+    // Command: RUSTC_BOOTSTRAP=<members> cargo rustc --offline --locked -p hoh-width --lib --profile dev --target-dir <own> -- --cap-lints=allow --emit=mir=<f> -Ztrim-diagnostic-paths=false -Zinline-mir=no -Zno-codegen
     let hits = r700_hits(
         "        _0 = Intersection::build::<ADOPT_LAST_COLUMN, true>(move _7, copy _8) -> [return: bb7, unwind: bb9];",
         "embedded::build_intersection",
     )
     .expect("lex");
     assert!(
-        hits.iter()
-            .any(|hit| hit.contains("rule=C3+") && hit.contains("extra-argument")),
-        "plant accepted: Intersection::build::<ADOPT_LAST_COLUMN, true> passed C3+ ({hits:?})"
+        hits.iter().any(|hit| hit == "rule=C3+ item=extra-argument"),
+        "plant accepted: rule=C3+ item=extra-argument did not fire ({hits:?})"
     );
     assert!(
-        hits.iter()
-            .any(|hit| hit.contains("rule=G4") && hit.contains("extra-argument")),
-        "plant accepted: Intersection::build::<ADOPT_LAST_COLUMN, true> passed G4 ({hits:?})"
+        hits.iter().any(|hit| hit == "rule=G4 item=extra-argument"),
+        "plant accepted: rule=G4 item=extra-argument did not fire ({hits:?})"
     );
 }
 
 #[test]
 fn test_t07s4b2_r802_p20_intersect_ranges_true_fails() {
     // Plant probe p20 dev MIR, body embedded::probe_p20_ranges_literal.
-    // Command: scripts/emit-mir.sh.
+    // Command: RUSTC_BOOTSTRAP=<members> cargo rustc --offline --locked -p hoh-width --lib --profile dev --target-dir <own> -- --cap-lints=allow --emit=mir=<f> -Ztrim-diagnostic-paths=false -Zinline-mir=no -Zno-codegen
     let hits = r700_hits(
         "        _18 = intersect_ranges::<true>(copy _19) -> [return: bb15, unwind: bb28];",
         "embedded::probe_p20_ranges_literal",
@@ -8043,13 +8132,13 @@ fn test_t07s4b2_r802_p20_intersect_ranges_true_fails() {
     .expect("lex");
     assert!(
         hits.iter()
-            .any(|hit| { hit.contains("rule=C3+") && hit.contains("intersect_ranges::<true>") }),
-        "plant accepted: intersect_ranges::<true> passed C3+ ({hits:?})"
+            .any(|hit| hit == "rule=C3+ item=intersect_ranges::<true>"),
+        "plant accepted: rule=C3+ item=intersect_ranges::<true> did not fire ({hits:?})"
     );
     assert!(
         hits.iter()
-            .any(|hit| hit.contains("rule=G4") && hit.contains("::<true>")),
-        "plant accepted: intersect_ranges::<true> passed G4 ({hits:?})"
+            .any(|hit| hit == "rule=G4 item=intersect_ranges::<true>"),
+        "plant accepted: rule=G4 item=intersect_ranges::<true> did not fire ({hits:?})"
     );
 }
 
@@ -8117,8 +8206,8 @@ fn assert_d1_plant(label: &str, deps: &str, src: &str, item: &str) {
     match d1_scan(deps, src) {
         Ok(_) => panic!("plant accepted: rule=D1 item={item} ({label})"),
         Err(err) => assert!(
-            err.contains("rule=D1") && err.contains(item),
-            "plant accepted: rule=D1 item={item} ({label}) got {err}"
+            err.contains(&format!("rule=D1 item={item}:")),
+            "plant accepted: rule=D1 item={item}: ({label}) got {err}"
         ),
     }
 }
@@ -8186,8 +8275,10 @@ fn test_t07s4b2_d1e_cargo_rename_fails() {
     match workspace(dir.path(), &tc, false) {
         Ok(_) => panic!("plant accepted: rule=D1 item=rename package=hoh-client alias=hw"),
         Err(err) => assert!(
-            err.contains("rule=D1") && err.contains("item=rename") && err.contains("hw"),
-            "plant accepted: rule=D1 item=rename package=hoh-client alias=hw got {err}"
+            err.contains(
+                "rule=D1 item=rename alias=hw: a dependency on package hoh-width must keep its Cargo name"
+            ),
+            "plant accepted: rule=D1 item=rename alias=hw got {err}"
         ),
     }
 }
@@ -8200,10 +8291,10 @@ fn test_t07s4b2_d2_adopting_fast_is_not_the_seam() {
         body,
         &["build_intersection", "::", "<", "true"],
     );
+    let want = format!("rule=D2 item={body}");
     assert!(
-        hits.iter()
-            .any(|hit| hit.contains("rule=D2") && hit.contains(body)),
-        "plant accepted: rule=D2 item={body} ({hits:?})"
+        hits.iter().any(|hit| hit == &want),
+        "plant accepted: {want} ({hits:?})"
     );
 }
 
@@ -8227,10 +8318,10 @@ fn test_t07s4b2_d2_promoted_constants_of_the_seam_are_exempt() {
         "embedded::build_production_intersection::{constant#0}",
     ] {
         let hits = c3_adopting_hits("hoh-width", body, &["build_intersection_adopting"]);
+        let want = format!("rule=D2 item={body}");
         assert!(
-            hits.iter()
-                .any(|hit| hit.contains("rule=D2") && hit.contains(body)),
-            "plant accepted: {body} was exempt ({hits:?})"
+            hits.iter().any(|hit| hit == &want),
+            "plant accepted: {want} ({hits:?})"
         );
     }
     for body in [
@@ -8238,10 +8329,10 @@ fn test_t07s4b2_d2_promoted_constants_of_the_seam_are_exempt() {
         "embedded::build_intersection_adopting::{constant#2}",
     ] {
         let hits = c3_adopting_hits("hoh-width", body, &["build_intersection_adopting"]);
+        let want = format!("rule=D2 item={body}");
         assert!(
-            hits.iter()
-                .any(|hit| hit.contains("rule=D2") && hit.contains(body)),
-            "plant accepted: rule=D2 item={body} ({hits:?})"
+            hits.iter().any(|hit| hit == &want),
+            "plant accepted: {want} ({hits:?})"
         );
     }
 }
