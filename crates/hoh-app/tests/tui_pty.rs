@@ -9063,6 +9063,14 @@ fn workspace_top_chrome(rows: &[String]) -> usize {
     n
 }
 
+#[cfg(debug_assertions)]
+fn workspace_body(screen: &str) -> Vec<String> {
+    let lines: Vec<_> = screen.lines().map(str::to_owned).collect();
+    let top = workspace_top_chrome(&lines);
+    let end = lines.len().saturating_sub(workspace_bottom_chrome(&lines));
+    lines[top..end.max(top)].to_vec()
+}
+
 /// AC-010-01 clauses on a real host with a scripted Commander whose decisions go through the real
 /// output path (CR-051 decision 4): record_assumption (basis, effects unknown with its note),
 /// transition_run without a reason (basis unknown, effect Run from→to), create_tasks with a basis
@@ -9329,14 +9337,13 @@ fn s5_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_host() -> 
             if expected.iter().all(|line| seen.contains(&s5_flat(line))) {
                 break;
             }
-            let (next, changed) = pty::scroll_step_checked(
+            let (next, changed) = pty::workspace_page_up(
                 &mut pty,
                 rows,
                 cols,
-                b"\x1b[5~",
                 &page,
                 Duration::from_secs(5),
-                &|| Ok(()),
+                workspace_body,
             )?;
             page = next;
             seen.push(' ');
@@ -10190,12 +10197,7 @@ fn t010_workspace_from_real_producers() -> R {
                 cols,
                 &screen,
                 Duration::from_secs(5),
-                |s| {
-                    let lines: Vec<_> = s.lines().map(str::to_owned).collect();
-                    let top = workspace_top_chrome(&lines);
-                    let end = lines.len().saturating_sub(workspace_bottom_chrome(&lines));
-                    lines[top..end.max(top)].to_vec()
-                },
+                workspace_body,
             )?;
             pages += 1;
             screen = next;
