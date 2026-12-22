@@ -7,10 +7,10 @@ A command given after `--` is accepted only if it equals the planned argv, so
 evidence cannot silently claim a different mode or command than was reviewed.
 """
 from __future__ import annotations
-import argparse,json,os,sys,uuid
+import argparse,json,os,sys,time,uuid
 from pathlib import Path
 from jsonschema import Draft202012Validator
-from common import ROOT,Terminated,atomic_json,execute,install_interrupt_handlers,load_json,ref_for,restore_handlers,running_as_root,safe_path,utcnow
+from common import ROOT,GroupNotProved,Terminated,atomic_json,execute,install_interrupt_handlers,load_json,ref_for,restore_handlers,running_as_root,safe_path,utcnow
 # Longer than agent_task's own 2 s child grace, so a nested bridge can stop its agent and write its record first.
 CHILD_GRACE=15.0
 from candidate import verify
@@ -23,6 +23,18 @@ def load_plan(root:Path,candidate:dict)->dict:
     errors=list(Draft202012Validator(load_json(PLAN_SCHEMA)).iter_errors(plan))
     if errors:raise ValueError('invalid check plan: '+errors[0].message)
     return plan
+
+def exc_notes(exc:BaseException)->list[str]:
+    """The notes execute attached to its exception: an unproved group, signals recorded during the cleanup (CR-069)."""
+    return [str(n) for n in getattr(exc,'__notes__',())]
+
+def append_notes(path:Path,notes:list[str])->None:
+    """CR-070: what execute's exception says about the cleanup goes into the check's stderr.log, which the record
+    references, on lines of its own after whatever was written there."""
+    with path.open('a+b') as f:
+        f.seek(0,os.SEEK_END);size=f.tell();tail=b''
+        if size:f.seek(size-1);tail=f.read(1)
+        f.write((b'\n' if tail not in (b'',b'\n') else b'')+''.join(n+'\n' for n in notes).encode('utf-8','backslashreplace'))
 
 def boot_id()->str:
     try:return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
@@ -59,14 +71,22 @@ def run(argv=None):
     record_id=str(uuid.uuid4());artifact_dir=out/'artifacts';artifact_dir.mkdir(parents=True)
     env=os.environ|{'HOH_EVIDENCE_DIR':str(artifact_dir),'HOH_CHECK_ID':a.check_id,'HOH_CANDIDATE_ID':candidate['candidate_id'],'HOH_SPEC_SHA256':candidate['spec_sha256'],
          'HOH_CANDIDATE_FILE':str(candidate_file),'HOH_CHECK_RECORD_ID':record_id}
-    started=utcnow();command_started=False;interrupted=False
+    started=utcnow();command_started=False;interrupted=False;notes=[]
     def spawned():
         nonlocal command_started
         command_started=True
+    begun=time.monotonic()
     try:rc,timed,duration=execute(entry['argv'],cwd,out/'stdout.log',out/'stderr.log',timeout,env=env,grace=CHILD_GRACE,on_spawn=spawned)
     except OSError as exc:
-        (out/'stdout.log').write_bytes(b'');(out/'stderr.log').write_text(str(exc));rc,timed,duration=127,False,0
-    except (KeyboardInterrupt,Terminated):rc,timed,duration=130 if command_started else 127,False,0;interrupted=True
+        (out/'stdout.log').write_bytes(b'');(out/'stderr.log').write_text(str(exc));rc,timed,duration=127,False,0;notes=exc_notes(exc)
+    except (KeyboardInterrupt,Terminated) as exc:rc,timed,duration=130 if command_started else 127,False,0;interrupted=True;notes=exc_notes(exc)
+    except GroupNotProved as exc:
+        # CR-070: the cleanup could not prove the command's group empty; still a record, never a PASS. execute raises
+        # one itself only from its timeout cleanup, at or after the deadline: 124, timed out. Any other is an execution
+        # that failed after the spawn, recorded as an OSError there is (127, started).
+        duration=time.monotonic()-begun;timed=command_started and duration>=timeout;rc=124 if timed else 127
+        notes=[f'GroupNotProved: {exc}',*exc_notes(exc)]
+    if notes:append_notes(out/'stderr.log',notes)
     for name in ('stdout.log','stderr.log'):
         if not (out/name).exists():(out/name).write_bytes(b'')
     finished=utcnow();unchanged=True
