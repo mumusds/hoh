@@ -3,6 +3,7 @@ is routed by the host's router (fn routes in crates/hoh-app/src/host/http.rs) or
 every /v1 route the router declares is in contracts/openapi.json. A source guard on the router's `.route("...", ...)`
 literals: nothing is built or run, and a router this reader cannot read fails the guard instead of passing it."""
 import json,re,unittest
+from unittest import mock
 from helpers import ROOT
 
 ROUTER=ROOT/'crates/hoh-app/src/host/http.rs'
@@ -149,5 +150,113 @@ class OpenApiRoutes(unittest.TestCase):
             with self.subTest(case=case),self.assertRaises(ValueError):
                 router_routes('fn routes() -> Router {\n    Router::new()\n'+line+'}\n')
         with self.assertRaises(ValueError):router_routes('fn other() {}\n')
+
+    # PK10-R-150: every form the review found fails the guard (or, a commented-out route, is no route).
+    # The reviewer's mutants M-B7a and M-B7b (pk10-review-agy-evidence/run_mutants.py) are applied to this fn routes.
+    ROUTES=('fn routes(shared: Arc<Shared>, via: Via) -> Router {\n    Router::new()\n'
+            '        .route("/v1/runs/{run_id}", get(get_run))\n'
+            '        .route("/v1/runs/{run_id}/team", get(list_team))\n'
+            '        .fallback(no_route)\n        .method_not_allowed_fallback(no_route)\n}\n')
+    TEAM='.route("/v1/runs/{run_id}/team", get(list_team))'
+
+    def assertRefused(self,source,message):
+        with self.assertRaises(ValueError) as refused:router_routes(source)
+        self.assertEqual(str(refused.exception),message)
+
+    def test_m_b7a_a_cfg_gated_route_is_refused(self):
+        mutant=self.ROUTES.replace(self.TEAM,'#[cfg(feature = "never")]\n        '+self.TEAM,1)
+        self.assertNotEqual(mutant,self.ROUTES)
+        self.assertRefused(mutant,'fn routes has a #[cfg attribute: a conditional route this guard does not read')
+
+    def test_m_b7b_a_route_in_a_nested_block_comment_is_no_route(self):
+        mutant=self.ROUTES.replace(self.TEAM,'/* outer /* inner */ '+self.TEAM+' */',1)
+        self.assertNotEqual(mutant,self.ROUTES)
+        self.assertEqual(router_routes(mutant),{('get','/v1/runs/{}'):'/v1/runs/{run_id}'},
+                         'Rust nests block comments: the team route is still inside the outer one')
+        self.assertEqual(router_routes(self.ROUTES),{('get','/v1/runs/{}'):'/v1/runs/{run_id}',
+                                                     ('get','/v1/runs/{}/team'):'/v1/runs/{run_id}/team'})
+
+    def test_r150_a_an_unterminated_nested_block_comment_is_refused(self):
+        self.assertRefused('fn routes() -> Router {\n    Router::new()\n        /* outer /* inner */\n'
+                           '        .route("/v1/a", get(h))\n}\n','unterminated block comment')
+
+    def test_r150_b_a_second_fn_routes_is_refused(self):
+        seconds={'in a module':'mod v2 {\n    pub fn routes() -> Router {\n        Router::new().route("/v1/v2", get(h))\n    }\n}\n',
+                 'at the top level':'fn routes() -> Router {\n    Router::new().route("/v1/v2", get(h))\n}\n'}
+        for case,second in seconds.items():
+            with self.subTest(case=case):
+                self.assertRefused(self.ROUTES+second,'2 fn routes found: this guard reads exactly one')
+
+    def test_r150_b_a_route_call_outside_fn_routes_is_refused(self):
+        for name in ('route','nest','nest_service','merge','route_service','fallback_service'):
+            for case,source in {'after':self.ROUTES+'fn serve(r: Router) -> Router {\n    r.'+name+'(x)\n}\n',
+                                'before':'fn helper(r: Router) -> Router {\n    r.'+name+'(x)\n}\n'+self.ROUTES}.items():
+                with self.subTest(call=name,case=case):
+                    self.assertRefused(source,f'a .{name}( call outside fn routes: this guard reads routes in fn routes only')
+
+    def test_r150_b_fn_routes_ends_at_its_own_closing_brace(self):
+        self.assertRefused('fn routes() -> Router { Router::new().route("/v1/a", get(h)) }\n'
+                           'fn other() -> Router {\n    Router::new().route("/v1/b", get(h))\n}\n',
+                           'a .route( call outside fn routes: this guard reads routes in fn routes only')
+
+    def test_r150_c_a_cfg_attribute_in_fn_routes_is_refused(self):
+        for attribute in ('#[cfg(debug_assertions)]','#[cfg_attr(test, cfg(any()))]'):
+            with self.subTest(attribute=attribute):
+                self.assertRefused('fn routes() -> Router {\n    let r = Router::new().route("/v1/a", get(h));\n'
+                                   f'    {attribute}\n    let r = r.route("/v1/debug", get(h));\n    r\n}}\n',
+                                   'fn routes has a #[cfg attribute: a conditional route this guard does not read')
+
+    def test_r150_c_a_cfg_macro_in_fn_routes_is_refused(self):
+        self.assertRefused('fn routes() -> Router {\n    let r = Router::new().route("/v1/a", get(h));\n'
+                           '    if cfg!(debug_assertions) { r.route("/v1/debug", get(h)) } else { r }\n}\n',
+                           'fn routes calls cfg!(: a conditional route this guard does not read')
+
+    def test_r150_c_an_if_expression_in_fn_routes_is_refused(self):
+        self.assertRefused('fn routes(debug: bool) -> Router {\n    let r = Router::new().route("/v1/a", get(h));\n'
+                           '    if debug { r.route("/v1/debug", get(h)) } else { r }\n}\n',
+                           'fn routes has an if expression: a conditional route this guard does not read')
+
+    def test_r150_c_a_match_expression_in_fn_routes_is_refused(self):
+        self.assertRefused('fn routes(via: Via) -> Router {\n    let r = Router::new().route("/v1/a", get(h));\n'
+                           '    match via {\n        Via::Tcp => r.route("/v1/tcp", get(h)),\n        Via::Unix => r,\n    }\n}\n',
+                           'fn routes has a match expression: a conditional route this guard does not read')
+
+    def test_r150_c_a_fallback_service_in_fn_routes_is_refused(self):
+        self.assertRefused(self.ROUTES.replace('.fallback(no_route)','.fallback_service(ServeDir::new("web"))',1),
+                           'fn routes calls .fallback_service(, whose routes this guard does not read')
+
+    # PK10-R-151: a quote inside a char, byte or raw string literal delimits no string.
+    def test_r151_char_and_byte_literals_delimit_no_string(self):
+        for literal in ("'\"'","b'\"'","'\\''","'\\\\'"):
+            with self.subTest(literal=literal):
+                source=(f'const C: char = {literal};\nfn routes() -> Router {{\n    Router::new()\n'
+                        '        // .route("/v1/commented", get(h))\n'
+                        f'        .route("/v1/a", get(h).layer(limit(\'(\', b\')\', {literal})))\n}}\n')
+                self.assertEqual(router_routes(source),{('get','/v1/a'):'/v1/a'})
+
+    def test_r151_raw_strings_end_at_their_own_quote_and_hashes(self):
+        for literal in ('r"a\\"','r#"one " .route("/v1/fake", get(h))"#','br##"x "# /* "##'):
+            with self.subTest(literal=literal):
+                source=(f'const R: &str = {literal};\nfn routes() -> Router {{\n    Router::new()\n'
+                        '        // .route("/v1/commented", get(h))\n        .route("/v1/a", get(h))\n}\n')
+                self.assertEqual(router_routes(source),{('get','/v1/a'):'/v1/a'})
+
+    def test_r151_closing_skips_char_byte_and_raw_string_literals(self):
+        text='f(\')\', b\'(\', r"\\", r#")"#, \'"\', x: &\'a T) + g(")")'
+        self.assertEqual(closing(text,1),text.index(') + g'))
+
+    def test_r151_an_unterminated_literal_is_refused(self):
+        tail={'raw string':('const R: &str = r##"abc"#;\n','unterminated raw string literal'),
+              'string':('const S: &str = "abc;\n','unterminated string literal'),
+              'char':("const C: char = '\\u{22;\n",'unterminated character literal')}
+        for case,(source,message) in tail.items():
+            with self.subTest(case=case):self.assertRefused(self.ROUTES+source,message)
+
+    # PK10-R-152: both tests look a deferral up by (method, template(path)).
+    def test_r152_a_deferral_is_found_whatever_its_parameter_names(self):
+        with mock.patch.dict(DEFERRED,{('get','/v1/runs/{id}/x'):'an owner'},clear=True):
+            self.declared,self.routed={('get','/v1/runs/{}/x'):'/v1/runs/{run_id}/x'},{}
+            self.test_every_openapi_operation_is_routed_or_deferred()
+            self.test_every_deferral_is_declared_and_unrouted()
 
 if __name__=='__main__':unittest.main()
