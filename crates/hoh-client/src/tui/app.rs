@@ -8354,3 +8354,6 @@ mod click_tests;
 
 #[cfg(test)]
 mod blocks_tests;
+
+#[cfg(test)]
+mod canvas_tests;
