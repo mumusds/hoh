@@ -7660,6 +7660,71 @@ fn test_t07s4b2_r1010_extra_const_param_on_builder_fails() {
     );
 }
 
+/// Amendment 16 R-1053. Tiny hoh-width plant:
+/// `pub mod embedded { pub fn build_intersection<const ADOPT_LAST_COLUMN: u8>() {} }`
+/// Command: RUSTC_BOOTSTRAP=hoh_width cargo rustc --quiet --offline --locked
+/// --manifest-path <plant>/Cargo.toml -p hoh-width --lib --profile dev --target-dir <own>
+/// -- --cap-lints=allow -Zunpretty=hir-tree --emit=mir=<unused>
+/// Verbatim owner line and GenericParam block. Only the type disqualifies this parameter.
+const R1053_HIR_NON_BOOL: &str = r#"DefId(0:4 ~ hoh_width[5816]::embedded::build_intersection) => OwnerNodes {
+                            GenericParam {
+                                hir_id: HirId(DefId(0:4 ~ hoh_width[5816]::embedded::build_intersection).5),
+                                def_id: DefId(0:5 ~ hoh_width[5816]::embedded::build_intersection::ADOPT_LAST_COLUMN),
+                                name: Plain(
+                                    ADOPT_LAST_COLUMN#0,
+                                ),
+                                span: src/lib.rs:1:46: 1:73 (#0),
+                                pure_wrt_drop: false,
+                                kind: Const {
+                                    ty: Ty {
+                                        hir_id: HirId(DefId(0:4 ~ hoh_width[5816]::embedded::build_intersection).3),
+                                        span: src/lib.rs:1:71: 1:73 (#0),
+                                        kind: Path(
+                                            Resolved(
+                                                None,
+                                                Path {
+                                                    span: src/lib.rs:1:71: 1:73 (#0),
+                                                    res: PrimTy(
+                                                        Uint(
+                                                            u8,
+                                                        ),
+                                                    ),
+                                                    segments: [
+                                                        PathSegment {
+                                                            ident: u8#0,
+                                                            hir_id: HirId(DefId(0:4 ~ hoh_width[5816]::embedded::build_intersection).4),
+                                                            res: PrimTy(
+                                                                Uint(
+                                                                    u8,
+                                                                ),
+                                                            ),
+                                                            args: None,
+                                                            infer_args: false,
+                                                            delegation_child_segment: false,
+                                                        },
+                                                    ],
+                                                },
+                                            ),
+                                        ),
+                                    },
+                                    default: None,
+                                },
+                                colon_span: None,
+                                source: Generics,
+                            },
+"#;
+
+#[test]
+fn test_t07s4b2_r1053_non_bool_adopt_last_column_on_builder_fails() {
+    assert_eq!(
+        hir_const_bool_hits(R1053_HIR_NON_BOOL),
+        [
+            "rule=C3+ item=embedded::build_intersection const-generic",
+            "rule=G4 item=embedded::build_intersection const-generic",
+        ]
+    );
+}
+
 #[test]
 fn test_t07s4b2_r800_cbgn_const_bool_generic_fails() {
     let hits = hir_const_bool_hits(R800_HIR_BUILD_WITH);

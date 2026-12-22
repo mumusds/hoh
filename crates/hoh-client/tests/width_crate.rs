@@ -46,7 +46,7 @@ const BULLET_W3_ENV: &str = "W3 env";
 
 /// Plant value of `UNBOUNDED_PROBE`. The dep-info command sets the variable so rustc
 /// prints `# env-dep:UNBOUNDED_PROBE=<this>`. Failure text names the variable only.
-const W3_ENV_PROBE_VALUE: &str = "plant-env-literal";
+const W3_ENV_PROBE_VALUE: &str = "plant-env=literal";
 
 fn dep_info_names_valued_probe(text: &str) -> bool {
     text.lines().any(|line| {
@@ -5261,19 +5261,11 @@ fn test_015_w3_release_only_include_is_in_release_dep_info() -> Result<(), Strin
         .files
         .err()
         .ok_or_else(|| "plant accepted: release dep-info matched the allow-list".to_owned())?;
-    // R-1007. compute_w3 canonicalizes the dep-info path. The expected line is
-    // that canonical path of the file this plant wrote under scratch.path.
+    // G5b: only the release job may report the file. Comparing the entire
+    // verdict also catches extra lib or dev lines with noncanonical paths.
     let bin = scratch.path.join("crates/hoh-width/src/release-only.bin");
     let canon = bin.canonicalize().map_err(|err| err.to_string())?;
-    let expected = format!("release: {BULLET_W3_FILES}: {}", canon.display());
-    if !err.lines().any(|line| line == expected) {
-        return Err(format!("plant accepted: exact release line missing\n{err}"));
-    }
-    let lib_line = format!("lib: {BULLET_W3_FILES}: {}", canon.display());
-    let dev_line = format!("dev: {BULLET_W3_FILES}: {}", canon.display());
-    if err.lines().any(|line| line == lib_line || line == dev_line) {
-        return Err("plant accepted: release-only file was in a non-release dep-info".into());
-    }
+    assert_eq!(err, format!("release: W3 files: {}", canon.display()));
     Ok(())
 }
 
@@ -7178,6 +7170,9 @@ const E1_GEN2: &str = "const ADOPTS_LAST_COLUMN_EXCEPTION: bool = false;\nfn bui
 fn e1_must_differ(plant: &str, src: &str) {
     match e1_expansion_difference(plant, src) {
         Err(err) if e1_names_first_difference(&err, plant) => eprintln!("{err}"),
+        Err(_) if e1_expected_difference(plant).is_none() => {
+            panic!("unregistered E1 plant: {plant} has no expected difference")
+        }
         other => panic!("plant accepted: {plant} passed E1 ({other:?})"),
     }
 }
@@ -7278,10 +7273,7 @@ fn test_t07s4b2_g3a_no_difference_must_not_satisfy_e1_must_differ() {
         .map(String::as_str)
         .or_else(|| payload.downcast_ref::<&str>().copied())
         .unwrap_or("");
-    assert!(
-        text.contains("plant accepted: nodiff-helper passed E1"),
-        "unexpected panic ({text})"
-    );
+    assert_eq!(text, "plant accepted: nodiff-helper passed E1 (Ok(()))");
 }
 
 #[test]
