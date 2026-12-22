@@ -1,11 +1,11 @@
 {
   "schema_version": "1.1",
   "baseline_id": "HOH-BASELINE-1.1",
-  "revision": 48,
+  "revision": 49,
   "change_policy": "Formal CR + new baseline; never lower required gates to pass",
   "previous": {
     "baseline_id": "HOH-BASELINE-1.1",
-    "lock_sha256": "61df73eb02cd6013cb36aa2c85947e3c62d72d2f7d91d864fa7aa66758bc6a97"
+    "lock_sha256": "3d17df8b599661d9d89cfba0a8bb4c406c59f86a533098e48b5ea00a48c8e579"
   },
   "change_requests": [
     {
@@ -242,6 +242,11 @@
       "id": "CR-069",
       "path": "docs/cr/CR-069-check-group-termination-proof.md",
       "sha256": "a4abf53f5231e7c889e158be189ef500cf3cb54477c5a4a44332e0a467bf1458"
+    },
+    {
+      "id": "CR-068",
+      "path": "docs/cr/CR-068-hoh-width-crate.md",
+      "sha256": "d5a08e6cebe701aaf6cff12a10829afbd607ffea45ae4b7e2510fec174909db0"
     }
   ],
   "files": {
