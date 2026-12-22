@@ -936,9 +936,21 @@ pub(super) fn ended(
     Ok(Some(event))
 }
 
-/// The running attempt `a` the public-stream drain tests store into (debug builds only; C5SSE-LEAD-01). The rows
-/// above it (project, spec, run, leased task) are fixture rows; the attempt itself is created and moved to RUNNING
-/// by the product's attempt jobs, through the dispatch admission like every attempt.
+/// The two starting points for the public-stream fixtures (C5SSE-LEAD-01).
+#[cfg(debug_assertions)]
+#[derive(Debug)]
+pub enum DebugPublicAttempt<'a> {
+    Running(&'a std::path::Path),
+    PendingDispatch(&'a std::path::Path),
+}
+
+#[cfg(debug_assertions)]
+impl<'a, P: AsRef<std::path::Path> + ?Sized> From<&'a P> for DebugPublicAttempt<'a> {
+    fn from(db: &'a P) -> Self {
+        Self::Running(db.as_ref())
+    }
+}
+
 #[cfg(debug_assertions)]
 impl super::Store {
     /// Number of facts retained for the attempt's end, for real-store drain handover tests (R-151).
@@ -946,8 +958,27 @@ impl super::Store {
         self.writer.unwritten_count(attempt)
     }
 
-    async fn prepare_public_attempt(&self, db: &std::path::Path) -> Result<(), PersistError> {
-        {
+    /// Leave `a` at PREPARED with a pending dispatch for the scripted host runner.
+    pub async fn debug_dispatch_public_attempt(
+        &self,
+        db: &std::path::Path,
+    ) -> Result<(), PersistError> {
+        self.debug_seed_public_attempt(DebugPublicAttempt::PendingDispatch(db))
+            .await
+    }
+
+    /// A path alone seeds a RUNNING attempt for the drain tests. Both fixtures use the
+    /// product's attempt jobs and share the one debug connection listed by G6.
+    pub async fn debug_seed_public_attempt<'a>(
+        &self,
+        fixture: impl Into<DebugPublicAttempt<'a>>,
+    ) -> Result<(), PersistError> {
+        use crate::lifecycle::AttemptState;
+        let (db, pending_dispatch) = match fixture.into() {
+            DebugPublicAttempt::Running(db) => (db, false),
+            DebugPublicAttempt::PendingDispatch(db) => (db, true),
+        };
+        let dispatch = {
             let conn = Connection::open(db).map_err(sqlite_error)?;
             conn.busy_timeout(std::time::Duration::from_secs(5))
                 .map_err(sqlite_error)?;
@@ -958,7 +989,8 @@ impl super::Store {
                  INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq) VALUES('t','r','s','LEASED','developer',1);",
             )
             .map_err(sqlite_error)?;
-        }
+            pending_dispatch.then_some(conn)
+        };
         self.create_attempt(super::NewAttempt {
             attempt_id: "a".into(),
             task_id: "t".into(),
@@ -968,29 +1000,16 @@ impl super::Store {
             config_revision: 1,
             agent: None,
         })
-        .await
-    }
-
-    /// The same fixture at PREPARED, with a pending dispatch for the scripted host runner.
-    pub async fn debug_dispatch_public_attempt(
-        &self,
-        db: &std::path::Path,
-    ) -> Result<(), PersistError> {
-        self.prepare_public_attempt(db).await?;
-        Connection::open(db).map_err(sqlite_error)?.execute(
-            "INSERT INTO outbox(message_id,event_seq,run_id,recipient_role,payload_json,state) \
-             SELECT 'dispatch',seq,'r','developer','{}','PENDING' FROM events WHERE event_id='a/PREPARED'",
-            [],
-        ).map_err(sqlite_error)?;
-        Ok(())
-    }
-
-    pub async fn debug_seed_public_attempt(
-        &self,
-        db: &std::path::Path,
-    ) -> Result<(), PersistError> {
-        use crate::lifecycle::AttemptState;
-        self.prepare_public_attempt(db).await?;
+        .await?;
+        if let Some(conn) = dispatch {
+            conn.execute(
+                "INSERT INTO outbox(message_id,event_seq,run_id,recipient_role,payload_json,state) \
+                 SELECT 'dispatch',seq,'r','developer','{}','PENDING' FROM events WHERE event_id='a/PREPARED'",
+                [],
+            )
+            .map_err(sqlite_error)?;
+            return Ok(());
+        }
         for (from, to, facts) in [
             (
                 AttemptState::Prepared,

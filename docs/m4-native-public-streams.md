@@ -102,6 +102,8 @@ attempt、run、task、role、role_epoch、session、config_revision、spec 与 
 所以 gap 可能比后续正文晚一些出现；仍写不进时，这次丢失被计数，并写进进程结束时的 `public.gap`
 （`reason=public_output_lost`，带 `first_dropped_offset`、`unrecorded_parts`、`dropped_bytes`；`unrecorded_parts`
 只是上界时另带 `unrecorded_upper_bound`，见下）。
+Attempt 结束事务扣除本事务确认已修复的丢失量后，若各项计数均为零，就省略进程结束时的 `public_output_lost` 缺口（P4E-Q1，PK4E-R-104）。
+若 `executor_lost` 的对账结果为 `Unreaped`，则不保留结束缺口，之后 Attempt 结束时也不记录排水的丢失计数，但若已有部件提交，仍会写入 `interrupted` 缺口（已知限制 PK4E-R-130，推迟到 M4 低优先级批次处理）。
 原生 `public.gap` 可带 `withheld_bytes`，记录未公开的字节数。`native_tool_output_line_withheld`、
 `native_tool_output_mismatch`、`native_tool_output_unfinished` 均为 gap 的原因值。若这条 gap 也丢失，
 只计一条未记录部件、零字节；扣留数量不进入 `dropped_bytes`。
