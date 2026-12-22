@@ -38,3 +38,4 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "even
 tempfile = "3.27.0"
 unicode-width = "0.2.3"
 hoh-width-oracle = { path = "../../tools/width-oracle" }
+vt100 = "=0.18.1"

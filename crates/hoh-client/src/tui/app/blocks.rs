@@ -5780,3 +5780,13 @@ mod fix5_probe_row_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn measured_block_window_pages_by_visible_rows() {
+    // Four-path measurements 55/81: tmux rejects concatenated thumbs.
+    let (rows, taken) = window("👍🏻!", 0, 6, 3);
+    assert_eq!(rows, ["<U+1F4", "4D U+1", "F3FB>!"]);
+    assert_eq!(taken, 2);
+    assert_eq!(cut("e\u{301}e\u{301}!", 2), "e\u{301}…");
+}
