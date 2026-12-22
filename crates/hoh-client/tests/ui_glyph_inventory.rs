@@ -271,6 +271,11 @@ const RATATUI: &[Entry] = &[
         Draws::Nothing,
         &["ratatui-core-0.1.2/src/buffer/cell.rs"],
     ),
+    (
+        &[&["ratatui", "buffer", "CellDiffOption"]],
+        Draws::Nothing,
+        &["ratatui-core-0.1.2/src/buffer/cell.rs"],
+    ),
     // The same hook draws on a TestBackend: it stores the cells it is given into its buffer and
     // draws nothing of its own (non-ASCII text only in its tests).
     (

@@ -18,6 +18,7 @@ mod transcript_tests;
 mod viewport;
 
 use super::actions::{ACTIONS, Action};
+use super::canvas;
 use super::editor::{Editor, cells as grapheme_cells};
 use super::history::History;
 use super::icons::{Icon, IconSet};
@@ -27,7 +28,7 @@ use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -1280,104 +1281,9 @@ fn viewport_shares(
     (p_show, i_show, protect + d_extra)
 }
 
-/// Word wrap at `width` cells, the same breaks a wrapped paragraph would use: a word that fits
-/// stays whole, a longer word breaks by grapheme, and a space that does not fit ends the line
-/// instead of starting the next one. A symbol wider than the line is skipped.
+/// Match the viewport's word wrapping, including breaks within a fallback.
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    if width == 0 {
-        return vec![String::new()];
-    }
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    let mut used = 0usize;
-    let graphemes: Vec<&str> = text.graphemes(true).collect();
-    let mut index = 0;
-    while index < graphemes.len() {
-        let space = graphemes[index].chars().all(char::is_whitespace);
-        let mut end = index + 1;
-        while end < graphemes.len() && graphemes[end].chars().all(char::is_whitespace) == space {
-            end += 1;
-        }
-        let segment: String = graphemes[index..end].concat();
-        index = end;
-        if space {
-            place_space(&mut lines, &mut line, &mut used, &segment, width);
-        } else {
-            place_word(&mut lines, &mut line, &mut used, &segment, width);
-        }
-    }
-    if !line.is_empty() || lines.is_empty() {
-        lines.push(line);
-    }
-    lines
-}
-
-fn place_space(
-    lines: &mut Vec<String>,
-    line: &mut String,
-    used: &mut usize,
-    segment: &str,
-    width: usize,
-) {
-    for grapheme in segment.graphemes(true) {
-        let cells = cells(grapheme);
-        if cells > width {
-            continue;
-        }
-        if *used > 0 && *used + cells > width {
-            break_line(lines, line, used);
-            continue;
-        }
-        line.push_str(grapheme);
-        *used += cells;
-    }
-}
-
-fn place_word(
-    lines: &mut Vec<String>,
-    line: &mut String,
-    used: &mut usize,
-    segment: &str,
-    width: usize,
-) {
-    let wide: usize = segment
-        .graphemes(true)
-        .map(cells)
-        .filter(|w| *w <= width)
-        .sum();
-    if wide <= width {
-        if *used > 0 && *used + wide > width {
-            break_line(lines, line, used);
-        }
-        for grapheme in segment.graphemes(true) {
-            let cells = cells(grapheme);
-            if cells > width {
-                continue;
-            }
-            line.push_str(grapheme);
-            *used += cells;
-        }
-        return;
-    }
-    if *used > 0 {
-        break_line(lines, line, used);
-    }
-    for grapheme in segment.graphemes(true) {
-        let cells = cells(grapheme);
-        if cells > width {
-            continue;
-        }
-        if *used + cells > width {
-            break_line(lines, line, used);
-        }
-        line.push_str(grapheme);
-        *used += cells;
-    }
-}
-
-fn break_line(lines: &mut Vec<String>, line: &mut String, used: &mut usize) {
-    lines.push(std::mem::take(line));
-    *used = 0;
+    canvas::rows(text, width, true)
 }
 
 /// `text` within `width` cells: whole graphemes, then the ellipsis icon when some had to go (cut further when the
@@ -7345,13 +7251,14 @@ impl App {
             frame.render_widget(Paragraph::new(lines.clone()), *area);
         }
         let prompt = "> ";
-        let room = usize::from(planned.editor.width).saturating_sub(prompt.len());
+        let room = usize::from(planned.editor.width).saturating_sub(text_width(prompt));
         let (visible, column) = self.editor.view(room);
-        // Two spans: ratatui splits each into graphemes on its own, so the text's first character never joins the
+        // Two spans: the canvas splits each into graphemes on its own, so the text's first character never joins the
         // prompt's space (a halfwidth sound mark would, three cells wide; M1T08R-38).
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![Span::raw(prompt), Span::raw(visible)])),
+        canvas::line(
+            frame,
             planned.editor,
+            Line::from(vec![Span::raw(prompt), Span::raw(visible)]),
         );
         // Main's timeline-aware words; the ↑↓ and · glyphs go through the icon set (S2), so auto
         // still draws the same characters and ascii draws `Up/Down` and `-`.
@@ -7445,7 +7352,7 @@ impl App {
             let x = planned
                 .editor
                 .x
-                .saturating_add(u16::try_from(prompt.len() + column).unwrap_or(u16::MAX));
+                .saturating_add(u16::try_from(text_width(prompt) + column).unwrap_or(u16::MAX));
             frame.set_cursor_position((
                 x.min(planned.editor.right().saturating_sub(1)),
                 planned.editor.y,
@@ -7467,12 +7374,13 @@ impl App {
             frame.render_widget(Paragraph::new("输入 / Ctrl+C退出"), planned.status);
         }
         let prompt = "> ";
-        let room = usize::from(planned.editor.width).saturating_sub(prompt.len());
+        let room = usize::from(planned.editor.width).saturating_sub(text_width(prompt));
         let (visible, column) = self.editor.view(room);
         if planned.editor.height > 0 {
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![Span::raw(prompt), Span::raw(visible)])),
+            canvas::line(
+                frame,
                 planned.editor,
+                Line::from(vec![Span::raw(prompt), Span::raw(visible)]),
             );
         }
         self.cover(frame, planned.cover);
@@ -7481,7 +7389,7 @@ impl App {
                 let x = planned
                     .editor
                     .x
-                    .saturating_add(u16::try_from(prompt.len() + column).unwrap_or(u16::MAX));
+                    .saturating_add(u16::try_from(text_width(prompt) + column).unwrap_or(u16::MAX));
                 frame.set_cursor_position((
                     x.min(planned.editor.right().saturating_sub(1)),
                     planned.editor.y,
@@ -7751,7 +7659,7 @@ impl App {
     }
 
     /// Continue on the status row without covering the compact editor (M4A-205).
-    fn draw_status_overflow(&self, frame: &mut Frame, covered: Rect, overflow: &[&str]) {
+    fn draw_status_overflow(&self, frame: &mut Frame, covered: Rect, overflow: &[String]) {
         let status = self.frame_body.borrow().status;
         if overflow.is_empty() || status.height == 0 || status.y < covered.bottom() {
             return;
@@ -7759,7 +7667,7 @@ impl App {
         let lines: Vec<Line> = overflow
             .iter()
             .take(usize::from(status.height))
-            .copied()
+            .map(String::as_str)
             .map(Line::from)
             .collect();
         // The status row belongs to this page. Clear it even when the fact fits, so a
@@ -7965,21 +7873,9 @@ impl App {
         lines: Vec<Line<'static>>,
         scroll: usize,
     ) {
-        let block = Block::new().borders(Borders::ALL).title(title);
-        let inner = block.inner(body);
+        let inner = canvas::panel(frame, body, title);
         let first = scroll.min(lines.len().saturating_sub(1));
-        let shown: Vec<Line> = lines
-            .into_iter()
-            .skip(first)
-            .take(usize::from(inner.height))
-            .collect();
-        frame.render_widget(Clear, body);
-        frame.render_widget(
-            Paragraph::new(shown)
-                .wrap(Wrap { trim: false })
-                .block(block),
-            body,
-        );
+        canvas::page(frame, inner, &lines[first..]);
         frame.set_cursor_position((inner.x, inner.y.min(body.bottom().saturating_sub(1))));
     }
 
@@ -7989,7 +7885,7 @@ impl App {
         let first = self.status_rows.layout(self.status_scroll, rows.len());
         let visible = &rows[first..];
         let (page, overflow) = visible.split_at(visible.len().min(usize::from(area.height)));
-        let lines: Vec<Line> = page.iter().copied().map(Line::from).collect();
+        let lines: Vec<Line> = page.iter().map(String::as_str).map(Line::from).collect();
         frame.render_widget(Clear, area);
         frame.render_widget(Paragraph::new(lines), area);
         self.draw_status_overflow(frame, area, overflow);

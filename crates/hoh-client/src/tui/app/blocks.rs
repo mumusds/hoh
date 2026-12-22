@@ -25,6 +25,7 @@ use crate::block_cache::{
 };
 use crate::client::HostInfo;
 use crate::tui::block_queue::BlockQueue;
+use crate::tui::canvas::{self, Offset};
 use crate::tui::icons::{Icon, IconSet};
 use crate::tui::style::Status;
 use serde_json::Value;
@@ -1258,6 +1259,8 @@ pub(crate) struct Blocks {
     settled: u64,
     /// The selected block's window as the last frame drew it: the page steps' geometry (rule 4).
     drawn: std::cell::Cell<Option<(u64, Drawn)>>,
+    /// Only display paging may resume inside an ASCII expansion.
+    continuation: Option<(u64, Offset)>,
     /// The window of the selected block follows the search's current match until a page step moves it.
     follow_match: bool,
     /// The latest notice and the block it names (FIX1-Q-NOTICE: the clamped block, or the block selected after an
@@ -1681,40 +1684,88 @@ impl Default for Blocks {
     }
 }
 
-/// The rows a body shows from byte `from`, ASCII-safe for the terminal (a control byte becomes its visible token),
-/// cut at `width` cells (a line break ends a row too), at most `rows` of them; and the graphemes those rows took,
-/// line breaks included (DC-T05S5A-FIX1 rule 4: the window drawn is the page).
-fn window(body: &str, from: usize, width: usize, rows: usize) -> (Vec<String>, usize) {
+/// A block anchor counts original graphemes. Within one expansion keep
+/// the extra ASCII position privately, never in a copy/search offset.
+/// Row starts and painted text are derived by the very same scan.
+fn scan_rows(
+    body: &str,
+    width: usize,
+    start: Offset,
+    mut write: impl FnMut(usize, Offset, &str) -> bool,
+) -> Offset {
     use unicode_segmentation::UnicodeSegmentation as _;
     let width = width.max(1);
-    let (mut out, mut row, mut cells, mut taken) = (Vec::new(), String::new(), 0usize, 0usize);
-    for g in body[from..].graphemes(true) {
-        if out.len() >= rows {
-            return (out, taken);
-        }
+    let (mut row, mut x) = (0, 0);
+    let mut next = start;
+    for g in body.graphemes(true) {
+        let at = next.at;
         if g == "\n" || g == "\r\n" {
-            out.push(std::mem::take(&mut row));
-            cells = 0;
-            taken += 1;
+            next = Offset {
+                at: at + 1,
+                inside: 0,
+            };
+            row += 1;
+            x = 0;
+            if !write(row, next, "") {
+                break;
+            }
             continue;
         }
-        let shown = crate::tui::fold::visible(g);
-        let w: usize = shown.graphemes(true).map(crate::tui::editor::cells).sum();
-        if cells > 0 && cells + w > width {
-            out.push(std::mem::take(&mut row));
-            cells = 0;
-            if out.len() >= rows {
-                return (out, taken);
+        let mut push = |text: &str, n: usize, inside: usize| {
+            if x + n > width {
+                row += 1;
+                x = 0;
             }
+            next = Offset { at, inside };
+            if !write(row, next, text) {
+                return false;
+            }
+            x += n;
+            true
+        };
+        let skip = if at == start.at { start.inside } else { 0 };
+        let complete = if g.chars().any(|c| c.is_ascii_control()) {
+            let escaped = crate::tui::fold::visible(g);
+            if escaped.len() <= width {
+                push(&escaped, escaped.len(), 0)
+            } else {
+                (skip..escaped.len()).all(|i| push(&escaped[i..i + 1], 1, i))
+            }
+        } else {
+            canvas::pieces(g, width, skip, &mut push)
+        };
+        if !complete {
+            break;
         }
-        row.push_str(&shown);
-        cells += w;
-        taken += 1;
+        next = Offset {
+            at: at + 1,
+            inside: 0,
+        };
     }
-    if out.len() < rows {
-        out.push(row);
+    next
+}
+
+fn page_rows(body: &str, start: Offset, width: usize, rows: usize) -> (Vec<String>, Offset) {
+    let mut out = Vec::new();
+    if rows > 0 {
+        out.push(String::new());
     }
-    (out, taken)
+    let next = scan_rows(body, width, start, |row, _, text| {
+        if row >= rows {
+            return false;
+        }
+        if row == out.len() {
+            out.push(String::new());
+        }
+        out[row].push_str(text);
+        true
+    });
+    (out, next)
+}
+
+fn window(body: &str, from: usize, width: usize, rows: usize) -> (Vec<String>, usize) {
+    let (lines, next) = page_rows(&body[from..], Offset::default(), width, rows);
+    (lines, next.at)
 }
 
 #[cfg(test)]
@@ -1741,50 +1792,34 @@ pub(crate) fn reset_row_starts_kept() {
     ROW_STARTS_KEPT.with(|cell| cell.set(0));
 }
 
-/// The grid the page steps keep to: the rows of `body` cut at `width` cells from its start. Returns the grapheme
-/// index of the last `keep` row starts at or before `upto` (oldest first) and of the body's last row start, keeping
-/// no more than those while it scans (DC-T05S5A-MEM MEM-7).
-fn row_window(body: &str, width: usize, upto: usize, keep: usize) -> (VecDeque<usize>, usize) {
-    use unicode_segmentation::UnicodeSegmentation as _;
-    let (width, keep) = (width.max(1), keep.max(1));
-    let (mut window, mut last, mut cells) = (VecDeque::from([0usize]), 0usize, 0usize);
-    let mut row = |start: usize, window: &mut VecDeque<usize>| {
-        last = start;
-        if start <= upto {
-            if window.len() == keep {
-                window.pop_front();
+/// Retain at most one page of row starts, also for very large blocks (MEM-7).
+fn row_window(body: &str, width: usize, upto: Offset, keep: usize) -> (VecDeque<Offset>, Offset) {
+    let mut window = VecDeque::from([Offset::default()]);
+    let mut last = Offset::default();
+    let mut previous = 0;
+    scan_rows(body, width, Offset::default(), |row, start, _| {
+        if row != previous {
+            previous = row;
+            last = start;
+            if start <= upto {
+                if window.len() == keep.max(1) {
+                    window.pop_front();
+                }
+                window.push_back(start);
             }
-            window.push_back(start);
         }
-    };
-    for (i, g) in body.graphemes(true).enumerate() {
-        if g == "\n" || g == "\r\n" {
-            row(i + 1, &mut window);
-            cells = 0;
-            continue;
-        }
-        let w: usize = crate::tui::fold::visible(g)
-            .graphemes(true)
-            .map(crate::tui::editor::cells)
-            .sum();
-        if cells > 0 && cells + w > width {
-            row(i, &mut window);
-            cells = 0;
-        }
-        cells += w;
-    }
-    // The window and the last row start are what is kept.
+        true
+    });
     note_row_starts(window.len() + 1);
     (window, last)
 }
 
-/// The window of the selected block drawn last: where it started, its width, its rows and the graphemes they took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Drawn {
-    start: usize,
+    start: Offset,
     width: usize,
     rows: usize,
-    taken: usize,
+    next: Offset,
 }
 
 /// The geometry a block's body rows are laid out in: the cells of a row and the rows its window may take.
@@ -1846,6 +1881,7 @@ impl Blocks {
             queue,
             settled,
             drawn: std::cell::Cell::new(None),
+            continuation: None,
             follow_match: false,
             notice: None,
             reveal: None,
@@ -2521,15 +2557,15 @@ impl Blocks {
         let target = if last {
             let (width, rows) = self.geometry();
             let end = crate::block_action::grapheme_count(body);
-            row_window(body, width, end, rows)
+            row_window(body, width, Offset::from(end), rows)
                 .0
                 .front()
                 .copied()
-                .unwrap_or(0)
+                .unwrap_or_default()
         } else {
-            0
+            Offset::default()
         };
-        self.act(BlockAction::SetGraphemeOffset(target));
+        self.show_offset(&id, target);
         true
     }
 
@@ -2598,7 +2634,11 @@ impl Blocks {
                 let text = self.list.state().loaded_body(block_id)?;
                 let (width, rows) = self.geometry();
                 end == seek.at
-                    && (start == 0 || row_window(text, width, usize::MAX, rows).0.len() >= rows)
+                    && (start == 0
+                        || row_window(text, width, Offset::from(usize::MAX), rows)
+                            .0
+                            .len()
+                            >= rows)
             }
         };
         shown.then_some(start)
@@ -2618,7 +2658,7 @@ impl Blocks {
         while !text.is_char_boundary(at) {
             at += 1;
         }
-        let mut g = crate::block_action::grapheme_count(&text[..at]);
+        let mut g = Offset::from(crate::block_action::grapheme_count(&text[..at]));
         let keep = match seek.back {
             Back::None => 0,
             Back::Above => self.geometry().1 + 1,
@@ -2629,10 +2669,10 @@ impl Blocks {
                 .0
                 .front()
                 .copied()
-                .unwrap_or(0);
+                .unwrap_or_default();
         }
         if self.anchor().is_some_and(|a| a.block_id == block_id) {
-            self.act(BlockAction::SetGraphemeOffset(g));
+            self.show_offset(block_id, g);
         }
     }
 
@@ -2811,7 +2851,13 @@ impl Blocks {
         }
     }
 
+    fn show_offset(&mut self, id: &str, offset: Offset) {
+        self.act(BlockAction::SetGraphemeOffset(offset.at));
+        self.continuation = self.facts.get(id).map(|f| (f.seq, offset));
+    }
+
     fn act(&mut self, action: BlockAction) -> Option<BlockEffect> {
+        self.continuation = None;
         self.layout_revision += 1;
         match self.list.apply(action) {
             Ok(outcome) => {
@@ -4168,7 +4214,7 @@ impl Blocks {
         {
             let (start, len) = (start as u64, len as u64);
             let body_len = self.facts.get(&id).map_or(0, Fact::body_len);
-            let end = drawn.start + drawn.taken;
+            let end = drawn.next.at;
             if forward && end >= crate::block_action::grapheme_count(body) && start + len < body_len
             {
                 // The frame reached the window's end: the next window starts where it ends.
@@ -4176,7 +4222,7 @@ impl Blocks {
                 self.seek_window(&id, start + len, start + len, Back::None, None);
                 return true;
             }
-            if !forward && drawn.start == 0 && start > 0 {
+            if !forward && drawn.start == Offset::default() && start > 0 {
                 // PageUp at the window's start: the window before, one screen above this one's first row.
                 self.follow_match = false;
                 let base = start.saturating_sub(MAX_PAGE_BYTES as u64 / 2);
@@ -4186,23 +4232,13 @@ impl Blocks {
         }
         let target = if forward {
             let (_, last) = row_window(body, drawn.width, drawn.start, 1);
-            (drawn.start + drawn.taken).min(last).max(drawn.start)
+            drawn.next.min(last).max(drawn.start)
         } else {
             let (window, _) = row_window(body, drawn.width, drawn.start, drawn.rows.max(1) + 1);
-            window.front().copied().unwrap_or(0)
-        };
-        let offset = self.anchor().map_or(0, |a| a.grapheme_offset);
-        // `0 - n`, not `-n`: a negation's overflow check names `isize::MIN`, a constant the UI glyph inventory's MIR
-        // scan does not accept (crates/hoh-client/tests/ui_glyph_inventory.rs EXTERNAL_CONSTS).
-        let delta = if target >= offset {
-            (target - offset) as isize
-        } else {
-            0 - (offset - target) as isize
+            window.front().copied().unwrap_or_default()
         };
         self.follow_match = false;
-        if delta != 0 {
-            self.act(BlockAction::ScrollGraphemes(delta));
-        }
+        self.show_offset(&id, target);
         true
     }
 
@@ -4822,18 +4858,26 @@ impl Blocks {
         };
         let from = byte_offset_for_grapheme(body, start);
         // Two cells of indent; the rest is the window's width.
-        let width = room.width.saturating_sub(2);
-        let (shown, taken) = window(body, from, width, room.rows.max(1));
+        let indent = room.width.saturating_sub(1).min(2);
+        let width = room.width.saturating_sub(indent);
+        let start = self
+            .continuation
+            .filter(|(seq, o)| *seq == fact.seq && o.at == start && !self.follow_match)
+            .map_or_else(|| Offset::from(start), |(_, o)| o);
+        let (shown, next) = page_rows(&body[from..], start, width, room.rows.max(1));
         if self.anchored().as_deref() == Some(block_id) {
             let drawn = Drawn {
                 start,
                 width,
                 rows: shown.len(),
-                taken,
+                next,
             };
             self.drawn.set(Some((fact.seq, drawn)));
         }
-        let mut rows: Vec<String> = shown.into_iter().map(|l| format!("  {l}")).collect();
+        let mut rows: Vec<String> = shown
+            .into_iter()
+            .map(|l| format!("{:indent$}{l}", ""))
+            .collect();
         if body.is_empty() {
             rows.push("  （正文为空）".to_owned());
         }
@@ -4852,8 +4896,10 @@ impl Blocks {
         let dot = Icon::Dot.glyph(icons);
         if self.anchored().as_deref() == Some(block_id) {
             // L6: the geometry a late answer is placed in, the body read or not.
-            self.room
-                .set(Some((room.width.saturating_sub(2), room.rows.max(1))));
+            self.room.set(Some((
+                room.width.saturating_sub(2).max(1),
+                room.rows.max(1),
+            )));
         }
         let mut rows: Vec<String> = fact.identity.iter().map(|l| format!("  {l}")).collect();
         rows.extend(self.observed_rows(block_id, fact, observed, dot));
@@ -5194,7 +5240,8 @@ pub(super) fn test_summary(payload: &Value, dot: &str) -> String {
         .collect();
     let mut out = format!(" {dot} {} {dot}", counted.join(" "));
     let rest = format!(" +{}", all.len());
-    let mut room = TEST_SUMMARY_CELLS.saturating_sub(width(&out) + width(&rest));
+    let mut room =
+        TEST_SUMMARY_CELLS.saturating_sub(super::text_width(&out) + super::text_width(&rest));
     let mut named = 0;
     for (test, _) in &all {
         let name = cut(test, room.saturating_sub(1));
@@ -5204,7 +5251,7 @@ pub(super) fn test_summary(payload: &Value, dot: &str) -> String {
         }
         out.push(' ');
         out.push_str(&name);
-        room = room.saturating_sub(width(&name) + 1);
+        room = room.saturating_sub(super::text_width(&name) + 1);
         named += 1;
     }
     if named < all.len() {
@@ -5213,32 +5260,11 @@ pub(super) fn test_summary(payload: &Value, dot: &str) -> String {
     out
 }
 
-/// The cells `text` takes.
-fn width(text: &str) -> usize {
-    use unicode_segmentation::UnicodeSegmentation as _;
-    text.graphemes(true).map(crate::tui::editor::cells).sum()
-}
-
-/// `text`, its control characters visible, whole when it fits `cells`, else its start and `…`.
+/// Escape controls before clipping. A scalar prefix can cut a cluster in half.
 fn cut(text: &str, cells: usize) -> String {
     use unicode_segmentation::UnicodeSegmentation as _;
-    // More characters than cells never fit: the rest is not looked at.
-    let head: String = text.chars().take(cells + 1).collect();
-    let shown = crate::tui::fold::visible(&head);
-    if width(&shown) <= cells {
-        return shown;
-    }
-    let (mut out, mut taken) = (String::new(), 0);
-    for g in shown.graphemes(true) {
-        let w = crate::tui::editor::cells(g);
-        if taken + w + 1 > cells {
-            break;
-        }
-        out.push_str(g);
-        taken += w;
-    }
-    out.push('…');
-    out
+    let head: String = text.graphemes(true).take(cells + 1).collect();
+    super::cut(&crate::tui::fold::visible(&head), cells, IconSet::Auto)
 }
 
 /// What a search line says of a read that failed (L3): the failure, and whether asking again can help.

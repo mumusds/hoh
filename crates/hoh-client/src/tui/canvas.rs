@@ -1,0 +1,327 @@
+//! The only writer of terminal cells. A head owns its measured columns until the
+//! next frame. The same stream of indivisible heads and single fallback bytes
+//! drives word wrapping, scrolling and painting.
+use crate::width::{Drawn, Intersection, TableError, fallback};
+use ratatui::Frame;
+use ratatui::buffer::{Buffer, CellDiffOption};
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Widget};
+use std::num::NonZeroU16;
+use std::sync::OnceLock;
+use unicode_segmentation::UnicodeSegmentation;
+
+static TABLE: OnceLock<Result<Intersection, TableError>> = OnceLock::new();
+
+pub(super) fn load() -> Result<&'static Intersection, &'static TableError> {
+    TABLE
+        .get_or_init(|| {
+            let table = Intersection::embedded()?;
+            if !table.check_fallback().is_empty() {
+                return Err(TableError::InvalidMeasurements("fallback".into()));
+            }
+            Ok(table)
+        })
+        .as_ref()
+}
+
+// run_with checks the cached result before entering the terminal. Unit tests
+// can also exercise the pure layout functions without entering a terminal.
+fn table() -> &'static Intersection {
+    match load() {
+        Ok(table) => table,
+        Err(_) => unreachable!("terminal entry requires the measured table"),
+    }
+}
+
+pub(super) fn columns(g: &str) -> usize {
+    if g.chars().any(char::is_control) {
+        0
+    } else {
+        table().columns(g)
+    }
+}
+
+/// A control is retained at zero cost for source positions, never printed.
+/// Only fallback text can be split, and its alphabet was checked on load.
+pub(super) fn glyph(g: &str, width: usize) -> Drawn<'_> {
+    if g.chars().any(char::is_control) {
+        return Drawn::Itself {
+            cluster: g,
+            span: 0,
+        };
+    }
+    match table().draw(g) {
+        Drawn::Itself { span, .. } if usize::from(span) > width => Drawn::Fallback(fallback(g)),
+        drawn => drawn,
+    }
+}
+
+/// Source boundary (byte or block grapheme index) plus the number of ASCII
+/// fallback cells already displayed. Raw offsets remain valid across edits
+/// only as long as the owning text and width remain unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Offset {
+    pub at: usize,
+    pub inside: usize,
+}
+
+impl From<usize> for Offset {
+    fn from(at: usize) -> Self {
+        Self { at, inside: 0 }
+    }
+}
+
+pub(super) fn pieces(
+    g: &str,
+    width: usize,
+    skip: usize,
+    mut visit: impl FnMut(&str, usize, usize) -> bool,
+) -> bool {
+    match glyph(g, width) {
+        Drawn::Itself { span, .. } => visit(g, usize::from(span), 0),
+        Drawn::Fallback(text) => (skip..text.len()).all(|i| visit(&text[i..i + 1], 1, i)),
+    }
+}
+
+/// Look ahead only to the end of the available space. A word which cannot
+/// fit starts on a fresh row, and an overflowing separator is consumed.
+/// The spaces in a fallback are data, never word boundaries.
+///
+/// Each row after the first starts with `gutter` blank cells, fewer when
+/// that leaves less than two for the text (DC-PK5A-ROWS). One head wider
+/// than the text columns takes what it needs of the gutter and shares its
+/// row with no other head (PK5A-R-300).
+pub(super) fn walk<'a, T: Copy>(
+    mut input: impl Iterator<Item = (usize, &'a str, T)> + Clone,
+    width: usize,
+    mut skip: usize,
+    limit: usize,
+    words: bool,
+    gutter: usize,
+    mut emit: impl FnMut(usize, Offset, &str, usize, usize, T),
+) -> usize {
+    if width == 0 || limit == 0 {
+        return limit.min(1);
+    }
+    let gutter = gutter.min(width.saturating_sub(2));
+    let (mut row, mut start, mut x, mut space, mut any) = (0, 0, 0, true, false);
+    while let Some((at, g, style)) = input.next() {
+        let gap = words && g.chars().all(char::is_whitespace);
+        if words && space && !gap && x > start {
+            let mut end = x + columns(g);
+            for (_, after, _) in input.clone() {
+                if end > width || after.chars().all(char::is_whitespace) {
+                    break;
+                }
+                end += columns(after);
+            }
+            if end > width {
+                row += 1;
+                if row >= limit {
+                    return limit;
+                }
+                (start, x, any) = (gutter, gutter, false);
+            }
+        }
+        space = gap;
+        let complete = pieces(g, width, skip, |s, n, inside| {
+            if any && x + n > width {
+                row += 1;
+                if row >= limit {
+                    return false;
+                }
+                (start, x, any) = (gutter, gutter, false);
+                if gap && inside == 0 && s == g {
+                    return true;
+                }
+            }
+            let offset = Offset { at, inside };
+            if !any {
+                start = start.min(width - n);
+                x = start;
+                for i in 0..start {
+                    emit(row, offset, " ", i, 1, style);
+                }
+            }
+            emit(row, offset, s, x, n, style);
+            x += n;
+            any = true;
+            true
+        });
+        if !complete {
+            return limit;
+        }
+        skip = 0;
+    }
+    (row + usize::from(any)).max(1)
+}
+
+pub(super) fn rows(text: &str, width: usize, words: bool) -> Vec<String> {
+    let mut rows = Vec::new();
+    let count = walk(
+        text.grapheme_indices(true).map(|(at, g)| (at, g, ())),
+        width,
+        0,
+        usize::MAX,
+        words,
+        0,
+        |row, _, s, _, _, ()| {
+            if rows.len() == row {
+                rows.push(String::new());
+            }
+            rows[row].push_str(s);
+        },
+    );
+    rows.resize_with(count, String::new);
+    rows
+}
+
+fn put(buf: &mut Buffer, x: u16, y: u16, symbol: &str, cells: usize, style: Style) {
+    let Some(span) = u16::try_from(cells).ok().and_then(NonZeroU16::new) else {
+        return;
+    };
+    buf[(x, y)]
+        .set_symbol(symbol)
+        .set_style(style)
+        .set_diff_option(CellDiffOption::ForcedWidth(span));
+    // Skip differs from an untouched blank. A shorter next frame will
+    // therefore explicitly overwrite each former continuation, even if
+    // ratatui has already advanced past its new (shorter) head.
+    for i in 1..span.get() {
+        let cell = &mut buf[(x + i, y)];
+        cell.reset();
+        cell.set_diff_option(CellDiffOption::Skip);
+    }
+}
+
+fn paint_row(buf: &mut Buffer, area: Rect, line: &Line<'_>) {
+    let mut x = area.x;
+    for span in &line.spans {
+        let style = line.style.patch(span.style);
+        for g in span.content.graphemes(true) {
+            if x == area.right()
+                || !pieces(g, area.width.into(), 0, |s, n, _| {
+                    if n > usize::from(area.right() - x) {
+                        return false;
+                    }
+                    put(buf, x, area.y, s, n, style);
+                    x += n as u16;
+                    true
+                })
+            {
+                return;
+            }
+        }
+    }
+}
+
+/// Preplanned rows are clipped, never reflowed. Apply the base style to
+/// the padding too, as on the Workspace bars.
+pub(super) fn lines(frame: &mut Frame, area: Rect, lines: &[Line<'_>], base: Style) {
+    let area = area.intersection(frame.area());
+    if area.is_empty() {
+        return;
+    }
+    let buf = frame.buffer_mut();
+    if base != Style::default() {
+        buf.set_style(area, base);
+    }
+    for (y, line) in (area.y..area.bottom()).zip(lines) {
+        paint_row(
+            buf,
+            Rect {
+                y,
+                height: 1,
+                ..area
+            },
+            line,
+        );
+    }
+}
+
+pub(super) fn line<'a>(frame: &mut Frame, area: Rect, text: impl Into<Line<'a>>) {
+    lines(frame, area, &[text.into()], Style::default());
+}
+
+/// A word-wrapped page preserves span boundaries and styles.
+pub(super) fn page(frame: &mut Frame, area: Rect, lines: &[Line<'_>]) {
+    let area = area.intersection(frame.area());
+    let mut y = area.y;
+    for line in lines {
+        if y >= area.bottom() {
+            break;
+        }
+        let input = line.spans.iter().flat_map(|span| {
+            let style = line.style.patch(span.style);
+            span.content.graphemes(true).map(move |g| (0, g, style))
+        });
+        let count = walk(
+            input,
+            area.width.into(),
+            0,
+            (area.bottom() - y).into(),
+            true,
+            0,
+            |row, _, s, x, n, style| {
+                put(
+                    frame.buffer_mut(),
+                    area.x + x as u16,
+                    y + row as u16,
+                    s,
+                    n,
+                    style,
+                );
+            },
+        );
+        y += count as u16;
+    }
+}
+
+pub(super) fn clear(frame: &mut Frame, area: Rect) {
+    let area = area.intersection(frame.area());
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            frame.buffer_mut()[(x, y)].reset();
+        }
+    }
+}
+
+/// Read the locked default border from an empty 3x3 sample. No widget
+/// places text on the terminal. All eight symbols are single measured
+/// cells (also covered by the UI inventory).
+pub(super) fn panel(frame: &mut Frame, area: Rect, title: &str) -> Rect {
+    let area = area.intersection(frame.area());
+    clear(frame, area);
+    let block = Block::bordered();
+    let inner = block.inner(area);
+    if area.is_empty() {
+        return inner;
+    }
+    let mut sample = Buffer::empty(Rect::new(0, 0, 3, 3));
+    block.render(sample.area, &mut sample);
+    let index = |v, start, end| {
+        if v == start {
+            0
+        } else if v + 1 == end {
+            2
+        } else {
+            1
+        }
+    };
+    for y in area.y..area.bottom() {
+        let j = index(y, area.y, area.bottom());
+        for x in area.x..area.right() {
+            let i = index(x, area.x, area.right());
+            if (i, j) != (1, 1) {
+                let s = sample[(i, j)].symbol();
+                let cell = Rect::new(x, y, 1, 1);
+                paint_row(frame.buffer_mut(), cell, &Line::from(s));
+            }
+        }
+    }
+    let top = Rect::new(inner.x, area.y, inner.width, 1);
+    paint_row(frame.buffer_mut(), top, &Line::from(title));
+    inner
+}
