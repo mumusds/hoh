@@ -7,12 +7,14 @@ A command given after `--` is accepted only if it equals the planned argv, so
 evidence cannot silently claim a different mode or command than was reviewed.
 """
 from __future__ import annotations
-import argparse,contextlib,errno,json,os,stat,sys,tempfile,time,uuid
+import argparse,contextlib,errno,json,os,select,stat,sys,tempfile,time,uuid
 from pathlib import Path
 from jsonschema import Draft202012Validator
 from common import ROOT,GroupNotProved,Terminated,atomic_json,execute,install_interrupt_handlers,load_json,ref_for,restore_handlers,running_as_root,safe_path,utcnow
 # Longer than agent_task's own 2 s child grace, so a nested bridge can stop its agent and write its record first.
 CHILD_GRACE=15.0
+# How long all of run_check's own messages after an unproved group may wait for its stderr (DC-PK10-RECORD A3).
+STDERR_LIMIT=5.0
 from candidate import verify
 PLAN_SCHEMA=Path(__file__).resolve().parents[1]/'contracts/check-plan.schema.json'
 
@@ -33,16 +35,22 @@ def text_of(value)->str:
     except BaseException:return 'message unavailable'
 
 def exc_text(exc:BaseException)->str:
-    return f'{type(exc).__name__}: {text_of(exc)}'
+    """Type name and message; a fixed text when the type name cannot be read either (DC-PK10-RECORD A2)."""
+    try:return ''.join((type(exc).__name__,': ',text_of(exc)))
+    except BaseException:return 'exception text unavailable'
 
-def exc_notes(exc:BaseException)->list[str]:
-    """The notes execute attached to its exception: an unproved group, signals recorded during the cleanup (CR-069)."""
-    try:notes=list(getattr(exc,'__notes__',()))
-    except Exception:return ['notes unavailable']
-    return [text_of(n) for n in notes]
-
-def names_unproved(notes:list[str])->bool:
-    return any(n.startswith(UNPROVED) for n in notes)
+def group_state(exc:BaseException,started:bool)->tuple[bool,list[str]]:
+    """Whether `exc` from execute leaves the command's group unproved, and the notes execute attached to it: an unproved
+    group, signals recorded during the cleanup (CR-069). The only read of the notes, before any of them or the message
+    becomes text, which may change them (DC-PK10-RECORD A1). It fails closed: once the command `started`, notes that cannot
+    be read mean an unproved group. The object's own list is read, whatever code its classes put in front of it."""
+    raw,unproved=['notes unavailable'],started
+    try:
+        try:raw=[*list.__iter__(object.__getattribute__(exc,'__notes__'))]
+        except AttributeError:raw=[]
+        unproved=any([str.startswith(n,UNPROVED) for n in raw])
+    except BaseException:pass
+    return unproved or isinstance(exc,GroupNotProved),[text_of(n) for n in raw]
 
 def note_bytes(tail:bytes,notes:list[str])->bytes:
     """`notes` on lines of their own after content whose last byte is `tail` (b'' when there is none)."""
@@ -70,10 +78,19 @@ def log_chunks(path:Path):
             left-=len(chunk);yield chunk
     finally:os.close(fd)
 
+def remove(path)->list[str]:
+    """Removes the file, a second time when that fails; the diagnostic that names it when it stays (DC-PK10-RECORD A4)."""
+    for _ in range(2):
+        try:os.unlink(path);return []
+        except FileNotFoundError:return []
+        except OSError as exc:why=exc_text(exc)
+    return [f'{path} not removed: {why}']
+
 def write_snapshot(path:Path,notes:list[str],problems:list[str],copy:bool)->None:
     """One attempt of publish_log: a new file in the same directory with the log's content (`copy`), `notes` and
     `problems`, flushed and fsynced, which os.replace puts at `path`. Content that cannot be read is omitted as a whole and
-    named in `problems`. Any other failure is raised, without a temporary file left."""
+    named in `problems`. Any other failure is raised; the temporary file is removed or, when the file system refuses that,
+    named in `problems`."""
     fd,tmp=tempfile.mkstemp(prefix='.'+path.name+'.',dir=path.parent)
     try:
         with os.fdopen(fd,'wb') as dst:
@@ -88,11 +105,7 @@ def write_snapshot(path:Path,notes:list[str],problems:list[str],copy:bool)->None
             if notes or problems:dst.write(note_bytes(tail,[*notes,*problems]))
             dst.flush();os.fsync(dst.fileno())
         os.replace(tmp,path)
-    except BaseException as exc:
-        try:os.unlink(tmp)
-        except FileNotFoundError:pass
-        except OSError as left:exc.add_note(f'{tmp} not removed: {exc_text(left)}')
-        raise
+    except BaseException:problems+=remove(tmp);raise
 
 def publish_log(path:Path,notes:list[str])->tuple[bool,list[str]]:
     """CR-070 (DC-PK10-RECORD D2, D4): after an unproved group a surviving member may still write `path` through the
@@ -109,18 +122,28 @@ def publish_log(path:Path,notes:list[str])->tuple[bool,list[str]]:
         try:write_snapshot(path,notes,problems,copy);return True,problems
         except Exception as exc:
             what='snapshot failed, content omitted' if copy else 'the diagnostics alone could not be published either'
-            problems.append('; '.join([f'{path.name}: {what}: {exc_text(exc)}',*exc_notes(exc)]))
+            problems.append(f'{path.name}: {what}: {exc_text(exc)}')
     return False,problems
 
+def tell(lines:list[str])->None:
+    """run_check's own stderr after an unproved group (DC-PK10-RECORD A3): straight to descriptor 2, so that no buffered text
+    is left whose flush at the interpreter's exit could fail and change the exit status; at most PIPE_BUF bytes at a time and
+    only when poll says so, for STDERR_LIMIT in all. Then, or when the descriptor is closed or broken, it gives up: the exit
+    status still says the outcome."""
+    data=memoryview(''.join(f'{line}\n' for line in lines).encode('utf-8','backslashreplace'));end=time.monotonic()+STDERR_LIMIT
+    poller=select.poll();poller.register(2,select.POLLOUT)
+    try:
+        while data and (left:=end-time.monotonic())>0 and poller.poll(left*1000):data=data[os.write(2,data[:select.PIPE_BUF]):]
+    except OSError:pass
+
 def evidence_incomplete(check_id:str,outcome:dict,notes:list[str],error:str,execution:Path)->None:
-    """DC-PK10-RECORD D3: the evidence of an unproved group cannot be completed, so run_check's own stderr gets the outcome,
-    every diagnostic and the error in one block, and no record stays (atomic_json can fail after its os.replace)."""
-    try:execution.unlink(missing_ok=True)
-    except OSError as exc:notes=[*notes,f'{execution.name} not removed: {exc_text(exc)}']
-    lines=['EVIDENCE INCOMPLETE: this execution has no execution.json',f'check_id: {check_id}',
-           *(f'{k}: {json.dumps(v)}' for k,v in outcome.items()),*(f'diagnostic: {n}' for n in notes),f'error: {error}']
-    try:print('\n'.join(lines),file=sys.stderr,flush=True)
-    except (OSError,ValueError):pass  # no channel is left but the exit code, which still says the outcome
+    """DC-PK10-RECORD D3, A4: the evidence of an unproved group cannot be completed, so run_check's own stderr gets the
+    outcome, every diagnostic and the error in one block. What atomic_json left (it can fail after its os.replace) is
+    removed; a file that the file system does not let go is named."""
+    notes=[*notes,*(n for path in (execution,*execution.parent.glob(f'.{execution.name}.*')) for n in remove(path))]
+    tell(['EVIDENCE INCOMPLETE',f'check_id: {check_id}',*(f'{k}: {json.dumps(v)}' for k,v in outcome.items()),
+          *(f'diagnostic: {n}' for n in notes),f'error: {error}',
+          'an execution.json that is still here is not a complete record: do not use it'])
 
 def boot_id()->str:
     try:return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
@@ -157,34 +180,37 @@ def run(argv=None):
     record_id=str(uuid.uuid4());artifact_dir=out/'artifacts';artifact_dir.mkdir(parents=True)
     env=os.environ|{'HOH_EVIDENCE_DIR':str(artifact_dir),'HOH_CHECK_ID':a.check_id,'HOH_CANDIDATE_ID':candidate['candidate_id'],'HOH_SPEC_SHA256':candidate['spec_sha256'],
          'HOH_CANDIDATE_FILE':str(candidate_file),'HOH_CHECK_RECORD_ID':record_id}
-    started=utcnow();command_started=False;interrupted=False;notes=[]
+    started=utcnow();command_started=False;interrupted=False;unproved=False;notes=[]
     def spawned():
         nonlocal command_started
         command_started=True
     begun=time.monotonic();failure=None
-    # Each handler only holds the outcome and its diagnostics: no I/O, no conversion that can raise (DC-PK10-RECORD D1).
+    # Each handler only holds outcome, group state and diagnostics: no I/O, no conversion that can raise (DC-PK10-RECORD D1, A1).
     try:rc,timed,duration=execute(entry['argv'],cwd,out/'stdout.log',out/'stderr.log',timeout,env=env,grace=CHILD_GRACE,on_spawn=spawned)
-    except OSError as exc:rc,timed,duration=127,False,0;failure=exc;notes=exc_notes(exc)
-    except (KeyboardInterrupt,Terminated) as exc:rc,timed,duration=130 if command_started else 127,False,0;interrupted=True;notes=exc_notes(exc)
+    except OSError as exc:rc,timed,duration=127,False,0;failure=exc;unproved,notes=group_state(exc,command_started)
+    except (KeyboardInterrupt,Terminated) as exc:
+        rc,timed,duration=130 if command_started else 127,False,0;interrupted=True;unproved,notes=group_state(exc,command_started)
     except GroupNotProved as exc:
         # CR-070: the cleanup could not prove the command's group empty; still a record, never a PASS. execute raises
         # one itself only from its timeout cleanup, at or after the deadline: 124, timed out. Any other is an execution
         # that failed after the spawn, recorded as an OSError there is (127, started).
         duration=time.monotonic()-begun;timed=command_started and duration>=timeout;rc=124 if timed else 127
-        notes=[f'{UNPROVED} {text_of(exc)}',*exc_notes(exc)]
+        unproved,notes=group_state(exc,command_started);notes.insert(0,f'{UNPROVED} {text_of(exc)}')
     except Exception as exc:
         # CR-070 (PK10-R-101): any other exception after the spawn whose cleanup could not prove the group empty is an
         # execution that failed after the spawn (127, started), its type and message first. One without such a note
         # leaves run_check as before.
-        if not (command_started and names_unproved(exc_notes(exc))):raise
-        duration=time.monotonic()-begun;rc,timed=127,False
-        notes=[exc_text(exc),*exc_notes(exc)]
-    unproved=names_unproved(notes);code=130 if interrupted else rc if 1<=rc<=125 else 1
+        unproved,notes=group_state(exc,command_started)
+        if not (command_started and unproved):raise
+        duration=time.monotonic()-begun;rc,timed=127,False;notes.insert(0,exc_text(exc))
+    # After an unproved group run_check's own messages wait for one bounded write at the end (tell).
+    said=[];say=said.append if unproved else lambda text:print(text,file=sys.stderr)
+    code=130 if interrupted else rc if 1<=rc<=125 else 1
     def complete():
         """Verify the candidate again, collect the artifacts and write execution.json."""
         finished=utcnow();unchanged=True
         try:verify(ROOT,candidate)
-        except Exception as exc:unchanged=False;print('Candidate changed: '+str(exc),file=sys.stderr)
+        except Exception as exc:unchanged=False;say('Candidate changed: '+str(exc))
         artifacts=[];missing=[]
         for name in entry.get('artifacts',[]):
             f=artifact_dir/name
@@ -212,7 +238,7 @@ def run(argv=None):
             except Exception as exc:error=exc_text(exc)
         if error is not None:
             evidence_incomplete(a.check_id,{'exit_code':rc,'timed_out':timed,'started':command_started,'duration_seconds':duration},
-                                notes,error,out/'execution.json')
+                                [*notes,*said],error,out/'execution.json')
             return code
     else:
         if failure is not None:(out/'stdout.log').write_bytes(b'');(out/'stderr.log').write_text(str(failure))
@@ -221,7 +247,8 @@ def run(argv=None):
             if not (out/name).exists():(out/name).write_bytes(b'')
         ref,unchanged,missing=complete()
     print(json.dumps(ref,ensure_ascii=False))
-    if missing:print('Declared artifacts missing: '+', '.join(missing),file=sys.stderr)
-    if running_as_root():print('WARNING: check ran as root; release evidence should come from the non-root development user.',file=sys.stderr)
+    if missing:say('Declared artifacts missing: '+', '.join(missing))
+    if running_as_root():say('WARNING: check ran as root; release evidence should come from the non-root development user.')
+    if said:tell(said)
     return 0 if rc==0 and not interrupted and unchanged and not missing else code
 if __name__=='__main__':sys.exit(main())
