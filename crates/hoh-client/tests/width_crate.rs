@@ -43,6 +43,18 @@ const BULLET_LIB: &str = "W1 lib-name";
 const BULLET_W2: &str = "W2 feature";
 const BULLET_W3_FILES: &str = "W3 files";
 const BULLET_W3_ENV: &str = "W3 env";
+
+/// Plant value of `UNBOUNDED_PROBE`. The dep-info command sets the variable so rustc
+/// prints `# env-dep:UNBOUNDED_PROBE=<this>`. Failure text names the variable only.
+const W3_ENV_PROBE_VALUE: &str = "plant-env-literal";
+
+fn dep_info_names_valued_probe(text: &str) -> bool {
+    text.lines().any(|line| {
+        line.trim()
+            .strip_prefix("# env-dep:UNBOUNDED_PROBE=")
+            .is_some_and(|rest| rest == W3_ENV_PROBE_VALUE)
+    })
+}
 const BULLET_W4: &str = "W4 rustdoc-json";
 const BULLET_W5_ORACLE: &str = "W5 oracle";
 const BULLET_W5_WIDTH: &str = "W5 width";
@@ -3527,12 +3539,27 @@ fn test_015_w3_planted_extra_file() {
 
 #[test]
 fn test_015_w3_planted_env_dep() {
-    // Same dep-info producer as `test_015_w3_planted_extra_file`. The variable
-    // is unset, so rustc records the name and no value.
+    // Same dep-info producer as `test_015_w3_planted_extra_file`. Amendment 15 G4b
+    // (R-1000): the command sets UNBOUNDED_PROBE to the plant literal. rustc prints
+    // `# env-dep:UNBOUNDED_PROBE=<literal>`. The parsed name and the W3 line keep
+    // the name only.
     let text = g3e_dep_info_text().expect("dep-info");
+    assert!(
+        dep_info_names_valued_probe(&text),
+        "plant accepted: dep-info omitted the valued UNBOUNDED_PROBE line"
+    );
     let (_, envs) = parse_dep_info(&text);
+    assert!(
+        envs.iter()
+            .all(|name| !name.contains('=') && !name.contains(W3_ENV_PROBE_VALUE)),
+        "parsed env name contains the planted value"
+    );
     assert_eq!(envs, vec!["UNBOUNDED_PROBE".to_owned()]);
     let err = judge_envs(&envs).expect_err("plant accepted: UNBOUNDED_PROBE passed W3 env");
+    assert!(
+        !err.contains('=') && !err.contains(W3_ENV_PROBE_VALUE),
+        "W3 env text contains the planted value"
+    );
     assert_eq!(err, format!("{BULLET_W3_ENV}: UNBOUNDED_PROBE"));
     record_plant("w3-env.txt", &err);
 }
@@ -7994,6 +8021,19 @@ fn test_t07s4b2_g3d_w5_registry() {
     let scratch = scratch_dir().expect("scratch");
     fs::write(scratch.path.join("Cargo.toml"), "[workspace]\n").expect("toml");
     let meta = g3d_registry_meta();
+    let id = meta["packages"]
+        .as_array()
+        .and_then(|packages| {
+            packages
+                .iter()
+                .find(|pkg| pkg["name"].as_str() == Some("serde"))
+        })
+        .and_then(|pkg| pkg["id"].as_str())
+        .unwrap_or("");
+    assert!(
+        id.starts_with("registry+https://github.com/rust-lang/crates.io-index#serde@"),
+        "plant accepted: cargo registry id is not registry+...#serde@<version>"
+    );
     check_w5_sources(&scratch.path, &meta)
         .unwrap_or_else(|err| panic!("plant accepted: registry source failed W5 ({err})"));
 }

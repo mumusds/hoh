@@ -7594,6 +7594,25 @@ fn test_t07s4b2_r800_builders_are_exempt() {
     }
 }
 
+/// Amendment 15 R-1010. A builder owner plus a second const parameter (`EXTRA`).
+/// An exemption keyed only by the owner path accepts `EXTRA`.
+#[test]
+fn test_t07s4b2_r1010_extra_const_param_on_builder_fails() {
+    let extra = R800_HIR_BUILD_INTERSECTION.replace("ADOPT_LAST_COLUMN", "EXTRA");
+    let hir = format!("{R800_HIR_BUILD_INTERSECTION}\n{extra}");
+    let hits = hir_const_bool_hits(&hir);
+    assert!(
+        hits.iter()
+            .any(|hit| hit == "rule=C3+ item=embedded::build_intersection const-generic"),
+        "plant accepted: rule=C3+ item=embedded::build_intersection const-generic did not fire ({hits:?})"
+    );
+    assert!(
+        hits.iter()
+            .any(|hit| hit == "rule=G4 item=embedded::build_intersection const-generic"),
+        "plant accepted: rule=G4 item=embedded::build_intersection const-generic did not fire ({hits:?})"
+    );
+}
+
 #[test]
 fn test_t07s4b2_r800_cbgn_const_bool_generic_fails() {
     let hits = hir_const_bool_hits(R800_HIR_BUILD_WITH);
