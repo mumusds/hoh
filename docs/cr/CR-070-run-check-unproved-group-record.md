@@ -1,8 +1,8 @@
 # CR-070 · run_check 对 GroupNotProved 写非 PASS 执行记录并保留 note
 
 ID：CR-070
-状态：DRAFT
-批准人：待两名互补的非 Claude 独立审查后，由 lead 依 CR-003 D1 批准并重锁
+状态：APPROVED
+批准人：CTO（主会话），依 CR-003 D1 预授权，2026-12-22。独立审查四轮，每轮两名互补的非 Claude 审查者：前三轮的半 A（Codex）都为 FAIL，依次按修复 1、DC-PK10-RECORD（D1～D4）和 Amendment 1（A1～A5，故障模型）修正；第 4 轮两半（Grok、agy）PASS，无 critical/high。审查记录 `reports/reviews/M4-preqa-PK10.md`
 日期：2026-12-22
 类别：CR-003 D1（修正受锁工具的缺陷，只加严）
 基线：`task/M4-preqa-pk10` 起点 `81c950dc5`（第 48 版）
