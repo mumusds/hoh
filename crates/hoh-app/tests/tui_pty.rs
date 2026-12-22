@@ -10184,14 +10184,18 @@ fn t010_workspace_from_real_producers() -> R {
             {
                 break;
             }
-            let (next, changed) = pty::scroll_step_checked(
+            let (next, changed) = pty::workspace_page_up(
                 &mut pty,
                 rows,
                 cols,
-                b"\x1b[5~",
                 &screen,
                 Duration::from_secs(5),
-                &|| Ok(()),
+                |s| {
+                    let lines: Vec<_> = s.lines().map(str::to_owned).collect();
+                    let top = workspace_top_chrome(&lines);
+                    let end = lines.len().saturating_sub(workspace_bottom_chrome(&lines));
+                    lines[top..end.max(top)].to_vec()
+                },
             )?;
             pages += 1;
             screen = next;

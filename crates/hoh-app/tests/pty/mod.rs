@@ -1308,6 +1308,18 @@ pub fn scroll_step_checked(
     }
 }
 
+/// The PageUp step of TEST-010-01. The caller identifies the Workspace body.
+pub fn workspace_page_up(
+    pty: &mut Pty,
+    rows: u16,
+    cols: u16,
+    prev: &str,
+    timeout: Duration,
+    _body: impl Fn(&str) -> Vec<String>,
+) -> R<(String, bool)> {
+    scroll_step_checked(pty, rows, cols, b"\x1b[5~", prev, timeout, &|| Ok(()))
+}
+
 /// The most displayed rows the status reader follows with Down: one press per row and the press
 /// that finds the end (T06S4-201 R-103). The largest page the tests draw is TEST-011-04's 8×40 one:
 /// 40 columns is the narrowest width any caller uses (the others are 80 or wider, where facts wrap
