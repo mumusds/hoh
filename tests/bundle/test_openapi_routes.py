@@ -112,10 +112,15 @@ class OpenApiRoutes(unittest.TestCase):
                 '        .route("/v1/runs/{run_id}", get(super::query::get_run))\n'
                 '        .route("/v1/runs/:run_id/tasks", axum::routing::get(tasks).post(add))\n'
                 '        .route("/v1/x(y)", get(h))\n'
+                '        // .route("/v1/commented", get(h))\n'
+                '        /* .route("/v1/block", get(h))\n           .route("/v1/block2", get(h)) */\n'
+                '        .route("/v1/x//y", get(h)) // a trailing comment\n'
                 '        .fallback(no_route)\n}\n')
         self.assertEqual(router_routes(source),{('post','/v1/commands'):'/v1/commands',('get','/v1/runs/{}'):'/v1/runs/{run_id}',
                                                 ('get','/v1/runs/{}/tasks'):'/v1/runs/:run_id/tasks',
-                                                ('post','/v1/runs/{}/tasks'):'/v1/runs/:run_id/tasks',('get','/v1/x(y)'):'/v1/x(y)'})
+                                                ('post','/v1/runs/{}/tasks'):'/v1/runs/:run_id/tasks',('get','/v1/x(y)'):'/v1/x(y)',
+                                                ('get','/v1/x//y'):'/v1/x//y'},
+                         'a commented-out route is no route; a // inside a path literal is no comment')
         refused={'a constant path':'        .route(RUNS, get(h))\n','any()':'        .route("/v1/a", any(h))\n',
                  'on()':'        .route("/v1/a", on(MethodFilter::GET, h))\n','a nested router':'        .nest("/v1", api())\n',
                  'a merged router':'        .merge(other())\n','a route service':'        .route_service("/v1/a", svc)\n',
