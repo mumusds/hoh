@@ -73,15 +73,15 @@ CR-069 之后，`tools/common.py` 的 `terminate_group()` 返回它达到的结�
    - 读取期间日志被截短时，快照保留截短之前已读到的前缀，不另作说明：这符合“以那一刻看到的大小为界”。
    - 诊断的位置：`stderr.log` 的末尾依次是结果的诊断（第 1、2、3、7 条）、`stdout.log` 发布中的问题、它自己发布中的问题。`stdout.log` 只在自己的内容被省略时写上自己的问题，所以记录里的空 `stdout.log` 表示命令没有输出（或日志文件已不存在）。
    - 没有出现 `GroupNotProved` 的路径不变，记录和两个日志与修复前逐字节相同：有 note 时原地追加（第 2、3 条）。
-7. **其他在途异常（修复 1，lead 裁定 R1-b，PK10-R-101）。** 启动之后逃出 `execute()` 的任何 `Exception`（不是其他 `BaseException`），只要带着 `GroupNotProved` note：按第 6 条发布快照，`stderr.log` 先追加一行 `<异常类型名>: <消息>`，再追加它的每一条 note；异常或 note 转成文字时自身出错的，以固定文字 `message unavailable` 代替消息（修复 2，D1，PK10-R-203；第 1、3 条的消息同样处理），类型名也读不出时整行是固定文字 `exception text unavailable`（修复 3，A2，PK10-R-301；第 6、8 条的错误文字同样处理）；记 `exit_code=127`、`started=true`、`timed_out=false`，`duration_seconds` 取真实时长（同第 1 条）；照常打印记录引用，`run_check` 返回 1。`KeyboardInterrupt` 与 `Terminated` 仍按第 2 条记 130。不带 `GroupNotProved` note 的异常不变：照旧逃出，`run_check` 以 traceback 和退出码 1 结束，没有记录（见“未纳入”）。
+7. **其他在途异常（修复 1，lead 裁定 R1-b，PK10-R-101）。** 启动之后逃出 `execute()` 的任何 `Exception`（不是其他 `BaseException`），只要带着 `GroupNotProved` note（或按第 9 条判为未被证明）：按第 6 条发布快照，`stderr.log` 先追加一行 `<异常类型名>: <消息>`，再追加它的每一条 note；异常或 note 转成文字时自身出错的，以固定文字 `message unavailable` 代替消息（修复 2，D1，PK10-R-203；第 1、3 条的消息同样处理），类型名也读不出时整行是固定文字 `exception text unavailable`（修复 3，A2，PK10-R-301；第 6、8 条的错误文字同样处理）；记 `exit_code=127`、`started=true`、`timed_out=false`，`duration_seconds` 取真实时长（同第 1 条）；照常打印记录引用，`run_check` 返回 1。`KeyboardInterrupt` 与 `Terminated` 仍按第 2 条记 130。按第 9 条不属于未被证明的异常不变：照旧逃出，`run_check` 以 traceback 和退出码 1 结束，没有记录（见“未纳入”）。
 8. **先确定结果，证据不完整时明说（修复 2，D1、D3，PK10-R-202）。** 各个异常处理只确定退出码、`timed_out`、`started`、时长和诊断行，不做 I/O，也不做可能抛出异常的转换。之后若第 6 条的重试、任何一次摘要或 `atomic_json` 仍然失败，`run_check` 在自己的 stderr 上写出一整块：首行只有 `EVIDENCE INCOMPLETE`，其后是 `check_id`、`exit_code`、`timed_out`、`started`、`duration_seconds`、每一条诊断和错误，末行说明仍然留下的 `execution.json` 不是完整记录、不得使用。`atomic_json` 留下的 `execution.json` 及其临时文件随之删除，删除失败时再试一次；只要文件系统接受删除，就不留下它们，否则诊断写明留下的是哪个文件（修复 3，A4，PK10-R-304）。返回该结果的非 0 退出码（124、130 或 1）。不返回 0，也不以 traceback 代替结果。这只用于组未被证明为空的执行；其他执行的记录写不出时照旧以 traceback 结束。
-9. **组的状态只读一次，读不出即未证明（修复 3，A1，PK10-R-300）。** 一个函数在任何文字转换之前读一次异常的 note，同时给出状态和诊断，之后不再读异常，也不从转换后的文字推断状态。下列任一成立即为未被证明：异常是 `GroupNotProved`；任何一条 note 带有 `GroupNotProved:` 标记；命令启动之后 note 读不出（包括 `__notes__` 不是列表，或其中有不是字符串的项），此时诊断为 `notes unavailable` 或各条 note 的文字。读取的是异常自己的列表，不经过其类型或列表子类改写的读取方法。启动之前 note 读不出的其他异常照旧逃出。
+9. **组的状态只读一次，读不出即未证明（修复 3，A1，PK10-R-300）。** 一个函数在任何文字转换之前读一次异常的 note，同时给出状态和诊断，之后不再读异常，也不从转换后的文字推断状态。下列任一成立即为未被证明：异常是 `GroupNotProved`；任何一条 note 带有 `GroupNotProved:` 标记；异常的 `__context__` 是 `GroupNotProved`；命令启动之后 note 读不出（包括 `__notes__` 不是列表，或其中有不是字符串的项），此时诊断为 `notes unavailable` 或各条 note 的文字。读取的是异常自己的列表，不经过其类型或列表子类改写的读取方法。在途异常拒绝附加 note 时，`execute()` 里的 `add_note` 自己失败，逃出的是另一个异常，它的 `__context__` 就是那个 `GroupNotProved`；其文字作为一条 `GroupNotProved:` 诊断补进 `stderr.log`，结果按逃出的那个异常确定（PK10-F3-1）。启动之前 note 读不出的其他异常照旧逃出。
 10. **`run_check` 自己的 stderr（修复 3，A3，PK10-R-302、R-303）。** 组未被证明为空时，第 8 条的整块和其他消息（候选已改变、缺少声明工件、以 root 运行）都直接写描述符 2，不经过 Python 的缓冲：每次至多 `PIPE_BUF` 字节，只在 `poll` 报告可写之后写，全部加起来至多等待 5 秒（`STDERR_LIMIT`），之后放弃并返回。写出记录时，这些消息在记录引用之后一次写出。所以 stderr 写满、已关闭、为 `/dev/full` 或读端已关闭时，进程的实际退出码仍是该结果的 124、130 或 1。组被证明为空时，这些消息照旧用 `print`。
 
 ## 故障模型（修复 3，A5）
 
 第 1～10 条在下列故障下成立：
-- `execute()` 能抛出的异常，消息和 note 任意（拒绝附加 note 的异常除外，见“未纳入”）。
+- `execute()` 能抛出的异常，消息和 note 任意，包括拒绝附加 note 的异常（第 9 条）。
 - `run_check` 在这条路径上的任何文件操作出现操作系统错误，一次或持续。
 - `run_check` 的 stderr 写满、已关闭或损坏。
 - 存活成员经继承的描述符写入。
@@ -150,6 +150,5 @@ CR-069 之后，`tools/common.py` 的 `terminate_group()` 返回它达到的结�
 - 启动之后的 `OSError` 路径把 `stdout.log` 清空、用 `str(exc)` 覆盖 `stderr.log`（组未被证明为空时除外，见第 3 条）；信号与 `OSError` 记录的 `duration_seconds` 记 0。两者都是既有行为，本 CR 不改。
 - **快照的限制（第 6 条）。** 组未被证明为空时，记录引用的日志是写记录时取的快照：快照之后存活成员的输出不在其中，它写进旧的、已解除链接的 inode，成员结束后随之释放。快照以读取那一刻看到的大小为界，那一刻正在进行的写入可能只有一部分在其中。这样的记录本来就不是 PASS；结束这类成员属于 COMMON-TERMGROUP-NORMAL/-CGROUP，不在本 CR 内。
 - **保证的边界（D4，PK10-R-200）。** 快照只防存活成员经它**继承的描述符**写入。同一用户的进程按文件名打开日志就能改写它，和它能改写 `execution.json` 一样；同一用户的工具都防不住这一点。摘要之后的改写由 `verify_ref` 查出；发布与摘要之间的改写查不出（把日志换成 FIFO 还会让摘要一直等待）。两种情况下记录都不是 PASS。
-- **拒绝附加 note 的异常（修复 3 自查）。** 在途异常的 `__notes__` 从一开始就读不出（读取时抛出异常）时，`execute()` 里的 `add_note` 自己失败，逃出 `execute()` 的是另一个不带 note 的异常，它的 `__context__` 是 `GroupNotProved`。第 9 条看不到标记，按没有出现 `GroupNotProved` 处理。今天没有调用方会抛出这样的异常；记录仍是 127，不是 PASS。
 - **note 可读且不带 `GroupNotProved` 的其他在途异常（第 7、9 条之外）。** 照旧逃出 `main()`，没有记录，与本 CR 之前相同。
 - **PK10-R-102（待办）。** 第 1 条把已启动且耗时不少于超时值的直接 `GroupNotProved` 判为超时，依赖“直接抛出的只有超时清理”这一前提。

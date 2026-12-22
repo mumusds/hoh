@@ -43,12 +43,15 @@ def group_state(exc:BaseException,started:bool)->tuple[bool,list[str]]:
     """Whether `exc` from execute leaves the command's group unproved, and the notes execute attached to it: an unproved
     group, signals recorded during the cleanup (CR-069). The only read of the notes, before any of them or the message
     becomes text, which may change them (DC-PK10-RECORD A1). It fails closed: once the command `started`, notes that cannot
-    be read mean an unproved group. The object's own list is read, whatever code its classes put in front of it."""
+    be read mean an unproved group. The object's own list is read, whatever code its classes put in front of it. An exception
+    that took no note makes execute's add_note fail: what escapes instead has the GroupNotProved as its context, whose text
+    then becomes the note (PK10-F3-1)."""
     raw,unproved=['notes unavailable'],started
     try:
         try:raw=[*list.__iter__(object.__getattribute__(exc,'__notes__'))]
         except AttributeError:raw=[]
         unproved=any([str.startswith(n,UNPROVED) for n in raw])
+        if not unproved and isinstance(exc.__context__,GroupNotProved):unproved=True;raw.append(f'{UNPROVED} {text_of(exc.__context__)}')
     except BaseException:pass
     return unproved or isinstance(exc,GroupNotProved),[text_of(n) for n in raw]
 
