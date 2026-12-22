@@ -1669,3 +1669,50 @@ fn s5b3_timeline_home_keeps_the_title_and_anchor_in_the_wrapped_page() {
         "Home lost the Timeline title, keys or anchor: {rows:?}"
     );
 }
+
+/// The `> #` reader shared with the PTY tests (`keyboard/click.rs` `list_rows`,
+/// `keyboard/s3a/s3b.rs` `visible_events` and `marked_rows`): a row is a marker when it
+/// starts with `> #` and the next token is the event number. Continuation rows are not markers.
+fn pty_marker_seqs(rows: &[String]) -> Vec<u64> {
+    markers(rows)
+}
+
+/// T08ANC-R-303: public text `> #<n>` on a continuation is drawn in the marker column, so the
+/// frame has two marker rows, or the reader reports that number instead of the selected block.
+#[test]
+fn t08anc_r303_a_continuation_that_reads_as_a_marker_is_not_the_selection() {
+    // `> #1 note ` is 10 cells. Thirty `a`s fill a 40-column line; the following `>` starts
+    // the next row, so that row's public text is `> #88 …`. The editor prompt is also `>`,
+    // so the check is the `> #` reader, not every row that starts with `>`.
+    let summary = format!("{} > #88 not-a-marker", "a".repeat(30));
+    let mut failures = Vec::new();
+    let (_dir, app) = load_page(page_with(1, 1, |_| summary.clone()));
+    let rows = draw(&app, 40, 16);
+    let lookalike = rows.iter().find(|row| row.contains("#88"));
+    let marked = pty_marker_seqs(&rows);
+    if lookalike.is_none() || marked != [1] || lookalike.is_some_and(|row| row.starts_with('>')) {
+        failures.push(format!(
+            "selected: reader {marked:?}, look-alike {lookalike:?}\n{}",
+            rows.join("\n")
+        ));
+    }
+
+    // The same continuation on a block that is not selected is the only `> #` row.
+    let (_dir, app) = load_page(page_with(1, 2, |seq| {
+        if seq == 1 {
+            summary.clone()
+        } else {
+            "word".to_owned()
+        }
+    }));
+    let rows = draw(&app, 40, 24);
+    let lookalike = rows.iter().find(|row| row.contains("#88"));
+    let marked = pty_marker_seqs(&rows);
+    if lookalike.is_none() || marked != [2] || lookalike.is_some_and(|row| row.starts_with('>')) {
+        failures.push(format!(
+            "unselected: reader {marked:?}, look-alike {lookalike:?}\n{}",
+            rows.join("\n")
+        ));
+    }
+    assert!(failures.is_empty(), "T08ANC-R-303:\n{failures:#?}");
+}
