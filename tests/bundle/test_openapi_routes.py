@@ -44,6 +44,26 @@ def closing(text,start):
         i+=1
     raise ValueError('unbalanced parentheses')
 
+def uncommented(source):
+    """`source` without its // and /* */ comments (a commented-out .route( is no route); string literals are kept whole,
+    so a // inside a path is no comment."""
+    out=[];i=0
+    while i<len(source):
+        if source[i]=='"':
+            j=i+1
+            while source[j]!='"':j+=2 if source[j]=='\\' else 1
+            out.append(source[i:j+1]);i=j+1
+        elif source.startswith('//',i):
+            i=source.find('\n',i)
+            if i<0:break
+        elif source.startswith('/*',i):
+            end=source.find('*/',i+2)
+            if end<0:raise ValueError('unterminated block comment')
+            out.append(' ');i=end+2
+        else:
+            out.append(source[i]);i+=1
+    return ''.join(out)
+
 def chain(expr):
     """The calls of a method router expression at depth 0: get(h).layer(l) -> ['get', 'layer']; a qualified function
     (axum::routing::get) by its last name."""
@@ -60,10 +80,10 @@ def chain(expr):
     return names
 
 def router_routes(source):
-    """{(method, template): path} of fn routes in `source`. Raises ValueError for anything the guard cannot read: no fn
-    routes, a .route( without a string literal path, a method router that is not METHOD(...)[.METHOD(...)|.MODIFIER(...)]*,
-    or a call that adds routes elsewhere (UNREAD)."""
-    m=re.search(r'^(?:pub(?:\([^)]*\))?\s+)?fn routes\(.*?^\}',source,re.S|re.M)
+    """{(method, template): path} of fn routes in `source`, comments left out. Raises ValueError for anything the guard
+    cannot read: no fn routes, a .route( without a string literal path, a method router that is not
+    METHOD(...)[.METHOD(...)|.MODIFIER(...)]*, or a call that adds routes elsewhere (UNREAD)."""
+    m=re.search(r'^(?:pub(?:\([^)]*\))?\s+)?fn routes\(.*?^\}',uncommented(source),re.S|re.M)
     if not m:raise ValueError('fn routes not found')
     body=m.group(0)
     for name in UNREAD:
