@@ -12,10 +12,12 @@ OPENAPI=ROOT/'contracts/openapi.json'
 METHODS=('get','put','post','delete','options','head','patch','trace')
 # What a method router chain may add besides methods without changing which path and method it serves.
 MODIFIERS=('layer','route_layer','with_state')
-# Router calls that add routes this reader does not see: one of them in fn routes fails the guard.
-UNREAD=('nest','nest_service','merge','route_service')
+# Router calls that add routes this reader does not see: one of them in fn routes, or one of them or a .route( outside
+# fn routes, fails the guard (a fallback service serves paths no .route( names).
+UNREAD=('nest','nest_service','merge','route_service','fallback_service')
 # Declared in contracts/openapi.json, not routed yet: (method, path) -> owner. An entry leaves when its owner routes it
-# (or a CR removes the declaration); a stale entry fails test_every_deferral_is_declared_and_unrouted.
+# (or a CR removes the declaration); a stale entry fails test_every_deferral_is_declared_and_unrouted. Both tests look an
+# entry up by (method, template(path)) (deferrals()).
 DEFERRED={
     ('get','/v1/specs'):'M6-T02 (CR-031)',
     ('get','/v1/capabilities'):'owner decision pending (lead ruling CRB-2)',
@@ -30,39 +32,78 @@ def template(path):
     path=re.sub(r'\{[^}*/][^}/]*\}','{}',path)
     return re.sub(r'(?<=/):[^/]+','{}',path)
 
+# Where a Rust literal may start: a raw string r".." r#".."# (any number of #; br, cr too), a string ".." b".." c".." or a
+# char or byte literal 'x' b'x' -- or a lifetime 'a, which literal_end tells apart. A prefix letter ending a name is none.
+LITERAL=re.compile(r"""(?<!\w)[bc]?r(#*)"|(?<!\w)[bc]?"|"|(?<!\w)b'|'""")
+
+def literal_end(text,i):
+    """The index past the Rust literal starting at text[i], or None where none starts (a lifetime or label 'a is none).
+    A raw string has no escapes and ends at its quote followed by as many # as it opened with; a quote inside a char or
+    byte literal ('"', b'"', '\\'') delimits no string. Raises ValueError for a literal that does not end."""
+    m=LITERAL.match(text,i)
+    if not m:return None
+    if m.group(1) is not None:
+        end=text.find('"'+m.group(1),m.end())
+        if end<0:raise ValueError('unterminated raw string literal')
+        return end+1+len(m.group(1))
+    j=m.end()
+    if text[j-1]=='"':
+        while j<len(text) and text[j]!='"':j+=2 if text[j]=='\\' else 1
+        if j>=len(text):raise ValueError('unterminated string literal')
+        return j+1
+    if text.startswith('\\',j):
+        end=text.find("'",j+2)
+        if end<0:raise ValueError('unterminated character literal')
+        return end+1
+    return j+2 if text.startswith("'",j+1) else None
+
 def closing(text,start):
-    """The index of the parenthesis closing the one at text[start]; parentheses inside string literals do not count."""
+    """The index of the bracket closing the ( or { at text[start]; brackets inside literals do not count."""
+    opening=text[start];closer={'(':')','{':'}'}[opening]
     depth=0;i=start
     while i<len(text):
-        ch=text[i]
-        if ch=='"':
-            i+=1
-            while text[i]!='"':i+=2 if text[i]=='\\' else 1
-        elif ch=='(':depth+=1
-        elif ch==')':
+        end=literal_end(text,i)
+        if end is not None:i=end;continue
+        if text[i]==opening:depth+=1
+        elif text[i]==closer:
             depth-=1
             if depth==0:return i
         i+=1
-    raise ValueError('unbalanced parentheses')
+    raise ValueError('unbalanced '+('parentheses' if opening=='(' else 'braces'))
 
 def uncommented(source):
-    """`source` without its // and /* */ comments (a commented-out .route( is no route); string literals are kept whole,
-    so a // inside a path is no comment."""
+    """`source` without its // and /* */ comments (a commented-out .route( is no route); a block comment ends where its
+    nesting does, as in Rust: /* /* */ still comments. Literals are kept whole, so a // inside a path is no comment."""
     out=[];i=0
     while i<len(source):
-        if source[i]=='"':
-            j=i+1
-            while source[j]!='"':j+=2 if source[j]=='\\' else 1
-            out.append(source[i:j+1]);i=j+1
+        end=literal_end(source,i)
+        if end is not None:
+            out.append(source[i:end]);i=end
         elif source.startswith('//',i):
             i=source.find('\n',i)
             if i<0:break
         elif source.startswith('/*',i):
-            end=source.find('*/',i+2)
-            if end<0:raise ValueError('unterminated block comment')
-            out.append(' ');i=end+2
+            depth=0
+            while True:
+                if source.startswith('/*',i):depth+=1;i+=2
+                elif source.startswith('*/',i):
+                    depth-=1;i+=2
+                    if depth==0:break
+                elif i>=len(source):raise ValueError('unterminated block comment')
+                else:i+=1
+            out.append(' ')
         else:
             out.append(source[i]);i+=1
+    return ''.join(out)
+
+def blanked(text):
+    """`text` with each literal turned into a string literal of spaces as long as it: the words, brackets and calls in a
+    literal are no code to the guard, and every index still points at the same place in `text`."""
+    out=[];i=0
+    while i<len(text):
+        end=literal_end(text,i)
+        if end is None:out.append(text[i]);i+=1
+        else:out.append('"'+' '*(end-i-2)+'"');i=end
     return ''.join(out)
 
 def chain(expr):
@@ -82,19 +123,33 @@ def chain(expr):
 
 def router_routes(source):
     """{(method, template): path} of fn routes in `source`, comments left out. Raises ValueError for anything the guard
-    cannot read: no fn routes, a .route( without a string literal path, a method router that is not
-    METHOD(...)[.METHOD(...)|.MODIFIER(...)]*, or a call that adds routes elsewhere (UNREAD)."""
-    m=re.search(r'^(?:pub(?:\([^)]*\))?\s+)?fn routes\(.*?^\}',uncommented(source),re.S|re.M)
-    if not m:raise ValueError('fn routes not found')
-    body=m.group(0)
+    cannot read: not exactly one fn routes, a .route( or an UNREAD call outside its body, a #[cfg attribute, cfg!(, an
+    if or match expression or an UNREAD call in it, a .route( without a string literal path, or a method router that is
+    not METHOD(...)[.METHOD(...)|.MODIFIER(...)]*. What a literal holds is none of these."""
+    text=uncommented(source);code=blanked(text)
+    found=len(re.findall(r'\bfn\s+routes\b',code))
+    if not found:raise ValueError('fn routes not found')
+    if found>1:raise ValueError(f'{found} fn routes found: this guard reads exactly one')
+    head=re.search(r'\bfn\s+routes\b[^;{]*\{',code)
+    if not head:raise ValueError('fn routes has no body')
+    start=head.end()-1;end=closing(code,start);body=code[start:end+1]
+    for name in ('route',)+UNREAD:
+        if re.search(r'\.'+name+r'\s*\(',code[:start]+code[end+1:]):
+            raise ValueError(f'a .{name}( call outside fn routes: this guard reads routes in fn routes only')
+    if re.search(r'#\s*!?\s*\[\s*cfg',body):
+        raise ValueError('fn routes has a #[cfg attribute: a conditional route this guard does not read')
+    if re.search(r'\bcfg\s*!\s*\(',body):raise ValueError('fn routes calls cfg!(: a conditional route this guard does not read')
+    for article,keyword in (('an','if'),('a','match')):
+        if re.search(r'\b'+keyword+r'\b',body):
+            raise ValueError(f'fn routes has {article} {keyword} expression: a conditional route this guard does not read')
     for name in UNREAD:
         if re.search(r'\.'+name+r'\s*\(',body):raise ValueError(f'fn routes calls .{name}(, whose routes this guard does not read')
     routes={}
     for call in re.finditer(r'\.route\s*\(',body):
-        end=closing(body,call.end()-1);args=body[call.end():end]
+        close=closing(body,call.end()-1);args=text[start+call.end():start+close]
         lit=re.match(r'\s*"([^"\\]*)"\s*,(.*?),?\s*$',args,re.S)
         if not lit:raise ValueError(f'a .route( without a string literal path: {args.strip()[:80]!r}')
-        path,expr=lit.groups();names=chain(expr)
+        path=lit.group(1);names=chain(body[call.end()+lit.start(2):call.end()+lit.end(2)])
         if names[0] not in METHODS or any(n not in METHODS+MODIFIERS for n in names[1:]):
             raise ValueError(f'route {path}: method router {names} is not a method followed by methods or {MODIFIERS}')
         for method in (n for n in names if n in METHODS):routes[(method,template(path))]=path
@@ -104,20 +159,26 @@ def openapi_operations(spec):
     """{(method, template): path} of every operation in an OpenAPI document."""
     return {(method,template(path)):path for path,item in spec['paths'].items() for method in item if method in METHODS}
 
+def deferrals():
+    """{(method, template): path} of DEFERRED: the one key both tests look a deferral up by, so that a deferral is found
+    whatever names its path gives its parameters."""
+    return {(method,template(path)):path for method,path in DEFERRED}
+
 class OpenApiRoutes(unittest.TestCase):
     def setUp(self):
         self.routed=router_routes(ROUTER.read_text(encoding='utf-8'))
         self.declared=openapi_operations(json.loads(OPENAPI.read_text(encoding='utf-8')))
 
     def test_every_openapi_operation_is_routed_or_deferred(self):
+        deferred=deferrals()
         missing=sorted(f'{m.upper()} {path}' for (m,t),path in self.declared.items()
-                       if (m,t) not in self.routed and (m,path) not in DEFERRED)
+                       if (m,t) not in self.routed and (m,t) not in deferred)
         self.assertEqual(missing,[],f'declared in {OPENAPI.relative_to(ROOT)}, not routed by fn routes in '
                                     f'{ROUTER.relative_to(ROOT)} and not in DEFERRED with an owner')
 
     def test_every_deferral_is_declared_and_unrouted(self):
-        stale=sorted(f'{m.upper()} {path}: '+('routed' if (m,template(path)) in self.routed else 'not declared')
-                     for m,path in DEFERRED if (m,template(path)) in self.routed or (m,template(path)) not in self.declared)
+        stale=sorted(f'{m.upper()} {path}: '+('routed' if (m,t) in self.routed else 'not declared')
+                     for (m,t),path in deferrals().items() if (m,t) in self.routed or (m,t) not in self.declared)
         self.assertEqual(stale,[],'DEFERRED entries to remove')
         self.assertTrue(all(isinstance(owner,str) and owner.strip() for owner in DEFERRED.values()),'a deferral without an owner')
 
@@ -251,6 +312,23 @@ class OpenApiRoutes(unittest.TestCase):
               'char':("const C: char = '\\u{22;\n",'unterminated character literal')}
         for case,(source,message) in tail.items():
             with self.subTest(case=case):self.assertRefused(self.ROUTES+source,message)
+
+    def test_r150_cfg_items_outside_fn_routes_and_words_in_literals_are_read(self):
+        source=('#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { if true { assert!(matches!(1, 1)); } }\n}\n'
+                'const DOC: &str = "fn routes .route( .merge( #[cfg";\n'
+                +self.ROUTES.replace(self.TEAM,'.route("/v1/if/match/cfg!(x)/{id}", get(h))',1)
+                +'#[cfg(debug_assertions)]\nfn hook(r: Router) -> Router {\n    r\n}\n')
+        self.assertEqual(router_routes(source),{('get','/v1/runs/{}'):'/v1/runs/{run_id}',
+                                                ('get','/v1/if/match/cfg!(x)/{}'):'/v1/if/match/cfg!(x)/{id}'})
+
+    def test_r150_a_fn_routes_without_a_body_is_refused(self):
+        self.assertRefused('fn routes() -> Router;\nfn other() {\n}\n','fn routes has no body')
+
+    def test_r151_a_lifetime_is_no_char_literal(self):
+        source=("fn routes<'a>(shared: &'a Shared) -> Router {\n    let _: &'static str = \"\";\n    Router::new()\n"
+                '        // .route("/v1/commented", get(h))\n        .route("/v1/a", get(h))\n}\n'
+                "fn helper<'b>(x: &'b str) -> &'b str { x }\n")
+        self.assertEqual(router_routes(source),{('get','/v1/a'):'/v1/a'})
 
     # PK10-R-152: both tests look a deferral up by (method, template(path)).
     def test_r152_a_deferral_is_found_whatever_its_parameter_names(self):
