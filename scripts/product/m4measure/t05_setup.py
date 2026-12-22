@@ -187,6 +187,21 @@ class Blocks(setup.Chain):
         check(what, got.ok, 'deadline')
         return got.value
 
+    def _dispatches(self, checkpoint, *, watermark=None):
+        # ADR-024 decision 1 includes runtime notices for the whole run. A supervision
+        # dispatch can straddle the CTO checkpoint even though C1 is already accepted.
+        run = self.load_run
+        allocated = self.matching('supervisor.allocated', run)
+        resolved = self.matching('runner.received', run) + self.matching('supervisor.withdrawn', run)
+        if watermark is not None:
+            # Replay sees only the events through the preparation snapshot.
+            allocated = [e for e in allocated if e['seq'] <= watermark]
+            resolved = [e for e in resolved if e['seq'] <= watermark]
+        pending = {e['payload']['attempt_id'] for e in allocated if e['seq'] < checkpoint}
+        pending -= {e['payload']['attempt_id'] for e in resolved if e['seq'] < checkpoint}
+        resolved_later = {e['payload']['attempt_id'] for e in resolved if e['seq'] > checkpoint}
+        return pending, resolved_later
+
     def build(self, expected: Path) -> str:
         self.prepare()
         proof = self.prove()
@@ -238,6 +253,13 @@ class Blocks(setup.Chain):
             e for e in self.matching('handoff.delivered', run)
             if e['payload'].get('role') == 'cto' and e['payload'].get('message_id') == message_id
             and e['payload'].get('role_epoch') == prepared['payload']['role_epoch']]))
+
+        # CTO delivery can precede the runner's receipt or the supervisor's withdrawal.
+        def dispatches_resolved():
+            pending, resolved_later = self._dispatches(prepared['seq'])
+            return pending <= resolved_later
+
+        self._await(Reason.HANDOFF_PAYLOAD.value, dispatches_resolved)
         snapshot = self.snapshot(run)
         self.caught_up(10, snapshot, 'block preparation')
         self.watermark = snapshot['watermark']
@@ -511,14 +533,7 @@ class Blocks(setup.Chain):
         applied = sorted(e['payload']['decision_id'] for e in decisions if e['seq'] < handoff['seq'])
         emitted = {m['attempt_id'] + '/' + m['message_id'] for _, m in sent}
         check(Reason.HANDOFF_DECISIONS, set(applied) <= emitted, 'unknown applied decision')
-        # ADR-024 decision 1 includes runtime notices for the whole run. A supervision
-        # dispatch can straddle the CTO checkpoint even though C1 is already accepted.
-        checkpoint = handoff['seq']
-        allocated = {e['payload']['attempt_id'] for e in self.matching('supervisor.allocated', run)
-                     if e['seq'] < checkpoint}
-        resolved = self.matching('runner.received', run) + self.matching('supervisor.withdrawn', run)
-        pending = allocated - {e['payload']['attempt_id'] for e in resolved if e['seq'] < checkpoint}
-        resolved_later = {e['payload']['attempt_id'] for e in resolved if e['seq'] > checkpoint}
+        pending, resolved_later = self._dispatches(handoff['seq'], watermark=self.watermark)
         check(Reason.HANDOFF_PAYLOAD, pending <= resolved_later, 'pending dispatch never received or withdrawn')
         unacked = sorted(attempt + '/dispatch' for attempt in pending)
         expected = {
