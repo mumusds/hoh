@@ -373,6 +373,9 @@ fn flake_89_page_up_waits_for_the_body_after_the_event_count() -> R {
             "{screen}"
         );
         assert!(!screen.contains("285"), "{screen}");
+        if !turn {
+            assert!(screen.ends_with("356 · #355"), "{screen}");
+        }
     }
     Ok(())
 }
@@ -1076,6 +1079,36 @@ fn low21_mut_a_program_that_ends_after_the_read_is_named_ended_not_waiting() -> 
         )
         .into()),
     }
+}
+
+/// PK6A1-R-100. Keep the child unreaped throughout the step. Even a zombie
+/// still has its original start time. Only reap after observing Z ourselves.
+#[test]
+fn pk6a1_r_100_a_program_reaped_late_ended_after_it_read_the_key() -> R {
+    let world = World::new()?;
+    let mut pty = pty::Pty::new(10, 60)?;
+    let script = scroll_script(&["read_key()"]);
+    let mut child =
+        world.spawn_pty(&pty, OsStr::new("/usr/bin/python3"), &["-c", &script], true)?;
+    let prev = pty::screen_until(&pty, 10, 60, WAIT, |s| s.contains("ready"))?;
+    let pid = child.0.id();
+    let fences = pty::watch_fences();
+    let timeout = Duration::from_secs(5);
+    let step = pty::scroll_step_checked(&mut pty, 10, 60, DOWN, &prev, timeout, &|| Ok(()));
+    let end = Instant::now() + timeout;
+    while pty::proc_state(pid)? != Some('Z') {
+        assert!(Instant::now() < end, "child {pid} never reached Z");
+        std::thread::yield_now();
+    }
+    assert!(child.0.wait()?.success());
+    assert!(fences.asked().is_empty());
+    let error = step.expect_err("the child exited without drawing another frame");
+    assert!(
+        error.downcast_ref::<pty::ScrollStepError>().is_none()
+            && error.to_string().contains("ended after it read the key"),
+        "{error:?}"
+    );
+    Ok(())
 }
 
 /// DC-LOW21-MUT, F1 step 2's foreground re-check: once the key is read, the terminal's foreground program must still
@@ -1957,6 +1990,131 @@ fn stdin_pollfd(address: u64, fds: &mut [u8]) -> std::io::Result<()> {
     assert_eq!(fds.len(), 8);
     fds[4..6].copy_from_slice(&1_i16.to_ne_bytes());
     Ok(())
+}
+
+/// P6A-R1. Fail each of the three reads in a sample. A stale pollfd
+/// address can fail even for a live program about to re-enter poll.
+#[test]
+fn pk6a1_r_100_input_wait_retries_live_reads_and_names_ended_processes() {
+    use std::cell::Cell;
+    use std::io::Error;
+    let mut wrong = Vec::new();
+    for site in ["syscall", "pollfd", "recheck"] {
+        for state in ["transient", "persistent", "gone", "released", "Z", "X"] {
+            let faults = Cell::new(0);
+            let fail = || {
+                if state == "transient" && faults.get() != 0 {
+                    return Ok(());
+                }
+                faults.set(faults.get() + 1);
+                Err(Error::other(format!("{site} failure {}", faults.get())))
+            };
+            let mut second = false;
+            let mut states = 0;
+            let timeout = Duration::from_millis(100);
+            let started = Instant::now();
+            let answer = pty::input_wait_by(
+                4242,
+                timeout,
+                false,
+                |address, fds| {
+                    if site == "pollfd" {
+                        fail()?;
+                    }
+                    stdin_pollfd(address, fds)
+                },
+                &mut |path| {
+                    if path == "/proc/4242/stat" {
+                        states += 1;
+                        return match state {
+                            "gone" => Err(std::io::ErrorKind::NotFound.into()),
+                            "released" => Err(rustix::io::Errno::SRCH.into()),
+                            "Z" | "X" => Ok(format!("4242 (a ) b) {state} 1 2 3")),
+                            _ => Ok("4242 (live) S 1 2 3".into()),
+                        };
+                    }
+                    assert_eq!(path, "/proc/4242/syscall");
+                    if site == "syscall" || (site == "recheck" && second) {
+                        second = false;
+                        fail()?;
+                    } else {
+                        second = true;
+                    }
+                    Ok(format!("{POLL_CALL} 0x10 0x1\n"))
+                },
+            );
+            let elapsed = started.elapsed();
+            let count = faults.get();
+            let good = match state {
+                "transient" => answer.is_ok() && count == 1 && elapsed >= Duration::from_millis(2),
+                "persistent" => {
+                    count > 1
+                        && elapsed >= timeout
+                        && answer.as_ref().is_err_and(|e| {
+                            e.to_string().contains(&format!("{site} failure {count}"))
+                        })
+                }
+                _ => {
+                    count == 1
+                        && elapsed < timeout
+                        && answer
+                            .as_ref()
+                            .is_err_and(|e| e.to_string().contains("ended"))
+                }
+            };
+            if !good || states != count {
+                wrong.push(format!("{site}/{state}: {answer:?} after {elapsed:?}, {count} failures, {states} state reads"));
+            }
+        }
+    }
+
+    // P6A-R1-c. Require POLLIN and the same call across the pollfd read.
+    for out_only in [true, false] {
+        let mut reads = 0u32;
+        let answer = pty::input_wait_by(
+            4242,
+            Duration::from_millis(30),
+            false,
+            |address, fds| {
+                stdin_pollfd(address, fds)?;
+                if out_only {
+                    fds[4..6].copy_from_slice(&rustix::event::PollFlags::OUT.bits().to_ne_bytes());
+                }
+                Ok(())
+            },
+            &mut |path| {
+                assert_eq!(path, "/proc/4242/syscall");
+                reads += 1;
+                Ok(if !out_only && reads.is_multiple_of(2) {
+                    "35 0x0 0x0\n".into()
+                } else {
+                    format!("{POLL_CALL} 0x10 0x1\n")
+                })
+            },
+        );
+        assert!(
+            answer.is_err() && reads >= 2,
+            "POLLOUT only={out_only}: {answer:?}"
+        );
+    }
+    // A failed start-time read on either side of the claim is not absence.
+    for failing in [1, 2] {
+        let mut reads = 0;
+        let claim = world::bound_claim(
+            4242,
+            &mut |_| {
+                reads += 1;
+                if reads == failing {
+                    Err(std::io::Error::from_raw_os_error(5))
+                } else {
+                    Ok(Some("123".into()))
+                }
+            },
+            &mut |_| true,
+        );
+        assert_eq!(claim.unwrap_err().raw_os_error(), Some(5), "read {failing}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// LOW21-R-405 (C4, inventory IW-06). `pty::in_input_wait` reads the program's system call at most every 2 ms and never
