@@ -1570,12 +1570,17 @@ pub(crate) fn measure(kind: Kind) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
     let mut pty = Pty::new(super::ROWS, super::COLS)?;
     let mut child = spawn_measure(kind, &pty, &mut sup, &script)?;
     let (app, start) = wait_app(&pidfile, "python")?;
-    pty::in_input_wait(app, WAIT)?;
+    let wait = if matches!(kind, Kind::Direct) {
+        pty::in_input_wait
+    } else {
+        pty::in_pane_wait
+    };
+    wait(app, WAIT)?;
     // Startup bytes a wrapper wrote are already in the log once the recorder is blocked in poll.
     let mut got_len = fs::read(&log).map(|bytes| bytes.len()).unwrap_or(0);
     let mut rows = Vec::new();
     for sent in probes() {
-        pty::in_input_wait(app, WAIT)?;
+        wait(app, WAIT)?;
         if hoh_agents::identity::start_id(app)?.as_deref() != Some(start.as_str()) {
             return Err("recorder pid changed before STOP".into());
         }

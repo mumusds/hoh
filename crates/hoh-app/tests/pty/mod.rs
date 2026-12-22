@@ -808,8 +808,8 @@ pub fn in_write(Hoh(child): &Hoh, timeout: Duration) -> R {
 }
 
 /// Wait until `hoh`'s main thread is inside poll(2) or ppoll(2), as its `/proc/<pid>/syscall` says: once a drawn
-/// frame's text was seen, reaching poll shows every write(2) of that draw (including cursor placement) has returned
-/// and the event loop is idle waiting for input.
+/// frame's text was seen, reaching the stdin poll shows every write(2) of that draw (including cursor placement)
+/// has returned and the event loop is idle waiting for input.
 pub fn in_poll(Hoh(child): &Hoh, timeout: Duration) -> R {
     in_input_wait(child.id(), timeout)
 }
@@ -851,36 +851,83 @@ fn stdin_queue_gone(pid: u32, err: &std::io::Error) -> R<bool> {
     Ok(matches!(proc_state(pid)?, Some('Z') | Some('X') | None))
 }
 
-/// Wait until `pid` is idle in poll. A child exposes `/proc/<pid>/syscall`; a wrapped pane (tmux's
-/// server is reparented to init, so yama refuses syscall) is judged by `wchan` containing `poll`.
+/// A direct child's main thread must be waiting to read fd 0. HoH waits on
+/// stdin alone or stdin and the block wake fd (tui::wait). A handler polling
+/// only its own pipe has not finished the key (LOW21-R-304).
 pub fn in_input_wait(pid: u32, timeout: Duration) -> R {
-    input_wait_by(pid, timeout, &mut |path| std::fs::read_to_string(path))
+    wait_for_input(pid, timeout, false)
 }
 
-/// [`in_input_wait`] reading each `/proc` file it looks at through `read` (`std::fs::read_to_string`; a test's answers in
-/// the tests of its sampling, LOW21-R-405 and R-412). Its outcomes: `Ok` once `/proc/<pid>/syscall` names `poll` or
-/// `ppoll`, or, that file refused (`PermissionDenied`), once `/proc/<pid>/wchan` holds `poll`; a read that fails
-/// otherwise (the wchan read included) is that error at once; neither seen within `timeout` is an error naming the pid.
-/// It looks again only after a pause of 2 ms, never after the deadline.
+/// For the keyboard matrix's supervised panes only. A reparented server can
+/// make syscall unreadable under Yama. Here the recorder and HoH are known
+/// pollers of stdin. The wchan establishes only a poll, never the descriptor.
+/// A readable syscall still has to pass the same fd check as a direct child.
+pub fn in_pane_wait(pid: u32, timeout: Duration) -> R {
+    wait_for_input(pid, timeout, true)
+}
+
+fn wait_for_input(pid: u32, timeout: Duration, pane: bool) -> R {
+    use std::os::unix::fs::FileExt as _;
+    input_wait_by(
+        pid,
+        timeout,
+        pane,
+        |address, fds| std::fs::File::open(format!("/proc/{pid}/mem"))?.read_exact_at(fds, address),
+        &mut |path| std::fs::read_to_string(path),
+    )
+}
+
+/// Linux poll and ppoll take the same first two arguments: a pointer to
+/// pollfd and its element count. Read only those entries (one or two in
+/// these fixtures). Each is an int fd, a short events and a short revents.
+fn polls_stdin(
+    syscall: &str,
+    read_fds: &impl Fn(u64, &mut [u8]) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    let mut args = syscall.split_whitespace().skip(1);
+    let mut hex = || u64::from_str_radix(args.next()?.strip_prefix("0x")?, 16).ok();
+    let (Some(address), Some(count @ 1..=2)) = (hex(), hex()) else {
+        return Ok(false);
+    };
+    let mut entries = [[0u8; 8]; 2];
+    let fds = &mut entries[..count as usize];
+    read_fds(address, fds.as_flattened_mut())?;
+    Ok(fds.iter().any(|fd| {
+        fd[..4] == 0_i32.to_ne_bytes()
+            && u16::from_ne_bytes([fd[4], fd[5]]) & PollFlags::IN.bits() != 0
+    }))
+}
+
+/// The sampler with injectable proc reads. Confirm that the same syscall
+/// still brackets the pollfd read. Only a denied syscall in a pane permits
+/// the wchan fallback. Other read errors propagate. Retry at 2 ms intervals.
 pub fn input_wait_by(
     pid: u32,
     timeout: Duration,
+    pane: bool,
+    read_fds: impl Fn(u64, &mut [u8]) -> std::io::Result<()>,
     read: &mut dyn FnMut(&str) -> std::io::Result<String>,
 ) -> R {
     #[cfg(target_arch = "x86_64")]
     const POLL: &[&str] = &["7", "271"];
     #[cfg(target_arch = "aarch64")]
     const POLL: &[&str] = &["73"];
+    let syscall = format!("/proc/{pid}/syscall");
     let end = Instant::now() + timeout;
     while Instant::now() < end {
-        let waiting = match read(&format!("/proc/{pid}/syscall")) {
-            Ok(text) => text.split(' ').next().is_some_and(|n| POLL.contains(&n)),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+        let waiting = match read(&syscall) {
+            Ok(text) => {
+                text.split(' ').next().is_some_and(|n| POLL.contains(&n))
+                    && polls_stdin(&text, &read_fds)?
+                    && Instant::now() < end
+                    && read(&syscall)? == text
+            }
+            Err(e) if pane && e.kind() == std::io::ErrorKind::PermissionDenied => {
                 read(&format!("/proc/{pid}/wchan"))?.contains("poll")
             }
             Err(e) => return Err(e.into()),
         };
-        if waiting {
+        if waiting && Instant::now() < end {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -1248,10 +1295,11 @@ impl std::error::Error for ScrollStepError {}
 ///    [`std::error::Error::source`], the errno unchanged (LOW21-R-402).
 /// 5. The answer: the FIRST complete frame that ends after `from`, its end the last byte of an exact `SHOW_CURSOR`
 ///    (`ESC [ ? 2 5 h`; a sequence that differs from it in any byte ends no frame, LOW21-R-400), the screen judged
-///    ([`snapshot`]) up to that end, never with a byte after it: `Ok((screen, screen != prev))`. None within `timeout`:
-///    [`ScrollStepError::NoFrame`] `{ key, timeout, screen }`, `screen` the whole screen (every row) of all output so
-///    far, never "unchanged". A terminal of zero rows or zero columns has no screen: with `rows` or `cols` 0 the answer
-///    is [`snapshot`]'s error "a terminal has at least one row and one column", in place of the frame's screen or of
+///    ([`snapshot`]) up to that end, never with a byte after it: `Ok((screen, screen != prev))`. The first observation
+///    must precede the deadline, even if the preceding check took time. The final check may finish later.
+///    None within `timeout`: [`ScrollStepError::NoFrame`] `{ key, timeout, screen }`, `screen` the whole screen
+///    (every row) of all output so far, never "unchanged". A terminal of zero rows or zero columns has no screen.
+///    With `rows` or `cols` 0 [`snapshot`] gives "a terminal has at least one row and one column" instead of the frame or
 ///    `NoFrame` (the size is looked at only here, after the key was read and the fence sent; LOW21-R-505). [`snapshot`]'s
 ///    erase check fails only for another screen helper: unreachable with [`screen`].
 pub fn scroll_step_checked(
@@ -1263,6 +1311,44 @@ pub fn scroll_step_checked(
     timeout: Duration,
     check: &impl Fn() -> R,
 ) -> R<(String, bool)> {
+    scroll_step(pty, (rows, cols), key, prev, timeout, check, None)
+}
+
+/// TEST-010-01 (FLAKE-89). A Workspace PageUp can trigger an asynchronous
+/// load. Keep the same read and redraw fence, then look for the first complete
+/// frame whose body moved. A changed event hint alone cannot advance the page.
+/// At the top a complete stationary page is an answer once the wait expires.
+pub fn workspace_page_up(
+    pty: &mut Pty,
+    rows: u16,
+    cols: u16,
+    prev: &str,
+    timeout: Duration,
+    body: impl Fn(&str) -> Vec<String>,
+) -> R<(String, bool)> {
+    scroll_step(
+        pty,
+        (rows, cols),
+        b"\x1b[5~",
+        prev,
+        timeout,
+        &|| Ok(()),
+        Some(&body),
+    )
+}
+
+type BodyRows<'a> = &'a dyn Fn(&str) -> Vec<String>;
+
+fn scroll_step(
+    pty: &mut Pty,
+    (rows, cols): (u16, u16),
+    key: &[u8],
+    prev: &str,
+    timeout: Duration,
+    check: &impl Fn() -> R,
+    body: Option<BodyRows<'_>>,
+) -> R<(String, bool)> {
+    let page = body.map(|rows| (rows, rows(prev)));
     check()?;
     let (pid, start) = pty.send_and_wait_until_read_by_foreground(key, timeout)?;
     if let Err(e) = in_input_wait(pid, timeout) {
@@ -1285,39 +1371,40 @@ pub fn scroll_step_checked(
         .into());
     }
     pty.drained(timeout)?;
-    let from = pty.output().len();
+    let mut from = pty.output().len();
     send_fence(pid, &start, fence_call)?;
     let end = Instant::now() + timeout;
+    let mut stationary = None;
     loop {
         check()?;
         let out = pty.output();
-        if let Some(frame_end) = first_frame_end(&out, from) {
-            let screen = snapshot(&out[..frame_end], rows, cols)?;
-            check()?;
-            let changed = screen != prev;
-            return Ok((screen, changed));
-        }
-        if Instant::now() > end {
+        // Date this observation before accepting anything from it (LOW21-R-305).
+        if Instant::now() >= end {
+            if let Some(screen) = stationary {
+                return Ok((screen, false));
+            }
             return Err(Box::new(ScrollStepError::NoFrame {
                 key: key.to_vec(),
                 timeout,
                 screen: snapshot(&out, rows, cols)?,
             }));
         }
+        // One read can contain a status update, a page and a later redraw.
+        while let Some(frame_end) = first_frame_end(&out, from) {
+            let screen = snapshot(&out[..frame_end], rows, cols)?;
+            if let Some((body, previous)) = &page
+                && body(&screen) == *previous
+            {
+                stationary = Some(screen);
+                from = frame_end;
+                continue;
+            }
+            check()?;
+            let changed = screen != prev;
+            return Ok((screen, changed));
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-/// The PageUp step of TEST-010-01. The caller identifies the Workspace body.
-pub fn workspace_page_up(
-    pty: &mut Pty,
-    rows: u16,
-    cols: u16,
-    prev: &str,
-    timeout: Duration,
-    _body: impl Fn(&str) -> Vec<String>,
-) -> R<(String, bool)> {
-    scroll_step_checked(pty, rows, cols, b"\x1b[5~", prev, timeout, &|| Ok(()))
 }
 
 /// The most displayed rows the status reader follows with Down: one press per row and the press
