@@ -1232,7 +1232,7 @@ fn low21_mut_a_foreground_program_this_test_did_not_start_is_never_signalled() -
 
 /// DC-LOW21-MUT, `pty::in_input_wait`: a program waiting for input in `poll` or in `ppoll` is seen waiting; one that is
 /// sleeping is not, and that is an error once the timeout is out. A program this test cannot read the system call of
-/// (not its descendant: yama) is judged by its `wchan`: in `poll`, it is waiting too.
+/// (not its descendant: yama) can prove only a pane poll by wchan, never a direct input wait.
 #[test]
 fn low21_mut_in_input_wait_sees_poll_and_ppoll_and_never_a_sleep() -> R {
     use std::process::{Command, Stdio};
@@ -1286,9 +1286,13 @@ fn low21_mut_in_input_wait_sees_poll_and_ppoll_and_never_a_sleep() -> R {
     let orphan: u32 = String::from_utf8(out.stdout)?.trim().parse()?;
     let start = hoh_agents::identity::start_id(orphan)?;
     let unreadable = std::fs::read_to_string(format!("/proc/{orphan}/syscall")).is_err();
-    let seen = pty::in_input_wait(orphan, Duration::from_secs(3));
+    let seen = pty::in_pane_wait(orphan, Duration::from_secs(3));
+    let direct = pty::in_input_wait(orphan, Duration::from_secs(1));
     if let Some(start) = &start {
         hoh_agents::identity::signal_if_same(orphan, start, rustix::process::Signal::KILL)?;
+    }
+    if direct.is_ok() {
+        wrong.push("wchan alone satisfied the direct input wait".to_owned());
     }
     if !unreadable {
         wrong.push("the orphan's system call can be read: no wchan case".to_owned());
@@ -1947,6 +1951,14 @@ const POLL_CALL: &str = "7";
 #[cfg(target_arch = "aarch64")]
 const POLL_CALL: &str = "73";
 
+/// One injected pollfd for the sampling tests: stdin with POLLIN.
+fn stdin_pollfd(address: u64, fds: &mut [u8]) -> std::io::Result<()> {
+    assert_eq!(address, 0x10);
+    assert_eq!(fds.len(), 8);
+    fds[4..6].copy_from_slice(&1_i16.to_ne_bytes());
+    Ok(())
+}
+
 /// LOW21-R-405 (C4, inventory IW-06). `pty::in_input_wait` reads the program's system call at most every 2 ms and never
 /// after its deadline (its reads through `pty::input_wait_by`): a program never seen in poll is read at most 51 times in
 /// 100 ms; one in poll only from the second read on is not seen within 1 ms (the pause after the first read outlasts
@@ -1954,24 +1966,36 @@ const POLL_CALL: &str = "73";
 #[test]
 fn low21_r_405_input_wait_reads_at_most_every_2_ms() -> R {
     let mut reads = 0u32;
-    let never = pty::input_wait_by(4242, Duration::from_millis(100), &mut |path| {
-        assert_eq!(path, "/proc/4242/syscall");
-        reads += 1;
-        Ok("35 0x0 0x0\n".to_owned())
-    });
+    let never = pty::input_wait_by(
+        4242,
+        Duration::from_millis(100),
+        false,
+        stdin_pollfd,
+        &mut |path| {
+            assert_eq!(path, "/proc/4242/syscall");
+            reads += 1;
+            Ok("35 0x0 0x0\n".to_owned())
+        },
+    );
     assert!(
         never.is_err() && (1..=51).contains(&reads),
         "never in poll: {never:?} after {reads} reads"
     );
     let mut reads = 0u32;
-    let second = pty::input_wait_by(4242, Duration::from_millis(1), &mut |_| {
-        reads += 1;
-        Ok(if reads == 1 {
-            "35 0x0\n".to_owned()
-        } else {
-            format!("{POLL_CALL} 0x0\n")
-        })
-    });
+    let second = pty::input_wait_by(
+        4242,
+        Duration::from_millis(1),
+        false,
+        stdin_pollfd,
+        &mut |_| {
+            reads += 1;
+            Ok(if reads == 1 {
+                "35 0x0\n".to_owned()
+            } else {
+                format!("{POLL_CALL} 0x10 0x1\n")
+            })
+        },
+    );
     assert!(
         second.is_err() && reads == 1,
         "in poll from the second read: {second:?} after {reads} reads"
@@ -2102,7 +2126,7 @@ fn low21_r_407_a_program_that_ends_while_stopped_is_named_so_never_not_read() ->
     }
 }
 
-/// LOW21-R-412 (C4). The wchan fallback of `pty::in_input_wait` (the system call unreadable) takes only a wait in poll:
+/// LOW21-R-412 (C4). The wchan fallback of `pty::in_pane_wait` (the system call unreadable) takes only a wait in poll:
 /// with `PermissionDenied` for the system call (through `pty::input_wait_by`) and a wchan naming a sleep elsewhere, the
 /// program is not seen waiting (an error once 100 ms are out); with a wchan in poll it is; a wchan that cannot be read
 /// is that error at once. A real one too: a sleeping program this test cannot read the system call of (not its
@@ -2113,14 +2137,20 @@ fn low21_r_412_the_wchan_fallback_never_takes_a_sleep_elsewhere() -> R {
     use std::process::{Command, Stdio};
     let by_wchan = |wchan: Result<&'static str, ErrorKind>| {
         let started = Instant::now();
-        let seen = pty::input_wait_by(4242, Duration::from_millis(100), &mut |path| {
-            if path.ends_with("/syscall") {
-                Err(std::io::Error::from(ErrorKind::PermissionDenied))
-            } else {
-                assert_eq!(path, "/proc/4242/wchan");
-                wchan.map(str::to_owned).map_err(std::io::Error::from)
-            }
-        });
+        let seen = pty::input_wait_by(
+            4242,
+            Duration::from_millis(100),
+            true,
+            stdin_pollfd,
+            &mut |path| {
+                if path.ends_with("/syscall") {
+                    Err(std::io::Error::from(ErrorKind::PermissionDenied))
+                } else {
+                    assert_eq!(path, "/proc/4242/wchan");
+                    wchan.map(str::to_owned).map_err(std::io::Error::from)
+                }
+            },
+        );
         (seen, started.elapsed())
     };
     let (asleep, took) = by_wchan(Ok("do_nanosleep"));
@@ -2155,7 +2185,7 @@ fn low21_r_412_the_wchan_fallback_never_takes_a_sleep_elsewhere() -> R {
     let start = hoh_agents::identity::start_id(orphan)?;
     let unreadable = std::fs::read_to_string(format!("/proc/{orphan}/syscall")).is_err();
     let started = Instant::now();
-    let seen = pty::in_input_wait(orphan, Duration::from_secs(1));
+    let seen = pty::in_pane_wait(orphan, Duration::from_secs(1));
     let took = started.elapsed();
     if let Some(start) = &start {
         hoh_agents::identity::signal_if_same(orphan, start, rustix::process::Signal::KILL)?;
@@ -2528,7 +2558,7 @@ fn low21_r_505_zero_rows_or_columns_and_a_hung_up_terminal_end_the_step_with_the
     }
 }
 
-/// LOW21-R-506 (C3). `pty::in_input_wait`'s two text matches, through `pty::input_wait_by` with each answer given: the
+/// LOW21-R-506 (C3). The direct and pane waits' text matches, through `pty::input_wait_by` with each answer given: the
 /// system call (the first field of `/proc/<pid>/syscall`) is taken only as exactly the number of poll or ppoll, never one
 /// byte off at its first or at its last byte, never that number with a digit appended or its last digit cut; the wchan
 /// (the system call refused) only when it holds `poll`, as `poll` and with a legal suffix
@@ -2540,15 +2570,21 @@ fn low21_r_506_input_wait_matches_the_poll_numbers_and_the_wchan_by_their_bytes(
     #[cfg(target_arch = "aarch64")]
     const POLL_CALLS: &[&str] = &["73"];
     let by = |syscall: Option<&str>, wchan: &str| {
-        pty::input_wait_by(4242, Duration::from_millis(12), &mut |path| {
-            if path.ends_with("/syscall") {
-                syscall
-                    .map(|n| format!("{n} 0x0 0x0\n"))
-                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-            } else {
-                Ok(wchan.to_owned())
-            }
-        })
+        pty::input_wait_by(
+            4242,
+            Duration::from_millis(12),
+            true,
+            stdin_pollfd,
+            &mut |path| {
+                if path.ends_with("/syscall") {
+                    syscall
+                        .map(|n| format!("{n} 0x10 0x1\n"))
+                        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                } else {
+                    Ok(wchan.to_owned())
+                }
+            },
+        )
     };
     let not_seen = "pid 4242 was not seen waiting for input within 12ms";
     // `text` with its byte at `at` replaced by the next digit.

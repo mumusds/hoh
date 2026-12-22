@@ -460,12 +460,21 @@ impl Client {
         }
     }
 
+    fn wait_for_input(&self) -> R {
+        if self.supervision.is_some() {
+            pty::in_pane_wait(self.app_pid, WAIT)
+        } else {
+            pty::in_input_wait(self.app_pid, WAIT)
+        }
+    }
+
     /// Write `bytes` to the outer terminal and wait until the application PTY has them, then has read them.
     /// The application is stopped first: tmux restarts its own direct child, so the pid is the one the pane recorded.
     fn deliver(&mut self, bytes: &[u8]) -> R {
         self.same_process()
             .map_err(|e| format!("deliver identity: {e}"))?;
-        pty::in_input_wait(self.app_pid, WAIT).map_err(|e| format!("deliver before stop: {e}"))?;
+        self.wait_for_input()
+            .map_err(|e| format!("deliver before stop: {e}"))?;
         let stopped = Stopped::new(self).map_err(|e| format!("deliver stop: {e}"))?;
         self.pty
             .send(bytes)
@@ -501,7 +510,8 @@ impl Client {
     /// quiet screen or an empty queue sampled before a write, it cannot be the previous frame.
     /// SIGWINCH goes to the application itself (signal-hook), not through the wrapper.
     fn fence(&mut self) -> R {
-        pty::in_input_wait(self.app_pid, WAIT).map_err(|e| format!("fence before: {e}"))?;
+        self.wait_for_input()
+            .map_err(|e| format!("fence before: {e}"))?;
         let before = std::fs::metadata(&self.draft)
             .and_then(|m| m.modified())
             .ok();
@@ -535,7 +545,8 @@ impl Client {
             }
             std::thread::yield_now();
         }
-        pty::in_input_wait(self.app_pid, WAIT).map_err(|e| format!("fence after: {e}"))?;
+        self.wait_for_input()
+            .map_err(|e| format!("fence after: {e}"))?;
         // paint_cycle updates the draft mtime before the reader has taken the cursor-move
         // bytes that follow SHOW_CURSOR (FLAKE-70, FLAKE-72).
         self.pty.drained(WAIT)?;
@@ -870,7 +881,7 @@ impl Client {
             self.wait_decoded(before, "Enter", 4)?;
         } else if millis < 30 {
             self.same_process()?;
-            pty::in_input_wait(self.app_pid, WAIT)?;
+            self.wait_for_input()?;
             let stopped = Stopped::new(self)?;
             // Time the arrivals themselves: the instant the application PTY first holds the bytes
             // the path delivers for ESC, then for ESC and CR. A settle window here would put 30 ms
