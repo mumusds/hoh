@@ -15,7 +15,10 @@ MODIFIERS=('layer','route_layer','with_state')
 UNREAD=('nest','nest_service','merge','route_service')
 # Declared in contracts/openapi.json, not routed yet: (method, path) -> owner. An entry leaves when its owner routes it
 # (or a CR removes the declaration); a stale entry fails test_every_deferral_is_declared_and_unrouted.
-DEFERRED={}
+DEFERRED={
+    ('get','/v1/specs'):'M6-T02 (CR-031)',
+    ('get','/v1/capabilities'):'owner decision pending (lead ruling CRB-2)',
+}
 # Routed under /v1, not declared in contracts/openapi.json: (method, path) -> reason. None.
 UNDECLARED={}
 
