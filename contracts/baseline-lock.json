@@ -1,11 +1,11 @@
 {
   "schema_version": "1.1",
   "baseline_id": "HOH-BASELINE-1.1",
-  "revision": 47,
+  "revision": 48,
   "change_policy": "Formal CR + new baseline; never lower required gates to pass",
   "previous": {
     "baseline_id": "HOH-BASELINE-1.1",
-    "lock_sha256": "4be18a17e99d7a97ca4ded106c48f0b12f45f024403b222b4d0f00c10373a3d5"
+    "lock_sha256": "61df73eb02cd6013cb36aa2c85947e3c62d72d2f7d91d864fa7aa66758bc6a97"
   },
   "change_requests": [
     {
@@ -237,6 +237,11 @@
       "id": "CR-067",
       "path": "docs/cr/CR-067-events-kind-index.md",
       "sha256": "0e9766af762dfce192d2bd4c9596e7386b2154b3b3326a0aba9af5c30bdaee3e"
+    },
+    {
+      "id": "CR-069",
+      "path": "docs/cr/CR-069-check-group-termination-proof.md",
+      "sha256": "a4abf53f5231e7c889e158be189ef500cf3cb54477c5a4a44332e0a467bf1458"
     }
   ],
   "files": {
@@ -270,7 +275,7 @@
     "docs/10-acceptance.md": "ccd6309ba74af59c33401039f9a1d660a1fcf168cffaa029bf083732f989615d",
     "tools/baseline.py": "2a402141ba6e810eb85613947be508a1e066a27de2f736cd15ef5891bb9380c2",
     "tools/candidate.py": "83682c51735bcc84c1ac81217111f6eecd63ef660a57a9c4f182394d4001b98c",
-    "tools/common.py": "dc3ca744e8353305531f90e7c15435a1202877101b606fe248eeedf8ed4f2c39",
+    "tools/common.py": "edf8a4fb9759efd095bfe6fc69f2be179c74c5a98e76bd89603c6a07d24b1f5c",
     "tools/release_gate.py": "2cc0f1faf7fb25ee398a0ec2d3ca87927c98b48d8f35ce343fff479327bab4a9",
     "tools/run_check.py": "5cce57e531fe3cf70c840975f85dfd2fa9263dff786f697322437ef930afede2"
   }
