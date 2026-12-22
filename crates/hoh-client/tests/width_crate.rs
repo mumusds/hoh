@@ -3517,21 +3517,19 @@ fn test_015_w3_planted_extra_file() {
     // target temp, is not a member of the HoH workspace.
     // Absolute paths stay in the producer output; the assertion names the path
     // the producer printed, and the source does not embed one.
-    let text = g3e_dep_info_text().expect("dep-info");
-    let (files, _) = parse_dep_info(&text);
-    let extras: Vec<String> = files
-        .iter()
-        .filter(|path| path.ends_with("src/extra.txt"))
-        .cloned()
-        .collect();
-    assert_eq!(
-        extras.len(),
-        1,
-        "dep-info did not name exactly one extra.txt"
-    );
-    let extra = &extras[0];
+    // R-1005. The shared producer keeps the plant directory. The dep-info path
+    // and the file set are the producer's, exactly.
+    let info = g3e_dep_info().expect("dep-info");
+    assert_eq!(info.dep_info, info.root.join("hoh_width.d"));
+    assert!(info.dep_info.is_file(), "dep-info path missing");
+    let (files, _) = parse_dep_info(&info.text);
+    let mut expected = BTreeSet::new();
+    expected.insert("src/extra.txt".to_owned());
+    expected.insert("src/lib.rs".to_owned());
+    assert_eq!(files, expected);
+    let extra = "src/extra.txt".to_owned();
     let mut allowed = files.clone();
-    allowed.remove(extra);
+    allowed.remove(&extra);
     let err = judge_files(&files, &allowed).expect_err("plant accepted: extra.txt passed W3 files");
     assert_eq!(err, format!("{BULLET_W3_FILES}: {extra}"));
     record_plant("w3-files.txt", &err);
@@ -4091,18 +4089,14 @@ fn test_015_t4_token_rule_accepts_only_cfg_test() {
             .any(|hit| hit == "rule=T4 file=sample.rs item=E"),
         "plant accepted: rule=T4 file=sample.rs item=E did not fire ({variant:?})"
     );
+    // Amendment 15 G4d (R-1002). The whole hit list. An extra hit of any rule fails.
     let other = token_violations("sample.rs", "#[cfg(debug_assertions)]\nfn kept() {}\n");
-    assert!(
-        other
-            .iter()
-            .any(|hit| hit == "rule=T4 file=sample.rs item=kept"),
-        "plant accepted: rule=T4 file=sample.rs item=kept did not fire ({other:?})"
-    );
-    assert!(
-        other
-            .iter()
-            .all(|hit| hit != "rule=T4 file=sample.rs item=fn"),
-        "{other:?}"
+    assert_eq!(
+        other,
+        vec![
+            "rule=T4 file=sample.rs item=kept".to_owned(),
+            "rule=T4 file=sample.rs item=kept".to_owned(),
+        ]
     );
     let hidden = token_violations("sample.rs", "pub fn f() { debug_assert!(true); }\n");
     assert!(
@@ -5267,18 +5261,17 @@ fn test_015_w3_release_only_include_is_in_release_dep_info() -> Result<(), Strin
         .files
         .err()
         .ok_or_else(|| "plant accepted: release dep-info matched the allow-list".to_owned())?;
-    let release_hit = err.lines().any(|line| {
-        line.starts_with("release: W3 files: ") && line.ends_with("/src/release-only.bin")
-    });
-    if !release_hit {
-        return Err(
-            "plant accepted: release: W3 files: .../src/release-only.bin did not fire".into(),
-        );
+    // R-1007. compute_w3 canonicalizes the dep-info path. The expected line is
+    // that canonical path of the file this plant wrote under scratch.path.
+    let bin = scratch.path.join("crates/hoh-width/src/release-only.bin");
+    let canon = bin.canonicalize().map_err(|err| err.to_string())?;
+    let expected = format!("release: {BULLET_W3_FILES}: {}", canon.display());
+    if !err.lines().any(|line| line == expected) {
+        return Err(format!("plant accepted: exact release line missing\n{err}"));
     }
-    if err.lines().any(|line| {
-        (line.starts_with("lib: W3 files: ") || line.starts_with("dev: W3 files: "))
-            && line.ends_with("/src/release-only.bin")
-    }) {
+    let lib_line = format!("lib: {BULLET_W3_FILES}: {}", canon.display());
+    let dev_line = format!("dev: {BULLET_W3_FILES}: {}", canon.display());
+    if err.lines().any(|line| line == lib_line || line == dev_line) {
         return Err("plant accepted: release-only file was in a non-release dep-info".into());
     }
     Ok(())
@@ -7095,14 +7088,39 @@ fn fold_long_const_strings(value: &Value) -> Value {
     }
 }
 
+fn d4_planted_rustdoc(expr: &str) -> Value {
+    // Planted rustdoc JSON for item 99. The bytes of `expr` are the real rustdoc
+    // string quoted under D4_LONG_EXPR. The surface rows are not hand-built:
+    // `surface_lock_text` calls `render_surface` and `fold_long_const_strings`,
+    // so a long expr is stored at inner.const.expr.
+    serde_json::json!({
+        "format_version": 61,
+        "index": {
+            "99": {
+                "id": 99,
+                "crate_id": 0,
+                "name": "UBUNTU_26_04_X86_64_DIRECT",
+                "inner": {
+                    "constant": {
+                        "type": {"primitive": "str"},
+                        "const": {
+                            "expr": expr,
+                            "value": null,
+                            "is_literal": true
+                        }
+                    }
+                }
+            }
+        },
+        "paths": {
+            "99": {"path": ["hoh_width", "embedded", "UBUNTU_26_04_X86_64_DIRECT"]}
+        }
+    })
+}
+
 fn d4_surface_text(expr: &str) -> String {
-    let row = serde_json::json!([{
-        "path": "hoh_width::embedded::UBUNTU_26_04_X86_64_DIRECT",
-        "kind": "constant",
-        "inner": {"expr": expr}
-    }]);
-    let folded = fold_long_const_strings(&row);
-    match serde_json::to_string_pretty(&folded) {
+    let doc = d4_planted_rustdoc(expr);
+    match surface_lock_text(&doc) {
         Ok(text) => text,
         Err(err) => panic!("surface json: {err}"),
     }
@@ -7122,13 +7140,9 @@ fn d4_long_expr() -> String {
 #[test]
 fn test_t07s4b2_d4_long_expr_is_hashed() {
     let expr = d4_long_expr();
-    let row = serde_json::json!([{
-        "path": "hoh_width::embedded::UBUNTU_26_04_X86_64_DIRECT",
-        "kind": "constant",
-        "inner": {"expr": expr}
-    }]);
-    let folded = fold_long_const_strings(&row);
-    let stored = &folded[0]["inner"]["expr"];
+    let text = d4_surface_text(&expr);
+    let rows = surface_rows(&text).unwrap_or_else(|err| panic!("surface json: {err}"));
+    let stored = &rows[0]["inner"]["const"]["expr"];
     let sha = stored.get("sha256").and_then(Value::as_str);
     let len = stored.get("len").and_then(Value::as_u64);
     assert!(
@@ -7148,7 +7162,7 @@ fn test_t07s4b2_d4_one_byte_expr_fails_naming_the_item() {
         .expect_err("one-byte plant matched the lock");
     assert_eq!(
         err,
-        "W13 surface: item=hoh_width::embedded::UBUNTU_26_04_X86_64_DIRECT constant field=inner.expr.sha256"
+        "W13 surface: item=hoh_width::embedded::UBUNTU_26_04_X86_64_DIRECT constant field=inner.const.expr.sha256"
     );
 }
 
@@ -7198,9 +7212,34 @@ fn test_t07s4b2_e1_cfg_attr_reports() {
     e1_must_differ("cfg-attr", E1_CFG_ATTR);
 }
 
+/// Amendment 15 R-1011. Each line is the product error from the red-head run
+/// of that plant (`fix4j/slot1-test_t07s4b2_e1_*.log`).
+fn e1_expected_difference(plant: &str) -> Option<&'static str> {
+    match plant {
+        "shebang" => Some(
+            r##"rule=E1 item=shebang line=6 dev_bytes=158 rel_bytes=157 dev="fn prod() { let _ = \"x\"; if false { let _ = 1; } }" rel="fn prod() { let _ = \"x\"; if true { let _ = 1; } }""##,
+        ),
+        "nested-comment" => Some(
+            r##"rule=E1 item=nested-comment line=7 dev_bytes=168 rel_bytes=167 dev="    if false { let _ = 1; }" rel="    if true { let _ = 1; }""##,
+        ),
+        "cfg-debug-assertions" => Some(
+            r##"rule=E1 item=cfg-debug-assertions line=5 dev_bytes=141 rel_bytes=124 dev="fn only_dev() {}" rel="fn caller() { only_dev(); }""##,
+        ),
+        "debug-assert" => Some(
+            r##"rule=E1 item=debug-assert line=6 dev_bytes=204 rel_bytes=205 dev="    if true {" rel="    if false {""##,
+        ),
+        "gen2" => Some(
+            r##"rule=E1 item=gen2 line=7 dev_bytes=294 rel_bytes=295 dev="    build_with::<{ ADOPTS_LAST_COLUMN_EXCEPTION == true }>();" rel="    build_with::<{ ADOPTS_LAST_COLUMN_EXCEPTION == false }>();""##,
+        ),
+        "cfg-attr" => Some(
+            r##"rule=E1 item=cfg-attr line=5 dev_bytes=109 rel_bytes=119 dev="fn prod() {}" rel="#[inline]""##,
+        ),
+        _ => None,
+    }
+}
+
 fn e1_names_first_difference(err: &str, plant: &str) -> bool {
-    let prefix = format!("rule=E1 item={plant} line=");
-    err.starts_with(&prefix) && err.contains(" dev=") && err.contains(" rel=")
+    e1_expected_difference(plant).is_some_and(|line| err == line)
 }
 
 #[test]
@@ -7297,18 +7336,37 @@ fn test_t07s4b2_e1_module_markers_are_required() {
     let want: BTreeSet<&str> = literals.into_iter().collect();
     assert_eq!(literals.len(), E1_MODULE_MARKERS.len());
     assert_eq!(want, pinned, "rule=E1 item=module-markers");
-    // A planted copy has no hoh-width modules. The product entry, not a joined
-    // marker document, must name the first missing marker.
-    let scratch = scratch_dir().expect("scratch");
-    fs::create_dir_all(scratch.path.join("src")).expect("src");
-    fs::write(scratch.path.join("Cargo.toml"), E1_PLANT_MANIFEST).expect("toml");
-    fs::write(scratch.path.join("src/lib.rs"), "fn prod() {}\n").expect("lib");
-    let err = e1_product_expansion(&scratch.path, "missing-marker")
-        .expect_err("plant accepted: expansion missing pub mod classify { passed E1");
-    assert_eq!(
-        err,
-        "rule=E1 item=missing-marker expansion missing pub mod classify {"
-    );
+    // Amendment 15 G4c (R-1001). One planted copy per marker. Each copy is
+    // missing exactly that module. Each goes through e1_product_expansion.
+    // The decls are the modules whose expanded text contains the markers.
+    let decls = [
+        "pub mod classify {}",
+        "pub mod embedded {}",
+        "pub mod observed {}",
+        "mod width_serde {}",
+        "mod client_tests {}",
+    ];
+    assert_eq!(decls.len(), E1_MODULE_MARKERS.len());
+    for (skip, marker) in E1_MODULE_MARKERS.iter().enumerate() {
+        let scratch = scratch_dir().expect("scratch");
+        fs::create_dir_all(scratch.path.join("src")).expect("src");
+        fs::write(scratch.path.join("Cargo.toml"), E1_PLANT_MANIFEST).expect("toml");
+        let lib: String = decls
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != skip)
+            .map(|(_, decl)| format!("{decl}\n"))
+            .collect();
+        fs::write(scratch.path.join("src/lib.rs"), lib).expect("lib");
+        let plant = format!("drop-{skip}");
+        let err = e1_product_expansion(&scratch.path, &plant).expect_err(&format!(
+            "plant accepted: expansion missing {marker} passed E1"
+        ));
+        assert_eq!(
+            err,
+            format!("rule=E1 item={plant} expansion missing {marker}")
+        );
+    }
 }
 
 #[test]
@@ -7581,7 +7639,10 @@ fn test_t07s4b2_r752_self_check_one_mutant_per_assertion() {
                 panic!("plant accepted: mutant dropping {needle:?} passed the self-check")
             }
         };
-        let missing: Vec<&str> = W11_SELF_CHECK_NEEDLES
+        // R-1008. The expected missing list is the test's own literals, not the
+        // constant under test. The literal order matches the needle order, so the
+        // error text stays the product's.
+        let missing: Vec<&str> = literals
             .iter()
             .copied()
             .filter(|one| !mutated.contains(one))
@@ -7660,10 +7721,13 @@ fn g3e_doc(item_json: &str) -> Value {
         .and_then(Value::as_u64)
         .unwrap_or(0)
         .to_string();
+    // Amendment 15 R-1012. judge_w4_doc reads includes_private only when
+    // private_items is true, and every caller here passes false. paths is read
+    // only by serde_trait_allowed. These items spell Deref, PartialEq and Arc
+    // inline, and none of them is Serialize or Deserialize, so a missing paths
+    // object is the same refusal as {}.
     serde_json::json!({
         "format_version": 61,
-        "includes_private": false,
-        "paths": {},
         "index": { id: item }
     })
 }
@@ -7702,7 +7766,15 @@ fn g3e_output(cmd: &mut Command) -> Result<std::process::Output, String> {
     }
 }
 
-fn g3e_build_dep_info() -> Result<Arc<String>, String> {
+struct G3eDepInfo {
+    text: Arc<String>,
+    dep_info: PathBuf,
+    root: PathBuf,
+    /// Keeps the plant directory alive so the dep-info path still exists.
+    _keep: Scratch,
+}
+
+fn g3e_build_dep_info() -> Result<G3eDepInfo, String> {
     let scratch = scratch_dir()?;
     let root = scratch.path.clone();
     fs::create_dir_all(root.join("src")).map_err(|err| err.to_string())?;
@@ -7720,6 +7792,7 @@ fn g3e_build_dep_info() -> Result<Arc<String>, String> {
     let cargo = g3e_cargo()?;
     let manifest = root.join("Cargo.toml");
     let target = root.join("target");
+    // Command: cargo generate-lockfile --offline --manifest-path <plant>/Cargo.toml
     g3e_output(
         Command::new(&cargo)
             .args(["generate-lockfile", "--offline", "--manifest-path"])
@@ -7731,6 +7804,10 @@ fn g3e_build_dep_info() -> Result<Arc<String>, String> {
             .env_remove("CARGO_BUILD_RUSTFLAGS"),
     )?;
     let dep_info = root.join("hoh_width.d");
+    // Command: cargo rustc --quiet --offline --locked --manifest-path <plant>/Cargo.toml
+    //   --lib --target-dir <own> -- --cap-lints=allow --emit=dep-info=<plant>/hoh_width.d
+    // UNBOUNDED_PROBE is set to W3_ENV_PROBE_VALUE so rustc prints
+    // `# env-dep:UNBOUNDED_PROBE=<literal>`.
     g3e_output(
         Command::new(&cargo)
             .args([
@@ -7748,6 +7825,7 @@ fn g3e_build_dep_info() -> Result<Arc<String>, String> {
             .arg(format!("--emit=dep-info={}", dep_info.display()))
             .current_dir(&root)
             .env("CARGO_TARGET_DIR", &target)
+            .env("UNBOUNDED_PROBE", W3_ENV_PROBE_VALUE)
             .env_remove("RUSTFLAGS")
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .env_remove("CARGO_BUILD_RUSTFLAGS")
@@ -7755,12 +7833,24 @@ fn g3e_build_dep_info() -> Result<Arc<String>, String> {
             .env_remove("RUSTC_WORKSPACE_WRAPPER"),
     )?;
     let text = fs::read_to_string(&dep_info).map_err(|err| err.to_string())?;
-    Ok(Arc::new(text))
+    Ok(G3eDepInfo {
+        text: Arc::new(text),
+        dep_info,
+        root,
+        _keep: scratch,
+    })
+}
+
+fn g3e_dep_info() -> Result<&'static G3eDepInfo, String> {
+    static CELL: OnceLock<Result<G3eDepInfo, String>> = OnceLock::new();
+    match CELL.get_or_init(g3e_build_dep_info) {
+        Ok(info) => Ok(info),
+        Err(err) => Err(err.clone()),
+    }
 }
 
 fn g3e_dep_info_text() -> Result<Arc<String>, String> {
-    static CELL: OnceLock<Result<Arc<String>, String>> = OnceLock::new();
-    CELL.get_or_init(g3e_build_dep_info).clone()
+    g3e_dep_info().map(|info| Arc::clone(&info.text))
 }
 
 fn g3e_git(dir: &Path, args: &[&str]) -> Result<(), String> {
@@ -7825,12 +7915,20 @@ fn g3e_evil_git_metadata(scratch_path: &Path) -> Result<Value, String> {
     let cargo = g3e_cargo()?;
     let manifest = ws.join("Cargo.toml");
     let target = ws.join("target");
+    // R-1004. CARGO_HOME and CARGO_TARGET_DIR are both inside this scratch.
+    // The git db for `evil` is created there, not under the user's CARGO_HOME.
+    let cargo_home = scratch_path.join("cargo-home");
+    fs::create_dir_all(&cargo_home).map_err(|err| err.to_string())?;
     let output = g3e_output(
         Command::new(&cargo)
             .args(["metadata", "--format-version", "1", "--manifest-path"])
             .arg(&manifest)
             .current_dir(&ws)
             .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_HOME", &cargo_home)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env_remove("RUSTFLAGS")
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .env_remove("CARGO_BUILD_RUSTFLAGS"),
@@ -7862,20 +7960,60 @@ fn g3d_pin_rows(rows: &[(&str, &[&str])]) -> BTreeSet<(String, String)> {
         .collect()
 }
 
-fn g3d_registry_meta() -> Value {
-    let source = "registry+https://github.com/rust-lang/crates.io-index";
-    serde_json::json!({
-        "packages": [
-            {"id": "hoh-width 0.0.0", "name": "hoh-width"},
-            {"id": "serde 1.0.0", "name": "serde", "source": source}
-        ],
-        "resolve": {
-            "nodes": [
-                {"id": "hoh-width 0.0.0", "deps": [{"pkg": "serde 1.0.0"}]},
-                {"id": "serde 1.0.0", "deps": []}
-            ]
-        }
-    })
+fn g3d_registry_meta() -> Result<(Scratch, Value), String> {
+    // Planted workspace member crates/hoh-width depending on serde =1.0.230
+    // with default features off. Ids are whatever this cargo prints.
+    // Command: cargo generate-lockfile --offline --manifest-path <plant>/Cargo.toml
+    // Command: cargo metadata --format-version 1 --offline --locked --manifest-path <plant>/Cargo.toml
+    // CARGO_TARGET_DIR is <plant>/target. CARGO_HOME is not overridden: --offline
+    // reads the caller's registry cache and does not write a new git db.
+    let scratch = scratch_dir()?;
+    let root = scratch.path.clone();
+    let width = root.join("crates/hoh-width");
+    fs::create_dir_all(width.join("src")).map_err(|err| err.to_string())?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/hoh-width\"]\n",
+    )
+    .map_err(|err| err.to_string())?;
+    fs::write(
+        width.join("Cargo.toml"),
+        "[package]\nname = \"hoh-width\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nserde = { version = \"=1.0.230\", default-features = false }\n",
+    )
+    .map_err(|err| err.to_string())?;
+    fs::write(width.join("src/lib.rs"), "#![no_std]\n").map_err(|err| err.to_string())?;
+    let cargo = g3e_cargo()?;
+    let manifest = root.join("Cargo.toml");
+    let target = root.join("target");
+    g3e_output(
+        Command::new(&cargo)
+            .args(["generate-lockfile", "--offline", "--manifest-path"])
+            .arg(&manifest)
+            .current_dir(&root)
+            .env("CARGO_TARGET_DIR", &target)
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("CARGO_BUILD_RUSTFLAGS"),
+    )?;
+    let output = g3e_output(
+        Command::new(&cargo)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--offline",
+                "--locked",
+                "--manifest-path",
+            ])
+            .arg(&manifest)
+            .current_dir(&root)
+            .env("CARGO_TARGET_DIR", &target)
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("CARGO_BUILD_RUSTFLAGS"),
+    )?;
+    let meta = serde_json::from_slice(&output.stdout).map_err(|err| err.to_string())?;
+    Ok((scratch, meta))
 }
 
 #[test]
@@ -8018,21 +8156,28 @@ fn test_t07s4b2_g3d_w2_exact() {
 fn test_t07s4b2_g3d_w5_registry() {
     let literal = "registry+https://github.com/rust-lang/crates.io-index";
     assert_eq!(W5_REGISTRY, literal, "rule=W5 item=W5_REGISTRY");
-    let scratch = scratch_dir().expect("scratch");
-    fs::write(scratch.path.join("Cargo.toml"), "[workspace]\n").expect("toml");
-    let meta = g3d_registry_meta();
-    let id = meta["packages"]
-        .as_array()
-        .and_then(|packages| {
-            packages
-                .iter()
-                .find(|pkg| pkg["name"].as_str() == Some("serde"))
-        })
-        .and_then(|pkg| pkg["id"].as_str())
-        .unwrap_or("");
+    let (scratch, meta) = g3d_registry_meta().expect("registry metadata");
+    let package_id = |name: &str| -> String {
+        meta["packages"]
+            .as_array()
+            .and_then(|packages| {
+                packages
+                    .iter()
+                    .find(|pkg| pkg["name"].as_str() == Some(name))
+            })
+            .and_then(|pkg| pkg["id"].as_str())
+            .unwrap_or("")
+            .to_owned()
+    };
+    let serde_id = package_id("serde");
     assert!(
-        id.starts_with("registry+https://github.com/rust-lang/crates.io-index#serde@"),
+        serde_id.starts_with("registry+https://github.com/rust-lang/crates.io-index#serde@"),
         "plant accepted: cargo registry id is not registry+...#serde@<version>"
+    );
+    let width_id = package_id("hoh-width");
+    assert!(
+        width_id.starts_with("path+file://") && width_id.ends_with("#0.0.0"),
+        "plant accepted: cargo path id is not path+file://...#0.0.0"
     );
     check_w5_sources(&scratch.path, &meta)
         .unwrap_or_else(|err| panic!("plant accepted: registry source failed W5 ({err})"));

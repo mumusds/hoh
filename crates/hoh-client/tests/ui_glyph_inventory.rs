@@ -1789,9 +1789,11 @@ const R700_HIR_BUILDERS: &[&str] = &[
     "intersect_sequences",
 ];
 
-/// Amendment 14 G3f (R-950, R-951). Closed world: any `GenericParam` whose
-/// `kind` is `Const`, on any owner and any type spelling, with or without a
-/// default, fails unless its owner path is one of `R700_HIR_BUILDERS`.
+/// Amendment 14 G3f (R-950, R-951) and Amendment 15 R-1010. Any `GenericParam`
+/// whose `kind` is `Const` fails, on any owner and any type spelling, unless
+/// the owner is one of `R700_HIR_BUILDERS`, the parameter name is
+/// `ADOPT_LAST_COLUMN`, and the type is `bool` (`ident: bool#` after
+/// `kind: Const` and before `default:`). The hit label is `const-generic`.
 /// Brace depth is counted only inside that param, so a reduced excerpt of
 /// verbatim lines and the full hir-tree stream use the same reader.
 #[derive(Default)]
@@ -1800,6 +1802,11 @@ struct HirBoolScan {
     gp: i32,
     /// Bit 1: `kind: Const` inside the current generic parameter.
     saw: u8,
+    name: Option<String>,
+    saw_bool: bool,
+    await_name: bool,
+    /// True from `kind: Const` until `default:`.
+    in_const: bool,
     hits: Vec<String>,
 }
 
@@ -1832,19 +1839,32 @@ fn brace_delta(raw: &str) -> i32 {
 }
 
 impl HirBoolScan {
+    fn reset_param(&mut self) {
+        self.saw = 0;
+        self.gp = 0;
+        self.name = None;
+        self.saw_bool = false;
+        self.await_name = false;
+        self.in_const = false;
+    }
+
     fn close_param(&mut self) {
+        let exempt = self
+            .path
+            .as_deref()
+            .is_some_and(|path| R700_HIR_BUILDERS.contains(&path))
+            && self.name.as_deref() == Some("ADOPT_LAST_COLUMN")
+            && self.saw_bool;
         if (self.saw & 1) != 0
             && let Some(path) = self.path.as_deref()
             && !path.is_empty()
-            && !R700_HIR_BUILDERS.contains(&path)
+            && !exempt
         {
             self.hits
-                .push(format!("rule=C3+ item={path} const-bool-generic"));
-            self.hits
-                .push(format!("rule=G4 item={path} const-bool-generic"));
+                .push(format!("rule=C3+ item={path} const-generic"));
+            self.hits.push(format!("rule=G4 item={path} const-generic"));
         }
-        self.saw = 0;
-        self.gp = 0;
+        self.reset_param();
     }
 
     fn push(&mut self, raw: &str) {
@@ -1854,16 +1874,43 @@ impl HirBoolScan {
                 self.close_param();
             }
             self.path = hir_owner_path(trimmed);
-            self.gp = 0;
-            self.saw = 0;
+            self.reset_param();
             return;
         }
         let entering = self.gp == 0 && trimmed.starts_with("GenericParam {");
         if self.gp == 0 && !entering {
             return;
         }
+        if entering {
+            self.name = None;
+            self.saw_bool = false;
+            self.await_name = false;
+            self.in_const = false;
+            self.saw = 0;
+        }
+        if trimmed.starts_with("name: Plain(") {
+            self.await_name = true;
+        } else if self.await_name {
+            let token = trimmed.trim_end_matches(',');
+            if let Some(name) = token.split('#').next()
+                && !name.is_empty()
+                && !name.contains(' ')
+                && !name.contains(':')
+                && !name.contains('(')
+            {
+                self.name = Some(name.to_owned());
+                self.await_name = false;
+            }
+        }
         if trimmed.starts_with("kind: Const {") || trimmed.starts_with("kind: Const(") {
             self.saw |= 1;
+            self.in_const = true;
+        }
+        if self.in_const && trimmed.starts_with("ident: bool#") {
+            self.saw_bool = true;
+        }
+        if trimmed.starts_with("default:") {
+            self.in_const = false;
         }
         self.gp += brace_delta(raw);
         if self.gp <= 0 {
@@ -7618,15 +7665,15 @@ fn test_t07s4b2_r800_cbgn_const_bool_generic_fails() {
     let hits = hir_const_bool_hits(R800_HIR_BUILD_WITH);
     assert!(
         hits.iter().any(|hit| {
-            hit == "rule=C3+ item=embedded::build_production_intersection::build_with const-bool-generic"
+            hit == "rule=C3+ item=embedded::build_production_intersection::build_with const-generic"
         }),
-        "plant accepted: rule=C3+ item=embedded::build_production_intersection::build_with const-bool-generic did not fire ({hits:?})"
+        "plant accepted: rule=C3+ item=embedded::build_production_intersection::build_with const-generic did not fire ({hits:?})"
     );
     assert!(
         hits.iter().any(|hit| {
-            hit == "rule=G4 item=embedded::build_production_intersection::build_with const-bool-generic"
+            hit == "rule=G4 item=embedded::build_production_intersection::build_with const-generic"
         }),
-        "plant accepted: rule=G4 item=embedded::build_production_intersection::build_with const-bool-generic did not fire ({hits:?})"
+        "plant accepted: rule=G4 item=embedded::build_production_intersection::build_with const-generic did not fire ({hits:?})"
     );
 }
 
@@ -7635,18 +7682,18 @@ fn test_t07s4b2_r800_probe_flag_const_bool_generic_fails() {
     let hits = hir_const_bool_hits(R800_HIR_PROBE_FLAG);
     assert!(
         hits.iter()
-            .any(|hit| hit == "rule=C3+ item=embedded::probe_flag const-bool-generic"),
-        "plant accepted: rule=C3+ item=embedded::probe_flag const-bool-generic did not fire ({hits:?})"
+            .any(|hit| hit == "rule=C3+ item=embedded::probe_flag const-generic"),
+        "plant accepted: rule=C3+ item=embedded::probe_flag const-generic did not fire ({hits:?})"
     );
     assert!(
         hits.iter()
-            .any(|hit| hit == "rule=G4 item=embedded::probe_flag const-bool-generic"),
-        "plant accepted: rule=G4 item=embedded::probe_flag const-bool-generic did not fire ({hits:?})"
+            .any(|hit| hit == "rule=G4 item=embedded::probe_flag const-generic"),
+        "plant accepted: rule=G4 item=embedded::probe_flag const-generic did not fire ({hits:?})"
     );
     assert!(
         hits.iter().all(|hit| {
-            hit == "rule=C3+ item=embedded::probe_flag const-bool-generic"
-                || hit == "rule=G4 item=embedded::probe_flag const-bool-generic"
+            hit == "rule=C3+ item=embedded::probe_flag const-generic"
+                || hit == "rule=G4 item=embedded::probe_flag const-generic"
         }),
         "return-type bool was recorded as its own item ({hits:?})"
     );
@@ -8060,8 +8107,8 @@ const G3F_HIR_IMPL_S: &str = r###"DefId(0:13 ~ hoh_width[5816]::{impl#0}) => Own
 
 fn assert_closed_const_generic(hir: &str, item: &str) {
     let hits = hir_const_bool_hits(hir);
-    let c3 = format!("rule=C3+ item={item} const-bool-generic");
-    let g4 = format!("rule=G4 item={item} const-bool-generic");
+    let c3 = format!("rule=C3+ item={item} const-generic");
+    let g4 = format!("rule=G4 item={item} const-generic");
     assert!(
         hits.iter().any(|hit| hit == &c3),
         "plant accepted: {c3} did not fire ({hits:?})"
@@ -8221,14 +8268,22 @@ fn d1_scan(deps: &str, src: &str) -> Result<Scan, String> {
     scan(dir.path(), &opts).map(|(_, scan)| scan)
 }
 
-fn assert_d1_plant(label: &str, deps: &str, src: &str, item: &str) {
-    match d1_scan(deps, src) {
+/// Amendment 15 R-1006. The whole product error. The hir span is the relative
+/// path `hoh-client/src/lib.rs:...` observed in `fix4j/d1-more.txt`. It does not
+/// contain the temporary directory.
+fn assert_d1_plant(label: &str, deps: &str, src: &str, item: &str, expected: &str) {
+    let err = match d1_scan(deps, src) {
         Ok(_) => panic!("plant accepted: rule=D1 item={item} ({label})"),
-        Err(err) => assert!(
-            err.contains(&format!("rule=D1 item={item}:")),
-            "plant accepted: rule=D1 item={item}: ({label}) got {err}"
-        ),
-    }
+        Err(err) => err,
+    };
+    assert!(
+        expected.contains(&format!("rule=D1 item={item}:")),
+        "expected line does not name {item}"
+    );
+    assert_eq!(
+        err, expected,
+        "plant accepted: rule=D1 item={item}: ({label})"
+    );
 }
 
 const D1_PLAIN_DEP: &str = "hoh-width = { path = \"../hoh-width\" }\n";
@@ -8240,6 +8295,7 @@ fn test_t07s4b2_d1a_renamed_reexport_fails() {
         D1_PLAIN_DEP,
         "pub use hoh_width as aw;\npub fn keep() {}\n",
         "aw",
+        r##"hoh-client --lib (dev): hoh-client/src/lib.rs:1:1: 1:25 (#0),: rule=D1 item=aw: source="pub use hoh_width as aw;" path=[""]"##,
     );
 }
 
@@ -8250,6 +8306,7 @@ fn test_t07s4b2_d1b_two_line_reexport_fails() {
         D1_PLAIN_DEP,
         "pub use\n    hoh_width::embedded::build_intersection_adopting;\npub fn keep() {}\n",
         "build_intersection_adopting",
+        r##"hoh-client --lib (dev): hoh-client/src/lib.rs:1:1: 2:54 (#0),: rule=D1 item=build_intersection_adopting: source="pub use\n    hoh_width::embedded::build_intersection_adopting;" path=["embedded::build_intersection_adopting", "", "embedded"]"##,
     );
 }
 
@@ -8261,6 +8318,7 @@ fn test_t07s4b2_d1c_macro_reexport_fails() {
         "macro_rules! reexport {\n    ($p:path) => { pub use $p; };\n}\n\
          reexport!(hoh_width::embedded::build_intersection_adopting);\npub fn keep() {}\n",
         "build_intersection_adopting",
+        r##"hoh-client --lib (dev): hoh-client/src/lib.rs:2:20: 2:31 (#4),: rule=D1 item=build_intersection_adopting: source="pub use $p;" path=["embedded::build_intersection_adopting", "", "embedded"]"##,
     );
 }
 
@@ -8272,6 +8330,7 @@ fn test_t07s4b2_d1d_extern_crate_rename_fails() {
         "extern crate hoh_width as hw;\n\
          pub fn plant() { let _ = hw::embedded::build_intersection_adopting(true); }\n",
         "hw",
+        r##"hoh-client --lib (dev): hoh-client/src/lib.rs:1:1: 1:30 (#0),: rule=D1 item=hw: extern crate of hoh_width (["hoh_width", "hw"])"##,
     );
 }
 
