@@ -871,16 +871,10 @@ pub(super) fn ended(
     attempt: &str,
     end: &PublicEndGap,
     ctx: &writer::Ctx<'_>,
-) -> Result<writer::NewEvent, PersistError> {
+) -> Result<Option<writer::NewEvent>, PersistError> {
     let mut id = identity(tx, attempt)?
         .ok_or_else(|| PersistError::IntegrityViolation("public end gap has no attempt".into()))?;
     id.current = false;
-    let mut fields = serde_json::Map::new();
-    fields.insert(
-        "first_dropped_offset".into(),
-        json!(end.first_dropped_offset),
-    );
-    fields.insert("dropped_parts".into(), json!(end.dropped_parts));
     // The terminal transition wrote the retained facts before this gap (withheld). Count only facts whose
     // original native identity is now durable in this transaction, including a drain job that committed first.
     // An evicted entry or a refused epoch stays unrecorded. No new identity, query outside the writer, or wait.
@@ -907,11 +901,25 @@ pub(super) fn ended(
         }
     }
     let unrecorded = end.unrecorded_parts.saturating_sub(recorded);
-    fields.insert("unrecorded_parts".into(), json!(unrecorded));
+    let dropped_bytes = end.dropped_bytes.saturating_sub(recorded_bytes);
+    // Repair can account for all lost output. A drain failure is still a gap even with zero counts.
+    if end.reason == "public_output_lost"
+        && unrecorded == 0
+        && dropped_bytes == 0
+        && end.dropped_parts == 0
+        && end.frames_after_close == 0
+        && end.facts_evicted == 0
+    {
+        return Ok(None);
+    }
+    let mut fields = serde_json::Map::new();
     fields.insert(
-        "dropped_bytes".into(),
-        json!(end.dropped_bytes.saturating_sub(recorded_bytes)),
+        "first_dropped_offset".into(),
+        json!(end.first_dropped_offset),
     );
+    fields.insert("dropped_parts".into(), json!(end.dropped_parts));
+    fields.insert("unrecorded_parts".into(), json!(unrecorded));
+    fields.insert("dropped_bytes".into(), json!(dropped_bytes));
     fields.insert("frames_after_close".into(), json!(end.frames_after_close));
     if end.facts_evicted != 0 {
         fields.insert("facts_evicted".into(), json!(end.facts_evicted));
@@ -924,7 +932,8 @@ pub(super) fn ended(
         fields.insert("unrecorded_upper_bound".into(), json!(why));
     }
     let block = child_id(attempt, "public/end");
-    Ok(gap(&id, attempt, "public/gap", &block, &end.reason, fields))
+    let event = gap(&id, attempt, "public/gap", &block, &end.reason, fields);
+    Ok(Some(event))
 }
 
 /// The running attempt `a` the public-stream drain tests store into (debug builds only; C5SSE-LEAD-01). The rows

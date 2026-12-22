@@ -591,8 +591,9 @@ fn apply(
     if let Some(to) = attempt_to
         && (to.is_terminal() || to == AttemptState::UnknownEffect)
         && let Some(end) = public_end_gap
+        && let Some(event) = super::public::ended(&tx, &row.attempt_id, end, ctx)?
     {
-        events.push(super::public::ended(&tx, &row.attempt_id, end, ctx)?);
+        events.push(event);
     }
     events.extend(task_events);
     let done = writer::write(
