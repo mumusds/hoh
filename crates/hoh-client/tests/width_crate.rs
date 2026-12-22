@@ -55,6 +55,13 @@ fn dep_info_names_valued_probe(text: &str) -> bool {
             .is_some_and(|rest| rest == W3_ENV_PROBE_VALUE)
     })
 }
+
+/// rustc prints a variable that `option_env!` reads and nobody set without `=`.
+/// The dep-info command removes `UNSET_PROBE` (Amendment 17, R-1100).
+fn dep_info_names_unset_probe(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.trim() == "# env-dep:UNSET_PROBE")
+}
 const BULLET_W4: &str = "W4 rustdoc-json";
 const BULLET_W5_ORACLE: &str = "W5 oracle";
 const BULLET_W5_WIDTH: &str = "W5 width";
@@ -3512,7 +3519,7 @@ fn test_015_w3_planted_extra_file() {
     // Command: cargo rustc --quiet --offline --locked --manifest-path <plant>/Cargo.toml
     //   --lib --target-dir <own> -- --cap-lints=allow --emit=dep-info=<file>
     // The crate is `const PLANT: &str = include_str!("extra.txt");` plus
-    // `option_env!("UNBOUNDED_PROBE")` inside `fn probe`. The manifest starts
+    // `option_env!` of UNBOUNDED_PROBE and UNSET_PROBE inside `fn probe`. The manifest starts
     // with an empty `[workspace]` so the plant, which lives under the repo
     // target temp, is not a member of the HoH workspace.
     // Absolute paths stay in the producer output; the assertion names the path
@@ -3540,11 +3547,16 @@ fn test_015_w3_planted_env_dep() {
     // Same dep-info producer as `test_015_w3_planted_extra_file`. Amendment 15 G4b
     // (R-1000): the command sets UNBOUNDED_PROBE to the plant literal. rustc prints
     // `# env-dep:UNBOUNDED_PROBE=<literal>`. The parsed name and the W3 line keep
-    // the name only.
+    // the name only. Amendment 17 (R-1100): it removes UNSET_PROBE, for which rustc
+    // prints `# env-dep:UNSET_PROBE`; a variable nobody set is an env-dep as well.
     let text = g3e_dep_info_text().expect("dep-info");
     assert!(
         dep_info_names_valued_probe(&text),
         "plant accepted: dep-info omitted the valued UNBOUNDED_PROBE line"
+    );
+    assert!(
+        dep_info_names_unset_probe(&text),
+        "plant accepted: dep-info omitted the bare UNSET_PROBE line"
     );
     let (_, envs) = parse_dep_info(&text);
     assert!(
@@ -3552,13 +3564,13 @@ fn test_015_w3_planted_env_dep() {
             .all(|name| !name.contains('=') && !name.contains(W3_ENV_PROBE_VALUE)),
         "parsed env name contains the planted value"
     );
-    assert_eq!(envs, vec!["UNBOUNDED_PROBE".to_owned()]);
-    let err = judge_envs(&envs).expect_err("plant accepted: UNBOUNDED_PROBE passed W3 env");
+    assert_eq!(envs, ["UNBOUNDED_PROBE", "UNSET_PROBE"]);
+    let err = judge_envs(&envs).expect_err("plant accepted: both probes passed W3 env");
     assert!(
         !err.contains('=') && !err.contains(W3_ENV_PROBE_VALUE),
         "W3 env text contains the planted value"
     );
-    assert_eq!(err, format!("{BULLET_W3_ENV}: UNBOUNDED_PROBE"));
+    assert_eq!(err, format!("{BULLET_W3_ENV}: UNBOUNDED_PROBE,UNSET_PROBE"));
     record_plant("w3-env.txt", &err);
 }
 
@@ -7777,7 +7789,7 @@ fn g3e_build_dep_info() -> Result<G3eDepInfo, String> {
     .map_err(|err| err.to_string())?;
     fs::write(
         root.join("src/lib.rs"),
-        "const PLANT: &str = include_str!(\"extra.txt\");\nfn probe() { let _ = (PLANT, option_env!(\"UNBOUNDED_PROBE\")); }\n",
+        "const PLANT: &str = include_str!(\"extra.txt\");\nfn probe() { let _ = (PLANT, option_env!(\"UNBOUNDED_PROBE\"), option_env!(\"UNSET_PROBE\")); }\n",
     )
     .map_err(|err| err.to_string())?;
     fs::write(root.join("src/extra.txt"), "plant\n").map_err(|err| err.to_string())?;
@@ -7799,7 +7811,7 @@ fn g3e_build_dep_info() -> Result<G3eDepInfo, String> {
     // Command: cargo rustc --quiet --offline --locked --manifest-path <plant>/Cargo.toml
     //   --lib --target-dir <own> -- --cap-lints=allow --emit=dep-info=<plant>/hoh_width.d
     // UNBOUNDED_PROBE is set to W3_ENV_PROBE_VALUE so rustc prints
-    // `# env-dep:UNBOUNDED_PROBE=<literal>`.
+    // `# env-dep:UNBOUNDED_PROBE=<literal>`. UNSET_PROBE is removed: `# env-dep:UNSET_PROBE`.
     g3e_output(
         Command::new(&cargo)
             .args([
@@ -7818,6 +7830,7 @@ fn g3e_build_dep_info() -> Result<G3eDepInfo, String> {
             .current_dir(&root)
             .env("CARGO_TARGET_DIR", &target)
             .env("UNBOUNDED_PROBE", W3_ENV_PROBE_VALUE)
+            .env_remove("UNSET_PROBE")
             .env_remove("RUSTFLAGS")
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .env_remove("CARGO_BUILD_RUSTFLAGS")
