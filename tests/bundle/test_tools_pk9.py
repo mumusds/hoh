@@ -1,7 +1,7 @@
 """M4 pre-QA package PK9: tools/common.py terminate_group (COMMON-TERMGROUP, CR-069) and tools/agent_task.py's parent
 session variables (LOW16-S1B-3). Synthetic processes only; every process a test starts is ended by its recorded pid and
 start time, never by name."""
-import _thread,contextlib,errno,io,json,os,platform,signal,subprocess,sys,tempfile,threading,time,unittest
+import _thread,contextlib,errno,io,json,os,platform,signal,stat,subprocess,sys,tempfile,threading,time,unittest
 from pathlib import Path
 from unittest.mock import patch
 import helpers  # noqa: F401  (puts tools/ on sys.path)
@@ -1173,6 +1173,64 @@ WRITER=('import os,signal,sys,time\n'
         '        os.write(1,b"late stdout\\n"); os.write(2,b"late stderr\\n"); mark(".after")\n'
         'time.sleep(120)\n')
 
+# Every way an unproved group leaves execute (DC-PK10-RECORD): the exception, its notes in order (the unproved group is
+# not always the first one), run_check's --timeout, the record's (started, timed_out, exit_code), run_check's exit code and
+# the diagnostics at the end of stderr.log.
+SCRIPTED='GroupNotProved: process group 4242: scripted'
+BOTH=('Terminated: SIGHUP',SCRIPTED)
+OUTCOMES={
+    'interrupted':(lambda:Terminated('SIGTERM'),BOTH,'60',(True,False,130),130,[*BOTH]),
+    'keyboard':(KeyboardInterrupt,BOTH,'60',(True,False,130),130,[*BOTH]),
+    'timeout':(lambda:GroupNotProved('process group 4242: scripted'),BOTH[:1],'0.01',(True,True,124),124,[SCRIPTED,BOTH[0]]),
+    'direct':(lambda:GroupNotProved('process group 4242: scripted'),BOTH[:1],'60',(True,False,127),1,[SCRIPTED,BOTH[0]]),
+    'oserror':(lambda:OSError('scripted read failure'),BOTH,'60',(True,False,127),1,['OSError: scripted read failure',*BOTH]),
+    'other':(lambda:RuntimeError('scripted failure'),BOTH,'60',(True,False,127),1,['RuntimeError: scripted failure',*BOTH]),
+}
+CONTENT={'stdout.log':b'command stdout\n','stderr.log':b'command stderr\n'}
+
+def scripted(exc,notes,spawned=True,before=None,held=None):
+    """An execute that writes CONTENT to the logs as a command would, tells on_spawn, calls before(evidence directory) and
+    raises `exc` with `notes`. `held` receives the descriptors it opened, {name: fd}: what a surviving member inherited."""
+    def execute(argv,cwd,out,err,timeout,on_spawn=None,**kwargs):
+        for path in (out,err):
+            fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o644);os.write(fd,CONTENT[path.name])
+            if held is None:os.close(fd)
+            else:held[path.name]=fd
+        if spawned:on_spawn()
+        if before is not None:before(out.parent)
+        if timeout<1:time.sleep(timeout+.01)
+        for note in notes:exc.add_note(note)
+        raise exc
+    return execute
+
+@contextlib.contextmanager
+def fault(op,name,code=errno.EIO,once=False):
+    """One step of publishing `name` fails with errno `code`, the first time or every time: mkstemp, write, fsync or replace of
+    the temporary file it is written to ('.<name>.*'), 'dirsync' (the fsync of the evidence directory) or 'hash' (the sha256
+    ref_for takes of `name`). Everything else is real. Yields the list of injected failures."""
+    hits=[];mkstemp,fdopen,fsync,replace,sha256=tempfile.mkstemp,os.fdopen,os.fsync,os.replace,common.sha256
+    def step(which,path):
+        base=os.path.basename(path)
+        if which==op and (which=='dirsync' or base==name or base.startswith(f'.{name}.')) and not (once and hits):
+            hits.append(which);raise OSError(code,f'injected {which}: {os.strerror(code)}')
+    def failing_mkstemp(suffix=None,prefix=None,dir=None,text=False):
+        step('mkstemp',prefix or '');return mkstemp(suffix,prefix,dir,text)
+    def failing_fdopen(fd,*args,**kwargs):
+        path=os.readlink(f'/proc/self/fd/{fd}');f=fdopen(fd,*args,**kwargs);write=f.write
+        def failing_write(data):
+            step('write',path);return write(data)
+        f.write=failing_write;return f
+    def failing_fsync(fd):
+        step('dirsync' if stat.S_ISDIR(os.fstat(fd).st_mode) else 'fsync',os.readlink(f'/proc/self/fd/{fd}'));return fsync(fd)
+    def failing_replace(src,dst,**kwargs):
+        step('replace',src);return replace(src,dst,**kwargs)
+    def failing_sha256(path):
+        step('hash',path);return sha256(path)
+    with patch.object(tempfile,'mkstemp',failing_mkstemp),patch.object(os,'fdopen',failing_fdopen),\
+         patch.object(os,'fsync',failing_fsync),patch.object(os,'replace',failing_replace),\
+         patch.object(common,'sha256',failing_sha256):
+        yield hits
+
 class RunCheckRecord(unittest.TestCase):
     """COMMON-TERMGROUP-RECORD (CR-070; PK9-R-250, P9F2-Q3; REQ-052 behaviour 5: every execution has a record): a planned
     check whose cleanup cannot prove its process group empty -- every SIGKILL to its member dropped by
@@ -1190,15 +1248,16 @@ class RunCheckRecord(unittest.TestCase):
         while not self.pidfile.exists() and time.monotonic()<deadline:time.sleep(.01)
         return self.pidfile.exists()
 
-    def runcheck(self,*extra,when_ready=None,communicate=None,execute=None,before_hash=None):
+    def runcheck(self,*extra,when_ready=None,communicate=None,execute=None,before_hash=None,out='check'):
         """run_check.main for the planned check 'unproved' in this thread (its signal handlers need the main thread), every
         SIGKILL to a member of the check's group dropped. `when_ready` runs in another thread once the member is there;
         `communicate` replaces Popen.communicate inside execute; `execute` replaces run_check's execute; `before_hash`
-        runs before each of run_check's ref_for calls (a synchronisation point, never an oracle). Returns (exit
+        runs before each of run_check's ref_for calls (a synchronisation point, never an oracle); `out` names the evidence
+        directory; what run_check prints to its own stderr is left in self.runner_stderr. Returns (exit
         code, the exception that escaped main or None, execution.json or None, the evidence directory, the member's
         identity or None, the group). An exception escaping main is what `python3 tools/run_check.py` ends with: a
         traceback and exit code 1."""
-        out=self.root/'.hoh-dev/check';leaders=[];real_popen=subprocess.Popen;real_execute=run_check.execute
+        out=self.root/'.hoh-dev'/out;self.runner_stderr=io.StringIO();leaders=[];real_popen=subprocess.Popen;real_execute=run_check.execute
         def popen(*args,**kw):
             p=real_popen(*args,**kw)
             if kw.get('start_new_session'):leaders.append(p)
@@ -1220,7 +1279,7 @@ class RunCheckRecord(unittest.TestCase):
             with a,b,c,patch.object(common,'GROUP_EMPTY_TIMEOUT',0.5,create=True),patch.object(run_check,'CHILD_GRACE',0.3),\
                  patch.object(run_check,'execute',execute or watched),patch.object(run_check,'ROOT',self.root),\
                  patch.object(run_check,'ref_for',ref),\
-                 contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                 contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(self.runner_stderr):
                 if watcher is not None:watcher.start()
                 try:rc=run_check.main(args)
                 except Exception as exc:rc,escaped=1,exc
@@ -1276,7 +1335,7 @@ class RunCheckRecord(unittest.TestCase):
         self.assert_valid_record(escaped,record)
         self.assertEqual((record['started'],record['timed_out'],record['exit_code']),(True,False,127))
         self.assertNotEqual(rc,0)
-        self.assertTrue((out/'stderr.log').read_text(encoding='utf-8').startswith('pk10: read failed after spawn'))
+        self.assertTrue((out/'stderr.log').read_text(encoding='utf-8').startswith('OSError: pk10: read failed after spawn\n'))
         self.assert_noted(out,record,f'GroupNotProved: process group {pgid}',str(member[0]))
 
     def test_pk10_run_check_records_an_unproved_group_outside_the_timeout_cleanup(self):
@@ -1376,5 +1435,201 @@ class RunCheckRecord(unittest.TestCase):
         self.assertEqual(lines[-2:],notes,f'the notes are not the last lines of stderr.log: {lines!r}')
         self.assertEqual(record['stderr'],common.ref_for(out/'stderr.log',self.root),'the record does not reference the noted stderr.log')
         self.assertEqual(self.verdict(record['stderr']),'ok')
+
+    def unproved(self,outcome,cell,*,before=None,held=None,before_hash=None):
+        """runcheck with OUTCOMES[outcome] scripted, its evidence in a directory of its own."""
+        make,notes,timeout,_,_,_=OUTCOMES[outcome]
+        rc,escaped,record,out,_,_=self.runcheck('--timeout',timeout,execute=scripted(make(),notes,before=before,held=held),
+                                                before_hash=before_hash,out=cell)
+        return rc,escaped,record,out
+
+    def assert_recorded(self,outcome,rc,escaped,record,out,*problems):
+        """The outcome's record, both references valid, no temporary file; stderr.log ends with the outcome's diagnostics
+        and then one line for each of `problems`, which that line contains."""
+        _,_,_,fields,code,diagnostics=OUTCOMES[outcome]
+        self.assert_valid_record(escaped,record)
+        self.assertEqual((record['started'],record['timed_out'],record['exit_code']),fields)
+        self.assertEqual(rc,code)
+        for name in ('stdout','stderr'):self.assertEqual(self.verdict(record[name]),'ok',f'the recorded {name}.log')
+        lines=(out/'stderr.log').read_text(encoding='utf-8').splitlines();n=len(problems)
+        self.assertEqual(lines[len(lines)-n-len(diagnostics):len(lines)-n],diagnostics,f'the diagnostics are not in stderr.log: {lines!r}')
+        for want,line in zip(problems,lines[len(lines)-n:]):self.assertIn(want,line)
+        self.assertEqual([p.name for p in out.iterdir() if p.name.startswith('.')],[],'a temporary file is left')
+        self.assertNotIn('EVIDENCE INCOMPLETE',self.runner_stderr.getvalue())
+
+    def assert_incomplete(self,outcome,rc,escaped,out,*words):
+        """D3: one block on run_check's own stderr with the check, the outcome, every diagnostic and the error; the
+        outcome's exit code; no record, no temporary file."""
+        _,_,_,(started,timed,exit_code),code,diagnostics=OUTCOMES[outcome]
+        self.assertIsNone(escaped,f'run_check ended by {escaped!r} (as a script: a traceback, exit code 1), its outcome {outcome} lost')
+        block=self.runner_stderr.getvalue()
+        self.assertEqual(block.count('EVIDENCE INCOMPLETE'),1,f'{block!r}')
+        for line in ('check_id: unproved',f'exit_code: {exit_code}',f'started: {json.dumps(started)}',f'timed_out: {json.dumps(timed)}',
+                     *(f'diagnostic: {d}' for d in diagnostics)):self.assertIn(line,block.splitlines())
+        for start in ('duration_seconds: ','error: '):self.assertTrue(any(l.startswith(start) for l in block.splitlines()),f'{start}: {block!r}')
+        for word in words:self.assertIn(word,block)
+        self.assertEqual(rc,code,'not the outcome\'s exit code')
+        self.assertFalse((out/'execution.json').exists(),'a record is left although its evidence is incomplete')
+        self.assertEqual([p.name for p in out.iterdir() if p.name.startswith('.')],[],'a temporary file is left')
+
+    def test_pk10_fix2_r201_a_fifo_at_the_log_path_never_blocks_the_snapshot(self):
+        # PK10-R-201 (D2): a FIFO in place of a log, itself or behind a symbolic link, with no writer. The releaser opens
+        # its write end only when run_check has not returned after 3 s, and then only succeeds if run_check is waiting in
+        # open(2) for it (ENXIO otherwise): the test is bounded whatever run_check does.
+        for name in CONTENT:
+            for via in ('fifo','symlink'):
+                with self.subTest(log=name,via=via):
+                    cell=f'fifo-{name}-{via}';fifo=self.side/cell;os.mkfifo(fifo);done=threading.Event();waited=[]
+                    def swap(out,name=name,via=via,fifo=fifo):
+                        (out/name).unlink()
+                        if via=='fifo':os.link(fifo,out/name)
+                        else:(out/name).symlink_to(fifo)
+                    def release(fifo=fifo,done=done,waited=waited):
+                        deadline=time.monotonic()+30;wait=3.0
+                        while not done.wait(wait) and time.monotonic()<deadline:
+                            wait=.05
+                            try:os.close(os.open(fifo,os.O_WRONLY|os.O_NONBLOCK))
+                            except OSError:continue
+                            waited.append(name)
+                    releaser=threading.Thread(target=release);releaser.start()
+                    try:rc,escaped,record,out=self.unproved('interrupted',cell,before=swap)
+                    finally:done.set();releaser.join(30)
+                    self.assertEqual(waited,[],'run_check waited in open(2) for a writer of the FIFO at the log path')
+                    self.assert_recorded('interrupted',rc,escaped,record,out,f'{name}: content omitted')
+                    self.assertNotIn(CONTENT[name],(out/name).read_bytes())
+
+    def test_pk10_fix2_d2_a_source_that_is_no_readable_regular_file_is_omitted_with_its_reason(self):
+        # D2: only a regular file opened without following a link is copied; a missing log is an empty one; anything else is
+        # a named omission. A directory at the log path cannot be replaced: D3.
+        target=self.side/'target';target.write_bytes(b'content behind a link\n')
+        def swap(kind,name):
+            def apply(out):
+                path=out/name
+                if kind=='unreadable':path.chmod(0);return
+                path.unlink()
+                if kind=='symlink':path.symlink_to(target)
+                elif kind=='dangling':path.symlink_to(self.side/'nothing')
+                elif kind=='directory':path.mkdir()
+            return apply
+        for name in CONTENT:
+            for kind in ('missing','symlink','dangling','unreadable','directory'):
+                with self.subTest(log=name,kind=kind):
+                    rc,escaped,record,out=self.unproved('interrupted',f'source-{name}-{kind}',before=swap(kind,name))
+                    if kind=='directory':
+                        self.assert_incomplete('interrupted',rc,escaped,out,f'{name}: content omitted','not a regular file','Is a directory');continue
+                    self.assert_recorded('interrupted',rc,escaped,record,out,*([] if kind=='missing' else [f'{name}: content omitted']))
+                    self.assertTrue(stat.S_ISREG((out/name).lstat().st_mode))
+                    self.assertNotIn(b'content behind a link',(out/name).read_bytes(),'the link was followed')
+        self.assertEqual(target.read_bytes(),b'content behind a link\n')
+
+    def test_pk10_fix2_d2_a_read_error_omits_the_whole_content(self):
+        # D2: the second read of a log fails: no part of the content stays, the reason does.
+        def grow(out):(out/'stdout.log').write_bytes(b'P'*(3<<20))
+        real=os.read;calls=[]
+        def read(fd,n):
+            if os.readlink(f'/proc/self/fd/{fd}').endswith('/stdout.log'):
+                calls.append(n)
+                if len(calls)==2:raise OSError(errno.EIO,'injected read')
+            return real(fd,n)
+        with patch.object(os,'read',read):rc,escaped,record,out=self.unproved('interrupted','read-error',before=grow)
+        self.assert_recorded('interrupted',rc,escaped,record,out,'stdout.log: content omitted')
+        self.assertNotIn(b'PP',(out/'stdout.log').read_bytes())
+
+    def test_pk10_fix2_r202_a_publication_that_fails_once_keeps_the_record(self):
+        # PK10-R-202 (D2): one failed step of either log's publication: the diagnostics alone are published, the record is
+        # written, and stderr.log names the failure.
+        for name in CONTENT:
+            for op in ('mkstemp','write','fsync','replace'):
+                for code in (errno.ENOSPC,errno.EIO):
+                    with self.subTest(log=name,op=op,error=errno.errorcode[code]):
+                        with fault(op,name,code,once=True) as hits:
+                            rc,escaped,record,out=self.unproved('interrupted',f'once-{name}-{op}-{code}')
+                        self.assertEqual(hits,[op],'premise: the step failed once')
+                        self.assert_recorded('interrupted',rc,escaped,record,out,f'{name}: snapshot failed')
+                        self.assertIn(f'injected {op}: {os.strerror(code)}',(out/'stderr.log').read_text(encoding='utf-8'))
+                        self.assertNotIn(CONTENT[name],(out/name).read_bytes(),'the retry copied content again')
+
+    def test_pk10_fix2_r202_a_publication_that_keeps_failing_is_said_aloud(self):
+        # PK10-R-202 (D3): the same steps failing every time.
+        for name in CONTENT:
+            for op in ('mkstemp','write','fsync','replace'):
+                for code in (errno.ENOSPC,errno.EIO):
+                    with self.subTest(log=name,op=op,error=errno.errorcode[code]):
+                        with fault(op,name,code) as hits:
+                            rc,escaped,record,out=self.unproved('interrupted',f'always-{name}-{op}-{code}')
+                        self.assert_incomplete('interrupted',rc,escaped,out,f'{name}: ',f'injected {op}: {os.strerror(code)}')
+                        self.assertEqual(hits,[op]*2,'the publication is not retried exactly once')
+
+    def test_pk10_fix2_d3_a_hash_or_record_that_fails_is_said_aloud_with_the_outcome(self):
+        # D3: the hash of a log or of the record, or a step of atomic_json, fails: every outcome keeps its exit code.
+        faults=[('hash','stdout.log'),('hash','stderr.log'),('hash','execution.json'),*((op,'execution.json') for op in ('mkstemp','write','fsync','replace','dirsync'))]
+        outcomes=list(OUTCOMES)
+        for i,(op,name) in enumerate(faults):
+            outcome=outcomes[i%len(outcomes)]
+            with self.subTest(op=op,name=name,outcome=outcome):
+                with fault(op,name) as hits:rc,escaped,record,out=self.unproved(outcome,f'record-{op}-{name}')
+                self.assertTrue(hits,'premise: the step failed')
+                self.assert_incomplete(outcome,rc,escaped,out,f'injected {op}: ')
+
+    def test_pk10_fix2_d3_is_only_for_an_unproved_group(self):
+        # A record of a proved group that cannot be written leaves run_check as before.
+        def finished(argv,cwd,out,err,timeout,on_spawn=None,**kwargs):
+            out.write_bytes(b'');err.write_bytes(b'');on_spawn();return 0,False,.01
+        with fault('replace','execution.json'):rc,escaped,record,out,_,_=self.runcheck(execute=finished)
+        self.assertIsInstance(escaped,OSError);self.assertIsNone(record)
+        self.assertNotIn('EVIDENCE INCOMPLETE',self.runner_stderr.getvalue())
+
+    def test_pk10_fix2_r203_an_exception_without_a_readable_message_keeps_the_outcome(self):
+        # PK10-R-203 (D1): str(exc) raises (CPython's int-to-str digit limit): the type and a fixed text stand for it.
+        for exc in (RuntimeError(10**5000),OSError(10**5000),GroupNotProved(10**5000)):
+            name=type(exc).__name__
+            with self.subTest(exception=name):
+                with self.assertRaises(ValueError,msg='premise: the message cannot be read'):str(exc)
+                rc,escaped,record,out,_,_=self.runcheck('--timeout','60',execute=scripted(exc,BOTH),out=f'message-{name}')
+                self.assert_valid_record(escaped,record)
+                self.assertEqual((record['started'],record['timed_out'],record['exit_code'],rc),(True,False,127,1))
+                self.assertEqual((out/'stderr.log').read_text(encoding='utf-8').splitlines()[-3:],[f'{name}: message unavailable',*BOTH])
+                self.assertEqual(self.verdict(record['stderr']),'ok')
+
+    def test_pk10_fix2_r204_r205_late_writes_through_an_inherited_descriptor_change_no_outcome(self):
+        # PK10-R-204 and -R-205 (mutants G, H): for every unproved outcome, wherever the unproved group stands among the
+        # notes, a holder of the descriptors execute opened (its own offset) writes right before the snapshot of
+        # stderr.log is made, before each hash and after the record: no diagnostic is lost, no recorded log changes.
+        late=b'L'*8192+b'\n';mkstemp=tempfile.mkstemp
+        for outcome in OUTCOMES:
+            with self.subTest(outcome=outcome):
+                held={}
+                def write():
+                    for fd in held.values():os.write(fd,late)
+                def before_snapshot(suffix=None,prefix=None,dir=None,text=False):
+                    if prefix=='.stderr.log.':write()
+                    return mkstemp(suffix,prefix,dir,text)
+                try:
+                    with patch.object(tempfile,'mkstemp',before_snapshot):
+                        rc,escaped,record,out=self.unproved(outcome,f'late-{outcome}',held=held,before_hash=write)
+                    write()
+                    self.assert_recorded(outcome,rc,escaped,record,out)
+                    self.assertTrue((out/'stdout.log').read_bytes().startswith(CONTENT['stdout.log']),"the command's stdout is not in the snapshot")
+                finally:
+                    for fd in held.values():os.close(fd)
+
+    def test_pk10_fix2_r205_an_unproved_group_before_the_spawn_notice_escapes(self):
+        # PK10-R-205 (mutant E): R1-b is for an execution that started; before that an exception leaves run_check as before.
+        rc,escaped,record,out,_,_=self.runcheck('--timeout','60',execute=scripted(RuntimeError('not started'),BOTH,spawned=False))
+        self.assertIsInstance(escaped,RuntimeError);self.assertIsNone(record)
+
+    def test_pk10_fix2_r205_a_snapshot_is_synced_before_it_is_published(self):
+        # PK10-R-205 (mutant I): the whole snapshot is fsynced before os.replace puts it at the log path.
+        synced={};published={};fsync,replace=os.fsync,os.replace
+        def record_fsync(fd):
+            st=os.fstat(fd);fsync(fd);synced[st.st_ino]=st.st_size
+        def record_replace(src,dst,**kwargs):
+            st=os.stat(src);published[Path(dst).name]=(synced.get(st.st_ino),st.st_size);replace(src,dst,**kwargs)
+        with patch.object(os,'fsync',record_fsync),patch.object(os,'replace',record_replace):
+            rc,escaped,record,out=self.unproved('interrupted','synced')
+        self.assert_recorded('interrupted',rc,escaped,record,out)
+        for name in CONTENT:
+            size=(out/name).stat().st_size;self.assertGreater(size,0)
+            self.assertEqual(published.get(name),(size,size),f'{name}: (bytes synced before os.replace, bytes published)')
 
 if __name__=='__main__':unittest.main()
