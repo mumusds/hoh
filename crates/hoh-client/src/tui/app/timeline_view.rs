@@ -232,6 +232,14 @@ impl App {
     /// Open the anchored block's detail on T05's Fullscreen layer; its sources are read on
     /// the worker. The Timeline query is untouched. Reading it makes the anchor the user's (DC-T08ANC-2 D5).
     fn open_detail(&mut self) {
+        // An empty page still holds the previous block id. Enter must not open a detail
+        // for a block the list does not have (T08ANC-R-105, T06S5-R-004).
+        if self
+            .timeline_anchor()
+            .is_some_and(|id| !self.timeline_holds(&id))
+        {
+            return;
+        }
         let window = self.drawn_window();
         let blocks = self.timeline.blocks.get_mut();
         blocks.apply(BlockAction::Fullscreen);
@@ -420,8 +428,14 @@ impl App {
         let Some(anchor) = selection.anchor() else {
             return;
         };
-        if let Some(line @ BodyBlock::Prefix(_)) =
-            blocks.get_mut(anchor_row(self.timeline.query.level))
+        let held = self
+            .timeline
+            .fold
+            .blocks()
+            .any(|block| block.block_id == anchor.block_id);
+        if held
+            && let Some(line @ BodyBlock::Prefix(_)) =
+                blocks.get_mut(anchor_row(self.timeline.query.level))
         {
             *line = anchor_line(anchor);
         }
@@ -893,7 +907,12 @@ impl App {
             Level::Project => {}
         }
         debug_assert_eq!(blocks.len(), anchor_row(state.query.level));
-        if let Some(anchor) = selection.anchor() {
+        if let Some(anchor) = selection.anchor()
+            && state
+                .fold
+                .blocks()
+                .any(|block| block.block_id == anchor.block_id)
+        {
             blocks.push(anchor_line(anchor));
         }
         if let Some(id) = detail_of {
