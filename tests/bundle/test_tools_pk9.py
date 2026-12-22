@@ -1221,12 +1221,13 @@ class RunCheckRecord(unittest.TestCase):
         self.assertEqual(record['stderr'],common.ref_for(out/'stderr.log',self.root),'the record does not reference the noted stderr.log')
 
     def test_pk10_run_check_records_an_unproved_timeout_cleanup(self):
-        rc,escaped,record,out,member,pgid=self.runcheck('--timeout','3')
+        # 5 s for the member to start, as test_pk9_termgroup_execute_timeout_raises_an_unproved_group gives it.
+        rc,escaped,record,out,member,pgid=self.runcheck('--timeout','5')
         self.assertTrue(member and alive(member),'premise: the member outlived every SIGKILL')
         self.assert_valid_record(escaped,record)
         self.assertEqual((record['started'],record['timed_out'],record['exit_code'],rc),(True,True,124,124),
                          'a timeout cleanup that did not prove the group is a timed-out execution of a started command')
-        self.assertGreaterEqual(record['duration_seconds'],3,'the duration is not the execution\'s')
+        self.assertGreaterEqual(record['duration_seconds'],5,'the duration is not the execution\'s')
         self.assert_noted(out,record,f'GroupNotProved: process group {pgid}',str(member[0]))
 
     def test_pk10_run_check_keeps_the_notes_of_an_interrupted_cleanup(self):

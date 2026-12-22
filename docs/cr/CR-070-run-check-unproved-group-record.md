@@ -19,7 +19,7 @@ CR-069 之后，`tools/common.py` 的 `terminate_group()` 在证明不了进程�
 3. 启动之后的 `OSError` 同样带着这些 note，`run_check` 只把 `str(exc)` 写进 `stderr.log`，note 丢失。这与第 2 处是同一类缺陷，按同一规则处理（见“决定”第 3 条）。
 
 红测在 `ce47e73ac`（`81c950dc5` 加红测提交；`tools/run_check.py` 与 `81c950dc5` 相同）上观察到下列事实，记录在 `.hoh-dev/self-tests/m4-preqa/pk10/`：
-- 计划检查的组成员收不到 SIGKILL（`tests/bundle/test_tools_pk9.py` 的 `deny_member_kill` 截获，不是真的杀不死的进程），`--timeout 3`。以 `run_check.py` 自己的最后一行 `sys.exit(main())` 结束的驱动退出码为 1，stderr 是 `common.GroupNotProved: process group N not proved empty within 0.5 s of SIGKILL …; members [M]` 的 traceback；证据目录里只有 `artifacts`、`stderr.log`、`stdout.log`，没有 `execution.json`（`red-driver.txt`）。
+- 计划检查的组成员收不到 SIGKILL（`tests/bundle/test_tools_pk9.py` 的 `deny_member_kill` 截获，不是真的杀不死的进程），`--timeout 3`（证据驱动；测试用 5 s）。以 `run_check.py` 自己的最后一行 `sys.exit(main())` 结束的驱动退出码为 1，stderr 是 `common.GroupNotProved: process group N not proved empty within 0.5 s of SIGKILL …; members [M]` 的 traceback；证据目录里只有 `artifacts`、`stderr.log`、`stdout.log`，没有 `execution.json`（`red-driver.txt`）。
 - 同样的检查在成员出现后收到 SIGTERM：退出码 130，`execution.json` 为 `exit_code=130`、`started=true`，`stderr.log` 为空，没有 note。
 - `RunCheckRecord` 的四项测试全部失败，失败原因与上面一致；同一模块已有的 46 项测试通过。
 
@@ -80,3 +80,4 @@ CR-069 之后，`tools/common.py` 的 `terminate_group()` 在证明不了进程�
 
 - 正常结束后组里留下的成员（COMMON-TERMGROUP-NORMAL，CRB-3）与每个检查命令一个 cgroup（COMMON-TERMGROUP-CGROUP，CRB-4）：按 lead 裁定记为限制。
 - 启动之后的 `OSError` 路径把 `stdout.log` 清空、用 `str(exc)` 覆盖 `stderr.log`；信号与 `OSError` 记录的 `duration_seconds` 记 0。两者都是既有行为，本 CR 不改。
+- 组未被证明为空时，留下的成员仍持有继承来的 `stdout.log`、`stderr.log` 描述符，可能在记录写出之后继续写入，使记录中的 sha256 与文件不再一致（`release_gate.py` 的 `verify_ref` 因此拒绝）。这样的记录本来就不是 PASS；结束这类成员属于 COMMON-TERMGROUP-NORMAL/-CGROUP，不在本 CR 内。
