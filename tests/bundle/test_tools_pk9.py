@@ -1,7 +1,7 @@
 """M4 pre-QA package PK9: tools/common.py terminate_group (COMMON-TERMGROUP, CR-069) and tools/agent_task.py's parent
 session variables (LOW16-S1B-3). Synthetic processes only; every process a test starts is ended by its recorded pid and
 start time, never by name."""
-import contextlib,errno,json,os,platform,signal,subprocess,sys,tempfile,threading,time,unittest
+import _thread,contextlib,errno,json,os,platform,signal,subprocess,sys,tempfile,threading,time,unittest
 from pathlib import Path
 from unittest.mock import patch
 import helpers  # noqa: F401  (puts tools/ on sys.path)
@@ -922,6 +922,199 @@ class AmendmentOne(unittest.TestCase):
         self.assertTrue(outcome==KILLED_NO_MEMBER_SEEN or isinstance(outcome,GroupNotProved),
                         f'P2 does not say it only killed and scanned: {outcome!r}')
         self.assertIn('PK9-R-203',CR_069.read_text(encoding='utf-8'),'CR-069 does not name the limit PK9-R-203')
+
+class AmendmentTwo(unittest.TestCase):
+    """DC-PK9-TERMGROUP Amendment 2 (PK9-R-300, R-301, R-350, R-351, R-352): contract tests for A1-3's first-signal
+    re-read, A1-4's note attachment across exception types, carried > 1 and cleaned=True timeout paths, and A2-1's
+    supported recorder mode under a contended group_pin with _thread.interrupt_main()."""
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(prefix='pk9-a2-');self.root=Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+    def group(self,**kw):
+        g=Group(self.root,**kw);self.addCleanup(g.close);return g
+    spawned=GroupPins.spawned
+
+    # A2-2 (PK9-R-350): A1-4 note on in-flight GroupNotProved, subprocess.TimeoutExpired and KeyboardInterrupt.
+    def test_pk9_f3_r350_cleanup_signal_noted_on_in_flight_non_terminated_exceptions(self):
+        cases=(
+            ('GroupNotProved',lambda:GroupNotProved('from another group')),
+            ('TimeoutExpired',lambda:subprocess.TimeoutExpired(['fake'],1.0)),
+            ('KeyboardInterrupt',lambda:KeyboardInterrupt('injected in-flight')),
+        )
+        for name,make_exc in cases:
+            with self.subTest(name):
+                spawn,started=self.spawned();real_tg=common.terminate_group;injected=make_exc()
+                def cleanup(*args,**kwargs):
+                    signal.raise_signal(signal.SIGTERM);return real_tg(*args,**kwargs)
+                def notify():raise injected
+                record=install_interrupt_handlers();error=None
+                try:
+                    with spawn,patch.object(common,'terminate_group',cleanup):
+                        try:
+                            execute([sys.executable,'-c','import time;time.sleep(60)'],self.root,
+                                    self.root/f'out-{name}',self.root/f'err-{name}',30,grace=0.3,on_spawn=notify)
+                        except BaseException as exc:error=exc
+                finally:restore_handlers(record)
+                self.assertIs(error,injected,f'in-flight {name} was replaced by {error!r}')
+                self.assertEqual(record.received,[signal.SIGTERM],'premise: SIGTERM was recorded during cleanup')
+                self.assertEqual(getattr(error,'__notes__',[]),['Terminated: SIGTERM'],
+                                 f'cleanup SIGTERM note missing on in-flight {name}: {getattr(error,"__notes__",[])!r}')
+                self.assertIsNotNone(started[0].returncode,'this call group was not cleaned')
+
+    # A2-2 (PK9-R-351): two signals carried before poll(), then a new signal and a repeat during cleanup.
+    def test_pk9_f3_r351_carried_gt_one_notes_only_signals_recorded_after_poll(self):
+        spawn,started=self.spawned();real_tg=common.terminate_group
+        def spawn_two():
+            signal.raise_signal(signal.SIGHUP);signal.raise_signal(signal.SIGINT)
+        def cleanup(*args,**kwargs):
+            signal.raise_signal(signal.SIGTERM);signal.raise_signal(signal.SIGHUP)
+            return real_tg(*args,**kwargs)
+        # Ensure SIGINT is not inherited SIG_IGN so install_interrupt_handlers records it (M3LS-200).
+        prev_int=signal.signal(signal.SIGINT,signal.default_int_handler)
+        record=install_interrupt_handlers();error=None
+        try:
+            with spawn,patch.object(common,'terminate_group',cleanup):
+                try:
+                    execute([sys.executable,'-c','import time;time.sleep(60)'],self.root,
+                            self.root/'out-r351',self.root/'err-r351',30,grace=0.3,on_spawn=spawn_two)
+                except BaseException as exc:error=exc
+        finally:
+            restore_handlers(record)
+            signal.signal(signal.SIGINT,prev_int)
+        self.assertEqual(record.received,[signal.SIGHUP,signal.SIGINT,signal.SIGTERM,signal.SIGHUP],
+                         f'premise: expected [SIGHUP, SIGINT, SIGTERM, SIGHUP], got {record.received!r}')
+        self.assertIsInstance(error,Terminated,f'expected Terminated, got {error!r}')
+        self.assertEqual(str(error),'SIGHUP, SIGINT')
+        self.assertEqual((getattr(error,'carried',None),getattr(error,'__notes__',[])),
+                         (2,['Terminated: SIGTERM, SIGHUP']),
+                         f'carried or post-poll note mismatch: carried={getattr(error,"carried",None)!r}, '
+                         f'notes={getattr(error,"__notes__",[])!r}')
+        self.assertIsNotNone(started[0].returncode,'the group was not cleaned')
+
+    # A2-2 (PK9-R-352): on the timeout path after cleaned=True, a signal recorded after Terminated is built is noted.
+    def test_pk9_f3_r352_timeout_path_notes_signal_recorded_after_terminated_built(self):
+        for name,raise_gnp in (('timeout_group_not_proved',True),('timeout_cleaned',False)):
+            with self.subTest(name):
+                spawn,started=self.spawned();real_tg=common.terminate_group;real_poll=common.SignalRecord.poll
+                fired=[]
+                def cleanup(proc,grace,pin=None):
+                    signal.raise_signal(signal.SIGHUP)
+                    res=real_tg(proc,grace,pin=pin)
+                    if raise_gnp:raise GroupNotProved('simulated unproved')
+                    return res
+                def poll_then_term(rec):
+                    try:return real_poll(rec)
+                    except Terminated:
+                        if not fired:
+                            fired.append(1);signal.raise_signal(signal.SIGTERM)
+                        raise
+                record=install_interrupt_handlers();error=None
+                try:
+                    with spawn,patch.object(common,'terminate_group',cleanup),patch.object(common.SignalRecord,'poll',poll_then_term):
+                        try:
+                            execute([sys.executable,'-c','import time;time.sleep(60)'],self.root,
+                                    self.root/f'out-{name}',self.root/f'err-{name}',0.1,grace=0.3)
+                        except BaseException as exc:error=exc
+                finally:restore_handlers(record)
+                self.assertEqual(fired,[1],'premise: late SIGTERM was recorded after Terminated was built')
+                self.assertEqual(record.received,[signal.SIGHUP,signal.SIGTERM])
+                self.assertIsInstance(error,Terminated,f'expected Terminated, got {error!r}')
+                self.assertEqual(str(error),'SIGHUP')
+                self.assertEqual(getattr(error,'carried',None),1)
+                expected_notes=(['GroupNotProved: simulated unproved','Terminated: SIGTERM']
+                                if raise_gnp else ['Terminated: SIGTERM'])
+                self.assertEqual(getattr(error,'__notes__',[]),expected_notes,
+                                 f'signal recorded after cleaned=True was dropped: {getattr(error,"__notes__",[])!r}')
+                self.assertIsNotNone(started[0].returncode,'the group was not cleaned')
+
+    # A2-2 (PK9-R-301): outside reap of the leader BEFORE P2's first SIGTERM sends nothing by number.
+    def test_pk9_f3_r301_p2_no_term_by_number_after_outside_reap_before_first_signal(self):
+        g=self.group(leader_exits=True);pgid=g.proc.pid
+        until_exited(pgid)
+        real_state=common._leader_state;reaped=[]
+        def state_then_reap(proc):
+            st=real_state(proc)
+            if proc is g.proc and st=='exited' and not reaped:
+                # Outside reap (os.waitpid, breaking precondition P0) after terminate_group's gate check, before P2's TERM.
+                reaped.append(os.waitpid(pgid,0)[0])
+            return st
+        wire=Wire(g.proc);a,b,c=wire.patches();outcome=None
+        with p2(),a,b,c,patch.object(common,'_leader_state',state_then_reap):
+            try:outcome=terminate_group(g.proc,grace=0.5,empty_timeout=0.5)
+            except GroupNotProved as exc:outcome=exc
+        self.assertEqual(reaped,[pgid],'premise: the outside reaper took the leader before P2 sent SIGTERM')
+        self.assertEqual(wire.by_number(),[],
+                         f'P2 sent a signal by number after the leader {pgid} was reaped before TERM: {wire.sent}')
+        self.assertIsInstance(outcome,GroupNotProved,f'P2 did not fail closed on outside reap: {outcome!r}')
+        self.assertIn('P0',str(outcome))
+        self.assertTrue(alive(g.member),'the member was signalled after an outside reap')
+
+    # A2-1 (PK9-R-300): supported mode (install_interrupt_handlers) under contended group_pin + _thread.interrupt_main.
+    def test_pk9_f3_r300_recorder_mode_under_contended_pin_and_interrupt_main(self):
+        def open_fds():
+            out=set()
+            for n in os.listdir('/proc/self/fd'):
+                if not n.isdigit():continue
+                try:os.fstat(int(n));out.add(int(n))
+                except OSError:pass
+            return out
+        g=self.group();pgid=g.proc.pid;lock=g.proc._waitpid_lock
+        ready,begin=threading.Event(),threading.Event()
+        prev_int=signal.getsignal(signal.SIGINT)
+        prev_term=signal.getsignal(signal.SIGTERM)
+        prev_hup=signal.getsignal(signal.SIGHUP)
+        signal.signal(signal.SIGINT,signal.default_int_handler)
+        record=install_interrupt_handlers()
+        fd=None;fds_before=None;fds_after_pin_close=None;fds_after_term=None;outcome=None;exc_seen=None
+
+        def rival():
+            with lock:
+                ready.set()
+                assert begin.wait(10)
+                time.sleep(0.05)
+                _thread.interrupt_main()
+                time.sleep(0.02)
+
+        t=threading.Thread(target=rival)
+        t.start()
+        try:
+            self.assertTrue(ready.wait(10),'premise: rival thread did not acquire _waitpid_lock')
+            fds_before=open_fds()
+            begin.set()
+            try:fd=common.group_pin(g.proc)
+            except BaseException as exc:exc_seen=exc
+            t.join(10)
+            self.assertFalse(t.is_alive(),'rival thread did not exit')
+            self.assertIsNone(exc_seen,f'recorder mode raised during contended group_pin: {exc_seen!r}')
+            self.assertFalse(lock.locked(),"Popen's _waitpid_lock was left held after contended group_pin")
+            self.assertEqual(record.received,[signal.SIGINT],
+                             f'expected SIGINT recorded by install_interrupt_handlers, got {record.received!r}')
+            self.assertIsNotNone(fd,'contended group_pin returned no pin')
+            self.assertEqual(fd_target(fd),pgid,'pin does not name the leader')
+            self.assertEqual(open_fds()-fds_before,{fd},
+                             'unexpected extra fd left open by group_pin')
+            os.close(fd);fd=None
+            fds_after_pin_close=open_fds()
+            self.assertEqual(fds_after_pin_close,fds_before,'fd left open after closing pin')
+            outcome=terminate_group(g.proc,grace=0.2)
+            fds_after_term=open_fds()
+        finally:
+            begin.set()
+            if t.is_alive():t.join(10)
+            if fd is not None:
+                try:os.close(fd)
+                except OSError:pass
+            restore_handlers(record)
+            signal.signal(signal.SIGINT,prev_int)
+        self.assertEqual(signal.getsignal(signal.SIGINT),prev_int,'SIGINT handler not restored')
+        self.assertEqual(signal.getsignal(signal.SIGTERM),prev_term,'SIGTERM handler not restored')
+        self.assertEqual(signal.getsignal(signal.SIGHUP),prev_hup,'SIGHUP handler not restored')
+        self.assertFalse(lock.locked(),"Popen's _waitpid_lock left held after terminate_group")
+        self.assertEqual(fds_after_term,fds_before,'fd left open after terminate_group')
+        expected_outcome=PROVED if (P1 and common.GROUP_PIDFD) else KILLED_NO_MEMBER_SEEN
+        self.assertEqual(outcome,expected_outcome,f'later terminate_group outcome mismatch: {outcome!r}')
+        self.assertFalse(alive(g.member),f'member {g.member[0]} alive after later terminate_group')
+        self.assertEqual(live_in_group(pgid),[],f'live process in group {pgid} after later terminate_group')
 
 class ParentSessionVariables(unittest.TestCase):
     def test_pk9_low16_s1b_3_child_env_drops_the_parent_session_notes_and_cwd_variables(self):
