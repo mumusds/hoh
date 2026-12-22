@@ -67,7 +67,11 @@ fn wider_than_the_area_uses_ascii_instead_of_losing_the_cluster() {
 #[test]
 fn replacing_a_long_head_clears_the_old_tail() {
     let p = page(10, "", &["✊🏻", "x"]);
-    assert_eq!(body(&p, 10, 1), ["x"]);
+    // vt100 keeps explicit erase spaces. Check all three former continuations.
+    assert_eq!(body(&p, 10, 1), ["x   "]);
+    for x in 2..=4 {
+        assert_eq!(p.screen().cell(1, x).expect("erased cell").contents(), " ");
+    }
 }
 
 #[test]

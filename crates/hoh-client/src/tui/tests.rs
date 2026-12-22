@@ -563,7 +563,8 @@ fn an_edit_that_joins_graphemes_keeps_the_cursor_on_a_boundary() {
     assert_eq!(e.text(), "👩\u{200d}👩");
     assert_eq!(
         e.cursor_column(),
-        e.text().width(),
+        // No U+1F469 U+200D U+1F469 entry on any of the four paths.
+        "<U+1F469 U+200D U+1F469>".len(),
         "the cursor is after the joined grapheme"
     );
     for width in 0..8 {
@@ -1112,14 +1113,54 @@ fn a_signal_ends_a_batch_between_two_events() {
     assert_eq!(History::load(dir.path()).entries(), ["x", "y"]);
 }
 
-/// The cells a grapheme takes when ratatui draws it (a control character is not drawn).
-fn cells(g: &str) -> usize {
-    use ratatui::buffer::CellWidth;
-    if g.chars().any(char::is_control) {
-        0
-    } else {
-        usize::from(g.cell_width())
+/// Independent display units from the committed raw snapshots (CR-028
+/// rule 3, option A). An ASCII fallback can cross a viewport boundary.
+pub(super) fn expected_units(text: &str, width: usize) -> Vec<(String, usize)> {
+    use hoh_width_oracle::{IndependentVerdict, RawCommittedTable, verdict};
+    use unicode_segmentation::UnicodeSegmentation;
+    static TABLES: std::sync::OnceLock<Vec<RawCommittedTable>> = std::sync::OnceLock::new();
+    let tables = TABLES.get_or_init(|| {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/terminal-width");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(base.join("manifest.json")).expect("manifest"))
+                .expect("json");
+        let mut tables = Vec::new();
+        for platform in manifest["measurements"]
+            .as_object()
+            .expect("platforms")
+            .keys()
+        {
+            for path in ["direct", "ssh", "tmux", "ssh-tmux"] {
+                let bytes = std::fs::read(base.join(platform).join(format!("{path}.json")))
+                    .expect("raw table");
+                tables.push(RawCommittedTable::from_json_bytes(&bytes));
+            }
+        }
+        assert!(!tables.is_empty());
+        tables
+    });
+    let mut out = Vec::new();
+    for g in text
+        .graphemes(true)
+        .filter(|g| !g.chars().any(char::is_control))
+    {
+        let item: Vec<_> = g.chars().map(u32::from).collect();
+        match verdict(&item, tables) {
+            IndependentVerdict::Rule3Safe(n) if usize::from(n) <= width => {
+                out.push((g.to_owned(), usize::from(n)))
+            }
+            _ => {
+                let points = item
+                    .iter()
+                    .map(|c| format!("U+{c:04X}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.extend(format!("<{points}>").chars().map(|c| (c.to_string(), 1)));
+            }
+        }
     }
+    out
 }
 
 /// The view of a long line is found walking back from the cursor, once per draw: 64 KiB takes far less than a
@@ -1139,15 +1180,10 @@ fn the_view_of_a_long_line_is_found_in_linear_time() {
     assert_eq!((shown.len(), column), (99, 99));
 }
 
-/// The view and the cursor's column are measured as ratatui draws the line, grapheme by grapheme: the text before
-/// the cursor fills as much of the room as it can and the cursor lands on the cell after it, also where a whole
-/// string measures narrower than its graphemes drawn one by one (lam-alef, halfwidth sound marks) and for wide,
-/// combining, joined and control characters (M1T08R-34).
+/// The visible suffix is maximal, the following glyph begins under
+/// the cursor, and the entire window matches independent measurements.
 #[test]
 fn the_view_is_measured_as_ratatui_draws_it() {
-    use ratatui::buffer::Buffer;
-    use ratatui::layout::Rect;
-    use ratatui::widgets::{Paragraph, Widget};
     use unicode_segmentation::UnicodeSegmentation;
     for text in [
         "abلاcd",
@@ -1164,31 +1200,34 @@ fn the_view_is_measured_as_ratatui_draws_it() {
             for width in 1..14 {
                 let room = width - 1;
                 let (shown, column) = e.view(width);
-                let start = e.text().len() - shown.len();
-                let drawn: usize = e.text()[start..e.cursor_byte()]
-                    .graphemes(true)
-                    .map(cells)
-                    .sum();
-                assert_eq!(column, drawn, "{text:?} left {left} width {width}");
-                assert!(column <= room, "{text:?} left {left} width {width}");
-                // As much as fits: the grapheme before the shown part would not.
-                if let Some(g) = before[..start].graphemes(true).next_back() {
-                    assert!(
-                        column + cells(g) > room,
-                        "{text:?} left {left} width {width}"
-                    );
+                let prefix = expected_units(before, width);
+                let mut drawn = 0;
+                let mut start = prefix.len();
+                while start > 0 && drawn + prefix[start - 1].1 <= room {
+                    start -= 1;
+                    drawn += prefix[start].1;
                 }
-                // The cursor's cell is where ratatui draws the first grapheme after the cursor.
-                let next = e.text()[e.cursor_byte()..]
-                    .graphemes(true)
-                    .find(|g| cells(g) > 0);
-                if let Some(g) = next.filter(|g| column + cells(g) <= width) {
-                    let mut buf =
-                        Buffer::empty(Rect::new(0, 0, u16::try_from(width).unwrap_or(1), 1));
-                    Paragraph::new(shown).render(buf.area, &mut buf);
-                    let x = u16::try_from(column).unwrap_or(0);
+                assert_eq!(column, drawn, "{text:?} left {left} width {width}");
+                assert!(column <= room);
+                assert!(start == 0 || column + prefix[start - 1].1 > room);
+                let mut expected: String =
+                    prefix[start..].iter().map(|(s, _)| s.as_str()).collect();
+                let next = expected_units(&text[e.cursor_byte()..], width);
+                for (s, n) in &next {
+                    if drawn + n > width {
+                        break;
+                    }
+                    expected.push_str(s);
+                    drawn += n;
+                }
+                assert_eq!(shown, expected, "{text:?} left {left} width {width}");
+                if let Some((g, _)) = next.first().filter(|(_, n)| column + n <= width) {
+                    let mut term =
+                        Terminal::new(TestBackend::new(width as u16, 1)).expect("terminal");
+                    term.draw(|f| super::canvas::line(f, f.area(), shown.as_str()))
+                        .expect("draw");
                     assert_eq!(
-                        buf[(x, 0)].symbol(),
+                        term.backend().buffer()[(column as u16, 0)].symbol(),
                         g,
                         "{text:?} left {left} width {width}"
                     );
@@ -1201,7 +1240,7 @@ fn the_view_is_measured_as_ratatui_draws_it() {
     // before the cursor, not the three the whole string measures.
     let mut e = Editor::default();
     e.insert("abلاcd");
-    assert_eq!(e.view(5), ("لاcd", 4));
+    assert_eq!(e.view(5), ("لاcd".to_owned(), 4));
 }
 
 /// The prompt and the text are drawn apart: a halfwidth sound mark at the start of the text, which would join the

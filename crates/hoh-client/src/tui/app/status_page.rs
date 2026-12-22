@@ -1,25 +1,11 @@
 use std::cell::Cell;
-use unicode_segmentation::UnicodeSegmentation;
 
-/// The status page is drawn only on frames at least two cells wide. Keep every
-/// grapheme, including spaces at a row boundary, in a slice of its original fact.
-pub(super) fn rows(facts: &[String], width: usize) -> Vec<&str> {
-    let mut rows = Vec::with_capacity(facts.len());
-    for fact in facts {
-        let mut start = 0;
-        let mut used = 0;
-        for (at, grapheme) in fact.grapheme_indices(true) {
-            let cells = super::cells(grapheme);
-            if used > 0 && used + cells > width {
-                rows.push(&fact[start..at]);
-                start = at;
-                used = 0;
-            }
-            used += cells;
-        }
-        rows.push(&fact[start..]);
-    }
-    rows
+/// Preserve even boundary spaces. A single fallback can occupy several rows.
+pub(super) fn rows(facts: &[String], width: usize) -> Vec<String> {
+    facts
+        .iter()
+        .flat_map(|fact| super::canvas::rows(fact, width, false))
+        .collect()
 }
 
 /// Draw borrows App immutably. Remember a clipped request across redraws so a

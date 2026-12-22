@@ -10,6 +10,7 @@
 mod actions;
 mod app;
 mod block_queue;
+mod canvas;
 #[cfg(test)]
 mod connection_tests;
 mod decisions;
@@ -909,6 +910,31 @@ fn terminal_mouse(app: &mut App) -> Result<bool, u8> {
         })
 }
 
+fn require_width<T>(
+    loaded: Result<T, &crate::width::TableError>,
+    report: impl FnOnce(&str),
+) -> Result<(), u8> {
+    loaded.map(|_| ()).map_err(|_| {
+        report("终端字符列数表加载失败");
+        code(ClientEvent::Config)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn width_load_failure_reports_once_and_prevents_entry() {
+    let mut lines = Vec::new();
+    let invalid = crate::width::Intersection::of(&[], &[]);
+    let result = require_width(invalid.as_ref(), |message| lines.push(message.to_owned()))
+        .map(|()| panic!("entered terminal"));
+    assert_eq!(result, Err(78));
+    assert_eq!(lines, ["终端字符列数表加载失败"]);
+    assert!(std::ptr::eq(
+        canvas::load().expect("first"),
+        canvas::load().expect("cached")
+    ));
+}
+
 fn run_with(mut app: App, state: &State, conn: &Conn, mut link: Option<Link>) -> u8 {
     // The shell only restores the terminal: nothing else says a signal (the design correction, rule 2).
     state.mark_said();
@@ -923,6 +949,9 @@ fn run_with(mut app: App, state: &State, conn: &Conn, mut link: Option<Link>) ->
         Ok(mouse) => mouse,
         Err(code) => return code,
     };
+    if let Err(exit) = require_width(canvas::load(), |message| say!("hoh：{message}")) {
+        return exit;
+    }
     let (guard, entered) = terminal::enter(mouse);
     let end = entered.and_then(|()| event_loop(&mut app, signal, resized, conn, &mut link));
     drop(link);

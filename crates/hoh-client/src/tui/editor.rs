@@ -1,19 +1,15 @@
 //! The Workspace's viewport over S0's multiline editor. The existing one-row input region
 //! follows the cursor's logical line; movement, normalisation and the body limit belong to
-//! `MultilineEditor`. S4 replaces display widths with the measured terminal intersection.
+//! `MultilineEditor`. Only the displayed window is expanded.
 
+use super::canvas;
 use crate::input_model::multiline::{InputTooLarge, MultilineEditor};
-use ratatui::buffer::CellWidth;
+use crate::width::Drawn;
 use unicode_segmentation::UnicodeSegmentation;
 
-/// The cells a grapheme takes when ratatui draws it: ratatui measures and draws a line grapheme by grapheme, and
-/// leaves out a control character (M1T08R-34).
+/// Logical controls are not printed. Escaped controls arrive as printable text.
 pub(super) fn cells(g: &str) -> usize {
-    if g.chars().any(char::is_control) {
-        0
-    } else {
-        usize::from(g.cell_width())
-    }
+    canvas::columns(g)
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -117,27 +113,62 @@ impl Editor {
         self.inner.cursor()
     }
 
-    /// The part of the text to show in `width` columns so that the cursor stays visible, and the cursor's column in
-    /// it: as many whole graphemes before the cursor as fit, found walking back from it, so that a draw is linear in
-    /// the line's length (M1T08R-31). Both are measured in the cells ratatui draws (M1T08R-34).
-    pub fn view(&self, width: usize) -> (&str, usize) {
+    /// Keep the cursor on a source boundary. When the window begins in
+    /// a fallback, only the display string loses its leading ASCII cells.
+    pub fn view(&self, width: usize) -> (String, usize) {
         let room = width.saturating_sub(1);
         let cursor = self.inner.cursor();
         let text = self.text();
-        let mut start = cursor;
+        let mut before = Vec::new();
         let mut column = 0;
-        for (i, g) in text[..cursor].grapheme_indices(true).rev() {
-            if g == "\n" {
+        for g in text[..cursor].graphemes(true).rev() {
+            if column == room || g == "\n" {
                 break;
             }
-            let w = cells(g);
-            if column + w > room {
-                break;
+            let mut glyph = canvas::glyph(g, width);
+            match &mut glyph {
+                Drawn::Itself { span, .. } => {
+                    let n = usize::from(*span);
+                    if n == 0 {
+                        continue;
+                    }
+                    if column + n > room {
+                        break;
+                    }
+                    column += n;
+                }
+                Drawn::Fallback(s) => {
+                    s.drain(..s.len().saturating_sub(room - column));
+                    column += s.len();
+                }
             }
-            column += w;
-            start = i;
+            before.push(glyph);
         }
-        let end = text[cursor..].find('\n').map_or(text.len(), |n| cursor + n);
-        (&text[start..end], column)
+        let mut shown = String::new();
+        for glyph in before.into_iter().rev() {
+            match glyph {
+                Drawn::Itself { cluster, .. } => shown.push_str(cluster),
+                Drawn::Fallback(s) => shown.push_str(&s),
+            }
+        }
+        let mut used = column;
+        for g in text[cursor..].graphemes(true) {
+            if used == width || g == "\n" {
+                break;
+            }
+            if !canvas::pieces(g, width, 0, |s, n, _| {
+                if used + n > width {
+                    return false;
+                }
+                if n > 0 {
+                    shown.push_str(s);
+                }
+                used += n;
+                true
+            }) {
+                break;
+            }
+        }
+        (shown, column)
     }
 }

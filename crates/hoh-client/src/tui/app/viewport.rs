@@ -1,6 +1,7 @@
 //! The body's scroll coordinate is a row number. Store breakpoints sparsely
 //! so a large inline summary never produces a second vector of owned lines.
 //! The same walker handles counting and extracting visible graphemes.
+use super::canvas::Offset;
 use super::*;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -104,7 +105,7 @@ impl Heights {
         let text = source.line(app, marked);
         let lines = source
             .content(&text)
-            .walk(width, 0, usize::MAX, |_, _, _| {});
+            .walk(width, Offset::default(), usize::MAX, |_, _, _| {});
         let row = (source, marked, lines);
         if let Some(slot) = self.rows.get_mut(index) {
             *slot = row;
@@ -120,9 +121,9 @@ pub(super) struct Breaks {
     width: usize,
     prefix: usize,
     len: usize,
-    // Each offset is a grapheme boundary. At the start of a visual line
+    // A fallback can straddle a breakpoint. At the start of a visual line
     // there is no preceding partial word to move to the following line.
-    starts: Vec<usize>,
+    starts: Vec<Offset>,
 }
 
 /// The blank cells before the text of a continuation row in a list of events (DC-PK5A-ROWS): an event's `#<n>` starts in
@@ -149,74 +150,30 @@ impl<'a> Content<'a> {
     fn walk(
         &self,
         width: usize,
-        offset: usize,
+        offset: Offset,
         limit: usize,
-        mut emit: impl FnMut(usize, usize, &str),
+        mut emit: impl FnMut(usize, Offset, &str),
     ) -> usize {
         let split = self.head.len();
-        let left = offset.min(split);
-        let right = offset.saturating_sub(split);
-        let mut glyphs = self.head[left..]
+        let left = offset.at.min(split);
+        let right = offset.at.saturating_sub(split);
+        let glyphs = self.head[left..]
             .grapheme_indices(true)
-            .map(|(i, g)| (i + left, g))
+            .map(|(i, g)| (i + left, g, ()))
             .chain(
                 self.text[right..]
                     .grapheme_indices(true)
-                    .map(|(i, g)| (i + right + split, g)),
+                    .map(|(i, g)| (i + right + split, g, ())),
             );
-        let gutter = self.gutter.min(width.saturating_sub(2));
-        let mut line = 0;
-        let mut start = 0;
-        let mut used = 0;
-        let mut space = true;
-        let mut any = false;
-        while let Some((at, g)) = glyphs.next() {
-            let gap = g.chars().all(char::is_whitespace);
-            let n = grapheme_cells(g);
-            // Break before a word that would not fit, including one wider
-            // than the entire line. Look ahead at most the remaining cells.
-            let mut next = used + if n <= width { n } else { 0 };
-            if !gap && space && used > start {
-                for (_, after) in glyphs.clone() {
-                    if next > width || after.chars().all(char::is_whitespace) {
-                        break;
-                    }
-                    let count = grapheme_cells(after);
-                    if count <= width {
-                        next += count;
-                    }
-                }
-            }
-            space = gap;
-            if any && next > width {
-                line += 1;
-                start = gutter;
-                used = start;
-                any = false;
-                if line >= limit {
-                    return line;
-                }
-                // A separator that crossed the boundary is consumed.
-                if gap {
-                    continue;
-                }
-            }
-            if n <= width {
-                if !any {
-                    // One grapheme wider than the text columns takes what it needs of the gutter, and fills its row
-                    // alone: a digit is a grapheme of its own, so the row reads as no `#<n>` (PK5A-R-300).
-                    start = start.min(width - n);
-                    used = start;
-                    for _ in 0..start {
-                        emit(line, at, " ");
-                    }
-                }
-                emit(line, at, g);
-                any = true;
-                used += n;
-            }
-        }
-        (line + usize::from(any)).max(1)
+        canvas::walk(
+            glyphs,
+            width,
+            offset.inside,
+            limit,
+            true,
+            self.gutter,
+            |row, at, text, _, _, ()| emit(row, at, text),
+        )
     }
 
     fn measure(&self, width: usize, cache: &mut Breaks) {
@@ -226,7 +183,7 @@ impl<'a> Content<'a> {
         cache.width = width;
         cache.prefix = self.head.len();
         cache.starts.clear();
-        cache.len = self.walk(width, 0, usize::MAX, |line, at, _| {
+        cache.len = self.walk(width, Offset::default(), usize::MAX, |line, at, _| {
             if line.is_multiple_of(STRIDE) && cache.starts.len() == line / STRIDE {
                 cache.starts.push(at);
             }
@@ -391,10 +348,10 @@ pub(super) struct Index {
     later: bool,
     // Start byte per prefetched visual line of immutable event text. The
     // next page consumes these offsets without keeping a second body copy.
-    ahead: RefCell<BTreeMap<usize, usize>>,
+    ahead: RefCell<BTreeMap<usize, Offset>>,
     // Remember the visible line starts too. Repainting a stationary long
     // message must not decode the stride before its window again.
-    shown: RefCell<BTreeMap<usize, usize>>,
+    shown: RefCell<BTreeMap<usize, Offset>>,
     transient: usize,
     #[cfg(any(debug_assertions, test))]
     owner_bytes: usize,
@@ -525,7 +482,7 @@ impl Index {
         self.push(
             Item::Plain(i),
             owner,
-            Content::plain(text).walk(width, 0, usize::MAX, |_, _, _| {}),
+            Content::plain(text).walk(width, Offset::default(), usize::MAX, |_, _, _| {}),
         );
     }
 
@@ -601,7 +558,7 @@ impl Index {
                 self.push(
                     Item::Decision(g, j),
                     None,
-                    Content::plain(text).walk(width, 0, usize::MAX, |_, _, _| {}),
+                    Content::plain(text).walk(width, Offset::default(), usize::MAX, |_, _, _| {}),
                 );
             }
         }
@@ -630,7 +587,7 @@ impl Index {
                 self.push(
                     Item::Gap(n),
                     None,
-                    Content::plain(&text).walk(width, 0, usize::MAX, |_, _, _| {}),
+                    Content::plain(&text).walk(width, Offset::default(), usize::MAX, |_, _, _| {}),
                 );
             }
             let owner = row.block.as_deref().filter(|id| positions.contains_key(id));
@@ -652,7 +609,7 @@ impl Index {
                         text: line,
                         gutter: 0,
                     }
-                    .walk(width, 0, usize::MAX, |_, _, _| {}),
+                    .walk(width, Offset::default(), usize::MAX, |_, _, _| {}),
                 );
             }
             if last == i {
@@ -662,7 +619,12 @@ impl Index {
                     self.push(
                         Item::Expanded(j),
                         owner,
-                        Content::plain(text).walk(width, 0, usize::MAX, |_, _, _| {}),
+                        Content::plain(text).walk(
+                            width,
+                            Offset::default(),
+                            usize::MAX,
+                            |_, _, _| {},
+                        ),
                     );
                 }
             }
@@ -674,13 +636,13 @@ impl Index {
             self.push(
                 Item::Preview,
                 Some(id),
-                Content::plain(&row.text).walk(width, 0, usize::MAX, |_, _, _| {}),
+                Content::plain(&row.text).walk(width, Offset::default(), usize::MAX, |_, _, _| {}),
             );
             for (j, text) in app.expansion(id, width, height).iter().enumerate() {
                 self.push(
                     Item::Expanded(j),
                     Some(id),
-                    Content::plain(text).walk(width, 0, usize::MAX, |_, _, _| {}),
+                    Content::plain(text).walk(width, Offset::default(), usize::MAX, |_, _, _| {}),
                 );
             }
         }
@@ -785,7 +747,7 @@ impl Index {
                         || {
                             (
                                 first + n * STRIDE,
-                                breaks.starts.get(n).copied().unwrap_or(0),
+                                breaks.starts.get(n).copied().unwrap_or_default(),
                             )
                         },
                         |offset| (lo, offset),
@@ -802,7 +764,15 @@ impl Index {
             } else {
                 self.with_text(app, blocks, slot, |content, charge| {
                     paint.transient = paint.transient.max(charge);
-                    paint.emit(content, width, first, 0, lo..hi, owner, laid);
+                    paint.emit(
+                        content,
+                        width,
+                        first,
+                        Offset::default(),
+                        lo..hi,
+                        owner,
+                        laid,
+                    );
                 });
             }
             first = slot.end;
@@ -870,8 +840,8 @@ pub(super) struct Paint {
     pub(super) preview: bool,
     pub(super) transient: usize,
     pub(super) prepared: usize,
-    ahead: BTreeMap<usize, usize>,
-    shown: BTreeMap<usize, usize>,
+    ahead: BTreeMap<usize, Offset>,
+    shown: BTreeMap<usize, Offset>,
 }
 
 impl Paint {
@@ -881,7 +851,7 @@ impl Paint {
         content: Content<'_>,
         width: usize,
         base: usize,
-        offset: usize,
+        offset: Offset,
         range: Range<usize>,
         owner: Option<&str>,
         laid: &mut Laid,
@@ -1066,7 +1036,7 @@ mod tests {
     fn t08anc_r303_a_descriptor_continuation_keeps_a_gutter_free_of_text() {
         let rows = |content: Content<'_>, width: usize| {
             let mut rows = vec![String::new()];
-            let lines = content.walk(width, 0, usize::MAX, |n, _, g| {
+            let lines = content.walk(width, Offset::default(), usize::MAX, |n, _, g| {
                 rows.resize(rows.len().max(n + 1), String::new());
                 rows[n].push_str(g);
             });
