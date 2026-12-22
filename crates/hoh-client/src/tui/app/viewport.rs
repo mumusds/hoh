@@ -23,6 +23,14 @@ pub(super) enum Caption {
 }
 
 impl Descriptor {
+    /// A Timeline or Focus row's text: both lists mark the selected row with `> #`.
+    fn content(self, line: &str) -> Content<'_> {
+        Content {
+            marker_column: true,
+            ..Content::plain(line)
+        }
+    }
+
     pub(super) fn line(self, app: &App, marked: bool) -> String {
         let visible = super::super::fold::visible;
         let missing = "内容已变更，等待刷新";
@@ -94,11 +102,9 @@ impl Heights {
             return (lines, 0);
         }
         let text = source.line(app, marked);
-        let lines = Content {
-            head: "",
-            text: &text,
-        }
-        .walk(width, 0, usize::MAX, |_, _, _| {});
+        let lines = source
+            .content(&text)
+            .walk(width, 0, usize::MAX, |_, _, _| {});
         let row = (source, marked, lines);
         if let Some(slot) = self.rows.get_mut(index) {
             *slot = row;
@@ -123,8 +129,19 @@ pub(super) struct Breaks {
 struct Content<'a> {
     head: &'a str,
     text: &'a str,
+    /// The first column holds the list's selection marker: a continuation row whose text starts with '>' leaves
+    /// that cell free, so it never reads as `> #` (T08ANC-R-303). Walked from the start of the text only.
+    marker_column: bool,
 }
-impl Content<'_> {
+impl<'a> Content<'a> {
+    fn plain(text: &'a str) -> Self {
+        Content {
+            head: "",
+            text,
+            marker_column: false,
+        }
+    }
+
     fn walk(
         &self,
         width: usize,
@@ -178,6 +195,10 @@ impl Content<'_> {
                 }
             }
             if n <= width {
+                if self.marker_column && line > 0 && used == 0 && n < width && g.starts_with('>') {
+                    emit(line, at, " ");
+                    used = 1;
+                }
                 emit(line, at, g);
                 any = true;
                 used += n;
@@ -413,6 +434,7 @@ impl App {
             Content {
                 head: &row.text,
                 text: &summary.text,
+                marker_column: false,
             }
         } else {
             let marked = row.block.as_ref().is_some_and(|id| {
@@ -421,6 +443,7 @@ impl App {
             Content {
                 head: if marked { "> " } else { "" },
                 text: &row.text,
+                marker_column: false,
             }
         }
     }
@@ -490,7 +513,7 @@ impl Index {
         self.push(
             Item::Plain(i),
             owner,
-            Content { head: "", text }.walk(width, 0, usize::MAX, |_, _, _| {}),
+            Content::plain(text).walk(width, 0, usize::MAX, |_, _, _| {}),
         );
     }
 
@@ -566,7 +589,7 @@ impl Index {
                 self.push(
                     Item::Decision(g, j),
                     None,
-                    Content { head: "", text }.walk(width, 0, usize::MAX, |_, _, _| {}),
+                    Content::plain(text).walk(width, 0, usize::MAX, |_, _, _| {}),
                 );
             }
         }
@@ -595,11 +618,7 @@ impl Index {
                 self.push(
                     Item::Gap(n),
                     None,
-                    Content {
-                        head: "",
-                        text: &text,
-                    }
-                    .walk(width, 0, usize::MAX, |_, _, _| {}),
+                    Content::plain(&text).walk(width, 0, usize::MAX, |_, _, _| {}),
                 );
             }
             let owner = row.block.as_deref().filter(|id| positions.contains_key(id));
@@ -619,6 +638,7 @@ impl Index {
                     Content {
                         head: "  ",
                         text: line,
+                        marker_column: false,
                     }
                     .walk(width, 0, usize::MAX, |_, _, _| {}),
                 );
@@ -630,7 +650,7 @@ impl Index {
                     self.push(
                         Item::Expanded(j),
                         owner,
-                        Content { head: "", text }.walk(width, 0, usize::MAX, |_, _, _| {}),
+                        Content::plain(text).walk(width, 0, usize::MAX, |_, _, _| {}),
                     );
                 }
             }
@@ -642,17 +662,13 @@ impl Index {
             self.push(
                 Item::Preview,
                 Some(id),
-                Content {
-                    head: "",
-                    text: &row.text,
-                }
-                .walk(width, 0, usize::MAX, |_, _, _| {}),
+                Content::plain(&row.text).walk(width, 0, usize::MAX, |_, _, _| {}),
             );
             for (j, text) in app.expansion(id, width, height).iter().enumerate() {
                 self.push(
                     Item::Expanded(j),
                     Some(id),
-                    Content { head: "", text }.walk(width, 0, usize::MAX, |_, _, _| {}),
+                    Content::plain(text).walk(width, 0, usize::MAX, |_, _, _| {}),
                 );
             }
         }
@@ -662,41 +678,26 @@ pub(super) fn strings(lines: &Vec<String>) -> usize {
     lines.capacity() * size_of::<String>() + lines.iter().map(String::capacity).sum::<usize>()
 }
 
-/// Drop whole graphemes past `width` cells. No ellipsis: the marker shift adds no glyph.
-fn trim_cells_to(row: &mut String, width: usize) {
-    let mut used = 0;
-    for (i, g) in row.grapheme_indices(true) {
-        let n = grapheme_cells(g);
-        if used + n > width {
-            row.truncate(i);
-            return;
-        }
-        used += n;
-    }
-}
-
 impl Index {
     fn with_text<T>(
         &self,
         app: &App,
         blocks: &[BodyBlock],
         slot: &Slot,
-        f: impl FnOnce(Content<'_>, usize, bool) -> T,
+        f: impl FnOnce(Content<'_>, usize) -> T,
     ) -> T {
-        let plain = |text: &str, charge, shift| f(Content { head: "", text }, charge, shift);
+        if let Item::Plain(i) = slot.item
+            && let BodyBlock::Descriptor { source, marked, .. } = &blocks[i]
+        {
+            let line = source.line(app, *marked);
+            return f(source.content(&line), line.capacity());
+        }
+        let plain = |text: &str, charge| f(Content::plain(text), charge);
         let unavailable = "内容已变更，等待刷新";
         let id = slot.owner.as_deref();
         match slot.item {
             Item::Plain(i) => match &blocks[i] {
-                BodyBlock::Notice(text) | BodyBlock::Owned { text, .. } => plain(text, 0, false),
-                BodyBlock::Descriptor { source, marked, .. } => {
-                    let line = source.line(app, *marked);
-                    plain(
-                        &line,
-                        line.capacity(),
-                        matches!(source, Descriptor::Timeline(_)),
-                    )
-                }
+                BodyBlock::Notice(text) | BodyBlock::Owned { text, .. } => plain(text, 0),
                 _ => unreachable!("only notices wrap"),
             },
             Item::Event(_) => unreachable!("event text is borrowed in place"),
@@ -705,7 +706,6 @@ impl Index {
                     .as_ref()
                     .map_or(unavailable, |row| row.text.as_str()),
                 0,
-                false,
             ),
             Item::Notice => {
                 let line = format!(
@@ -713,29 +713,27 @@ impl Index {
                     id.and_then(|id| app.blocks.notice_for(id))
                         .unwrap_or(unavailable)
                 );
-                plain(&line, line.capacity(), false)
+                plain(&line, line.capacity())
             }
             Item::Expanded(j) => {
                 let (Some(key), Some(id)) = (&self.key, id) else {
-                    return plain(unavailable, 0, false);
+                    return plain(unavailable, 0);
                 };
                 let lines = app.expansion(id, key.width, key.height);
                 plain(
                     lines.get(j).map_or(unavailable, String::as_str),
                     strings(&lines),
-                    false,
                 )
             }
             Item::Gap(n) => {
                 let line = format!("未载入 {n} 条");
-                plain(&line, line.capacity(), false)
+                plain(&line, line.capacity())
             }
             Item::Decision(g, j) => {
                 let lines = app.decision_lines(&self.decisions[g], self.unloaded, self.later);
                 plain(
                     lines.get(j).map_or(unavailable, String::as_str),
                     strings(&lines),
-                    false,
                 )
             }
         }
@@ -788,12 +786,11 @@ impl Index {
                     lo..hi,
                     owner,
                     laid,
-                    false,
                 );
             } else {
-                self.with_text(app, blocks, slot, |content, charge, shift| {
+                self.with_text(app, blocks, slot, |content, charge| {
                     paint.transient = paint.transient.max(charge);
-                    paint.emit(content, width, first, 0, lo..hi, owner, laid, shift);
+                    paint.emit(content, width, first, 0, lo..hi, owner, laid);
                 });
             }
             first = slot.end;
@@ -811,7 +808,7 @@ impl Index {
                         let content = app.event_text(i);
                         format!("{}{}", content.head, content.text)
                     }
-                    _ => self.with_text(app, &[], slot, |c, _, _| c.text.into()),
+                    _ => self.with_text(app, &[], slot, |c, _| c.text.into()),
                 };
                 if let Some(id) = &slot.owner {
                     BodyBlock::Owned {
@@ -876,7 +873,6 @@ impl Paint {
         range: Range<usize>,
         owner: Option<&str>,
         laid: &mut Laid,
-        shift: bool,
     ) {
         if self.preview {
             let mut next = range.start;
@@ -896,22 +892,10 @@ impl Paint {
                 let row = &mut lines[line - range.start];
                 if row.is_empty() {
                     self.shown.insert(line, at);
-                    // A continuation whose public text starts with '>' would sit in the
-                    // marker column. One space keeps that row off `> #` (T08ANC-R-303).
-                    if shift && n > 0 && width > 0 && g.starts_with('>') {
-                        row.push(' ');
-                    }
                 }
                 row.push_str(g);
             }
         });
-        if shift && width > 0 {
-            for row in &mut lines {
-                if row.starts_with(" >") {
-                    trim_cells_to(row, width);
-                }
-            }
-        }
         self.transient = self.transient.max(lines.capacity() * size_of::<String>());
         for line in lines {
             laid.push(Line::from(line), owner.map(str::to_owned));
@@ -1062,5 +1046,30 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// T08ANC-R-303. Timeline and Focus both mark the selected row with `> #`: in either list a continuation that
+    /// starts with '>' leaves the first cell free, the row count includes that cell, and no grapheme is lost. Other
+    /// text starts in the first column as before.
+    #[test]
+    fn t08anc_r303_a_descriptor_continuation_keeps_the_marker_column_free() {
+        let text = "  #1 note > #88 abcdZ > end";
+        let rows = |content: Content<'_>| {
+            let mut rows = vec![String::new()];
+            let lines = content.walk(10, 0, usize::MAX, |n, _, g| {
+                rows.resize(rows.len().max(n + 1), String::new());
+                rows[n].push_str(g);
+            });
+            assert_eq!(lines, rows.len(), "{rows:?}");
+            rows
+        };
+        let plain = ["  #1 note ", "> #88 ", "abcdZ > ", "end"];
+        let kept = ["  #1 note ", " > #88 ", "abcdZ > ", "end"];
+        for source in [Descriptor::Timeline(1), Descriptor::Focus(0, 0)] {
+            assert_eq!(rows(source.content(text)), kept);
+            let full = rows(source.content("  #1 note >bcdefghiZ"));
+            assert_eq!(full, ["  #1 note ", " >bcdefghi", "Z"]);
+        }
+        assert_eq!(rows(Content::plain(text)), plain);
     }
 }
