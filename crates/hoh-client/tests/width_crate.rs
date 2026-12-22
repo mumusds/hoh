@@ -5227,23 +5227,34 @@ dbg_macro = \"deny\"\n\
     Ok(scratch)
 }
 
-/// R-506 / Amendment 10 C6. The release-only file must fail `compute_w3`'s file verdict by name.
+/// R-506 / Amendment 10 C6. `compute_w3`'s release job is
+/// `cargo build -p hoh-width --lib --release --offline --locked`. Its file
+/// verdict prefixes the bullet with the job label, so the line is
+/// `release: W3 files: <canonical path>`. The path is the producer's and is
+/// not embedded; the rule and the file name are.
 #[test]
 fn test_015_w3_release_only_include_is_in_release_dep_info() -> Result<(), String> {
     let scratch = stage_w3_release_only(&repo_root())?;
     let verdict = compute_w3(&scratch.path);
-    match verdict.files {
-        Err(err)
-            if err.lines().any(|line| {
-                line.starts_with("W3 files: ") && line.ends_with("/src/release-only.bin")
-            }) =>
-        {
-            Ok(())
-        }
-        other => Err(format!(
-            "plant accepted: rule=W3 files item=release-only.bin did not fire ({other:?})"
-        )),
+    let err = verdict
+        .files
+        .err()
+        .ok_or_else(|| "plant accepted: release dep-info matched the allow-list".to_owned())?;
+    let release_hit = err.lines().any(|line| {
+        line.starts_with("release: W3 files: ") && line.ends_with("/src/release-only.bin")
+    });
+    if !release_hit {
+        return Err(
+            "plant accepted: release: W3 files: .../src/release-only.bin did not fire".into(),
+        );
     }
+    if err.lines().any(|line| {
+        (line.starts_with("lib: W3 files: ") || line.starts_with("dev: W3 files: "))
+            && line.ends_with("/src/release-only.bin")
+    }) {
+        return Err("plant accepted: release-only file was in a non-release dep-info".into());
+    }
+    Ok(())
 }
 
 #[test]
