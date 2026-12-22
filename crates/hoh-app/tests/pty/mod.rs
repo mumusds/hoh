@@ -900,7 +900,9 @@ fn polls_stdin(
 
 /// The sampler with injectable proc reads. Confirm that the same syscall
 /// still brackets the pollfd read. Only a denied syscall in a pane permits
-/// the wchan fallback. Other read errors propagate. Retry at 2 ms intervals.
+/// the wchan fallback. A failed sample can race a change of syscall or
+/// process exit. Check the state before retrying at 2 ms intervals and
+/// keep the last read error for the deadline (PK6A1-R-100, R-102).
 pub fn input_wait_by(
     pid: u32,
     timeout: Duration,
@@ -913,24 +915,45 @@ pub fn input_wait_by(
     #[cfg(target_arch = "aarch64")]
     const POLL: &[&str] = &["73"];
     let syscall = format!("/proc/{pid}/syscall");
+    let stat = format!("/proc/{pid}/stat");
     let end = Instant::now() + timeout;
+    let mut last_error = None;
     while Instant::now() < end {
-        let waiting = match read(&syscall) {
-            Ok(text) => {
-                text.split(' ').next().is_some_and(|n| POLL.contains(&n))
-                    && polls_stdin(&text, &read_fds)?
-                    && Instant::now() < end
-                    && read(&syscall)? == text
-            }
-            Err(e) if pane && e.kind() == std::io::ErrorKind::PermissionDenied => {
-                read(&format!("/proc/{pid}/wchan"))?.contains("poll")
-            }
-            Err(e) => return Err(e.into()),
+        let first = read(&syscall);
+        let fallback =
+            matches!(&first, Err(e) if pane && e.kind() == std::io::ErrorKind::PermissionDenied);
+        let sample = first.and_then(|text| {
+            Ok(text.split(' ').next().is_some_and(|n| POLL.contains(&n))
+                && polls_stdin(&text, &read_fds)?
+                && Instant::now() < end
+                && read(&syscall)? == text)
+        });
+        let waiting = match sample {
+            Ok(waiting) => waiting,
+            Err(e) => match proc_state_from(read(&stat)) {
+                Ok(None | Some('Z' | 'X')) => {
+                    return Err(format!("pid {pid} ended while waiting for input: {e}").into());
+                }
+                Ok(Some(_)) if fallback => read(&format!("/proc/{pid}/wchan"))?.contains("poll"),
+                Ok(Some(_)) => {
+                    last_error = Some(e);
+                    false
+                }
+                Err(why) => {
+                    last_error = Some(std::io::Error::other(format!(
+                        "{e} (reading {stat}: {why})"
+                    )));
+                    false
+                }
+            },
         };
         if waiting && Instant::now() < end {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(2));
+    }
+    if let Some(error) = last_error {
+        return Err(error.into());
     }
     Err(format!("pid {pid} was not seen waiting for input within {timeout:?}").into())
 }
@@ -938,7 +961,11 @@ pub fn input_wait_by(
 /// `/proc/<pid>/stat` state letter after the command name; `None` when the process is gone: no entry (`ENOENT`), or
 /// `ESRCH` from a read that found the task released since its lookup (FLAKE-33).
 pub fn proc_state(pid: u32) -> R<Option<char>> {
-    let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+    proc_state_from(std::fs::read(format!("/proc/{pid}/stat")))
+}
+
+fn proc_state_from(read: std::io::Result<impl AsRef<[u8]>>) -> R<Option<char>> {
+    let stat = match read {
         Ok(stat) => stat,
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound
@@ -948,8 +975,10 @@ pub fn proc_state(pid: u32) -> R<Option<char>> {
         }
         Err(e) => return Err(e.into()),
     };
-    Ok(hoh_agents::identity::after_command_name(&stat)
-        .and_then(|rest| rest.trim_start().chars().next()))
+    let state = hoh_agents::identity::after_command_name(stat.as_ref())
+        .and_then(|rest| rest.trim_start().chars().next())
+        .ok_or("missing process state in /proc stat")?;
+    Ok(Some(state))
 }
 
 /// The program in `pty`'s foreground, with its start time: the leader of the terminal's foreground process group,
@@ -1280,10 +1309,10 @@ impl std::error::Error for ScrollStepError {}
 ///      it left) still queued `timeout` after the resume (FIONREAD's `io::Error` when that count cannot be read).
 /// 2. The same program (pid and start time) is seen back in its wait for input ([`in_input_wait`]) after step 1 saw the
 ///    queue empty: a wait begun after the read means all it did for the key on its main thread, its paint included, is
-///    done. When it is not seen waiting within `timeout`, or a read of in_input_wait's `/proc` files fails, its start
-///    time is read again: that read's `io::Error` (other than the process's absence) is the answer; "the terminal's
-///    foreground program {pid} ended after it read the key: {why}" when its start time is gone or another;
-///    [`ScrollStepError::NotWaiting`] `{ key, timeout }` when it is the same. Once it is seen waiting:
+///    done. If the wait fails, check its start time and state again. Read errors other than absence propagate.
+///    "the terminal's foreground program {pid} ended after it read the key: {why}" means it is gone, the start
+///    time changed, or it ended without being reaped (Z or X). Only the same live program can give
+///    [`ScrollStepError::NotWaiting`] `{ key, timeout }`. Once it is seen waiting:
 ///    [`foreground_child`]'s errors, and "the terminal's foreground program {pid} changed after it read the key" when the
 ///    foreground program (pid or start time) is another.
 /// 3. Its output is drained ([`Pty::drained`]); `from` is the output's length then. Error: its [`NotDrained`]
@@ -1352,7 +1381,9 @@ fn scroll_step(
     check()?;
     let (pid, start) = pty.send_and_wait_until_read_by_foreground(key, timeout)?;
     if let Err(e) = in_input_wait(pid, timeout) {
-        if hoh_agents::identity::start_id(pid)?.as_ref() != Some(&start) {
+        if hoh_agents::identity::start_id(pid)?.as_ref() != Some(&start)
+            || matches!(proc_state(pid)?, None | Some('Z' | 'X'))
+        {
             return Err(format!(
                 "the terminal's foreground program {pid} ended after it read the key: {e}"
             )

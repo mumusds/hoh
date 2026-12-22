@@ -2301,6 +2301,9 @@ fn low21_r_412_the_wchan_fallback_never_takes_a_sleep_elsewhere() -> R {
             true,
             stdin_pollfd,
             &mut |path| {
+                if path == "/proc/4242/stat" {
+                    return Ok("4242 (pane) S 1 2 3".into());
+                }
                 if path.ends_with("/syscall") {
                     Err(std::io::Error::from(ErrorKind::PermissionDenied))
                 } else {
@@ -2734,6 +2737,9 @@ fn low21_r_506_input_wait_matches_the_poll_numbers_and_the_wchan_by_their_bytes(
             true,
             stdin_pollfd,
             &mut |path| {
+                if path == "/proc/4242/stat" {
+                    return Ok("4242 (pane) S 1 2 3".into());
+                }
                 if path.ends_with("/syscall") {
                     syscall
                         .map(|n| format!("{n} 0x10 0x1\n"))
