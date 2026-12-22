@@ -1717,6 +1717,31 @@ fn t08anc_r303_a_continuation_that_reads_as_a_marker_is_not_the_selection() {
     assert!(failures.is_empty(), "T08ANC-R-303:\n{failures:#?}");
 }
 
+/// T08ANC-R-303 (PK5A-L-1): the cell kept free before such a continuation is part of the wrapping, so a full row
+/// moves its last grapheme to the next row instead of losing it. Checked on a word that fills the row, a row with no
+/// break and a wide last grapheme, at every width around them.
+#[test]
+fn t08anc_r303_a_shifted_full_row_loses_no_public_text() {
+    let mut failures = Vec::new();
+    for tail in [
+        format!("> #88 {}Z", "b".repeat(33)),
+        format!(">{}Z end", "b".repeat(38)),
+        format!("> #88 {}中 end", "b".repeat(32)),
+    ] {
+        let summary = format!("{} {tail}", "a".repeat(30));
+        let (_dir, app) = load_page(page_with(1, 1, |_| summary.clone()));
+        let text: String = summary.split_whitespace().collect();
+        for width in 38..=42 {
+            let rows = draw(&app, width, 20);
+            let drawn: String = rows.iter().flat_map(|row| row.split_whitespace()).collect();
+            if !drawn.contains(&text) || pty_marker_seqs(&rows) != [1] {
+                failures.push(format!("{width}: {tail}\n{}", rows.join("\n")));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "PK5A-L-1:\n{}", failures.join("\n\n"));
+}
+
 /// Answer one pending Timeline read through the product reader and a local peer, as [`Desk`] does.
 fn exchange(
     app: &mut App,
