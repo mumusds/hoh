@@ -2830,7 +2830,7 @@ async fn test_011_05_flake25_r102_ended_count_guards() -> R {
         ..Default::default()
     };
     let tx = conn.transaction()?;
-    let ev = super::ended(&tx, "a", &end, &ctx)?;
+    let ev = super::ended(&tx, "a", &end, &ctx)?.ok_or("missing gap for unlanded fact")?;
     tx.rollback()?;
     // Only `landed` (epoch 1, exists in DB) should be subtracted: 2 - 1 = 1 unrecorded.
     assert_eq!(
@@ -2858,7 +2858,8 @@ async fn test_011_05_flake25_r102_ended_count_guards() -> R {
         ..Default::default()
     };
     let tx = conn.transaction()?;
-    let ev_wrong = super::ended(&tx, "a", &end_wrong, &ctx_wrong)?;
+    let ev_wrong = super::ended(&tx, "a", &end_wrong, &ctx_wrong)?
+        .ok_or("missing gap for wrong-epoch fact")?;
     tx.rollback()?;
     assert_eq!(
         ev_wrong.payload["unrecorded_parts"], 1,
@@ -2879,7 +2880,8 @@ async fn test_011_05_flake25_r102_ended_count_guards() -> R {
     let mut ctx_ev = crate::persistence::writer::Ctx::quiet();
     ctx_ev.unwritten = Some(&unwritten_ev);
     let tx = conn.transaction()?;
-    let ev_evicted = super::ended(&tx, "a", &end, &ctx_ev)?;
+    let ev_evicted =
+        super::ended(&tx, "a", &end, &ctx_ev)?.ok_or("missing gap after snapshot eviction")?;
     tx.rollback()?;
     assert_eq!(
         ev_evicted.payload["unrecorded_parts"], 1,
