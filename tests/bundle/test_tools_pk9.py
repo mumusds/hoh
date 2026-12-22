@@ -10,6 +10,7 @@ from jsonschema import Draft202012Validator
 import common
 from common import GroupNotProved,Terminated,execute,install_interrupt_handlers,restore_handlers,terminate_group
 import agent_task
+import release_gate
 import run_check
 
 def stat_fields(pid):
@@ -289,10 +290,10 @@ class TerminateGroup(unittest.TestCase):
         notes=' '.join(getattr(error,'__notes__',()))
         self.assertIn(str(pgid),notes,f'the unproved group {pgid} is not named on the outcome: notes={notes!r}')
 
-def member_leader_argv(root,leader_exits=False):
+def member_leader_argv(root,leader_exits=False,member=MEMBER):
     """A leader that starts a MEMBER (its pid in root/member.pid) and sleeps, or exits once the member is there."""
     pidfile=str(root/'member.pid')
-    return [sys.executable,'-c',f'import os,subprocess,sys,time\nsubprocess.Popen([sys.executable,"-c",{MEMBER!r},{pidfile!r}])\n'
+    return [sys.executable,'-c',f'import os,subprocess,sys,time\nsubprocess.Popen([sys.executable,"-c",{member!r},{pidfile!r}])\n'
             +(f'while not os.path.exists({pidfile!r}):time.sleep(.01)\nsys.exit(0)\n' if leader_exits else 'time.sleep(120)\n')]
 
 class GroupPins(unittest.TestCase):
@@ -1149,6 +1150,29 @@ class InterruptedAttempt(unittest.TestCase):
         self.assertTrue(record['error'].startswith('Terminated'),record['error'])
         self.assertIn(note,record['error'],'the exception notes are lost from the INTERRUPTED record')
 
+# A MEMBER that writes only through the descriptors it inherited (PK10-R-100): once its check's stderr.log names the
+# unproved group it writes over it through fd 2 (it never opens a log for writing) and says so (.wrote); once the test
+# says go (.go), after the record, it writes through fd 1 and fd 2 again and says so (.after).
+WRITER=('import os,signal,sys,time\n'
+        'signal.signal(signal.SIGTERM,signal.SIG_IGN); p=sys.argv[1]\n'
+        'log=os.path.join(os.path.dirname(os.environ["HOH_EVIDENCE_DIR"]),"stderr.log")\n'
+        'def mark(s):\n'
+        '    open(p+s+".tmp","w").close(); os.replace(p+s+".tmp",p+s)\n'
+        'def until(f):\n'
+        '    end=time.monotonic()+60\n'
+        '    while not f() and time.monotonic()<end:time.sleep(.002)\n'
+        '    return f()\n'
+        'def seen():\n'
+        '    try:\n'
+        '        with open(log,"rb") as f:return f.read()\n'
+        '    except OSError:return b""\n'
+        'open(p+".tmp","w").write(str(os.getpid())); os.replace(p+".tmp",p)\n'
+        'if until(lambda:b"GroupNotProved:" in seen()):\n'
+        '    os.write(2,b"L"*(len(seen())+4096)+b"\\n"); mark(".wrote")\n'
+        '    if until(lambda:os.path.exists(p+".go")):\n'
+        '        os.write(1,b"late stdout\\n"); os.write(2,b"late stderr\\n"); mark(".after")\n'
+        'time.sleep(120)\n')
+
 class RunCheckRecord(unittest.TestCase):
     """COMMON-TERMGROUP-RECORD (CR-070; PK9-R-250, P9F2-Q3; REQ-052 behaviour 5: every execution has a record): a planned
     check whose cleanup cannot prove its process group empty -- every SIGKILL to its member dropped by
@@ -1166,10 +1190,11 @@ class RunCheckRecord(unittest.TestCase):
         while not self.pidfile.exists() and time.monotonic()<deadline:time.sleep(.01)
         return self.pidfile.exists()
 
-    def runcheck(self,*extra,when_ready=None,communicate=None,execute=None):
+    def runcheck(self,*extra,when_ready=None,communicate=None,execute=None,before_hash=None):
         """run_check.main for the planned check 'unproved' in this thread (its signal handlers need the main thread), every
         SIGKILL to a member of the check's group dropped. `when_ready` runs in another thread once the member is there;
-        `communicate` replaces Popen.communicate inside execute; `execute` replaces run_check's execute. Returns (exit
+        `communicate` replaces Popen.communicate inside execute; `execute` replaces run_check's execute; `before_hash`
+        runs before each of run_check's ref_for calls (a synchronisation point, never an oracle). Returns (exit
         code, the exception that escaped main or None, execution.json or None, the evidence directory, the member's
         identity or None, the group). An exception escaping main is what `python3 tools/run_check.py` ends with: a
         traceback and exit code 1."""
@@ -1185,13 +1210,16 @@ class RunCheckRecord(unittest.TestCase):
                 return real_execute(*args,**kw)
         def watch():
             if self.wait_member():when_ready()
+        def ref(path):
+            if before_hash is not None:before_hash()
+            return common.ref_for(path,self.root)
         args=['--check-id','unproved','--candidate-file',str(self.root/'.hoh-dev/candidate.json'),'--out',str(out),*extra]
         a,b,c=deny_member_kill(lambda:{p.pid for p in leaders})
         watcher=threading.Thread(target=watch) if when_ready is not None else None;rc=escaped=None;member=None
         try:
             with a,b,c,patch.object(common,'GROUP_EMPTY_TIMEOUT',0.5,create=True),patch.object(run_check,'CHILD_GRACE',0.3),\
                  patch.object(run_check,'execute',execute or watched),patch.object(run_check,'ROOT',self.root),\
-                 patch.object(run_check,'ref_for',lambda p:common.ref_for(p,self.root)),\
+                 patch.object(run_check,'ref_for',ref),\
                  contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
                 if watcher is not None:watcher.start()
                 try:rc=run_check.main(args)
@@ -1262,5 +1290,91 @@ class RunCheckRecord(unittest.TestCase):
         self.assertNotEqual(rc,0)
         self.assertLess(record['duration_seconds'],60)
         self.assert_noted(out,record,'GroupNotProved: process group 4242: injected outside the timeout cleanup')
+
+    def verdict(self,ref):
+        """release_gate's verify_ref on one of the record's references: 'ok' or the GateError's message."""
+        try:release_gate.verify_ref(self.root,ref)
+        except release_gate.GateError as exc:return str(exc)
+        return 'ok'
+
+    def test_pk10_run_check_records_logs_a_surviving_member_cannot_change(self):
+        # PK10-R-100 (R1-a), the reviewer's live writer: the leader exits once its WRITER member is there and communicate
+        # reaps it; the SIGTERM that follows makes the cleanup NO PIN (P2 forced, the leader reaped), which sends nothing,
+        # so the member survives with the check's stdout.log and stderr.log as its fd 1 and 2 ('wb', its own offset). It
+        # writes through fd 2 once stderr.log names the group, and run_check computes no hash before that write is done.
+        self.root=Path(self.tmp.name)/'writer-repo';self.root.mkdir()
+        init_repository(self.root,{'unproved':{'mode':'mock','argv':member_leader_argv(self.side,leader_exits=True,member=WRITER)}})
+        wrote,go,after=(Path(f'{self.pidfile}{s}') for s in ('.wrote','.go','.after'))
+        def until(path,bound=30.0):
+            deadline=time.monotonic()+bound
+            while not path.exists() and time.monotonic()<deadline:time.sleep(.01)
+            return path.exists()
+        real=subprocess.Popen.communicate
+        def after_reap(proc,*args,**kwargs):
+            got=real(proc,*args,**kwargs);signal.raise_signal(signal.SIGTERM);return got
+        with p2():
+            rc,escaped,record,out,member,pgid=self.runcheck('--timeout','60',communicate=after_reap,before_hash=lambda:until(wrote))
+        self.assertTrue(member and alive(member),'premise: the member outlived the cleanup')
+        self.assertTrue(wrote.exists(),'premise: the member wrote through its inherited stderr once stderr.log named the group, before any hash')
+        self.assert_valid_record(escaped,record)
+        self.assertEqual((record['started'],record['timed_out'],record['exit_code'],rc),(True,False,130,130),
+                         'a signal stays the outcome (CR-069 I3)')
+        text=(out/'stderr.log').read_text(encoding='utf-8')
+        self.assertTrue(f'GroupNotProved: process group {pgid}' in text,
+                        f"a surviving member wrote over the note through its inherited stderr while the record's hash still "
+                        f"verifies (verify_ref: {self.verdict(record['stderr'])}; stderr.log {len(text)} bytes, starts {text[:24]!r})")
+        self.assert_noted(out,record,f'GroupNotProved: process group {pgid}',str(member[0]))
+        self.assertFalse('L'*64 in text,"the member's write after the snapshot is in the recorded stderr.log")
+        for name in ('stdout','stderr'):self.assertEqual(self.verdict(record[name]),'ok',f'the recorded {name}.log')
+        go.touch()
+        self.assertTrue(until(after),'premise: the member wrote through its inherited stdout and stderr after the record')
+        for name in ('stdout','stderr'):
+            self.assertEqual(self.verdict(record[name]),'ok',f'a member write after the record changed the recorded {name}.log')
+        self.assertIn(f'GroupNotProved: process group {pgid}',(out/'stderr.log').read_text(encoding='utf-8'))
+
+    def test_pk10_run_check_records_another_exception_that_carries_an_unproved_group(self):
+        # PK10-R-101 (R1-b): an Exception other than OSError after the spawn (injected in communicate, as the reviewer's
+        # probe does) whose cleanup cannot prove the group empty: 127 with started, as the post-spawn OSError row; the
+        # exception's type and message, then every note, in the check's stderr.log.
+        def communicate(proc,*args,**kwargs):
+            self.wait_member();raise RuntimeError('pk10: communicate failed after spawn')
+        rc,escaped,record,out,member,pgid=self.runcheck('--timeout','60',communicate=communicate)
+        self.assertTrue(member and alive(member),'premise: the member outlived every SIGKILL')
+        self.assert_valid_record(escaped,record)
+        self.assertEqual((record['started'],record['timed_out'],record['exit_code'],rc),(True,False,127,1))
+        lines=(out/'stderr.log').read_text(encoding='utf-8').splitlines()
+        self.assertEqual(lines[:1],['RuntimeError: pk10: communicate failed after spawn'],f'the exception is not named first: {lines!r}')
+        self.assertTrue(lines[1:2] and lines[1].startswith(f'GroupNotProved: process group {pgid}'),f'the note does not follow it: {lines!r}')
+        self.assert_noted(out,record,f'GroupNotProved: process group {pgid}',str(member[0]))
+
+    def test_pk10_run_check_lets_another_exception_without_an_unproved_group_escape(self):
+        # R1-b's scope: an exception whose notes name no unproved group (here a signal note only) leaves run_check as
+        # before CR-070: no record, the traceback of `python3 tools/run_check.py`.
+        def failing(*args,on_spawn,**kwargs):
+            on_spawn();exc=RuntimeError('pk10: failed after spawn, group proved');exc.add_note('Terminated: SIGHUP');raise exc
+        rc,escaped,record,out,_,_=self.runcheck('--timeout','60',execute=failing)
+        self.assertIsInstance(escaped,RuntimeError,'an exception without an unproved group no longer leaves run_check')
+        self.assertIsNone(record,'an exception without an unproved group got a record')
+
+    def test_pk10_run_check_keeps_every_note_of_the_cleanup_in_order(self):
+        # PK10-R-103: the SIGTERM that interrupts the check, a SIGHUP recorded during its cleanup (as PK9's
+        # recorded_in_cleanup records one) and a group the cleanup cannot prove empty: both notes in execute's order
+        # (CR-069 A1-4), at the end of stderr.log, and the record's hash.
+        real=common.terminate_group
+        def cleanup(*args,**kwargs):
+            signal.raise_signal(signal.SIGHUP);return real(*args,**kwargs)
+        with patch.object(common,'terminate_group',cleanup):
+            rc,escaped,record,out,member,pgid=self.runcheck('--timeout','60',when_ready=lambda:os.kill(os.getpid(),signal.SIGTERM))
+        self.assertTrue(member and alive(member),'premise: the member outlived every SIGKILL')
+        self.assert_valid_record(escaped,record)
+        self.assertEqual((record['started'],record['timed_out'],record['exit_code'],rc),(True,False,130,130))
+        lines=(out/'stderr.log').read_text(encoding='utf-8').splitlines()
+        notes=[line for line in lines if line.startswith(('GroupNotProved:','Terminated:'))]
+        self.assertEqual(len(notes),2,f'expected the unproved group and the cleanup signal: {notes!r}')
+        self.assertTrue(notes[0].startswith(f'GroupNotProved: process group {pgid}') and str(member[0]) in notes[0],f'{notes!r}')
+        self.assertEqual(notes[1],'Terminated: SIGHUP',f'the signal recorded during the cleanup is lost or out of order: {notes!r}')
+        self.assertEqual(lines[-2:],notes,f'the notes are not the last lines of stderr.log: {lines!r}')
+        self.assertEqual(record['stderr'],common.ref_for(out/'stderr.log',self.root),'the record does not reference the noted stderr.log')
+        self.assertEqual(self.verdict(record['stderr']),'ok')
 
 if __name__=='__main__':unittest.main()
