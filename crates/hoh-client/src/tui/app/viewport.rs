@@ -662,23 +662,40 @@ pub(super) fn strings(lines: &Vec<String>) -> usize {
     lines.capacity() * size_of::<String>() + lines.iter().map(String::capacity).sum::<usize>()
 }
 
+/// Drop whole graphemes past `width` cells. No ellipsis: the marker shift adds no glyph.
+fn trim_cells_to(row: &mut String, width: usize) {
+    let mut used = 0;
+    for (i, g) in row.grapheme_indices(true) {
+        let n = grapheme_cells(g);
+        if used + n > width {
+            row.truncate(i);
+            return;
+        }
+        used += n;
+    }
+}
+
 impl Index {
     fn with_text<T>(
         &self,
         app: &App,
         blocks: &[BodyBlock],
         slot: &Slot,
-        f: impl FnOnce(Content<'_>, usize) -> T,
+        f: impl FnOnce(Content<'_>, usize, bool) -> T,
     ) -> T {
-        let plain = |text: &str, charge| f(Content { head: "", text }, charge);
+        let plain = |text: &str, charge, shift| f(Content { head: "", text }, charge, shift);
         let unavailable = "内容已变更，等待刷新";
         let id = slot.owner.as_deref();
         match slot.item {
             Item::Plain(i) => match &blocks[i] {
-                BodyBlock::Notice(text) | BodyBlock::Owned { text, .. } => plain(text, 0),
+                BodyBlock::Notice(text) | BodyBlock::Owned { text, .. } => plain(text, 0, false),
                 BodyBlock::Descriptor { source, marked, .. } => {
                     let line = source.line(app, *marked);
-                    plain(&line, line.capacity())
+                    plain(
+                        &line,
+                        line.capacity(),
+                        matches!(source, Descriptor::Timeline(_)),
+                    )
                 }
                 _ => unreachable!("only notices wrap"),
             },
@@ -688,6 +705,7 @@ impl Index {
                     .as_ref()
                     .map_or(unavailable, |row| row.text.as_str()),
                 0,
+                false,
             ),
             Item::Notice => {
                 let line = format!(
@@ -695,27 +713,29 @@ impl Index {
                     id.and_then(|id| app.blocks.notice_for(id))
                         .unwrap_or(unavailable)
                 );
-                plain(&line, line.capacity())
+                plain(&line, line.capacity(), false)
             }
             Item::Expanded(j) => {
                 let (Some(key), Some(id)) = (&self.key, id) else {
-                    return plain(unavailable, 0);
+                    return plain(unavailable, 0, false);
                 };
                 let lines = app.expansion(id, key.width, key.height);
                 plain(
                     lines.get(j).map_or(unavailable, String::as_str),
                     strings(&lines),
+                    false,
                 )
             }
             Item::Gap(n) => {
                 let line = format!("未载入 {n} 条");
-                plain(&line, line.capacity())
+                plain(&line, line.capacity(), false)
             }
             Item::Decision(g, j) => {
                 let lines = app.decision_lines(&self.decisions[g], self.unloaded, self.later);
                 plain(
                     lines.get(j).map_or(unavailable, String::as_str),
                     strings(&lines),
+                    false,
                 )
             }
         }
@@ -768,11 +788,12 @@ impl Index {
                     lo..hi,
                     owner,
                     laid,
+                    false,
                 );
             } else {
-                self.with_text(app, blocks, slot, |content, charge| {
+                self.with_text(app, blocks, slot, |content, charge, shift| {
                     paint.transient = paint.transient.max(charge);
-                    paint.emit(content, width, first, 0, lo..hi, owner, laid);
+                    paint.emit(content, width, first, 0, lo..hi, owner, laid, shift);
                 });
             }
             first = slot.end;
@@ -790,7 +811,7 @@ impl Index {
                         let content = app.event_text(i);
                         format!("{}{}", content.head, content.text)
                     }
-                    _ => self.with_text(app, &[], slot, |c, _| c.text.into()),
+                    _ => self.with_text(app, &[], slot, |c, _, _| c.text.into()),
                 };
                 if let Some(id) = &slot.owner {
                     BodyBlock::Owned {
@@ -855,6 +876,7 @@ impl Paint {
         range: Range<usize>,
         owner: Option<&str>,
         laid: &mut Laid,
+        shift: bool,
     ) {
         if self.preview {
             let mut next = range.start;
@@ -874,10 +896,22 @@ impl Paint {
                 let row = &mut lines[line - range.start];
                 if row.is_empty() {
                     self.shown.insert(line, at);
+                    // A continuation whose public text starts with '>' would sit in the
+                    // marker column. One space keeps that row off `> #` (T08ANC-R-303).
+                    if shift && n > 0 && width > 0 && g.starts_with('>') {
+                        row.push(' ');
+                    }
                 }
                 row.push_str(g);
             }
         });
+        if shift && width > 0 {
+            for row in &mut lines {
+                if row.starts_with(" >") {
+                    trim_cells_to(row, width);
+                }
+            }
+        }
         self.transient = self.transient.max(lines.capacity() * size_of::<String>());
         for line in lines {
             laid.push(Line::from(line), owner.map(str::to_owned));
