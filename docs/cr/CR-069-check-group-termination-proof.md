@@ -6,7 +6,7 @@ ID：CR-069
 日期：2026-12-21
 类别：CR-003 D1（修正受锁工具的缺陷）
 基线：`task/M4-preqa-pk9` 起点 `351cd2ee2`（第 47 版）
-依据：COMMON-TERMGROUP（FL68-F1-OBS-001），与 FLAKE-68 的 FL68-R-150 同类；DC-FLAKE68 S1（Amendment 1 与 A3 细化 S1，A5 的结果排序）；DC-PK9-TERMGROUP（第一轮审查半 A 发现 PK9-R-100～103 之后的设计修正）及其 Amendment 1（复审半 A 发现 PK9-R-200～206 之后）；REQ-052（执行记录与 `run_check` 的命令执行）、REQ-069（交付真实性）；CR-038、CR-039。
+依据：COMMON-TERMGROUP（FL68-F1-OBS-001），与 FLAKE-68 的 FL68-R-150 同类；DC-FLAKE68 S1（Amendment 1 与 A3 细化 S1，A5 的结果排序）；DC-PK9-TERMGROUP（第一轮审查半 A 发现 PK9-R-100～103 之后的设计修正）及其 Amendment 1（复审半 A 发现 PK9-R-200～206 之后）与 Amendment 2（第三轮复审通过后按 PK9-R-300～302、PK9-R-350～352 补充限制说明与契约测试）；REQ-052（执行记录与 `run_check` 的命令执行）、REQ-069（交付真实性）；CR-038、CR-039。
 
 ## 问题
 
@@ -23,7 +23,7 @@ ID：CR-069
 - `execute()` 以 `(124, True, …)` 返回，成员仍然存活。
 - 在途的 Terminated 上没有说明组未被证明为空。
 
-## 决定（DC-PK9-TERMGROUP 及其 Amendment 1）
+## 决定（DC-PK9-TERMGROUP 及其 Amendment 1、Amendment 2）
 
 第一轮修复之后，独立审查（半 A）又发现两类问题。一是观察组长和按号码发信号是两步：另一线程的 `Popen.poll()` 可以在两步之间回收组长，之后的 SIGTERM 或 SIGKILL 仍按号码发出（PK9-R-100）。二是组长回收后，`/proc` 扫描和 pidfd 复核只比较 pgid 的号码，分不清原组和复用了该号码的新组（PK9-R-101）。下面的决定按 DC-PK9-TERMGROUP 重写，取代第一轮的决定。
 
@@ -41,12 +41,13 @@ ID：CR-069
 
 达不到其中任何一项时抛出 `GroupNotProved`。
 
-**正式环境走 P1。** 正式环境是 Ubuntu 26.04、Linux 7.0（`.hoh-dev/environment.json` 记录 `Linux-7.0.0-38-generic`，本机为 `7.0.0-48-generic`）。内核接受 `PIDFD_SIGNAL_PROCESS_GROUP`（6.9 起），`execute()` 在启动时取得 P1 pin，所以正式运行的清理走 P1，得到的是证明。P2 和 NO PIN 只在内核低于 6.9、组长在任何 pin 之前已被回收、或者 SIGCHLD 被忽略时出现。
+**正式环境走 P1。** 正式环境是 Ubuntu 26.04、Linux 7.0（`.hoh-dev/environment.json` 记录 `Linux-7.0.0-38-generic`，本机为 `7.0.0-48-generic`）。内核接受 `PIDFD_SIGNAL_PROCESS_GROUP`（6.9 起），`execute()` 在启动时取得 P1 pin，所以正式运行的清理走 P1，得到的是证明。P2 和 NO PIN 只在没有 P1 pin 时出现（内核低于 6.9、组长在任何 pin 之前已被回收、SIGCHLD 被忽略、在 `PIN_LOCK_TIMEOUT` 内未取得回收锁，或者 `group_pin` 遇到 `OSError`），与下文第 2 节一致（PK9-R-302）。
 
-**剩余限制（P2 与 NO PIN，不修复）。**
-- **PK9-R-202：** 派生并退出的链条与 `/proc` 扫描赛跑。扫描先列出 `/proc`，再逐个读取 `stat`，不是同一时刻的快照。成员在列出之后派生同组子进程并退出，或在扫描期间离组，扫描就可能完整却看不到仍活着的成员。P2 和 NO PIN 都受此影响。
-- **PK9-R-203：** 同会话中先前离组的进程，在组长回收之前重新加入该组。P2 回收组长之前组长是僵尸，原组仍然存在，同会话的进程可以用 `setpgid` 加入它。P2 最后一次扫描之后、回收组长之前加入的进程不会被看到。
-- 这两项都只出现在命令自己的进程改变组成员的时候。P1 不受影响：经 pidfd 的信号 0 由内核对整个原组作答；组长回收之后，空组不能再被加入（`setpgid` 要求目标组中有进程，复用了号码的新组是另一个 struct pid），所以成员的派生、退出、离组和重新加入都逃不过它。
+**剩余限制（不修复）。**
+- **PK9-R-202（P2 与 NO PIN）：** 派生并退出的链条与 `/proc` 扫描赛跑。扫描先列出 `/proc`，再逐个读取 `stat`，不是同一时刻的快照。成员在列出之后派生同组子进程并退出，或在扫描期间离组，扫描就可能完整却看不到仍活着的成员。P2 和 NO PIN 都受此影响。
+- **PK9-R-203（P2 与 NO PIN）：** 同会话中先前离组的进程，在组长回收之前重新加入该组。P2 回收组长之前组长是僵尸，原组仍然存在，同会话的进程可以用 `setpgid` 加入它。P2 最后一次扫描之后、回收组长之前加入的进程不会被看到。
+- **PK9-R-300（异常型信号处理函数下的 pin 取锁窗口，Amendment 2 A2-1）：** 在会抛异常的 SIGINT 处理函数下，若中断正好在 `group_pin()` 的 `lock.acquire` 成功返回之后、进入 `try` 之前送达，可能使 `Popen._waitpid_lock` 保持被持有状态（CPython 自身的 `Popen.wait` 具有相同窗口）。受支持的运行模式是不抛异常的信号记录器（`install_interrupt_handlers()`），`execute()` 的调用方（`run_check`、`agent_task`）都会安装它；在该模式下信号只记录而不抛异常，锁与 fd 都会正常释放。本 CR 不添加信号屏蔽来试图关闭异常型处理函数的该窗口。
+- PK9-R-202 与 PK9-R-203 都只出现在命令自己的进程改变组成员的时候。P1 不受影响：经 pidfd 的信号 0 由内核对整个原组作答；组长回收之后，空组不能再被加入（`setpgid` 要求目标组中有进程，复用了号码的新组是另一个 struct pid），所以成员的派生、退出、离组和重新加入都逃不过它。
 - 不依赖进程组成员关系的清理（每个检查命令一个 cgroup）列为 CR 批次项 **COMMON-TERMGROUP-CGROUP**，不在本 CR 内。
 
 **前提 P0（A1-3）。** 调用进程只通过 Popen（`poll`、`wait`、`communicate`）回收自己的子进程，所以由 Popen 的回收锁决定组长何时被回收。
@@ -131,6 +132,7 @@ DC-FLAKE68 S1 的字面顺序是先等到 ESRCH 再回收，这做不到：未�
   - pin 窗口内的 KeyboardInterrupt 使 pidfd 泄漏（PK9-R-205）。
   - PK9-R-202、PK9-R-203 的真实进程场景：P1 下返回后组内没有活进程（这一点在 `49e55f3fa` 上已经成立），红在没有返回 `proved empty`；P2 与 NO PIN 下的限制测试红在没有说明只是扫描（其后的断言检查本 CR 按编号写明限制）。
   - 号码属于非子进程时 waitid 报 ECHILD、不取 pin 的测试在 `49e55f3fa` 上为绿（它固定已有行为）；审查者的变异（删除 waitid 检查，`pk9-review2-codex-evidence/mut-skip-waitid.diff`）使它失败（PK9-R-206）。
+- **修复 3（Amendment 2，契约测试与限制说明）：** `tools/common.py` 行为不变；`AmendmentTwo` 的五项测试在基线 `3db128c99` 上全绿，四项 A2-2 契约测试在临时副本中分别被对应的第三轮存活变异击红（`M1_drop_note_on_GroupNotProved` -> PK9-R-350、`M2b_carried_const_one` -> PK9-R-351、`M5_unreported_inside_if_not_cleaned` -> PK9-R-352、`M4-term-raw-killpg` -> PK9-R-301），A2-1 测试固定受支持记录器模式在争用 `group_pin` 加 `_thread.interrupt_main()` 下无异常、锁释放、无 fd 泄漏且后续 `terminate_group` 正常证明/清理（PK9-R-300）。
 - **修复后：** 同一模块全绿。P1 测试只在内核对该标志答 EINVAL 时跳过，跳过原因写出 `uname -r`；P2 由模块开关在本机强制运行。还要运行：`test_tools_pk9.py` 连续 20 轮；`test_tools.py`、`test_live_adapter.py`、`test_snapshot.py` 整模块；以及整个 bundle。
 - **本分支：** 保留 DRAFT 和原锁，bundle 应只报告 `tools/common.py` 的基线摘要不符。
 - **重锁实验：** 只在临时副本里模拟批准，依次运行 `python3 tools/gen_spec_views.py`、`python3 tools/baseline.py relock --cr docs/cr/CR-069-check-group-termination-proof.md`、`python3 tools/baseline.py verify`，再跑完整 bundle，随后删除副本。
