@@ -6,7 +6,7 @@ ID：CR-070
 日期：2026-12-22
 类别：CR-003 D1（修正受锁工具的缺陷，只加严）
 基线：`task/M4-preqa-pk10` 起点 `81c950dc5`（第 48 版）
-依据：COMMON-TERMGROUP-RECORD（CR-069“未纳入”第 2 项），含 PK9-R-250 与 P9F2-Q3；lead 裁定 CRB-1（选项 R1）；REQ-052 行为 5（执行记录的内容，即每次执行都有执行记录）；CR-069 第 7 节（`execute()` 的结果排序）与“调用方与契约”。修复 1：PK10 半 A 审查 PK10-R-100～104 与 lead 裁定 P10-R1（R1-a、R1-b，并入 R-103、R-104；R-102 记入待办）。修复 2：修复 1 的复审 PK10-R-200～206、R-250 与 lead 的设计修正 DC-PK10-RECORD（D1～D4）。
+依据：COMMON-TERMGROUP-RECORD（CR-069“未纳入”第 2 项），含 PK9-R-250 与 P9F2-Q3；lead 裁定 CRB-1（选项 R1）；REQ-052 行为 6（执行记录的内容，即每次执行都有执行记录）；CR-069 第 7 节（`execute()` 的结果排序）与“调用方与契约”。修复 1：PK10 半 A 审查 PK10-R-100～104 与 lead 裁定 P10-R1（R1-a、R1-b，并入 R-103、R-104；R-102 记入待办）。修复 2：修复 1 的复审 PK10-R-200～206、R-250 与 lead 的设计修正 DC-PK10-RECORD（D1～D4）。修复 3：修复 2 的复审 PK10-R-300～304、R-350 与 DC-PK10-RECORD 修正 1（A1～A5）。REQ-052 的行为从 1 起编号，与 `crates/hoh-core/src/verification.rs` 一致。
 行号：本文引用的 `tools/common.py`、`tools/release_gate.py`、`scripts/product/traceability.py` 行号在 `81c950dc5`、`b7a2988eb` 与本分支头部相同（三个文件都没有改动）；`tools/run_check.py` 的行号逐处注明所属提交。
 
 ## 问题
@@ -17,7 +17,7 @@ CR-069 之后，`tools/common.py` 的 `terminate_group()` 返回它达到的结�
 
 `tools/run_check.py`（`81c950dc5`）只捕获两类异常：`OSError` 记 127（`:67-68`），`(KeyboardInterrupt, Terminated)` 记 130 或 127（`:69`）。由此有三处缺陷：
 
-1. 超时清理抛出的 `GroupNotProved` 没有被捕获。`run_check` 以 traceback 和退出码 1 结束，`execution.json` 不写（`:80-86` 被跳过）。这样不会成为 PASS（P9-Q4 接受为 fail-closed），但这次执行没有记录，违反 REQ-052 行为 5；组未被证明为空的原因也只留在 traceback 里。
+1. 超时清理抛出的 `GroupNotProved` 没有被捕获。`run_check` 以 traceback 和退出码 1 结束，`execution.json` 不写（`:80-86` 被跳过）。这样不会成为 PASS（P9-Q4 接受为 fail-closed），但这次执行没有记录，违反 REQ-052 行为 6；组未被证明为空的原因也只留在 traceback 里。
 2. 信号路径记 130，但在途异常上的 note（`GroupNotProved: …`、`Terminated: …`）哪里都没有写，只读记录的人看不出组未被证明为空（PK9-R-250）。
 3. 启动之后的 `OSError` 同样带着这些 note，`run_check` 只把 `str(exc)` 写进 `stderr.log`，note 丢失。这与第 2 处是同一类缺陷，按同一规则处理（见“决定”第 3 条）。
 
@@ -42,6 +42,16 @@ CR-069 之后，`tools/common.py` 的 `terminate_group()` 返回它达到的结�
 
 修复 2 的红测在 `b7a2988eb` 加红测上运行，记录在 `.hoh-dev/self-tests/m4-preqa/pk10/fix2/`（`red.txt`、`red-*.log`）。
 
+修复 2 的复审（`99312abbc`）又发现五处。它们有两个根因：“组是否被证明”是从异常转出的文字里推断的，读了不止一次，读不出时当作已证明；最后的输出通道是普通的带缓冲 `print` 和普通的 `unlink`，文字却承诺它们一定成功。五处都没有产生 PASS；前两处需要注入今天没有调用方会抛出的异常对象。
+
+10. **note 不可读或只能读一次（PK10-R-300）。** note 读不出、第二次读取时变化，或被 `__str__` 清空时，未被证明的组走上普通日志路径，存活成员经继承的描述符写入就使记录的摘要失效；启动之后的其他异常则直接逃出，没有记录。
+11. **类型名不可读（PK10-R-301）。** 读取 `type(exc).__name__` 时抛出异常，已确定的结果随之丢失，在途异常和制作证据各步的异常都是如此。
+12. **stderr 管道写满（PK10-R-302）。** `print` 一直等待读端，SIGTERM 和 SIGINT 也不能结束它。
+13. **stderr 写不进去（PK10-R-303）。** stderr 为 `/dev/full`、已关闭或读端已关闭时，`main()` 返回 124、130 或 1，但解释器退出时再次刷新缓冲失败，进程的实际退出码变成 120。
+14. **删除失败（PK10-R-304）。** 临时文件或 `execution.json` 的删除失败一次就会残留，而输出的首行仍说没有 `execution.json`。
+
+修复 3 的红测在 `99312abbc` 的 `run_check.py` 加红测上运行，记录在 `.hoh-dev/self-tests/m4-preqa/pk10/fix3/`（`red.txt`、`red-*.log`）。
+
 ## 决定（lead 裁定 CRB-1，选项 R1）
 
 只改 `tools/run_check.py`。
@@ -59,26 +69,42 @@ CR-069 之后，`tools/common.py` 的 `terminate_group()` 返回它达到的结�
 6. **快照（修复 1，lead 裁定 R1-a，PK10-R-100；修复 2，D2，PK10-R-201、R-202）。** 组未被证明为空的每条路径上（直接抛出 `GroupNotProved`，或在途异常带着 `GroupNotProved` note），`run_check` 在任何 `ref_for` 之前发布两个日志的快照，先 `stdout.log`，后 `stderr.log`。
    - 读取：以 `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` 打开，`fstat` 确认是普通文件后读一次，以那一刻看到的大小为界，不等待仍在写的进程给出 EOF。日志不存在时按空日志处理。其他情况（符号链接、FIFO、目录、无权读取）或读取出错时，整个内容省略，原因作为一条诊断：`<日志名>: content omitted: <原因>`。
    - 发布：写进同一目录下的新临时文件，flush、fsync 之后用 `os.replace()` 放到日志路径上。存活成员继续写的是旧的、已解除链接的 inode，经继承的描述符不能再改变记录引用的文件。目录项随后由 `atomic_json` 写 `execution.json` 时对同一目录的 fsync 落盘。快照文件的权限是 `mkstemp` 的 0600，与 `execution.json` 相同。
-   - 出错：创建、写入、fsync 或 replace 失败时重试一次，只写诊断，不再复制内容；失败的那次不留临时文件。仍然失败时按第 8 条处理，记录绝不引用旧的 inode。
+   - 出错：创建、写入、fsync 或 replace 失败时重试一次，只写诊断，不再复制内容。失败的那次的临时文件随即删除，删除失败时再试一次；只要文件系统接受删除，就不留临时文件，否则诊断写明留下的是哪个文件（修复 3，A4，PK10-R-304）。仍然失败时按第 8 条处理，记录绝不引用旧的 inode。
+   - 读取期间日志被截短时，快照保留截短之前已读到的前缀，不另作说明：这符合“以那一刻看到的大小为界”。
    - 诊断的位置：`stderr.log` 的末尾依次是结果的诊断（第 1、2、3、7 条）、`stdout.log` 发布中的问题、它自己发布中的问题。`stdout.log` 只在自己的内容被省略时写上自己的问题，所以记录里的空 `stdout.log` 表示命令没有输出（或日志文件已不存在）。
    - 没有出现 `GroupNotProved` 的路径不变，记录和两个日志与修复前逐字节相同：有 note 时原地追加（第 2、3 条）。
-7. **其他在途异常（修复 1，lead 裁定 R1-b，PK10-R-101）。** 启动之后逃出 `execute()` 的任何 `Exception`（不是其他 `BaseException`），只要带着 `GroupNotProved` note：按第 6 条发布快照，`stderr.log` 先追加一行 `<异常类型名>: <消息>`，再追加它的每一条 note；异常或 note 转成文字时自身出错的，以固定文字 `message unavailable` 代替消息（修复 2，D1，PK10-R-203；第 1、3 条的消息同样处理）；记 `exit_code=127`、`started=true`、`timed_out=false`，`duration_seconds` 取真实时长（同第 1 条）；照常打印记录引用，`run_check` 返回 1。`KeyboardInterrupt` 与 `Terminated` 仍按第 2 条记 130。不带 `GroupNotProved` note 的异常不变：照旧逃出，`run_check` 以 traceback 和退出码 1 结束，没有记录（见“未纳入”）。
-8. **先确定结果，证据不完整时明说（修复 2，D1、D3，PK10-R-202）。** 各个异常处理只确定退出码、`timed_out`、`started`、时长和诊断行，不做 I/O，也不做可能抛出异常的转换。之后若第 6 条的重试、任何一次摘要或 `atomic_json` 仍然失败，`run_check` 在自己的 stderr 上打印一整块：`EVIDENCE INCOMPLETE`、`check_id`、`exit_code`、`timed_out`、`started`、`duration_seconds`、每一条诊断和错误；不留下 `execution.json`（`atomic_json` 在 replace 之后失败时删除它），返回该结果的非 0 退出码（124、130 或 1）。不返回 0，也不以 traceback 代替结果。这只用于组未被证明为空的执行；其他执行的记录写不出时照旧以 traceback 结束。
+7. **其他在途异常（修复 1，lead 裁定 R1-b，PK10-R-101）。** 启动之后逃出 `execute()` 的任何 `Exception`（不是其他 `BaseException`），只要带着 `GroupNotProved` note：按第 6 条发布快照，`stderr.log` 先追加一行 `<异常类型名>: <消息>`，再追加它的每一条 note；异常或 note 转成文字时自身出错的，以固定文字 `message unavailable` 代替消息（修复 2，D1，PK10-R-203；第 1、3 条的消息同样处理），类型名也读不出时整行是固定文字 `exception text unavailable`（修复 3，A2，PK10-R-301；第 6、8 条的错误文字同样处理）；记 `exit_code=127`、`started=true`、`timed_out=false`，`duration_seconds` 取真实时长（同第 1 条）；照常打印记录引用，`run_check` 返回 1。`KeyboardInterrupt` 与 `Terminated` 仍按第 2 条记 130。不带 `GroupNotProved` note 的异常不变：照旧逃出，`run_check` 以 traceback 和退出码 1 结束，没有记录（见“未纳入”）。
+8. **先确定结果，证据不完整时明说（修复 2，D1、D3，PK10-R-202）。** 各个异常处理只确定退出码、`timed_out`、`started`、时长和诊断行，不做 I/O，也不做可能抛出异常的转换。之后若第 6 条的重试、任何一次摘要或 `atomic_json` 仍然失败，`run_check` 在自己的 stderr 上写出一整块：首行只有 `EVIDENCE INCOMPLETE`，其后是 `check_id`、`exit_code`、`timed_out`、`started`、`duration_seconds`、每一条诊断和错误，末行说明仍然留下的 `execution.json` 不是完整记录、不得使用。`atomic_json` 留下的 `execution.json` 及其临时文件随之删除，删除失败时再试一次；只要文件系统接受删除，就不留下它们，否则诊断写明留下的是哪个文件（修复 3，A4，PK10-R-304）。返回该结果的非 0 退出码（124、130 或 1）。不返回 0，也不以 traceback 代替结果。这只用于组未被证明为空的执行；其他执行的记录写不出时照旧以 traceback 结束。
+9. **组的状态只读一次，读不出即未证明（修复 3，A1，PK10-R-300）。** 一个函数在任何文字转换之前读一次异常的 note，同时给出状态和诊断，之后不再读异常，也不从转换后的文字推断状态。下列任一成立即为未被证明：异常是 `GroupNotProved`；任何一条 note 带有 `GroupNotProved:` 标记；命令启动之后 note 读不出（包括 `__notes__` 不是列表，或其中有不是字符串的项），此时诊断为 `notes unavailable` 或各条 note 的文字。读取的是异常自己的列表，不经过其类型或列表子类改写的读取方法。启动之前 note 读不出的其他异常照旧逃出。
+10. **`run_check` 自己的 stderr（修复 3，A3，PK10-R-302、R-303）。** 组未被证明为空时，第 8 条的整块和其他消息（候选已改变、缺少声明工件、以 root 运行）都直接写描述符 2，不经过 Python 的缓冲：每次至多 `PIPE_BUF` 字节，只在 `poll` 报告可写之后写，全部加起来至多等待 5 秒（`STDERR_LIMIT`），之后放弃并返回。写出记录时，这些消息在记录引用之后一次写出。所以 stderr 写满、已关闭、为 `/dev/full` 或读端已关闭时，进程的实际退出码仍是该结果的 124、130 或 1。组被证明为空时，这些消息照旧用 `print`。
+
+## 故障模型（修复 3，A5）
+
+第 1～10 条在下列故障下成立：
+- `execute()` 能抛出的异常，消息和 note 任意（拒绝附加 note 的异常除外，见“未纳入”）。
+- `run_check` 在这条路径上的任何文件操作出现操作系统错误，一次或持续。
+- `run_check` 的 stderr 写满、已关闭或损坏。
+- 存活成员经继承的描述符写入。
+
+不在其内：
+- 同一用户按文件名访问（D4，见“未纳入”）。
+- 一直阻塞的文件系统。
+- `run_check` 在 stdout 上打印的最后一行 JSON（记录引用）：组是否被证明为空，它都与以前相同。
 
 ## 这样写出的记录不会成为 PASS
 
 - `tools/release_gate.py`：`:171` `need(not execution['timed_out'], '…: command timed out')` 拒绝超时记录；`:172` `need(execution['exit_code']==0 or check['status']=='DEGRADED', '…: command failed')` 拒绝 124、127、130；`:153` 要求检查状态为 PASS（只有 degradable 检查可为 DEGRADED，而 DEGRADED 仍要求诊断与原因）。
 - `scripts/product/traceability.py` 的 `outcome()`：先判断记录是否有效，无效为 INVALID（`:377-378`）；有效的记录中，`timed_out` 为 FAIL/TIMED_OUT（`:380-381`），先于其余各条。其余情况先判断合规的 DEGRADED（`:388-391`：检查在政策中 `degradable`，有带依据的 DEGRADED 行，没有 FAIL 行，日志或工件非空，记录完整），成立时结果为 DEGRADED，仍不是 PASS；否则 130 为 FAIL/INTERRUPTED（`:405-406`），已启动的 127 为 FAIL（`:409`）。`exit_code` 非 0 的记录不会进入 PASS 分支（`:392-399`）。
-- `run_check` 自己的退出码非 0（124、130 或 1），证据不完整时（第 8 条）也是如此；那时没有记录，即证据缺失，同样不是 PASS。
+- `run_check` 自己的退出码非 0（124、130 或 1），证据不完整时（第 8 条）也是如此；那时没有记录，即证据缺失，同样不是 PASS。文件系统不接受删除时，可能留下一份 `execution.json`：它的退出码仍是 124、127 或 130，同样不是 PASS。
 - 改动之前，直接抛出的 `GroupNotProved`（超时清理）和带 `GroupNotProved` note 的其他在途异常（第 7 条）没有记录（证据缺失，同样不是 PASS）；信号路径与启动之后的 `OSError` 路径原来就有记录，缺的是 note。改动之后都是可见的非 PASS 记录，原因写在 `stderr.log` 里；证据确实写不出时，由第 8 条的输出说明结果。没有删除、跳过或放宽任何 AC、TEST、阈值、检查或门禁，只是加严。
 
 ## 受锁文件与不变内容
 
-受锁文件只改 `tools/run_check.py`。需求、AC、TEST、映射、检查计划、发布政策、阈值、门禁、证据规则、schema 和 CONTRACT 的架构与交互决定都不变。新增的测试是 `tests/bundle/test_tools_pk9.py` 的 `RunCheckRecord`（十九项：最初四项，修复 1 加四项，修复 2 加十一项）。已有的断言只改了一处，改得更严：`test_pk10_run_check_keeps_the_notes_of_a_failed_execution` 原来要求 `stderr.log` 以异常消息开头，现在要求整行 `OSError: <消息>`（第 3 条）。修复 1 给两个测试辅助函数各加了一个可选参数，默认行为不变：`member_leader_argv` 的 `member`（组成员的脚本，默认 `MEMBER`），`RunCheckRecord.runcheck` 的 `before_hash`（`run_check` 每次调用 `ref_for` 之前运行的同步点，不作判定依据）。修复 2 给 `runcheck` 加了可选参数 `out`（证据目录名，默认不变），并保留 `run_check` 自己的 stderr 供断言。
+受锁文件只改 `tools/run_check.py`。需求、AC、TEST、映射、检查计划、发布政策、阈值、门禁、证据规则、schema 和 CONTRACT 的架构与交互决定都不变。新增的测试是 `tests/bundle/test_tools_pk9.py` 的 `RunCheckRecord`（二十六项：最初四项，修复 1 加四项，修复 2 加十一项，修复 3 加七项）。已有的断言改了两处，都改得更严：`test_pk10_run_check_keeps_the_notes_of_a_failed_execution` 原来要求 `stderr.log` 以异常消息开头，现在要求整行 `OSError: <消息>`（第 3 条）；修复 3 起，辅助函数 `assert_incomplete` 还要求整块的首行恰为 `EVIDENCE INCOMPLETE`（第 8 条）。修复 1 给两个测试辅助函数各加了一个可选参数，默认行为不变：`member_leader_argv` 的 `member`（组成员的脚本，默认 `MEMBER`），`RunCheckRecord.runcheck` 的 `before_hash`（`run_check` 每次调用 `ref_for` 之前运行的同步点，不作判定依据）。修复 2 给 `runcheck` 加了可选参数 `out`（证据目录名，默认不变），并保留 `run_check` 自己的 stderr 供断言。修复 3 起，这份 stderr 也包含直接写到描述符 2 的内容；故障注入 `fault` 增加了 `unlink` 和自定异常。
 
 ## 是否属于 CR-003 D1
 
-是。本 CR 补齐受锁工具缺失的执行记录与原因（REQ-052 行为 5），满足 D1 的四条：
+是。本 CR 补齐受锁工具缺失的执行记录与原因（REQ-052 行为 6），满足 D1 的四条：
 1. 修正规格与实现之间的不一致。
 2. 不删除需求或 AC，不改 required/degradable，也不改 release_targets。
 3. 不放宽任何门禁、检查或证据规则，只加严。
@@ -90,7 +116,7 @@ CR-069 之后，`tools/common.py` 的 `terminate_group()` 返回它达到的结�
 
 - **红测：** 见“问题”，在 `ce47e73ac`（`81c950dc5` 加红测）上运行。
 - **修复后应满足（结果见 PK10 报告与审查记录）：**
-  - `RunCheckRecord` 十九项通过，各连续运行 20 次。
+  - `RunCheckRecord` 二十六项通过，各连续运行 20 次。
   - `test_tools_pk9.py`、`test_tools.py` 整模块通过。
   - 驱动在同一场景下退出码为 124（超时）或 130（信号），写出 `execution.json`，且 `stderr.log` 含 note。
 - **变异（在临时副本中运行，之后用 `git checkout` 恢复）：** 每个变异都应使所列测试按名失败。
@@ -110,6 +136,10 @@ CR-069 之后，`tools/common.py` 的 `terminate_group()` 返回它达到的结�
   - 修复 2：证据不完整时返回 0：`test_pk10_fix2_r202_a_publication_that_keeps_failing_is_said_aloud`、`test_pk10_fix2_d3_a_hash_or_record_that_fails_is_said_aloud_with_the_outcome`。
   - 修复 2：消息直接用 `str(exc)`：`test_pk10_fix2_r203_an_exception_without_a_readable_message_keeps_the_outcome`。
   - 修复 2（复审的变异，PK10-R-205）：去掉第 7 条的“已启动”判断（E）：`test_pk10_fix2_r205_an_unproved_group_before_the_spawn_notice_escapes`；只对 130 发布快照（G）、只看第一条 note（H）：`test_pk10_fix2_r204_r205_late_writes_through_an_inherited_descriptor_change_no_outcome`；去掉 flush 与 fsync（I）：`test_pk10_fix2_r205_a_snapshot_is_synced_before_it_is_published`。
+  - 修复 3：note 读不出时当作已证明、第二次读取决定状态：`test_pk10_fix3_r300_a_survivor_changes_no_record_when_the_notes_are_hard_to_read`；从转换后的文字推断状态：`test_pk10_fix3_r300_what_the_notes_say_is_decided_before_they_become_text`。
+  - 修复 3：类型名不加保护：`test_pk10_fix3_r301_a_type_name_that_cannot_be_read_costs_no_outcome`。
+  - 修复 3：去掉 `poll`、去掉时限：`test_pk10_fix3_r302_a_full_stderr_pipe_holds_no_outcome_back`；用 `print` 代替 `os.write`：`test_pk10_fix3_r303_a_broken_stderr_changes_no_exit_status`；其他消息仍用 `print`：`test_pk10_fix3_a3_another_message_after_an_unproved_group_holds_no_outcome_back`。
+  - 修复 3：去掉删除的重试、恢复旧的首行：`test_pk10_fix3_r304_a_removal_that_fails_is_retried_and_what_stays_is_named`。
 - **本分支：** 保留 DRAFT 和原锁，bundle 只报告 `tools/run_check.py` 的基线摘要不符。
 - **重锁实验：** 只在临时副本里模拟批准，依次运行 `python3 tools/gen_spec_views.py`、`python3 tools/baseline.py relock --cr docs/cr/CR-070-run-check-unproved-group-record.md`、`python3 tools/baseline.py verify`，再跑完整 bundle，随后按确切路径删除副本。该实验和开发自测都不构成批准或验收。
 - **审查与批准：** 本 CR 改动检查进程的记录路径，属于进程生命周期变更。由两名互补的非 Claude 审查者独立审查，之后由 lead 在审查记录提交中批准并重锁（第 49 版；若 CR-068 先合入则为第 50 版）。
@@ -120,5 +150,6 @@ CR-069 之后，`tools/common.py` 的 `terminate_group()` 返回它达到的结�
 - 启动之后的 `OSError` 路径把 `stdout.log` 清空、用 `str(exc)` 覆盖 `stderr.log`（组未被证明为空时除外，见第 3 条）；信号与 `OSError` 记录的 `duration_seconds` 记 0。两者都是既有行为，本 CR 不改。
 - **快照的限制（第 6 条）。** 组未被证明为空时，记录引用的日志是写记录时取的快照：快照之后存活成员的输出不在其中，它写进旧的、已解除链接的 inode，成员结束后随之释放。快照以读取那一刻看到的大小为界，那一刻正在进行的写入可能只有一部分在其中。这样的记录本来就不是 PASS；结束这类成员属于 COMMON-TERMGROUP-NORMAL/-CGROUP，不在本 CR 内。
 - **保证的边界（D4，PK10-R-200）。** 快照只防存活成员经它**继承的描述符**写入。同一用户的进程按文件名打开日志就能改写它，和它能改写 `execution.json` 一样；同一用户的工具都防不住这一点。摘要之后的改写由 `verify_ref` 查出；发布与摘要之间的改写查不出（把日志换成 FIFO 还会让摘要一直等待）。两种情况下记录都不是 PASS。
-- **不带 `GroupNotProved` note 的其他在途异常（第 7 条之外）。** 照旧逃出 `main()`，没有记录，与本 CR 之前相同。
+- **拒绝附加 note 的异常（修复 3 自查）。** 在途异常的 `__notes__` 从一开始就读不出（读取时抛出异常）时，`execute()` 里的 `add_note` 自己失败，逃出 `execute()` 的是另一个不带 note 的异常，它的 `__context__` 是 `GroupNotProved`。第 9 条看不到标记，按没有出现 `GroupNotProved` 处理。今天没有调用方会抛出这样的异常；记录仍是 127，不是 PASS。
+- **note 可读且不带 `GroupNotProved` 的其他在途异常（第 7、9 条之外）。** 照旧逃出 `main()`，没有记录，与本 CR 之前相同。
 - **PK10-R-102（待办）。** 第 1 条把已启动且耗时不少于超时值的直接 `GroupNotProved` 判为超时，依赖“直接抛出的只有超时清理”这一前提。
