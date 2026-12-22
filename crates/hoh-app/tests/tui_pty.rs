@@ -4278,6 +4278,104 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
     outcome
 }
 
+/// Column slices of an ASCII fact. The status page wraps a fact on cell width, and a task id is ASCII.
+fn task_fact_parts(fact: &str, cols: usize) -> Option<Vec<&str>> {
+    if cols == 0 || !fact.is_ascii() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for chunk in fact.as_bytes().chunks(cols) {
+        parts.push(std::str::from_utf8(chunk).ok()?);
+    }
+    Some(parts)
+}
+
+/// T06S4201-R-104: the fact's wrapped rows sit next to each other on one raw frame.
+/// Deduplicated text drops a line that was already seen, so a seen line between the task's
+/// rows is absent from that text and a concatenation of the remaining rows still matches.
+fn task_fact_adjacent(screen: &str, fact: &str, cols: usize) -> bool {
+    let Some(parts) = task_fact_parts(fact, cols) else {
+        return false;
+    };
+    if parts.is_empty() {
+        return false;
+    }
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    lines
+        .windows(parts.len())
+        .any(|window| window.iter().zip(&parts).all(|(row, part)| *row == *part))
+}
+
+/// The status reader's deduplicated text, plus every raw frame it accepted.
+/// Same open, scroll and close as [`pty::read_status_page_checked`].
+fn status_page_with_frames(
+    hold: &S4Hold<'_>,
+    pty: &mut Pty,
+    rows: u16,
+    cols: u16,
+) -> R<(String, Vec<String>)> {
+    let check = || hold.check();
+    let wait = Duration::from_secs(15);
+    pty.send(&[0x10])?;
+    pty::screen_until_checked(pty, rows, cols, wait, &check, |screen| {
+        screen.contains("命令面板")
+    })?;
+    for label in ["> 团队", "> 聚焦", "> 分屏", "> 状态"] {
+        pty.send(b"\x1b[B")?;
+        pty::screen_until_checked(pty, rows, cols, wait, &check, |screen| {
+            screen.contains("命令面板") && screen.contains(label)
+        })?;
+    }
+    pty.send(b"\r")?;
+    let mut screen = pty::screen_until_checked(pty, rows, cols, wait, &check, |screen| {
+        screen.contains("mode ")
+    })?;
+    let mut frames = vec![screen.clone()];
+    let mut seen: Vec<String> = Vec::new();
+    let mut add = |text: &str| {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !seen.iter().any(|existing| existing == trimmed) {
+                seen.push(trimmed.to_owned());
+            }
+        }
+    };
+    add(&screen);
+    let mut reached_end = false;
+    for _ in 1..=pty::STATUS_PAGE_MAX_ROWS {
+        let (next, changed) = pty::scroll_step_checked(
+            pty,
+            rows,
+            cols,
+            b"\x1b[B",
+            &screen,
+            Duration::from_secs(5),
+            &check,
+        )?;
+        screen = next;
+        frames.push(screen.clone());
+        add(&screen);
+        if !changed {
+            reached_end = true;
+            break;
+        }
+    }
+    if !reached_end {
+        return Err(format!(
+            "status page {rows}x{cols}: {} Down presses without reaching the end of the page",
+            pty::STATUS_PAGE_MAX_ROWS
+        )
+        .into());
+    }
+    let last_status = screen;
+    pty.send(b"\x1b")?;
+    pty::screen_until_checked(pty, rows, cols, wait, &check, |screen| {
+        screen != last_status
+    })?;
+    check()?;
+    Ok((seen.join("\n"), frames))
+}
+
 /// M4A-1504 / AC-011-04. Real-producer proof of all four progress fact groups (`requirements`,
 /// `blocked`, `open`, `reopened`) in both the 40×8 scrollable status page and the 1×1 ASCII
 /// diagnosis, together with small-screen draft/input preservation, 120×32 restoration, removed
@@ -4495,7 +4593,7 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
         assert!(!compact.contains("host 已连接"), "{compact}");
         pty.send(b"a")?;
         hold.screen_until(&pty, 8, 40, WAIT, |screen| screen.contains('a'))?;
-        let status_text = hold.status_page(&mut pty, 8, 40)?;
+        let (status_text, frames) = status_page_with_frames(&hold, &mut pty, 8, 40)?;
         assert!(status_text.contains("mode BUILD"), "{status_text}");
         assert!(
             status_text.contains(&format!("phase {expected_phase}")),
@@ -4510,6 +4608,13 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
         assert_eq!(
             task_rows, task_fact,
             "40x8 status page must show the complete task:\n{status_text}"
+        );
+        assert!(
+            task_fact.is_ascii()
+                && frames
+                    .iter()
+                    .any(|frame| task_fact_adjacent(frame, &task_fact, 40)),
+            "40x8 task rows must be adjacent on one raw frame:\n{status_text}"
         );
         assert!(
             status_text.contains("requirements 1/2 accepted"),
