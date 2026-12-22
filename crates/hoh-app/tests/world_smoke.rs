@@ -264,6 +264,119 @@ fn scroll_answer(case: &str, step: R<(String, bool)>, want: &[u8], changed: bool
     }
 }
 
+/// LOW21-R-304: a key handler blocked on a pipe has not returned to its terminal wait.
+/// Its resize handler would happily draw the premature fence.
+#[test]
+fn low21_r_304_polling_another_fd_does_not_finish_the_key() -> R {
+    let world = World::new()?;
+    let timeout = Duration::from_millis(500);
+    let case = scroll_case(
+        &world,
+        &[
+            "on_winch(draw)",
+            "read_key()",
+            "r, w = os.pipe()",
+            "other = select.poll()",
+            "other.register(r, select.POLLIN)",
+            "os.write(1, b'handling')",
+            "other.poll()",
+        ],
+        timeout,
+    )?;
+    assert!(pty::find(&case.output, b"handling", 0).is_some());
+    assert!(matches!(scroll_error("pipe poll", case.step)?,
+            pty::ScrollStepError::NotWaiting { key, timeout: limit }
+                if key == DOWN && limit == timeout));
+    assert!(case.fences.is_empty(), "fenced a pipe wait");
+    Ok(())
+}
+
+/// LOW21-R-305: move a known complete frame across the observation deadline by
+/// holding the check before the first look, or only the check after that look.
+#[test]
+fn low21_r_305_the_first_look_dates_the_frame() -> R {
+    let world = World::new()?;
+    let timeout = Duration::from_millis(500);
+    let script = scroll_script(&["on_winch(draw)", "read_key()", "state = b'next'", "idle()"]);
+    for slow in [3, 2] {
+        let case = scroll_case_with(&world, &script, timeout, None, &|pty| {
+            let len = pty.len_probe();
+            let complete = pty.output().len() + b"\x1b[H\x1b[2Jnext\x1b[?25h".len();
+            let calls = std::cell::Cell::new(0);
+            Box::new(move || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    let end = Instant::now() + Duration::from_secs(5);
+                    while len.load(std::sync::atomic::Ordering::SeqCst) < complete {
+                        if Instant::now() >= end {
+                            return Err("no complete fence frame".into());
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                if calls.get() == slow {
+                    std::thread::sleep(timeout);
+                }
+                Ok(())
+            })
+        })?;
+        assert!(case.took >= timeout);
+        if slow == 3 {
+            scroll_answer("slow final check", case.step, b"next", true)?;
+        } else {
+            assert!(matches!(
+                scroll_error("late first observation", case.step)?,
+                pty::ScrollStepError::NoFrame { key, timeout: limit, screen }
+                    if key == DOWN && limit == timeout && screen == "next"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// FLAKE-89: after reading exactly one PageUp, the program answers the fence with
+/// complete frames in a fixed order, even if the PTY reader gets them in one read.
+/// Only the middle frame has the next page. At the top only the event hint moves.
+#[test]
+fn flake_89_page_up_waits_for_the_body_after_the_event_count() -> R {
+    let world = World::new()?;
+    for turn in [true, false] {
+        let mut pty = pty::Pty::new(10, 60)?;
+        let script = scroll_script(&[
+            r"def page(body, count):",
+            r"    return frame((body + '\r\n>\r\n已载入事件 ' + count + ' · #355').encode())",
+            "frames = page('current', '355')",
+            if turn {
+                "frames += page('older', '355') + page('later', '355')"
+            } else {
+                "frames += page('current', '356')"
+            },
+            "os.write(1, page('current', '285'))",
+            "queued()",
+            r"assert os.read(0, 4) == b'\x1b[5~'",
+            "on_winch(lambda: os.write(1, frames))",
+            "idle()",
+        ]);
+        let _child =
+            world.spawn_pty(&pty, OsStr::new("/usr/bin/python3"), &["-c", &script], true)?;
+        let prev = pty::screen_until(&pty, 10, 60, WAIT, |s| s.ends_with("285 · #355"))?;
+        let fences = pty::watch_fences();
+        let (screen, moved) =
+            pty::workspace_page_up(&mut pty, 10, 60, &prev, Duration::from_secs(1), |s| {
+                s.lines().take(1).map(str::to_owned).collect()
+            })?;
+        assert_eq!(fences.asked().len(), 1);
+        assert_eq!(moved, turn, "{screen}");
+        assert_eq!(
+            screen.lines().next(),
+            Some(if turn { "older" } else { "current" }),
+            "{screen}"
+        );
+        assert!(!screen.contains("285"), "{screen}");
+    }
+    Ok(())
+}
+
 /// T06S4-F8-L1, LOW21-R-105. `pty::scroll_step_checked` answers only from a complete frame drawn after the key was
 /// read, and each way it gives no answer is told apart: a program that never reads the key ends the step with
 /// `NotRead` (the key still queued, no fence asked: LOW21-R-500); one that reads it, waits for input again and draws
