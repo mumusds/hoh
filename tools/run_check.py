@@ -7,7 +7,7 @@ A command given after `--` is accepted only if it equals the planned argv, so
 evidence cannot silently claim a different mode or command than was reviewed.
 """
 from __future__ import annotations
-import argparse,json,os,sys,time,uuid
+import argparse,json,os,sys,tempfile,time,uuid
 from pathlib import Path
 from jsonschema import Draft202012Validator
 from common import ROOT,GroupNotProved,Terminated,atomic_json,execute,install_interrupt_handlers,load_json,ref_for,restore_handlers,running_as_root,safe_path,utcnow
@@ -28,13 +28,42 @@ def exc_notes(exc:BaseException)->list[str]:
     """The notes execute attached to its exception: an unproved group, signals recorded during the cleanup (CR-069)."""
     return [str(n) for n in getattr(exc,'__notes__',())]
 
+UNPROVED='GroupNotProved:'
+
+def note_bytes(tail:bytes,notes:list[str])->bytes:
+    """`notes` on lines of their own after content whose last byte is `tail` (b'' when there is none)."""
+    return (b'\n' if tail not in (b'',b'\n') else b'')+''.join(n+'\n' for n in notes).encode('utf-8','backslashreplace')
+
 def append_notes(path:Path,notes:list[str])->None:
     """CR-070: what execute's exception says about the cleanup goes into the check's stderr.log, which the record
     references, on lines of its own after whatever was written there."""
     with path.open('a+b') as f:
         f.seek(0,os.SEEK_END);size=f.tell();tail=b''
         if size:f.seek(size-1);tail=f.read(1)
-        f.write((b'\n' if tail not in (b'',b'\n') else b'')+''.join(n+'\n' for n in notes).encode('utf-8','backslashreplace'))
+        f.write(note_bytes(tail,notes))
+
+def publish_snapshot(path:Path,notes:list[str])->None:
+    """CR-070 (PK10-R-100): after an unproved group a surviving member may still write `path` through the descriptor it
+    inherited (opened 'wb': its own offset, so it can write over anything appended), so the record never references
+    that file. What `path` holds now, read once up to the size it has at this moment (never waiting for a writer's
+    EOF), then `notes`, go into a new file in the same directory, flushed and fsynced, which os.replace puts at `path`:
+    the member keeps writing to the old, now unlinked inode, and the file the record references cannot change."""
+    fd,tmp=tempfile.mkstemp(prefix='.'+path.name+'.',dir=path.parent)
+    try:
+        with os.fdopen(fd,'wb') as dst:
+            tail=b''
+            try:src=path.open('rb')
+            except FileNotFoundError:src=None
+            if src is not None:
+                with src:
+                    left=os.fstat(src.fileno()).st_size
+                    while left>0 and (chunk:=src.read(min(left,1<<20))):
+                        dst.write(chunk);left-=len(chunk);tail=chunk[-1:]
+            if notes:dst.write(note_bytes(tail,notes))
+            dst.flush();os.fsync(dst.fileno())
+        os.replace(tmp,path)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
 
 def boot_id()->str:
     try:return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
@@ -86,7 +115,17 @@ def run(argv=None):
         # that failed after the spawn, recorded as an OSError there is (127, started).
         duration=time.monotonic()-begun;timed=command_started and duration>=timeout;rc=124 if timed else 127
         notes=[f'GroupNotProved: {exc}',*exc_notes(exc)]
-    if notes:append_notes(out/'stderr.log',notes)
+    except Exception as exc:
+        # CR-070 (PK10-R-101): any other exception after the spawn whose cleanup could not prove the group empty is an
+        # execution that failed after the spawn (127, started), its type and message first. One without such a note
+        # leaves run_check as before.
+        if not (command_started and any(n.startswith(UNPROVED) for n in exc_notes(exc))):raise
+        duration=time.monotonic()-begun;rc,timed=127,False
+        notes=[f'{type(exc).__name__}: {exc}',*exc_notes(exc)]
+    if any(n.startswith(UNPROVED) for n in notes):
+        # CR-070 (PK10-R-100): the group was not proved empty, so both logs are published as snapshots before any hash.
+        for name in ('stdout.log','stderr.log'):publish_snapshot(out/name,notes if name=='stderr.log' else [])
+    elif notes:append_notes(out/'stderr.log',notes)
     for name in ('stdout.log','stderr.log'):
         if not (out/name).exists():(out/name).write_bytes(b'')
     finished=utcnow();unchanged=True
