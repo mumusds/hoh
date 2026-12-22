@@ -511,15 +511,24 @@ class Blocks(setup.Chain):
         applied = sorted(e['payload']['decision_id'] for e in decisions if e['seq'] < handoff['seq'])
         emitted = {m['attempt_id'] + '/' + m['message_id'] for _, m in sent}
         check(Reason.HANDOFF_DECISIONS, set(applied) <= emitted, 'unknown applied decision')
-        # C1 has already been accepted. No current FROZEN or VERIFYING candidate,
-        # open issue, unacked message or queued input remains at this checkpoint.
+        # ADR-024 decision 1 includes runtime notices for the whole run. A supervision
+        # dispatch can straddle the CTO checkpoint even though C1 is already accepted.
+        checkpoint = handoff['seq']
+        allocated = {e['payload']['attempt_id'] for e in self.matching('supervisor.allocated', run)
+                     if e['seq'] < checkpoint}
+        resolved = self.matching('runner.received', run) + self.matching('supervisor.withdrawn', run)
+        pending = allocated - {e['payload']['attempt_id'] for e in resolved if e['seq'] < checkpoint}
+        resolved_later = {e['payload']['attempt_id'] for e in resolved if e['seq'] > checkpoint}
+        check(Reason.HANDOFF_PAYLOAD, pending <= resolved_later, 'pending dispatch never received or withdrawn')
+        unacked = sorted(attempt + '/dispatch' for attempt in pending)
         expected = {
             'run_id': run, 'role': 'cto', 'role_epoch': epoch + 1,
             'message_id': f'{run}/session-start/cto/{epoch + 1}',
             'from': dict(agent='claude', model=before, role_epoch=epoch, session_id=f'{run}/session/cto/{epoch}'),
             'to': dict(agent='claude', model=after, role_epoch=epoch + 1),
             'candidate_id': None, 'spec_revision': self.spec['spec_revision'],
-            'state': dict(applied_decision_ids=applied, open_issue_ids=[], queued_input_ids=[], unacked_message_ids=[]),
+            'state': dict(applied_decision_ids=applied, open_issue_ids=[], queued_input_ids=[],
+                          unacked_message_ids=unacked),
         }
         check(Reason.HANDOFF_PAYLOAD, pretty(data) == pretty(expected), 'handoff differs from checkpoint inputs')
         self._record('handoff', handoff, pretty(expected), role_epoch=epoch + 1)
