@@ -7,7 +7,7 @@ A command given after `--` is accepted only if it equals the planned argv, so
 evidence cannot silently claim a different mode or command than was reviewed.
 """
 from __future__ import annotations
-import argparse,json,os,sys,tempfile,time,uuid
+import argparse,contextlib,errno,json,os,stat,sys,tempfile,time,uuid
 from pathlib import Path
 from jsonschema import Draft202012Validator
 from common import ROOT,GroupNotProved,Terminated,atomic_json,execute,install_interrupt_handlers,load_json,ref_for,restore_handlers,running_as_root,safe_path,utcnow
@@ -24,11 +24,25 @@ def load_plan(root:Path,candidate:dict)->dict:
     if errors:raise ValueError('invalid check plan: '+errors[0].message)
     return plan
 
+UNPROVED='GroupNotProved:'
+
+def text_of(value)->str:
+    """str(value) as a plain str, or a fixed text when that raises (an int over CPython's digit limit does): the text of an
+    exception must never cost the outcome it belongs to (DC-PK10-RECORD D1)."""
+    try:return ''.join(('',str(value)))
+    except BaseException:return 'message unavailable'
+
+def exc_text(exc:BaseException)->str:
+    return f'{type(exc).__name__}: {text_of(exc)}'
+
 def exc_notes(exc:BaseException)->list[str]:
     """The notes execute attached to its exception: an unproved group, signals recorded during the cleanup (CR-069)."""
-    return [str(n) for n in getattr(exc,'__notes__',())]
+    try:notes=list(getattr(exc,'__notes__',()))
+    except Exception:return ['notes unavailable']
+    return [text_of(n) for n in notes]
 
-UNPROVED='GroupNotProved:'
+def names_unproved(notes:list[str])->bool:
+    return any(n.startswith(UNPROVED) for n in notes)
 
 def note_bytes(tail:bytes,notes:list[str])->bytes:
     """`notes` on lines of their own after content whose last byte is `tail` (b'' when there is none)."""
@@ -42,28 +56,71 @@ def append_notes(path:Path,notes:list[str])->None:
         if size:f.seek(size-1);tail=f.read(1)
         f.write(note_bytes(tail,notes))
 
-def publish_snapshot(path:Path,notes:list[str])->None:
-    """CR-070 (PK10-R-100): after an unproved group a surviving member may still write `path` through the descriptor it
-    inherited (opened 'wb': its own offset, so it can write over anything appended), so the record never references
-    that file. What `path` holds now, read once up to the size it has at this moment (never waiting for a writer's
-    EOF), then `notes`, go into a new file in the same directory, flushed and fsynced, which os.replace puts at `path`:
-    the member keeps writing to the old, now unlinked inode, and the file the record references cannot change."""
+def log_chunks(path:Path):
+    """What the regular file at `path` holds now, up to the size it has at this moment (never waiting for a writer's EOF);
+    nothing when `path` is missing. OSError for anything else: a symbolic link is not followed and a FIFO without a writer
+    does not block the open (DC-PK10-RECORD D2)."""
+    try:fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    except FileNotFoundError:return
+    try:
+        seen=os.fstat(fd)
+        if not stat.S_ISREG(seen.st_mode):raise OSError(errno.EINVAL,'not a regular file')
+        left=seen.st_size
+        while left>0 and (chunk:=os.read(fd,min(left,1<<20))):
+            left-=len(chunk);yield chunk
+    finally:os.close(fd)
+
+def write_snapshot(path:Path,notes:list[str],problems:list[str],copy:bool)->None:
+    """One attempt of publish_log: a new file in the same directory with the log's content (`copy`), `notes` and
+    `problems`, flushed and fsynced, which os.replace puts at `path`. Content that cannot be read is omitted as a whole and
+    named in `problems`. Any other failure is raised, without a temporary file left."""
     fd,tmp=tempfile.mkstemp(prefix='.'+path.name+'.',dir=path.parent)
     try:
         with os.fdopen(fd,'wb') as dst:
             tail=b''
-            try:src=path.open('rb')
-            except FileNotFoundError:src=None
-            if src is not None:
-                with src:
-                    left=os.fstat(src.fileno()).st_size
-                    while left>0 and (chunk:=src.read(min(left,1<<20))):
-                        dst.write(chunk);left-=len(chunk);tail=chunk[-1:]
-            if notes:dst.write(note_bytes(tail,notes))
+            with contextlib.closing(log_chunks(path)) as chunks:
+                while copy:
+                    try:chunk=next(chunks,None)
+                    except OSError as exc:
+                        dst.seek(0);dst.truncate();tail=b'';problems.append(f'{path.name}: content omitted: {exc_text(exc)}');break
+                    if chunk is None:break
+                    dst.write(chunk);tail=chunk[-1:]
+            if notes or problems:dst.write(note_bytes(tail,[*notes,*problems]))
             dst.flush();os.fsync(dst.fileno())
         os.replace(tmp,path)
-    finally:
-        if os.path.exists(tmp):os.unlink(tmp)
+    except BaseException as exc:
+        try:os.unlink(tmp)
+        except FileNotFoundError:pass
+        except OSError as left:exc.add_note(f'{tmp} not removed: {exc_text(left)}')
+        raise
+
+def publish_log(path:Path,notes:list[str])->tuple[bool,list[str]]:
+    """CR-070 (DC-PK10-RECORD D2, D4): after an unproved group a surviving member may still write `path` through the
+    descriptor it inherited (opened 'wb': its own offset, so it can write over anything appended), so the record never
+    references that file but a snapshot of it: a new file with its content and `notes`. A failed attempt is repeated once
+    with the diagnostics alone. Never raises an Exception: returns whether the snapshot is at `path` (if not, the old file
+    may still be, and no record may reference it) and what went wrong, which the snapshot itself says too.
+    The limit (D4): this protects against writes through INHERITED descriptors only. A process of the same user that opens
+    the log by name can change it, exactly as it can change execution.json; no tool of the same user prevents that. A
+    change after the record's hash is caught by verify_ref, a change between publication and hash is not. The record is
+    never a PASS either way."""
+    problems=[]
+    for copy in (True,False):
+        try:write_snapshot(path,notes,problems,copy);return True,problems
+        except Exception as exc:
+            what='snapshot failed, content omitted' if copy else 'the diagnostics alone could not be published either'
+            problems.append('; '.join([f'{path.name}: {what}: {exc_text(exc)}',*exc_notes(exc)]))
+    return False,problems
+
+def evidence_incomplete(check_id:str,outcome:dict,notes:list[str],error:str,execution:Path)->None:
+    """DC-PK10-RECORD D3: the evidence of an unproved group cannot be completed, so run_check's own stderr gets the outcome,
+    every diagnostic and the error in one block, and no record stays (atomic_json can fail after its os.replace)."""
+    try:execution.unlink(missing_ok=True)
+    except OSError as exc:notes=[*notes,f'{execution.name} not removed: {exc_text(exc)}']
+    lines=['EVIDENCE INCOMPLETE: this execution has no execution.json',f'check_id: {check_id}',
+           *(f'{k}: {json.dumps(v)}' for k,v in outcome.items()),*(f'diagnostic: {n}' for n in notes),f'error: {error}']
+    try:print('\n'.join(lines),file=sys.stderr,flush=True)
+    except (OSError,ValueError):pass  # no channel is left but the exit code, which still says the outcome
 
 def boot_id()->str:
     try:return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
@@ -104,48 +161,67 @@ def run(argv=None):
     def spawned():
         nonlocal command_started
         command_started=True
-    begun=time.monotonic()
+    begun=time.monotonic();failure=None
+    # Each handler only holds the outcome and its diagnostics: no I/O, no conversion that can raise (DC-PK10-RECORD D1).
     try:rc,timed,duration=execute(entry['argv'],cwd,out/'stdout.log',out/'stderr.log',timeout,env=env,grace=CHILD_GRACE,on_spawn=spawned)
-    except OSError as exc:
-        (out/'stdout.log').write_bytes(b'');(out/'stderr.log').write_text(str(exc));rc,timed,duration=127,False,0;notes=exc_notes(exc)
+    except OSError as exc:rc,timed,duration=127,False,0;failure=exc;notes=exc_notes(exc)
     except (KeyboardInterrupt,Terminated) as exc:rc,timed,duration=130 if command_started else 127,False,0;interrupted=True;notes=exc_notes(exc)
     except GroupNotProved as exc:
         # CR-070: the cleanup could not prove the command's group empty; still a record, never a PASS. execute raises
         # one itself only from its timeout cleanup, at or after the deadline: 124, timed out. Any other is an execution
         # that failed after the spawn, recorded as an OSError there is (127, started).
         duration=time.monotonic()-begun;timed=command_started and duration>=timeout;rc=124 if timed else 127
-        notes=[f'GroupNotProved: {exc}',*exc_notes(exc)]
+        notes=[f'{UNPROVED} {text_of(exc)}',*exc_notes(exc)]
     except Exception as exc:
         # CR-070 (PK10-R-101): any other exception after the spawn whose cleanup could not prove the group empty is an
         # execution that failed after the spawn (127, started), its type and message first. One without such a note
         # leaves run_check as before.
-        if not (command_started and any(n.startswith(UNPROVED) for n in exc_notes(exc))):raise
+        if not (command_started and names_unproved(exc_notes(exc))):raise
         duration=time.monotonic()-begun;rc,timed=127,False
-        notes=[f'{type(exc).__name__}: {exc}',*exc_notes(exc)]
-    if any(n.startswith(UNPROVED) for n in notes):
-        # CR-070 (PK10-R-100): the group was not proved empty, so both logs are published as snapshots before any hash.
-        for name in ('stdout.log','stderr.log'):publish_snapshot(out/name,notes if name=='stderr.log' else [])
-    elif notes:append_notes(out/'stderr.log',notes)
-    for name in ('stdout.log','stderr.log'):
-        if not (out/name).exists():(out/name).write_bytes(b'')
-    finished=utcnow();unchanged=True
-    try:verify(ROOT,candidate)
-    except Exception as exc:unchanged=False;print('Candidate changed: '+str(exc),file=sys.stderr)
-    artifacts=[];missing=[]
-    for name in entry.get('artifacts',[]):
-        f=artifact_dir/name
-        if f.is_file() and not f.is_symlink():artifacts.append({'name':name}|ref_for(f))
-        else:missing.append(name)
-    record={'schema_version':'1.1','record_type':'command_execution','record_id':record_id,'producer_attempt_id':record_id,
-            'check_id':a.check_id,'candidate_id':candidate['candidate_id'],'spec_sha256':candidate['spec_sha256'],'candidate_manifest':ref_for(candidate_file),
-            'source_unchanged':unchanged,'environment_sha256':candidate['environment_sha256'],'test_plan_sha256':candidate['test_plan_sha256'],
-            'mode':entry['mode'],'command':entry['argv'],'cwd':str(cwd.relative_to(ROOT.resolve())) or '.','started_at':started,'finished_at':finished,
-            'duration_seconds':duration,'started':command_started,'exit_code':rc,'timed_out':timed,'stdout':ref_for(out/'stdout.log'),'stderr':ref_for(out/'stderr.log'),
-            'artifacts':artifacts,'missing_artifacts':missing,'runner':{'tool':'tools/run_check.py','euid':os.geteuid() if hasattr(os,'geteuid') else -1,'boot_id':boot_id()}}
-    atomic_json(out/'execution.json',record);print(json.dumps(ref_for(out/'execution.json'),ensure_ascii=False))
+        notes=[exc_text(exc),*exc_notes(exc)]
+    unproved=names_unproved(notes);code=130 if interrupted else rc if 1<=rc<=125 else 1
+    def complete():
+        """Verify the candidate again, collect the artifacts and write execution.json."""
+        finished=utcnow();unchanged=True
+        try:verify(ROOT,candidate)
+        except Exception as exc:unchanged=False;print('Candidate changed: '+str(exc),file=sys.stderr)
+        artifacts=[];missing=[]
+        for name in entry.get('artifacts',[]):
+            f=artifact_dir/name
+            if f.is_file() and not f.is_symlink():artifacts.append({'name':name}|ref_for(f))
+            else:missing.append(name)
+        record={'schema_version':'1.1','record_type':'command_execution','record_id':record_id,'producer_attempt_id':record_id,
+                'check_id':a.check_id,'candidate_id':candidate['candidate_id'],'spec_sha256':candidate['spec_sha256'],'candidate_manifest':ref_for(candidate_file),
+                'source_unchanged':unchanged,'environment_sha256':candidate['environment_sha256'],'test_plan_sha256':candidate['test_plan_sha256'],
+                'mode':entry['mode'],'command':entry['argv'],'cwd':str(cwd.relative_to(ROOT.resolve())) or '.','started_at':started,'finished_at':finished,
+                'duration_seconds':duration,'started':command_started,'exit_code':rc,'timed_out':timed,'stdout':ref_for(out/'stdout.log'),'stderr':ref_for(out/'stderr.log'),
+                'artifacts':artifacts,'missing_artifacts':missing,'runner':{'tool':'tools/run_check.py','euid':os.geteuid() if hasattr(os,'geteuid') else -1,'boot_id':boot_id()}}
+        atomic_json(out/'execution.json',record)
+        return ref_for(out/'execution.json'),unchanged,missing
+    if unproved:
+        # CR-070 (PK10-R-100, DC-PK10-RECORD): the group was not proved empty, so both logs are published as snapshots
+        # before any hash; stdout.log first, so that stderr.log says what went wrong with it.
+        if failure is not None:notes.insert(0,exc_text(failure))
+        error=None
+        for name in ('stdout.log','stderr.log'):
+            published,problems=publish_log(out/name,notes if name=='stderr.log' else [])
+            notes+=problems
+            if not published:error=problems[-1]
+        if error is None:
+            try:ref,unchanged,missing=complete()
+            except Exception as exc:error=exc_text(exc)
+        if error is not None:
+            evidence_incomplete(a.check_id,{'exit_code':rc,'timed_out':timed,'started':command_started,'duration_seconds':duration},
+                                notes,error,out/'execution.json')
+            return code
+    else:
+        if failure is not None:(out/'stdout.log').write_bytes(b'');(out/'stderr.log').write_text(str(failure))
+        if notes:append_notes(out/'stderr.log',notes)
+        for name in ('stdout.log','stderr.log'):
+            if not (out/name).exists():(out/name).write_bytes(b'')
+        ref,unchanged,missing=complete()
+    print(json.dumps(ref,ensure_ascii=False))
     if missing:print('Declared artifacts missing: '+', '.join(missing),file=sys.stderr)
     if running_as_root():print('WARNING: check ran as root; release evidence should come from the non-root development user.',file=sys.stderr)
-    if interrupted:return 130
-    if rc==0 and unchanged and not missing:return 0
-    return rc if 1<=rc<=125 else 1
+    return 0 if rc==0 and not interrupted and unchanged and not missing else code
 if __name__=='__main__':sys.exit(main())
