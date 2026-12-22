@@ -1,13 +1,16 @@
 """M4 pre-QA package PK9: tools/common.py terminate_group (COMMON-TERMGROUP, CR-069) and tools/agent_task.py's parent
 session variables (LOW16-S1B-3). Synthetic processes only; every process a test starts is ended by its recorded pid and
 start time, never by name."""
-import _thread,contextlib,errno,json,os,platform,signal,subprocess,sys,tempfile,threading,time,unittest
+import _thread,contextlib,errno,io,json,os,platform,signal,subprocess,sys,tempfile,threading,time,unittest
 from pathlib import Path
 from unittest.mock import patch
 import helpers  # noqa: F401  (puts tools/ on sys.path)
+from helpers import ROOT,init_repository
+from jsonschema import Draft202012Validator
 import common
 from common import GroupNotProved,Terminated,execute,install_interrupt_handlers,restore_handlers,terminate_group
 import agent_task
+import run_check
 
 def stat_fields(pid):
     """(state, pgid, start time) of `pid` from /proc, or None when it is gone."""
@@ -1145,5 +1148,118 @@ class InterruptedAttempt(unittest.TestCase):
         self.assertEqual((rc,record['status']),(130,'INTERRUPTED'))
         self.assertTrue(record['error'].startswith('Terminated'),record['error'])
         self.assertIn(note,record['error'],'the exception notes are lost from the INTERRUPTED record')
+
+class RunCheckRecord(unittest.TestCase):
+    """COMMON-TERMGROUP-RECORD (CR-070; PK9-R-250, P9F2-Q3; REQ-052 behaviour 5: every execution has a record): a planned
+    check whose cleanup cannot prove its process group empty -- every SIGKILL to its member dropped by
+    deny_member_kill, never a real unkillable process -- still gets its execution.json, which is never a PASS, and the
+    check's stderr.log names the unproved group."""
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(prefix='pk10-record-');self.addCleanup(self.tmp.cleanup)
+        base=Path(self.tmp.name);self.root=base/'repo';self.side=base/'side';self.root.mkdir();self.side.mkdir()
+        # The member's pid file is outside the candidate's tree, so the check leaves the source unchanged.
+        init_repository(self.root,{'unproved':{'mode':'mock','argv':member_leader_argv(self.side)}})
+        self.pidfile=self.side/'member.pid'
+
+    def wait_member(self,bound=20.0):
+        deadline=time.monotonic()+bound
+        while not self.pidfile.exists() and time.monotonic()<deadline:time.sleep(.01)
+        return self.pidfile.exists()
+
+    def runcheck(self,*extra,when_ready=None,communicate=None,execute=None):
+        """run_check.main for the planned check 'unproved' in this thread (its signal handlers need the main thread), every
+        SIGKILL to a member of the check's group dropped. `when_ready` runs in another thread once the member is there;
+        `communicate` replaces Popen.communicate inside execute; `execute` replaces run_check's execute. Returns (exit
+        code, the exception that escaped main or None, execution.json or None, the evidence directory, the member's
+        identity or None, the group). An exception escaping main is what `python3 tools/run_check.py` ends with: a
+        traceback and exit code 1."""
+        out=self.root/'.hoh-dev/check';leaders=[];real_popen=subprocess.Popen;real_execute=run_check.execute
+        def popen(*args,**kw):
+            p=real_popen(*args,**kw)
+            if kw.get('start_new_session'):leaders.append(p)
+            return p
+        def watched(*args,**kw):
+            with contextlib.ExitStack() as stack:
+                if communicate is not None:stack.enter_context(patch.object(real_popen,'communicate',communicate))
+                stack.enter_context(patch.object(subprocess,'Popen',popen))
+                return real_execute(*args,**kw)
+        def watch():
+            if self.wait_member():when_ready()
+        args=['--check-id','unproved','--candidate-file',str(self.root/'.hoh-dev/candidate.json'),'--out',str(out),*extra]
+        a,b,c=deny_member_kill(lambda:{p.pid for p in leaders})
+        watcher=threading.Thread(target=watch) if when_ready is not None else None;rc=escaped=None;member=None
+        try:
+            with a,b,c,patch.object(common,'GROUP_EMPTY_TIMEOUT',0.5,create=True),patch.object(run_check,'CHILD_GRACE',0.3),\
+                 patch.object(run_check,'execute',execute or watched),patch.object(run_check,'ROOT',self.root),\
+                 patch.object(run_check,'ref_for',lambda p:common.ref_for(p,self.root)),\
+                 contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                if watcher is not None:watcher.start()
+                try:rc=run_check.main(args)
+                except Exception as exc:rc,escaped=1,exc
+        finally:
+            if watcher is not None:watcher.join(30)
+            if self.pidfile.exists():
+                pid=int(self.pidfile.read_text());st=stat_fields(pid)
+                if st is not None and leaders and st[1]==leaders[0].pid:
+                    member=(pid,st[2]);self.addCleanup(end_if_alive,member)
+            for p in leaders:
+                if p.poll() is None:p.kill();p.wait(10)  # an unreaped child of this process: its pid is still ours
+        record=common.load_json(out/'execution.json') if (out/'execution.json').exists() else None
+        return rc,escaped,record,out,member,(leaders[0].pid if leaders else None)
+
+    def assert_valid_record(self,escaped,record):
+        self.assertIsNone(escaped,f'run_check ended by {escaped!r} (as a script: a traceback, exit code 1); execution.json '
+                                  f'written: {record is not None}')
+        self.assertIsNotNone(record,'the execution has no execution.json (REQ-052 behaviour 5)')
+        errors=[e.message for e in Draft202012Validator(common.load_json(ROOT/'contracts/execution.schema.json')).iter_errors(record)]
+        self.assertEqual(errors,[],'execution.json does not validate against contracts/execution.schema.json')
+
+    def assert_noted(self,out,record,note,*named):
+        text=(out/'stderr.log').read_text(encoding='utf-8')
+        self.assertIn(note,text,f"the check's stderr.log does not name the unproved group: {text!r}")
+        for word in named:self.assertIn(word,text,f"the check's stderr.log does not carry the whole note: {text!r}")
+        self.assertEqual(record['stderr'],common.ref_for(out/'stderr.log',self.root),'the record does not reference the noted stderr.log')
+
+    def test_pk10_run_check_records_an_unproved_timeout_cleanup(self):
+        rc,escaped,record,out,member,pgid=self.runcheck('--timeout','3')
+        self.assertTrue(member and alive(member),'premise: the member outlived every SIGKILL')
+        self.assert_valid_record(escaped,record)
+        self.assertEqual((record['started'],record['timed_out'],record['exit_code'],rc),(True,True,124,124),
+                         'a timeout cleanup that did not prove the group is a timed-out execution of a started command')
+        self.assertGreaterEqual(record['duration_seconds'],3,'the duration is not the execution\'s')
+        self.assert_noted(out,record,f'GroupNotProved: process group {pgid}',str(member[0]))
+
+    def test_pk10_run_check_keeps_the_notes_of_an_interrupted_cleanup(self):
+        rc,escaped,record,out,member,pgid=self.runcheck('--timeout','60',when_ready=lambda:os.kill(os.getpid(),signal.SIGTERM))
+        self.assertTrue(member and alive(member),'premise: the member outlived every SIGKILL')
+        self.assert_valid_record(escaped,record)
+        self.assertEqual((record['started'],record['timed_out'],record['exit_code'],rc),(True,False,130,130),
+                         'a signal stays the outcome (CR-069 I3)')
+        self.assert_noted(out,record,f'GroupNotProved: process group {pgid}',str(member[0]))
+
+    def test_pk10_run_check_keeps_the_notes_of_a_failed_execution(self):
+        # An OSError after the spawn (as test_052_04_io_failure_after_spawn_does_not_claim_not_started injects) with a
+        # group the cleanup cannot prove empty: the OSError's text, then its note.
+        def communicate(proc,*args,**kwargs):
+            self.wait_member();raise OSError('pk10: read failed after spawn')
+        rc,escaped,record,out,member,pgid=self.runcheck('--timeout','60',communicate=communicate)
+        self.assertTrue(member and alive(member),'premise: the member outlived every SIGKILL')
+        self.assert_valid_record(escaped,record)
+        self.assertEqual((record['started'],record['timed_out'],record['exit_code']),(True,False,127))
+        self.assertNotEqual(rc,0)
+        self.assertTrue((out/'stderr.log').read_text(encoding='utf-8').startswith('pk10: read failed after spawn'))
+        self.assert_noted(out,record,f'GroupNotProved: process group {pgid}',str(member[0]))
+
+    def test_pk10_run_check_records_an_unproved_group_outside_the_timeout_cleanup(self):
+        # Any other GroupNotProved from execute (none today: only its timeout cleanup raises one, CR-069 section 7):
+        # a started command whose execution failed after the spawn, as an OSError there is recorded (127, started).
+        def unproved(*args,on_spawn,**kwargs):
+            on_spawn();raise GroupNotProved('process group 4242: injected outside the timeout cleanup')
+        rc,escaped,record,out,_,_=self.runcheck('--timeout','60',execute=unproved)
+        self.assert_valid_record(escaped,record)
+        self.assertEqual((record['started'],record['timed_out'],record['exit_code']),(True,False,127))
+        self.assertNotEqual(rc,0)
+        self.assertLess(record['duration_seconds'],60)
+        self.assert_noted(out,record,'GroupNotProved: process group 4242: injected outside the timeout cleanup')
 
 if __name__=='__main__':unittest.main()
