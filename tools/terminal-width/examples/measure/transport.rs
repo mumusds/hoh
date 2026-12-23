@@ -1,7 +1,9 @@
 //! Loopback SSH and a private tmux server. The probe emits bytes in its application PTY and reads DSR there.
 use crate::Result;
 use crate::isolation::{self, Process, Temp};
-use crate::terminal::{self, COLS, Observation, Pane, ROWS, RULER, Replies, Stage};
+use crate::terminal::{
+    self, BARRIER, COLS, LOOK, Observation, Pane, ROWS, RULER, Replies, Screen, Stage, live_differs,
+};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::fs::{Mode, OFlags};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
@@ -19,6 +21,28 @@ use std::time::{Duration, Instant};
 
 pub use hoh_terminal_width::TMUX_CONFIG;
 const DEADLINE: Duration = Duration::from_secs(30);
+/// tmux asks the terminal it is on what it is and, unanswered for five seconds, draws its whole screen once more. That
+/// would hide what its own drawing of an item did, so the first item waits until it is over.
+const UNANSWERED: Duration = Duration::from_secs(6);
+/// What tmux's drawing of its whole screen has, and its drawing of what an application wrote never.
+const REDRAWN: &[u8] = b"\x1b[K";
+
+/// `marker` as a pane must write it for tmux to pass it on to the outer terminal.
+fn passthrough(marker: u16) -> Vec<u8> {
+    format!("\x1bPtmux;\x1b\x1b[{marker}n\x1b\\").into_bytes()
+}
+
+/// The bytes up to a stage's LOOK are tmux's drawing of what the probe wrote, and nothing else.
+fn drawn_only(live: &[u8]) -> Result {
+    if live.windows(REDRAWN.len()).any(|bytes| bytes == REDRAWN) {
+        return Err(format!(
+            "tmux drew its whole screen by itself during a stage; the outer terminal got {:?}",
+            String::from_utf8_lossy(live)
+        )
+        .into());
+    }
+    Ok(())
+}
 
 fn poll(file: &impl std::os::fd::AsFd, timeout: Duration) -> Result<bool> {
     let mut fds = [PollFd::new(file, PollFlags::IN)];
@@ -131,6 +155,35 @@ impl Pty {
         ))
     }
 
+    /// The outer screen at the LOOK marker, and the bytes up to it.
+    fn look(&self, item: &[u32], stop: &Arc<AtomicBool>) -> Result<(Screen, Vec<u8>)> {
+        let marker = format!("\x1b[{LOOK}n").into_bytes();
+        let start = Instant::now();
+        loop {
+            isolation::interrupted(stop)?;
+            {
+                let mut state = self.state.lock().map_err(|_| "outer lock poisoned")?;
+                if let Some(error) = &state.error {
+                    return Err(format!("outer PTY: {error}").into());
+                }
+                if let Some(live) = state.parser.callbacks_mut().live.take() {
+                    let at = state
+                        .wire
+                        .windows(marker.len())
+                        .position(|bytes| bytes == marker)
+                        .ok_or("the live marker is not in the outer bytes")?;
+                    let rest = state.wire.split_off(at + marker.len());
+                    let wire = std::mem::replace(&mut state.wire, rest);
+                    return Ok((terminal::screen(&live, item), wire));
+                }
+            }
+            if start.elapsed() > DEADLINE {
+                return Err("outer tmux output did not reach the live marker".into());
+            }
+            std::thread::yield_now();
+        }
+    }
+
     fn marker(&self) -> Result<u64> {
         Ok(self
             .state
@@ -167,6 +220,8 @@ impl Drop for Pty {
 struct Request {
     bytes: Vec<u8>,
     query: bool,
+    /// Written once the reply to the query is in: by then the terminal has read `bytes`.
+    then: Vec<u8>,
     stop: bool,
 }
 #[derive(Debug, Serialize, Deserialize)]
@@ -254,6 +309,8 @@ pub fn probe(socket: &Path) -> Result {
                 .strip_prefix("\x1b[")
                 .and_then(|s| s.strip_suffix('R'))
                 .ok_or("invalid DSR framing")?;
+            stdout.write_all(&request.then)?;
+            stdout.flush()?;
             let (r, c) = value.split_once(';').ok_or("invalid DSR coordinates")?;
             Ok(Some([
                 r.parse::<u16>()?.checked_sub(1).ok_or("zero DSR row")?,
@@ -540,6 +597,7 @@ impl Transport {
         };
         conn.set_read_timeout(Some(DEADLINE))?;
         conn.set_write_timeout(Some(DEADLINE))?;
+        let attached = Instant::now();
         let mut control = None;
         if let Some(server) = &mut server {
             let pid: u32 = isolation::string(
@@ -587,6 +645,12 @@ impl Transport {
             value.response()?;
             value.command("refresh-client -C 128x8")?;
             control = Some(value);
+            while attached.elapsed() < UNANSWERED {
+                isolation::interrupted(&stop)?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Bytes of the attachment, its own redraw among them, belong to no item.
+            fs::write(out.join("attach.bytes"), pty.snapshot(&[])?.1)?;
         }
         Ok(Self {
             conn: BufReader::new(conn),
@@ -600,12 +664,13 @@ impl Transport {
         })
     }
 
-    fn request(&mut self, bytes: Vec<u8>, query: bool) -> Result<Option<[u16; 2]>> {
+    fn request(&mut self, bytes: Vec<u8>, query: bool, then: Vec<u8>) -> Result<Option<[u16; 2]>> {
         isolation::interrupted(&self.stop)?;
         write_json(
             &Request {
                 bytes,
                 query,
+                then,
                 stop: false,
             },
             self.conn.get_mut(),
@@ -620,9 +685,20 @@ impl Transport {
     }
 
     fn stage(&mut self, item: &[u32], bytes: Vec<u8>) -> Result<(Stage, Vec<u8>)> {
-        let dsr = self.request(bytes, true)?;
+        let then = match &self.control {
+            Some(_) => passthrough(LOOK),
+            None => Vec::new(),
+        };
+        let dsr = self.request(bytes, true, then)?;
+        let mut live = None;
         let mut pane = None;
+        let mut wire = Vec::new();
         if let Some(control) = &mut self.control {
+            // What a user sees while an application draws: nothing has asked tmux to draw anything again.
+            let (seen, raw) = self.pty.look(item, &self.stop)?;
+            drawn_only(&raw)?;
+            live = Some(seen);
+            wire = raw;
             let coordinates = control.command("display-message -p -t width:0.0 '#{pane_top} #{pane_left} #{cursor_y} #{cursor_x}'")?;
             let coords = coordinates
                 .first()
@@ -646,14 +722,18 @@ impl Transport {
             let tty = clients.first().ok_or("no attached tmux terminal")?;
             control.command(&format!("refresh-client -t {}", isolation::quote(tty)))?;
             let marker = self.pty.marker()?;
-            self.request(b"\x1bPtmux;\x1b\x1b[999n\x1b\\".to_vec(), false)?;
+            self.request(passthrough(BARRIER), false, Vec::new())?;
             self.pty.wait_marker(marker, &self.stop)?;
         }
-        let (outer, wire) = self.pty.snapshot(item)?;
+        let (outer, raw) = self.pty.snapshot(item)?;
+        wire.extend(raw);
+        let live = live
+            .zip(pane.as_ref())
+            .and_then(|(live, pane)| live_differs(&live, &outer, pane).then_some(live));
         Ok((
             Stage {
                 outer,
-                live: None,
+                live,
                 pane,
                 dsr,
             },
@@ -686,6 +766,7 @@ impl Drop for Transport {
             &Request {
                 bytes: Vec::new(),
                 query: false,
+                then: Vec::new(),
                 stop: true,
             },
             self.conn.get_mut(),
@@ -693,5 +774,23 @@ impl Drop for Transport {
         // Normal probe exit restores the application PTY before the wrapper exits. The private server guard is
         // also retained through every error; all registered Child handles are reaped before Temp removes files.
         let _ = (&self.server, &self.client, &self.sshd, &self.temp);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// The outer bytes of the ruler behind two U+0051 up to where the marker stands, from one raw report of tmux 3.6
+    /// (2026-12-23): of its first repetition, and of the second, in which tmux's own redraw five seconds after the
+    /// attachment fell.
+    #[test]
+    fn t07s4_a_stage_in_which_tmux_redrew_its_screen_fails_the_measurement() {
+        assert!(drawn_only(b"0123456789\x1b[998n").is_ok());
+        let redrawn = b"0123456789\x1b[?7727h\x1b(B\x1b[m\x1b[?12l\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[1;1H\x1b[1;8r\x1b[2;18H\x1b[?25l\x1b[H\x1b[K\x1b[2;4H\x1b[1K\x1b[CLQQ0123456789\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\x1b[?12l\x1b[?25h\x1b[2;18H\x1b[998n";
+        let error = drawn_only(redrawn).unwrap_err().to_string();
+        assert!(error.contains("drew its whole screen by itself"), "{error}");
+        assert!(error.contains("0123456789"), "{error}");
     }
 }
