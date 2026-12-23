@@ -12,8 +12,9 @@
 //! be recorded (scripts/product/tui_matrix_gate.py).
 //!
 //! `test_015_01_<path>` (M4-T07 S4b-2 2b-1) is the last column and the exact fit at 80, 120 and 180 columns on that
-//! path (`keyboard/width.rs`; CR-048 decision 2 proof 2, CR048-001), one record per width for the same gate. It is a
-//! part of AC-015-01, not the whole of it: the corpus drawn on every path is not in these tests.
+//! path (`keyboard/width.rs`; CR-048 decision 2 proof 2, CR048-001), one record per width for the same gate.
+//! `test_015_01_corpus_<path>` (2b-2 S2) is every item of the corpus drawn and judged on that path
+//! (`keyboard/corpus.rs`), one record for the same gate. Both are parts of AC-015-01, not the whole of it.
 
 #![cfg(feature = "tui-acceptance")]
 #![forbid(clippy::disallowed_methods)]
@@ -130,4 +131,33 @@ fn t07s4b2b_the_direct_measurement_leaves_no_directory() -> R {
     transport::measure(Kind::Direct)?;
     assert_eq!(owned()?, before, "owned directories of this process");
     Ok(())
+}
+
+/// Every item of the corpus on `kind`. The path's identity and delivery are held to the manifest by the tests above, in
+/// the same run.
+fn run_corpus(kind: Kind) -> R {
+    let _scope = transport::PathScope::enter();
+    transport::enforce();
+    transport::activate(kind);
+    keyboard::corpus::run_corpus()
+}
+
+#[test]
+fn test_015_01_corpus_direct() -> R {
+    run_corpus(Kind::Direct)
+}
+
+#[test]
+fn test_015_01_corpus_ssh() -> R {
+    run_corpus(Kind::Ssh)
+}
+
+#[test]
+fn test_015_01_corpus_tmux() -> R {
+    run_corpus(Kind::Tmux { mouse: false })
+}
+
+#[test]
+fn test_015_01_corpus_ssh_tmux() -> R {
+    run_corpus(Kind::SshTmux { mouse: false })
 }

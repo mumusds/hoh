@@ -820,9 +820,13 @@ fi
 # tui-pty.sh's last cargo is the four-path matrix. Same stream split as the first stand-in.
 if [[ " $* " == *" --test tui_matrix "* ]]; then
   printf '     Running tests/tui_matrix.rs (target/debug/deps/tui_matrix-0)\n' >&2
-  printf '\nrunning 8 tests\n'
+  printf '\nrunning 12 tests\n'
   printf 'hoh host: origin lookup returned none: tcp_match missing' >&2
-  # The last column on each path (M4-T07 S4b-2 2b-1), before the keyboard set as libtest sorts them.
+  # The corpus (2b-2) and the last column (2b-1) of M4-T07 S4b-2 on each path, before the keyboard set as libtest sorts them.
+  printf 'test test_015_01_corpus_direct ... '; printf 'ok'; printf '\n'
+  printf 'test test_015_01_corpus_ssh ... '; printf 'ok'; printf '\n'
+  printf 'test test_015_01_corpus_ssh_tmux ... '; printf 'ok'; printf '\n'
+  printf 'test test_015_01_corpus_tmux ... '; printf 'ok'; printf '\n'
   printf 'test test_015_01_direct ... '; printf 'ok'; printf '\n'
   printf 'test test_015_01_ssh ... '; printf 'ok'; printf '\n'
   printf 'test test_015_01_ssh_tmux ... '; printf 'ok'; printf '\n'
@@ -849,15 +853,17 @@ with open(sys.argv[1], "a") as out:
         for columns in (80, 120, 180):
             out.write(json.dumps({"path": path, "width_columns": columns, "cases": fits + [
                 "cursor-eligible-2", "cursor-safe-2", "cursor-safe-4", "narrow-safe-4"]}) + "\n")
+        whole = {name: 158821 for name in ("items", "drawn", "judged", "unique")}
+        out.write(json.dumps({"path": path, "corpus": {**whole, "findings": 0, "seconds": 30.0}}) + "\n")
 PY
   printf '\n' >&2
   printf 'hoh host: verification reconciled host_epoch=3' >&2; printf '\n' >&2
   if [[ -n "${HOH_FAKE_MATRIX_FAIL:-}" ]]; then
     # A failed matrix: the variants that finished have still appended their records.
-    printf '\ntest result: FAILED. 7 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
+    printf '\ntest result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
     exit 101
   fi
-  printf '\ntest result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
+  printf '\ntest result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
   exit 0
 fi
 printf '     Running tests/a.rs (target/debug/deps/a-0)\n' >&2
@@ -887,7 +893,7 @@ class TestLogStreams(unittest.TestCase):
                 row={'sent':'0d','received':'0d'}
                 committed=json.loads((ROOT/'tests/fixtures/tui-matrix/ubuntu-26.04-x86_64.json').read_text())
                 (man/f'{plat}.json').write_text(json.dumps({'platform':plat,'paths':{
-                    name:{'delivery':[row],'last_column':committed['paths'][name]['last_column']}
+                    name:{'delivery':[row],**{part:committed['paths'][name][part] for part in ('last_column','corpus')}}
                     for name in ('direct','ssh','tmux','ssh-tmux')}}))
             if edit:
                 copy=product/script;before=copy.read_text();copy.write_text(edit(before))
@@ -915,9 +921,9 @@ class TestLogStreams(unittest.TestCase):
                 if script=='recovery.sh':
                     expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]*2
                 elif script=='tui-pty.sh':
-                    # The matrix cargo appends one TEST-015-01 (last column) and one TEST-015-02 row per path. The stderr
-                    # split is unchanged.
-                    expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]+[('TEST-015-01','PASS')]*4+[('TEST-015-02','PASS')]*4
+                    # The matrix cargo appends two TEST-015-01 rows (corpus, last column) and one TEST-015-02 row per
+                    # path. The stderr split is unchanged.
+                    expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]+[('TEST-015-01','PASS')]*8+[('TEST-015-02','PASS')]*4
                 else:
                     expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]
                 self.assertEqual(results,expect)
@@ -940,6 +946,7 @@ class TestLogStreams(unittest.TestCase):
                                   ('ssh-tmux',False),('ssh-tmux',True)])
                 self.assertEqual([(x['path'],x['width_columns']) for x in records if 'width_columns' in x],
                                  [(p,c) for p in ('direct','ssh','tmux','ssh-tmux') for c in (80,120,180)])
+                self.assertEqual([x['path'] for x in records if 'corpus' in x],['direct','ssh','tmux','ssh-tmux'])
     GUARD='test t07s4b2b_every_draw_path_goes_through_the_canvas ... ok\n'
     def test_t07s4b2b_the_draw_path_guard_runs_first_in_tui_pty(self):
         """CR-048 decisions 2 and 3: proof 1 is in the same check as proof 2, before anything else, over the stand-in cargo."""

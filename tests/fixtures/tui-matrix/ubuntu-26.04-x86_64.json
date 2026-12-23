@@ -1,6 +1,9 @@
 {
   "paths": {
     "direct": {
+      "corpus": {
+        "items": 158821
+      },
       "delivery": [
         {
           "received": "0d",
@@ -124,6 +127,9 @@
       }
     },
     "ssh": {
+      "corpus": {
+        "items": 158821
+      },
       "delivery": [
         {
           "received": "0d",
@@ -261,6 +267,9 @@
       }
     },
     "ssh-tmux": {
+      "corpus": {
+        "items": 158821
+      },
       "delivery": [
         {
           "received": "0d",
@@ -510,6 +519,9 @@
       }
     },
     "tmux": {
+      "corpus": {
+        "items": 158821
+      },
       "delivery": [
         {
           "received": "0d",

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail unless every AC-015-02 and last-column path test passed and every variant finished against the platform manifest.
+"""Fail unless every AC-015-02, last-column and corpus path test passed and finished against the platform manifest.
 
 The four path ids are the manifest's. The libtest name for `ssh-tmux` is
 `test_015_02_ssh_tmux`. Each path test appends one record per finished variant
@@ -11,8 +11,11 @@ that variant requires, and not-applicable clauses that equal the manifest's for
 that path; it prints those clauses. The last-column tests (`test_015_01_<path>`,
 CR-048 decision 2 proof 2 and CR048-001) append one record per terminal width to
 the same file: the manifest names the widths and cases of every path, this gate
-lists them again, and both must agree with what was recorded. A missing path,
-test, variant, width or case is a non-zero exit. This is a diagnostic for the tui-pty check, not an acceptance seal.
+lists them again, and both must agree with what was recorded. The corpus tests
+(`test_015_01_corpus_<path>`, DC-T07S4B2-STEP2 Amendment 3) append one record a
+path: every item of the terminal-width corpus drawn and judged, once, and none
+found wrong. A missing path, test, variant, width or case, a smaller count or an
+item judged twice is a non-zero exit. This is a diagnostic for the tui-pty check, not an acceptance seal.
 """
 
 from __future__ import annotations
@@ -59,6 +62,16 @@ WIDTH_CASES = (
     "cursor-safe-4",
     "narrow-safe-4",
 )
+
+# The whole terminal-width corpus, on the same four paths (crates/hoh-app/tests/keyboard/corpus.rs). The count is
+# tests/fixtures/terminal-width/corpus.json's, listed here independently.
+CORPUS_REQUIRED = (
+    ("direct", "test_015_01_corpus_direct"),
+    ("ssh", "test_015_01_corpus_ssh"),
+    ("tmux", "test_015_01_corpus_tmux"),
+    ("ssh-tmux", "test_015_01_corpus_ssh_tmux"),
+)
+CORPUS_ITEMS = 158821
 
 # (path, tmux mouse on) for every variant the matrix must finish.
 VARIANTS = (
@@ -178,6 +191,34 @@ def missing_widths(log: str, manifest: dict, records: list[dict] | None = None) 
     return problems
 
 
+def missing_corpus(log: str, manifest: dict, records: list[dict] | None = None) -> list[str]:
+    """Paths on which the corpus was not shown to be drawn and judged whole, each item once and none found wrong."""
+    problems: list[str] = []
+    paths = manifest.get("paths")
+    if not isinstance(paths, dict):
+        return ["platform manifest has no paths object"]
+    want = {"items": CORPUS_ITEMS}
+    for path_id, test_name in CORPUS_REQUIRED:
+        entry = paths.get(path_id) if isinstance(paths.get(path_id), dict) else {}
+        if entry.get("corpus") != want:
+            problems.append(f"path {path_id}: manifest corpus {entry.get('corpus')!r}, required {want!r}")
+        if re.search(rf"^test {re.escape(test_name)} \.\.\. ok\b", log, re.MULTILINE) is None:
+            problems.append(f"{test_name} did not pass")
+        found = [r["corpus"] for r in records or [] if r.get("path") == path_id and isinstance(r.get("corpus"), dict)]
+        if len(found) != 1:
+            problems.append(f"{path_id}: {len(found)} corpus records, exactly one required")
+            continue
+        for name in ("items", "drawn", "judged", "unique"):
+            if type(found[0].get(name)) is not int or found[0][name] != CORPUS_ITEMS:
+                problems.append(f"{path_id}: corpus {name} {found[0].get(name)!r}, required {CORPUS_ITEMS}")
+        findings, seconds = found[0].get("findings"), found[0].get("seconds")
+        if type(findings) is not int or findings != 0:
+            problems.append(f"{path_id}: corpus findings {findings!r}, required 0")
+        if type(seconds) not in (int, float) or not seconds > 0:
+            problems.append(f"{path_id}: corpus seconds {seconds!r}, a time required")
+    return problems
+
+
 def not_applicable_lines(records: list[dict]) -> list[str]:
     lines = []
     for record in records:
@@ -208,14 +249,17 @@ def main(argv: list[str] | None = None) -> int:
     records = read_records(args.record)
     for line in not_applicable_lines(records):
         print(f"tui_matrix: {line}", file=sys.stderr)
-    problems = missing(log, manifest, records) + missing_widths(log, manifest, records)
+    problems = [
+        problem for part in (missing, missing_widths, missing_corpus) for problem in part(log, manifest, records)
+    ]
     if problems:
         for problem in problems:
             print(f"tui_matrix: {problem}", file=sys.stderr)
         return 1
     print(
-        f"tui_matrix: {len(REQUIRED) + len(WIDTH_REQUIRED)} path tests passed, {len(VARIANTS)} variants finished, "
-        f"the last column at {len(WIDTH_COLUMNS)} widths on {len(WIDTH_REQUIRED)} paths",
+        f"tui_matrix: {len(REQUIRED) + len(WIDTH_REQUIRED) + len(CORPUS_REQUIRED)} path tests passed, "
+        f"{len(VARIANTS)} variants finished, the last column at {len(WIDTH_COLUMNS)} widths on "
+        f"{len(WIDTH_REQUIRED)} paths, {CORPUS_ITEMS} corpus items on {len(CORPUS_REQUIRED)} paths",
         file=sys.stderr,
     )
     return 0
