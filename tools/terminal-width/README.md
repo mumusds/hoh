@@ -86,9 +86,9 @@ Because `crates/hoh-width/src/classify.rs` and `crates/hoh-width/src/width_serde
 measurer's `SOURCES` (`measurer.sources_sha256` in `identity.json` and `manifest.json`), any edit to those files
 produces measurer identity drift and requires a real four-path re-measurement via `regenerate.py --generate`
 (never hand-editing digests in `identity.json` or `manifest.json`).
-The committed `identity.json` is the provenance of the last complete run: the re-measurement of 2026-12-23 (commit
-"S4b-2 2b-2 entry condition"), after CR-068 had moved both files out of `crates/hoh-client`. It bound the sources
-in `crates/hoh-width` and the system packages of 2026-12-18; its four tables were byte-equal to the committed ones.
+The committed `identity.json` is the provenance of the last complete run: the re-measurement of 2026-12-23 for the
+second look at the outer screen (commit "S4b-2 2b-2 S4"). Its direct and ssh tables were byte-equal to the ones before;
+the two tmux tables carry `live` screens, and nine sequences became Unsafe on both.
 The measurer executable's digest belongs only to `run.json`: rebuilding the same sources with the same toolchain
 in a different checkout must not create identity drift. The tool locates the repository at run time from its working
 directory (or an ancestor). `HOH_TEST_INFRA` can select an existing infrastructure registration; otherwise it reads
@@ -196,7 +196,7 @@ records it. The inventory's earlier "data/tools absent" state is superseded by t
 
 `tests/fixtures/terminal-width/ubuntu-26.04-x86_64/` contains all four measured tables and their common identity.
 Each table expands to all 158,821 corpus items (154,998 single code points and 3,823 sequences), with two actual
-probes per item. The manifest records table and raw-report digests. The fix-round-1 full raw reports remain under
-`.hoh-dev/self-tests/m4t07/s4af1-full/raw/`; they are local evidence, not source fixtures. A fresh regeneration
+probes per item. The manifest records table and raw-report digests, and where the raw reports of that run are on the
+machine that made them; they are local evidence, not source fixtures. A fresh regeneration
 creates its own independent raw reports. All 95 printable ASCII characters measured safely as one cell on all
 four paths. The table's `cells: null` plus nonempty `unsafe_reasons` is the explicit Unsafe representation.

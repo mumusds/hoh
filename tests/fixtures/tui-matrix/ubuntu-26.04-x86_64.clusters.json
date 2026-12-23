@@ -21,8 +21,8 @@
   "platform": "ubuntu-26.04-x86_64",
   "tables_sha256": {
     "direct.json": "b787e29178f950866a1f1153d03c8581d3dfbc7827ff47b666032dcdeac7f112",
-    "ssh-tmux.json": "db89b35db3944c30f4e2c13ff6d0413c422dbf85bbdb461e513ac1ad9f7fb5f4",
+    "ssh-tmux.json": "6212f31993b424a5e5bcd3125dfeb40642d353cce3f820fd4b22b6d91ec835c3",
     "ssh.json": "8b231189f2eb22f04ecd068b5885e2dc4f83a2691a9eca2bb4dd6c1fc45cd8aa",
-    "tmux.json": "2f2c8ef01a50bf25ea73fbeaa0a51df68ce51c135d05aac4b02cbe34e9fe4c30"
+    "tmux.json": "1b5a54f953e7888da2cd09c3fb4cf7c7c83f95dd3ec1da896d1485d0a615840e"
   }
 }
