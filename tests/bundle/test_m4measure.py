@@ -7455,8 +7455,12 @@ class BackfillRelease(unittest.TestCase):
         return ev
     @staticmethod
     def service(started=None,fail_start=None):
-        """A stand-in for private.Backfill: the release phase's service path without a manager (synthetic)."""
-        import types
+        """A stand-in for private.Backfill: the release phase's service path without a manager (synthetic). The phase's
+        ENOSPC round finds no facility, whatever this checkout has recorded (S2D1-R-115)."""
+        import enospc_round,types
+        from unittest import mock
+        absent=mock.patch.object(enospc_round,'INFRA',Path('/nonexistent/test-infra.json'))
+        absent.start();unittest.addModuleCleanup(absent.stop)
         class Service:
             def __init__(self,parent,exec_id,hoh,projects,trace2_for=None):
                 self.args=(parent,exec_id,hoh,[str(p) for p in projects]);self.records={'fake':True}

@@ -1,25 +1,40 @@
-"""S2D-R1 facility and the S2D-R2, R3, R9 judges.
+"""The ENOSPC facility (DC-S2D-ROUND D3, D4) and the judges of its round (S2D-R2, R3, R9; D7).
 
-Validation fails with FACILITY_MISSING (never SKIPPED). `fill_leaving` and `fill_to_enospc` refuse any path that is
-not the recorded loop mount, before they create a file. Judges take facts and do not drive a host.
+`hold` proves the recorded loop mount once and keeps its directory descriptor for the whole round. Everything the round
+writes lies in the one directory it creates below that descriptor, and only that directory, by its (dev, ino), is ever
+removed. A facility that is missing or not what test-infra.json records is a failure, never a skip. Judges take facts
+and do not drive a host.
 """
 from __future__ import annotations
+import contextlib
+import errno
 import hashlib
 import json
 import os
-import shutil
-import time
+import stat
 from pathlib import Path
+
+import lifecycle
 
 SEGMENT_BYTES = 8_388_608
 SEGMENTS = 5
 MIN_FREE = 32 << 20
 CLONE_STEPS = ('rebind', 'integrity', 'outbox', 'first_ready', 'index', 'client', 'stop', 'readback')
 PHASE_STEPS = ('install', 'integrity', 'readback')
+LOST_FOUND = 'lost+found'   # ext4's own directory: the only entry a clean facility has
 
 
-class FacilityMissing(Exception):
-    code = 'FACILITY_MISSING'
+class FacilityError(Exception):
+    """The facility refused a step: `code` is the round's reason."""
+
+    def __init__(self, code, detail):
+        super().__init__(f'{code}: {detail}')
+        self.code = code
+
+
+class FacilityMissing(FacilityError):
+    def __init__(self, detail):
+        super().__init__('FACILITY_MISSING', detail)
 
 
 def _fail(code, detail) -> dict:
@@ -48,284 +63,212 @@ def unescape(field: str) -> str:
     return ''.join(out)
 
 
-def load_record(infra_path, key='enospc_clone') -> dict:
-    """The `m4.<key>` object of test-infra.json. Absent or unreadable is FACILITY_MISSING."""
+def load_record(infra_path, key='enospc_clone') -> tuple:
+    """(the `m4.<key>` object of test-infra.json, the other facility's or None). Absent or unreadable is
+    FACILITY_MISSING."""
     path = Path(infra_path)
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError) as exc:
-        raise FacilityMissing(f'FACILITY_MISSING: {path} is unreadable: {exc}') from None
+        raise FacilityMissing(f'{path} is unreadable: {exc}') from None
     m4 = data.get('m4') if isinstance(data, dict) else None
-    rec = m4.get(key) if isinstance(m4, dict) else None
+    m4 = m4 if isinstance(m4, dict) else {}
+    rec = m4.get(key)
     if not isinstance(rec, dict) or not rec.get('mount') or not rec.get('image'):
-        raise FacilityMissing(f'FACILITY_MISSING: {path} has no m4.{key} image and mount')
-    return rec
+        raise FacilityMissing(f'{path} has no m4.{key} image and mount')
+    return rec, m4.get('enospc' if key == 'enospc_clone' else 'enospc_clone')
 
 
-def _mount_line(canonical: str, mountinfo: str):
-    fstype = source = None
-    for line in mountinfo.splitlines():
-        if ' - ' not in line:
-            continue
-        left, right = line.split(' - ', 1)
-        left_fields, right_fields = left.split(), right.split()
-        if len(left_fields) < 5 or len(right_fields) < 2:
-            continue
-        if unescape(left_fields[4]) == canonical:
-            fstype, source = right_fields[0], unescape(right_fields[1])
-    return fstype, source
+def _identity(st) -> tuple:
+    return st.st_dev, st.st_ino
 
 
-def _backing_file(source: str | None) -> str | None:
-    """The file a mount is backed by: a loop device's sysfs backing file, or `source` when it is already a file."""
-    if not source:
-        return None
-    if source.startswith('/dev/loop'):
-        sysf = Path(f'/sys/block/{os.path.basename(source)}/loop/backing_file')
-        try:
-            text = sysf.read_text().strip()
-        except OSError:
-            return None
-        return text or None
-    if source.startswith('/') and os.path.isfile(source):
-        return source
-    return None
+def _mountinfo() -> str:
+    return Path('/proc/self/mountinfo').read_text(encoding='utf-8')
 
 
-def validate(record, *, mountinfo=None, owner_uid=None) -> dict:
-    """ext4, a mount point, present in mountinfo, owned by the user, backed by the recorded image.
+def _backing_file(device: str) -> str:
+    """The backing file the kernel names for the loop device `major:minor`."""
+    return Path(f'/sys/dev/block/{device}/loop/backing_file').read_text().rstrip('\n')
 
-    Raises FacilityMissing. Never returns a skip.
-    """
-    if not isinstance(record, dict) or not record.get('mount') or not record.get('image'):
-        raise FacilityMissing('FACILITY_MISSING: recorded facility is absent')
-    mount = record['mount']
-    if not os.path.isdir(mount):
-        raise FacilityMissing(f'FACILITY_MISSING: {mount} is not a directory')
+
+def _proven(fd, record, other) -> int:
+    """The held descriptor is the recorded facility (D3), else FacilityMissing. Returns the image's size."""
+    mount, image, st = record['mount'], record['image'], os.fstat(fd)
+    device = f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}'
+    entries = [line.split(' - ', 1) for line in _mountinfo().splitlines() if ' - ' in line]
+    here = [(left.split(), right.split()) for left, right in entries if unescape(left.split()[4]) == mount]
+    if not here:
+        raise FacilityMissing(f'{mount} is not a mount point in mountinfo')
+    left, right = here[-1]   # the topmost of a stack
+    if (left[2], left[3], right[0]) != (device, '/', 'ext4'):
+        raise FacilityMissing(f'{mount} is {right[0]} {left[2]} root {left[3]}, expected ext4 {device} root /')
+    if st.st_uid != os.getuid():
+        raise FacilityMissing(f'{mount} is owned by uid {st.st_uid}, not {os.getuid()}')
     try:
-        canonical = os.path.realpath(mount)
+        backing, held = _backing_file(device), os.stat(image)
+        if _identity(os.stat(backing)) != _identity(held) or not stat.S_ISREG(held.st_mode):
+            raise FacilityMissing(f'{mount} is backed by {backing}, not by the recorded image {image}')
     except OSError as exc:
-        raise FacilityMissing(f'FACILITY_MISSING: cannot canonicalize {mount}: {exc}') from None
-    text = mountinfo if mountinfo is not None else Path('/proc/self/mountinfo').read_text(encoding='utf-8')
-    fstype, source = _mount_line(canonical, text)
-    if fstype is None:
-        raise FacilityMissing(f'FACILITY_MISSING: {canonical} is not a mountpoint in mountinfo')
-    if fstype != 'ext4':
-        raise FacilityMissing(f'FACILITY_MISSING: {canonical} has fstype {fstype}, expected ext4')
-    st = os.stat(canonical)
-    uid = os.getuid() if owner_uid is None else owner_uid
-    if st.st_uid != uid:
-        raise FacilityMissing(f'FACILITY_MISSING: {canonical} is owned by uid {st.st_uid}, not {uid}')
-    image = record['image']
-    if not os.path.isfile(image):
-        raise FacilityMissing(f'FACILITY_MISSING: recorded image {image} is not a regular file')
-    image_real = os.path.realpath(image)
-    backing = _backing_file(source)
-    if backing is None or os.path.realpath(backing) != image_real:
-        raise FacilityMissing(f'FACILITY_MISSING: {canonical} is not backed by the recorded image {image_real}')
-    return {'mount': canonical, 'image': image_real, 'image_bytes': os.path.getsize(image_real),
-            'fstype': fstype, 'source': source, 'owner': st.st_uid}
+        raise FacilityMissing(f'{mount}: its image cannot be proven: {exc}') from None
+    size = record.get('size_mib')
+    if type(size) is not int or held.st_size != size << 20:
+        raise FacilityMissing(f'{image} has {held.st_size} bytes, recorded are {size} MiB')
+    for what, mine in (('mount', st), ('image', held)):
+        with contextlib.suppress(OSError, KeyError, TypeError):   # no other facility, or not there: nothing shared
+            if _identity(os.stat(other[what])) == _identity(mine):
+                raise FacilityMissing(f'{record[what]} is also the other ENOSPC facility')
+    return held.st_size
 
 
-def _intended(path) -> str:
-    """realpath of `path`, including components that do not exist yet (no file is created)."""
-    path = os.path.abspath(path)
-    cur, missing = path, []
-    while not os.path.exists(cur):
-        parent, name = os.path.split(cur)
-        if parent == cur:
-            break
-        missing.append(name)
-        cur = parent
-    base = os.path.realpath(cur)
-    for name in reversed(missing):
-        base = os.path.join(base, name)
-    return base
-
-
-def _under_mount(path, mount) -> bool:
-    if not os.path.exists(mount):
-        return False
-    mount_real = os.path.realpath(mount)
-    intended = _intended(path)
-    if mount_real == '/' or intended == '/':
-        return False
-    return intended == mount_real or intended.startswith(mount_real.rstrip('/') + '/')
-
-
-def refuse_unless_mount(path, recorded_mount) -> str:
-    """The canonical path, or FacilityMissing before any create. The root is never a fill target."""
-    if not _under_mount(path, recorded_mount):  # s2d-mutant: foreign-fill
-        mount_real = os.path.realpath(recorded_mount) if os.path.exists(recorded_mount) else recorded_mount
-        raise FacilityMissing(
-            f'FACILITY_MISSING: refuse to write {_intended(path)}, not the recorded mount {mount_real}')
-    return _intended(path)
-
-
-def available_bytes(path) -> int:
-    st = os.statvfs(path)
-    return int(st.f_bavail) * int(st.f_frsize)
-
-
-def _space_error(exc: OSError) -> bool:
-    return exc.errno in (28, 122)  # ENOSPC, EDQUOT
-
-
-def _close_filled(fh) -> bool:
-    """Flush, fsync and close. ENOSPC or EDQUOT means the filesystem is full.
-
-    A space error on flush skips fsync. Any other error propagates. The file is always closed.
-    """
-    hit = False
+@contextlib.contextmanager
+def hold(infra, name, key='enospc_clone'):
+    """The recorded mount, proven and held by its descriptor (which also keeps it mounted); `name` is the one
+    directory the holder may create on it."""
+    record, other = load_record(infra, key)
     try:
-        fh.flush()
+        fd = os.open(record['mount'], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
-        if not _space_error(exc):
-            raise
-        hit = True
-    else:
+        raise FacilityMissing(f'{record["mount"]} cannot be held: {exc}') from None
+    try:
+        yield Held(fd, record['mount'], _proven(fd, record, other), name)
+    finally:
+        os.close(fd)
+
+
+class Held:
+    """The held mount and the round's one directory on it."""
+
+    def __init__(self, fd, mount, image_bytes, name):
+        self.fd, self.mount, self.name = fd, mount, name
+        self.path = Path(mount) / name
+        # S2D1-L1: the filesystem's own limit ends a fill; the cap ends it when the target is not that filesystem.
+        self.cap = image_bytes + (1 << 20)
+        self.created = None      # the directory's (dev, ino), once this round made it
+        self.files: dict = {}    # each filler's (dev, ino), once this round made it
+
+    def check(self) -> None:
+        """The recorded path still names the held mount: before each write phase and each delete."""
         try:
-            os.fsync(fh.fileno())
+            now = _identity(os.stat(self.mount, follow_symlinks=False))
         except OSError as exc:
-            if not _space_error(exc):
-                raise
-            hit = True
-    try:
-        fh.close()
-    except OSError as exc:
-        if not _space_error(exc):
-            raise
-        hit = True
-    return hit
+            now = exc
+        if now != _identity(os.fstat(self.fd)):
+            raise FacilityError('FACILITY_LOST', f'{self.mount} is no longer the held mount: {now}')
 
+    def available(self) -> int:
+        st = os.statvfs(self.fd)
+        return st.f_bavail * st.f_frsize
 
-def fill_cap(validated) -> int:
-    """The most a fill may write (S2D1-L1): the recorded image's size plus 1 MiB."""
-    return int(validated['image_bytes']) + (1 << 20)
-
-
-def _write_within(fh, data, wrote, cap) -> int:
-    """`data` written, or FacilityMissing before the write that would pass the hard cap. Returns the new total.
-
-    The filesystem's own limit ends a fill; the cap ends it when the target is not the filesystem it should be.
-    """
-    if wrote + len(data) > cap:
-        raise FacilityMissing(f'FACILITY_MISSING: the fill passed its cap of {cap} bytes without a full filesystem')
-    fh.write(data)
-    return wrote + len(data)
-
-
-def _remove(path) -> None:
-    if os.path.lexists(path):
-        os.remove(path)
-
-
-def fill_leaving(path, leave_bytes, *, recorded_mount, cap, name='t10s2d1-filler-leaving.bin') -> dict:
-    """Write under `path` until available bytes are at most `leave_bytes`. Refuses any other mount first.
-
-    A fill that fails leaves no filler behind: its caller has no path to delete.
-    """
-    root = refuse_unless_mount(path, recorded_mount)
-    target = os.path.join(root, name)
-    block = b'\xA5' * (256 << 10)
-    wrote = 0
-    try:
-        fh = open(target, 'wb')
+    def entries(self) -> dict:
+        """What the image holds: the names at its root and those in lost+found. One we cannot read is not empty."""
+        self.check()
+        names = sorted(os.listdir(self.fd))
         try:
-            while True:
-                avail = available_bytes(root)
-                if avail <= int(leave_bytes):
-                    break
-                want = min(avail - int(leave_bytes), len(block))
+            lost = sorted(os.listdir(f'{self.mount}/{LOST_FOUND}')) if LOST_FOUND in names else []
+        except OSError as exc:
+            raise FacilityError('FACILITY_DIRTY', f'{LOST_FOUND} cannot be read: {exc}') from None
+        return {'entries': names, 'lost_found': lost}
+
+    def create(self) -> None:
+        """The round's directory. One that is already there is not ours: refused, and never deleted."""
+        self.check()
+        try:
+            os.mkdir(self.name, 0o700, dir_fd=self.fd)
+        except FileExistsError:
+            raise FacilityError('FACILITY_DIRTY', f'{self.path} already exists') from None
+        self.created = _identity(os.stat(self.name, dir_fd=self.fd, follow_symlinks=False))
+
+    @contextlib.contextmanager
+    def _directory(self):
+        self.check()
+        fd = os.open(self.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
+        try:
+            if _identity(os.fstat(fd)) != self.created:
+                raise FacilityError('FACILITY_LOST', f'{self.path} is not the directory this round created')
+            yield fd
+        finally:
+            os.close(fd)
+
+    def fill(self, name, seen, leave=None) -> None:
+        """Write the new file `name` until at most `leave` bytes are available, or without one until ENOSPC sticks
+        (D4). `seen` keeps what was observed, also of a fill that fails; such a fill removes its file."""
+        seen.update(name=name, bytes=0, errno=None, available_before=self.available(), available_after=None)
+        try:
+            with self._directory() as directory:
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
                 try:
-                    wrote = _write_within(fh, block[:want], wrote, cap)
-                except OSError as exc:
-                    if _space_error(exc):
-                        break
-                    raise
-        finally:
-            _close_filled(fh)
-    except BaseException:
-        _remove(target)
-        raise
-    return {'path': target, 'available': available_bytes(root)}
+                    self.files[name] = _identity(os.fstat(fd))
+                    self._write(fd, seen, leave)
+                finally:
+                    os.close(fd)
+            seen['available_after'] = self.available()
+            if leave is not None and seen['available_after'] > leave:
+                raise FacilityError('LOW_SPACE_NOT_REACHED', f'{seen["available_after"]} bytes available, not {leave}')
+        except BaseException:
+            with contextlib.suppress(OSError, FacilityError):   # what stays is the filler duty's readback
+                self.discard(name)
+            raise
 
-
-def _append_until_enospc(target, wrote, cap) -> None:
-    """After close, a failed buffered write can free a reservation. Append 4 KiB until one write fails."""
-    chunk = bytes([0x5A]) * (4 << 10)
-    while True:
-        fh = open(target, 'ab')
-        full = False
-        try:
-            wrote = _write_within(fh, chunk, wrote, cap)
-            full = _close_filled(fh)
-        except (OSError, FacilityMissing) as exc:
-            try:
-                fh.close()
-            except OSError as close_exc:
-                if not _space_error(close_exc):
-                    raise
-            if isinstance(exc, FacilityMissing) or not _space_error(exc):
-                raise
-            return
-        if full:
-            return
-
-
-def fill_to_enospc(path, *, recorded_mount, cap, name='t10s2d1-filler-enospc.bin') -> dict:
-    """Write 1 MiB, then 64 KiB, then 4 KiB chunks until the kernel returns ENOSPC or EDQUOT.
-
-    A large write can fail while a later 4 KiB write still fits, because close releases the failed
-    reservation. The tail appends 4 KiB blocks until one of those fails too. Both passes share one cap, and
-    a fill that fails leaves no filler behind.
-    """
-    root = refuse_unless_mount(path, recorded_mount)
-    target = os.path.join(root, name)
-    wrote = 0
-    try:
-        fh = open(target, 'wb')
-        try:
+    def _write(self, fd, seen, leave) -> None:
+        """Passes of ever smaller chunks, each made durable, until one takes nothing: a large write can be refused
+        where a 4 KiB one still fits, and an fsync can give reserved blocks back."""
+        taken = None
+        while seen['bytes'] != taken:
+            taken = seen['bytes']
             for size in (1 << 20, 64 << 10, 4 << 10):
-                chunk = bytes([0x5A]) * size
-                while True:
-                    try:
-                        wrote = _write_within(fh, chunk, wrote, cap)
-                    except OSError as exc:
-                        if _space_error(exc):
-                            break
-                        raise
-        finally:
-            _close_filled(fh)
-        _append_until_enospc(target, wrote, cap)
-    except BaseException:
-        _remove(target)
-        raise
-    return {'path': target, 'enospc': True}
+                while (room := size if leave is None else min(size, self.available() - leave)) > 0:
+                    if not self._put(fd, room, seen):
+                        break
+            with _refusal(seen):
+                os.fsync(fd)
+
+    def _put(self, fd, size, seen) -> bool:
+        """One write the cap allows, counted by what the kernel took. False when it answered ENOSPC."""
+        if seen['bytes'] + size > self.cap:
+            raise FacilityError('FILL_CAP', f'the fill would pass its cap of {self.cap} bytes without a full disk')
+        with _refusal(seen):
+            seen['bytes'] += os.write(fd, b'\x5a' * size)
+            return True
+        return False
+
+    def discard(self, name) -> str:
+        """Remove a filler this round created, by its identity."""
+        if name not in self.files or self.absent(name):
+            return 'absent'
+        with self._directory() as directory:
+            if _identity(os.stat(name, dir_fd=directory, follow_symlinks=False)) != self.files[name]:
+                raise FacilityError('FACILITY_LOST', f'{self.path / name} is not the file this round created')
+            os.unlink(name, dir_fd=directory)
+        return 'removed'
+
+    def absent(self, name=None) -> bool:
+        """A readback under the held descriptor: the filler `name`, or the round's directory, is not there."""
+        try:
+            os.stat(self.name if name is None else f'{self.name}/{name}', dir_fd=self.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        return False
+
+    def remove(self) -> str:
+        """The round's directory, by the identity recorded when it was created. Without one nothing is removed."""
+        if self.created is None:
+            return 'not_created'
+        self.check()
+        return lifecycle.remove_root(self.path, self.created)
 
 
-def copy_under(source, dest, recorded_mount) -> dict:
-    """Copy `source` to `dest`, which must lie on the recorded mount. The refusal happens before any write."""
-    refuse_unless_mount(dest, recorded_mount)
-    source_real = os.path.realpath(source)
-    dest_real = _intended(dest)
-    if dest_real == source_real or dest_real.startswith(source_real.rstrip('/') + '/'):
-        raise FacilityMissing('FACILITY_MISSING: refuse to copy a tree onto itself')
-    if os.path.lexists(dest):
-        raise FacilityMissing(f'FACILITY_MISSING: {dest} already exists')
-    started = time.monotonic()
-    shutil.copytree(source, dest, symlinks=False)
-    files = bytes_ = 0
-    for dirpath, _dirs, names in os.walk(dest):
-        for name in names:
-            files += 1
-            bytes_ += os.path.getsize(os.path.join(dirpath, name))
-    return {'dest': os.path.realpath(dest), 'files': files, 'bytes': bytes_, 'seconds': time.monotonic() - started}
-
-
-def prove_empty(mount) -> dict:
-    entries = sorted(os.listdir(mount))
-    return {'empty': not entries, 'entries': entries, 'mount': os.path.realpath(mount)}
+@contextlib.contextmanager
+def _refusal(seen):
+    """ENOSPC is a full disk and is kept; EDQUOT is the quota's, not the disk's; anything else is the caller's."""
+    try:
+        yield
+    except OSError as exc:
+        seen['errno'] = exc.errno
+        if exc.errno == errno.EDQUOT:
+            raise FacilityError('FILL_QUOTA', str(exc)) from exc
+        if exc.errno != errno.ENOSPC:
+            raise
 
 
 def _sha256(path: Path) -> str:
@@ -446,10 +389,10 @@ def judge_low_space(facts) -> dict:
 
 
 def judge_emptiness(facts) -> dict:
-    entries = list(facts.get('entries') or [])
-    if entries:
-        return _fail('MOUNT_NOT_EMPTY', entries)
-    return _ok()
+    """Nothing on the image but ext4's own lost+found, and nothing in that."""
+    left = [name for name in facts.get('entries') or [] if name != LOST_FOUND]
+    left += [f'{LOST_FOUND}/{name}' for name in facts.get('lost_found') or []]
+    return _fail('MOUNT_NOT_EMPTY', left) if left else _ok()
 
 
 def judge_step_times(facts, required=PHASE_STEPS) -> dict:

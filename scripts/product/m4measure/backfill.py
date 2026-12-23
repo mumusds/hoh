@@ -50,6 +50,7 @@ CLIENT_FACILITY_S = 120.0
 BACKFILL_S = 600.0
 HEALTHZ_S = 1.0          # one /healthz request, clamped to what is left of its bound
 KILL_END_S = 30.0        # SIGKILL to the host's end (a facility wait: the bounds are judged from kill_mono)
+ROUND_RESERVE_S = 20.0   # the phase's own end (its records) after the ENOSPC round, which never gets this time
 CLIENT_STOP_S = 60.0     # an early exit's stop of the client, and the wait for its end
 DEFAULT_SEGMENT_BYTES, DEFAULT_SEGMENTS = 8388608, 5
 
@@ -695,6 +696,14 @@ def release_phase(evidence, limit_s, say):
         failed = [r for r in results if r['status'] != 'PASS']
         if not failed and len(results) != len(clones):
             raise ValueError(f'{len(results)} of {len(clones)} clones ran')
+        if not failed and all(r.get('resources_ended') is True for r in results):
+            # DC-S2D-ROUND D2: once, inside this phase's cgroup and time, before its summary is published. Record-only:
+            # only an interrupt comes out of it.
+            import enospc_round
+            field = summary['enospc_round'] = {}
+            enospc_round.run(evidence, {'exec_id': collect.begin(evidence)['exec_id'], 'helper': helper, 'hoh': hoh,
+                                        'run_id': run_id, 'fixture_root': fixture['root'], 'source': normal},
+                             Deadline(end - ROUND_RESERVE_S), field, say)
         summary.update(status='FAIL' if failed else 'PASS', reason=failed[0]['reason'] if failed else None)
         say(json.dumps({'status': summary['status'],
                         'clones': {r['clone']: {'status': r['status'], 'reason': r['reason']} for r in results},

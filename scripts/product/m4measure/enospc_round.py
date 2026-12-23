@@ -1,255 +1,64 @@
-"""S2D-R4: the ENOSPC round, record-only (gate false).
+"""S2D-R4, DC-S2D-ROUND: the ENOSPC round of the backfill phase, record-only (gate false until S4).
 
-`execute` runs the round with injected copy, launch, fill and HTTP so a test drives it without a host.
-`finish` writes m4/enospc/record.json on every path, including FACILITY_MISSING, and never changes a phase status.
-The production wiring runs only when test-infra.json records m4.enospc_clone; the 64 MiB mount is not used.
+`run` is called once, by backfill.release_phase, after both clones passed and every resource of theirs ended. It works
+inside the phase's cgroup and time: `bound` is what the phase gives it, CLEANUP_S of that is the cleanup's own. It writes
+m4/enospc/record.json (bound, once) and fills the phase's `enospc_round` field; its failure never changes the phase.
+
+One project of the prepared fixture is copied into the round's own directory on the held mount (enospc.Held). Its host
+is the second private manager's of this phase (decision 1: no direct __host), registered with the release group, whose
+teardown ends that manager. What a step observed stays in the record whatever ends the round.
 """
 from __future__ import annotations
-import json
+import contextlib
+import errno
 import os
+import shutil
+import signal
 from pathlib import Path
 
+import backfill
+import candidate_readback
+import clone_project
+import collect
 import enospc
+from deadline import Deadline, now
+from owned import Owned, all_ended
+
+INFRA = Path(__file__).resolve().parents[3] / '.hoh-dev/test-infra.json'
+CLEANUP_S = 40.0     # the cleanup's own part of the bound: the client's and the host's stops, the directory's removal
+WORK_MIN_S = 60.0    # less could not even reach the bound of the host's first ready: nothing is started
+REQUEST_S = 30.0
 
 
-def _exchange(spec, kind, host) -> dict:
-    n = spec.setdefault('_n', 0)
-    spec['_n'] = n + 1
-    if kind == 'SendInput':
-        payload = {'text': 'x' * (32 << 10), 'target_role': None, 'input_kind': 'REPLY'}
-    else:
-        payload = {'reason': kind}
-    body = {'schema_version': '1.0', 'command_id': f'cmd-{kind}-{n}', 'idempotency_key': f'key-{kind}-{n}',
-            'run_id': spec.get('run_id'), 'expected_revision': spec.get('revision'), 'kind': kind,
-            'payload': payload}
-    return spec['exchange'](host, 'POST', '/v1/commands', body)
+class Late(Exception):
+    """The bound of the round's work, or of its cleanup, ended."""
+    code = 'ROUND_DEADLINE'
+
+
+@contextlib.contextmanager
+def _ends(bound):
+    """Every step inside ends with `bound`, also one whose own waits are longer (the private manager's constants, a
+    copy, an fsync): SIGALRM raises Late there, and again each second, so each later stop still gets its turn."""
+    def late(_sig, _frame):
+        raise Late(f'the bound ended ({bound!r})')
+    before = signal.signal(signal.SIGALRM, late)
+    try:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, bound.remaining(floor=0.001), 1.0)
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    finally:   # again: an alarm that hit the line above left it armed, and the next one is a second away
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
 
 
 def _fail(rec, code, detail) -> None:
     rec['failures'].append({'code': code, 'detail': detail})
 
 
-def execute(spec) -> dict:
-    """S0–S3 and S5–S7 (S4 is the real host's own rotation, judged from the segments).
-
-    Duties are registered before the resource they clean up is started. A failed step still closes the ledger.
-    """
-    from owned import Owned
-    ledger = spec.get('ledger')
-    if ledger is None:
-        ledger = Owned('enospc-round')
-    rec = {'status': 'FAIL', 'reason': None, 'gate': False, 'host_started': False, 'failures': [], 'steps': []}
-    host: dict = {}
-    fillers: list = []
-
-    def duty(kind, stop):
-        ledger.register(kind, kind, stop=stop, ended=lambda: True)
-
-    def delete_filler():
-        if spec.get('delete_filler'):
-            spec['delete_filler']()
-        for path in fillers:
-            if path and os.path.lexists(path):
-                os.remove(path)
-
-    try:
-        duty('clone', lambda: spec['delete_clone']() if spec.get('delete_clone') else None)
-        rec['steps'].append('copy')
-        try:
-            spec['copy'](spec.get('source'), spec.get('dest'), spec.get('mount'))
-        except Exception as exc:
-            _fail(rec, 'ENOSPC_STEP', f'copy: {exc}')
-            return rec
-        rec['steps'].append('rebind')
-        try:
-            spec['rebind'](spec.get('dest'))
-        except Exception as exc:
-            _fail(rec, 'ENOSPC_STEP', f'rebind: {exc}')
-            return rec
-        rec['steps'].append('seed')
-        try:
-            spec['seed'](spec.get('dest'))
-        except Exception as exc:
-            _fail(rec, 'ENOSPC_STEP', f'seed: {exc}')
-            return rec
-        host_duty = duty('host', lambda: spec['stop'](host.get('value')) if spec.get('stop') else None)
-        if spec.get('use_ledger'):
-            spec['use_ledger'](ledger, host_duty)
-        rec['steps'].append('start')
-        try:
-            host['value'] = spec['launch'](spec.get('dest'))
-            rec['host_started'] = True
-        except Exception as exc:
-            _fail(rec, 'ENOSPC_STEP', f'start: {exc}')
-            return rec
-        if spec.get('read_hashes'):
-            rec['steps'].append('read_hashes')
-            try:
-                rec['hashes'] = spec['read_hashes'](host['value'], spec.get('dest'))
-            except Exception as exc:
-                _fail(rec, 'ENOSPC_STEP', f'read_hashes: {exc}')
-                return rec
-        duty('filler', delete_filler)
-        rec['steps'].append('low_space')
-        try:
-            left = spec['fill_leaving'](spec.get('mount'), int(spec.get('min_free', enospc.MIN_FREE)) - 1)
-            if isinstance(left, dict) and left.get('path'):
-                fillers.append(left['path'])
-            send = _exchange(spec, 'SendInput', host.get('value'))
-            pause = _exchange(spec, 'PauseRun', host.get('value'))
-            cancel = _exchange(spec, 'CancelRun', host.get('value'))
-            judged = enospc.judge_low_space({
-                'send': send, 'pause': pause, 'cancel': cancel, 'command_row': False, 'input_row': False,
-                'input_accepted': False, 'public_message': False})
-            # The four row flags above are the judge's inputs. This part does not read inputs or SSE,
-            # so the record says they were not observed. A later part must not treat this as that proof.
-            rec['low_space'] = dict(judged, rows_observed=False)
-            if judged['status'] != 'PASS':
-                _fail(rec, judged['reason'], judged['failures'])
-                return rec
-        except Exception as exc:
-            _fail(rec, 'ENOSPC_STEP', f'low_space: {exc}')
-            return rec
-        rec['steps'].append('enospc')
-        try:
-            filled = spec['fill_to_enospc'](spec.get('mount'))
-            if isinstance(filled, dict) and filled.get('path'):
-                fillers.append(filled['path'])
-            full = _exchange(spec, 'SendInput', host.get('value'))
-            if full.get('status') == 202:
-                _fail(rec, 'LOW_SPACE_ACCEPTED', 'SendInput returned 202 on a full disk')
-                return rec
-            if full.get('status') != 503:
-                _fail(rec, 'FULL_DISK_STATUS', full.get('status'))
-                return rec
-            health = spec['healthz'](host.get('value'))
-            segments = dict(spec['segments'](spec.get('dest')), disk_full=True, healthz=health)
-            judged = enospc.judge_log_rotation(segments)
-            rec['rotation'] = judged
-            if judged['status'] != 'PASS':
-                _fail(rec, judged['reason'], judged['failures'])
-                return rec
-        except Exception as exc:
-            _fail(rec, 'ENOSPC_STEP', f'enospc: {exc}')
-            return rec
-        rec['steps'].append('recover')
-        try:
-            delete_filler()
-            fillers.clear()
-            recovered = _exchange(spec, 'SendInput', host.get('value'))
-            if recovered.get('status') != 202:
-                _fail(rec, 'RECOVER_SEND', recovered.get('status'))
-                return rec
-            cancelled = _exchange(spec, 'CancelRun', host.get('value'))
-            if cancelled.get('status') != 202:
-                _fail(rec, 'RECOVER_CANCEL', cancelled.get('status'))
-                return rec
-        except Exception as exc:
-            _fail(rec, 'ENOSPC_STEP', f'recover: {exc}')
-            return rec
-        rec['steps'].append('stop')
-        try:
-            if spec.get('stop'):
-                spec['stop'](host.get('value'))
-        except Exception as exc:
-            _fail(rec, 'ENOSPC_STEP', f'stop: {exc}')
-            return rec
-        rec['steps'].append('readback')
-        try:
-            judged = enospc.judge_reference(spec['readback'](spec.get('dest')))
-            rec['reference'] = judged
-            if judged['status'] != 'PASS':
-                _fail(rec, judged['reason'], judged['failures'])
-                return rec
-        except Exception as exc:
-            _fail(rec, 'ENOSPC_STEP', f'readback: {exc}')
-            return rec
-        rec['steps'].append('cleanup')
-        try:
-            if spec.get('delete_clone'):
-                spec['delete_clone']()
-            if spec.get('prove_empty'):
-                emptiness = enospc.judge_emptiness(spec['prove_empty']())
-                rec['emptiness'] = emptiness
-                if emptiness['status'] != 'PASS':
-                    _fail(rec, emptiness['reason'], emptiness['failures'])
-                    return rec
-        except Exception as exc:
-            _fail(rec, 'ENOSPC_STEP', f'cleanup: {exc}')
-            return rec
-        rec['status'] = 'PASS'
-        rec['reason'] = None
-        return rec
-    finally:
-        rec['gate'] = False
-        if rec['failures']:
-            rec['status'] = 'FAIL'
-            rec['reason'] = rec['failures'][0]['code']
-        try:
-            ledger.close()
-        except Exception as exc:
-            _fail(rec, 'CLEANUP', f'{type(exc).__name__}: {exc}')
-            rec['status'] = 'FAIL'
-            rec['reason'] = rec['reason'] or 'CLEANUP'
-
-
-def _write(evidence, rec) -> dict:
-    """A top-level status the round tests read, and the subcase shape the collector accepts.
-
-    `m4/*/record.json` is a subcase. A file that is not one makes the measurement seal raise.
-    `gate` stays false on both the top level and the nested record (mode component).
-    """
-    rec = dict(rec)
-    rec['gate'] = False
-    rec['subcase'] = 'enospc'
-    rec['record'] = {'gate': False, 'mode': 'component', 'status': rec.get('status'),
-                     'reason': rec.get('reason'), 'host_started': bool(rec.get('host_started'))}
-    rec['files'] = []
-    path = Path(evidence) / 'm4' / 'enospc' / 'record.json'
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        import collect
-        collect.bound_json(Path(evidence), path, rec)
-    except Exception:
-        path.write_text(json.dumps(rec, indent=2, sort_keys=True, default=str) + '\n')
-    return rec
-
-
-def finish(evidence, gate=False) -> dict:
-    """Write the round record. `gate` is ignored: the record is always gate false and this never raises."""
-    del gate
-    evidence = Path(evidence)
-    rec = {'status': 'FAIL', 'reason': 'FACILITY_MISSING', 'gate': False, 'host_started': False,
-           'failures': [], 'steps': []}
-    try:
-        from fixture.disk import REPO
-        infra = REPO / '.hoh-dev' / 'test-infra.json'
-        try:
-            validated = enospc.validate(enospc.load_record(infra, key='enospc_clone'))
-        except enospc.FacilityMissing as exc:
-            rec['detail'] = str(exc)
-            return _write(evidence, rec)
-        try:
-            rec = execute(_production_spec(evidence, validated))
-        except Exception as exc:
-            rec = {'status': 'FAIL', 'reason': 'ENOSPC_ROUND', 'gate': False, 'host_started': False,
-                   'failures': [{'code': 'ENOSPC_ROUND', 'detail': f'{type(exc).__name__}: {exc}'}], 'steps': []}
-        rec['gate'] = False
-        return _write(evidence, rec)
-    except Exception as exc:
-        rec['detail'] = f'{type(exc).__name__}: {exc}'
-        rec['gate'] = False
-        rec['host_started'] = False
-        try:
-            return _write(evidence, rec)
-        except Exception:
-            return rec
-
-
 def _tree_shas(root: Path) -> dict:
     out = {}
-    if not root.is_dir():
-        return out
     for dirpath, _dirs, names in os.walk(root):
         for name in names:
             path = Path(dirpath) / name
@@ -258,154 +67,220 @@ def _tree_shas(root: Path) -> dict:
     return out
 
 
-def _production_spec(evidence, validated) -> dict:
-    """The real round: copy the prepared fixture onto the recorded clone mount and drive the candidate through HTTP.
+class Round:
+    """The steps in their order, each a method; every resource is a duty of `ledger` before it can exist."""
 
-    The host is the private manager's (decision 1: no direct __host). Callers reach this only after enospc_clone
-    validated, so a missing facility never gets here and the 64 MiB mount is never filled.
-    """
-    import collect
-    import clone_project
-    evidence = Path(evidence)
-    mount, cap = validated['mount'], enospc.fill_cap(validated)
-    fixture = collect.read_bound(evidence, evidence / 'm4/fixture.json')['fixture']
-    manifest_path = collect.checked_file(evidence, fixture['manifest'])
-    manifest = json.loads(Path(manifest_path).read_text())
-    builds = collect.read_bound(evidence, evidence / 'm4/builds.json')['builds']
-    helper = builds['helper']['binary']
-    hoh = builds['candidate']['binaries']['hoh']['path']
-    run_id = manifest['readback']['iterations'][0][0]
-    # One project, not the fixture root: the image bound is one state.db plus its objects.
-    # fixture_verify already materialized that project at each clone's root/project.
-    stored = json.loads(Path(collect.checked_file(evidence, fixture['record'])).read_text())['record']
-    clones = {c['name']: Path(c['root']) / 'project' for c in stored['clones']}
-    source = str(clones['backfill-normal'])
-    dest = str(Path(mount) / 'enospc-clone')
-    state: dict = {'service': None, 'handle': None, 'seeded': None, 'objects': None, 'attempts': None,
-                   'ledger': None, 'host_duty': None}
+    def __init__(self, inputs, held, ledger, work, rec):
+        self.inputs, self.held, self.ledger, self.work, self.rec = inputs, held, ledger, work, rec
+        self.project = held.path / 'project'
+        self.service = self.handle = self.host = self.host_duty = self.client_duty = None
+        self.identity = None     # (pid, start time, boot id) of the round's host
+        self.directory = ledger.register('directory', str(held.path), stop=self._remove, ended=held.absent)
+        self.steps = (self.clean, self.create, self.copy, self.rebind, self.seed, self.start, self.low_space,
+                      self.full_disk, self.recover, self.stop, self.readback)
 
-    def use_ledger(ledger, host_duty):
-        state['ledger'] = ledger
-        state['host_duty'] = host_duty
+    # -- duties --------------------------------------------------------------------------------------------------
+    def _remove(self):
+        """The directory goes only when the host that wrote in it (and the client that starts it) is proven ended."""
+        if self.host_duty is not None and self.host_duty.proof is None:
+            raise enospc.FacilityError('CLONE_KEPT', f'{self.held.path}: its host is not proven ended')
+        return self.held.remove()
 
-    def copy(src, dst, recorded):
-        return enospc.copy_under(src, dst, recorded)
+    def _stop_host(self):
+        return None if self.handle is None else self.handle.stop()
 
-    def rebind(project):
-        return clone_project.rebind(helper, project, fixture['root'])
-
-    def seed(project):
-        state['seeded'] = enospc.seed_logs(Path(project) / '.hoh')
-        return state['seeded']
-
-    def launch(project):
+    def _host_ended(self):
+        """Fresh: the unit is inactive and the recorded process is gone. Not launched: only the client starts a host."""
         import private
-        import backfill
+        if self.handle is None:
+            return True
+        state = self.service.p.show(private.host_unit(self.project), 'LoadState,ActiveState,SubState')
+        return private.unit_gone(state) and not (self.identity and private.alive_as(*self.identity[:2]))
+
+    def _discard(self):
+        return {name: self.held.discard(name) for name in list(self.held.files)}
+
+    def _fillers_gone(self):
+        return all(self.held.absent(name) for name in self.held.files)
+
+    # -- steps ---------------------------------------------------------------------------------------------------
+    def clean(self):
+        left = self.held.entries()
+        if enospc.judge_emptiness(left)['status'] != 'PASS':
+            raise enospc.FacilityError('FACILITY_DIRTY', f'{self.held.mount} holds {left}')
+
+    def create(self):
+        self.held.create()
+
+    def copy(self):
+        shutil.copytree(self.inputs['source'], self.project)
+
+    def rebind(self):
+        self.rec['project_row'] = clone_project.rebind(self.inputs['helper'], self.project,
+                                                       self.inputs['fixture_root'])
+
+    def seed(self):
+        self.seeded = enospc.seed_logs(self.project / '.hoh', segment=enospc.SEGMENT_BYTES)['files']
+        self.trees = self._trees()
+
+    def _trees(self):
+        return {name: _tree_shas(self.project / '.hoh' / name) for name in ('attempts', 'objects')}
+
+    def start(self):
+        import private
         from fixture import disk
-        ledger = state.get('ledger')
-        if ledger is None:
-            raise RuntimeError('the round ledger is not bound')
-        state['objects'] = _tree_shas(Path(project) / '.hoh' / 'objects')
-        state['attempts'] = _tree_shas(Path(project) / '.hoh' / 'attempts')
-        run = collect.begin(evidence)
-        svc = private.Backfill(disk.DISK_PARENT, f"{run['exec_id']}-enospc", hoh, [Path(project)])
-        state['service'] = svc
-        svc.start()
-        handle = svc.launch('enospc', Path(project), run_id)
-        state['handle'] = handle
-        client_ledger = ledger.child('enospc-client')
-        box: dict = {}
+        self.host_duty = self.ledger.register('host', str(self.project), stop=self._stop_host,
+                                              ended=self._host_ended, creates=[self.directory])
+        self.service = private.Backfill(disk.DISK_PARENT, f'{self.inputs["exec_id"]}-enospc', self.inputs['hoh'],
+                                        [self.project])
+        self.rec['private'] = self.service.records
+        self.service.start()
+        handle = self.handle = self.service.launch('enospc', self.project, self.inputs['run_id'])
+        kid = self.ledger.child('enospc-client')
+        self.ledger.own('client', handle.client_identity, start=lambda: handle.client(kid),
+                        stop=lambda: handle.client_stop(None), ended=lambda: handle.client_ended(None),
+                        creates=[self.host_duty, kid.place])
+        self.client_duty = self.ledger.duties[-1]
+        first = backfill.wait_ready(self.project, now(), self.work.remaining(backfill.FIRST_READY_S))
+        self.identity, self.host = first['identity'], first['host']
+        self.rec.update(host_started=self.identity is not None, host_identity=self.identity)
+        if not first['ready_mono']:
+            raise RuntimeError('the candidate host did not become ready')
+        bad = backfill.unit_mismatch(self.identity, handle.unit(self.identity[0]), restarts=0)
+        if bad:
+            raise RuntimeError(f'the ready host is not its unit: {bad}')
 
-        def client_stop():
-            client = box.get('client')
-            if handle.client_stop is not None:
-                return handle.client_stop(client)
-            return None
-
-        def client_ended():
-            if 'client' not in box:
-                return handle.client_ended(None) if handle.client_ended is not None else None
-            if handle.client_ended is not None:
-                return handle.client_ended(box['client'])
-            return None
-
-        creates = [client_ledger.place]
-        if state.get('host_duty') is not None:
-            creates.insert(0, state['host_duty'])
-        box['client'] = ledger.own(
-            'client', handle.client_identity, start=lambda: handle.client(client_ledger),
-            stop=client_stop, ended=client_ended, creates=creates)
-        first = backfill.wait_ready(project, backfill.deadline_now(), backfill.FIRST_READY_S)
-        info = first.get('host') if first.get('ready_mono') else None
-        if not info or 'port' not in info or 'token' not in info:
-            raise RuntimeError('the candidate host did not become ready with port and token')
-        return {'port': info['port'], 'token': info['token'], 'pid': info.get('pid')}
-
-    def stop(host):
-        del host
-        handle, svc = state.get('handle'), state.get('service')
-        state['handle'] = None
-        state['service'] = None
-        errors = []
-        if handle is not None:
-            try:
-                handle.stop()
-            except Exception as exc:
-                errors.append(exc)
-        if svc is not None:
-            try:
-                svc.p.close()
-            except Exception as exc:
-                errors.append(exc)
-        if errors:
-            raise errors[0]
-
-    def exchange(host, method, path, body):
+    def _send(self, kind, step):
+        """One command, its answer kept in the record before anything is judged."""
         import scale_probe
-        from deadline import Deadline
-        return scale_probe.exchange(host, method, path, Deadline.after(30), body)
+        answers = self.rec['answers']
+        payload = {'text': 'x' * (32 << 10), 'target_role': None, 'input_kind': 'REPLY'} if kind == 'SendInput' \
+            else {'reason': kind}
+        command = f's2d-{self.inputs["exec_id"]}-{len(answers)}'
+        got = scale_probe.exchange(self.host, 'POST', '/v1/commands', self.work.earliest(Deadline.after(REQUEST_S)), {
+            'schema_version': '1.0', 'command_id': command, 'idempotency_key': f'{command}-key', 'kind': kind,
+            'run_id': self.inputs['run_id'], 'expected_revision': 0, 'payload': payload})
+        answers.append({'step': step, 'kind': kind, 'command_id': command, 'status': got['status'],
+                        'body': got['body'], 'late': got.get('late', False), 'error': got.get('error')})
+        return answers[-1]
 
-    def healthz(host):
-        import backfill
-        from deadline import Deadline
-        return 200 if backfill.healthz(host['port'], Deadline.after(backfill.HEALTHZ_S)) else 0
+    def _fill(self, name, leave=None):
+        if 'fills' not in self.rec:
+            self.ledger.register('filler', f'{self.held.path}/filler-*', stop=self._discard, ended=self._fillers_gone)
+        seen = self.rec.setdefault('fills', {})[name] = {}
+        self.held.fill(f'filler-{name}', seen, leave)
+        return seen
 
-    def segments(project):
-        seeded_files = (state.get('seeded') or {}).get('files') or {}
-        seeded = {name: meta['sha256'] for name, meta in seeded_files.items()}
-        log_dir = Path(project) / '.hoh'
-        after = {}
-        if log_dir.is_dir():
-            for path in log_dir.iterdir():
-                if path.is_file() and (path.name == 'host.log' or path.name.startswith('host.log.')):
-                    after[path.name] = {'sha256': enospc._sha256(path), 'bytes': path.stat().st_size}
-        return {'seeded': seeded, 'after': after,
-                'attempts_same': _tree_shas(Path(project) / '.hoh' / 'attempts') == (state.get('attempts') or {}),
-                'objects_same': _tree_shas(Path(project) / '.hoh' / 'objects') == (state.get('objects') or {})}
+    def low_space(self):
+        self._fill('low', enospc.MIN_FREE - 1)
+        facts = {kind: self._send(name, 'low_space') for kind, name in
+                 (('send', 'SendInput'), ('pause', 'PauseRun'), ('cancel', 'CancelRun'))}
+        # This part does not read rows: the record says they were not observed.
+        self._judge('low_space', enospc.judge_low_space, facts)
+        self.rec['low_space']['rows_observed'] = False
 
-    def readback(project):
-        before = state.get('objects') or {}
-        after = _tree_shas(Path(project) / '.hoh' / 'objects')
-        objects = []
-        for path, sha in sorted(before.items()):
-            objects.append({'path': path, 'expected': sha, 'actual': after.get(path), 'missing': path not in after})
-        for path, sha in sorted(after.items()):
-            if path not in before:
-                objects.append({'path': path, 'expected': None, 'actual': sha, 'missing': False})
-        missing = sum(1 for item in objects if item['missing'])
-        return {'objects': objects, 'digest_same': before == after, 'deletions': missing}
+    def full_disk(self):
+        import private
+        filled = self._fill('full')
+        full = self._send('SendInput', 'full_disk')
+        if full['status'] == 202:
+            _fail(self.rec, 'LOW_SPACE_ACCEPTED', 'SendInput returned 202 on a full disk')
+        elif full['status'] != 503:
+            _fail(self.rec, 'FULL_DISK_STATUS', full['status'])
+        # The same host, not one its unit restarted.
+        alive = private.alive_as(*self.identity[:2]) and \
+            backfill.healthz(self.host['port'], self.work.earliest(Deadline.after(backfill.HEALTHZ_S)))
+        after = {path.name: {'sha256': enospc._sha256(path), 'bytes': path.stat().st_size}
+                 for path in (self.project / '.hoh').glob('host.log*')}
+        trees = self._trees()
+        self._judge('rotation', enospc.judge_log_rotation, {
+            'seeded': {name: meta['sha256'] for name, meta in self.seeded.items()}, 'after': after,
+            'attempts_same': trees['attempts'] == self.trees['attempts'],
+            'objects_same': trees['objects'] == self.trees['objects'],
+            'disk_full': filled['errno'] == errno.ENOSPC, 'healthz': 200 if alive else 0})
 
-    def delete_clone():
-        import shutil
-        if os.path.isdir(dest):
-            shutil.rmtree(dest)
+    def recover(self):
+        self._discard()
+        for kind, code in (('SendInput', 'RECOVER_SEND'), ('CancelRun', 'RECOVER_CANCEL')):
+            status = self._send(kind, 'recover')['status']
+            if status != 202:
+                _fail(self.rec, code, status)
 
-    return {'mount': mount, 'source': source, 'dest': dest, 'copy': copy, 'rebind': rebind, 'seed': seed,
-            'launch': launch, 'use_ledger': use_ledger, 'stop': stop, 'exchange': exchange,
-            'healthz': healthz, 'segments': segments,
-            'readback': readback,
-            'fill_leaving': lambda path, leave: enospc.fill_leaving(path, leave, recorded_mount=mount, cap=cap),
-            'fill_to_enospc': lambda path: enospc.fill_to_enospc(path, recorded_mount=mount, cap=cap),
-            'delete_filler': lambda: None, 'delete_clone': delete_clone,
-            'prove_empty': lambda: enospc.prove_empty(mount), 'min_free': enospc.MIN_FREE,
-            'run_id': run_id, 'revision': 0}
+    def stop(self):
+        for duty in (self.client_duty, self.host_duty):
+            self.ledger.end(duty)
+        if self.host_duty.proof is None:
+            raise enospc.FacilityError('HOST_STOP', 'the host is not proven ended: its store is not read')
+
+    def readback(self):
+        before, after = self.trees['objects'], _tree_shas(self.project / '.hoh/objects')
+        objects = [{'path': path, 'expected': sha, 'actual': after.get(path), 'missing': path not in after}
+                   for path, sha in sorted(before.items())]
+        self._judge('reference', enospc.judge_reference, {
+            'objects': objects, 'digest_same': all(after.get(path) == sha for path, sha in before.items()),
+            'deletions': sum(item['missing'] for item in objects)})
+
+    def _judge(self, name, judge, facts):
+        self.rec[name] = got = judge(facts)
+        self.rec['failures'] += got['failures']
+
+
+def execute(inputs, held, bound, rec) -> None:
+    """Every step in order, then the cleanup, which runs whatever ended the steps, then the final readbacks."""
+    ledger = Owned('enospc-round')
+    work = Deadline(bound.end - CLEANUP_S)
+    try:
+        with _ends(work), candidate_readback.budget(work):
+            for step in Round(inputs, held, ledger, work, rec).steps:
+                rec['steps'].append(step.__name__)
+                held.check()
+                step()
+    except Exception as exc:
+        _fail(rec, getattr(exc, 'code', 'ENOSPC_STEP'), f'{rec["steps"][-1]}: {type(exc).__name__}: {exc}')
+    finally:
+        try:
+            with _ends(bound):
+                ledger.close()
+                if held.created is not None and held.absent():
+                    rec['emptiness'] = enospc.judge_emptiness(held.entries())
+                    rec['failures'] += rec['emptiness']['failures']
+        except Exception as exc:
+            _fail(rec, 'CLEANUP', f'{type(exc).__name__}: {exc}')
+        finally:
+            rec['resources'] = ledger.rows()
+            if held.created is not None and not held.absent():
+                _fail(rec, 'CLONE_KEPT', str(held.path))
+            if not all_ended(rec['resources']):
+                _fail(rec, 'ROUND_STOP', [r['kind'] for r in rec['resources'] if r.get('ended') is not True])
+
+
+def run(evidence, inputs, bound, field, say) -> None:
+    """The round, its record and the phase's `field`. Only an interrupt leaves it, after the cleanup and the record."""
+    rec = {'gate': False, 'mode': 'component', 'status': 'FAIL', 'reason': 'ROUND_INTERRUPTED', 'host_started': False,
+           'failures': [], 'steps': [], 'answers': []}
+    try:
+        if Deadline(bound.end - CLEANUP_S - WORK_MIN_S).expired():
+            rec.update(status='NOT_EXECUTED', reason='ROUND_BUDGET', left_s=bound.remaining())
+            return
+        try:
+            with enospc.hold(INFRA, f'round-{inputs["exec_id"]}') as held:
+                execute(inputs, held, bound, rec)
+        except Exception as exc:
+            _fail(rec, getattr(exc, 'code', 'ENOSPC_ROUND'), f'{type(exc).__name__}: {exc}')
+        rec.update(status='FAIL' if rec['failures'] else 'PASS',
+                   reason=rec['failures'][0]['code'] if rec['failures'] else None)
+    finally:
+        _write(Path(evidence), rec, field, say)
+
+
+def _write(evidence, rec, field, say) -> None:
+    """The one writer (D6). A record that cannot be written is said and named in the field, with what was seen."""
+    path = evidence / 'm4/enospc/record.json'
+    field.update(name='enospc', status=rec['status'], reason=rec['reason'], record=None)
+    try:
+        collect.bound_json(evidence, path, {'subcase': 'enospc', 'record': rec, 'files': []})
+        field['record'] = {'path': collect.relative(evidence, path), 'sha256': collect.sha256_file(path)}
+    except Exception as exc:
+        field.update(status='FAIL', reason='RECORD_WRITE', error=f'{type(exc).__name__}: {exc}',
+                     seen={key: rec[key] for key in ('status', 'reason', 'host_started', 'steps')})
+        say(f'warning: m4/enospc/record.json: {type(exc).__name__}: {exc}')
