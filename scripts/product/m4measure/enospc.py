@@ -1,8 +1,7 @@
 """The ENOSPC facility (DC-S2D-ROUND D3, D4) and the judges of its round (S2D-R2, R3, R9; D7).
 
 `hold` proves the recorded loop mount once and keeps its directory descriptor for the whole round. Everything the round
-writes lies in the one directory it creates below that descriptor, and only that directory, by its (dev, ino), is ever
-removed. A facility that is missing or not what test-infra.json records is a failure, never a skip. Judges take facts
+writes lies in its own directory. Only its fillers are removed. A facility that is missing or not what test-infra.json records is a failure, never a skip. Judges take facts
 and do not drive a host.
 """
 from __future__ import annotations
@@ -14,8 +13,6 @@ import math
 import os
 import stat
 from pathlib import Path
-
-import lifecycle
 
 SEGMENT_BYTES = 8_388_608
 SEGMENTS = 5
@@ -193,15 +190,23 @@ class Held:
         st = os.statvfs(self.fd)
         return st.f_bavail * st.f_frsize
 
-    def entries(self) -> dict:
-        """What the image holds: the names at its root and those in lost+found. One we cannot read is not empty."""
+    def entries(self) -> None:
+        """Exactly ext4's empty lost+found, on this device, before the first write."""
         self.check()
         names = sorted(os.listdir(self.fd))
+        if names != [LOST_FOUND]:
+            raise FacilityError('FACILITY_DIRTY', f'{self.mount} holds {names}')
         try:
-            lost = sorted(os.listdir(f'{self.mount}/{LOST_FOUND}')) if LOST_FOUND in names else []
+            fd = os.open(LOST_FOUND, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
+            try:
+                if os.fstat(fd).st_dev != os.fstat(self.fd).st_dev:
+                    raise FacilityError('FACILITY_DIRTY', f'{LOST_FOUND} is on another device')
+                if left := os.listdir(fd):
+                    raise FacilityError('FACILITY_DIRTY', f'{LOST_FOUND} holds {left}')
+            finally:
+                os.close(fd)
         except OSError as exc:
             raise FacilityError('FACILITY_DIRTY', f'{LOST_FOUND} cannot be read: {exc}') from None
-        return {'entries': names, 'lost_found': lost}
 
     def create(self) -> None:
         """The round's directory. One that is already there is not ours: refused, and never deleted."""
@@ -275,20 +280,12 @@ class Held:
             os.unlink(name, dir_fd=directory)
         return 'removed'
 
-    def absent(self, name=None) -> bool:
-        """A readback under the held descriptor: the filler `name`, or the round's directory, is not there."""
+    def absent(self, name) -> bool:
         try:
-            os.stat(self.name if name is None else f'{self.name}/{name}', dir_fd=self.fd, follow_symlinks=False)
+            os.stat(f'{self.name}/{name}', dir_fd=self.fd, follow_symlinks=False)
         except FileNotFoundError:
             return True
         return False
-
-    def remove(self) -> str:
-        """The round's directory, by the identity recorded when it was created. Without one nothing is removed."""
-        if self.created is None:
-            return 'not_created'
-        self.check()
-        return lifecycle.remove_root(self.path, self.created)
 
 
 @contextlib.contextmanager
@@ -438,14 +435,6 @@ def judge_low_space(facts) -> list:
     if not facts['controls_persisted']:
         failures.append({'code': 'CONTROL_NOT_PERSISTED', 'detail': 'PauseRun or CancelRun has no command row'})
     return failures + [{'code': code, 'detail': key} for key, code in _ROWS if facts[key]]
-
-
-@_judge({'entries': (str,), 'lost_found': (str,)})
-def judge_emptiness(facts) -> list:
-    """Nothing on the image but ext4's own lost+found, and nothing in that."""
-    left = [name for name in facts['entries'] if name != LOST_FOUND]
-    left += [f'{LOST_FOUND}/{name}' for name in facts['lost_found']]
-    return [{'code': 'MOUNT_NOT_EMPTY', 'detail': left}] if left else []
 
 
 def judge_step_times(facts, required=PHASE_STEPS) -> dict:

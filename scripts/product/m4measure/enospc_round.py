@@ -25,10 +25,10 @@ from deadline import Deadline, now
 from owned import Owned, all_ended
 
 INFRA = Path(__file__).resolve().parents[3] / '.hoh-dev/test-infra.json'
-CLEANUP_S = 40.0     # the cleanup's own part of the bound: the client's and the host's stops, the directory's removal
+CLEANUP_S = 40.0     # the cleanup's own part of the bound: the client's and the host's stops, the fillers and the record
 WORK_MIN_S = 60.0    # less could not even reach the bound of the host's first ready: nothing is started
 REQUEST_S = 30.0
-JUDGED = ('low_space', 'rotation', 'reference', 'emptiness')   # one that was not reached is `not_observed`
+JUDGED = ('low_space', 'rotation', 'reference')   # one that was not reached is `not_observed`
 
 
 class Late(Exception):
@@ -76,17 +76,10 @@ class Round:
         self.project = held.path / 'project'
         self.service = self.handle = self.host = self.host_duty = self.client_duty = None
         self.identity = None     # (pid, start time, boot id) of the round's host
-        self.directory = ledger.register('directory', str(held.path), stop=self._remove, ended=held.absent)
         self.steps = (self.clean, self.create, self.copy, self.rebind, self.seed, self.start, self.low_space,
                       self.full_disk, self.recover, self.stop, self.rows, self.readback)
 
     # -- duties --------------------------------------------------------------------------------------------------
-    def _remove(self):
-        """The directory goes only when the host that wrote in it (and the client that starts it) is proven ended."""
-        if self.host_duty is not None and self.host_duty.proof is None:
-            raise enospc.FacilityError('CLONE_KEPT', f'{self.held.path}: its host is not proven ended')
-        return self.held.remove()
-
     def _stop_host(self):
         return None if self.handle is None else self.handle.stop()
 
@@ -106,9 +99,7 @@ class Round:
 
     # -- steps ---------------------------------------------------------------------------------------------------
     def clean(self):
-        left = self.held.entries()
-        if enospc.judge_emptiness(left)['status'] != 'PASS':
-            raise enospc.FacilityError('FACILITY_DIRTY', f'{self.held.mount} holds {left}')
+        self.held.entries()
 
     def create(self):
         self.held.create()
@@ -139,8 +130,7 @@ class Round:
     def start(self):
         import private
         from fixture import disk
-        self.host_duty = self.ledger.register('host', str(self.project), stop=self._stop_host,
-                                              ended=self._host_ended, creates=[self.directory])
+        self.host_duty = self.ledger.register('host', str(self.project), stop=self._stop_host, ended=self._host_ended)
         self.service = private.Backfill(disk.DISK_PARENT, f'{self.inputs["exec_id"]}-enospc', self.inputs['hoh'],
                                         [self.project])
         self.rec['private'] = self.service.records
@@ -272,15 +262,10 @@ def execute(inputs, held, bound, rec) -> None:
         try:
             with _ends(bound):
                 ledger.close()
-                if held.created is not None and held.absent():
-                    rec['emptiness'] = enospc.judge_emptiness(held.entries())
-                    rec['failures'] += rec['emptiness']['failures']
         except Exception as exc:
             _fail(rec, 'CLEANUP', f'{type(exc).__name__}: {exc}')
         finally:
             rec['resources'] = ledger.rows()
-            if held.created is not None and not held.absent():
-                _fail(rec, 'CLONE_KEPT', str(held.path))
             if not all_ended(rec['resources']):
                 _fail(rec, 'ROUND_STOP', [r['kind'] for r in rec['resources'] if r.get('ended') is not True])
 
