@@ -976,7 +976,7 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         use super::hold_file;
         const IDLE: &str = "t10-idle";
         // The orchestrator's time to end it: the load's Attempt to its end, the index to ready, the window itself.
-        const IDLE_NS: i64 = 150 * SECOND;
+        const IDLE_NS: i64 = if cfg!(test) { 2 } else { 150 } * SECOND;
         let k = format!("{}-1", SIZES[1].name());
         self.section
             .env
@@ -1193,6 +1193,8 @@ mod tests {
         mute: Option<(u64, Mute)>,
         /// The first row at 80 columns and at the wide size.
         top: Option<[&'static str; 2]>,
+        /// The answer to the idle hold in place of the right one; empty: none ever comes.
+        idle: Option<&'static str>,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1377,7 +1379,11 @@ mod tests {
                 assert_eq!(ask, json!({"id": "t10-idle", "hold_ms": 0}));
                 assert!(self.load.is_none(), "idle under the load");
                 self.held = true;
-                self.write(&hold("on"), &json!({"id": "t10-idle"}));
+                match self.way.idle {
+                    None => self.write(&hold("on"), &json!({"id": "t10-idle"})),
+                    Some("") => {}
+                    Some(raw) => self.write(&hold("on"), &serde_json::from_str(raw).unwrap()),
+                }
             }
             let Some((size, began, n)) = self.load else {
                 return false;
@@ -1649,6 +1655,37 @@ mod tests {
         assert!(live.close(), "the master's last descriptor is open");
         fake.join().unwrap();
         (result, view, seen)
+    }
+
+    /// The idle hold's one answer is exactly its id. Another one, one that brings anything more (a time would be evidence of
+    /// its own), and none within the bound end the run with their `stop` line's reason and exit code 1 (S2C2-R-151).
+    #[test]
+    fn t10s2c_an_idle_answer_that_is_wrong_has_more_or_never_comes_ends_the_run() {
+        let wrong = "observation_invalid: wrong T10 idle answer";
+        for (idle, why) in [
+            (None, None),
+            (Some(r#"{"id": "t05-idle"}"#), Some(wrong)),
+            (Some(r#"{"id": "t10-idle", "mono_ns": 1}"#), Some(wrong)),
+            (Some("[]"), Some(wrong)),
+            (Some(""), Some("did not appear within")),
+        ] {
+            let way = Way {
+                idle,
+                ..Way::default()
+            };
+            let (result, _, _) = played(way, 5_000, |script| {
+                script.editor()?;
+                script.idle()
+            });
+            match why {
+                None => result.unwrap(),
+                Some(why) => {
+                    let (said, code) = super::super::stopped(&*result.unwrap_err());
+                    assert!(said.contains(why), "{idle:?}: {said}");
+                    assert_eq!(code, 1, "{idle:?}");
+                }
+            }
+        }
     }
 
     /// The paced inputs of a view: each its start, relative to its slot; its outcome.
