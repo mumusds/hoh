@@ -10,6 +10,10 @@
 //! with tmux's mouse on, which adds the mouse-capture clause. Each finished variant is recorded in
 //! `HOH_TUI_MATRIX_RECORD`; the tui-pty script requires each name to have run and every variant to
 //! be recorded (scripts/product/tui_matrix_gate.py).
+//!
+//! `test_015_01_<path>` (M4-T07 S4b-2 2b-1) is the last column and the exact fit at 80, 120 and 180 columns on that
+//! path (`keyboard/width.rs`; CR-048 decision 2 proof 2, CR048-001), one record per width for the same gate. It is a
+//! part of AC-015-01, not the whole of it: the corpus drawn on every path is not in these tests.
 
 #![cfg(feature = "tui-acceptance")]
 #![forbid(clippy::disallowed_methods)]
@@ -77,4 +81,37 @@ fn test_015_02_ssh() -> R {
 #[test]
 fn test_015_02_ssh_tmux() -> R {
     run_path(Kind::SshTmux { mouse: false })
+}
+
+/// The delivery table and the path's identity first (`install`), as the keyboard set does. The direct path delivers
+/// every byte as it is and has no wrapper: the empty table says so, and `test_015_02_direct` checks its identity.
+fn run_width(kind: Kind) -> R {
+    let _scope = transport::PathScope::enter();
+    transport::enforce();
+    if matches!(kind, Kind::Direct) {
+        transport::activate(kind);
+    } else {
+        transport::install(kind)?;
+    }
+    keyboard::width::run_last_column()
+}
+
+#[test]
+fn test_015_01_direct() -> R {
+    run_width(Kind::Direct)
+}
+
+#[test]
+fn test_015_01_tmux() -> R {
+    run_width(Kind::Tmux { mouse: false })
+}
+
+#[test]
+fn test_015_01_ssh() -> R {
+    run_width(Kind::Ssh)
+}
+
+#[test]
+fn test_015_01_ssh_tmux() -> R {
+    run_width(Kind::SshTmux { mouse: false })
 }

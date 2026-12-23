@@ -919,6 +919,8 @@ struct Workspace {
     externs: BTreeSet<String>,
     /// The packages from a path (members and path dependencies), by name.
     path_packages: BTreeSet<String>,
+    /// The dependencies met that `MEASURING_DEPENDENCIES` lists.
+    measuring: BTreeSet<String>,
 }
 
 fn names_of_standard_crates() -> BTreeSet<String> {
@@ -1056,6 +1058,7 @@ fn workspace(root: &Path, tc: &Toolchain, locked: bool) -> Result<Workspace, Str
     }
     let member_names: BTreeSet<&str> = ids.iter().map(|i| name(i)).collect::<Result<_, _>>()?;
     let (mut members, mut targets) = (Vec::new(), Vec::new());
+    let mut measuring = BTreeSet::new();
     let externs = family.clone();
     for id in &ids {
         let member = name(id)?;
@@ -1069,11 +1072,21 @@ fn workspace(root: &Path, tc: &Toolchain, locked: bool) -> Result<Workspace, Str
             if member_names.contains(dep_name) || dep_name.starts_with("ratatui") {
                 continue;
             }
-            if let Some(r) = reached(dep)?.into_iter().find(|n| n.starts_with("ratatui")) {
+            let below = reached(dep)?;
+            if let Some(r) = below.iter().find(|n| n.starts_with("ratatui")) {
                 return Err(format!(
                     "{member}: depends on {dep_name}, which depends on {r}: the inventory reads ratatui through the \
                      product's own MIR only"
                 ));
+            }
+            if let Some(r) = below.iter().find(|n| DRAW_PACKAGES.contains(n)) {
+                if !MEASURING_DEPENDENCIES.iter().any(|(n, _)| *n == dep_name) {
+                    return Err(format!(
+                        "{member}: depends on {dep_name}, which depends on {r}: the draw-path guard reads widths \
+                         through the product's own MIR only (MEASURING_DEPENDENCIES)"
+                    ));
+                }
+                measuring.insert(dep_name.to_owned());
             }
         }
         let p = packages
@@ -1090,11 +1103,14 @@ fn workspace(root: &Path, tc: &Toolchain, locked: bool) -> Result<Workspace, Str
             .as_array()
             .ok_or_else(|| shape("dependencies"))?
         {
-            if d["name"].as_str().is_some_and(|n| n.starts_with("ratatui"))
+            if d["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("ratatui") || DRAW_PACKAGES.contains(&n))
                 && let Some(alias) = d["rename"].as_str()
             {
                 return Err(format!(
-                    "{member}: a dependency rename of {} as {alias}: ratatui-family packages must keep their Cargo name",
+                    "{member}: a dependency rename of {} as {alias}: ratatui-family packages and the crates that draw \
+                     or measure must keep their Cargo name",
                     d["name"].as_str().unwrap_or_default()
                 ));
             }
@@ -1153,6 +1169,7 @@ fn workspace(root: &Path, tc: &Toolchain, locked: bool) -> Result<Workspace, Str
         crates,
         externs,
         path_packages,
+        measuring,
     })
 }
 
@@ -1670,6 +1687,8 @@ struct MirBody {
     runs: Vec<Vec<String>>,
     trait_calls: Vec<(Vec<String>, String)>,
     forbidden_literals: Vec<String>,
+    /// The drawing and measuring items this body names (`draw_items`), for the draw-path guard.
+    draws: BTreeSet<String>,
 }
 
 /// Compile-time environment variables allowed in `hoh-client` `dep-info` (`crates/hoh-client/src/help.rs`).
@@ -2501,6 +2520,7 @@ impl Reader<'_> {
         let mut body_runs: Vec<Vec<String>> = Vec::new();
         let mut body_trait_calls: Vec<(Vec<String>, String)> = Vec::new();
         let mut body_forbidden_literals: Vec<String> = Vec::new();
+        let mut body_draws: BTreeSet<String> = BTreeSet::new();
         // Every ratatui path, by line and first token; the BorderType ones may be consumed by a border_type call.
         let mut mentions: Vec<(usize, usize, Option<String>)> = Vec::new();
         let mut calls: Vec<(usize, &'static str, usize)> = Vec::new();
@@ -2524,6 +2544,7 @@ impl Reader<'_> {
             }
             if !self.by_body {
                 body_trait_calls.extend(extract_trait_calls(t));
+                body_draws.extend(draw_items(t));
             }
             for r in runs(t) {
                 if !self.by_body && r.segs.len() >= 2 {
@@ -2612,6 +2633,7 @@ impl Reader<'_> {
                     runs: body_runs,
                     trait_calls: body_trait_calls,
                     forbidden_literals: body_forbidden_literals,
+                    draws: body_draws,
                 });
         }
         // A variant run that is the whole right-hand side of a line `_N = [const] PATH;`.
@@ -3727,6 +3749,14 @@ fn scan_into(
     out: &Path,
 ) -> Result<Scan, String> {
     let mut s = Scan::default();
+    // The draw-path guard reads these by name too, so their names are kept as ratatui's are.
+    let named = |of: &BTreeSet<String>| -> BTreeSet<String> {
+        of.iter()
+            .cloned()
+            .chain(DRAW_PACKAGES.iter().map(|p| p.replace('-', "_")))
+            .collect()
+    };
+    let (hir_family, hir_externs) = (named(&ws.family), named(&ws.externs));
     // Include potential extern spellings defensively, even though Cargo renames are refused before building.
     let prefixes = ws.family.union(&ws.externs).cloned().collect();
     let members = ws.targets.iter().map(|t| t.krate.clone()).collect();
@@ -3815,8 +3845,8 @@ fn scan_into(
                 .map_err(|e| format!("{place}: hir-tree: {e}"))?;
             let read = read_hir(
                 BufReader::new(child.stdout.take().ok_or("hir-tree: no stdout")?),
-                &ws.family,
-                &ws.externs,
+                &hir_family,
+                &hir_externs,
                 &place,
                 &ws.root,
                 &t.package,
@@ -7025,6 +7055,7 @@ fn mir_body(package: &str, name: &str, runs: &[&[&str]]) -> MirBody {
             .collect(),
         trait_calls: Vec::new(),
         forbidden_literals: Vec::new(),
+        draws: BTreeSet::new(),
     }
 }
 
@@ -8483,4 +8514,584 @@ fn test_t07s4b2_d2_promoted_constants_of_the_seam_are_exempt() {
             "plant accepted: {want} ({hits:?})"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The draw-path guard (CR-048 decision 2, proof 1; DC-T07S4B2-STEP2 Amendment 2, B1 and B2)
+
+/// The packages other than ratatui's own that draw on a terminal or measure text for one.
+const DRAW_PACKAGES: &[&str] = &["crossterm", "unicode-width", "unicode-truncate"];
+
+/// The dependencies that measure text in code of their own, which this scan does not read, and why none of it places a
+/// cell. Any other refuses the scan.
+const MEASURING_DEPENDENCIES: &[(&str, &str)] = &[(
+    "serde-saphyr",
+    "the YAML reader: annotate-snippets aligns the source excerpt of its error text; what it returns is a string, \
+     which the canvas measures again when it is drawn",
+)];
+
+/// Whether a path that starts with `head` is an item of a crate that draws or measures.
+fn draws_or_measures(head: &str) -> bool {
+    head.starts_with("ratatui") || DRAW_PACKAGES.iter().any(|p| p.replace('-', "_") == head)
+}
+
+/// libc's `wc*` functions, and `wcwidth` and `wcswidth` wherever they are declared.
+fn wide_char_call(segs: &[String]) -> bool {
+    segs.iter().any(|s| s == "wcwidth" || s == "wcswidth")
+        || (segs.first().is_some_and(|h| h == "libc")
+            && segs.last().is_some_and(|s| s.starts_with("wc")))
+}
+
+/// `segs` under the one name the lists use. rustc prints a re-exported item by whichever of its paths is shorter in the
+/// crate at hand, so `ratatui::prelude::Line` is `ratatui::text::Line`: `RATATUI` names the paths of one item, the
+/// first of them its own. A path that table does not hold keeps its name, and no list holds it.
+fn canonical(segs: &[String]) -> String {
+    let own = RATATUI.iter().find_map(|(paths, _, _)| {
+        let alias = paths
+            .iter()
+            .find(|p| p.len() <= segs.len() && p.iter().zip(segs).all(|(a, b)| a == b))?;
+        Some((paths[0], alias.len()))
+    });
+    match own {
+        Some((name, n)) => {
+            let rest = segs[n..].iter().map(String::as_str);
+            name.iter()
+                .copied()
+                .chain(rest)
+                .collect::<Vec<_>>()
+                .join("::")
+        }
+        None => segs.join("::"),
+    }
+}
+
+/// The segments of the path that goes on after the `>` at `end` (`..>::width::<T>`), generic arguments left out.
+fn segments_after(t: &[Tok], end: usize) -> Vec<String> {
+    let (mut out, mut k) = (Vec::new(), end + 1);
+    while t.get(k) == Some(&Tok::Colons) {
+        if let Some(s) = ident(t.get(k + 1)) {
+            out.push(s.to_owned());
+            k += 2;
+        } else if let Some(close) = angle_end(t, k + 1) {
+            k = close + 1;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// The items of the drawing and measuring crates a MIR line names, whether it calls them, takes them as a function
+/// pointer or only has a local of their type. A path is its own name (`ratatui::text::Line::width`). A trait method is
+/// `Trait::method` for a trait of these crates and `<Type as Trait>::method` for a type of theirs under another
+/// crate's trait. A method of `m::<impl Type>` is `Type::method` (and `Trait::method` for `impl Trait for Type`), as
+/// rustc prints an impl that is not in its type's module.
+fn draw_items(t: &[Tok]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let watched = |segs: &[String]| draws_or_measures(&segs[0]) || wide_char_call(segs);
+    for r in runs(t) {
+        let mut whole = r.segs.clone();
+        if r.imp
+            && let Some(close) = angle_end(t, r.end + 1)
+        {
+            let method = segments_after(t, close);
+            for inner in runs(&t[r.end + 3..close]) {
+                if watched(&inner.segs) {
+                    out.insert(canonical(&[inner.segs, method.clone()].concat()));
+                }
+            }
+            whole.extend(method);
+        }
+        if watched(&whole) {
+            out.insert(canonical(&whole));
+        }
+    }
+    for open in 0..t.len() {
+        // `<T as Trait>::method` and `<T>::method`; the `<` after `::` is a list of generic arguments.
+        if open > 0 && t[open - 1] == Tok::Colons {
+            continue;
+        }
+        let Some(close) = angle_end(t, open) else {
+            continue;
+        };
+        let method = segments_after(t, close);
+        let inner = &t[open + 1..close];
+        if method.is_empty() || ident(inner.first()) == Some("impl") {
+            continue;
+        }
+        let mut depth = 0usize;
+        let split = inner.iter().position(|token| {
+            match token {
+                Tok::Lt => depth += 1,
+                Tok::Gt => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0 && ident(Some(token)) == Some("as")
+        });
+        let first = |part: &[Tok]| runs(part).into_iter().next().map(|r| r.segs);
+        let owner = first(&inner[..split.unwrap_or(inner.len())]);
+        let method = method.join("::");
+        match split.and_then(|at| first(&inner[at + 1..])) {
+            Some(of) if watched(&of) => {
+                out.insert(format!("{}::{method}", canonical(&of)));
+            }
+            Some(of) => {
+                if let Some(owner) = owner.filter(|o| watched(o)) {
+                    out.insert(format!(
+                        "<{} as {}>::{method}",
+                        canonical(&owner),
+                        of.join("::")
+                    ));
+                }
+            }
+            None => {
+                if let Some(owner) = owner.filter(|o| watched(o)) {
+                    out.insert(format!("{}::{method}", canonical(&owner)));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// An item a body may name: the item, the bodies that may (every one when empty; a body stands for its closures and
+/// constants, `<impl>` for an impl block wherever it is), and why.
+type Listed = (&'static str, &'static [&'static str], &'static str);
+
+/// What the production code outside `tui::canvas` may reach of the crates that draw or measure. An item not here is
+/// refused, by whatever name, trait, closure or pointer it is reached.
+const OUTSIDE_CANVAS: &[Listed] = &[];
+
+/// What `tui::canvas` itself may reach. It draws cells and clears them; it has no text call and no width call of
+/// ratatui's, so a width can only come from the measured table.
+const INSIDE_CANVAS: &[Listed] = &[];
+
+/// A body's name with the source position of its impl block left out.
+fn stable_body(name: &str) -> String {
+    let mut out = String::new();
+    let mut rest = name;
+    while let Some(at) = rest.find("<impl at ") {
+        out.push_str(&rest[..at]);
+        out.push_str("<impl>");
+        let mut depth = 0i32;
+        let end = rest[at..]
+            .find(|c| {
+                depth += i32::from(c == '<') - i32::from(c == '>');
+                depth == 0
+            })
+            .map_or(rest.len(), |n| at + n + 1);
+        rest = &rest[end..];
+    }
+    out + rest
+}
+
+fn in_canvas(package: &str, body: &str) -> bool {
+    package == "hoh-client" && body.starts_with("tui::canvas::")
+}
+
+/// The entry of `list` that lets `body` name `item`.
+fn listing(list: &'static [Listed], body: &str, item: &str) -> Option<&'static Listed> {
+    list.iter().find(|(name, bodies, _)| {
+        *name == item
+            && (bodies.is_empty()
+                || bodies.iter().any(|b| {
+                    body.strip_prefix(b)
+                        .is_some_and(|r| r.is_empty() || r.starts_with("::"))
+                }))
+    })
+}
+
+/// Every item a production body reaches that its list does not hold. Only hoh-client draws: another member's list is
+/// empty.
+fn draw_hits(scan: &Scan) -> Vec<String> {
+    let mut hits = BTreeSet::new();
+    for (profile, bodies) in &scan.mir_bodies {
+        for body in bodies {
+            let name = stable_body(&body.name);
+            let list = match body.package.as_str() {
+                "hoh-client" if in_canvas(&body.package, &name) => INSIDE_CANVAS,
+                "hoh-client" => OUTSIDE_CANVAS,
+                _ => &[],
+            };
+            for item in &body.draws {
+                if listing(list, &name, item).is_none() {
+                    hits.insert(format!(
+                        "rule=DRAW profile={profile} crate={} body={name} item={item}",
+                        body.package
+                    ));
+                }
+            }
+        }
+    }
+    hits.into_iter().collect()
+}
+
+/// A canvas with nothing but listed items, the shape of the product's. `PLANT` stands in `tui`, `INSIDE` in the canvas.
+const DRAW_PLANT: &str = r#"pub mod tui {
+    pub mod canvas {
+        use ratatui::{Frame, buffer::CellDiffOption, layout::Rect, style::Style, text::Line};
+        pub fn line(frame: &mut Frame, area: Rect, text: &Line<'_>) {
+            let area = area.intersection(frame.area());
+            let buf = frame.buffer_mut();
+            for span in &text.spans {
+                buf[(area.x, area.y)]
+                    .set_symbol(&span.content)
+                    .set_style(Style::default())
+                    .set_diff_option(CellDiffOption::Skip);
+            }
+        }
+        INSIDE
+    }
+    pub fn paint(frame: &mut ratatui::Frame) {
+        let area = frame.area();
+        canvas::line(frame, area, &ratatui::text::Line::from("ok"));
+    }
+    PLANT
+}
+"#;
+
+/// The scan of [`DRAW_PLANT`] with `plant` beside the canvas and `inside` in it, `core` a second member the client
+/// depends on, and `deps` more manifest lines of both.
+fn draw_plant(plant: &str, inside: &str, core: &str, deps: &str) -> Result<Scan, String> {
+    let lib = DRAW_PLANT.replace("PLANT", plant).replace("INSIDE", inside);
+    let manifest = |name: &str, more: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\n\
+             {RATATUI_DEPENDENCY}{more}{deps}"
+        )
+    };
+    let client = manifest("hoh-client", "hoh-core = { path = \"../hoh-core\" }\n");
+    scan_of(
+        &[
+            ("crates/hoh-client/src/lib.rs", lib.as_str()),
+            ("crates/hoh-client/Cargo.toml", client.as_str()),
+            ("crates/hoh-core/src/lib.rs", core),
+            (
+                "crates/hoh-core/Cargo.toml",
+                manifest("hoh-core", "").as_str(),
+            ),
+        ],
+        &scratch_options(&["dev"]),
+    )
+}
+
+const WIDTH_DEPENDENCY: &str = "unicode-width = \"0.2.3\"\n";
+
+/// The plant is refused, each of `items` by its name in the body `body` of `krate`, and nothing but the plant is.
+fn assert_draw_plant(scan: Result<Scan, String>, krate: &str, body: &str, items: &[&str]) {
+    let scan = scan.unwrap_or_else(|e| panic!("the plant did not scan: {e}"));
+    let hits = draw_hits(&scan);
+    let at = format!("rule=DRAW profile=dev crate={krate} body={body} item=");
+    for item in items {
+        let want = format!("{at}{item}");
+        assert!(
+            hits.contains(&want),
+            "plant accepted: {want}\nhits: {hits:#?}"
+        );
+    }
+    let other: Vec<&String> = hits.iter().filter(|h| !h.starts_with(&at)).collect();
+    assert!(other.is_empty(), "refused beside the plant: {other:#?}");
+}
+
+#[test]
+fn t07s4b2b_the_listed_canvas_and_its_caller_are_accepted() {
+    let scan = draw_plant("", "", "", "").unwrap();
+    assert_eq!(draw_hits(&scan), Vec::<String>::new());
+    let seen: BTreeSet<&str> = scan.mir_bodies["dev"]
+        .iter()
+        .filter(|b| !b.draws.is_empty())
+        .map(|b| b.name.as_str())
+        .collect();
+    assert!(
+        seen.contains("tui::canvas::line") && seen.contains("tui::paint"),
+        "the scan read no drawing items: {seen:?}"
+    );
+}
+
+#[test]
+fn t07s4b2b_bypass_paragraph_with_wrap() {
+    let plant = "pub fn bypass(frame: &mut ratatui::Frame) {
+        use ratatui::widgets::{Paragraph, Wrap};
+        let area = frame.area();
+        frame.render_widget(Paragraph::new(\"x\").wrap(Wrap { trim: false }), area);
+    }";
+    assert_draw_plant(
+        draw_plant(plant, "", "", ""),
+        "hoh-client",
+        "tui::bypass",
+        &[
+            "ratatui::widgets::Paragraph::new",
+            "ratatui::widgets::Paragraph::wrap",
+            "ratatui::widgets::Wrap",
+            "ratatui::Frame::render_widget",
+        ],
+    );
+}
+
+#[test]
+fn t07s4b2b_bypass_buffer_text_calls() {
+    let plant = "pub fn bypass(frame: &mut ratatui::Frame) {
+        let line = ratatui::text::Line::from(\"x\");
+        let style = ratatui::style::Style::default();
+        let buf = frame.buffer_mut();
+        buf.set_string(0, 0, \"x\", style);
+        buf.set_stringn(0, 0, \"x\", 1, style);
+        buf.set_line(0, 0, &line, 1);
+        buf.set_span(0, 0, &line.spans[0], 1);
+    }";
+    assert_draw_plant(
+        draw_plant(plant, "", "", ""),
+        "hoh-client",
+        "tui::bypass",
+        &[
+            "ratatui::buffer::Buffer::set_string",
+            "ratatui::buffer::Buffer::set_stringn",
+            "ratatui::buffer::Buffer::set_line",
+            "ratatui::buffer::Buffer::set_span",
+            "ratatui::Frame::buffer_mut",
+        ],
+    );
+}
+
+#[test]
+fn t07s4b2b_bypass_cell_symbol_through_buffer_mut() {
+    let plant = "pub fn bypass(frame: &mut ratatui::Frame) {
+        frame.buffer_mut()[(0, 0)].set_symbol(\"x\");
+    }";
+    assert_draw_plant(
+        draw_plant(plant, "", "", ""),
+        "hoh-client",
+        "tui::bypass",
+        &[
+            "ratatui::Frame::buffer_mut",
+            "ratatui::buffer::Cell",
+            "ratatui::buffer::Cell::set_symbol",
+        ],
+    );
+}
+
+#[test]
+fn t07s4b2b_bypass_cell_width() {
+    let plant = "pub fn bypass(text: &str) -> u16 {
+        use ratatui::buffer::CellWidth;
+        text.cell_width()
+    }";
+    assert_draw_plant(
+        draw_plant(plant, "", "", ""),
+        "hoh-client",
+        "tui::bypass",
+        &["ratatui::buffer::CellWidth::cell_width"],
+    );
+}
+
+#[test]
+fn t07s4b2b_bypass_unicode_width() {
+    let plant = "pub fn bypass(text: &str, c: char) -> usize {
+        use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+        text.width() + c.width().unwrap_or(0)
+    }";
+    assert_draw_plant(
+        draw_plant(plant, "", "", WIDTH_DEPENDENCY),
+        "hoh-client",
+        "tui::bypass",
+        &[
+            "unicode_width::UnicodeWidthStr::width",
+            "unicode_width::UnicodeWidthChar::width",
+        ],
+    );
+}
+
+#[test]
+fn t07s4b2b_bypass_line_and_span_width() {
+    let plant = "pub fn bypass(line: &ratatui::text::Line<'_>) -> usize {
+        line.width() + line.spans[0].width()
+    }";
+    assert_draw_plant(
+        draw_plant(plant, "", "", ""),
+        "hoh-client",
+        "tui::bypass",
+        &["ratatui::text::Line::width", "ratatui::text::Span::width"],
+    );
+}
+
+#[test]
+fn t07s4b2b_bypass_renamed_import() {
+    let plant = "use ratatui::widgets::Paragraph as Rows;
+    use unicode_width::UnicodeWidthStr as Columns;
+    pub fn bypass(text: &str) -> (Rows<'_>, usize) {
+        (Rows::new(text), Columns::width(text))
+    }";
+    assert_draw_plant(
+        draw_plant(plant, "", "", WIDTH_DEPENDENCY),
+        "hoh-client",
+        "tui::bypass",
+        &[
+            "ratatui::widgets::Paragraph::new",
+            "unicode_width::UnicodeWidthStr::width",
+        ],
+    );
+}
+
+#[test]
+fn t07s4b2b_bypass_inside_a_closure() {
+    let plant = "pub fn bypass() -> impl Fn(&mut ratatui::Frame) {
+        |frame| {
+            frame.buffer_mut()[(0, 0)].set_char('x');
+        }
+    }";
+    assert_draw_plant(
+        draw_plant(plant, "", "", ""),
+        "hoh-client",
+        "tui::bypass::{closure#0}",
+        &[
+            "ratatui::Frame::buffer_mut",
+            "ratatui::buffer::Cell::set_char",
+        ],
+    );
+}
+
+#[test]
+fn t07s4b2b_bypass_behind_a_helper_of_another_member() {
+    let plant = "pub fn bypass(frame: &mut ratatui::Frame, text: &str) {
+        hoh_core::helper(frame, text);
+    }";
+    let core = "pub fn helper(frame: &mut ratatui::Frame, text: &str) {
+        let area = frame.area();
+        frame.render_widget(text, area);
+    }";
+    assert_draw_plant(
+        draw_plant(plant, "", core, ""),
+        "hoh-core",
+        "helper",
+        &["ratatui::Frame::render_widget"],
+    );
+}
+
+#[test]
+fn t07s4b2b_bypass_crossterm_print() {
+    let plant = "pub fn bypass() -> std::io::Result<()> {
+        use ratatui::crossterm::{QueueableCommand, style::Print};
+        std::io::stdout().queue(Print(\"x\")).map(|_| ())
+    }";
+    assert_draw_plant(
+        draw_plant(plant, "", "", ""),
+        "hoh-client",
+        "tui::bypass",
+        &[
+            "ratatui::crossterm::style::Print",
+            "ratatui::crossterm::QueueableCommand::queue",
+        ],
+    );
+}
+
+#[test]
+fn t07s4b2b_bypass_as_a_function_pointer_and_a_generic() {
+    let plant = "pub fn bypass<T: ratatui::buffer::CellWidth + ?Sized>(text: &T) -> u16 {
+        let width: fn(&ratatui::text::Line<'static>) -> usize = ratatui::text::Line::width;
+        text.cell_width() + width(&ratatui::text::Line::from(\"x\")) as u16
+    }";
+    assert_draw_plant(
+        draw_plant(plant, "", "", ""),
+        "hoh-client",
+        "tui::bypass",
+        &[
+            "ratatui::text::Line::width",
+            "ratatui::buffer::CellWidth::cell_width",
+        ],
+    );
+}
+
+#[test]
+fn t07s4b2b_bypass_through_the_backend_writer() {
+    let plant = "pub fn bypass(
+        terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    ) -> std::io::Result<()> {
+        use std::io::Write;
+        terminal.backend_mut().write_all(b\"x\")
+    }";
+    assert_draw_plant(
+        draw_plant(plant, "", "", ""),
+        "hoh-client",
+        "tui::bypass",
+        &[
+            "ratatui::Terminal::backend_mut",
+            "<ratatui::backend::CrosstermBackend as std::io::Write>::write_all",
+        ],
+    );
+}
+
+/// The canvas has a list of its own: it measures with the table and draws with cells, not with ratatui's text calls.
+#[test]
+fn t07s4b2b_bypass_inside_the_canvas() {
+    let inside = "pub fn bypass(frame: &mut Frame, line: &Line<'_>) -> usize {
+            frame.buffer_mut().set_line(0, 0, line, 1);
+            line.width()
+        }";
+    assert_draw_plant(
+        draw_plant("", inside, "", ""),
+        "hoh-client",
+        "tui::canvas::bypass",
+        &[
+            "ratatui::buffer::Buffer::set_line",
+            "ratatui::text::Line::width",
+        ],
+    );
+}
+
+/// A name MIR would print differently is refused before it is read: a renamed dependency, an `extern crate` alias, a
+/// re-export by another member; and so is a dependency that measures or draws in code this scan does not read.
+#[test]
+fn t07s4b2b_a_width_crate_keeps_its_name_and_is_reached_directly() {
+    let refused = |scan: Result<Scan, String>, want: &str| match scan {
+        Ok(scan) => panic!("plant accepted: {want}; hits {:?}", draw_hits(&scan)),
+        Err(e) => assert!(e.contains(want), "refused for another reason: {e}"),
+    };
+    refused(
+        draw_plant(
+            "pub fn bypass(text: &str) -> usize { uw::UnicodeWidthStr::width(text) }",
+            "",
+            "",
+            "uw = { package = \"unicode-width\", version = \"0.2.3\" }\n",
+        ),
+        "a dependency rename of unicode-width as uw",
+    );
+    refused(
+        draw_plant(
+            "extern crate unicode_width as uw;
+    pub fn bypass(text: &str) -> usize { uw::UnicodeWidthStr::width(text) }",
+            "",
+            "",
+            WIDTH_DEPENDENCY,
+        ),
+        "an extern crate that renames or re-exports",
+    );
+    refused(
+        draw_plant(
+            "pub fn bypass(text: &str) -> usize { hoh_core::Columns::width(text) }",
+            "",
+            "pub use unicode_width::UnicodeWidthStr as Columns;",
+            WIDTH_DEPENDENCY,
+        ),
+        "a re-export of",
+    );
+    refused(
+        draw_plant("", "", "", "unicode-truncate = \"2.0.1\"\n"),
+        "depends on unicode-truncate, which depends on unicode-width",
+    );
+}
+
+/// CR-048 decision 2, proof 1.
+#[test]
+fn t07s4b2b_every_draw_path_goes_through_the_canvas() {
+    let (ws, scan) = product().as_ref().unwrap();
+    for (name, _) in MEASURING_DEPENDENCIES {
+        assert!(ws.measuring.contains(*name), "stale: {name}");
+    }
+    let hits = draw_hits(scan);
+    assert!(
+        hits.is_empty(),
+        "{} items reached that are not listed:\n{}",
+        hits.len(),
+        hits.join("\n")
+    );
 }

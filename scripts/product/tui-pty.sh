@@ -5,7 +5,9 @@
 # $HOH_EVIDENCE_DIR/test-results.jsonl, also when tests fail; tests whose names carry no TEST id count but add no line
 # (TEST-001-01/02 arrive with M2-T13). Fails if no test passed. Then the AC-015-02 four-path matrix (tui_matrix, CR-045):
 # test_015_02_direct, _ssh, _tmux and _ssh_tmux must pass, and every variant (the tmux paths with tmux's mouse off and on)
-# must have recorded its finished cases and not-applicable clauses (scripts/product/tui_matrix_gate.py).
+# must have recorded its finished cases and not-applicable clauses (scripts/product/tui_matrix_gate.py). The same run and
+# gate hold the last column and the exact fit (CR-048): test_015_01_direct, _ssh, _tmux and _ssh_tmux, each at 80, 120 and
+# 180 columns with every case of the platform manifest recorded.
 # Then a product tree remeasures the four terminal-width paths side by side and fails on any drift (nonzero, never 78).
 set -Eeuo pipefail
 # shellcheck source=scripts/product/m4shared.sh

@@ -6392,6 +6392,63 @@ fn s4_note(seq: i64) -> serde_json::Value {
     })
 }
 
+/// T07S4B2-R-1352: the attach window is on screen once before the events that came after it. The reader has filled the
+/// queue while the measured table was loading; without the yield the first frame already shows the backlog and the
+/// pinned window is never drawn. Nothing is lost: the next call takes the backlog. A window of a later reconnect
+/// (events were applied before it) does not yield.
+#[test]
+fn t07s4b2b_the_first_window_is_drawn_before_its_backlog() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (link, send) = s4_manual_link(dir.path());
+    let mut app = app_in(dir.path());
+    app.attach("R", "RUNNING");
+    let window = |seq: i64| {
+        super::Got::Window(Box::new(super::feed::Window {
+            snapshot: serde_json::json!({"run_id": "R", "watermark": seq}),
+            events: vec![s4_note(seq)],
+            older: false,
+            bindings: Vec::new(),
+            mode: None,
+            inputs: None,
+        }))
+    };
+    let shows = |app: &App, text: &str| screen(app, 100, 24).iter().any(|r| r.contains(text));
+    for got in [
+        window(5),
+        super::Got::Up,
+        super::Got::Event(s4_note(6)),
+        super::Got::Event(s4_note(7)),
+    ] {
+        send.send(got).expect("send");
+    }
+    assert!(
+        super::take_events(&mut app, &link),
+        "the window changes the screen"
+    );
+    assert!(shows(&app, "note-5"), "{:#?}", screen(&app, 100, 24));
+    assert!(
+        !shows(&app, "note-6"),
+        "the backlog is applied before the attach window was drawn: {:#?}",
+        screen(&app, 100, 24)
+    );
+    assert!(super::take_events(&mut app, &link));
+    assert!(
+        shows(&app, "note-6") && shows(&app, "note-7"),
+        "{:#?}",
+        screen(&app, 100, 24)
+    );
+
+    for got in [window(9), super::Got::Event(s4_note(10))] {
+        send.send(got).expect("send");
+    }
+    assert!(super::take_events(&mut app, &link));
+    assert!(
+        shows(&app, "note-9") && shows(&app, "note-10"),
+        "a later window waits for no frame: {:#?}",
+        screen(&app, 100, 24)
+    );
+}
+
 /// M4T02S4-101 / M4T02S4-205, the yield path. A key is waiting after every message, so the
 /// loop yields at `Up`, at the last catch-up event and at the host's `upto`. Stale is a pending
 /// re-check, so the yields only postpone it: once the stream has delivered everything up to

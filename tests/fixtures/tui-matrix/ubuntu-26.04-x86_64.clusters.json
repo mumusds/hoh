@@ -1,0 +1,28 @@
+{
+  "chosen_by": "crates/hoh-client/tests/width_oracle.rs, t07s4b2b_the_matrix_clusters_are_the_classifiers_choice",
+  "clusters": {
+    "eligible": {
+      "span": 2,
+      "text": "#️"
+    },
+    "eligible_end": {
+      "span": 2,
+      "text": "🛳️"
+    },
+    "safe2": {
+      "span": 2,
+      "text": "⌚︎"
+    },
+    "safe4": {
+      "span": 4,
+      "text": "✊🏻"
+    }
+  },
+  "platform": "ubuntu-26.04-x86_64",
+  "tables_sha256": {
+    "direct.json": "b787e29178f950866a1f1153d03c8581d3dfbc7827ff47b666032dcdeac7f112",
+    "ssh-tmux.json": "db89b35db3944c30f4e2c13ff6d0413c422dbf85bbdb461e513ac1ad9f7fb5f4",
+    "ssh.json": "8b231189f2eb22f04ecd068b5885e2dc4f83a2691a9eca2bb4dd6c1fc45cd8aa",
+    "tmux.json": "2f2c8ef01a50bf25ea73fbeaa0a51df68ce51c135d05aac4b02cbe34e9fe4c30"
+  }
+}

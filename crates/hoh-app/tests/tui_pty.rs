@@ -34,6 +34,8 @@ mod s4;
 mod s5;
 #[cfg(debug_assertions)]
 mod t10tx_pty;
+#[cfg(debug_assertions)]
+mod width_start;
 mod world;
 
 use s4::{
