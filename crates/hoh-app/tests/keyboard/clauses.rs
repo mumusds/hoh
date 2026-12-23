@@ -16,6 +16,8 @@ const PROMPT: &str = "> ";
 const DOCS_SHA256: &str = "4a430adc9db1c4475002487d4223139c36fc82309f7a2a925fef28b3335e3e6d";
 const SENTINEL_BEFORE: &str = "S3SENTINEL-BEFORE";
 const SENTINEL_AFTER: &str = "S3SENTINEL-AFTER";
+/// Second line of the served block. The typed composer line has no LF and is not this block.
+const COPY_TAIL: &str = "S3COPY2";
 
 #[derive(Clone, Debug)]
 struct Item {
@@ -189,12 +191,11 @@ fn capture(name: &str, value: &Value) {
 
 fn open(fixture: &Fixture, label: &str, rows: u16, cols: u16) -> R<Client> {
     let tap = tap_path(fixture, label);
-    let tap_ref = tap.as_deref();
     let mut client = Client::launch_client(
         &fixture.world,
         &fixture.run,
         label,
-        tap_ref,
+        Some(&tap),
         rows,
         cols,
         &[],
@@ -203,10 +204,10 @@ fn open(fixture: &Fixture, label: &str, rows: u16, cols: u16) -> R<Client> {
     Ok(client)
 }
 
-fn tap_path(fixture: &Fixture, label: &str) -> Option<PathBuf> {
-    transport::active_kind()
-        .tmux()
-        .then(|| fixture.world.root().join(format!("{label}.tap")))
+/// Every path has a tap file. tmux fills it with `pipe-pane` before hoh starts. Direct and ssh
+/// leave it for the test to fill from the pty after the shell is ready.
+fn tap_path(fixture: &Fixture, label: &str) -> PathBuf {
+    fixture.world.root().join(format!("{label}.tap"))
 }
 
 struct Term {
@@ -253,19 +254,36 @@ fn resize(client: &mut Client, term: &mut Term, rows: u16, cols: u16) -> R {
 /// size other than the one the session was created at; `window-size` stays `latest` otherwise, and
 /// a client SIGWINCH puts the compact frame back.
 fn resize_pinned(client: &mut Client, term: &mut Term, rows: u16, cols: u16) -> R {
-    if let Some(sup) = &client.supervision {
+    let want_tmux = transport::active_kind().tmux();
+    if want_tmux {
+        let sup = client
+            .supervision
+            .as_ref()
+            .ok_or("a tmux path has no supervision")?;
+        if sup
+            .tmux(&["set-option", "-w", "-t", "s3b:0", "window-size", "manual"])?
+            .is_none()
+        {
+            return Err("a tmux path did not set the pane window-size".into());
+        }
+    } else if let Some(sup) = &client.supervision {
         let _ = sup.tmux(&["set-option", "-w", "-t", "s3b:0", "window-size", "manual"])?;
     }
     resize(client, term, rows, cols)?;
-    if let Some(sup) = &client.supervision
-        && let Some(state) = sup.tmux(&[
-            "display-message",
-            "-p",
-            "-t",
-            "s3b:0.0",
-            "#{pane_width} #{pane_height}",
-        ])?
-    {
+    if want_tmux {
+        let sup = client
+            .supervision
+            .as_ref()
+            .ok_or("a tmux path has no supervision")?;
+        let state = sup
+            .tmux(&[
+                "display-message",
+                "-p",
+                "-t",
+                "s3b:0.0",
+                "#{pane_width} #{pane_height}",
+            ])?
+            .ok_or("a tmux path reported no pane size")?;
         let got: Vec<u16> = state
             .split_whitespace()
             .map(str::parse)
@@ -555,6 +573,10 @@ fn docs() -> R {
     docs_screen(&rows, &paragraph, &glyphs).map_err(|e| -> Box<dyn std::error::Error> {
         format!("{e}\n{}", rows.join("\n")).into()
     })?;
+    // Once, after the outer screen matches: the pane's own rows, not another sample inside the wait.
+    compare_pane(&client, term.rows, term.cols, |pane| {
+        docs_screen(pane, &paragraph, &glyphs)
+    })?;
     capture(
         &format!("docs03-{}", transport::active_kind().id()),
         &json!({"paragraph_chars": paragraph.chars().count(), "glyphs": glyphs.len(), "rows": rows.len()}),
@@ -655,7 +677,14 @@ fn submit_bytes() -> R {
         "{}{}{}",
         items.wide.text, items.combining.text, items.fallback.text
     );
+    // The typed line is not a copyable block. A `speaker=user` public.message whose input_id is
+    // the local exchange is that exchange's row (crates/hoh-client/src/tui/tests.rs:1872). Copy
+    // needs an anchored block (crates/hoh-client/src/tui/app/blocks.rs:4248). This scripted team
+    // records no public.message (crates/hoh-app/tests/keyboard/mod.rs:112). The host serves an
+    // assistant message instead; the typed half below is unchanged.
+    let original = format!("{typed}\n{COPY_TAIL}");
     let fixture = Fixture::new()?;
+    let block = serve_assistant_block(&fixture, &original)?;
     let mut client = open(&fixture, "s3-submit", ROWS, COLS)?;
     client.send(typed.as_bytes())?;
     assert_eq!(client.draft()?.as_bytes(), typed.as_bytes());
@@ -663,7 +692,7 @@ fn submit_bytes() -> R {
     client.send(b"\r")?;
     client.bound_count(1)?;
     fixture.sent(&typed, 1)?;
-    let copy = try_copy(&mut client, &fixture, &typed)?;
+    let copy = prove_copy(&mut client, &fixture, &items, &original, &block)?;
     capture(
         &format!("submit-{}", transport::active_kind().id()),
         &json!({
@@ -678,90 +707,203 @@ fn submit_bytes() -> R {
     Ok(())
 }
 
-/// `list.copy` is `y` in the list scope. Tab is focus.next and moves the editor into that scope.
-/// The export's bytes must be the typed UTF-8. When the focus never lands on the list, say so.
-fn try_copy(client: &mut Client, fixture: &Fixture, typed: &str) -> R<Value> {
-    client.send(b"\t")?;
-    let screen = client.screen()?;
-    if !screen.contains("> 焦点 list") {
-        return Ok(json!({
-            "action": "list.copy",
-            "key": "y",
-            "scope": "list",
-            "reached": false,
-            "note": "Tab did not show list focus; the copy action exists and was not invoked",
-        }));
+/// An assistant `public.message` the host stores before the TUI attaches, so the backfill draws it.
+fn serve_assistant_block(fixture: &Fixture, text: &str) -> R<String> {
+    let attempt = fixture.attempt.first().ok_or("no developer attempt")?;
+    let attempt_id = attempt["attempt_id"].as_str().ok_or("attempt_id")?;
+    let epoch_text = fixture.world.query(&format!(
+        "SELECT role_epoch FROM attempts WHERE attempt_id={}",
+        super::quote(attempt_id)
+    ))?;
+    let epoch: i64 = epoch_text
+        .parse()
+        .map_err(|_| format!("role_epoch {epoch_text:?}"))?;
+    if epoch <= 0 {
+        return Err(format!("role_epoch {epoch} is not a live attempt").into());
     }
-    client.send(b"y")?;
-    let exports = fixture.world.project().join(".hoh/exports");
-    // list.copy writes the anchored block, after the host serves it. The submitted line is that
-    // block only when the export's bytes are the typed UTF-8. A short poll is enough for a local
-    // write; waiting out the host does not turn another block into this line.
-    let end = Instant::now() + Duration::from_millis(800);
-    let found = loop {
-        if let Some(path) = newest_export(&exports)? {
-            break Some(path);
+    let part = hoh_core::public_output::PublicPart {
+        native_stream: "claude".into(),
+        native_item_id: "s3-copy".into(),
+        part: 0,
+        received_offset: 0,
+        block_key: "s3-copy".into(),
+        stream: "text".into(),
+        first_offset: 0,
+        kind: hoh_core::public_output::PublicKind::Message,
+        speaker: Some("assistant".into()),
+        name: None,
+        text: text.to_owned(),
+        activity: None,
+        model: None,
+        usage: None,
+        redacted: false,
+        complete: true,
+        frame_kind: None,
+        count: None,
+        withheld_bytes: None,
+        input_id: None,
+    };
+    let host = fixture.host.as_ref().ok_or("host")?;
+    let seq = fixture
+        .runtime
+        .block_on(host.store().record_public(attempt_id, epoch, part))
+        .map_err(|e| format!("record_public: {e}"))?;
+    if seq.is_none() {
+        return Err("record_public wrote no event".into());
+    }
+    Ok(hoh_core::public_output::PublicPart::block_id(
+        attempt_id, "claude", "s3-copy",
+    ))
+}
+
+fn debug_json(client: &Client) -> R<Value> {
+    Ok(serde_json::from_slice(&std::fs::read(&client.draft)?)?)
+}
+
+fn debug_block(client: &Client) -> R<String> {
+    match debug_json(client)?.get("block").and_then(Value::as_str) {
+        Some(id) => Ok(id.to_owned()),
+        None => Ok(String::new()),
+    }
+}
+
+fn screen_text(client: &Client, rows: u16, cols: u16) -> String {
+    match screen_rows(&client.pty.output(), rows, cols) {
+        Ok(lines) => lines.join("\n"),
+        Err(error) => format!("the screen could not be read: {error}"),
+    }
+}
+
+/// Focus the served block, require its drawn form on the screen, press `y`, and read the export.
+fn prove_copy(
+    client: &mut Client,
+    fixture: &Fixture,
+    items: &Picked,
+    original: &str,
+    block_id: &str,
+) -> R<Value> {
+    client.send(b"\t")?;
+    let end = Instant::now() + WAIT;
+    loop {
+        let flat = screen_text(client, ROWS, COLS);
+        if flat.contains("> 焦点 list") {
+            break;
         }
         if Instant::now() >= end {
-            break None;
+            return Err(format!("Tab did not focus the list\n{flat}").into());
         }
-        std::thread::sleep(Duration::from_millis(40));
-    };
-    let Some(path) = found else {
-        let screen = client.screen().unwrap_or_default();
-        let note: String = screen
-            .lines()
-            .filter(|line| {
-                line.contains("复制") || line.contains("copied") || line.contains("焦点")
-            })
-            .take(8)
-            .collect::<Vec<_>>()
-            .join(" | ");
-        return Ok(json!({
-            "action": "list.copy",
-            "key": "y",
-            "scope": "list",
-            "reached": true,
-            "exported": false,
-            "note": note,
-        }));
-    };
-    let bytes = std::fs::read(&path)?;
-    if bytes != typed.as_bytes() {
+        client.fence()?;
+    }
+    let mut focused = false;
+    for direction in [b"\x1b[B".as_slice(), b"\x1b[A".as_slice()] {
+        for _ in 0..120 {
+            let now = debug_block(client)?;
+            if now == block_id {
+                focused = true;
+                break;
+            }
+            client.send(direction)?;
+            let next = debug_block(client)?;
+            if next == now && !now.is_empty() {
+                break;
+            }
+        }
+        if focused {
+            break;
+        }
+    }
+    if !focused {
         return Err(format!(
-            "copy file {} is {:?}, typed {:?}",
-            path.display(),
-            String::from_utf8_lossy(&bytes),
-            typed
+            "the served block {block_id} is not the list focus\n{}",
+            screen_text(client, ROWS, COLS)
         )
         .into());
     }
+    let layers = debug_json(client)?["block_layers"].to_string();
+    if !layers.contains("expand") {
+        client.send(b"\r")?;
+    }
+    let form = hoh_client::width::fallback(&items.fallback.text);
+    let drawn_end = Instant::now() + WAIT;
+    loop {
+        let rows = screen_rows(&client.pty.output(), ROWS, COLS)?;
+        let flat = joined_rows(&rows);
+        let raw_left = flat.replace(&form, "");
+        if flat.contains(&form)
+            && flat.contains(&items.wide.text)
+            && flat.contains(&items.combining.text)
+            && flat.contains(COPY_TAIL)
+            && !raw_left.contains(&items.fallback.text)
+        {
+            break;
+        }
+        if Instant::now() >= drawn_end {
+            return Err(format!(
+                "the served block is not drawn (fallback form {form:?}, tail {COPY_TAIL})\n{}",
+                rows.join("\n")
+            )
+            .into());
+        }
+        client.fence()?;
+    }
+    client.send(b"y")?;
+    let sha = world::sha256_hex(original.as_bytes());
+    // The product publishes by rename onto this name (CR-028 D7). A temporary `.export-*.tmp`
+    // is not the proof: reading it mid-write would compare a short file and fail a good copy.
+    let path = fixture
+        .world
+        .project()
+        .join(".hoh/exports")
+        .join(format!("{sha}.txt"));
+    let file_end = Instant::now() + WAIT;
+    let bytes = loop {
+        let flat = screen_text(client, ROWS, COLS);
+        if path.is_file() {
+            let got = std::fs::read(&path)?;
+            judge_export(original.as_bytes(), Some(&got)).map_err(|e| {
+                format!(
+                    "{e}\noriginal {}\nexport   {}\n{flat}",
+                    hex_bytes(original.as_bytes()),
+                    hex_bytes(&got)
+                )
+            })?;
+            if flat.contains("copied to file") && flat.contains(&sha) {
+                break got;
+            }
+        }
+        if Instant::now() >= file_end {
+            let why = match judge_export(original.as_bytes(), None) {
+                Err(error) => error,
+                Ok(()) => "the copy was not proven".to_owned(),
+            };
+            return Err(format!("{why}\n{flat}").into());
+        }
+        client.fence()?;
+    };
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("export file name")?;
     Ok(json!({
         "action": "list.copy",
-        "reached": true,
-        "bytes": typed,
-        "file": path.file_name().and_then(|s| s.to_str()),
+        "key": "y",
+        "block": block_id,
+        "bytes": original.len(),
+        "sha256": sha,
+        "file": name,
+        "original_hex": hex_bytes(original.as_bytes()),
+        "export_hex": hex_bytes(&bytes),
     }))
 }
 
-fn newest_export(dir: &Path) -> R<Option<PathBuf>> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in entries {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let modified = entry.metadata()?.modified()?;
-        if best.as_ref().is_none_or(|(at, _)| modified > *at) {
-            best = Some((modified, entry.path()));
-        }
+fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
-    Ok(best.map(|(_, path)| path))
+    out
 }
 
 fn move_resize() -> R {
@@ -781,8 +923,8 @@ fn move_resize() -> R {
     let moved_text = format!("x{}", cluster.text);
     assert_eq!(client.draft()?, moved_text);
     let moved = prove_print(&client.pty.output(), cluster, term.rows, term.cols)?;
-    let before_col = typed["cursor_after_bytes"][1].as_u64().unwrap_or(0);
-    let after_col = moved["cursor_after_bytes"][1].as_u64().unwrap_or(0);
+    let before_col = cursor_column(&typed, "the typed cluster")?;
+    let after_col = cursor_column(&moved, "the moved cluster")?;
     if after_col != before_col + 1 {
         return Err(format!(
             "cluster cursor column {before_col} then {after_col}, expected a move of one column"
@@ -808,17 +950,25 @@ fn move_resize() -> R {
         .into_iter()
         .next()
         .map(|row| row.text)
-        .unwrap_or_default();
+        .filter(|text| !text.is_empty())
+        .ok_or("the wide oracle row is empty")?;
     wait_echo(&mut client, &term, &wide_head)?;
     let wide_rows = await_timeline(&mut client, &term, &line, cluster)?;
     // Narrower than the line (68 columns) and different from the wide size, so the pane changes.
     resize_pinned(&mut client, &mut term, ROWS, 40)?;
     let wrapped = await_timeline(&mut client, &term, &line, cluster)?;
-    if wrapped["oracle_rows"].as_array().map(Vec::len).unwrap_or(0) < 2 {
+    let wrapped_len = wrapped["oracle_rows"]
+        .as_array()
+        .ok_or("wrapped oracle_rows is missing")?
+        .len();
+    if wrapped_len < 2 {
         return Err(format!("the line did not wrap at {} columns: {wrapped}", term.cols).into());
     }
+    // Once, after the outer rows match. Not the 100-column state and not inside the wait.
+    pane_timeline(&client, &term, &line, cluster)?;
     resize_pinned(&mut client, &mut term, WIDE_ROWS, WIDE_COLS)?;
     let unwrapped = await_timeline(&mut client, &term, &line, cluster)?;
+    pane_timeline(&client, &term, &line, cluster)?;
     capture(
         &format!("move-resize-{}", transport::active_kind().id()),
         &json!({
@@ -914,7 +1064,10 @@ fn timeline_rows(client: &Client, term: &Term, line: &str, cluster: &Item) -> R<
     let want = oracle_rows(&user_pieces(line, cluster), cluster, term.cols);
     let rows = screen_rows(&client.pty.output(), term.rows, term.cols)?;
     let flat = joined_rows(&rows);
-    let head = want.first().map(|row| row.text.as_str()).unwrap_or("");
+    let head = match want.first() {
+        Some(row) if !row.text.is_empty() => row.text.as_str(),
+        _ => return Err("the oracle has no head row".into()),
+    };
     let start = rows
         .iter()
         .position(|row| row.trim_end() == head || row.trim_end().starts_with(head))
@@ -1043,7 +1196,7 @@ fn retained(panic: bool) -> R {
         &fixture.world,
         &fixture.run,
         label,
-        tap.as_deref(),
+        Some(&tap),
         ROWS,
         COLS,
         extra,
@@ -1063,25 +1216,22 @@ fn retained(panic: bool) -> R {
     wait_ready_file(&dir.join("shell-ready"))?;
     let before = std::fs::read_to_string(dir.join("stty-before"))?;
     let after = std::fs::read_to_string(dir.join("stty-after"))?;
-    if before.trim() != after.trim() {
-        return Err(format!(
-            "stty while the session is alive:\nbefore {}\nafter  {}",
-            before.trim(),
-            after.trim()
-        )
-        .into());
-    }
+    judge_stty(&before, &after)?;
     let status = std::fs::read_to_string(dir.join("shell-status"))?;
     if status.trim() != code.to_string() {
         return Err(format!("the shell saw status {status:?}, expected {code}").into());
     }
-    let own = session_bytes(&client, tap.as_deref())?;
+    // DIRECT_PY (transport.rs) execs hoh onto this pty, and launch_direct ignores paths.tap.
+    // On direct and ssh those bytes are the session; write them once. A tmux path already
+    // has the pipe-pane file and must not be overwritten with the outer client's bytes.
+    if !transport::active_kind().tmux() {
+        std::fs::write(&tap, client.pty.output())?;
+    }
+    let own = session_bytes(&tap)?;
     let modes = modes_closed(&own)?;
     let rows = screen_rows(&client.pty.output(), ROWS, COLS)?;
     let flat = joined_rows(&rows);
-    if !flat.contains(SENTINEL_BEFORE) || !flat.contains(SENTINEL_AFTER) {
-        return Err(format!("sentinels are not both intact\n{}", rows.join("\n")).into());
-    }
+    judge_sentinels(&flat).map_err(|e| format!("{e}\n{}", rows.join("\n")))?;
     capture(
         &format!(
             "{}-{}",
@@ -1112,34 +1262,75 @@ fn wait_ready_file(path: &Path) -> R {
     Ok(())
 }
 
-fn session_bytes(client: &Client, tap: Option<&Path>) -> R<Vec<u8>> {
-    if let Some(path) = tap
-        && path.is_file()
-    {
-        return Ok(std::fs::read(path)?);
+/// The tap file only. A missing file is an error at once. A present file is read once it contains
+/// the alternate-screen leave (`terminal.rs` `close`, `?1049l`), or the wait ends with the size.
+fn missing_tap_error() -> Box<dyn std::error::Error> {
+    match judge_tap(false) {
+        Err(error) => error.into(),
+        Ok(()) => "a missing tap was accepted".into(),
     }
-    Ok(client.pty.output())
 }
 
-/// Each mode hoh opened is closed once by a later matching off. Modes it did not open are named.
+fn session_bytes(path: &Path) -> R<Vec<u8>> {
+    if !path.is_file() {
+        return Err(missing_tap_error());
+    }
+    let end = Instant::now() + WAIT;
+    loop {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(missing_tap_error());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !bytes.is_empty() && !find_all(&bytes, b"\x1b[?1049l").is_empty() {
+            return Ok(bytes);
+        }
+        if Instant::now() >= end {
+            return Err(format!(
+                "the pane tap never closed the alternate screen ({} bytes, {})",
+                bytes.len(),
+                path.display()
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Modes this configuration opens (`terminal.rs` `open_with`, mouse on): 1049, then 2004, then
+/// 1000, 1002, 1006. Each is opened at least once and closed the same number of times after that
+/// open. 1003 is never opened. Nothing of those modes follows the last close. Bracketed paste is
+/// judged before the mouse modes so an unclosed 2004 is still that error.
 fn modes_closed(bytes: &[u8]) -> Result<Value, String> {
-    let pairs = [
-        ("alternate", &b"\x1b[?1049h"[..], &b"\x1b[?1049l"[..]),
-        ("bracketed-paste", &b"\x1b[?2004h"[..], &b"\x1b[?2004l"[..]),
-        ("mouse-1000", &b"\x1b[?1000h"[..], &b"\x1b[?1000l"[..]),
-        ("mouse-1002", &b"\x1b[?1002h"[..], &b"\x1b[?1002l"[..]),
-        ("mouse-1006", &b"\x1b[?1006h"[..], &b"\x1b[?1006l"[..]),
-        ("mouse-1003", &b"\x1b[?1003h"[..], &b"\x1b[?1003l"[..]),
+    let opens_1003 = find_all(bytes, b"\x1b[?1003h");
+    if !opens_1003.is_empty() {
+        return Err(format!(
+            "1003 opened {} time(s); this configuration never opens it",
+            opens_1003.len()
+        ));
+    }
+    let required = [
+        ("alternate", "1049"),
+        ("bracketed-paste", "2004"),
+        ("mouse-1000", "1000"),
+        ("mouse-1002", "1002"),
+        ("mouse-1006", "1006"),
     ];
     let mut report = serde_json::Map::new();
-    for (name, on, off) in pairs {
-        let ons = find_all(bytes, on);
+    let mut first_open = Vec::new();
+    let mut last_close_end = 0usize;
+    for (name, mode) in required {
+        let on = format!("\x1b[?{mode}h").into_bytes();
+        let off = format!("\x1b[?{mode}l").into_bytes();
+        let ons = find_all(bytes, &on);
         if ons.is_empty() {
-            report.insert(name.to_owned(), json!({"opened": false}));
-            continue;
+            return Err(format!("{name} ({mode}) was not opened"));
         }
         let first = ons[0];
-        let offs = find_all(&bytes[first + on.len()..], off);
+        first_open.push(first);
+        let offs = find_all(&bytes[first + on.len()..], &off);
         if offs.len() != ons.len() {
             return Err(format!(
                 "{name} opened {} time(s) and closed {} time(s) after the first open",
@@ -1147,13 +1338,36 @@ fn modes_closed(bytes: &[u8]) -> Result<Value, String> {
                 offs.len()
             ));
         }
+        let Some(last) = offs.last().copied() else {
+            return Err(format!("{name} opened and its close was not found"));
+        };
+        let end = first + on.len() + last + off.len();
+        last_close_end = last_close_end.max(end);
         report.insert(
             name.to_owned(),
             json!({"opened": ons.len(), "closed_once_each": true}),
         );
     }
+    for pair in first_open.windows(2) {
+        if pair[0] >= pair[1] {
+            return Err(format!(
+                "modes opened out of order (1049, 2004, 1000, 1002, 1006): {first_open:?}"
+            ));
+        }
+    }
+    let tail = &bytes[last_close_end..];
+    for mode in ["1049", "2004", "1000", "1002", "1006", "1003"] {
+        let on = format!("\x1b[?{mode}h").into_bytes();
+        let off = format!("\x1b[?{mode}l").into_bytes();
+        if !find_all(tail, &on).is_empty() || !find_all(tail, &off).is_empty() {
+            return Err(format!(
+                "session mode {mode} continues after the last close"
+            ));
+        }
+    }
     let hides = find_all(bytes, b"\x1b[?25l");
-    if let Some(first) = hides.first() {
+    if !hides.is_empty() {
+        let first = hides[0];
         let shows = find_all(&bytes[first + b"\x1b[?25l".len()..], b"\x1b[?25h");
         if shows.len() != hides.len() {
             return Err(format!(
@@ -1162,21 +1376,86 @@ fn modes_closed(bytes: &[u8]) -> Result<Value, String> {
                 shows.len()
             ));
         }
-        report.insert(
-            "cursor".to_owned(),
-            json!({"hidden": hides.len(), "shown_once_each": true}),
-        );
-    } else {
-        report.insert("cursor".to_owned(), json!({"opened": false}));
     }
-    let keyboard = bytes.windows(3).any(|window| window == b"\x1b[>");
-    if keyboard {
+    report.insert("cursor_hides".to_owned(), json!(hides.len()));
+    if bytes.windows(3).any(|window| window == b"\x1b[>") {
         return Err(
             "a keyboard-protocol sequence was opened; its closing bytes were not identified".into(),
         );
     }
     report.insert("keyboard".to_owned(), json!({"opened": "none"}));
     Ok(Value::Object(report))
+}
+
+fn cursor_column(value: &Value, what: &str) -> R<u64> {
+    value["cursor_after_bytes"]
+        .get(1)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("{what} has no cursor column").into())
+}
+
+fn compare_pane(
+    client: &Client,
+    rows: u16,
+    cols: u16,
+    check: impl FnOnce(&[String]) -> Result<(), String>,
+) -> R {
+    let captured = super::tmux::capture_pane(client)
+        .map_err(|error| format!("{error}\nouter:\n{}", screen_text(client, rows, cols)))?;
+    let preview = captured
+        .as_ref()
+        .and_then(|lines| lines.first().map(String::as_str));
+    judge_pane(transport::active_kind().tmux(), preview)?;
+    let Some(lines) = captured else {
+        return Ok(());
+    };
+    check(&lines).map_err(|error| -> Box<dyn std::error::Error> {
+        format!(
+            "{error}\nouter:\n{}\npane:\n{}",
+            screen_text(client, rows, cols),
+            lines.join("\n")
+        )
+        .into()
+    })
+}
+
+fn pane_timeline(client: &Client, term: &Term, line: &str, cluster: &Item) -> R {
+    compare_pane(client, term.rows, term.cols, |rows| {
+        oracle_text(rows, line, cluster, term.cols)
+    })
+}
+
+fn oracle_text(rows: &[String], line: &str, cluster: &Item, cols: u16) -> Result<(), String> {
+    let want = oracle_rows(&user_pieces(line, cluster), cluster, cols);
+    let head = match want.first() {
+        Some(row) if !row.text.is_empty() => row.text.as_str(),
+        _ => return Err("the oracle has no head row".into()),
+    };
+    let start = rows
+        .iter()
+        .position(|row| row.trim_end() == head || row.trim_end().starts_with(head))
+        .ok_or_else(|| format!("pane has no row {head:?}\n{}", rows.join("\n")))?;
+    if start + want.len() > rows.len() {
+        return Err(format!("pane ends before {} oracle rows", want.len()));
+    }
+    for (offset, expected) in want.iter().enumerate() {
+        let got = rows[start + offset].trim_end();
+        if got != expected.text {
+            return Err(format!(
+                "pane row {} is {got:?}, a fresh draw at {cols} columns is {:?}",
+                start + offset,
+                expected.text
+            ));
+        }
+    }
+    let flat = joined_rows(rows);
+    if flat.contains("<U+") {
+        return Err("the wide cluster was drawn as a fallback on the pane".into());
+    }
+    if !flat.contains(&cluster.text) {
+        return Err("the pane cut the cluster".into());
+    }
+    Ok(())
 }
 
 fn find_all(hay: &[u8], needle: &[u8]) -> Vec<usize> {
@@ -1253,35 +1532,68 @@ fn test_015_01_judge_negative_scalar_deletion() {
     assert!(cluster_left_whole(&before, &cluster, "ab").is_ok());
 }
 
-/// The holes these tests name: a missing export, a session that opened nothing, a missing tap,
-/// an opened 1003, two empty `stty -g` strings, and a tmux path with no pane capture. Each returns
-/// success today. The tests refuse that. They do not open a PTY.
+/// A copy is proven only by the export's bytes. No file, or any other bytes, is a failure.
 fn judge_export(original: &[u8], exported: Option<&[u8]>) -> Result<(), String> {
-    match exported {
-        None => Ok(()),
-        Some(got) if got == original => Ok(()),
-        Some(_) => Err("export bytes differ from the original".into()),
+    let Some(got) = exported else {
+        return Err("no export file; the copy is not proven".into());
+    };
+    if got != original {
+        return Err(format!(
+            "export is {} bytes, the original is {} bytes",
+            got.len(),
+            original.len()
+        ));
     }
-}
-
-fn judge_tap(present: bool) -> Result<(), String> {
-    let _ = present;
     Ok(())
 }
 
+fn judge_tap(present: bool) -> Result<(), String> {
+    if present {
+        Ok(())
+    } else {
+        Err("the pane tap is missing".into())
+    }
+}
+
 fn judge_stty(before: &str, after: &str) -> Result<(), String> {
-    if before.trim() != after.trim() {
+    let before = before.trim();
+    let after = after.trim();
+    if before.is_empty() || after.is_empty() {
         return Err(format!(
-            "stty while the session is alive:\nbefore {}\nafter  {}",
-            before.trim(),
-            after.trim()
+            "stty -g is empty:\nbefore {before:?}\nafter  {after:?}"
+        ));
+    }
+    if before != after {
+        return Err(format!(
+            "stty while the session is alive:\nbefore {before}\nafter  {after}"
         ));
     }
     Ok(())
 }
 
 fn judge_pane(tmux: bool, pane: Option<&str>) -> Result<(), String> {
-    let _ = (tmux, pane);
+    if tmux && pane.is_none() {
+        return Err("a tmux path has no pane capture".into());
+    }
+    Ok(())
+}
+
+fn judge_sentinels(text: &str) -> Result<(), String> {
+    let before: Vec<usize> = text
+        .match_indices(SENTINEL_BEFORE)
+        .map(|(at, _)| at)
+        .collect();
+    let after: Vec<usize> = text
+        .match_indices(SENTINEL_AFTER)
+        .map(|(at, _)| at)
+        .collect();
+    if before.len() != 1 || after.len() != 1 || before[0] >= after[0] {
+        return Err(format!(
+            "sentinels before {} at {before:?}, after {} at {after:?}; want one each, before then after",
+            before.len(),
+            after.len()
+        ));
+    }
     Ok(())
 }
 
@@ -1289,6 +1601,9 @@ fn judge_pane(tmux: bool, pane: Option<&str>) -> Result<(), String> {
 fn test_015_01_judge_negative_copy_unproven() {
     let err = judge_export(b"original", None).expect_err("no export file must be refused");
     assert!(err.contains("export") || err.contains("proven"), "{err}");
+    let drawn = judge_export(b"A", Some(b"<U+0041>")).expect_err("drawn text must be refused");
+    assert!(drawn.contains("bytes"), "{drawn}");
+    assert!(judge_export(b"A", Some(b"A")).is_ok());
 }
 
 #[test]
@@ -1304,6 +1619,9 @@ fn test_015_01_judge_negative_nothing_opened() {
 fn test_015_01_judge_negative_missing_tap() {
     let err = judge_tap(false).expect_err("a missing tap must be refused");
     assert!(err.contains("tap"), "{err}");
+    let missing = session_bytes(Path::new("t07s3f1-no-tap-file")).expect_err("a missing tap file");
+    assert!(missing.to_string().contains("tap"), "{missing}");
+    assert!(judge_tap(true).is_ok());
 }
 
 #[test]
@@ -1318,10 +1636,28 @@ fn test_015_01_judge_negative_1003_opened() {
 fn test_015_01_judge_negative_empty_stty() {
     let err = judge_stty("", "").expect_err("empty stty -g must be refused");
     assert!(err.contains("stty") || err.contains("empty"), "{err}");
+    let blank = judge_stty("  ", "  ").expect_err("blank stty -g must be refused");
+    assert!(blank.contains("empty"), "{blank}");
+    assert!(judge_stty("500", "500").is_ok());
 }
 
 #[test]
 fn test_015_01_judge_negative_pane_unread() {
     let err = judge_pane(true, None).expect_err("a tmux path with no pane capture must be refused");
     assert!(err.contains("pane"), "{err}");
+    assert!(judge_pane(false, None).is_ok());
+    assert!(judge_pane(true, Some("row")).is_ok());
+}
+
+#[test]
+fn test_015_01_judge_negative_sentinel_count() {
+    let none = judge_sentinels("").expect_err("missing sentinels must be refused");
+    assert!(none.contains("sentinels"), "{none}");
+    let twice = format!("{SENTINEL_BEFORE}\n{SENTINEL_BEFORE}\n{SENTINEL_AFTER}");
+    let err = judge_sentinels(&twice).expect_err("a repeated sentinel must be refused");
+    assert!(err.contains("sentinels"), "{err}");
+    let reversed = format!("{SENTINEL_AFTER}\n{SENTINEL_BEFORE}");
+    let order = judge_sentinels(&reversed).expect_err("sentinel order must be refused");
+    assert!(order.contains("sentinels"), "{order}");
+    assert!(judge_sentinels(&format!("{SENTINEL_BEFORE}\n{SENTINEL_AFTER}")).is_ok());
 }
