@@ -69,14 +69,9 @@ Because `crates/hoh-width/src/classify.rs` and `crates/hoh-width/src/width_serde
 measurer's `SOURCES` (`measurer.sources_sha256` in `identity.json` and `manifest.json`), any edit to those files
 produces measurer identity drift and requires a real four-path re-measurement via `regenerate.py --generate`
 (never hand-editing digests in `identity.json` or `manifest.json`).
-The committed `identity.json` stays the provenance of the run that measured the tables. Its
-`measurer.sources_sha256` still names the files as they were then:
-`crates/hoh-client/src/width/classify.rs` is `780490d980ad962ffc9e68a1c5b3eaf684e08ba5bb4c5bb724f778020bda5deb`
-and `crates/hoh-client/src/width_serde.rs` is `4fa840cb333b2485adf3a1fcd1523425db6ed49f089b298ef2c511c8a6173a05`.
-`classify.rs` moved byte-equal into `crates/hoh-width/src/classify.rs` (same digest).
-`width_serde.rs` changed by the move into `crates/hoh-width/src/width_serde.rs`
-(`4fa840cb333b2485adf3a1fcd1523425db6ed49f089b298ef2c511c8a6173a05` -> `bdc19fa3f297eaf1d21e6c15ab54f455b86b1227d2ad59fd0e200a95aedc3422`).
-The next measurement's identity differs on these keys by design; `identity.json` is not rewritten here.
+The committed `identity.json` is the provenance of the last complete run: the re-measurement of 2026-12-23 (commit
+"S4b-2 2b-2 entry condition"), after CR-068 had moved both files out of `crates/hoh-client`. It bound the sources
+in `crates/hoh-width` and the system packages of 2026-12-18; its four tables were byte-equal to the committed ones.
 The measurer executable's digest belongs only to `run.json`: rebuilding the same sources with the same toolchain
 in a different checkout must not create identity drift. The tool locates the repository at run time from its working
 directory (or an ancestor). `HOH_TEST_INFRA` can select an existing infrastructure registration; otherwise it reads
@@ -125,18 +120,25 @@ the manifest identity and table digests, rebuilds the corpus from locked inputs,
 and complete item set. A caller that already holds the test slot passes `--slot-held`; the driver then takes neither
 the slot nor the D4 lock again.
 
-`scripts/product/tui-pty.sh`, after its cargo tests and only when `Cargo.toml` is present, builds the release example
-and runs `side_by_side.py --side-by-side --slot-held` into `$HOH_EVIDENCE_DIR/terminal-width` (or a fresh temporary
-directory when that variable is unset, removed at the end). The pass bit is `regenerate.py`'s identity plus the
-canonical tables. Raw traces are kept and not compared. Drift, a missing path, a missing platform or a tool failure
-exits nonzero and is never 78. All these results are developer self-tests, not acceptance.
+`scripts/product/tui-pty.sh`, after its cargo tests and their gates and only when `Cargo.toml` is present, builds the
+release example and runs `side_by_side.py --side-by-side --slot-held` with the one binary cargo names for that build
+(`built_example.py`). The output is `$HOH_EVIDENCE_DIR/terminal-width`; when that variable is unset it is a fresh
+directory below `.hoh-dev/self-tests`, removed after the phase passed and otherwise kept and named on stderr. The pass bit
+is `regenerate.py`'s identity plus the canonical tables. A path's `run.json` must name that path and its raw report must
+be nonempty and match `raw_sha256`; raw traces are kept and not compared with earlier ones. Drift, a missing path, a
+missing platform or a tool failure exits nonzero and is never 78. All these results are developer self-tests, not acceptance.
 
 Cancellation of the regeneration driver signals the PID/start-time-registered measurer first, so its owned gzip
 process can finish the raw report. `side_by_side.py` uses that same stop for every path it started, then waits for
 each of them. A queued wrapper with no measurer is stopped as its registered process group.
+It never escalates to SIGKILL, which would orphan the private sshd and tmux: the wait is bounded by the limit of the
+check that runs it (`tui-pty`'s `timeout_seconds`, then `run_check`'s grace). When that limit kills the driver,
+"Recovery after SIGKILL" below applies.
 Python seam tests (`python3 -B tools/terminal-width/tests/test_regenerate.py`) exercise these cases, PID reuse and
 output isolation. The bundle loads that same file through `tests/bundle/test_terminal_width_regenerate.py`
-(`load_tests`), so `bash scripts/check.sh --bundle` runs these seams. The owner record is read as text and the
+(`load_tests`), so `bash scripts/check.sh --bundle` runs these seams. `tests/bundle/test_terminal_width_s1.py` runs
+`side_by_side.py` over a stand-in measurer (refusals, stop and reap) and `tui-pty.sh` over stand-ins; it needs no
+Rust build. The comparison rules of the real `compare` have the example's own Rust tests. The owner record is read as text and the
 `/proc/<pid>/stat` start time as bytes; a reused PID whose start time differs is not signalled. The
 compressor has its own process group, so a foreground group SIGINT leaves it alive until the
 measurer closes its input and waits for its trailer. A subprocess regression sends SIGINT to the real driver group

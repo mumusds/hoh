@@ -59,15 +59,28 @@ fi
 if [[ -f Cargo.toml ]]; then
   # Product trees have Cargo.toml. The bundle stand-in that copies only this script has none and keeps today's
   # exit code. A tree with Cargo.toml never skips a missing platform or a drift.
+  # run_check and timeout signal the whole process group: cargo or the driver gets the signal itself. With these traps
+  # bash waits for that foreground child, which reaps its measurers, and only then exits 128+signal.
+  trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+  tw_binary="$(cargo build -p hoh-terminal-width --locked --release --example terminal-width \
+    --message-format=json-render-diagnostics | python3 tools/terminal-width/built_example.py)"
+  tw_parent=""
   if [[ -n ${HOH_EVIDENCE_DIR:-} ]]; then
     tw_out=$HOH_EVIDENCE_DIR/terminal-width
   else
-    tw_parent=$(mktemp -d)
+    # The raw traces are large: on disk, in the checkout's ignored directory. Removed only after the phase passed.
+    mkdir -p .hoh-dev/self-tests
+    tw_parent="$(mktemp -d "$PWD/.hoh-dev/self-tests/tui-pty-terminal-width-XXXXXX")"
+    trap 'rm -f "$log" "$matrix_log" "$record"
+      [[ ! -d "$tw_parent" ]] || echo "tui-pty: terminal-width output kept: $tw_parent" >&2' EXIT
     tw_out=$tw_parent/terminal-width
-    trap 'rm -f "$log" "$matrix_log" "$record"; rm -rf "$tw_parent"' EXIT
   fi
-  cargo build -p hoh-terminal-width --locked --release --example terminal-width
-  python3 tools/terminal-width/side_by_side.py --side-by-side --slot-held \
-    --binary target/release/examples/terminal-width --out "$tw_out"
+  tw_rc=0
+  python3 tools/terminal-width/side_by_side.py --side-by-side --slot-held --binary "$tw_binary" --out "$tw_out" || tw_rc=$?
+  if [[ "$tw_rc" -ne 0 ]]; then
+    echo "tui-pty: the terminal-width phase failed (exit $tw_rc)" >&2
+    exit 1
+  fi
+  [[ -z "$tw_parent" ]] || rm -rf -- "$tw_parent"
 fi
 echo "tui-pty: $passed tests passed." >&2
