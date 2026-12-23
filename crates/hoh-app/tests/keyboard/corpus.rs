@@ -7,8 +7,8 @@
 //! every `MoveTo` and at the end of a frame. The expected spans are the independent classifier's (`tools/width-oracle`)
 //! from the four committed raw tables, computed once per run; nothing here measures a text. Per item:
 //! - (a) the bytes hoh sent at the slot are the item's, or its ASCII fallback's, and the ruler's;
-//! - (b) the terminal's report after it is the slot's start plus the span, and so is the column hoh goes on at. The
-//!   ruler alone would show nothing: ratatui-crossterm sends an absolute `MoveTo` after a head of several columns, so a
+//! - (b) three numbers from three places agree: the classifier's span, the columns hoh's canvas claimed for the item, as
+//!   hoh wrote them down from the frame it drew, and the terminal's report after it. The ruler alone would show nothing: ratatui-crossterm sends an absolute `MoveTo` after a head of several columns, so a
 //!   ruler behind one stands where hoh put it, whatever the terminal did;
 //! - (c) the cells show it whole in its span, the ruler behind it and blanks everywhere else: every cell of the outer
 //!   terminal (vt100) by its kind ([`Cell`]) and its cursor, and on the tmux paths also every row of the pane
@@ -854,6 +854,30 @@ fn stray(seen: &Seen, row: u16, mut columns: impl Iterator<Item = u16>) -> Optio
     })
 }
 
+/// The heads hoh's canvas put into the slot, each with the columns it claimed.
+fn heads<'a>(claims: &'a [Claim], placed: &Placed) -> Vec<(&'a str, u16)> {
+    let Placed { row, column, .. } = placed;
+    let here = |claim: &&Claim| claim.0 == *row && (*column..column + SLOT).contains(&claim.1);
+    let heads = claims.iter().filter(here).flat_map(|claim| &claim.2);
+    heads.map(|(text, n)| (text.as_str(), *n)).collect()
+}
+
+/// Whether those are the item, as one head or for a fallback one a character, in the item's columns, and the ruler in one.
+fn claim_problem(heads: &[(&str, u16)], item: &Item) -> Option<String> {
+    let own = heads.len().saturating_sub(item.ruler.into());
+    let (own, ruler) = heads.split_at(own);
+    let texts: Vec<&str> = if item.fallback() {
+        item.shown.split_inclusive(|_| true).collect()
+    } else {
+        vec![&item.shown]
+    };
+    let columns: u16 = own.iter().map(|(_, n)| n).sum();
+    let holds = own.iter().map(|(text, _)| *text).eq(texts)
+        && columns == item.span
+        && (!item.ruler || *ruler == [(RULER, 1)]);
+    (!holds).then(|| format!("hoh's canvas claimed {columns} columns: {heads:?}"))
+}
+
 /// The slot's cells on the outer terminal: blank before it, the item whole in its span, the ruler, blank after it. Whole
 /// is one text of the item's columns, a wide one with its second half behind it, or for a cluster vt100 spreads several
 /// such texts, and no column of the span without one.
@@ -1048,32 +1072,30 @@ fn judge(frame: &[Placed], seen: &Seen) -> Judged {
     for (i, placed) in frame.iter().enumerate() {
         let Placed { column, item, .. } = placed;
         let sent: Vec<&Run> = items.iter().filter(|run| slot_of(run) == Some(i)).collect();
-        // (a), and the column hoh goes on at: its next `MoveTo`, or for a head of one column and for ASCII, which it
-        // follows without one, the cell after.
-        let with_ruler = format!("{}{RULER}", item.shown);
-        let ascii = item.shown.is_ascii();
+        let heads = heads(&seen.record.heads, placed);
+        // (a), and the column hoh puts the ruler at when it sends a `MoveTo` to it. In one run the bytes do not say where
+        // hoh is; its canvas's columns below do.
+        let expected = format!("{}{}", item.shown, if item.ruler { RULER } else { "" });
         let next = match &sent[..] {
-            [head] if item.ruler && head.text == with_ruler => {
-                Some(column + if ascii { item.shown.len() as u16 } else { 1 })
-            }
+            [head] if head.text == expected => Some(None),
             [head, ruler] if item.ruler && head.text == item.shown && ruler.text == RULER => {
-                Some(ruler.column)
+                Some(Some(ruler.column))
             }
-            [head] if !item.ruler && head.text == item.shown => Some(column + item.span),
             _ => None,
         };
-        let expected = if item.ruler { &with_ruler } else { &item.shown };
         match next {
             _ if sent.first().is_some_and(|head| head.column != *column) => {
                 problems[i].push(format!("hoh starts at {:?}", sent[0]));
             }
             None => problems[i].push(format!("hoh sent {sent:?}, expected {expected:?}")),
-            Some(next) if next != column + item.span => problems[i].push(format!(
+            Some(Some(next)) if next != column + item.span => problems[i].push(format!(
                 "hoh goes on at column {next}, the item ends at {}",
                 column + item.span
             )),
             Some(_) => {}
         }
+        // (b), hoh's part of it.
+        problems[i].extend(claim_problem(&heads, item));
         // (c)
         problems[i].extend(outer_problem(seen, placed));
     }
@@ -1120,7 +1142,7 @@ fn sample(placed: &Placed, seen: &Seen) -> Value {
     json!({
         "key": placed.item.key, "shown": placed.item.shown, "span": placed.item.span,
         "ruler": placed.item.ruler, "slot": [placed.row, placed.column],
-        "hoh": sent, "reports_in_slot": answers,
+        "hoh": sent, "canvas": heads(&seen.record.heads, placed), "reports_in_slot": answers,
         "outer_row": seen.outer.screen.rows(0, COLUMNS).nth(row),
         "pane_row": seen.pane.and_then(|p| p.get(row)),
     })
@@ -1131,6 +1153,8 @@ struct Outcome {
     findings: Vec<(usize, Finding)>,
     /// The items of the frames every comparison of which was made.
     judged: Vec<String>,
+    /// The slots hoh says it put something into.
+    drawn: usize,
     asked: usize,
     answered: usize,
     samples: Vec<Value>,
@@ -1193,6 +1217,7 @@ fn run(
             }
             _ => {}
         }
+        out.drawn += record.heads.iter().filter(|c| !c.2.is_empty()).count();
         out.asked += own.matches(ASK).count();
         out.answered += record.reports.matches('R').count();
         before.blank(&record.clear);
@@ -1394,7 +1419,7 @@ pub(crate) fn run_corpus() -> R {
         "corpus": {
             "items": items.len(),
             "planned": expected.iter().map(Vec::len).sum::<usize>(),
-            "drawn": drawn.iter().map(Vec::len).sum::<usize>(),
+            "drawn": out.drawn,
             "judged": out.judged.len(),
             "unique": unique.len(),
             "findings": out.findings.len(),

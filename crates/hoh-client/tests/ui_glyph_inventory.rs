@@ -9015,6 +9015,22 @@ const OUTSIDE_CANVAS: &[Listed] = &[
         why: "debug builds only: a slot a test listed; the canvas cuts it to the frame's",
     },
     Listed {
+        items: &["ratatui::buffer::Buffer"],
+        bodies: &["tui::corpus::draw", "tui::corpus::claimed"],
+        why: "debug builds only: the frame ratatui has drawn, behind a shared reference; what writes a cell of it is an item \
+              of its own and not listed here",
+    },
+    Listed {
+        items: &[
+            "ratatui::buffer::Buffer::cell",
+            "ratatui::buffer::Cell",
+            "ratatui::buffer::Cell::symbol",
+            "ratatui::buffer::CellDiffOption",
+        ],
+        bodies: &["tui::corpus::claimed"],
+        why: "debug builds only: reads the text and the columns the canvas claimed from that frame's cells",
+    },
+    Listed {
         items: &["ratatui::crossterm::Command"],
         bodies: &["tui::terminal::ansi"],
         why: "the bytes of a command it is given; the commands there are, are the rows below: a `Print` would be an item",
