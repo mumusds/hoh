@@ -40,7 +40,7 @@ else
 fi
 for given in HOH_TEST_SLOT HOH_ENOSPC_IMAGE HOH_ENOSPC_MOUNT HOH_ENOSPC_CLONE_IMAGE HOH_ENOSPC_CLONE_MOUNT; do
   if [[ -n "${!given:-}" && "${!given}" != /* ]]; then
-    echo "test-infra: $given must be an absolute path, not ${!given}" >&2
+    echo "test-infra: $given must be an absolute path" >&2
     exit 64
   fi
 done
@@ -62,6 +62,7 @@ ENOSPC_MIB=64
 # of the image (131072 inodes of 256 bytes are 32 MiB, and its journal).
 ENOSPC_CLONE_MIB=2048
 M4_CLONE=0
+RESET=0
 ENOSPC_CLONE_IMAGE="${HOH_ENOSPC_CLONE_IMAGE:-$(dirname -- "$ENOSPC_IMAGE")/.hoh-enospc-clone.img}"
 ENOSPC_CLONE_MOUNT="${HOH_ENOSPC_CLONE_MOUNT:-$(dirname -- "$ENOSPC_MOUNT")/.hoh-enospc-clone}"
 for arg in "$@"; do
@@ -69,7 +70,8 @@ for arg in "$@"; do
     --dry-run) DRY=1;;
     --m4-only) M4_ONLY=1;;
     --m4-clone) M4_CLONE=1;;
-    -h|--help) echo 'test-infra.sh [--dry-run] [--m4-only] [--m4-clone]'; exit 0;;
+    --m4-clone-reset) RESET=1;;
+    -h|--help) echo 'test-infra.sh [--dry-run] [--m4-only] [--m4-clone | --m4-clone-reset]'; exit 0;;
     *) echo "Unknown option: $arg" >&2; exit 64;;
   esac
 done
@@ -123,6 +125,11 @@ PY
 # What is already there is judged before anything is changed: exit 69 with one line.
 m4_clone_preflight() {
   local want=$(( ENOSPC_CLONE_MIB * 1024 * 1024 )) held=0 parent need avail src fstype options
+  if [[ -L "$ENOSPC_IMAGE" || -L "$ENOSPC_MOUNT" || -L "$ENOSPC_CLONE_IMAGE" || -L "$ENOSPC_CLONE_MOUNT" || -L "$ENOSPC_CLONE_MOUNT/lost+found" ||
+        ( -e "$ENOSPC_CLONE_MOUNT" && ! -d "$ENOSPC_CLONE_MOUNT" ) ]]; then
+    echo 'test-infra: invalid clone path or symbolic link' >&2
+    exit 69
+  fi
   if [[ -e "$ENOSPC_CLONE_IMAGE" ]]; then
     if [[ ! -f "$ENOSPC_CLONE_IMAGE" || "$(stat -c %s -- "$ENOSPC_CLONE_IMAGE")" != "$want" ]]; then
       echo "test-infra: $ENOSPC_CLONE_IMAGE is not a file of $want bytes" >&2
@@ -137,6 +144,9 @@ m4_clone_preflight() {
       echo "test-infra: $ENOSPC_CLONE_MOUNT is $src ($fstype $options), not $ENOSPC_CLONE_IMAGE as ext4 nosuid,nodev" >&2
       exit 69
     fi
+  elif (( RESET )); then
+    echo 'test-infra: the recorded clone is not mounted' >&2
+    exit 69
   fi
   parent="$(dirname -- "$ENOSPC_CLONE_IMAGE")"
   # What the sparse image does not hold yet plus a named 1 GiB reserve, so a round never fills the project disk.
@@ -148,13 +158,22 @@ m4_clone_preflight() {
   fi
 }
 m4_clone_facility() {
-  if ! mountpoint -q "$ENOSPC_CLONE_MOUNT"; then
-    if [[ ! -f "$ENOSPC_CLONE_IMAGE" ]]; then
-      truncate -s "${ENOSPC_CLONE_MIB}M" "$ENOSPC_CLONE_IMAGE"
+  if (( RESET )) || ! mountpoint -q "$ENOSPC_CLONE_MOUNT"; then
+    if (( RESET )) || [[ ! -f "$ENOSPC_CLONE_IMAGE" ]]; then
+      if (( RESET )); then
+        sudo -n umount "$ENOSPC_CLONE_MOUNT" || exit 69
+      else
+        truncate -s "${ENOSPC_CLONE_MIB}M" "$ENOSPC_CLONE_IMAGE"
+      fi
       mkfs.ext4 -q -F -m 0 -L hoh-enospc-clone "$ENOSPC_CLONE_IMAGE"
     fi
     mkdir -p "$ENOSPC_CLONE_MOUNT"
     sudo -n mount -o loop,nosuid,nodev "$ENOSPC_CLONE_IMAGE" "$ENOSPC_CLONE_MOUNT"
+  fi
+  if [[ -L "$ENOSPC_CLONE_MOUNT/lost+found" || ! -d "$ENOSPC_CLONE_MOUNT/lost+found" ||
+        "$(stat -c %d "$ENOSPC_CLONE_MOUNT")" != "$(stat -c %d "$ENOSPC_CLONE_MOUNT/lost+found")" ]]; then
+    echo 'test-infra: expected lost+found on the clone mount' >&2
+    exit 69
   fi
   # lost+found too: mkfs gives it to root alone, and the round has to read that it is empty.
   sudo -n chown "$(id -un):$(id -gn)" "$ENOSPC_CLONE_MOUNT" "$ENOSPC_CLONE_MOUNT/lost+found"
@@ -164,7 +183,7 @@ out, img, mnt, mib = sys.argv[1:]
 p = pathlib.Path(out)
 data = json.loads(p.read_text()) if p.exists() else {'schema_version': '1.1'}
 data.setdefault('m4', {})
-run = lambda *a: subprocess.run(a, capture_output=True, text=True).stdout.strip()
+run = lambda *a: subprocess.run(a, capture_output=True, text=True, check=True).stdout.strip()
 src, fstype, size = (run('findmnt', '-n', '-o', 'SOURCE,FSTYPE,SIZE', mnt).split() + ['', '', ''])[:3]
 data['m4']['enospc_clone'] = {
     'image': img, 'mount': mnt, 'size_mib': int(mib), 'source': src, 'fstype': fstype, 'size': size,
@@ -172,17 +191,58 @@ data['m4']['enospc_clone'] = {
     'cleanup': f'sudo -n umount {shlex.quote(mnt)} && rm -f {shlex.quote(img)}'}
 if data['m4']['enospc_clone']['fstype'] != 'ext4':
     sys.exit(f'ENOSPC clone mount {mnt} is not ext4: {data["m4"]["enospc_clone"]}')
-p.write_text(json.dumps(data, indent=2) + '\n')
+part = p.with_suffix('.json.part')
+part.write_text(json.dumps(data, indent=2) + '\n')
+part.replace(p)
 print(json.dumps(data['m4']['enospc_clone'], indent=2))
 PY
 }
-if [[ "$M4_CLONE" == 1 ]]; then
-  for pair in "$ENOSPC_CLONE_IMAGE:$ENOSPC_IMAGE" "$ENOSPC_CLONE_MOUNT:$ENOSPC_MOUNT"; do
-    if [[ "$(realpath -m -- "${pair%%:*}")" == "$(realpath -m -- "${pair#*:}")" ]]; then
-      echo "test-infra: the clone facility needs its own path, not the ${ENOSPC_MIB} MiB facility's ${pair#*:}" >&2
-      exit 64
-    fi
-  done
+if (( RESET || M4_CLONE )); then
+  # Reset uses only the recorded pair. Compare separate arguments (colons are valid in paths), including hard links.
+  mapfile -d '' -t clone < <(python3 - "$RESET" "$ROOT/.hoh-dev/test-infra.json" "$ENOSPC_CLONE_MIB" \
+    "$ENOSPC_CLONE_IMAGE" "$ENOSPC_CLONE_MOUNT" "$ENOSPC_IMAGE" "$ENOSPC_MOUNT" <<'PY'
+import json, os, sys
+reset, record, size, image, mount, *other = sys.argv[1:]
+try:
+    if reset == '1':
+        with open(record) as f:
+            m4 = json.load(f)['m4']
+        rec = m4['enospc_clone']
+        if type(rec['size_mib']) is not int or rec['size_mib'] != int(size) or rec['fstype'] != 'ext4':
+            sys.exit(1)
+        image, mount = rec['image'], rec['mount']
+        if 'enospc' in m4:
+            other.extend([m4['enospc']['image'], m4['enospc']['mount']])
+    paths = [image, mount, *other]
+    for path in paths:
+        if not os.path.isabs(path) or '\0' in path:
+            sys.exit(1)
+    for n, path in enumerate((image, mount)):
+        for peer in paths[n+1:]:
+            pair = os.path.realpath(path), os.path.realpath(peer)
+            if os.path.commonpath(pair) in pair:
+                sys.exit(1)
+            try:
+                if os.path.samefile(path, peer):
+                    sys.exit(1)
+            except FileNotFoundError:
+                pass
+    print(image, mount, sep='\0', end='\0')
+except (KeyError, OSError, ValueError, TypeError):
+    sys.exit(1)
+PY
+)
+  if (( ${#clone[@]} != 2 )); then
+    echo 'test-infra: expected a separate clone facility and a valid record for reset' >&2
+    (( RESET )) && exit 69
+    exit 64
+  fi
+  ENOSPC_CLONE_IMAGE="${clone[0]}"
+  ENOSPC_CLONE_MOUNT="${clone[1]}"
+fi
+if (( RESET && DRY )); then
+  echo 'DRY RUN: would umount, format, mount, chown and record only the registered clone'
+  exit 0
 fi
 if [[ "$DRY" == 1 ]]; then
   printf 'DRY RUN: would install apt packages: %s\n' "${APT[*]}"
@@ -198,6 +258,11 @@ fi
 [[ "$(id -u)" != 0 ]] || { echo 'Run as the non-root development user.' >&2; exit 78; }
 sudo -n true 2>/dev/null || { echo 'Needs working sudo -n in the dedicated VM.' >&2; exit 78; }
 [[ -f "$ROOT/.hoh-dev/env.sh" ]] && source "$ROOT/.hoh-dev/env.sh"
+if (( RESET )); then
+  m4_clone_preflight
+  m4_clone_facility
+  exit 0
+fi
 if [[ "$M4_CLONE" == 1 ]]; then
   m4_clone_preflight
 fi
