@@ -6,14 +6,23 @@ use std::num::NonZeroU16;
 
 #[cfg(test)]
 use hoh_client::width::classify::decode;
-pub use hoh_client::width::classify::{Case, Cell, Observation, Pane, Screen, Stage, encode, text};
+pub use hoh_client::width::classify::{
+    Case, Cell, Observation, Pane, Screen, Stage, encode, live_differs, text,
+};
 pub use hoh_terminal_width::{COLUMNS as COLS, ROWS, RULER};
 
-#[derive(Debug, Default)]
+/// `CSI <n> n`, sent through tmux to the outer terminal: where its output has come to. LOOK is behind tmux's own drawing
+/// of a stage, BARRIER behind the redraw it was asked for.
+pub const LOOK: u16 = 998;
+pub const BARRIER: u16 = 999;
+
+#[derive(Default)]
 pub struct Replies {
     pub bytes: Vec<u8>,
     pub dsr: u64,
     pub marker: u64,
+    /// The screen at the last LOOK, as it was at that byte: tmux puts its cursor back right behind it.
+    pub live: Option<vt100::Screen>,
 }
 
 impl vt100::Callbacks for Replies {
@@ -31,8 +40,11 @@ impl vt100::Callbacks for Replies {
                 .extend_from_slice(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
             self.dsr += 1;
         }
-        // A passthrough marker is only an output barrier; it supplies no cursor or cell values.
-        if i1.is_none() && i2.is_none() && c == 'n' && params == [&[999][..]] {
+        // A passthrough marker is only a place in the output; it supplies no cursor or cell values.
+        if i1.is_none() && i2.is_none() && c == 'n' && params == [&[LOOK][..]] {
+            self.live = Some(screen.clone());
+        }
+        if i1.is_none() && i2.is_none() && c == 'n' && params == [&[BARRIER][..]] {
             self.marker += 1;
         }
     }
@@ -397,6 +409,29 @@ mod tests {
         parser.process(b"\x1b[4;8Habc\x1b[6n");
         assert_eq!(parser.callbacks().bytes, b"\x1b[4;11R");
         assert_eq!(parser.callbacks().dsr, 1);
+    }
+
+    /// tmux's bytes for 261D-FE0F behind the left neighbour, then the LOOK marker, its cursor and its redraw: the screen
+    /// kept is the one at the marker, with the drift that the rest covers.
+    #[test]
+    fn t07s4_the_live_screen_is_the_one_at_the_marker() {
+        let item = [0x261d, 0xfe0f];
+        let mut parser = parser().unwrap();
+        parser.process(
+            "\x1b[2;5HL\u{261d}\x08\x08\u{261d}\u{fe0f}\x1b[998n\x1b[2;8H\x1b[2;5HL\u{261d}\u{fe0f}\x1b[K"
+                .as_bytes(),
+        );
+        let after = screen(parser.screen(), &item);
+        let live = parser.callbacks_mut().live.take().unwrap();
+        let live = screen(&live, &item);
+        let left = Cell(1, 3, vec![76], false, false);
+        assert!(!live.cells.contains(&left), "{live:?}");
+        assert_eq!(live.cursor, [1, 6], "{live:?}");
+        assert_eq!(after.cursor, [1, 7], "{after:?}");
+        let head = |column| Cell(1, column, vec![-1, -2], true, false);
+        assert!(live.cells.contains(&head(4)), "{live:?}");
+        assert!(after.cells.contains(&head(5)), "{after:?}");
+        assert_eq!(parser.callbacks().marker, 0, "LOOK is no BARRIER");
     }
 
     #[test]

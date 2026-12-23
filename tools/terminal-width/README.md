@@ -32,6 +32,14 @@ right margin; the raw value remains in the record.
 - SSH inside tmux: SSH starts the private tmux session in its remote PTY. The pane observations are collected from
   that server and the local terminal parses the real SSH client output.
 
+Inside tmux every stage takes the outer screen twice, because a user sees both. tmux draws an item as it reads it,
+code point by code point, and only a redraw shows its final idea of the screen. The first look (`live`) is at a
+passthrough marker the probe writes once the pane has replied, before anything asks tmux to draw again; the screen is
+taken at that very byte, since tmux puts its cursor back right behind it. The second (`outer`) is behind
+`refresh-client` and a second marker. tmux also redraws its screen by itself, five seconds after a client attaches whose
+terminal does not say what it is: the first item starts after that, and a stage whose live bytes hold a whole redraw
+(`ESC [ K`) fails the measurement. It is never measured again silently.
+
 An owner-only Unix socket in the temporary directory carries probe commands and the received DSR coordinates. It
 is a control/observation channel on this loopback machine, not a substitute for either terminal transport: measured
 text and DSR requests/replies always use the application PTY. Keys, known_hosts, tmux config/socket and sshd config
@@ -57,8 +65,17 @@ Tables use compact JSON with a final newline; formatting never drops observation
 at least two repetitions, a matching raw filename and nonempty key convention, all four case shapes, nonempty
 tables and complete use of the observation dictionary, in addition to the range/sequence and safety checks.
 
+A stage has the field `live` only where the first look at the outer screen differs from the second, in a cell or in the
+cursor. The loader refuses a `live` that equals `outer`, one on a path or a stage without a pane, and `null`: a stage has
+one spelling. After a glyph in the last column the pane's cursor and the live one both wait there for the wrap (column
+128), and a redraw puts the outer cursor on column 127; where the pane says that it waits, these are one place. A live
+cursor that waits while the pane does not is a difference. A case with a `live` screen is Unsafe with the reason
+`live-outer-drift`, in `crates/hoh-width` and, written separately, in `tools/width-oracle`. `schema_version` stays
+`1.0`: the tables and their readers are one source tree, and an older reader refuses the unknown field.
+
 Raw reports are separate gzip JSONL files, `raw/<path>.jsonl.gz`, keyed by the hexadecimal scalar sequence. They
-retain both repetitions and exact outer output bytes. Canonical references are that filename and the item key;
+retain both repetitions and exact outer output bytes, inside tmux those of both looks, with the markers between
+(`CSI 998 n` and `CSI 999 n`). Canonical references are that filename and the item key;
 there are no clocks or temporary paths in canonical tables. Runtime and raw-file digests belong to the separate
 run report. Large raw reports stay in the ignored self-test/evidence output directory rather than the repository.
 
