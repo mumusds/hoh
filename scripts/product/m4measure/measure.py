@@ -97,16 +97,17 @@ def sse_record(evidence: Path, path: str, rec: dict) -> dict:
 
 def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = None) -> int:
     evidence = Path(evidence)
-    builds = collect.read_bound(evidence, evidence / 'm4/builds.json')['builds']
-    candidate = builds['candidate']['binaries']
-    hoh, m4, helper = candidate['hoh']['path'], candidate['m4_measure']['path'], builds['helper']['binary']
-    exec_id = collect.begin(evidence)['exec_id']
-    disk.on_disk(disk.DISK_PARENT)
-    before = None if setup_only else real_state(exec_id)
-    priv = private.Private(disk.DISK_PARENT, exec_id)
-    failed = []
     block = None if setup_only else tui_round.Round(evidence, say)
+    before = priv = None
+    failed = []
     try:
+        builds = collect.read_bound(evidence, evidence / 'm4/builds.json')['builds']
+        candidate = builds['candidate']['binaries']
+        hoh, m4, helper = candidate['hoh']['path'], candidate['m4_measure']['path'], builds['helper']['binary']
+        exec_id = collect.begin(evidence)['exec_id']
+        disk.on_disk(disk.DISK_PARENT)
+        before = None if setup_only else real_state(exec_id)
+        priv = private.Private(disk.DISK_PARENT, exec_id)
         try:
             priv.start()
             priv.start_slice()
@@ -181,7 +182,8 @@ def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = No
     finally:
         if block is not None:
             block.publish()     # of a phase that did not come to the round
-        collect.bound_json(evidence, evidence / 'm4/private.json', priv.records)
+        if priv is not None:
+            collect.bound_json(evidence, evidence / 'm4/private.json', priv.records)
         if before is not None:
             collect.subrecord(evidence, 'units', units_record(before, real_state(exec_id)), [])
     return 1 if failed or (block is not None and block.blocked) else 0
