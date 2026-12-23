@@ -54,14 +54,16 @@ class IdentitySet(unittest.TestCase):
                         self.test_s2d_the_fixture_identity_set_is_the_prebuilt_fixtures()
 
     def test_s2d_the_fixture_identity_set_is_the_prebuilt_fixtures(self):
+        self.assertTrue(fixture_verify.IDENTITY_DIRS)
+        self.assertTrue(IDENTITY)
         self.assertEqual(len(fixture_verify.IDENTITY_DIRS), len(IDENTITY))
         changed = []
         for directory, listed in zip(fixture_verify.IDENTITY_DIRS, IDENTITY):
-            found = {}
-            for path in (ROOT / directory).rglob('*'):
-                name = path.relative_to(ROOT / directory)
-                if path.is_file() and name.parts[0] not in ('__pycache__', 'target'):   # untracked build output
-                    found[str(name)] = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.assertTrue(listed, directory)
+            tracked = subprocess.check_output(['git', 'ls-files', '-z', '--', directory], cwd=ROOT)
+            found = {str(Path(name).relative_to(directory)): hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
+                     for name in os.fsdecode(tracked).split('\0') if name}
+            self.assertTrue(found, directory)
             changed += sorted(f'{directory}/{name}' for name in found.keys() | listed.keys()
                               if found.get(name) != listed.get(name))
         self.assertEqual(changed, [], 'the prebuilt fixture would fail every formal run with FIXTURE_PROVENANCE')

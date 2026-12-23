@@ -708,7 +708,9 @@ def release_phase(evidence, limit_s, say):
         failed = [r for r in results if r['status'] != 'PASS']
         if not failed and len(results) != len(clones):
             raise ValueError(f'{len(results)} of {len(clones)} clones ran')
-        if not failed and all(r.get('resources_ended') is True for r in results):
+        expected = ['backfill-normal', 'backfill-kill']
+        if ([name for name, _ in clones] == expected == [r['clone'] for r in results]
+                and not failed and all(r.get('resources_ended') is True for r in results)):
             # DC-S2D-ROUND D2: once, inside this phase's cgroup and time, before its summary is published. Record-only:
             # only an interrupt comes out of it.
             import enospc_round

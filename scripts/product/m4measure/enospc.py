@@ -1,8 +1,5 @@
-"""The ENOSPC facility (DC-S2D-ROUND D3, D4) and the judges of its round (S2D-R2, R3, R9; D7).
-
-`hold` proves the recorded loop mount once and keeps its directory descriptor for the whole round. Everything the round
-writes lies in its own directory. Only its fillers are removed. A facility that is missing or not what test-infra.json records is a failure, never a skip. Judges take facts
-and do not drive a host.
+"""DC-S2D-ROUND. Hold the proven loop mount, keep the clone and remove only its fillers.
+The judges consume observations and never start a host.
 """
 from __future__ import annotations
 import contextlib
@@ -88,20 +85,16 @@ def unescape(field: str) -> str:
     return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), field)
 
 
-def load_record(infra_path, key='enospc_clone') -> tuple:
-    """(the `m4.<key>` object of test-infra.json, the other facility's or None). Absent or unreadable is
-    FACILITY_MISSING."""
-    path = Path(infra_path)
+def load_record(infra_path) -> tuple:
     try:
-        data = json.loads(path.read_text())
-    except (OSError, ValueError) as exc:
-        raise FacilityMissing(f'{path} is unreadable: {exc}') from None
-    m4 = data.get('m4') if isinstance(data, dict) else None
-    m4 = m4 if isinstance(m4, dict) else {}
-    rec = m4.get(key)
-    if not isinstance(rec, dict) or not rec.get('mount') or not rec.get('image'):
-        raise FacilityMissing(f'{path} has no m4.{key} image and mount')
-    return rec, m4.get('enospc' if key == 'enospc_clone' else 'enospc_clone')
+        m4 = json.loads(Path(infra_path).read_text())['m4']
+        clone = m4['enospc_clone']
+        for rec in (clone, m4['enospc']) if 'enospc' in m4 else (clone,):
+            if not all(os.path.isabs(rec[key]) for key in ('mount', 'image')):
+                raise ValueError('expected absolute ENOSPC paths')
+        return clone, m4.get('enospc')
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise FacilityMissing(f'{infra_path}: {exc}') from None
 
 
 def _identity(st) -> tuple:
@@ -130,33 +123,37 @@ def _proven(fd, record, other) -> int:
         raise FacilityMissing(f'{mount} is {right[0]} {left[2]} root {left[3]}, expected ext4 {device} root /')
     if st.st_uid != os.getuid():
         raise FacilityMissing(f'{mount} is owned by uid {st.st_uid}, not {os.getuid()}')
-    try:
-        backing, held = _backing_file(device), os.stat(image)
-        if _identity(os.stat(backing)) != _identity(held) or not stat.S_ISREG(held.st_mode):
-            raise FacilityMissing(f'{mount} is backed by {backing}, not by the recorded image {image}')
-    except OSError as exc:
-        raise FacilityMissing(f'{mount}: its image cannot be proven: {exc}') from None
+    backing, held = _backing_file(device), os.stat(image, follow_symlinks=False)
+    if not stat.S_ISREG(held.st_mode) or not os.path.samestat(os.stat(backing), held):
+        raise FacilityMissing(f'{mount} is backed by {backing}, not by the recorded image {image}')
     size = record.get('size_mib')
     if type(size) is not int or held.st_size != size << 20:
         raise FacilityMissing(f'{image} has {held.st_size} bytes, recorded are {size} MiB')
-    for what, mine in (('mount', st), ('image', held)):
-        with contextlib.suppress(OSError, KeyError, TypeError):   # no other facility, or not there: nothing shared
-            if _identity(os.stat(other[what])) == _identity(mine):
-                raise FacilityMissing(f'{record[what]} is also the other ENOSPC facility')
+    if other is not None:
+        for key, mine in (('mount', st), ('image', held)):
+            if os.path.samestat(os.stat(other[key]), mine):
+                raise FacilityMissing(f'{record[key]} is also the other ENOSPC facility')
+    free = os.statvfs(image)
+    needed = max(0, held.st_size - held.st_blocks * 512) + (10 << 30)
+    if free.f_bavail * free.f_frsize < needed:
+        raise FacilityMissing(f'the host filesystem needs {needed} available bytes for the clone')
     return held.st_size
 
 
 @contextlib.contextmanager
-def hold(infra, name, key='enospc_clone'):
-    """The recorded mount, proven and held by its descriptor (which also keeps it mounted); `name` is the one
-    directory the holder may create on it."""
-    record, other = load_record(infra, key)
+def hold(infra, name):
+    """All filesystem preconditions precede creation. Hold the mount until after ledger close."""
+    record, other = load_record(infra)
     try:
         fd = os.open(record['mount'], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise FacilityMissing(f'{record["mount"]} cannot be held: {exc}') from None
     try:
-        yield Held(fd, record['mount'], _proven(fd, record, other), name)
+        try:
+            size = _proven(fd, record, other)
+        except (OSError, ValueError) as exc:
+            raise FacilityMissing(f'cannot prove the ENOSPC facilities: {exc}') from None
+        yield Held(fd, record['mount'], size, name)
     finally:
         os.close(fd)
 
