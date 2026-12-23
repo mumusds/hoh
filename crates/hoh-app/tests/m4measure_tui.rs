@@ -2579,11 +2579,11 @@ fn t10s2b_proxy_records_an_event_inside_an_unfinished_chunk() -> R {
     let (status, view, _) = proxy.stop_status()?;
     assert!(status.success(), "{status}");
     assert_derived(&view);
+    let e = lines_of(&view, "event");
     assert_eq!(
         view["events"],
-        json!([{"request": requests(&view)[0]["seq"], "seq": 6, "text_bytes": 8}])
+        json!([{"request": requests(&view)[0]["seq"], "seq": 6, "text_bytes": 8, "at": e[0]["mono_ns"]}])
     );
-    let e = lines_of(&view, "event");
     assert_eq!(
         (&e[0]["id"], &e[0]["json"]),
         (&json!("6"), &json!(true)),
