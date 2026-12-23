@@ -410,7 +410,8 @@ TRACE = {
     'Sight.text': From('R', ('driver:sight.text',)),
     'Sight.block': From('R', ('driver:sight.block',)),
     'Sight.offset': From('R', ('driver:sight.grapheme_offset',)),
-    'Model.paced': From('R', ('driver:phase.size', 'driver:input.mono_ns'), ('driver:input.key',)),
+    'Model.paced': From('R', ('driver:phase.size', 'driver:input.mono_ns', 'driver:frame.mono_ns'), (
+        'driver:input.key', 'driver:outcome.of')),
     'Detach.exit': From('D', ('driver:tui_exit.mono_ns',)),
     # S3-A's kinds: no S2-B run writes them, so each is None (A1.10); their class is theirs to declare with the line.
     'Detach.enter': From('S3-A', ('driver:enter.mono_ns',)),
@@ -472,5 +473,6 @@ OUTPUTS = {
            for k, field in (('block', 'block'), ('grapheme_offset', 'offset'), ('text', 'text'), ('row', 'row'))}},
     'pace_facts': {
         'sizes.size': ('Model.paced',), 'sizes.inputs': ('Model.paced',), 'sizes.late_ns': ('Model.paced',),
-        'sizes.span_ns': ('Model.paced',), 'sizes.events': ('Model.paced', 'Event.at')},
+        'sizes.span_ns': ('Model.paced',), 'sizes.events': ('Model.paced', 'Event.at'),
+        **{f'sizes.{k}': ('Model.paced', 'Event.at') for k in ('before_mono_ns', 'after_mono_ns', 'max_gap_ns')}},
 }

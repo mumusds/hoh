@@ -14,24 +14,24 @@ import tui_rules
 
 
 def burst(chain, d, size, n, seen):
-    """Serve one burst of the driver: the appender's load, and what the event stream shows of it. `last_mono_ns` is the
-    last time the load was seen unfinished: it covers every input before it."""
+    """Serve one burst of the driver: the appender's load, signalled when this reader's event stream shows its first event
+    and its last one. The signals say nothing of time: whether the load covered the inputs is the proxy's event lines'
+    to say (tui_judge.pace_clause)."""
     load = json.loads((d / f'burst-{size}.json').read_bytes())
     assert load['size'] == size and load['rate'] == 40, load
     before = len(loaded(chain))
     proc.write_json(chain.agent / f't10-burst-{n}', load)
     limit = time.monotonic() + 30 + load['events'] / load['rate']
-    first = None
+    first, count = None, 0
     while time.monotonic() < limit:
         at, count = time.monotonic_ns(), len(loaded(chain)) - before
         if count and first is None:
             first = time.monotonic_ns()
-            proc.write_json(d / f'burst-{size}.on', {'first_mono_ns': first})
+            proc.write_json(d / f'burst-{size}.on', {'size': size})
         if count >= load['events']:
-            proc.write_json(d / f'burst-{size}.off', {'last_mono_ns': last})
+            proc.write_json(d / f'burst-{size}.off', {'size': size})
             seen.append(dict(size=size, events=count, span_ns=at - first))
             return
-        last = at
         time.sleep(0.005)
     raise AssertionError(f'the burst of {size} did not end: {count} of {load["events"]} events')
 
@@ -105,11 +105,12 @@ def view(d, exe, out):
     if model.invalid or out['stops']:
         return
     markers, anchors = dict(tui_path.marker_facts(model), nonce='0123456789abcdef'), tui_path.anchor_facts(model)
+    pace = tui_path.pace_facts(model)
     facts = tui_path.input_samples(model)
     keys = {r['key'] for r in rows if r['kind'] == 'input'}
     reaches = {k for k in keys if tui_rules.T10_KEYS.get(k) == 'reach'}
     out.update(
-        markers=markers, anchors=anchors, pace=tui_path.pace_facts(model),
+        markers=markers, anchors=anchors, pace=pace, pace_clause=tui_judge.pace_clause(pace),
         marker_clause=tui_judge.marker_clause(markers), anchor_clause=tui_judge.anchor_clause(anchors),
         sent={size: len(ids) for size, ids in facts['sent'].items()},
         sampled=sorted({s['input'] for s in facts['samples']}), reached=sorted(reaches),
