@@ -216,9 +216,12 @@ def run_case(chain, p, root, hoh, exe, expected, case, number):
         elif case == 'cancel':
             assert status == 143 and stops == ['signal']
         elif case == 'required':
-            assert status == 1 and len(stops) == 1 and stops[0].startswith('predicate:'), 'heading cannot pay'
-            assert '(header and first line only)' in stops[0], 'wrong body must be visible'
-            assert rows[only(rows, 'timeout')['of']]['key'] == 'double_click', ('body predicate', stops)
+            # An earlier required input can stop with the same status. Keep its predicate in the failure.
+            timed_out = [rows[r['of']]['key'] for r in rows if r['kind'] == 'timeout']
+            assert status == 1 and len(stops) == 1 and stops[0].startswith('predicate:'), (
+                'heading cannot pay', status, stops)
+            assert '(header and first line only)' in stops[0], ('wrong body must be visible', stops, timed_out)
+            assert timed_out == ['double_click'], ('body predicate', stops, timed_out)
         else:
             if stops:
                 print('normal barriers released', next_barrier, flush=True)
