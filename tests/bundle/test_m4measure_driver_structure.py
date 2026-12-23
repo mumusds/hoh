@@ -8,6 +8,10 @@ Amendment 1 A1.6, Amendment 2 B9, Amendment 3 C1.3, C2.3 and C3), on test_m4meas
   Every listed call kind (test_m4measure_proxy_structure's WATCHED and families, plus EXTRA: the driver's file, /proc
   and PTY helpers, the flag store, a thread's join) made there is a hit unless
   ALLOWED_SECTION names it with its reason.
+- A scenario's program (tui/t05.rs, tui/t10.rs; S2C1-R-153) runs inside the section over its Env: every function of the
+  file is scanned, reached or not. Its Env is `<x>.section.env`, `section` the one field of that name in the file, typed
+  `Section<.., E>`; a call of the file's own method on `self`, on its `plan`, on `script` or on a block `b` of the plan is
+  scanned in that body.
 - The Env module (tui_env.rs): a listed call kind is made only in `impl Env for Live`, each method that makes one
   records it on every return path, or in a function ALLOWED names; the Replay makes none.
 - HashMap and HashSet are hits by name in both.
@@ -33,6 +37,20 @@ EXTRA = frozenset({'wait_json', 'write_json', 'read_identity', 'open_pty', 'star
 # `file:fn:token` -> why the section's call is not the Env's: the section makes no nondeterministic call of its own.
 ALLOWED_SECTION = {
     'tui.rs:Draft::text:join': 'the draft\'s lines joined into one string (slice::join), not a thread\'s join',
+}
+# The scenarios' programs: every module under tui/.
+SCENARIOS = ()
+# Each planted in a method of each program, with the token its hit names.
+SCENARIO_MUTANTS = {
+    'a file looked for past the Env': ('if std::path::Path::new("unlisted.json").exists() { return Ok(()); }', 'exists'),
+    'a clock': ('let _t = std::time::Instant::now();', 'now'),
+    'the driver\'s clock': ('let _t = crate::parts::mono_ns();', 'mono_ns'),
+    'a file read': ('let _ = std::fs::read("x");', 'read'),
+    'a sleep': ('std::thread::sleep(std::time::Duration::from_millis(1));', 'sleep'),
+    'an environment read': ('let _ = std::env::var("HOH_X");', 'var'),
+    'a local named env': ('let env = std::fs::File::open("x")?; let _ = env.metadata();', 'metadata'),
+    'a plan that is a file': ('let plan = std::fs::File::options(); let _ = plan.open("x");', 'open'),
+    'a HashMap': ('let _m: std::collections::HashMap<u8, u8> = std::collections::HashMap::new();', 'HashMap'),
 }
 # `file:fn:token` -> why the call in the Env module is not made in a recording method of Live.
 ALLOWED = {}
@@ -148,6 +166,48 @@ def env_hits(text=None):
     return module_hits(Source(ENV, text, owner='Section', extra=EXTRA), ALLOWED, LIVE_RECORDS)
 
 
+def section_env(src, s):
+    """Whether the method call at `s` is on the section's Env as a scenario reaches it: `<x>.section.env.name(`, the file
+    having one field `section`, the section's."""
+    fields = re.findall(r"\bsection\s*:\s*([^,;)]+)", src.code)
+    typed = fields and all(re.fullmatch(r"&\s*(?:'\w+\s+)?mut Section<'\w+", t.strip()) for t in fields)
+    return bool(typed) and re.search(r'\b\w+\s*\.\s*section\s*\.\s*env\s*\.\s*$', src.code[:s]) is not None
+
+
+def own_method(src, f, s, name):
+    """Whether the method call at `s` is of the file's own `name`, whose body is scanned: on `self`, on `plan` bound to
+    `self.plan`, on `script` bound to a `Script` here, or on `b`, a `Target` no `let` binds."""
+    _, root = src.receiver(s)
+    own = {(g[2], g[4]) for g in src.fns}
+    owners = {'plan': ('Plan', r'self\s*\.\s*plan\s*;'), 'script': ('Script', r'Script\s*\{')}
+    if src.receiver(s) == (None, 'self'):
+        return (f[2], name) in own
+    if src.receiver(s) == (None, 'b'):
+        return ('Target', name) in own and not re.search(r'\blet\s+(?:mut\s+)?b\b', src.code[f[0]:f[1]])
+    if src.receiver(s)[0] is not None or root not in owners:
+        return False
+    owner, bound = owners[root]
+    lets = re.findall(r'\blet\b[^=;]*\b' + root + r'\b[^=;]*=\s*(' + bound + ')?', src.code[f[0]:f[1]])
+    return bool(lets) and all(lets) and (owner, name) in own
+
+
+def scenario_hits(name, text=None):
+    """A scenario's program: its hits, and the Env methods it calls."""
+    src = Source(name, text, owner='Script', extra=EXTRA)
+    out, env = [], set()
+    for f in src.fns:
+        mine = set()
+        for s, call, how, _ in src.calls(f[0], f[1]):
+            if how == 'method' and section_env(src, s):
+                env.add(call)
+                mine.add(s)
+            elif how == 'method' and own_method(src, f, s, call):
+                mine.add(s)
+        out += hits_in(src, f, {}, mine)
+    out += [f'{name}:{src.line_of(s)} {n}' for s, n in src.names(0, len(src.code)) if src.by_name(n)]
+    return sorted(set(out)), sorted(env)
+
+
 def trait_methods(env):
     """The Env trait's methods (tui_env.rs)."""
     at = env.code.index('pub trait Env {')
@@ -194,6 +254,28 @@ class T10S2BR6DriverStructure(unittest.TestCase):
             with self.subTest(mutant=mutant):
                 hits, _ = section_hits(text.replace(ANCHOR, f'        {snippet}\n{ANCHOR}', 1))
                 self.assertTrue(any(f' {token} ' in h for h in hits), hits)
+
+    def test_s2c_every_scenario_program_is_scanned_and_has_no_hit(self):
+        # S2C1-R-153: a scenario runs inside the replayed section; a call past the Env in one is a call of the section.
+        self.assertEqual(sorted(f'tui/{p.name}' for p in (DIR / 'tui').glob('*.rs')), sorted(SCENARIOS))
+        methods = set(trait_methods(Source(ENV)))
+        for name in SCENARIOS:
+            with self.subTest(program=name):
+                hits, env = scenario_hits(name)
+                self.assertEqual(hits, [])
+                self.assertLessEqual({'clock', 'line', 'term', 'write_file'}, set(env))
+                self.assertLessEqual(set(env), methods)
+
+    def test_s2c_a_call_past_the_env_in_a_scenario_is_a_named_hit(self):
+        self.assertTrue(SCENARIOS, 'no scenario program is scanned')
+        for name in SCENARIOS:
+            text = (DIR / name).read_text(encoding='utf-8')
+            anchor = '        if self.section.env.term() {\n'
+            self.assertEqual(text.count(anchor), 1, name)
+            for mutant, (snippet, token) in SCENARIO_MUTANTS.items():
+                with self.subTest(program=name, mutant=mutant):
+                    hits, _ = scenario_hits(name, text.replace(anchor, f'        {snippet}\n{anchor}', 1))
+                    self.assertTrue(any(f' {token} ' in h or h.endswith(f' {token}') for h in hits), hits)
 
     def test_s2b_r6b_env_module_mutants_are_each_a_named_hit(self):
         text = (DIR / ENV).read_text(encoding='utf-8')

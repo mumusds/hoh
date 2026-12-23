@@ -16,6 +16,20 @@ def shipped(name):
     return (EXAMPLE / name).read_text(encoding='utf-8').split('#[cfg(test)]\nmod tests')[0]
 
 
+def uncommented(text, known):
+    """`text` without its comments, taken line by line before any lines are joined: joined first, the first `//` would take
+    the whole rest (S2C1-R-104). `known`: a call the code makes, so a scan of nothing is no scan."""
+    code = re.sub(r'(?m)//.*$', '', text)
+    if known not in code:
+        raise AssertionError(f'nothing left to scan: no {known}')
+    return code
+
+
+def spelled(code):
+    """The file names spelled in this code."""
+    return re.findall(r'"(?:[\w-]+\.(?:jsonl?|bin|tmp|stdout|stderr|on|off)|release)"', code)
+
+
 def constants(text):
     return dict(re.findall(r'pub const (\w+): &str = "([^"]+)";', text))
 
@@ -75,13 +89,18 @@ class T10S2BR6BFix2Protocol(unittest.TestCase):
         # A scenario's own calls (tui/t10.rs): its size's burst files alone, by their one constructor.
         block = re.sub(r'\s+', ' ', shipped('tui/t10.rs'))
         called = re.findall(r'\.(?:write_file|wait_file)\( ?&?([^,]+, "\w+"\)|[^,]+?),', block)
+        block = uncommented(block, 'burst_file(size, "off")')
         self.assertEqual(called, [f'burst_file(size, "{ext}")' for ext in ('json', 'on', 'off')])
         # No file name is spelled in the driver's code beside the constants.
         env = re.sub(r'(?m)^pub const \w+: &str = .*$', '', self.env)
-        for text, spelled in ((self.tui, ['"release"']), (env, []), (block, [])):   # tui.rs: the `release` line's kind
-            code = re.sub(r'(?m)//.*$', '', text)
-            names = re.findall(r'"(?:[\w-]+\.(?:jsonl?|bin|tmp|stdout|stderr|on|off)|release)"', code)
-            self.assertEqual(names, spelled)
+        tui, env = uncommented(self.tui, '.write_file('), uncommented(env, 'pub trait Env')
+        for code, names, call in ((tui, ['"release"'], '.write_file('), (env, [], 'fn write_file('),   # the line's kind
+                                  (block, [], '.write_file(')):
+            self.assertEqual(spelled(code), names)
+            # An unlisted name planted after a comment and before the code's last call is found.
+            at = code.rindex('\n', 0, code.rindex(call))
+            planted = f'{code[:at]}\n    // a comment\n    let _ = Path::new("unlisted.json").exists();{code[at:]}'
+            self.assertIn('"unlisted.json"', spelled(uncommented(planted, call)))
 
     def test_s2b_r6b_fix2_the_replay_recognises_a_run_by_the_list(self):
         replay = shipped('tui_replay.rs')
