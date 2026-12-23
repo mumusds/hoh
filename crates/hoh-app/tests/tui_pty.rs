@@ -7629,8 +7629,19 @@ fn flbr100_test_010_03_a_last_attempt_the_host_commits_after_the_window_is_accep
     })?;
     let entered = std::time::Instant::now();
     a.session.pty.send(b"\r")?;
-    s4_wait_writer_waiting(&a.probe, SEND_INPUT_JOB)?;
-    let bound = std::fs::read(&a.log)?;
+    // The FIFO stands before the first answer can come, 5 s after the Enter: the draw thread's `bound` line is the last
+    // one before that answer. The probe's `waiting` says less: a job of the host's own often waits in the lock first,
+    // and the send then waits only for what is left of its 5 s, at times a few milliseconds (FLAKE-100).
+    let bound = loop {
+        let log = std::fs::read(&a.log).unwrap_or_default();
+        if String::from_utf8_lossy(&log).contains("\"bound\"") {
+            break log;
+        }
+        if entered.elapsed() > Duration::from_secs(4) {
+            return Err("the send was not bound to a command id".into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
     std::fs::rename(&a.log, dir.path().join("command-log.bound"))?;
     rustix::fs::mknodat(CWD, &a.log, FileType::Fifo, Mode::from_raw_mode(0o600), 0)?;
     // Opens once the worker has the FIFO open: it was answered.
