@@ -10,8 +10,13 @@
 //! - (b) the terminal's report after it is the slot's start plus the span, and so is the column hoh goes on at. The
 //!   ruler alone would show nothing: ratatui-crossterm sends an absolute `MoveTo` after a head of several columns, so a
 //!   ruler behind one stands where hoh put it, whatever the terminal did;
-//! - (c) the cells show it whole in its span, the ruler behind it and blanks around: the outer terminal (vt100), and on
-//!   the tmux paths also the pane (`capture-pane`, once a frame).
+//! - (c) the cells show it whole in its span, the ruler behind it and blanks everywhere else: every cell of the outer
+//!   terminal (vt100) by its kind ([`Cell`]) and its cursor, and on the tmux paths also every row of the pane
+//!   (`capture-pane`, once a frame).
+//!
+//! What is judged is the state after each frame, as a user sees it (Amendment 8). What a terminal shows on the way there
+//! is not: tmux may write a cluster in the wrong place and again in the right one within a frame, and the frame passes.
+//! Only a redraw of tmux's whole screen, which would hide how it drew the frame, fails it.
 //!
 //! On the direct and ssh paths the terminal is this test's vt100 and answers the reports, and the bytes are those that
 //! arrived at it. On the tmux paths tmux answers, and the bytes are hoh's own record of what it wrote to the pane.
@@ -580,13 +585,16 @@ impl Session {
         Ok(())
     }
 
-    /// The pane's rows, trailing blanks kept; `None` where there is no tmux.
+    /// The pane's rows, trailing blanks kept; `None` only where there is no tmux.
     fn pane(&self) -> R<Option<Vec<String>>> {
-        let Some(sup) = &self.launched.supervision else {
+        if !self.kind.tmux() {
             return Ok(None);
-        };
+        }
+        let sup = self.launched.supervision.as_ref();
+        let sup = sup.ok_or("a tmux path without its tmux")?;
         let rows = sup.tmux(&["capture-pane", "-p", "-N", "-t", "s3b:0.0"])?;
-        Ok(rows.map(|rows| rows.split('\n').map(str::to_owned).collect()))
+        let rows = rows.ok_or("tmux printed no pane")?;
+        Ok(Some(rows.lines().map(str::to_owned).collect()))
     }
 
     /// After a finding: tmux does not know what the outer terminal shows wrong and would leave it there, in the slots of
@@ -774,89 +782,179 @@ impl<'a> Outer<'a> {
     }
 }
 
+/// What the frames before left behind.
+struct Before {
+    /// Where the cursor stayed.
+    cursor: (u16, u16),
+    /// The cells hoh wrote a blank to since it entered the screen, row by row, by its own bytes. Every other cell holds
+    /// an item or nothing.
+    blanked: Vec<bool>,
+}
+
+impl Before {
+    /// Before the first frame: the terminal is new, nothing is written to it before hoh, and what hoh sends to enter the
+    /// screen moves no cursor.
+    fn first() -> Self {
+        Before {
+            cursor: (0, 0),
+            blanked: vec![false; usize::from(ROWS) * usize::from(COLUMNS)],
+        }
+    }
+
+    /// With the blanks hoh sent over the frame before.
+    fn blank(&mut self, clear: &str) {
+        for run in runs(clear).unwrap_or_default() {
+            let at = usize::from(run.row) * usize::from(COLUMNS) + usize::from(run.column);
+            let cells = self.blanked.iter_mut().skip(at);
+            cells.take(run.text.len()).for_each(|cell| *cell = true);
+        }
+    }
+}
+
 struct Seen<'a> {
     record: &'a Record,
+    before: &'a Before,
     outer: &'a Outer<'a>,
     pane: Option<&'a [String]>,
 }
 
-fn blank(cell: &str) -> bool {
-    cell.is_empty() || cell == " "
+/// The columns of a row whose blanks are the slot's at `column`.
+fn around(column: u16) -> std::ops::Range<u16> {
+    if column == STARTS[0] {
+        0..STARTS[1]
+    } else {
+        column..COLUMNS
+    }
 }
 
-/// The slot's cells on the outer terminal: blank before it, the item whole in its span, the ruler, blank after it.
-fn outer_problem(outer: &Outer, placed: &Placed) -> Option<String> {
+/// The first of `columns` that does not hold the blank it must: one hoh wrote, or none.
+fn stray(seen: &Seen, row: u16, mut columns: impl Iterator<Item = u16>) -> Option<u16> {
+    let blanked = &seen.before.blanked[usize::from(row) * usize::from(COLUMNS)..];
+    let cells = seen.outer.row(row);
+    columns.find(|x| {
+        let x = usize::from(*x);
+        let blank = if blanked[x] {
+            Cell::One(" ")
+        } else {
+            Cell::Never
+        };
+        cells[x] != blank
+    })
+}
+
+/// The slot's cells on the outer terminal: blank before it, the item whole in its span, the ruler, blank after it. Whole
+/// is one text of the item's columns, a wide one with its second half behind it, or for a cluster vt100 spreads several
+/// such texts, and no column of the span without one.
+fn outer_problem(seen: &Seen, placed: &Placed) -> Option<String> {
     let Placed { row, column, item } = placed;
-    let cells = outer.row(*row);
-    let cell = |x: u16| match cells[usize::from(x)] {
-        Cell::One(text) | Cell::Wide(text) => text,
-        Cell::Never | Cell::Rest => "",
-    };
-    let (left, right) = if *column == STARTS[0] {
-        (0, STARTS[1])
-    } else {
-        (*column, COLUMNS)
-    };
+    let cells = seen.outer.row(*row);
+    let cell = |x: u16| cells[usize::from(x)];
     let end = column + item.span;
     let after = end + u16::from(item.ruler);
-    let held: String = (*column..end).map(cell).collect();
-    let stray = (left..*column)
-        .chain(after..right)
-        .find(|x| !blank(cell(*x)));
-    let whole = held == item.shown && !cell(*column).is_empty();
-    let ruler = !item.ruler || cell(end) == RULER;
+    let (mut x, mut held) = (*column, String::new());
+    while x < end {
+        let (text, columns) = match (cell(x), cell(x + 1)) {
+            (Cell::One(text), _) => (text, 1),
+            (Cell::Wide(text), Cell::Rest) => (text, 2),
+            _ => break,
+        };
+        held.push_str(text);
+        x += columns;
+    }
+    let whole = x == end && held == item.shown;
+    let ruler = !item.ruler || cell(end) == Cell::One(RULER);
+    let blanks = around(*column).filter(|x| !(*column..after).contains(x));
+    let stray = stray(seen, *row, blanks);
     (!whole || !ruler || stray.is_some()).then(|| {
-        let cells: Vec<&str> = (*column..after + 2).map(cell).collect();
+        let cells = &cells[usize::from(*column)..usize::from(after + 2)];
         format!("the outer terminal's cells from column {column}: {cells:?}, a stray at {stray:?}")
     })
 }
 
-/// The slot in the pane's row. The row is the text of its cells, a wide one once: a pane that gave the item another
-/// span has another number of blanks before the second slot, or lost some of the text.
-fn pane_problem(pane: &[String], placed: &Placed) -> Option<String> {
-    let Placed { row, column, item } = placed;
-    let got = pane.get(usize::from(*row)).map_or("", String::as_str);
-    let ruler = if item.ruler { RULER } else { "" };
-    let text = format!("{}{ruler}", item.shown);
-    let holds = if *column == STARTS[0] {
-        let used = usize::from(item.span) + ruler.len();
-        let blanks = usize::from(STARTS[1] - STARTS[0]).saturating_sub(used);
-        let want = format!("{}{text}", " ".repeat(STARTS[0].into()));
-        got.strip_prefix(want.as_str())
-            .is_some_and(|rest| rest.chars().take(blanks).all(|c| c == ' '))
-    } else {
-        got.trim_end_matches(' ').ends_with(&format!(" {text}"))
-    };
-    (!holds).then(|| format!("the pane's row {row}: {got:?}"))
+/// Every row of the pane, filled up to its width, against the text of all its columns: blanks, each item in the slot's
+/// columns by its span, the ruler. A row is the text of its cells, a wide one once, so an item in another place, or of
+/// another span, has another number of blanks around it. Each problem is that of the slots whose text is not where it
+/// belongs; if all are, of the slot the wrong blank is behind; in a row without a slot, the frame's.
+fn pane_problems(pane: &[String], frame: &[Placed]) -> Vec<(Option<usize>, String)> {
+    let mut out = Vec::new();
+    for row in 0..ROWS {
+        let (mut want, mut used, mut texts) = (String::new(), 0, Vec::new());
+        let blanks = |n: u16| " ".repeat(n.into());
+        for (i, placed) in frame.iter().enumerate().filter(|(_, p)| p.row == row) {
+            let Placed { column, item, .. } = placed;
+            want += &blanks(column - used);
+            let start = want.chars().count();
+            want += &item.shown;
+            want += if item.ruler { RULER } else { "" };
+            texts.push((i, start..want.chars().count()));
+            used = column + item.span + u16::from(item.ruler);
+        }
+        want += &blanks(COLUMNS - used);
+        let Some(got) = pane.get(usize::from(row)) else {
+            out.push((None, format!("the pane's row {row} is missing")));
+            continue;
+        };
+        let missing = want.chars().count().saturating_sub(got.chars().count());
+        if want.strip_suffix(&blanks(missing as u16)) == Some(got) {
+            continue;
+        }
+        let what = format!("the pane's row {row}: {got:?}");
+        let (want, got): (Vec<char>, Vec<char>) = (want.chars().collect(), got.chars().collect());
+        let moved = |(_, at): &&(usize, std::ops::Range<usize>)| {
+            got.get(at.clone()) != want.get(at.clone())
+        };
+        let mut whose: Vec<Option<usize>> = texts.iter().filter(moved).map(|t| Some(t.0)).collect();
+        if whose.is_empty() {
+            let differs = want.iter().zip(&got).take_while(|(a, b)| a == b).count();
+            let behind = texts.iter().rev().find(|(_, at)| at.start <= differs);
+            whose.push(behind.or(texts.first()).map(|t| t.0));
+        }
+        out.extend(whose.into_iter().map(|slot| (slot, what.clone())));
+    }
+    out
 }
 
 /// Where the cursor must be when a question is answered, if that is known, and in whose slot that is.
 type Due = (Option<(u16, u16)>, Option<usize>);
 
+/// What was found of a frame, whether every item of it could be judged, and where the cursor stayed.
+struct Judged {
+    findings: Vec<Finding>,
+    whole: bool,
+    cursor: (u16, u16),
+}
+
 /// Every slot of `frame` on every layer; at most one finding an item. Without a finding every item of it is as it must be.
-fn judge(frame: &[Placed], seen: &Seen) -> Vec<Finding> {
+fn judge(frame: &[Placed], seen: &Seen) -> Judged {
     let broken = |what: String| vec![Finding { key: None, what }];
+    let outer_cursor = seen.outer.screen.cursor_position();
     let (clear, items, answers) = match (
         runs(&seen.record.clear),
         runs(&seen.record.items),
         reports(&seen.record.reports),
     ) {
         (Ok(clear), Ok(items), Ok(answers)) => (clear, items, answers),
-        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return broken(e),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+            return Judged {
+                findings: broken(e),
+                whole: false,
+                cursor: outer_cursor,
+            };
+        }
     };
     let slot_of = |run: &Run| {
         frame
             .iter()
             .position(|p| p.row == run.row && (p.column..p.column + SLOT).contains(&run.column))
     };
-    // Blanks are one column each.
-    let mut due: Vec<Due> = vec![(None, None)];
+    // The first question comes before any text: the cursor is where the frame before left it. Blanks are one column each.
+    let mut due: Vec<Due> = vec![(Some(seen.before.cursor), None)];
     let after = |run: &Run, columns: usize| (run.row, run.column + columns as u16);
     for run in &clear {
         due.push((Some(after(run, run.text.len())), slot_of(run)));
     }
-    let end = due[due.len() - 1].0;
-    due.push((end, None));
+    // There is no text between the last question of the blanking and the first of the items.
+    due.push((due[due.len() - 1].0, None));
     for run in &items {
         let slot = slot_of(run);
         let columns = slot.and_then(|i| {
@@ -901,6 +999,13 @@ fn judge(frame: &[Placed], seen: &Seen) -> Vec<Finding> {
             None => findings.push(Finding { key: None, what }),
         }
     }
+    if let Some(last) = answers
+        .last()
+        .filter(|last| counted && **last != outer_cursor)
+    {
+        let what = format!("the outer cursor is at {outer_cursor:?}, the last report is {last:?}");
+        findings.extend(broken(what));
+    }
     for run in &clear {
         if !run.text.chars().all(|c| c == ' ') {
             findings.extend(broken(format!("hoh blanked the frame with {run:?}")));
@@ -908,6 +1013,25 @@ fn judge(frame: &[Placed], seen: &Seen) -> Vec<Finding> {
     }
     for run in items.iter().filter(|run| slot_of(run).is_none()) {
         findings.extend(broken(format!("hoh drew outside every slot: {run:?}")));
+    }
+    for (row, column) in (0..ROWS).flat_map(|row| STARTS.map(|column| (row, column))) {
+        let slot = |p: &Placed| (p.row, p.column) == (row, column);
+        if !frame.iter().any(slot)
+            && let Some(x) = stray(seen, row, around(column))
+        {
+            let what =
+                format!("the outer terminal's cells of row {row}, without a slot: a stray at {x}");
+            findings.extend(broken(what));
+        }
+    }
+    for (slot, what) in seen
+        .pane
+        .map_or(Vec::new(), |pane| pane_problems(pane, frame))
+    {
+        match slot {
+            Some(slot) => problems[slot].push(what),
+            None => findings.extend(broken(what)),
+        }
     }
     for (i, placed) in frame.iter().enumerate() {
         let Placed { column, item, .. } = placed;
@@ -939,8 +1063,7 @@ fn judge(frame: &[Placed], seen: &Seen) -> Vec<Finding> {
             Some(_) => {}
         }
         // (c)
-        problems[i].extend(outer_problem(seen.outer, placed));
-        problems[i].extend(seen.pane.and_then(|pane| pane_problem(pane, placed)));
+        problems[i].extend(outer_problem(seen, placed));
     }
     for (placed, problems) in frame.iter().zip(problems) {
         if !problems.is_empty() {
@@ -957,7 +1080,13 @@ fn judge(frame: &[Placed], seen: &Seen) -> Vec<Finding> {
             });
         }
     }
-    findings
+    // A run of unknown width was found above; then the cursor is where the terminal said.
+    let end = due.last().and_then(|(at, _)| *at);
+    Judged {
+        findings,
+        whole: counted,
+        cursor: end.or(answers.last().copied()).unwrap_or(outer_cursor),
+    }
 }
 
 /// The bytes, reports and rows of one item, for the record.
@@ -988,6 +1117,7 @@ fn sample(placed: &Placed, seen: &Seen) -> Value {
 #[derive(Default)]
 struct Outcome {
     findings: Vec<(usize, Finding)>,
+    /// The items of the frames every comparison of which was made.
     judged: Vec<String>,
     asked: usize,
     answered: usize,
@@ -1010,6 +1140,7 @@ fn run(
 ) -> R<Outcome> {
     let mut session = Session::open(&list(drawn.iter().map(Vec::as_slice))?)?;
     let mut out = Outcome::default();
+    let mut before = Before::first();
     let late = |n: usize, late: &str, out: &mut Outcome| {
         if !late.is_empty() {
             let what = format!("more than the reports asked for came back: {late:?}");
@@ -1019,9 +1150,9 @@ fn run(
     for (n, frame) in expected.iter().enumerate() {
         let answers = session.wire.parser.callbacks_mut();
         (answers.fault, answers.asked) = (fault(n), 0);
-        let (mut record, before) = session.frame(n)?;
+        let (mut record, rest) = session.frame(n)?;
         if n > 0 {
-            late(n - 1, &before, &mut out);
+            late(n - 1, &rest, &mut out);
         }
         if fault(n) == Some(Fault::Received) {
             session.wire.received.push(b' ');
@@ -1052,8 +1183,9 @@ fn run(
         }
         out.asked += own.matches(ASK).count();
         out.answered += record.reports.matches('R').count();
+        before.blank(&record.clear);
         let mut quiet = Instant::now();
-        let mut findings = loop {
+        let (mut findings, whole, cursor) = loop {
             let mut pane = session.pane()?;
             match (&mut pane, fault(n)) {
                 (Some(pane), Some(Fault::Pane { row })) => {
@@ -1086,10 +1218,15 @@ fn run(
             }
             let seen = Seen {
                 record: &record,
+                before: &before,
                 outer: &outer,
                 pane: pane.as_deref(),
             };
-            let findings = judge(frame, &seen);
+            let Judged {
+                findings,
+                whole,
+                cursor,
+            } = judge(frame, &seen);
             // The frame is out and answered; a wrapper may still be on its way to the outer screen with it.
             let tick = Duration::from_millis(2);
             if settled(n, &findings) || !session.kind.wrapped() || quiet.elapsed() >= QUIET {
@@ -1104,7 +1241,7 @@ fn run(
                     .iter()
                     .filter(|p| samples.contains(&p.item.key.as_str()));
                 out.samples.extend(wanted.map(|p| sample(p, &seen)));
-                break findings;
+                break (findings, whole, cursor);
             }
             if session.wire.pump(tick)? {
                 quiet = Instant::now();
@@ -1120,7 +1257,10 @@ fn run(
                 what: what.to_owned(),
             });
         }
-        out.judged.extend(frame.iter().map(|p| p.item.key.clone()));
+        before.cursor = cursor;
+        if whole {
+            out.judged.extend(frame.iter().map(|p| p.item.key.clone()));
+        }
         if !findings.is_empty() {
             session.repair()?;
         }
@@ -1241,6 +1381,7 @@ pub(crate) fn run_corpus() -> R {
         "path": path, "wrong_frames": out.wrong,
         "corpus": {
             "items": items.len(),
+            "planned": expected.iter().map(Vec::len).sum::<usize>(),
             "drawn": drawn.iter().map(Vec::len).sum::<usize>(),
             "judged": out.judged.len(),
             "unique": unique.len(),
