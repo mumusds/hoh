@@ -4,7 +4,7 @@
 T10S2RssPoll runs the sampler on processes these tests start (python sleepers), or in-process on a /proc tree of its own
 with a clock of its own. T10S2TuiJudge feeds synthetic facts. Nothing here is measurement evidence, and no test name
 carries a TEST id: S2-A closes no AC (derive.REQUIRED keeps TEST-015-05 and TEST-064-02 release None)."""
-import copy, inspect, json, os, shutil, signal, subprocess, sys, tempfile, time, unittest
+import copy, hashlib, inspect, json, os, shutil, signal, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 from helpers import ROOT
@@ -265,6 +265,19 @@ class T10S2RssPoll(unittest.TestCase):
             while not ended(pid, start) and time.monotonic() < stop:
                 time.sleep(0.005)
         self.addCleanup(end)
+
+    def test_s2_rss_poll_says_how_long_its_ticks_are_and_their_digest(self):
+        """DC-T10S2C J6: over exactly the bytes in the file, each line in the one form `line` gives a value."""
+        host, tui = self.standin(), self.standin()
+        proc, ticks, facts, ready = self.sampler(host.pid, tui.pid)
+        self.wait_ready(proc, ready)
+        time.sleep(0.35)
+        self.stop(proc)
+        raw, got = ticks.read_bytes(), json.loads(facts.read_text())
+        self.assertEqual((got['ticks_bytes'], got['ticks_sha256']), (len(raw), hashlib.sha256(raw).hexdigest()))
+        self.assertGreater(got['ticks'], 1)
+        self.assertEqual(raw, b''.join(rss_poll.line(row) for row in jsonl(ticks)))
+        self.assertEqual(facts.read_bytes(), rss_poll.line(got))
 
     def test_s2_rss_poll_ends_with_its_starter(self):
         host, tui = self.standin(), self.standin()
