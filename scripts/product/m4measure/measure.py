@@ -20,6 +20,8 @@ Each path has one ledger (DC-R23c item 1, owned.Owned), made here before the pat
 client and the driver are its children, the service path's host one of its duties. The path's record carries every
 row (`resources`); the next path starts only when every one reads back ended (M4T03R23-400: a client of the first path
 that was not proven stopped blocks the second as a driver or a host does).
+
+After the T05 round comes the TUI round on the million-event clone (tui_round.py: record only, m4/tui-block/record.json).
 """
 from __future__ import annotations
 import json, os, shutil
@@ -31,6 +33,7 @@ import private
 from owned import Owned, all_ended
 import setup
 import t05_round
+import tui_round
 from fixture import disk
 from proc import now, sha256_file, stat_fields
 
@@ -102,6 +105,7 @@ def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = No
     before = None if setup_only else real_state(exec_id)
     priv = private.Private(disk.DISK_PARENT, exec_id)
     failed = []
+    block = None if setup_only else tui_round.Round(evidence, say)
     try:
         try:
             priv.start()
@@ -172,8 +176,13 @@ def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = No
             if rec['status'] != 'PASS':
                 failed.append('t05')
                 say(f"t05: {rec['reason']} step={rec.get('step')}")
+        if block is not None and block.clear(failed):
+            with Owned('measure-tui-block') as ledger:
+                tui_round.run(block, priv, hoh, m4, helper, ledger)
     finally:
+        if block is not None:
+            block.publish()     # on every path, once the round's ledger has closed; it starts nothing
         collect.bound_json(evidence, evidence / 'm4/private.json', priv.records)
         if before is not None:
             collect.subrecord(evidence, 'units', units_record(before, real_state(exec_id)), [])
-    return 1 if failed else 0
+    return 1 if failed or (block is not None and block.blocked) else 0
