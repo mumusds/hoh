@@ -382,15 +382,27 @@ class T10S2CCloneChain(unittest.TestCase):
             # A statement of its own would be a hit of persistence_scan.py, which reads these files (none is listed there).
             self.assertIsNone(re.search(r'HOH_(TEST|DEBUG)', source.read_text()), name)
 
-    def test_s2c_a_failed_client_leaves_a_run_unproven_until_its_host_ended(self):
+    def test_s2c_a_start_without_a_run_id_leaves_an_unknown_run(self):
         ledger = owned.Owned('test-tui-block')
         chain, host, priv = chain_of(self, ledger)
         priv.run_ok = False
         chain.prepare()
         with self.assertRaises(setup.StepFailed):
             chain.build()
-        self.assertIs(chain.runs_ended(), False, 'a Run nobody named, its host alive')
-        self.assertEqual([(r['kind'], r['ended']) for r in ledger.close()], [('host', True), ('run', True)])
+        self.assertIsNone(chain.runs_ended(), 'a Run nobody named, its host alive')
+        self.assertEqual([(r['kind'], r['ended']) for r in ledger.close()], [('host', True), ('run', None)])
+
+    def test_s2c_a_host_that_proc_does_not_answer_for_is_not_ended(self):
+        import proc
+        for error, ended in ((PermissionError(13, 'stat'), None), (ProcessLookupError(3, 'stat'), True),
+                             (FileNotFoundError(2, 'stat'), True)):
+            with self.subTest(error=error):
+                ledger = owned.Owned('test-tui-block')
+                chain, host, priv = chain_of(self, ledger)
+                chain.prepare()
+                chain.start_host()
+                with mock.patch.object(proc, 'start_time', side_effect=error):
+                    self.assertEqual([(r['kind'], r['ended']) for r in ledger.close()], [('host', ended)])
 
     def test_s2c_the_run_is_not_ended_when_its_cancellation_was_not_seen(self):
         ledger = owned.Owned('test-tui-block')
@@ -482,6 +494,17 @@ class T10S2CRound(unittest.TestCase):
         clean.start()
         self.addCleanup(clean.stop)
         os.environ.pop('HOH_M4_EXEC_ID', None)      # restored with the rest
+        # The phase's slice: what the kernel says of it, as a cgroup tree of files.
+        import lifecycle
+        root = mock.patch.object(lifecycle, 'CGROUP_ROOT', self.root / 'cgroup')
+        root.start()
+        self.addCleanup(root.stop)
+        self.slice = self.root / 'cgroup/s.slice'
+        self.slice.mkdir(parents=True)
+        self.populated(False)
+
+    def populated(self, value):
+        (self.slice / 'cgroup.events').write_text(f'populated {int(value)}\nfrozen 0\n')
 
     def bound(self, ev, path, data):
         self.collect.bound_json(ev, ev / 'm4' / path, data)
@@ -538,7 +561,7 @@ class T10S2CRound(unittest.TestCase):
             test.chain, test.given_end = chain, chain.end.end
             if session is not None:
                 session(this, ledger)
-        priv = mock.Mock(records={}, root=self.root / 'priv', exec_id='x' * 16)
+        priv = mock.Mock(records=dict(slice=dict(ControlGroup='/s.slice')), root=self.root / 'priv', exec_id='x' * 16)
         if broken:
             priv.start.side_effect = private.SetupError('ENVELOPE_SETUP', 'no manager')
         m = self.measure
@@ -599,20 +622,21 @@ class T10S2CRound(unittest.TestCase):
         for name in ('service', 'scope', 't05'):
             with self.subTest(unended=name):
                 self.assertEqual(self.refused(self.evidence(), 'EARLIER_FAILED', unended=(name,)), 1)
-        # Each earlier record is read, not only this process's list of failures: one that says PASS and does not prove
-        # every end refuses too.
-        for name, path in (('service', 'setup/service.json'), ('scope', 'setup/scope.json'), ('t05', 't05/record.json')):
-            for why, rows in (('an unknown end', [dict(kind='host', ended=None)]), ('a false end', [
-                    dict(kind='unit', ended=True), dict(kind='host', ended=False)]), ('no resource', [])):
-                with self.subTest(record=name, why=why):
-                    ev = self.evidence()
-                    for each in ('setup/service.json', 'setup/scope.json'):
-                        self.bound(ev, each, dict(status='PASS', resources=[dict(ended=True)]))
-                    self.bound(ev, 't05/record.json', dict(record=dict(status='PASS', resources=[dict(ended=True)])))
-                    self.assertIsNone(self.round._earlier(ev, []), 'whole evidence was refused')
-                    self.bound(ev, path, dict(record=dict(status='PASS', resources=rows)) if name == 't05'
-                               else dict(status='PASS', resources=rows))
-                    self.assertEqual(self.round._earlier(ev, []), ('EARLIER_NOT_ENDED', name))
+
+    def test_s2c_the_round_never_starts_in_a_slice_not_proven_empty(self):
+        # Their rows all say ended; the kernel does not (S2C2-R-104).
+        for why, change in (('a process', lambda: self.populated(True)),
+                            ('unreadable', lambda: ((self.slice / 'cgroup.events').unlink(),
+                                                    (self.slice / 'cgroup.events').mkdir())),
+                            ('no slice', lambda: ((self.slice / 'cgroup.events').rmdir(), self.slice.rmdir()))):
+            with self.subTest(why):
+                change()
+                ev = self.evidence()
+                self.assertEqual(self.refused(ev, 'EARLIER_NOT_ENDED'), 1)
+        self.slice.mkdir()
+        self.populated(False)
+        self.measured(self.evidence())
+        self.assertEqual(self.order[-1], 'tui-block')
 
     def test_s2c_round_never_starts_when_an_earlier_round_or_phase_did_not_pass(self):
         self.assertEqual(self.refused(self.evidence(), 'EARLIER_FAILED', t05='FAIL'), 1)
@@ -741,7 +765,11 @@ class T10S2CRound(unittest.TestCase):
             seen.update(driver_exit=0, bursts=[], idle=None)
         this = self.round.Round(ev, self.said.append)
         this.project, this.fixture_run, this.end = clone(self), FIXTURE_RUN, Deadline.after(60)
+        this.slice, this.seen['slice'] = ('/s.slice', None), {}
         with mock.patch.object(setup, 'envelope', return_value=dict(problems=[])), \
+                mock.patch.object(tui_setup.lifecycle, 'CGROUP_ROOT', Path('/sys/fs/cgroup')), \
+                mock.patch.object(tui_setup, 'slice_state', lambda *_a: 'empty' if priv.child.poll() is not None
+                                  else 'populated'), \
                 mock.patch.object(tui_setup.CloneChain, 'command', lambda _self, argv, **_k: said_by_tool20(argv)), \
                 mock.patch.object(tui_path, 'block_expectations', plan), mock.patch.object(self.round, 'drive', drive):
             with owned.Owned('test-tui-block') as ledger:
@@ -800,6 +828,44 @@ class T10S2CRound(unittest.TestCase):
         code, record = self.measured(self.evidence(), lambda this, _l: this.clauses.update(
             {c: dict(status='PASS') for c in JUDGED}))
         self.assertEqual((code, self.reasons(record)), (1, ('FAIL', 'RESOURCES_NOT_ENDED')))
+
+    def test_s2c_no_clause_passes_unless_the_slice_is_empty_after_the_ledger_closed(self):
+        def replaced():
+            self.slice.rename(self.slice.with_name('old'))
+            self.slice.mkdir()
+            self.populated(False)
+
+        def removed():
+            (self.slice / 'cgroup.events').unlink()
+            self.slice.rmdir()
+        for why, change, after in (('a process', lambda: self.populated(True), 'populated'),
+                                   ('another slice', replaced, 'unknown'), ('removed', removed, 'empty')):
+            with self.subTest(why), mock.patch.object(self.round, 'CLEANUP_S', 0.4):
+                def session(this, ledger):
+                    this.clauses.update({c: dict(status='PASS') for c in JUDGED})
+                    ledger.register('host', 'h', stop=change, ended=lambda: True)
+                ev = self.evidence()
+                code, record = self.measured(ev, session)
+                said = json.loads((ev / 'm4/tui-block/session.json').read_text())
+                self.assertEqual(said['slice'], dict(before='empty', after=after))
+                self.assertEqual([r['ended'] for r in said['resources']], [True])
+                if after == 'empty':
+                    self.assertEqual((code, self.reasons(record), record['failures']), (0, ('PASS', None), []))
+                else:
+                    self.assertEqual((code, self.reasons(record)), (1, ('FAIL', 'RESOURCES_NOT_ENDED')))
+                    self.assertIn(after, record['failures'][0])
+                self.slice.mkdir(exist_ok=True)
+                self.populated(False)
+
+    def test_s2c_a_run_whose_cancellation_went_wrong_fails_the_round_whatever_its_end(self):
+        for why, stop in (('errors', lambda: dict(ok=False, errors=1)), ('raised', lambda: 1 / 0)):
+            with self.subTest(why):
+                def session(this, ledger):
+                    this.clauses.update({c: dict(status='PASS') for c in JUDGED})
+                    ledger.register('run', 'Run L', stop=stop, ended=lambda: True)
+                code, record = self.measured(self.evidence(), session)
+                self.assertEqual((code, self.reasons(record)), (1, ('FAIL', 'CANCEL_ERRORS')))
+                self.assertEqual(record['failures'], ['CANCEL_ERRORS'])
 
     def test_s2c_the_record_is_one_and_an_invalid_one_says_so(self):
         def session(this, ledger):
@@ -947,6 +1013,66 @@ class T10S2CBarriers(unittest.TestCase):
         self.round.idle(chain, self.d, self.done, seen, 0.05)
         self.assertEqual(json.loads((self.d / 'hold-180x40-1.on').read_text()), dict(id='t10-idle'))
         return order, seen['idle']
+
+
+class T10S2CAttach(unittest.TestCase):
+    """What one attach reads back once its driver ended by itself: its processes and the two names of the host's socket."""
+
+    def attached(self, name, end=lambda *_a: None, stat=ProcessLookupError(3, 'stat')):
+        """`attach` with every start faked; the driver exits 0, then `end(socket, side)` is what it left."""
+        import proc, tui_path, tui_round
+        project = clone(self)
+        d, sock = project.parent / name, project / '.hoh/host.sock'
+        side, done = sock.with_name('m4px.sock'), d / 'driver.exit'
+        sock.write_text('host')
+
+        def launcher(*_a, **_kw):
+            sock.rename(side)
+            sock.write_text('proxy')
+            return dict(exit_file=str(done))
+
+        def popen(argv, **_kw):
+            Path(argv[-2]).write_text('{}')
+            side.replace(sock)
+            end(sock, side)
+            done.write_text('0')
+            return types.SimpleNamespace(pid=2005, poll=lambda: 0, returncode=0)
+        one = lambda pid: dict(pid=pid, start_time='111')  # noqa: E731
+        priv = types.SimpleNamespace(exec_id='x' * 16, slice='s.slice', no_expansion=lambda: [], launcher=launcher,
+                                     stop_unit=lambda _u: dict(ok=True), unit_ended=lambda _u: True)
+        chain = types.SimpleNamespace(p=priv, project=project, run_id=RUN, hoh='/b/hoh', m4_measure='/b/m4', host=one(2001),
+                                      end=Deadline.after(60))
+        seen = {}
+        with owned.Owned('test-attach') as ledger, mock.patch.object(proc, 'start_time', side_effect=stat), \
+                mock.patch.object(tui_path, 'ready_readback', lambda *_a, **_k: dict(
+                    ready=dict(driver=one(2002)), proxy=one(2003))), \
+                mock.patch.object(tui_path, 'tui_readback', lambda *_a, **_k: dict(tui=one(2004))), \
+                mock.patch.object(owned.subprocess, 'Popen', popen):
+            try:
+                tui_round.attach(chain, d, [], ledger, seen, [])
+                step = None
+            except setup.StepFailed as exc:
+                step = exc.step
+            except OSError as exc:
+                step = type(exc).__name__
+        return step, seen
+
+    def test_s2c_the_two_names_of_the_socket_are_as_they_were_after_the_driver(self):
+        step, seen = self.attached('clean')
+        self.assertEqual((step, seen['driver_exit'], seen['socket']['m4px.sock']), (None, 0, None))
+        for why, end in (('the side name left', lambda sock, side: side.write_text('proxy')),
+                         ('another socket', lambda sock, side: (sock.rename(sock.with_name('kept')), sock.write_text('x'))),
+                         ('no socket', lambda sock, side: sock.unlink())):
+            with self.subTest(why):
+                step, seen = self.attached('driver', end)
+                self.assertEqual(step, 'socket')
+                self.assertEqual(sorted(seen['socket']), ['host.sock', 'm4px.sock'])
+
+    def test_s2c_a_process_of_the_driver_is_gone_only_when_proc_says_so(self):
+        for stat, step in ((['112'] * 9, None), (['111'] * 9, 'exit'), (PermissionError(13, 'stat'), 'PermissionError'),
+                           (OSError(5, 'stat'), 'OSError')):
+            with self.subTest(stat=stat):
+                self.assertEqual(self.attached('driver', stat=stat)[0], step)
 
 
 class T10S2CWindows(unittest.TestCase):
