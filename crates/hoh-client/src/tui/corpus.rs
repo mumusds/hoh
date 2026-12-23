@@ -6,8 +6,9 @@
 //! asked where its cursor is (`CSI 6n`), which moves nothing and changes no cell. The answers are read together after
 //! the frame. Each frame is drawn over a blanked one, or the diff would leave out what two frames have in common.
 //!
-//! In the directory: `slots`, a line each, `frame row column width key ruler`, where `key` is the text's code points in
-//! hex joined by `-` and `ruler` is 1 when `|` follows the text; and `frames`, written here: a JSON line when hoh is
+//! In the directory: `slots`, a line each, `frame row column width key ruler [height]`, where `key` is the text's code
+//! points in hex joined by `-`, `ruler` is 1 when `|` follows the text and a `height` of more than one row has the canvas
+//! break the text into rows; and `frames`, written here: a JSON line when hoh is
 //! ready, then one a frame: what was sent for the blank frame and for the frame, and what was read. Every frame waits
 //! for a line feed on the terminal; whatever is read before it, after the answers asked for, is in the next line's `late`.
 //!
@@ -91,8 +92,12 @@ fn draw(dir: &Path) -> io::Result<()> {
 
 fn paint(frame: &mut Frame, slots: &[Slot]) {
     for slot in slots {
-        let line = Line::from(slot.text.as_str());
-        canvas::lines(frame, slot.area, &[line], Style::default());
+        let rows = match slot.area.height {
+            1 => vec![slot.text.clone()],
+            _ => canvas::rows(&slot.text, slot.area.width.into(), false),
+        };
+        let lines: Vec<Line> = rows.into_iter().map(Line::from).collect();
+        canvas::lines(frame, slot.area, &lines, Style::default());
     }
 }
 
@@ -202,8 +207,12 @@ fn slots(list: &str) -> io::Result<Vec<Slot>> {
 
 fn slot(line: &str) -> Option<Slot> {
     let words: Vec<&str> = line.split(' ').collect();
-    let [frame, row, column, width, key, ruler] = words[..] else {
-        return None;
+    let (frame, row, column, width, key, ruler, height) = match words[..] {
+        [frame, row, column, width, key, ruler] => (frame, row, column, width, key, ruler, "1"),
+        [frame, row, column, width, key, ruler, height] => {
+            (frame, row, column, width, key, ruler, height)
+        }
+        _ => return None,
     };
     let mut text = key
         .split('-')
@@ -220,7 +229,7 @@ fn slot(line: &str) -> Option<Slot> {
             x: column.parse().ok()?,
             y: row.parse().ok()?,
             width: width.parse().ok()?,
-            height: 1,
+            height: height.parse().ok()?,
         },
         text,
     })

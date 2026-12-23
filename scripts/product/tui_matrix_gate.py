@@ -14,8 +14,10 @@ the same file: the manifest names the widths and cases of every path, this gate
 lists them again, and both must agree with what was recorded. The corpus tests
 (`test_015_01_corpus_<path>`, DC-T07S4B2-STEP2 Amendment 3) append one record a
 path: every item of the terminal-width corpus drawn and judged, once, and none
-found wrong. The log's one summary has every test of the matrix passed, none ignored
-and none filtered out. A missing path, test, variant, width or case, a smaller count or an
+found wrong. The report tests (`test_015_01_reports_<path>`, its Amendment 5), on
+the tmux paths, append one record per terminal width: tmux's own report behind
+the cluster of every last-column case. The log's one summary has every test of the
+matrix passed, none ignored and none filtered out. A missing path, test, variant, width or case, a smaller count or an
 item judged twice is a non-zero exit. This is a diagnostic for the tui-pty check, not an acceptance seal.
 """
 
@@ -73,6 +75,14 @@ CORPUS_REQUIRED = (
     ("ssh-tmux", "test_015_01_corpus_ssh_tmux"),
 )
 CORPUS_ITEMS = 158821
+
+# tmux's own report behind the cluster of the same cases, on the paths that have a tmux
+# (crates/hoh-app/tests/keyboard/pane_report.rs); the composer's cases have none.
+REPORTS_REQUIRED = (
+    ("tmux", "test_015_01_reports_tmux"),
+    ("ssh-tmux", "test_015_01_reports_ssh_tmux"),
+)
+REPORT_CASES = tuple(case for case in WIDTH_CASES if not case.startswith("cursor-"))
 
 # (path, tmux mouse on) for every variant the matrix must finish.
 VARIANTS = (
@@ -229,6 +239,33 @@ def incomplete(log: str) -> list[str]:
     return [f"one summary with every test passed, none ignored or filtered out is required: {summaries!r}"]
 
 
+def missing_reports(log: str, manifest: dict, records: list[dict] | None = None) -> list[str]:
+    """tmux paths, widths or cases for which tmux's own report behind the cluster was not shown to be judged."""
+    problems: list[str] = []
+    paths = manifest.get("paths")
+    if not isinstance(paths, dict):
+        return ["platform manifest has no paths object"]
+    want = {"columns": list(WIDTH_COLUMNS), "cases": list(REPORT_CASES)}
+    for path_id, test_name in REPORTS_REQUIRED:
+        entry = paths.get(path_id) if isinstance(paths.get(path_id), dict) else {}
+        if entry.get("pane_reports") != want:
+            problems.append(f"path {path_id}: manifest pane_reports {entry.get('pane_reports')!r}, required {want!r}")
+        if re.search(rf"^test {re.escape(test_name)} \.\.\. ok\b", log, re.MULTILINE) is None:
+            problems.append(f"{test_name} did not pass")
+        own = [r["pane_reports"] for r in records or [] if r.get("path") == path_id and isinstance(r.get("pane_reports"), dict)]
+        for columns in WIDTH_COLUMNS:
+            label = f"{path_id} at {columns} columns"
+            found = [r for r in own if r.get("columns") == columns]
+            if len(found) != 1:
+                problems.append(f"{label}: {len(found)} records of tmux's reports, exactly one required")
+                continue
+            cases = found[0].get("cases")
+            absent = [c for c in REPORT_CASES if not isinstance(cases, list) or c not in cases]
+            if absent:
+                problems.append(f"{label}: tmux's reports not finished {absent}")
+    return problems
+
+
 def not_applicable_lines(records: list[dict]) -> list[str]:
     lines = []
     for record in records:
@@ -259,17 +296,17 @@ def main(argv: list[str] | None = None) -> int:
     records = read_records(args.record)
     for line in not_applicable_lines(records):
         print(f"tui_matrix: {line}", file=sys.stderr)
-    problems = incomplete(log) + [
-        problem for part in (missing, missing_widths, missing_corpus) for problem in part(log, manifest, records)
-    ]
+    parts = (missing, missing_widths, missing_corpus, missing_reports)
+    problems = incomplete(log) + [problem for part in parts for problem in part(log, manifest, records)]
     if problems:
         for problem in problems:
             print(f"tui_matrix: {problem}", file=sys.stderr)
         return 1
     print(
-        f"tui_matrix: {len(REQUIRED) + len(WIDTH_REQUIRED) + len(CORPUS_REQUIRED)} path tests passed, "
+        f"tui_matrix: {len(REQUIRED) + len(WIDTH_REQUIRED) + len(CORPUS_REQUIRED) + len(REPORTS_REQUIRED)} path tests passed, "
         f"{len(VARIANTS)} variants finished, the last column at {len(WIDTH_COLUMNS)} widths on "
-        f"{len(WIDTH_REQUIRED)} paths, {CORPUS_ITEMS} corpus items on {len(CORPUS_REQUIRED)} paths",
+        f"{len(WIDTH_REQUIRED)} paths, {CORPUS_ITEMS} corpus items on {len(CORPUS_REQUIRED)} paths, "
+        f"tmux's own reports on {len(REPORTS_REQUIRED)}",
         file=sys.stderr,
     )
     return 0
