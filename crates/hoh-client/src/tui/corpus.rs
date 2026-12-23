@@ -13,6 +13,7 @@
 
 use super::{ClientEvent, Wait, canvas, code, hangup, require_width, terminal, wait};
 use ratatui::backend::CrosstermBackend;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Line;
@@ -63,9 +64,12 @@ fn draw(dir: &Path) -> io::Result<()> {
     for frame in slots.chunk_by(|a, b| a.frame == b.frame) {
         let mut parts = Vec::new();
         let mut size = (0, 0);
+        let mut heads = Vec::new();
         for slots in [&[], frame] {
-            let area = terminal.draw(|frame| paint(frame, slots))?.area;
-            size = (area.width, area.height);
+            let drawn = terminal.draw(|frame| paint(frame, slots))?;
+            size = (drawn.area.width, drawn.area.height);
+            let of = |s: &Slot| json!([s.area.y, s.area.x, claimed(drawn.buffer, s.area)]);
+            heads = slots.iter().map(of).collect();
             let bytes = asking(&sent.take());
             out.write_all(&bytes)?;
             out.flush()?;
@@ -75,7 +79,7 @@ fn draw(dir: &Path) -> io::Result<()> {
         let reports = answers(&stdin, asked)?;
         let line = json!({
             "frame": frame[0].frame, "size": size, "clear": parts[0], "items": parts[1],
-            "reports": reports, "late": late,
+            "heads": heads, "reports": reports, "late": late,
         });
         frames.write_all(format!("{line}\n").as_bytes())?;
         late = until_step(&stdin)?;
@@ -88,6 +92,11 @@ fn paint(frame: &mut Frame, slots: &[Slot]) {
         let line = Line::from(slot.text.as_str());
         canvas::lines(frame, slot.area, &[line], Style::default());
     }
+}
+
+/// The heads the canvas put into a slot, each with the columns it claimed for it.
+fn claimed(_buffer: &Buffer, _area: Rect) -> Vec<(&str, u16)> {
+    Vec::new()
 }
 
 /// The backend's output, kept until the draw is complete: ratatui also flushes before its end.
@@ -223,6 +232,28 @@ mod tests {
                 (bytes, asking)
             })
             .collect()
+    }
+
+    /// Each slot's heads with the columns the canvas claimed for them, as they stand in the frame it drew: also where no
+    /// ruler shows what it goes on at, and nothing for a slot without a text.
+    #[test]
+    fn t07s4b2c_the_columns_the_canvas_claimed_are_written_down() {
+        let list = "0 0 4 10 4E2D 1\n0 1 4 10 600 0\n0 1 20 9 270A-1F3FB 1\n0 2 4 20 300 1\n";
+        let slots = slots(list).expect("slots");
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(40, 3)).expect("terminal");
+        let drawn = terminal.draw(|frame| paint(frame, &slots)).expect("draw");
+        let got: Vec<_> = slots
+            .iter()
+            .map(|s| claimed(drawn.buffer, s.area))
+            .collect();
+        assert_eq!(got[0], [("中", 2), ("|", 1)]);
+        assert_eq!(got[1], [("\u{600}", 1)]);
+        assert_eq!(got[2], [("✊🏻", 4), ("|", 1)]);
+        let text: String = got[3].iter().map(|(text, _)| *text).collect();
+        assert_eq!((text.as_str(), got[3].len()), ("<U+0300>|", 9));
+        let empty = Rect::new(20, 0, 9, 1);
+        assert_eq!(claimed(drawn.buffer, empty), []);
     }
 
     /// The questions are all that is added, one directly before each `MoveTo` and one at the end; the text is the
