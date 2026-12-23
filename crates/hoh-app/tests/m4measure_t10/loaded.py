@@ -88,7 +88,7 @@ def arm(root, hoh, exe, capture, inputs):
                                                                      ('proxy', ready['proxy']))})
                     watches[name].start()
                 dirs[name] = chain.base / name
-                return dict(ledger=ledger, seen=seen, files=[], watch=start)
+                return dict(ledger=ledger, seen=seen, files={}, watch=start)
             try:
                 chain.prepare()
                 chain.produce()

@@ -117,6 +117,7 @@ class Sampler:
         self.pids = {'host': int(host_pid), 'tui': int(tui_pid)}
         self.proc_root, self.clock, self.sleep = proc_root, clock, sleep
         self.t0 = self.first_ns = self.last_ns = None
+        self.slot = -1         # the latest tick's
         self.ticks = self.skipped = self.largest_gap_ns = self.max_late_ns = 0
         self.roles = {role: {'pid': pid, 'identities': [], 'gone': {'ticks': 0, 'first_ns': None, 'last_ns': None}}
                       for role, pid in self.pids.items()}
@@ -148,16 +149,25 @@ class Sampler:
                 rec = read(pid, self.proc_root)
             except (OSError, ValueError, IndexError) as exc:
                 rec = {'pid': pid, 'start_time': None, 'vm_rss_kib': None, 'error': f'{type(exc).__name__}: {exc}'[:300]}
-                self.errors.append(f'{role}: {rec["error"]}')
             row[role] = rec
-            self._account(role, rec, at)
+        self.take(row)
+        return row
+
+    def take(self, row):
+        """One tick's row into the facts: the sampler's own as it is made, or one read back from its file."""
+        at, slot = row['t_mono_ns'], row['slot']
+        for role in self.pids:
+            if 'error' in row[role]:
+                self.errors.append(f'{role}: {row[role]["error"]}')
+            self._account(role, row[role], at)
         if self.last_ns is not None:
             self.largest_gap_ns = max(self.largest_gap_ns, at - self.last_ns)
         self.first_ns = at if self.first_ns is None else self.first_ns
         self.last_ns = at
         self.ticks += 1
         self.max_late_ns = max(self.max_late_ns, at - (self.t0 + slot * RSS_INTERVAL_NS))
-        return row
+        self.skipped += slot - self.slot - 1
+        self.slot = slot
 
     def run(self, emit, stopped, ready=None):
         """Tick at t0 + k x RSS_INTERVAL_NS until stopped() holds (checked before each tick); emit(row) each tick,
@@ -170,10 +180,9 @@ class Sampler:
                 ready()
             now = self.clock()
             # The next slot, or the latest one already due when a whole slot was missed (skipped, not caught up).
-            following = max(slot + 1, (now - self.t0) // RSS_INTERVAL_NS)
-            self.skipped += following - slot - 1
-            slot = following
+            slot = max(slot + 1, (now - self.t0) // RSS_INTERVAL_NS)
             self.sleep(max(0, self.t0 + slot * RSS_INTERVAL_NS - now) / 1e9)
+        self.skipped += slot - self.slot - 1    # those before a tick that the stop took
 
     def facts(self, clock=None):
         return {'source': RSS_SOURCE, 'interval_ns': RSS_INTERVAL_NS, 'clock': clock, 'pids': dict(self.pids),
