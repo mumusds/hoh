@@ -2391,13 +2391,15 @@ mod tests {
             hooks.entered().await;
             let in_task = store.clone();
             let task = tokio::spawn(async move {
+                // FLAKE-109: a slow first poll, before anything reaches the writer.
+                tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
                 drain_received(&in_task, &mut receiver, "a", 1, "p", "r").await
             });
             let drain = drain_of(task, loss.clone());
             let for_finish = store.clone();
             let started = std::time::Instant::now();
             let finish = tokio::spawn(async move { drain.finish(Some(&for_finish)).await });
-            tokio::time::sleep(std::time::Duration::from_millis(850)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
             hooks.open();
             let gap = finish.await.expect("finish");
             let elapsed = started.elapsed();
@@ -2406,6 +2408,7 @@ mod tests {
                 hoh_core::persistence::debug_count_native_parts(&path, "a").expect("count");
             std::mem::drop(publisher);
             let gap = gap.expect("end gap");
+            eprintln!("stored={stored}, gap={gap:?}");
             assert_eq!(
                 stored, 8,
                 "the group queued at the writer when the drain's share ended commits once the writer is free"
