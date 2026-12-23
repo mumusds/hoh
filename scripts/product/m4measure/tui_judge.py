@@ -309,12 +309,13 @@ def _anchor(value):
 
 def anchor_clause(facts: dict) -> dict:
     """AC-064-02 "锚点稳定" from the driver's facts {round_trips: [{view, before, after}], edits: [{before, after,
-    committed}]}. An anchor is {block, grapheme_offset, text, row}: the scroll anchor (block id, grapheme offset) of
+    events_drawn}]}. An anchor is {block, grapheme_offset, text, row}: the scroll anchor (block id, grapheme offset) of
     CR-028 §1 and docs/07 §8 (block_action.rs Anchor) with the text at that offset; the outer screen's row is a
     diagnostic, never a criterion (S2A-R-103: a reflow moves the row, a repeated line moves only the offset). Every
     round trip returns to the same (block, offset, text), else ANCHOR_LOST; every edit leaves it as it was, also while
     events commit, else ANCHOR_MOVED. An anchor without a block id or an offset is OBSERVATION_INVALID. Observed, not
-    vacuous: each view needs a round trip and at least one edit needs committed >= 1 (ANCHOR_UNOBSERVED)."""
+    vacuous: each view needs a round trip and at least one edit needs events_drawn >= 1 (ANCHOR_UNOBSERVED):
+    an event the screen showed between its two frames, not one only forwarded (S2C1-R-103)."""
     return _guarded(_anchor_clause, facts)
 
 
@@ -332,12 +333,12 @@ def _anchor_clause(facts):
         if not any(t['view'] == view for t in trips):
             return result('FAIL', 'ANCHOR_UNOBSERVED', what='round_trip', view=view)
     for index, edit in enumerate(edits):
-        if not _int(edit.get('committed')) or edit['committed'] < 0:
-            raise ValueError(f'edit {index}: committed')
+        if not _int(edit.get('events_drawn')) or edit['events_drawn'] < 0:
+            raise ValueError(f'edit {index}: events_drawn')
         if _anchor(edit['before']) != _anchor(edit['after']):
-            return result('FAIL', 'ANCHOR_MOVED', edit=index, committed=edit['committed'],
+            return result('FAIL', 'ANCHOR_MOVED', edit=index, events_drawn=edit['events_drawn'],
                           rows=[edit['before'].get('row'), edit['after'].get('row')])
-    if not any(e['committed'] >= 1 for e in edits):
+    if not any(e['events_drawn'] >= 1 for e in edits):
         return result('FAIL', 'ANCHOR_UNOBSERVED', what='edit while events commit')
     return result('PASS', round_trips=len(trips), edits=len(edits))
 

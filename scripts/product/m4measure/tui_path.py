@@ -403,7 +403,8 @@ GRAMMAR = {
         'sight': Kind((F('what', 'enum', values=('marker', 'anchor')), F('view', 'enum', values=tui_judge.VIEWS),
                        F('via', 'enum', values=tuple(tui_rules.SIGHTS)),
                        F('name', 'enum', nullable=True, values=tui_judge.MARKERS), F('row', 'int', hi=65535),
-                       F('text', 'str'), F('block', 'str'), F('grapheme_offset', 'int', hi=I63)), ('frame',)),
+                       F('text', 'str'), F('block', 'str'), F('grapheme_offset', 'int', hi=I63),
+                       F('event_seq', 'int', hi=I63)), ('frame',)),   # event_seq: the latest event its status row names
         'enter': Kind((), ('phase',)),                       # the detach's Enter (S3-A)
         'restore': Kind((), ('child',)),                     # the TUI's leave of the alternate screen parsed (S3-A)
         'lock_held': Kind((), ('begin',)),                   # the host's write lock seen held (S3-A's poller)
@@ -645,8 +646,8 @@ class Sample:
 @dataclass(frozen=True)
 class Sight:
     """What one frame showed of the large block (t10-block): its size, the view, how it was come to, the marker's name
-    (None: an anchor), the start of the input that led there, the frame's stamp, the screen row, its text, the block's id
-    and the text's offset in it."""
+    (None: an anchor), the start of the input that led there, the frame's stamp, the screen row, its text, the block's id,
+    the text's offset in it and the latest event the frame's status row names."""
     size: str
     view: str
     via: str
@@ -657,6 +658,7 @@ class Sight:
     text: str
     block: str
     offset: int
+    event: int
 
 
 @dataclass(frozen=True)
@@ -1318,7 +1320,7 @@ class _Driver:
                     sent=tuple(sent), samples=tuple(samples), detach=detach,
                     sights=tuple(Sight(size=phase['size'], view=s['view'], via=s['via'], name=s['name'],
                                        action=action.mono_ns, frame=self.lines[s.of].mono_ns, row=s['row'],
-                                       text=s['text'], block=s['block'], offset=s['grapheme_offset'])
+                                       text=s['text'], block=s['block'], offset=s['grapheme_offset'], event=s['event_seq'])
                                  for phase, action, s in self.sights),
                     paced=tuple((phase['size'], tuple((slot, i.mono_ns, self.answered(i)) for slot, i in _paced(inputs)))
                                 for phase, inputs in self.phases if _paced(inputs)))
@@ -1724,7 +1726,8 @@ def marker_facts(m: Model) -> dict:
 
 def anchor_facts(m: Model) -> dict:
     """tui_judge.anchor_clause's facts: the anchors' sights in pairs, before and after, of one view and size. An edit's
-    `committed`: the events the proxy forwarded to the TUI between its two frames (each was committed before that)."""
+    `events_drawn`: the forwarded events the TUI applied and drew between its two frames, by the number each frame shows of
+    the latest one (S2C1-R-103: an event forwarded between them may still wait in the TUI)."""
     why = _why(m)
     trips, edits = [], []
     for via, out in (('round_trip', trips), ('edit', edits)) if not why else ():
@@ -1734,8 +1737,8 @@ def anchor_facts(m: Model) -> dict:
                 why = [f'anchor: a {via} pair of two views or sizes']
             pair = {k: {'block': s.block, 'grapheme_offset': s.offset, 'text': s.text, 'row': s.row}
                     for k, s in (('before', before), ('after', after))}
-            out.append(dict(pair, view=before.view) if via == 'round_trip' else dict(pair, committed=len(
-                [e for e in m.events if before.frame < e.at <= after.frame])))
+            out.append(dict(pair, view=before.view) if via == 'round_trip' else dict(pair, events_drawn=len(
+                {e.seq for e in m.events if before.event < e.seq <= after.event})))
         if len(mine) % 2:
             why = [f'anchor: a {via} without its second sight']
     if why:
