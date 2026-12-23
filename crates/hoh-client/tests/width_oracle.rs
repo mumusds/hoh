@@ -1847,6 +1847,59 @@ mod tests {
         }
     }
 
+    /// The committed tables were measured before tmux's redraw as well (DC-T07S4B2-STEP2 Amendment 7): only the tmux paths
+    /// hold a case that is unsafe for it, and the corpus has the fallback items the independent classifier counts from
+    /// them. A range counts whole, by one code point of each stretch in which no table changes.
+    #[test]
+    fn t07s4_the_committed_tables_say_what_tmux_drew_before_its_redraw() {
+        let root = repo_root().join("tests/fixtures/terminal-width/ubuntu-26.04-x86_64");
+        let tables: Vec<hoh_width_oracle::RawCommittedTable> =
+            ["direct", "ssh", "tmux", "ssh-tmux"]
+                .iter()
+                .map(|path| std::fs::read(root.join(format!("{path}.json"))).unwrap())
+                .map(|bytes| hoh_width_oracle::RawCommittedTable::from_json_bytes(&bytes))
+                .collect();
+        let drifts = |table: &hoh_width_oracle::RawCommittedTable| {
+            let all = &table.observations;
+            all.iter()
+                .any(|o| o.unsafe_reasons.contains("live-outer-drift"))
+        };
+        assert_eq!(
+            tables.iter().map(drifts).collect::<Vec<_>>(),
+            [false, false, true, true]
+        );
+
+        let sequences: std::collections::BTreeSet<&Vec<u32>> =
+            tables.iter().flat_map(|t| t.sequences.keys()).collect();
+        let cuts: std::collections::BTreeSet<u32> = tables
+            .iter()
+            .flat_map(|t| &t.ranges)
+            .flat_map(|(first, last, _)| [*first, last + 1])
+            .collect();
+        let cuts: Vec<u32> = cuts.into_iter().collect();
+        let stretches = cuts
+            .windows(2)
+            .filter(|pair| {
+                tables[0]
+                    .ranges
+                    .iter()
+                    .any(|(first, last, _)| (*first..=*last).contains(&pair[0]))
+            })
+            .map(|pair| (vec![pair[0]], (pair[1] - pair[0]) as usize));
+        let (mut items, mut fallback) = (0, 0);
+        for (item, count) in sequences
+            .into_iter()
+            .map(|s| (s.clone(), 1))
+            .chain(stretches)
+        {
+            items += count;
+            if hoh_width_oracle::verdict(&item, &tables) == IndependentVerdict::Fallback {
+                fallback += count;
+            }
+        }
+        assert_eq!((items, fallback), (158_821, 5065));
+    }
+
     /// The clusters the last-column cases of `tui_matrix` draw on the four paths (M4-T07 S4b-2 2b-1): this crate's test
     /// has the independent classifier, hoh-app does not, so its choice from the committed tables is committed with the
     /// tables' digests. A hand edit fails here; a table that changed fails here and in `tui_matrix`. Taken in order
