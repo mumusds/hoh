@@ -474,6 +474,31 @@ fn every_ui_glyph_draws_as_itself_except_the_documented_bom() {
     }
 }
 
+/// T07B1-R-200: `panel` draws the border itself, so it is held to ratatui's bordered block here: every cell's symbol and
+/// the inner rectangle, down to the areas too small for one.
+#[test]
+fn t07s4b2b_the_panel_draws_the_default_border_of_ratatui() {
+    use ratatui::widgets::{Block, Widget};
+    let mut areas: Vec<Rect> = (0..5)
+        .flat_map(|w| (0..5).map(move |h| Rect::new(2, 1, w, h)))
+        .collect();
+    areas.extend([Rect::new(0, 0, 12, 7), Rect::new(11, 6, 1, 1)]);
+    for area in areas {
+        let mut term = Terminal::new(TestBackend::new(12, 7)).expect("terminal");
+        let mut inner = Rect::default();
+        term.draw(|f| inner = canvas::panel(f, area, ""))
+            .expect("draw");
+        let block = Block::bordered();
+        assert_eq!(inner, block.inner(area), "{area:?}");
+        let mut want = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 12, 7));
+        block.render(area, &mut want);
+        let symbols = |b: &ratatui::buffer::Buffer| -> Vec<String> {
+            b.content.iter().map(|c| c.symbol().to_owned()).collect()
+        };
+        assert_eq!(symbols(term.backend().buffer()), symbols(&want), "{area:?}");
+    }
+}
+
 /// CR-048 decision 2, proof 1: an area larger than the frame, or beside it, is cut to it by every entry point.
 #[test]
 fn t07s4b2b_every_canvas_entry_point_cuts_its_area_to_the_frame() {

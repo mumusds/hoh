@@ -6,8 +6,8 @@ use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
+use ratatui::symbols::border::PLAIN;
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Widget};
 use std::num::NonZeroU16;
 use std::sync::OnceLock;
 use unicode_segmentation::UnicodeSegmentation;
@@ -346,31 +346,26 @@ pub(super) fn buffer_rows(buffer: &Buffer, area: Rect) -> Vec<String> {
         .collect()
 }
 
-/// What a bordered panel of `area` has inside, and the locked default border read from an empty 3x3 sample: its eight
-/// symbols by row and column, the middle blank. The widget draws by ratatui's own widths, so it draws only here, where
-/// no frame and no other buffer can be reached; the glyphs leave and [`panel`] draws them (T07B1-R-100).
-fn border(area: Rect) -> (Rect, [[String; 3]; 3]) {
-    let block = Block::bordered();
-    let inner = block.inner(area);
-    let mut sample = Buffer::empty(Rect::new(0, 0, 3, 3));
-    block.render(sample.area, &mut sample);
-    let mut glyphs = <[[String; 3]; 3]>::default();
-    for (y, row) in (0..).zip(&mut glyphs) {
-        for (x, glyph) in (0..).zip(row) {
-            glyph.push_str(sample[(x, y)].symbol());
-        }
-    }
-    (inner, glyphs)
-}
-
-/// All eight border symbols are single measured cells (also covered by the UI inventory).
+/// The locked default border, eight single measured cells (also covered by the UI inventory), drawn like any other text.
+/// ratatui's widgets write text by its own widths, so none is used here (T07B1-R-200).
 pub(super) fn panel(frame: &mut Frame, area: Rect, title: &str) -> Rect {
     let area = area.intersection(frame.area());
     clear(frame, area);
-    let (inner, glyphs) = border(area);
+    let inner = Rect::new(
+        (area.x + 1).min(area.right()),
+        (area.y + 1).min(area.bottom()),
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
     if area.is_empty() {
         return inner;
     }
+    let set = PLAIN;
+    let glyphs = [
+        [set.top_left, set.horizontal_top, set.top_right],
+        [set.vertical_left, "", set.vertical_right],
+        [set.bottom_left, set.horizontal_bottom, set.bottom_right],
+    ];
     let index = |v, start, end| {
         if v == start {
             0
@@ -386,7 +381,7 @@ pub(super) fn panel(frame: &mut Frame, area: Rect, title: &str) -> Rect {
             let i = index(x, area.x, area.right());
             if (i, j) != (1, 1) {
                 let cell = Rect::new(x, y, 1, 1);
-                paint_row(frame.buffer_mut(), cell, &Line::from(glyphs[j][i].as_str()));
+                paint_row(frame.buffer_mut(), cell, &Line::from(glyphs[j][i]));
             }
         }
     }
