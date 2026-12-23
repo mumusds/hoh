@@ -373,7 +373,7 @@ class T10S2CCloneChain(unittest.TestCase):
         known = {'hashlib', 'http.client', 'importlib.machinery', 'importlib.util', 'json', 'os', 'pathlib', 're', 'shutil',
                  'subprocess', 'sys', 'threading', 'time', 'urllib.parse', 'uuid',
                  'candidate_readback', 'collect', 'contextlib', 'deadline', 'judge', 'lifecycle', 'owned', 'phases', 'private',
-                 'proc', 'setup', 'signal', 'socket', 'tui_bind', 'tui_judge', 'tui_path', 'tui_setup'}
+                 'proc', 'release', 'rss_poll', 'setup', 'signal', 'socket', 'tui_bind', 'tui_judge', 'tui_path', 'tui_setup'}
         for name in ('tui_setup.py', 'tui_round.py', 'fixtures/t10_claude.py', 'fixtures/t10_codex'):
             source = PKG / name
             if name == 'tui_round.py' and not source.exists():
@@ -585,19 +585,41 @@ class T10S2CRound(unittest.TestCase):
             self.bound(ev, f'phases/{phase}.json', dict(phase=phase, status='PASS'))
         self.bound(ev, 'builds.json', dict(builds=dict(candidate=dict(binaries=dict(
             hoh=dict(path='/b/hoh'), m4_measure=dict(path='/b/m4'))), helper=dict(binary='/b/helper'))))
-        files = {}
-        for name, value in (('record', dict(record=dict(status='PASS', clones=[
-                dict(name=n, root=f'/clones/{n}') for n in ('backfill-kill', 'backfill-normal')]))),
-                ('manifest', dict(readback=dict(iterations=[[FIXTURE_RUN, 1]])))):
-            path = ev / f'm4/fixture/{name}-of-fixture.json'
-            path.parent.mkdir(exist_ok=True)
-            path.write_text(json.dumps(value))
-            files[name] = dict(path=f'm4/fixture/{name}-of-fixture.json', sha256=hashlib.sha256(path.read_bytes()).hexdigest())
-        self.bound(ev, 'fixture.json', dict(fixture=files))
-        for name in ('backfill-kill', 'backfill-normal'):
-            self.bound(ev, f'backfill/{name}.json', dict(backfill=dict(clone=name, status='PASS', reason=None,
-                                                                      resources_ended=True)))
+        # The release root of this execution, the fixture phase's work directory, with its two clones.
+        work = self.root / f'work{self.count}'
+        for name in ('backfill-normal', 'backfill-kill'):
+            (work / name / 'project').mkdir(parents=True)
+        st = work.stat()
+        self.bound(ev, 'release-root.json', dict(path=str(work), dev=st.st_dev, ino=st.st_ino))
+        self.bound(ev, 'fixture/record.json', dict(record=dict(status='PASS', clones=[
+            dict(name=n, root=str(work / n)) for n in ('backfill-normal', 'backfill-kill')])))
+        self.bound(ev, 'fixture/manifest.json', dict(readback=dict(iterations=[[FIXTURE_RUN, 1]])))
+        for name in ('backfill-normal', 'backfill-kill'):
+            self.bound(ev, f'backfill/{name}.json', dict(backfill=dict(
+                clone=name, project=str(work / name / 'project'), kill=name == 'backfill-kill', status='PASS', reason=None,
+                resources_ended=True)))
+        self.refer(ev)
         return ev
+
+    def refer(self, ev, **phase):
+        """The two records that name others by their digests, as those are now."""
+        def ref(path):
+            return dict(path='m4/' + path, sha256=hashlib.sha256((ev / 'm4' / path).read_bytes()).hexdigest())
+        self.bound(ev, 'fixture.json', dict(fixture=dict(record=ref('fixture/record.json'),
+                                                         manifest=ref('fixture/manifest.json'))))
+        self.bound(ev, 'backfill/phase.json', dict(backfill_phase=dict(dict(status='PASS', clones=[
+            dict(clone=n, status='PASS', record=ref(f'backfill/{n}.json')) for n in ('backfill-normal', 'backfill-kill')
+            if (ev / f'm4/backfill/{n}.json').exists()]), **phase)))
+
+    def clone_of(self, ev):
+        return self.root / ('work' + ev.name[2:]) / 'backfill-normal'
+
+    def edit(self, ev, path, change):
+        """One record of this execution changed, and named again by its digest."""
+        data = json.loads((ev / 'm4' / path).read_text())
+        change(data)
+        (ev / 'm4' / path).write_text(json.dumps(data))
+        self.refer(ev)
 
     def measured(self, ev, session=None, *, unended=(), path=None, t05='PASS', broken=False,
                  deferred='S3-A'):
@@ -666,7 +688,7 @@ class T10S2CRound(unittest.TestCase):
             _ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True)
         code, record = self.measured(ev, passed)
         self.assertEqual(self.order, ['service', 'scope', 't05', 'tui-block'])
-        self.assertEqual(self.chain.project, Path('/clones/backfill-normal/project'))
+        self.assertEqual(self.chain.project, self.clone_of(ev) / 'project')
         self.assertEqual(self.chain.fixture_run, FIXTURE_RUN)
         self.assertEqual((code, self.reasons(record), record['failures']), (0, ('PASS', None), []))
         self.assertEqual(set(record['seconds']), {'other', 'cleanup'})
@@ -709,48 +731,88 @@ class T10S2CRound(unittest.TestCase):
         self.assertEqual(self.refused(self.evidence(), 'EARLIER_FAILED', t05='FAIL'), 1)
         self.assertEqual(self.refused(self.evidence(), 'EARLIER_FAILED', path=dict(status='FAIL', reason='X')), 1)
         for phase in ('debug_integration', 'release_build', 'fixture_verify', 'backfill'):
-            for status, reason in (('FAIL', 'EARLIER_FAILED'), ('SKIPPED', 'EARLIER_FAILED'), (None, 'EARLIER_NOT_EXECUTED')):
+            for status, reason, code in (('FAIL', 'EARLIER_FAILED', 0), ('SKIPPED', 'EARLIER_NOT_PROVEN', 1),
+                                         ('another', 'EARLIER_NOT_PROVEN', 1), (None, 'EARLIER_NOT_PROVEN', 1)):
                 with self.subTest(phase=phase, status=status):
                     ev = self.evidence()
                     if status is None:
                         (ev / f'm4/phases/{phase}.json').unlink()
+                    elif status == 'another':       # a whole record, of another phase
+                        self.bound(ev, f'phases/{phase}.json', dict(phase='measure', status='PASS'))
                     else:
                         self.bound(ev, f'phases/{phase}.json', dict(phase=phase, status=status))
-                    # The phase that failed has said so: the SSE and T05 rows of this one keep their exit.
-                    self.assertEqual(self.refused(ev, reason), 0)
+                    # The phase that failed has said so: the SSE and T05 rows of this one keep their exit. Nobody says the
+                    # rest, so this phase does (S2C2-R-102).
+                    self.assertEqual(self.refused(ev, reason), code)
         ev = self.evidence()
         code, record = self.measured(ev, broken=True)
         self.assertEqual((code, self.reasons(record)), (1, ('NOT_RUN', 'NOT_REACHED')))
 
     def test_s2c_round_refuses_a_clone_whose_backfill_did_not_pass(self):
-        good = dict(clone='backfill-normal', status='PASS', reason=None, resources_ended=True)
-        for why, given, reason in (
-                ('missing', None, 'EARLIER_NOT_EXECUTED'), ('failed', dict(good, status='FAIL'), 'EARLIER_FAILED'),
-                ('not ended', dict(good, resources_ended=False), 'EARLIER_NOT_ENDED'),
-                ('unknown end', dict(good, resources_ended=None), 'EARLIER_NOT_ENDED'),
-                ('no word of the end', {k: v for k, v in good.items() if k != 'resources_ended'}, 'EARLIER_NOT_ENDED'),
-                ('another execution', 'other', 'EARLIER_NOT_EXECUTED'), ('no record', [], 'EARLIER_NOT_EXECUTED')):
+        kill = json.loads((self.evidence() / 'm4/backfill/backfill-kill.json').read_text())['backfill']
+        for why, change in (
+                ('failed', dict(status='FAIL')), ('not ended', dict(resources_ended=False)),
+                ('unknown end', dict(resources_ended=None)), ('no word of the end', dict(resources_ended=KeyError)),
+                ('the kill clone', kill), ('a killed host', dict(kill=True)), ('of the other name', dict(clone='backfill-kill')),
+                ('another project', dict(project='/x/project')),
+                ('no record', None), ('missing', 'missing'), ('another execution', 'other'), ('not the one named', 'digest')):
             with self.subTest(why):
                 ev = self.evidence()
                 path = ev / 'm4/backfill/backfill-normal.json'
-                if given is None:
+                if change == 'missing':
                     path.unlink()
-                elif given == 'other':
-                    old = json.loads(path.read_text())
-                    old['run']['exec_id'] = 'another'
-                    path.write_text(json.dumps(old))
+                elif change == 'other':
+                    self.edit(ev, 'backfill/backfill-normal.json', lambda data: data['run'].update(exec_id='another'))
+                elif change == 'digest':
+                    self.bound(ev, 'backfill/backfill-normal.json', json.loads(path.read_text()) | dict(more=1))
                 else:
-                    self.bound(ev, 'backfill/backfill-normal.json', dict(backfill=given))
-                self.assertEqual(self.refused(ev, reason), 0)
-
-    def test_s2c_round_without_its_clone_or_its_time_starts_nothing_and_fails_the_phase(self):
+                    def done(data):
+                        data['backfill'] = None if change is None else {
+                            k: v for k, v in dict(data['backfill'], **change).items() if v is not KeyError}
+                    self.edit(ev, 'backfill/backfill-normal.json', done)
+                self.assertEqual(self.refused(ev, 'EARLIER_NOT_PROVEN'), 1)
+        # A backfill phase whose own record says FAIL has counted it.
         ev = self.evidence()
-        fixture = json.loads((ev / 'm4/fixture.json').read_text())
-        record = ev / 'm4/fixture/record-of-fixture.json'
-        record.write_text(json.dumps(dict(record=dict(clones=[dict(name='backfill-kill', root='/clones/backfill-kill')]))))
-        fixture['fixture']['record']['sha256'] = hashlib.sha256(record.read_bytes()).hexdigest()
-        self.bound(ev, 'fixture.json', dict(fixture=fixture['fixture']))
-        self.assertEqual(self.refused(ev, 'ROUND_INPUT'), 1)
+        self.edit(ev, 'backfill/backfill-normal.json', lambda data: data['backfill'].update(status='FAIL'))
+        self.refer(ev, status='FAIL')
+        self.bound(ev, 'phases/backfill.json', dict(phase='backfill', status='FAIL'))
+        self.assertEqual(self.refused(ev, 'EARLIER_FAILED'), 0)
+        for change in (dict(status='FAIL'), dict(clones=[])):
+            ev = self.evidence()
+            self.refer(ev, **change)
+            self.assertEqual(self.refused(ev, 'EARLIER_NOT_PROVEN'), 1)
+
+    def test_s2c_round_takes_the_fixtures_own_two_clones_and_no_other(self):
+        def clones(change):
+            return lambda ev: self.edit(ev, 'fixture/record.json', lambda data: change(data['record']['clones']))
+
+        def linked(ev):
+            real = self.clone_of(ev)
+            real.rename(real.with_name('elsewhere'))
+            real.symlink_to(real.with_name('elsewhere'))
+
+        def another_root(ev):
+            root = self.clone_of(ev).parent
+            root.rename(root.with_name(root.name + '-old'))
+            (root / 'backfill-normal/project').mkdir(parents=True)
+        for why, change in (
+                ('the fixture failed', lambda ev: self.edit(
+                    ev, 'fixture/record.json', lambda data: data['record'].update(status='FAIL'))),
+                ('of another execution', lambda ev: self.edit(
+                    ev, 'fixture/record.json', lambda data: data['run'].update(exec_id='another'))),
+                ('one clone', clones(lambda rows: rows.pop())), ('a third one', clones(lambda rows: rows.append(rows[0]))),
+                ('the kill clone under its name', clones(lambda rows: rows[0].update(root=rows[1]['root']))),
+                ('a link', linked), ('another release root', another_root),
+                ('no release root', lambda ev: (ev / 'm4/release-root.json').unlink()),
+                ('a record nobody named', lambda ev: (ev / 'm4/fixture/record.json').write_text('{}'))):
+            with self.subTest(why):
+                ev = self.evidence()
+                change(ev)
+                self.assertEqual(self.refused(ev, 'EARLIER_NOT_PROVEN'), 1)
+                if why == 'no release root':
+                    self.assertFalse((ev / 'm4/release-root.json').exists(), 'the round made one')
+
+    def test_s2c_round_without_its_time_starts_nothing_and_fails_the_phase(self):
         # The phase's end less its own reserve and the round's cleanup leaves less than the round needs at least.
         need = self.round.LEAST_S + self.round.PHASE_RESERVE_S + self.round.CLEANUP_S
         for left, starts in ((need - 1, False), (need + 30, True)):
@@ -937,7 +999,7 @@ class T10S2CRound(unittest.TestCase):
                 mock.patch.object(tui_setup.lifecycle, 'CGROUP_ROOT', Path('/sys/fs/cgroup')), \
                 mock.patch.object(tui_setup, 'slice_state', lambda *_a: 'empty' if priv.child is None
                                   or priv.child.poll() is not None else 'populated'), \
-                mock.patch.object(self.round, '_clone', lambda _ev: (project, FIXTURE_RUN)), \
+                mock.patch.object(self.round, '_given', lambda *_a: (project, FIXTURE_RUN)), \
                 mock.patch.object(tui_setup.CloneChain, 'command', lambda _self, argv, **_k: said_by_tool20(argv)), \
                 mock.patch.object(tui_path, 'block_expectations', plan), mock.patch.object(self.round, 'drive', drive):
             this.run([], priv, '/b/hoh', '/b/m4', '/b/helper', owned.Owned('test-tui-block'))
@@ -1099,6 +1161,25 @@ class T10S2CRound(unittest.TestCase):
                 code, record = self.measured(self.evidence(), session)
                 self.assertEqual((code, self.reasons(record)), (1, ('FAIL', 'CANCEL_ERRORS')))
                 self.assertEqual(record['failures'], ['CANCEL_ERRORS'])
+
+    def test_s2c_the_samplers_files_are_read_once_and_published_as_they_were_judged(self):
+        d = self.root / 'rss'
+        d.mkdir()
+
+        def session(this, ledger):
+            ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True)
+            this.files.update({n: d / n for n in ('rss-ticks.jsonl', 'rss-facts.json')})
+            (d / 'rss-ticks.jsonl').write_bytes(b'ticks\n')
+            self.round._take(this.files)
+            (d / 'rss-ticks.jsonl').write_bytes(b'other ticks\n')
+            (d / 'rss-facts.json').write_bytes(b'late\n')       # there was none when they were read
+        ev = self.evidence()
+        self.measured(ev, session)
+        self.assertEqual((ev / 'm4/tui-block/rss-ticks.jsonl').read_bytes(), b'ticks\n')
+        self.assertEqual([f['path'] for f in self.sub(ev)['files']],
+                         ['m4/tui-block/session.json', 'm4/tui-block/rss-ticks.jsonl'])
+        self.assertEqual(json.loads((ev / 'm4/tui-block/session.json').read_text())['rss_files'],
+                         {'rss-ticks.jsonl': hashlib.sha256(b'ticks\n').hexdigest()})
 
     def test_s2c_the_record_is_one_and_an_invalid_one_says_so(self):
         def session(this, ledger):
@@ -1282,7 +1363,7 @@ class T10S2CAttach(unittest.TestCase):
                 mock.patch.object(tui_path, 'tui_readback', lambda *_a, **_k: dict(tui=one(2004))), \
                 mock.patch.object(owned.subprocess, 'Popen', popen):
             try:
-                tui_round.attach(chain, d, [], ledger, seen, [])
+                tui_round.attach(chain, d, [], ledger, seen, {})
                 step = None
             except setup.StepFailed as exc:
                 step = exc.step
@@ -1381,7 +1462,7 @@ class T10S2CWindows(unittest.TestCase):
             with self.subTest(why):
                 got = self.round.rss_windows(self.model, self.idle(**change))
                 self.assertEqual((got['status'], got.get('reason')), ('NOT_RUN', reason), got)
-                clause = self.round.rss_clause(self.model, dict(idle=self.idle(**change)), [], {})
+                clause = self.round.rss_clause(self.model, dict(idle=self.idle(**change)), None)
                 self.assertEqual((clause['status'], clause['reason']), ('NOT_RUN', reason))
 
     def test_s2c_a_missing_or_mistyped_window_fact_fails_and_is_named(self):
@@ -1399,13 +1480,69 @@ class T10S2CWindows(unittest.TestCase):
         refused = self.path.Model(self.path._SEAL, invalid=('x',))
         self.assertEqual(self.round.rss_windows(refused, self.idle())['reason'], 'OBSERVATION_INVALID')
 
+    @staticmethod
+    def files(rows, clock, **change):
+        """The two files a sampler that took these rows leaves, its facts changed so."""
+        import rss_poll
+        made = rss_poll.Sampler(9, 7)
+        made.ended_by = 'stop'
+        for row in rows or ():
+            made.t0 = row['t_mono_ns'] if made.t0 is None else made.t0
+            made.take(row)
+        return {'rss-ticks.jsonl': None if rows is None else b''.join(json.dumps(r).encode() + b'\n' for r in rows),
+                'rss-facts.json': (json.dumps(made.facts(clock) | change, sort_keys=True) + '\n').encode()}
+
+    def test_s2c_the_samplers_files_count_only_whole_and_as_its_own_accounting_has_them(self):
+        import rss_poll
+        clock, now, emitted = dict(boot_id='b', time_ns='t'), [1_000], []
+
+        def slept(seconds):
+            now[0] += round(seconds * 1e9) + 7
+        made = rss_poll.Sampler(9, 7, clock=lambda: now[0], sleep=slept)
+
+        def read(pid, _root):
+            now[0] += 250_000_000 if made.ticks == 4 else 1_000      # one read that takes two and a half slots
+            return dict(pid=pid, start_time=pid + 1, vm_rss_kib=60_000) if pid == 9 or made.ticks < 8 \
+                else dict(pid=pid, start_time=None, vm_rss_kib=None, gone='absent')
+        with mock.patch.object(rss_poll, 'read', read):
+            made.run(emitted.append, lambda: made.ticks == 10)
+        made.ended_by = 'stop'
+        facts = made.facts(clock)
+        self.assertGreater(facts['skipped_slots'], 0)
+        good = {'rss-ticks.jsonl': b''.join(json.dumps(r, sort_keys=True).encode() + b'\n' for r in emitted),
+                'rss-facts.json': (json.dumps(facts, sort_keys=True) + '\n').encode()}
+        self.assertEqual(self.round._sampled(good), (emitted, json.loads(json.dumps(facts))))
+        lines = good['rss-ticks.jsonl'].splitlines(keepends=True)
+
+        def ticks(*rows):
+            return {'rss-ticks.jsonl': b''.join(rows)}
+
+        def said(**change):
+            return {'rss-facts.json': (json.dumps(facts | change, sort_keys=True) + '\n').encode()}
+        again = json.loads(lines[3]) | dict(slot=json.loads(lines[2])['slot'])
+        for why, change in (
+                ('a tick removed', ticks(*lines[:3], *lines[4:])), ('the first one removed', ticks(*lines[1:])),
+                ('the last one removed', ticks(*lines[:-1])), ('a half line', ticks(*lines[:-1], lines[-1][:-9])),
+                ('no last line end', ticks(*lines[:-1], lines[-1][:-1])), ('no tick', ticks()),
+                ('a slot twice', ticks(*lines[:3], json.dumps(again).encode() + b'\n', *lines[4:])),
+                ('two ticks in the wrong order', ticks(*lines[:2], lines[3], lines[2], *lines[4:])),
+                ('no file of ticks', {'rss-ticks.jsonl': None}), ('no facts', {'rss-facts.json': None}),
+                ('another count', said(ticks=9)), ('another gap', said(largest_gap_ns=100_000_000)),
+                ('no skipped slot', said(skipped_slots=0)), ('another first tick', said(first_ns=1)),
+                ('another last tick', said(last_ns=1)), ('an error', said(error_count=1)), ('true for one', said(ticks=True)),
+                ('nobody gone', said(roles={r: dict(v, gone=dict(ticks=0, first_ns=None, last_ns=None))
+                                            for r, v in facts['roles'].items()})),
+                ('its starter ended', said(ended_by='starter ended')), ('not its own', {'rss-facts.json': b'[]\n'})):
+            with self.subTest(why):
+                self.assertIsNone(self.round._sampled(good | change))
+        self.assertIsNone(self.round._sampled({}))
+
     def test_s2c_rss_is_judged_on_the_drivers_clock_over_both_windows_or_not_at_all(self):
         boot = dict(zip(('boot_id', 'time_ns'), self.model.boot))
         host = dict(pid=9, start_time=11)
         seen = dict(idle=self.idle(), host=host)
-        facts = dict(clock=boot, errors=[], ended_by='stop')
         # Nine seconds of inputs are no active minute, and the clause says so.
-        got = self.round.rss_clause(self.model, seen, [], facts)
+        got = self.round.rss_clause(self.model, seen, ([], dict(clock=boot)))
         self.assertEqual((got['status'], got['reason'], got['phase']), ('FAIL', 'RSS_WINDOW', 'active'), got)
         self.assertEqual(len(got['windows']), 2)
         tui = dict(pid=self.model.tui[0], start_time=self.model.tui[1])
@@ -1417,8 +1554,8 @@ class T10S2CWindows(unittest.TestCase):
             return [dict(t_mono_ns=t, slot=k, source='proc_status_vmrss', host=dict(host, vm_rss_kib=80_000),
                          tui=dict(tui, vm_rss_kib=tui_kib)) for k, t in enumerate(range(first, last + 1, 100_000_000))]
         with mock.patch.object(self.round, 'rss_windows', lambda *_a: minute):
-            judged = lambda **kw: self.round.rss_clause(self.model, dict(seen, **kw.pop('seen', {})), kw.pop(  # noqa: E731
-                'ticks', ticks()), dict(facts, **kw))
+            judged = lambda **kw: self.round.rss_clause(self.model, dict(seen, **kw.pop('seen', {})),  # noqa: E731
+                                                        self.round._sampled(self.files(kw.pop('ticks', ticks()), kw.pop('clock', boot), **kw)))
             self.assertEqual(judged()['status'], 'PASS', judged())
             self.assertEqual(judged(ticks=ticks(80_000))['status'], 'FAIL', '156 MiB idle')
             for why, change, reason in (
@@ -1426,7 +1563,7 @@ class T10S2CWindows(unittest.TestCase):
                     ('an error', dict(errors=['x']), 'OBSERVATION_INVALID'), ('no facts', dict(errors=None),
                                                                             'OBSERVATION_INVALID'),
                     ('not stopped', dict(ended_by='starter ended'), 'OBSERVATION_INVALID'),
-                    ('no ticks', dict(ticks=None), 'OBSERVATION_INVALID'), ('no tick', dict(ticks=[]), 'RSS_COVERAGE'),
+                    ('no ticks', dict(ticks=None), 'OBSERVATION_INVALID'), ('no tick', dict(ticks=[]), 'OBSERVATION_INVALID'),
                     ('no host', dict(seen=dict(host=None)), 'OBSERVATION_INVALID'),
                     ('another host', dict(seen=dict(host=dict(host, start_time=12))), 'RSS_IDENTITY')):
                 with self.subTest(why):
@@ -1445,7 +1582,7 @@ class T10S2CWindows(unittest.TestCase):
         self.assertEqual(figures['180x40'], dict(
             inputs=1, timeouts=1, p95_ns=None, late_ns=dict(p50=0, p95=0, max=0, over_one_slot=0), span_ns=0,
             rate_hz=None))
-        clauses = self.round.judged(self.model, dict(driver_exit=0, idle=None), None, None, self.t10.NONCE)
+        clauses = self.round.judged(self.model, dict(driver_exit=0, idle=None), None, self.t10.NONCE)
         self.assertEqual(sorted(clauses), sorted(JUDGED))
         self.assertEqual(clauses['cache']['search'], search)
         self.assertEqual(clauses['input']['pace']['status'], 'PASS')
@@ -1459,7 +1596,7 @@ class T10S2CWindows(unittest.TestCase):
             with self.subTest(pace=pace['status'], code=code), \
                     mock.patch.object(self.path, 'input_verdict', lambda _m: dict(good, sizes={})), \
                     mock.patch.object(self.judges, 'pace_clause', lambda _f: dict(pace)):
-                got = self.round.judged(self.model, dict(driver_exit=code, idle=None), None, None, self.t10.NONCE)
+                got = self.round.judged(self.model, dict(driver_exit=code, idle=None), None, self.t10.NONCE)
                 self.assertEqual((got['input']['status'], got['input'].get('reason')), want)
                 self.assertTrue(code == 0 or all(c['status'] != 'PASS' for c in got.values()), got)
 

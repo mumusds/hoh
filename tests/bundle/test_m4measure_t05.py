@@ -1083,7 +1083,8 @@ class Release(unittest.TestCase):
         with patch.object(measure.private, 'Private', return_value=Mock(records={})), patch.object(measure.disk, 'on_disk'), \
                 patch.object(measure, 'real_state', return_value=dict(units={}, hosts=[])), \
                 patch.object(measure.setup, 'Chain', return_value=chain), \
-                patch.object(measure.t05_round, 'run', run_round):
+                patch.object(measure.t05_round, 'run', run_round), \
+                patch.object(measure.tui_round.Round, 'run'):     # no phase ran before this one: it would refuse, and say so
             if writer in ('omitted', 'no gate'):
                 kwargs = {} if writer == 'omitted' else dict(lock_context=dict(exec_id=collect.begin(ev)['exec_id']))
                 with patch.dict(os.environ, HOH_M4_FEASIBILITY='0'):
