@@ -4002,22 +4002,43 @@ const STOP_POLICY: Duration = Duration::from_secs(10);
 /// would never return.
 const KILL_TOLERANCE: Duration = Duration::from_millis(750);
 
+type DeathWatch = std::thread::JoinHandle<rustix::io::Result<Option<Instant>>>;
+
+fn poll_death(
+    bound: Duration,
+    mut poll: impl FnMut(Duration) -> rustix::io::Result<usize>,
+) -> rustix::io::Result<Option<Instant>> {
+    match poll(bound) {
+        Ok(n) if n > 0 => Ok(Some(Instant::now())),
+        _ => Ok(None),
+    }
+}
+
+#[test]
+fn death_watch_retries_only_interruptions_and_preserves_errors() {
+    use rustix::io::Errno;
+    let mut calls = [Err(Errno::INTR), Ok(1)].into_iter();
+    let ended = poll_death(WAIT, |_| calls.next().expect("unexpected extra poll"));
+    assert!(
+        matches!(ended, Ok(Some(_))),
+        "interrupted pidfd poll: {ended:?}"
+    );
+    assert_eq!(poll_death(WAIT, |_| Err(Errno::BADF)), Err(Errno::BADF));
+    assert_eq!(poll_death(WAIT, |_| Ok(0)), Ok(None));
+}
+
 /// A thread that waits (at most `bound`) for process `pid` (a child of this test) to end, on its pidfd: the instant it
 /// saw it end, `None` past `bound`.
-fn death_watch(pid: u32, bound: Duration) -> R<std::thread::JoinHandle<Option<Instant>>> {
+fn death_watch(pid: u32, bound: Duration) -> R<DeathWatch> {
     use rustix::event::{PollFd, PollFlags, Timespec};
     let raw = rustix::process::Pid::from_raw(i32::try_from(pid)?).ok_or("a pid")?;
     let fd = rustix::process::pidfd_open(raw, rustix::process::PidfdFlags::empty())?;
-    let wait = Timespec {
-        tv_sec: i64::try_from(bound.as_secs())?,
-        tv_nsec: 0,
-    };
     Ok(std::thread::spawn(move || {
         let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-        match rustix::event::poll(&mut fds, Some(&wait)) {
-            Ok(n) if n > 0 => Some(Instant::now()),
-            _ => None,
-        }
+        poll_death(bound, |remaining| {
+            let wait = Timespec::try_from(remaining).map_err(|_| rustix::io::Errno::OVERFLOW)?;
+            rustix::event::poll(&mut fds, Some(&wait))
+        })
     }))
 }
 
@@ -4026,7 +4047,7 @@ fn death_watch(pid: u32, bound: Duration) -> R<std::thread::JoinHandle<Option<In
 /// the send boundary, not the stop's entry; LOW21-R-504): one SIGTERM each, its first SIGKILL sent and its end both in
 /// [`STOP_POLICY`] .. [`STOP_POLICY`] + [`KILL_TOLERANCE`] after that SIGTERM.
 fn killed_on_time(
-    watches: Vec<(&str, u32, std::thread::JoinHandle<Option<Instant>>)>,
+    watches: Vec<(&str, u32, DeathWatch)>,
     sent: &[world::SentSignal],
 ) -> R<Vec<String>> {
     use rustix::process::Signal;
@@ -4040,7 +4061,7 @@ fn killed_on_time(
     };
     let mut missing = Vec::new();
     for (name, pid, watch) in watches {
-        let ended = watch.join().map_err(|_| "a death watch panicked")?;
+        let ended = watch.join().map_err(|_| "a death watch panicked")??;
         let terms: Vec<Instant> = sent
             .iter()
             .filter(|s| s.0 == pid && s.2 == Signal::TERM)
