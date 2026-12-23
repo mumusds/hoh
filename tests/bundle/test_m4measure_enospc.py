@@ -526,6 +526,128 @@ class Facility(unittest.TestCase):
         self.assertEqual(unknown.returncode, 64)
 
 
+class Infra(unittest.TestCase):
+    """scripts/dev/test-infra.sh in a copied tree. Every command that could change the machine is a stub on PATH that
+    logs its arguments; `sudo` runs nothing. No mount, no mkfs; the image is a sparse file in the test's directory."""
+    MIB = 2048
+    STUBS = {
+        'sudo': 'case "$2" in tee) cat >/dev/null;; test) exit 1;; esac',
+        'mkfs.ext4': '', 'npx': '',
+        'mountpoint': '[ -n "$STUB_MOUNTED" ]',
+        'findmnt': 'case "$*" in *OPTIONS*) echo "$STUB_MOUNTED";; *) echo "/dev/loop9 ext4 1.9G";; esac',
+        'losetup': 'case "$*" in *BACK-FILE*) echo "$STUB_BACKING";; esac',
+        'df': 'echo Avail; echo "$STUB_AVAIL"',
+        'apt-cache': 'case "$1" in policy) echo "Candidate: 1";; esac',
+        'dpkg-query': 'echo "install ok installed"',
+        'getent': 'echo "kvm:x:1:$USER"', 'loginctl': 'echo yes', 'cargo': 'echo cargo-deny 0.20.2',
+    }
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='t10s2d1-infra-')
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(os.path.realpath(tmp.name))
+        self.repo, self.log = self.dir / 'repo', self.dir / 'commands.log'
+        self.image, self.mount = self.dir / 'a clone.img', self.dir / 'a mount'
+        self.json = self.repo / '.hoh-dev/test-infra.json'
+        for rel, text in (('scripts/dev/test-infra.sh', (ROOT / 'scripts/dev/test-infra.sh').read_text()),
+                          ('scripts/dev/extract-test-sshd.sh', 'mkdir -p "$1/s/usr/sbin"; cd "$1/s"; printf x > '
+                                                               'usr/sbin/sshd; chmod +x usr/sbin/sshd; pwd\n'),
+                          ('scripts/product/m4measure', 'print("{}")\n'), ('.hoh-dev/env.sh', '')):
+            path = self.repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        (self.dir / 'bin').mkdir()
+        for name, body in self.STUBS.items():
+            stub = self.dir / 'bin' / name
+            stub.write_text(f'#!/bin/bash\nprintf "%s\\n" "{name} $*" >> "$STUB_LOG"\n{body}\n')
+            stub.chmod(0o755)
+
+    def run_infra(self, *args, mounted='', backing='', avail=1 << 40, **env):
+        self.log.write_text('')
+        drop = ('GIT_', 'HOH_')
+        base = {k: v for k, v in os.environ.items() if not k.startswith(drop)}
+        base.update({'PATH': f'{self.dir / "bin"}:{os.environ["PATH"]}', 'GIT_CEILING_DIRECTORIES': str(self.dir),
+                     'USER': 'dev', 'STUB_LOG': str(self.log), 'STUB_MOUNTED': mounted, 'STUB_BACKING': str(backing),
+                     'STUB_AVAIL': str(avail), 'HOH_TEST_SLOT': str(self.dir / 'slot.lock'),
+                     'HOH_ENOSPC_IMAGE': str(self.dir / 'e.img'), 'HOH_ENOSPC_MOUNT': str(self.dir / 'e'),
+                     'HOH_ENOSPC_CLONE_IMAGE': str(self.image), 'HOH_ENOSPC_CLONE_MOUNT': str(self.mount), **env})
+        got = subprocess.run(['bash', str(self.repo / 'scripts/dev/test-infra.sh'), *args], capture_output=True,
+                             text=True, env=base, timeout=60, cwd=self.dir)
+        got.commands = self.log.read_text().splitlines()
+        return got
+
+    def sparse(self, size):
+        with open(self.image, 'wb') as fh:
+            fh.truncate(size)
+
+    def test_s2d_the_clone_paths_are_absolute_and_its_own(self):
+        """S2D1-R-104, R-113."""
+        shared = str(self.dir / 'x/../e.img')
+        for env in ({'HOH_ENOSPC_CLONE_IMAGE': 'clone.img'}, {'HOH_ENOSPC_CLONE_MOUNT': 'clone'},
+                    {'HOH_ENOSPC_CLONE_IMAGE': shared}, {'HOH_ENOSPC_CLONE_MOUNT': str(self.dir / 'e')}):
+            for dry in (['--dry-run'], []):
+                with self.subTest(env=env, dry=dry):
+                    got = self.run_infra(*dry, '--m4-only', '--m4-clone', **env)
+                    self.assertEqual((got.returncode, len(got.stderr.splitlines())), (64, 1), got.stderr)
+                    self.assertFalse([c for c in got.commands if c.startswith('sudo')])
+
+    def test_s2d_a_facility_that_is_not_the_named_one_is_refused_before_any_change(self):
+        """S2D1-R-104: a wrong size, a mount of something else, or a project disk the image does not fit on."""
+        other = self.dir / 'other.img'
+        other.write_text('other')
+        good = '/dev/loop9 ext4 rw,nosuid,nodev,relatime'
+        full, small = self.MIB << 20, (self.MIB << 20) + (1 << 30) - 1
+        for what, size, case in (
+                ('a 5 byte image', 5, {}),
+                ('no room for a new image', None, {'avail': small}),
+                ('no room for what a sparse image does not hold yet', full, {'avail': small}),
+                ('mounted, no image', None, {'mounted': good}),
+                ('another backing file', full, {'mounted': good, 'backing': other}),
+                ('without nodev', full, {'mounted': '/dev/loop9 ext4 rw,nosuid', 'backing': self.image}),
+                ('without nosuid', full, {'mounted': '/dev/loop9 ext4 rw,nodev', 'backing': self.image}),
+                ('not ext4', full, {'mounted': good.replace('ext4', 'tmpfs'), 'backing': self.image})):
+            with self.subTest(what=what):
+                self.image.unlink(missing_ok=True)
+                if size is not None:
+                    self.sparse(size)
+                self.json.write_text('{"kept": 1}')
+                got = self.run_infra('--m4-only', '--m4-clone', **case)
+                self.assertEqual((got.returncode, len(got.stderr.splitlines())), (69, 1), got.stderr)
+                changes = [c for c in got.commands if c.split()[0] in ('sudo', 'mkfs.ext4') and c != 'sudo -n true']
+                self.assertEqual((changes, self.mount.exists(), self.json.read_text()), ([], False, '{"kept": 1}'))
+                self.assertEqual(self.image.exists(), size is not None)
+
+    def test_s2d_the_clone_is_made_and_recorded_with_a_quoted_cleanup(self):
+        """S2D1-R-113, and lost+found belongs to the user, who has to read that it is empty."""
+        import shlex
+        got = self.run_infra('--m4-only', '--m4-clone')
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertEqual(os.stat(self.image).st_size, self.MIB << 20)
+        self.assertIn(f'sudo -n mount -o loop,nosuid,nodev {self.image} {self.mount}', got.commands)
+        owner = next(c for c in got.commands if c.startswith('sudo -n chown') and str(self.mount) in c)
+        self.assertTrue(owner.endswith(f'{self.mount} {self.mount}/lost+found'), owner)
+        rec = json.loads(self.json.read_text())['m4']['enospc_clone']
+        self.assertEqual(shlex.split(rec['cleanup']),
+                         ['sudo', '-n', 'umount', str(self.mount), '&&', 'rm', '-f', str(self.image)])
+        self.assertEqual((rec['image'], rec['mount'], rec['size_mib']), (str(self.image), str(self.mount), self.MIB))
+        # Again, over what is there now: nothing is made or mounted a second time.
+        again = self.run_infra('--m4-only', '--m4-clone', mounted='/dev/loop9 ext4 rw,nosuid,nodev', backing=self.image)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertFalse([c for c in again.commands if c.startswith(('mkfs', 'sudo -n mount'))])
+
+    def test_s2d_a_run_without_the_flag_keeps_the_clone_s_entry(self):
+        """S2D1-R-114."""
+        entry = {'image': str(self.image), 'mount': str(self.mount), 'size_mib': self.MIB}
+        for args in (['--m4-only'], []):
+            with self.subTest(args=args):
+                self.json.write_text(json.dumps({'m4': {'enospc_clone': entry, 'enospc': {'image': 'old'}}}))
+                got = self.run_infra(*args)
+                self.assertEqual(got.returncode, 0, got.stderr)
+                m4 = json.loads(self.json.read_text())['m4']
+                self.assertEqual((m4.get('enospc_clone'), m4['enospc']['image']), (entry, str(self.dir / 'e.img')))
+                self.assertFalse(self.image.exists())
+
+
 class Rotation(unittest.TestCase):
     def test_s2d_seed_is_four_full_segments_and_a_short_live_log(self):
         with tempfile.TemporaryDirectory(prefix='t10s2d1-seed-') as d:
