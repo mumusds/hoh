@@ -9306,25 +9306,30 @@ fn stale_listings(scan: &Scan) -> Vec<String> {
 /// A canvas with nothing but listed items, the shape of the product's. `PLANT` stands in `tui`, `INSIDE` in the canvas.
 const DRAW_PLANT: &str = r#"pub mod tui {
     pub mod canvas {
-        use ratatui::{Frame, buffer::CellDiffOption, layout::Rect, style::Style, text::Line};
-        pub fn put(frame: &mut Frame, area: Rect, text: &Line<'_>) {
+        use ratatui::{Frame, buffer::{Buffer, CellDiffOption}, layout::Rect, style::Style, text::Line};
+        fn put(buf: &mut Buffer, area: Rect, text: &str) {
+            buf[(area.x, area.y)]
+                .set_symbol(text)
+                .set_style(Style::default())
+                .set_diff_option(CellDiffOption::Skip);
+        }
+        pub fn lines(frame: &mut Frame, area: Rect, text: &Line<'_>) {
             let area = area.intersection(frame.area());
-            let buf = frame.buffer_mut();
             for span in &text.spans {
-                buf[(area.x, area.y)]
-                    .set_symbol(&span.content)
-                    .set_style(Style::default())
-                    .set_diff_option(CellDiffOption::Skip);
+                put(frame.buffer_mut(), area, &span.content);
             }
         }
         INSIDE
     }
     pub fn paint(frame: &mut ratatui::Frame, area: ratatui::layout::Rect) {
-        canvas::put(frame, area, &ratatui::text::Line::from("ok"));
+        canvas::lines(frame, area, &ratatui::text::Line::from("ok"));
     }
     PLANT
 }
 "#;
+
+/// The profiles a plant is scanned in: the product's.
+const DRAW_PROFILES: &[&str] = &["dev", "release"];
 
 /// The scan of [`DRAW_PLANT`] with `plant` beside the canvas and `inside` in it, `core` a second member the client
 /// depends on, and `deps` more manifest lines of both.
@@ -9347,25 +9352,32 @@ fn draw_plant(plant: &str, inside: &str, core: &str, deps: &str) -> Result<Scan,
                 manifest("hoh-core", "").as_str(),
             ),
         ],
-        &scratch_options(&["dev"]),
+        &scratch_options(DRAW_PROFILES),
     )
 }
 
 const WIDTH_DEPENDENCY: &str = "unicode-width = \"0.2.3\"\n";
 
-/// The plant is refused, each of `items` by its name in the body `body` of `krate`, and nothing but the plant is.
+/// The plant is refused in every profile, each of `items` by its name in the body `body` of `krate`, and nothing but the
+/// plant is.
 fn assert_draw_plant(scan: Result<Scan, String>, krate: &str, body: &str, items: &[&str]) {
     let scan = scan.unwrap_or_else(|e| panic!("the plant did not scan: {e}"));
     let hits = draw_hits(&scan);
-    let at = format!("rule=DRAW profile=dev crate={krate} body={body} item=");
-    for item in items {
-        let want = format!("{at}{item}");
+    let at = |profile| format!("rule=DRAW profile={profile} crate={krate} body={body} item=");
+    for (profile, item) in DRAW_PROFILES
+        .iter()
+        .flat_map(|p| items.iter().map(move |item| (p, item)))
+    {
+        let want = format!("{}{item}", at(profile));
         assert!(
             hits.contains(&want),
             "plant accepted: {want}\nhits: {hits:#?}"
         );
     }
-    let other: Vec<&String> = hits.iter().filter(|h| !h.starts_with(&at)).collect();
+    let other: Vec<&String> = hits
+        .iter()
+        .filter(|h| !DRAW_PROFILES.iter().any(|p| h.starts_with(&at(p))))
+        .collect();
     assert!(other.is_empty(), "refused beside the plant: {other:#?}");
 }
 
@@ -9614,6 +9626,169 @@ fn t07s4b2b_bypass_inside_the_canvas() {
     );
 }
 
+/// T07B1-R-100: a widget draws text by a rule of its own, so it may only draw into a buffer that is not the frame's. The
+/// reviewer's call: the sampling function draws the block on the frame itself.
+#[test]
+fn t07s4b2b_bypass_a_widget_on_the_frame_in_panel() {
+    let inside = "pub fn panel(frame: &mut Frame, area: Rect) {
+            use ratatui::widgets::{Block, Widget};
+            let area = area.intersection(frame.area());
+            let block = Block::bordered();
+            block.render(area, frame.buffer_mut());
+        }";
+    assert_draw_plant(
+        draw_plant("", inside, "", ""),
+        "hoh-client",
+        "tui::canvas::panel",
+        &[
+            "ratatui::widgets::Widget::render",
+            "ratatui::widgets::Block::bordered",
+        ],
+    );
+}
+
+/// The same behind a helper of the canvas that hands out the frame's cells.
+#[test]
+fn t07s4b2b_bypass_a_widget_on_cells_from_a_helper_of_the_canvas() {
+    let inside = "fn cells<'a>(frame: &'a mut Frame) -> &'a mut Buffer {
+            frame.buffer_mut()
+        }
+        pub fn panel(frame: &mut Frame, area: Rect) {
+            use ratatui::widgets::{Block, Widget};
+            let area = area.intersection(frame.area());
+            Block::bordered().render(area, cells(frame));
+        }";
+    let scan = draw_plant("", inside, "", "").unwrap();
+    let hits = draw_hits(&scan);
+    for (body, item) in [
+        ("cells", "ratatui::Frame::buffer_mut"),
+        ("panel", "ratatui::widgets::Widget::render"),
+    ] {
+        for profile in DRAW_PROFILES {
+            let want = format!(
+                "rule=DRAW profile={profile} crate=hoh-client body=tui::canvas::{body} item={item}"
+            );
+            assert!(
+                hits.contains(&want),
+                "plant accepted: {want}\nhits: {hits:#?}"
+            );
+        }
+    }
+}
+
+/// The function the list lets sample a widget, `border`, is given the frame's cells: as a parameter, inside a struct, or
+/// as whatever a generic parameter stands for. Its items are all listed; what it takes is not.
+#[test]
+fn t07s4b2b_bypass_the_sampler_is_given_the_frames_cells() {
+    for (takes, sampler, call) in [
+        (
+            "ratatui::buffer::Buffer",
+            "fn border(area: Rect, buf: &mut Buffer) { Block::bordered().render(area, buf); }",
+            "border(area, frame.buffer_mut())",
+        ),
+        (
+            "ratatui::Frame",
+            "fn border(area: Rect, frame: &mut Frame) { Block::bordered().render(area, frame.buffer_mut()); }",
+            "border(area, frame)",
+        ),
+        (
+            "tui::canvas::Cells",
+            "pub struct Cells<'a>(&'a mut Buffer);
+        fn border(area: Rect, on: Cells<'_>) { Block::bordered().render(area, on.0); }",
+            "border(area, Cells(frame.buffer_mut()))",
+        ),
+        (
+            "T",
+            "fn border<T: std::borrow::BorrowMut<Buffer>>(area: Rect, mut on: T) { Block::bordered().render(area, on.borrow_mut()); }",
+            "border(area, frame.buffer_mut())",
+        ),
+    ] {
+        let inside = format!(
+            "use ratatui::widgets::{{Block, Widget}};
+        {sampler}
+        pub fn panel(frame: &mut Frame, area: Rect) {{
+            let area = area.intersection(frame.area());
+            {call};
+        }}"
+        );
+        let scan = draw_plant("", &inside, "", "").unwrap();
+        let hits = draw_hits(&scan);
+        for profile in DRAW_PROFILES {
+            let want = format!(
+                "rule=DRAW profile={profile} crate=hoh-client body=tui::canvas::border item={takes} \
+                 taken by a function that draws a widget"
+            );
+            assert!(
+                hits.contains(&want),
+                "plant accepted: {want}\nhits: {hits:#?}"
+            );
+        }
+    }
+}
+
+/// Cells are named by the functions that need them, so neither a new canvas function nor one that only hands the buffer
+/// on can move or replace them without a call the list has.
+#[test]
+fn t07s4b2b_bypass_cells_moved_without_a_listed_call() {
+    for (body, inside) in [
+        (
+            "shift",
+            "pub fn shift(buf: &mut Buffer) { buf.content.rotate_right(1); }",
+        ),
+        (
+            "clear",
+            "pub fn clear(frame: &mut Frame, area: Rect) {
+            let _ = area.intersection(frame.area());
+            frame.buffer_mut().content.swap(0, 1);
+        }",
+        ),
+    ] {
+        assert_draw_plant(
+            draw_plant("", inside, "", ""),
+            "hoh-client",
+            &format!("tui::canvas::{body}"),
+            &["ratatui::buffer::Cell"],
+        );
+    }
+}
+
+/// The cursor's place is text measured somewhere, so a function that sets it is looked at first, like one that draws.
+#[test]
+fn t07s4b2b_bypass_the_cursor_placed_by_a_new_function() {
+    let plant = "pub fn bypass(frame: &mut ratatui::Frame, text: &str) {
+        frame.set_cursor_position((text.chars().count() as u16, 0));
+    }";
+    assert_draw_plant(
+        draw_plant(plant, "", "", ""),
+        "hoh-client",
+        "tui::bypass",
+        &["ratatui::Frame::set_cursor_position"],
+    );
+}
+
+/// A row whose reason is "debug builds only" holds for no body of a release build.
+#[test]
+fn t07s4b2b_a_debug_only_body_in_release_is_refused() {
+    for (body, item) in [
+        ("tui::write_debug_frame", "ratatui::backend::TestBackend"),
+        ("tui::canvas::buffer_rows", "ratatui::buffer::Cell::symbol"),
+    ] {
+        let mut scan = Scan::default();
+        for profile in DRAW_PROFILES {
+            let mut read = mir_body("hoh-client", body, &[]);
+            read.draws.insert(item.into());
+            read.draws.insert("ratatui::layout::Rect".into());
+            scan.mir_bodies.insert((*profile).into(), vec![read]);
+        }
+        assert_eq!(
+            draw_hits(&scan),
+            [format!(
+                "rule=DRAW profile=release crate=hoh-client body={body} item={item}"
+            )]
+        );
+    }
+}
+
 /// A name MIR would print differently is refused before it is read: a renamed dependency, an `extern crate` alias, a
 /// re-export by another member; and so is a dependency that measures or draws in code this scan does not read.
 #[test]
@@ -9739,7 +9914,7 @@ fn t07s4b2b_a_canvas_function_that_does_not_cut_to_the_frame_is_named() {
         )
     };
     assert!(problems.contains(&uncut("clear")), "{problems:#?}");
-    assert!(!problems.contains(&uncut("put")), "{problems:#?}");
+    assert!(!problems.contains(&uncut("lines")), "{problems:#?}");
 }
 
 /// CR-048 decision 2, proof 1.

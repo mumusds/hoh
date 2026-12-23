@@ -807,7 +807,17 @@ if [[ -n "${HOH_FAKE_BUILD_ERROR:-}" ]]; then
   printf '   Compiling hoh-app v0.0.0\nerror[E0425]: cannot find value `qa018` in this scope\n' >&2
   printf 'error: could not compile `hoh-app` (test "a") due to 1 previous error\n' >&2; exit 101
 fi
-# tui-pty.sh's second cargo is the four-path matrix. Same stream split as the first stand-in.
+# tui-pty.sh's first cargo is the draw-path guard (M4-T07 S4b-2 2b-1 fix 1, Amendment 4).
+if [[ " $* " == *" --test ui_glyph_inventory "* ]]; then
+  names=(t07s4b2b_bypass_cell_width t07s4b2b_every_draw_path_goes_through_the_canvas)
+  case "${HOH_FAKE_GUARD:-}" in no-product-test) unset 'names[1]';; no-tests) names=();; esac
+  printf '\nrunning %d tests\n' "${#names[@]}"
+  for name in "${names[@]}"; do printf 'test %s ... ' "$name"; printf 'ok'; printf '\n'; done
+  printf '\ntest result: ok. %d passed; 0 failed; 0 ignored; 0 measured; 78 filtered out; finished in 0.01s\n\n' "${#names[@]}"
+  if [[ "${HOH_FAKE_GUARD:-}" == exit-code ]]; then exit 101; fi
+  exit 0
+fi
+# tui-pty.sh's last cargo is the four-path matrix. Same stream split as the first stand-in.
 if [[ " $* " == *" --test tui_matrix "* ]]; then
   printf '     Running tests/tui_matrix.rs (target/debug/deps/tui_matrix-0)\n' >&2
   printf '\nrunning 8 tests\n'
@@ -865,7 +875,7 @@ class TestLogStreams(unittest.TestCase):
     """M3QA-018 / DC-QA018: a check that parses libtest's result lines parses its stdout only; diagnostics of processes the
     tests start, on the inherited stderr, cannot break a result line. A failed build still fails the check, visibly."""
     SCRIPTS=('cargo-tests.sh','recovery.sh','tui-pty.sh')
-    def run_script(self,script,*args,env_extra=None,evidence_file=None):
+    def run_script(self,script,*args,env_extra=None,evidence_file=None,edit=None):
         with tempfile.TemporaryDirectory(prefix='hoh-qa018-') as d:
             d=Path(d);product=d/'repo/scripts/product';product.mkdir(parents=True)
             for name in (script,'test_results.py'):shutil.copy(ROOT/'scripts/product'/name,product/name)
@@ -879,6 +889,9 @@ class TestLogStreams(unittest.TestCase):
                 (man/f'{plat}.json').write_text(json.dumps({'platform':plat,'paths':{
                     name:{'delivery':[row],'last_column':committed['paths'][name]['last_column']}
                     for name in ('direct','ssh','tmux','ssh-tmux')}}))
+            if edit:
+                copy=product/script;before=copy.read_text();copy.write_text(edit(before))
+                self.assertNotEqual(copy.read_text(),before,'the edit changed nothing')
             calls=install_m4_stand_in(product)
             bin_=d/'bin';bin_.mkdir();cargo=bin_/'cargo';cargo.write_text(INTERLEAVING_CARGO);cargo.chmod(0o755)
             # recovery.sh's second run: a stand-in systemd-run that runs the command after `--` as it is.
@@ -927,6 +940,30 @@ class TestLogStreams(unittest.TestCase):
                                   ('ssh-tmux',False),('ssh-tmux',True)])
                 self.assertEqual([(x['path'],x['width_columns']) for x in records if 'width_columns' in x],
                                  [(p,c) for p in ('direct','ssh','tmux','ssh-tmux') for c in (80,120,180)])
+    GUARD='test t07s4b2b_every_draw_path_goes_through_the_canvas ... ok\n'
+    def test_t07s4b2b_the_draw_path_guard_runs_first_in_tui_pty(self):
+        """CR-048 decisions 2 and 3: proof 1 is in the same check as proof 2, before anything else, over the stand-in cargo."""
+        r,results=self.run_script('tui-pty.sh')
+        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+        self.assertIn(self.GUARD,r.stdout)
+        self.assertLess(r.stdout.index(self.GUARD),r.stdout.index('test test_001_01_first ... ok'))
+        self.assertIn('the draw-path guard: 2 tests passed',r.stderr)
+        self.assertEqual(len(results),10)
+    def test_t07s4b2b_tui_pty_fails_without_a_part_of_the_guard(self):
+        """One part dropped at a time: the step itself, its exit code, every test, the test that reads the product. The
+        check fails for that part and starts no PTY test."""
+        line='cargo test -p hoh-client --locked --test ui_glyph_inventory -- t07s4b2b_ | tee "$log" || rc=$?\n'
+        for part,code,said,env_extra,edit in (
+                ('the step',3,'the draw-path guard ran 0 tests',{},lambda text:text.replace(line,'')),
+                ('exit code',101,'',{'HOH_FAKE_GUARD':'exit-code'},None),
+                ('every test',3,'the draw-path guard ran 0 tests',{'HOH_FAKE_GUARD':'no-tests'},None),
+                ('the product test',3,'every_draw_path_goes_through_the_canvas did not pass',{'HOH_FAKE_GUARD':'no-product-test'},None)):
+            with self.subTest(dropped=part):
+                r,results=self.run_script('tui-pty.sh',env_extra=env_extra,edit=edit)
+                self.assertEqual(r.returncode,code,r.stdout+r.stderr)
+                self.assertIn(said,r.stderr)
+                self.assertNotIn('test_001_01_first',r.stdout)
+                self.assertEqual(results,[])
     def test_qa018_a_build_error_fails_the_check_and_stays_visible(self):
         for script in self.SCRIPTS:
             with self.subTest(script=script):
