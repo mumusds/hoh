@@ -4008,9 +4008,14 @@ fn poll_death(
     bound: Duration,
     mut poll: impl FnMut(Duration) -> rustix::io::Result<usize>,
 ) -> rustix::io::Result<Option<Instant>> {
-    match poll(bound) {
-        Ok(n) if n > 0 => Ok(Some(Instant::now())),
-        _ => Ok(None),
+    let deadline = Instant::now() + bound;
+    loop {
+        match poll(deadline.saturating_duration_since(Instant::now())) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(Instant::now())),
+            Err(rustix::io::Errno::INTR) if Instant::now() < deadline => continue,
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -4025,10 +4030,17 @@ fn death_watch_retries_only_interruptions_and_preserves_errors() {
     );
     assert_eq!(poll_death(WAIT, |_| Err(Errno::BADF)), Err(Errno::BADF));
     assert_eq!(poll_death(WAIT, |_| Ok(0)), Ok(None));
+    let mut expired = [Err(Errno::INTR)].into_iter();
+    assert_eq!(
+        poll_death(Duration::ZERO, |_| expired
+            .next()
+            .expect("retried past deadline")),
+        Err(Errno::INTR)
+    );
 }
 
 /// A thread that waits (at most `bound`) for process `pid` (a child of this test) to end, on its pidfd: the instant it
-/// saw it end, `None` past `bound`.
+/// saw it end, `None` on a poll timeout. An interrupted poll only gets the time left. Keep any other error.
 fn death_watch(pid: u32, bound: Duration) -> R<DeathWatch> {
     use rustix::event::{PollFd, PollFlags, Timespec};
     let raw = rustix::process::Pid::from_raw(i32::try_from(pid)?).ok_or("a pid")?;
@@ -4037,7 +4049,11 @@ fn death_watch(pid: u32, bound: Duration) -> R<DeathWatch> {
         let mut fds = [PollFd::new(&fd, PollFlags::IN)];
         poll_death(bound, |remaining| {
             let wait = Timespec::try_from(remaining).map_err(|_| rustix::io::Errno::OVERFLOW)?;
-            rustix::event::poll(&mut fds, Some(&wait))
+            let n = rustix::event::poll(&mut fds, Some(&wait))?;
+            if n != 0 && !fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP) {
+                return Err(rustix::io::Errno::IO);
+            }
+            Ok(n)
         })
     }))
 }
@@ -4061,7 +4077,7 @@ fn killed_on_time(
     };
     let mut missing = Vec::new();
     for (name, pid, watch) in watches {
-        let ended = watch.join().map_err(|_| "a death watch panicked")??;
+        let ended = watch.join().map_err(|_| "a death watch panicked")?;
         let terms: Vec<Instant> = sent
             .iter()
             .filter(|s| s.0 == pid && s.2 == Signal::TERM)
@@ -4080,8 +4096,9 @@ fn killed_on_time(
             None => missing.push(format!("{name}: no SIGKILL sent")),
         }
         match ended {
-            Some(at) => within(name, "it ended", at.saturating_duration_since(term)),
-            None => missing.push(format!("{name} never ended")),
+            Ok(Some(at)) => within(name, "it ended", at.saturating_duration_since(term)),
+            Ok(None) => missing.push(format!("{name} (pid {pid}): pidfd poll timed out")),
+            Err(error) => missing.push(format!("{name} (pid {pid}): pidfd poll failed: {error}")),
         }
     }
     wrong.extend(missing);
