@@ -6,6 +6,7 @@ import shutil
 import time
 import uuid
 
+import lifecycle
 import owned
 import private
 import setup
@@ -13,6 +14,7 @@ import t10_chain
 import tui_judge
 import tui_round
 import tui_rules
+import tui_setup
 from deadline import Deadline
 
 
@@ -70,6 +72,9 @@ def component(root, hoh, exe, inputs, size, idle_s):
         began = time.monotonic()
         project, run = t10_chain.seeded(p, hoh, exe, root)
         out['seed_s'] = round(time.monotonic() - began, 1)
+        cgroup = p.records['slice']['ControlGroup']
+        measured = cgroup, lifecycle.cgroup_id(cgroup)
+        out['slice'] = [tui_setup.slice_state(*measured)]
         seen, files = {}, []
         with owned.Owned('t10') as ledger:
             chain = t10_chain.SmallChain(p, hoh, exe, root / 'no-helper', ledger=ledger, project=project, fixture_run=run,
@@ -91,7 +96,10 @@ def component(root, hoh, exe, inputs, size, idle_s):
                 out.update(exit=seen.get('driver_exit'), bursts=seen.get('bursts'), idle=seen.get('idle'),
                            facts=chain.facts, load_runs=chain.load_runs())
                 chain.end = Deadline.after(90)
+        Deadline.after(30).wait(lambda: tui_setup.slice_state(*measured) != 'populated')
+        out['slice'].append(tui_setup.slice_state(*measured))
         out['resources'] = [dict(kind=r['kind'], ended=r['ended']) for r in ledger.rows()]
+        out.update(cancel=[r.get('stop') for r in ledger.rows() if r['kind'] == 'run'], socket=seen['socket'])
         out['states'] = chain.run_state
         record = os.environ.get('HOH_M4T10_RECORD')
         if record:

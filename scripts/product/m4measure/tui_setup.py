@@ -21,9 +21,9 @@ from urllib.parse import quote
 import candidate_readback
 import lifecycle
 import private
+import proc
 import setup
 from deadline import Deadline
-from proc import write_json
 
 HERE = Path(__file__).resolve().parent / 'fixtures'
 CODEX = setup.REPO / 'tests/fixtures/protocol/codex/0.174.0'
@@ -43,6 +43,37 @@ def check(step, cond, detail: str):
         error = setup.StepFailed(step, detail)
         error.public_detail = detail
         raise error
+
+
+def slice_state(cgroup, ident):
+    """What lives in the measure phase's one slice, the cgroup of this (device, inode): 'empty' (a removed one had no process
+    left), 'populated' or 'unknown'. Every unit of the phase is below it: its hosts, agents, clients, launchers and scopes."""
+    try:
+        state = 'unknown' if ident is None else lifecycle.cgroup_state(cgroup, ident)
+    except OSError:
+        return 'unknown'
+    return {'removed': 'empty', 'replaced': 'unknown'}.get(state, state)
+
+
+def gone(process) -> bool:
+    """Whether the kernel says that this process is no more; another error of /proc is no answer, and raised."""
+    try:
+        return proc.start_time(process['pid']) != str(process['start_time'])
+    except OSError as exc:
+        if lifecycle.proc_gone(exc):
+            return True
+        raise
+
+
+def socket_names(project):
+    """What the two names of the host's socket hold: [device, inode], null for none, else the error's name."""
+    def held(name):
+        try:
+            st = (project / '.hoh' / name).lstat()
+        except OSError as exc:
+            return None if isinstance(exc, FileNotFoundError) else type(exc).__name__
+        return [st.st_dev, st.st_ino]
+    return {name: held(name) for name in ('host.sock', 'm4px.sock')}
 
 
 class CloneChain(setup.Chain):
@@ -68,6 +99,9 @@ class CloneChain(setup.Chain):
         self.host_duty = self.ledger.register('host', private.host_unit(self.project), stop=stop, ended=self.host_ended,
                                               stop_s=setup.HOST_STOP_S)
 
+    def host_ended(self):
+        return super().host_ended() and (self.host is None or gone(self.host))
+
     def own_run(self):
         """Run L, cancelled before its host stops (a later duty is stopped first)."""
         self.run_duty = self.ledger.register('run', 'Run L', stop=self.end_runs, ended=self.runs_ended)
@@ -78,12 +112,11 @@ class CloneChain(setup.Chain):
         return {'ok': not errors, 'errors': len(errors), 'states': self.run_state}
 
     def runs_ended(self):
-        """Every Run this round started reads terminal: over the API while its host lives; after the host's own proven end,
-        as the host last said (nothing can move a Run then). Without a Run's id, its host's end is what ends it."""
-        alive = self.host is not None and not self.host_ended()
+        """Whether every Run this round started reads terminal: over the API while its host lives, else as the host last said.
+        Unknown (null) when a start was asked for and no Run's id came back."""
         if not self.runs:
-            return not alive
-        if alive:
+            return None
+        if self.host is not None and not self.host_ended():
             self.run_state = {run: self.snapshot(run)['state'] for run in self.runs}
         return all((self.run_state or {}).get(run) in ('CANCELLED', 'COMPLETED', 'FAILED') for run in self.runs)
 
@@ -308,11 +341,11 @@ class CloneChain(setup.Chain):
         return self.appended
 
     def ask_burst(self, n, load):
-        write_json(self.agent / f't10-burst-{n}', load)
+        proc.write_json(self.agent / f't10-burst-{n}', load)
 
     def end_load(self):
         """The appender told to finish; its Attempt's end, or null when none was seen within the bound."""
-        write_json(self.agent / 't10-append-end', {})
+        proc.write_json(self.agent / 't10-append-end', {})
         got = Deadline.after(END_S).earliest(self.end).wait(lambda: self.settled(self.appender), STEP_S)
         return dict(attempt_id=self.appender, state='SETTLED' if got.ok else None,
                     ended_mono_ns=time.monotonic_ns() if got.ok else None)
