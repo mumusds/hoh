@@ -235,10 +235,10 @@ class CorpusGateTests(unittest.TestCase):
         doc = copy.deepcopy(COMMITTED)
         for entry in doc["paths"].values():
             entry["not_applicable"] = entry["mouse_on_not_applicable"] = []
-        plain = [dict(r, not_applicable=[]) for r in records()] + width_records() + report_records()
+        plain = [dict(r, not_applicable=[]) for r in records()] + width_records() + report_records() + clause_records()
         with tempfile.TemporaryDirectory(prefix="t07b2-gate-") as at:
             files = {name: Path(at) / name for name in ("log", "manifest", "record")}
-            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS, *REPORT_TESTS), encoding="utf-8")
+            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS, *REPORT_TESTS, *clause_names()), encoding="utf-8")
             files["manifest"].write_text(json.dumps(doc), encoding="utf-8")
             argv = [word for name, path in files.items() for word in (f"--{name}", str(path))]
             for recs, code in ((plain, 1), (plain + corpus_records(), 0)):
@@ -333,10 +333,10 @@ class PaneReportGateTests(unittest.TestCase):
         doc = copy.deepcopy(COMMITTED)
         for entry in doc["paths"].values():
             entry["not_applicable"] = entry["mouse_on_not_applicable"] = []
-        plain = [dict(r, not_applicable=[]) for r in records()] + width_records() + corpus_records()
+        plain = [dict(r, not_applicable=[]) for r in records()] + width_records() + corpus_records() + clause_records()
         with tempfile.TemporaryDirectory(prefix="t07b2-gate-") as at:
             files = {name: Path(at) / name for name in ("log", "manifest", "record")}
-            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS, *REPORT_TESTS), encoding="utf-8")
+            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS, *REPORT_TESTS, *clause_names()), encoding="utf-8")
             files["manifest"].write_text(json.dumps(doc), encoding="utf-8")
             argv = [word for name, path in files.items() for word in (f"--{name}", str(path))]
             for recs, code in ((plain, 1), (plain + report_records(), 0)):
@@ -344,6 +344,23 @@ class PaneReportGateTests(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()) as said:
                     self.assertEqual(GATE.main(argv), code, said.getvalue())
                 self.assertEqual(said.getvalue().count("0 records of tmux's reports"), 6 * code)
+
+
+def clause_names() -> list[str]:
+    return [
+        GATE.clause_test_name(clause, suffix)
+        for clause in GATE.CLAUSES
+        for _path_id, suffix in GATE.CLAUSE_PATHS
+    ]
+
+
+def clause_records() -> list[dict]:
+    """One record per clause and path, as keyboard/clauses.rs appends them."""
+    return [
+        {"path": path_id, "clause": clause, "cases": [clause]}
+        for clause in GATE.CLAUSES
+        for path_id, _suffix in GATE.CLAUSE_PATHS
+    ]
 
 
 class LastColumnGateTests(unittest.TestCase):
@@ -400,14 +417,57 @@ class LastColumnGateTests(unittest.TestCase):
         plain = [dict(r, not_applicable=[]) for r in records()] + report_records()
         with tempfile.TemporaryDirectory(prefix="t07b1-gate-") as at:
             files = {name: Path(at) / name for name in ("log", "manifest", "record")}
-            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS, *REPORT_TESTS), encoding="utf-8")
+            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS, *REPORT_TESTS, *clause_names()), encoding="utf-8")
             files["manifest"].write_text(json.dumps(doc), encoding="utf-8")
+            rest = corpus_records() + clause_records()
             argv = [word for name, path in files.items() for word in (f"--{name}", str(path))]
-            for recs, code in ((plain + corpus_records(), 1), (plain + width_records() + corpus_records(), 0)):
+            for recs, code in ((plain + rest, 1), (plain + width_records() + rest, 0)):
                 files["record"].write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
                 with contextlib.redirect_stderr(io.StringIO()) as said:
                     self.assertEqual(GATE.main(argv), code, said.getvalue())
                 self.assertEqual(said.getvalue().count("no last-column record"), 12 * code)
+
+
+class ClauseGateTests(unittest.TestCase):
+    """M4-T07 S4b-2 2b-2 S3: every AC-015-01 clause runs on every path, or the gate fails."""
+
+    def test_t07s4b2s3_a_complete_run_passes(self) -> None:
+        self.assertEqual(GATE.missing_clauses(log_for(*clause_names()), COMMITTED, clause_records()), [])
+        self.assertEqual(len(clause_records()), len(GATE.CLAUSES) * len(GATE.CLAUSE_PATHS))
+
+    def test_t07s4b2s3_dropping_each_clause_and_path_fails(self) -> None:
+        names = clause_names()
+        recs = clause_records()
+        for name in names:
+            log = log_for(*[kept for kept in names if kept != name])
+            problems = GATE.missing_clauses(log, COMMITTED, recs)
+            self.assertTrue(any(name in problem for problem in problems), (name, problems))
+        for gone in recs:
+            kept = [record for record in recs if record != gone]
+            problems = GATE.missing_clauses(log_for(*names), COMMITTED, kept)
+            self.assertTrue(
+                any(
+                    gone["path"] in problem and gone["clause"] in problem and "no clause record" in problem
+                    for problem in problems
+                ),
+                (gone, problems),
+            )
+
+    def test_t07s4b2s3_a_skipped_clause_fails(self) -> None:
+        name = clause_names()[0]
+        log = log_for(*clause_names()).replace(f"test {name} ... ok", f"test {name} ... ignored")
+        problems = GATE.missing_clauses(log, COMMITTED, clause_records())
+        self.assertTrue(any("skipped" in problem for problem in problems), problems)
+        skipped = clause_records()
+        skipped[0] = dict(skipped[0], skipped=True)
+        problems = GATE.missing_clauses(log_for(*clause_names()), COMMITTED, skipped)
+        self.assertTrue(any("skipped record" in problem for problem in problems), problems)
+
+    def test_t07s4b2s3_a_duplicate_clause_record_fails(self) -> None:
+        recs = clause_records()
+        recs.append(dict(recs[0]))
+        problems = GATE.missing_clauses(log_for(*clause_names()), COMMITTED, recs)
+        self.assertTrue(any("duplicate clause record" in problem for problem in problems), problems)
 
 
 if __name__ == "__main__":

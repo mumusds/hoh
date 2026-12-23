@@ -820,13 +820,21 @@ fi
 # tui-pty.sh's last cargo is the four-path matrix. Same stream split as the first stand-in.
 if [[ " $* " == *" --test tui_matrix "* ]]; then
   printf '     Running tests/tui_matrix.rs (target/debug/deps/tui_matrix-0)\n' >&2
-  printf '\nrunning 14 tests\n'
+  printf '\nrunning 42 tests\n'
   printf 'hoh host: origin lookup returned none: tcp_match missing' >&2
   # The corpus and tmux's own reports (2b-2) and the last column (2b-1) of M4-T07 S4b-2 on each path, before the keyboard set as libtest sorts them.
   printf 'test test_015_01_corpus_direct ... '; printf 'ok'; printf '\n'
   printf 'test test_015_01_corpus_ssh ... '; printf 'ok'; printf '\n'
   printf 'test test_015_01_corpus_ssh_tmux ... '; printf 'ok'; printf '\n'
   printf 'test test_015_01_corpus_tmux ... '; printf 'ok'; printf '\n'
+  # S3 clauses (M4-T07 S4b-2 2b-2 S3).
+  clauses=(docs03 paste_two_crlf backspace_wide submit_bytes move_resize panic_exit stty_while_alive)
+  paths=(direct ssh tmux ssh_tmux)
+  for clause in "${clauses[@]}"; do
+    for path_id in "${paths[@]}"; do
+      printf 'test test_015_01_%s_%s ... ' "$clause" "$path_id"; printf 'ok'; printf '\n'
+    done
+  done
   printf 'test test_015_01_direct ... '; printf 'ok'; printf '\n'
   printf 'test test_015_01_reports_ssh_tmux ... '; printf 'ok'; printf '\n'
   printf 'test test_015_01_reports_tmux ... '; printf 'ok'; printf '\n'
@@ -859,15 +867,20 @@ with open(sys.argv[1], "a") as out:
                 out.write(json.dumps({"path": path, "pane_reports": {"columns": columns, "cases": fits}}) + "\n")
         whole = {name: 158821 for name in ("items", "drawn", "judged", "unique")}
         out.write(json.dumps({"path": path, "corpus": {**whole, "findings": 0, "seconds": 30.0}}) + "\n")
+    clauses = ["docs03", "paste_two_crlf", "backspace_wide", "submit_bytes", "move_resize",
+               "panic_exit", "stty_while_alive"]
+    for path in ("direct", "ssh", "tmux", "ssh-tmux"):
+        for clause in clauses:
+            out.write(json.dumps({"path": path, "clause": clause, "cases": [clause]}) + "\n")
 PY
   printf '\n' >&2
   printf 'hoh host: verification reconciled host_epoch=3' >&2; printf '\n' >&2
   if [[ -n "${HOH_FAKE_MATRIX_FAIL:-}" ]]; then
     # A failed matrix: the variants that finished have still appended their records.
-    printf '\ntest result: FAILED. 13 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
+    printf '\ntest result: FAILED. 41 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
     exit 101
   fi
-  printf '\ntest result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
+  printf '\ntest result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
   exit 0
 fi
 printf '     Running tests/a.rs (target/debug/deps/a-0)\n' >&2
@@ -897,7 +910,7 @@ class TestLogStreams(unittest.TestCase):
                 row={'sent':'0d','received':'0d'}
                 committed=json.loads((ROOT/'tests/fixtures/tui-matrix/ubuntu-26.04-x86_64.json').read_text())
                 (man/f'{plat}.json').write_text(json.dumps({'platform':plat,'paths':{
-                    name:{'delivery':[row],**{part:committed['paths'][name][part] for part in ('last_column','corpus','pane_reports') if part in committed['paths'][name]}}
+                    name:{'delivery':[row],**{part:committed['paths'][name][part] for part in ('last_column','corpus','pane_reports','clauses') if part in committed['paths'][name]}}
                     for name in ('direct','ssh','tmux','ssh-tmux')}}))
             if edit:
                 copy=product/script;before=copy.read_text();copy.write_text(edit(before))
@@ -925,9 +938,9 @@ class TestLogStreams(unittest.TestCase):
                 if script=='recovery.sh':
                     expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]*2
                 elif script=='tui-pty.sh':
-                    # The matrix cargo appends two TEST-015-01 rows (corpus, last column) and one TEST-015-02 row per
-                    # path, and one TEST-015-01 row (tmux's reports) per tmux path. The stderr split is unchanged.
-                    expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]+[('TEST-015-01','PASS')]*10+[('TEST-015-02','PASS')]*4
+                    # The matrix cargo appends two TEST-015-01 rows (corpus, last column), one row per S3 clause (28) and one
+                    # TEST-015-02 row per path, and one TEST-015-01 row (tmux's reports) per tmux path. The stderr split is unchanged.
+                    expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]+[('TEST-015-01','PASS')]*38+[('TEST-015-02','PASS')]*4
                 else:
                     expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]
                 self.assertEqual(results,expect)
@@ -959,7 +972,7 @@ class TestLogStreams(unittest.TestCase):
         self.assertIn(self.GUARD,r.stdout)
         self.assertLess(r.stdout.index(self.GUARD),r.stdout.index('test test_001_01_first ... ok'))
         self.assertIn('the draw-path guard: 2 tests passed',r.stderr)
-        self.assertEqual(len(results),16)
+        self.assertEqual(len(results),44)
     def test_t07s4b2b_tui_pty_fails_without_a_part_of_the_guard(self):
         """One part dropped at a time: the step itself, its exit code, every test, the test that reads the product. The
         check fails for that part and starts no PTY test."""

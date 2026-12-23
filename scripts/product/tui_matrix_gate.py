@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail unless every AC-015-02, last-column and corpus path test passed and finished against the platform manifest.
+"""Fail unless every AC-015-02, last-column, corpus and clause path test passed and finished against the platform manifest.
 
 The four path ids are the manifest's. The libtest name for `ssh-tmux` is
 `test_015_02_ssh_tmux`. Each path test appends one record per finished variant
@@ -16,9 +16,13 @@ lists them again, and both must agree with what was recorded. The corpus tests
 path: every item of the terminal-width corpus drawn and judged, once, and none
 found wrong. The report tests (`test_015_01_reports_<path>`, its Amendment 5), on
 the tmux paths, append one record per terminal width: tmux's own report behind
-the cluster of every last-column case. The log's one summary has every test of the
-matrix passed, none ignored and none filtered out. A missing path, test, variant, width or case, a smaller count or an
-item judged twice is a non-zero exit. This is a diagnostic for the tui-pty check, not an acceptance seal.
+the cluster of every last-column case. The S3 clauses (`test_015_01_<clause>_<path>`,
+keyboard/clauses.rs) append one record per clause: path, clause, and that clause as its
+only case, with no width and no tmux mouse; the manifest names the same clauses on every
+path. The log's one summary has every test of the matrix passed, none ignored and none
+filtered out. A missing path, test, variant, width, case or clause, a smaller count, an
+item judged twice, a skipped clause or a second record for the same path and clause is a
+non-zero exit. This is a diagnostic for the tui-pty check, not an acceptance seal.
 """
 
 from __future__ import annotations
@@ -83,6 +87,24 @@ REPORTS_REQUIRED = (
     ("ssh-tmux", "test_015_01_reports_ssh_tmux"),
 )
 REPORT_CASES = tuple(case for case in WIDTH_CASES if not case.startswith(("cursor-", "narrow-")))
+
+# AC-015-01 clauses outside the last column (keyboard/clauses.rs). The libtest suffix
+# replaces a hyphen: ssh-tmux is test_015_01_<clause>_ssh_tmux.
+CLAUSES = (
+    "docs03",
+    "paste_two_crlf",
+    "backspace_wide",
+    "submit_bytes",
+    "move_resize",
+    "panic_exit",
+    "stty_while_alive",
+)
+CLAUSE_PATHS = (
+    ("direct", "direct"),
+    ("ssh", "ssh"),
+    ("tmux", "tmux"),
+    ("ssh-tmux", "ssh_tmux"),
+)
 
 # (path, tmux mouse on) for every variant the matrix must finish.
 VARIANTS = (
@@ -266,6 +288,60 @@ def missing_reports(log: str, manifest: dict, records: list[dict] | None = None)
     return problems
 
 
+def clause_test_name(clause: str, suffix: str) -> str:
+    return f"test_015_01_{clause}_{suffix}"
+
+
+def result_lines(log: str, name: str) -> list[str]:
+    return re.findall(rf"^test {re.escape(name)} \.\.\. .*$", log, re.MULTILINE)
+
+
+def missing_clauses(log: str, manifest: dict, records: list[dict] | None = None) -> list[str]:
+    """Clauses that did not pass, were skipped, or were recorded twice or not at all."""
+    problems: list[str] = []
+    paths = manifest.get("paths")
+    if not isinstance(paths, dict):
+        return ["platform manifest has no paths object"]
+    seen: dict[tuple[str, str], int] = {}
+    broken: list[str] = []
+    for record in records or []:
+        clause = record.get("clause")
+        path_id = record.get("path")
+        if not isinstance(clause, str) or not isinstance(path_id, str):
+            continue
+        if "width_columns" in record or "tmux_mouse" in record:
+            continue
+        seen[(path_id, clause)] = seen.get((path_id, clause), 0) + 1
+        if record.get("skipped") is True:
+            broken.append(f"{path_id} {clause}: skipped record")
+        cases = record.get("cases")
+        if not isinstance(cases, list) or clause not in cases:
+            broken.append(f"{path_id} {clause}: record does not list the clause")
+    problems.extend(broken)
+    want = list(CLAUSES)
+    for path_id, suffix in CLAUSE_PATHS:
+        entry = paths.get(path_id) if isinstance(paths.get(path_id), dict) else {}
+        if entry.get("clauses") != want:
+            problems.append(f"path {path_id}: manifest clauses {entry.get('clauses')!r}, required {want!r}")
+        for clause in CLAUSES:
+            name = clause_test_name(clause, suffix)
+            hits = result_lines(log, name)
+            if len(hits) == 0:
+                problems.append(f"{name} did not pass")
+            elif len(hits) > 1:
+                problems.append(f"{name} duplicate result")
+            elif "ignored" in hits[0]:
+                problems.append(f"{name} was skipped")
+            elif not hits[0].rstrip().endswith(" ok"):
+                problems.append(f"{name} did not pass")
+            count = seen.get((path_id, clause), 0)
+            if count == 0:
+                problems.append(f"{path_id} {clause}: no clause record")
+            elif count > 1:
+                problems.append(f"{path_id} {clause}: duplicate clause record")
+    return problems
+
+
 def not_applicable_lines(records: list[dict]) -> list[str]:
     lines = []
     for record in records:
@@ -296,7 +372,7 @@ def main(argv: list[str] | None = None) -> int:
     records = read_records(args.record)
     for line in not_applicable_lines(records):
         print(f"tui_matrix: {line}", file=sys.stderr)
-    parts = (missing, missing_widths, missing_corpus, missing_reports)
+    parts = (missing, missing_widths, missing_corpus, missing_reports, missing_clauses)
     problems = incomplete(log) + [problem for part in parts for problem in part(log, manifest, records)]
     if problems:
         for problem in problems:
@@ -306,7 +382,8 @@ def main(argv: list[str] | None = None) -> int:
         f"tui_matrix: {len(REQUIRED) + len(WIDTH_REQUIRED) + len(CORPUS_REQUIRED) + len(REPORTS_REQUIRED)} path tests passed, "
         f"{len(VARIANTS)} variants finished, the last column at {len(WIDTH_COLUMNS)} widths on "
         f"{len(WIDTH_REQUIRED)} paths, {CORPUS_ITEMS} corpus items on {len(CORPUS_REQUIRED)} paths, "
-        f"tmux's own reports on {len(REPORTS_REQUIRED)}",
+        f"tmux's own reports on {len(REPORTS_REQUIRED)}, "
+        f"{len(CLAUSES)} clauses on {len(CLAUSE_PATHS)} paths",
         file=sys.stderr,
     )
     return 0
