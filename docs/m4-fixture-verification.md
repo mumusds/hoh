@@ -101,9 +101,9 @@ phase runner 从前者取阶段记录的 reason，即 TEST-064-01 `m4_measure::p
 
 被强制结束的轮次可能在镜像上留下它的目录。之后的轮次若在镜像根下看到 `lost+found` 以外的名字，或 `lost+found` 里有东西，就以 `FACILITY_DIRTY` 拒绝、列出名字、什么都不启动。清理由 lead 手工做：先确认没有进程使用该挂载（`findmnt` 与 `fuser -m <挂载点>`），再删除列出的 `round-<exec id>` 目录，或按 `test-infra.json` 里该项的 `cleanup` 命令卸载并删除镜像后用 `--m4-clone` 重建。
 
-本部分不读 inputs，也不读 SSE，所以记录里 `low_space.rows_observed` 为 false，不能把它当成“没有 command/input 行”的证明。命令的 `expected_revision` 写 0；若真实 Run 的修订不同，命令失败记入该记录，不记为接受。
+判定函数先用同一个校验器核对事实：必需的键齐全，类型精确（整数不是布尔值，数值有限且非负），必需的集合非空；否则是 `OBSERVATION_INVALID` 并指出字段，不抛异常，也不会 PASS。日志轮转按 `crates/hoh-app/src/host/log.rs`：种下的五个文件摘要互异；之后恰有 `host.log` 与 `host.log.1` 到 `.4`；`host.log.1` 的开头是种下的 `host.log`、大小在（种下的大小，8 MiB] 内；`host.log` 是新文件；`.2` 到 `.4` 是上移的种子；healthz 必须为 200。低空间与满盘的 503 都必须是产品自己的 `STORAGE_LOW_SPACE`（`http.rs`，CR-028 §5）。host 被证明结束之后，helper 的只读 select 在 `commands`、`input_queue`、`events` 里查找被拒命令的 id，并确认 PauseRun 与 CancelRun 的命令行已持久；已登记对象逐个与 `artifacts` 行比对。没有走到的观察列在 `not_observed`：没有失败但清单非空时，轮次是 `INCOMPLETE` / `NOT_OBSERVED`，不是 PASS。命令的 `expected_revision` 写 0；若真实 Run 的修订不同，命令失败记入该记录，不记为接受。
 
-backfill 记录增加 `steps_s`，不改变各步在做什么。克隆记录列出实际会跑的步：`rebind`、`integrity`（沿用 `project_row.integrity_s`，不改 span）、`outbox`、`first_ready`、`index`、`client`、`stop`、`readback`。没跑的步在场且为 null。阶段记录列出 `install`（`private.Backfill.start`）、`integrity` 与 `readback`（各克隆里的数字之和）。没有 `copy` 键：复制属于 `fixture_verify`。`derive.REQUIRED`、判定阈值、`PHASES` 与阶段时限都不改。
+backfill 记录增加 `steps_s`，不改变各步在做什么。克隆记录的 `steps_s` 是同一串时间标记切出的连续、互不重叠的区间：`rebind`（不含其 integrity）、`integrity`（`project_row.integrity_s`）、`outbox`、`first_ready`、`index`（ready 之后；kill 克隆为 kill 之前与重启就绪之后两段之和）、`kill_restart`、`client`（索引完成之后对客户端的等待）、`probe_ready`、`stop`、`readback`，其余归 `other`；总和等于 `steps_wall_s`。没跑或没跑完的步为 null。与这些步并行的客户端结束时间另记在 `concurrent_s`。阶段记录列出 `install`（`private.Backfill.start`）、`integrity` 与 `readback`：后两项只对各步齐全的克隆求和，克隆名列在 `steps_clones`。没有 `copy` 键：复制属于 `fixture_verify`。`derive.REQUIRED`、判定阈值、`PHASES` 与阶段时限都不改。
 
 ## 判定函数（M4-T10 S0，`judge.py`）
 

@@ -10,6 +10,7 @@ import contextlib
 import errno
 import hashlib
 import json
+import math
 import os
 import stat
 from pathlib import Path
@@ -19,7 +20,9 @@ import lifecycle
 SEGMENT_BYTES = 8_388_608
 SEGMENTS = 5
 MIN_FREE = 32 << 20
-CLONE_STEPS = ('rebind', 'integrity', 'outbox', 'first_ready', 'index', 'client', 'stop', 'readback')
+# Every clone's serial steps (D8) but for one: only the kill clone restarts its host, only the normal one is probed.
+CLONE_STEPS = ('rebind', 'integrity', 'outbox', 'first_ready', 'index', 'kill_restart', 'client', 'probe_ready', 'stop',
+               'readback')
 PHASE_STEPS = ('install', 'integrity', 'readback')
 LOST_FOUND = 'lost+found'   # ext4's own directory: the only entry a clean facility has
 
@@ -38,17 +41,47 @@ class FacilityMissing(FacilityError):
 
 
 def _fail(code, detail) -> dict:
-    return {'status': 'FAIL', 'reason': code, 'failures': [{'code': code, 'detail': detail}]}
-
-
-def _ok() -> dict:
-    return {'status': 'PASS', 'reason': None, 'failures': []}
+    return _result([{'code': code, 'detail': detail}])
 
 
 def _result(failures: list) -> dict:
-    if not failures:
-        return _ok()
-    return {'status': 'FAIL', 'reason': failures[0]['code'], 'failures': failures}
+    return {'status': 'FAIL' if failures else 'PASS', 'reason': failures[0]['code'] if failures else None,
+            'failures': failures}
+
+
+def _invalid(value, shape, name='facts'):
+    """The name of the first field that is not what `shape` says, else None. A dict's keys are all required; `[x]` is a
+    list with at least one x and `(x,)` one that may be empty; `{x, None}` is x or null; a type is meant exactly (an
+    int is not a bool), a number is finite and not negative (`float` also takes an int), a text is not empty."""
+    if isinstance(shape, dict):
+        if type(value) is not dict:
+            return name
+        inner = [f'{name}.{key}' if key not in value else _invalid(value[key], want, f'{name}.{key}')
+                 for key, want in shape.items()]
+        return next((bad for bad in inner if bad), None)
+    if isinstance(shape, (list, tuple)):
+        if type(value) is not list or (isinstance(shape, list) and not value):
+            return name
+        return next((bad for i, item in enumerate(value) if (bad := _invalid(item, shape[0], f'{name}[{i}]'))), None)
+    if isinstance(shape, set):
+        return None if value is None else _invalid(value, *(shape - {None}), name)
+    if type(value) is not shape and not (shape is float and type(value) is int):
+        return name
+    if (shape is str and not value) or (shape in (int, float) and not 0 <= value < math.inf):
+        return name
+    return None
+
+
+def _judge(shape):
+    """D7: a judge judges only complete facts. Anything else is OBSERVATION_INVALID with the field's name, never an
+    exception and never PASS. The judge itself returns its failures."""
+    def wrap(judge):
+        def judged(facts) -> dict:
+            bad = _invalid(facts, shape)
+            return _fail('OBSERVATION_INVALID', bad) if bad else _result(judge(facts))
+        judged.__doc__ = judge.__doc__
+        return judged
+    return wrap
 
 
 def unescape(field: str) -> str:
@@ -271,9 +304,12 @@ def _refusal(seen):
             raise
 
 
-def _sha256(path: Path) -> str:
+def _sha256(path: Path, head: int | None = None) -> str:
+    """The digest of a file, or of its first `head` bytes."""
     digest = hashlib.sha256()
     with open(path, 'rb') as fh:
+        if head is not None:
+            return hashlib.sha256(fh.read(head)).hexdigest()
         for chunk in iter(lambda: fh.read(1 << 20), b''):
             digest.update(chunk)
     return digest.hexdigest()
@@ -311,97 +347,113 @@ def seed_logs(log_dir, *, segment=SEGMENT_BYTES) -> dict:
     return {'files': files, 'segment': segment}
 
 
-def _segment_index(name: str) -> int:
-    if name == 'host.log':
-        return 0
-    prefix = 'host.log.'
-    if not name.startswith(prefix):
-        return 99
-    try:
-        return int(name[len(prefix):])
-    except ValueError:
-        return 99
+LOGS = ('host.log', *(f'host.log.{n}' for n in range(1, SEGMENTS)))
+_SEGMENT = {'sha256': str, 'bytes': int}
 
 
-def judge_log_rotation(facts) -> dict:
+@_judge({'seeded': {name: _SEGMENT for name in LOGS},
+         'after': {name: _SEGMENT | ({'head_sha256': str} if name == 'host.log.1' else {}) for name in LOGS},
+         'attempts_same': bool, 'objects_same': bool, 'disk_full': bool, 'healthz': int})
+def judge_log_rotation(facts) -> list:
     """One rotation of a seeded log, and the full-disk survival rules (S2D-R2).
 
-    After one rotate (segments=5): host.log.1 → .2, .2 → .3, .3 → .4, and the oldest seeded host.log.4 is gone.
-    The live host.log is not byte-identical: the host appended to it before the rotate.
+    The host fills host.log up to the segment's end and rotates it once (crates/hoh-app/src/host/log.rs): the seeded
+    bytes are the head of host.log.1, host.log is new, .1 to .3 moved up by one and the seeded host.log.4 is gone.
     """
-    seeded = facts.get('seeded') or {}
-    after = facts.get('after') or {}
-    failures = []
-    if any(int(item.get('bytes') or 0) > SEGMENT_BYTES for item in after.values()):  # s2d-mutant: oversize
-        failures.append({'code': 'SEGMENT_OVERSIZE', 'detail': 'a segment is larger than 8 MiB'})
-    if any(_segment_index(name) > SEGMENTS - 1 for name in after) or len(after) > SEGMENTS:
-        failures.append({'code': 'SEGMENT_COUNT', 'detail': 'more than 5 segments'})
-    for src, dst in (('host.log.1', 'host.log.2'), ('host.log.2', 'host.log.3'), ('host.log.3', 'host.log.4')):
-        got = after.get(dst) or {}
-        if got.get('sha256') != seeded.get(src):
-            failures.append({'code': 'SEGMENT_SHIFT', 'detail': f'{src} did not move to {dst}'})
-    oldest = seeded.get('host.log.4')
-    if oldest is not None and any(item.get('sha256') == oldest for item in after.values()):
-        failures.append({'code': 'OLDEST_RETAINED', 'detail': 'the oldest seeded segment is still present'})
-    if seeded and all((after.get(name) or {}).get('sha256') == sha for name, sha in seeded.items()):
-        failures.append({'code': 'NO_ROTATION', 'detail': 'no segment moved'})
-    if facts.get('attempts_same') is not True:
-        failures.append({'code': 'ATTEMPTS_CHANGED', 'detail': 'attempts stderr changed'})
-    if facts.get('objects_same') is not True:
-        failures.append({'code': 'OBJECTS_CHANGED', 'detail': 'a registered object changed'})
-    if facts.get('disk_full') and facts.get('healthz') != 200:
-        failures.append({'code': 'HOST_DIED', 'detail': f'healthz {facts.get("healthz")}'})
-    return _result(failures)
+    seeded, after, failures = facts['seeded'], facts['after'], []
+
+    def fail(code, detail):
+        failures.append({'code': code, 'detail': detail})
+    seeds = [item['sha256'] for item in seeded.values()]
+    if len(set(seeds)) != SEGMENTS or len(seeded) != SEGMENTS:
+        fail('OBSERVATION_INVALID', 'facts.seeded')
+    if any(after[name]['bytes'] > SEGMENT_BYTES for name in LOGS):  # s2d-mutant: oversize
+        fail('SEGMENT_OVERSIZE', f'a segment is larger than {SEGMENT_BYTES} bytes')
+    if set(after) != set(LOGS):
+        fail('SEGMENT_COUNT', sorted(set(after) - set(LOGS)))
+    for src, dst in zip(LOGS[1:-1], LOGS[2:]):
+        if after[dst]['sha256'] != seeded[src]['sha256']:
+            fail('SEGMENT_SHIFT', f'{src} did not move to {dst}')
+    rotated = after['host.log.1']
+    if rotated['head_sha256'] != seeded['host.log']['sha256'] or \
+            not seeded['host.log']['bytes'] < rotated['bytes'] <= SEGMENT_BYTES:
+        fail('SEGMENT_SHIFT', 'host.log.1 is not the seeded host.log written on to its segment\'s end')
+    if any(after[name]['sha256'] == seeded[LOGS[-1]]['sha256'] for name in LOGS):
+        fail('OLDEST_RETAINED', 'the oldest seeded segment is still present')
+    if after['host.log']['sha256'] in seeds:
+        fail('NO_ROTATION', 'host.log is not a new file')
+    if not facts['attempts_same']:
+        fail('ATTEMPTS_CHANGED', 'attempts stderr changed')
+    if not facts['objects_same']:
+        fail('OBJECTS_CHANGED', 'a registered object changed')
+    if facts['healthz'] != 200:
+        fail('HOST_DIED', f'healthz {facts["healthz"]}')
+    return failures
 
 
-def judge_reference(facts) -> dict:
+@_judge({'objects': [{'path': str, 'expected': str, 'actual': {str, None}, 'missing': bool}], 'registered': [str],
+         'digest_same': bool, 'deletions': int})
+def judge_reference(facts) -> list:
     """Every registered object's hash, the artifacts digest, and a zero deletion count (S2D-R3)."""
     failures = []
-    for obj in facts.get('objects') or []:
-        if obj.get('missing') or obj.get('actual') is None:  # s2d-mutant: missing-object
-            failures.append({'code': 'OBJECT_MISSING', 'detail': obj.get('path')})
-        elif obj.get('actual') != obj.get('expected'):
-            failures.append({'code': 'OBJECT_CHANGED', 'detail': obj.get('path')})
-    if facts.get('digest_same') is False:
+    for obj in facts['objects']:
+        if obj['missing'] or obj['actual'] is None:  # s2d-mutant: missing-object
+            failures.append({'code': 'OBJECT_MISSING', 'detail': obj['path']})
+        elif obj['actual'] != obj['expected']:
+            failures.append({'code': 'OBJECT_CHANGED', 'detail': obj['path']})
+    apart = {obj['path'] for obj in facts['objects']} ^ set(facts['registered'])
+    if apart:
+        failures.append({'code': 'OBJECT_SET', 'detail': sorted(apart)[:20]})
+    if not facts['digest_same']:
         failures.append({'code': 'DIGEST_CHANGED', 'detail': 'artifacts digest differs'})
-    if int(facts.get('deletions') or 0) > 0:
-        failures.append({'code': 'DELETIONS', 'detail': facts.get('deletions')})
-    return _result(failures)
+    if facts['deletions'] > 0:
+        failures.append({'code': 'DELETIONS', 'detail': facts['deletions']})
+    return failures
 
 
-def judge_low_space(facts) -> dict:
-    """Under low space SendInput is not 202. PauseRun and CancelRun are 202. No command or input row is written."""
+_ANSWER = {'status': int, 'body': dict}
+_ROWS = (('command_row', 'COMMAND_ROW'), ('input_row', 'INPUT_ROW'), ('input_accepted', 'INPUT_ACCEPTED'),
+         ('public_message', 'PUBLIC_MESSAGE'))
+
+
+@_judge({'send': _ANSWER, 'full': _ANSWER, 'pause': {'status': int}, 'cancel': {'status': int},
+         'controls_persisted': bool, **{key: bool for key, _code in _ROWS}})
+def judge_low_space(facts) -> list:
+    """Under low space and on a full disk SendInput is the product's own 503 STORAGE_LOW_SPACE (http.rs; CR-028 section
+    5) and leaves no row or event. PauseRun and CancelRun are 202 under low space and persisted."""
     failures = []
-    send = facts['send']['status']
-    if send == 202:  # s2d-mutant: low-space-202
-        failures.append({'code': 'LOW_SPACE_ACCEPTED', 'detail': 'SendInput returned 202 under low space'})
-    elif send != 503:
-        failures.append({'code': 'LOW_SPACE_STATUS', 'detail': send})
+    for key, where, code in (('send', 'under low space', 'LOW_SPACE_STATUS'),
+                             ('full', 'on a full disk', 'FULL_DISK_STATUS')):
+        status = facts[key]['status']
+        if status == 202:  # s2d-mutant: low-space-202
+            failures.append({'code': 'LOW_SPACE_ACCEPTED', 'detail': f'SendInput returned 202 {where}'})
+        elif status != 503:
+            failures.append({'code': code, 'detail': status})
+        elif facts[key]['body'].get('code') != 'STORAGE_LOW_SPACE':
+            failures.append({'code': 'LOW_SPACE_CODE', 'detail': f'{facts[key]["body"].get("code")!r} {where}'})
     if facts['pause']['status'] != 202:
         failures.append({'code': 'PAUSE_NOT_ACCEPTED', 'detail': facts['pause']['status']})
     if facts['cancel']['status'] != 202:
         failures.append({'code': 'CANCEL_NOT_ACCEPTED', 'detail': facts['cancel']['status']})
-    for key, code in (('command_row', 'COMMAND_ROW'), ('input_row', 'INPUT_ROW'),
-                      ('input_accepted', 'INPUT_ACCEPTED'), ('public_message', 'PUBLIC_MESSAGE')):
-        if facts.get(key):
-            failures.append({'code': code, 'detail': key})
-    return _result(failures)
+    if not facts['controls_persisted']:
+        failures.append({'code': 'CONTROL_NOT_PERSISTED', 'detail': 'PauseRun or CancelRun has no command row'})
+    return failures + [{'code': code, 'detail': key} for key, code in _ROWS if facts[key]]
 
 
-def judge_emptiness(facts) -> dict:
+@_judge({'entries': (str,), 'lost_found': (str,)})
+def judge_emptiness(facts) -> list:
     """Nothing on the image but ext4's own lost+found, and nothing in that."""
-    left = [name for name in facts.get('entries') or [] if name != LOST_FOUND]
-    left += [f'{LOST_FOUND}/{name}' for name in facts.get('lost_found') or []]
-    return _fail('MOUNT_NOT_EMPTY', left) if left else _ok()
+    left = [name for name in facts['entries'] if name != LOST_FOUND]
+    left += [f'{LOST_FOUND}/{name}' for name in facts['lost_found']]
+    return [{'code': 'MOUNT_NOT_EMPTY', 'detail': left}] if left else []
 
 
 def judge_step_times(facts, required=PHASE_STEPS) -> dict:
-    """Each required step is present as a non-negative number. A missing name fails (S2D-R9)."""
-    steps = facts.get('steps_s') if isinstance(facts, dict) and 'steps_s' in facts else facts
-    if not isinstance(steps, dict):
-        steps = {}
-    missing = [name for name in required
-               if not isinstance(steps.get(name), (int, float)) or steps.get(name) < 0]
+    """Each required step is present as a number that is finite and not negative. A step without one fails (S2D-R9)."""
+    steps = facts['steps_s'] if type(facts) is dict and 'steps_s' in facts else facts
+    if type(steps) is not dict:
+        return _fail('OBSERVATION_INVALID', 'facts.steps_s')
+    missing = [name for name in required if steps.get(name) is None]
     if missing:  # s2d-mutant: step-missing
         return _fail('STEP_MISSING', missing)
-    return _ok()
+    return _judge({'steps_s': {name: float for name in required}})(lambda _facts: [])({'steps_s': steps})

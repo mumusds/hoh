@@ -28,6 +28,7 @@ INFRA = Path(__file__).resolve().parents[3] / '.hoh-dev/test-infra.json'
 CLEANUP_S = 40.0     # the cleanup's own part of the bound: the client's and the host's stops, the directory's removal
 WORK_MIN_S = 60.0    # less could not even reach the bound of the host's first ready: nothing is started
 REQUEST_S = 30.0
+JUDGED = ('low_space', 'rotation', 'reference', 'emptiness')   # one that was not reached is `not_observed`
 
 
 class Late(Exception):
@@ -77,7 +78,7 @@ class Round:
         self.identity = None     # (pid, start time, boot id) of the round's host
         self.directory = ledger.register('directory', str(held.path), stop=self._remove, ended=held.absent)
         self.steps = (self.clean, self.create, self.copy, self.rebind, self.seed, self.start, self.low_space,
-                      self.full_disk, self.recover, self.stop, self.readback)
+                      self.full_disk, self.recover, self.stop, self.rows, self.readback)
 
     # -- duties --------------------------------------------------------------------------------------------------
     def _remove(self):
@@ -122,9 +123,18 @@ class Round:
     def seed(self):
         self.seeded = enospc.seed_logs(self.project / '.hoh', segment=enospc.SEGMENT_BYTES)['files']
         self.trees = self._trees()
+        self.registered = self._artifacts()
+        self.watermark = self._select('SELECT coalesce(max(seq), 0) FROM events')[0][0]
 
     def _trees(self):
         return {name: _tree_shas(self.project / '.hoh' / name) for name in ('attempts', 'objects')}
+
+    def _select(self, sql):
+        return candidate_readback.select(self.inputs['helper'], self.project / '.hoh/state.db', sql, '--readonly')
+
+    def _artifacts(self):
+        """Every registered object by its id: [sha256, path, bytes, mime]."""
+        return {row[0]: row[1:] for row in self._select('SELECT artifact_id, sha256, path, bytes, mime FROM artifacts')}
 
     def start(self):
         import private
@@ -173,29 +183,24 @@ class Round:
 
     def low_space(self):
         self._fill('low', enospc.MIN_FREE - 1)
-        facts = {kind: self._send(name, 'low_space') for kind, name in
-                 (('send', 'SendInput'), ('pause', 'PauseRun'), ('cancel', 'CancelRun'))}
-        # This part does not read rows: the record says they were not observed.
-        self._judge('low_space', enospc.judge_low_space, facts)
-        self.rec['low_space']['rows_observed'] = False
+        self.sent = {key: self._send(kind, 'low_space') for key, kind in
+                     (('send', 'SendInput'), ('pause', 'PauseRun'), ('cancel', 'CancelRun'))}
 
     def full_disk(self):
         import private
         filled = self._fill('full')
-        full = self._send('SendInput', 'full_disk')
-        if full['status'] == 202:
-            _fail(self.rec, 'LOW_SPACE_ACCEPTED', 'SendInput returned 202 on a full disk')
-        elif full['status'] != 503:
-            _fail(self.rec, 'FULL_DISK_STATUS', full['status'])
+        self.sent['full'] = self._send('SendInput', 'full_disk')
         # The same host, not one its unit restarted.
         alive = private.alive_as(*self.identity[:2]) and \
             backfill.healthz(self.host['port'], self.work.earliest(Deadline.after(backfill.HEALTHZ_S)))
         after = {path.name: {'sha256': enospc._sha256(path), 'bytes': path.stat().st_size}
                  for path in (self.project / '.hoh').glob('host.log*')}
+        if 'host.log.1' in after:
+            after['host.log.1']['head_sha256'] = enospc._sha256(self.project / '.hoh/host.log.1',
+                                                                self.seeded['host.log']['bytes'])
         trees = self._trees()
         self._judge('rotation', enospc.judge_log_rotation, {
-            'seeded': {name: meta['sha256'] for name, meta in self.seeded.items()}, 'after': after,
-            'attempts_same': trees['attempts'] == self.trees['attempts'],
+            'seeded': self.seeded, 'after': after, 'attempts_same': trees['attempts'] == self.trees['attempts'],
             'objects_same': trees['objects'] == self.trees['objects'],
             'disk_full': filled['errno'] == errno.ENOSPC, 'healthz': 200 if alive else 0})
 
@@ -212,13 +217,39 @@ class Round:
         if self.host_duty.proof is None:
             raise enospc.FacilityError('HOST_STOP', 'the host is not proven ended: its store is not read')
 
+    def rows(self):
+        """What the stopped host's store holds of the refused and of the accepted commands (D7: read, not assumed)."""
+        def named(table, column, ids):
+            listed = candidate_readback.sql_ids(ids)
+            return self._select(f'SELECT {column} FROM {table} WHERE {column} IN ({listed})')
+        refused = [self.sent[key]['command_id'] for key in ('send', 'full')]
+        controls = [self.sent[key]['command_id'] for key in ('pause', 'cancel')]
+        about = ' OR '.join(f"instr(payload_json, '{command}') > 0" for command in refused)
+        kinds = {kind for kind, in self._select(f'SELECT DISTINCT kind FROM events WHERE seq > {self.watermark} '
+                                                f'AND ({about})')}
+        self.rec['rows'] = rows = {
+            'commands': named('commands', 'command_id', refused),
+            'inputs': named('input_queue', 'input_id', [f'{command}/input' for command in refused]),
+            'event_kinds': sorted(kinds), 'controls': named('commands', 'command_id', controls)}
+        self._judge('low_space', enospc.judge_low_space, {
+            **self.sent, 'command_row': bool(rows['commands']), 'input_row': bool(rows['inputs']),
+            'input_accepted': 'input.accepted' in kinds, 'public_message': 'public.message' in kinds,
+            'controls_persisted': len(rows['controls']) == len(controls)})
+
     def readback(self):
-        before, after = self.trees['objects'], _tree_shas(self.project / '.hoh/objects')
-        objects = [{'path': path, 'expected': sha, 'actual': after.get(path), 'missing': path not in after}
-                   for path, sha in sorted(before.items())]
+        """The registered objects of before the round are still registered as they were, and every registered one, a new
+        one of the recovered host too, has its file with its bytes."""
+        before, after = self.registered, self._artifacts()
+        rows = {**after, **before}
+        files = _tree_shas(self.project / '.hoh/objects')
+        objects = [{'path': path, 'expected': sha, 'actual': files.get(path.removeprefix('.hoh/objects/'))}
+                   for sha, path, _bytes, _mime in rows.values()]
+        for item in objects:
+            item['missing'] = item['actual'] is None
         self._judge('reference', enospc.judge_reference, {
-            'objects': objects, 'digest_same': all(after.get(path) == sha for path, sha in before.items()),
-            'deletions': sum(item['missing'] for item in objects)})
+            'objects': objects, 'registered': [row[1] for row in after.values()],
+            'digest_same': all(after.get(name) == row for name, row in before.items()),
+            'deletions': len(before.keys() - after.keys()) + sum(item['missing'] for item in objects)})
 
     def _judge(self, name, judge, facts):
         self.rec[name] = got = judge(facts)
@@ -257,7 +288,7 @@ def execute(inputs, held, bound, rec) -> None:
 def run(evidence, inputs, bound, field, say) -> None:
     """The round, its record and the phase's `field`. Only an interrupt leaves it, after the cleanup and the record."""
     rec = {'gate': False, 'mode': 'component', 'status': 'FAIL', 'reason': 'ROUND_INTERRUPTED', 'host_started': False,
-           'failures': [], 'steps': [], 'answers': []}
+           'failures': [], 'steps': [], 'answers': [], 'not_observed': list(JUDGED)}
     try:
         if Deadline(bound.end - CLEANUP_S - WORK_MIN_S).expired():
             rec.update(status='NOT_EXECUTED', reason='ROUND_BUDGET', left_s=bound.remaining())
@@ -267,8 +298,10 @@ def run(evidence, inputs, bound, field, say) -> None:
                 execute(inputs, held, bound, rec)
         except Exception as exc:
             _fail(rec, getattr(exc, 'code', 'ENOSPC_ROUND'), f'{type(exc).__name__}: {exc}')
-        rec.update(status='FAIL' if rec['failures'] else 'PASS',
-                   reason=rec['failures'][0]['code'] if rec['failures'] else None)
+        rec['not_observed'] = [name for name in JUDGED if name not in rec]
+        status = 'FAIL' if rec['failures'] else 'INCOMPLETE' if rec['not_observed'] else 'PASS'
+        rec.update(status=status, reason=rec['failures'][0]['code'] if rec['failures'] else
+                   None if status == 'PASS' else 'NOT_OBSERVED')
     finally:
         _write(Path(evidence), rec, field, say)
 

@@ -39,6 +39,7 @@ import backfill_log
 import candidate_readback
 import clone_project
 import deadline
+import enospc
 from deadline import Deadline, within
 from owned import Owned, all_ended
 
@@ -288,6 +289,26 @@ class ClientWatch:
             self.ended_at = deadline.now()
 
 
+class Steps:
+    """The serial step times of a clone (D8): one list of marks, each ending the span that began at the mark before it,
+    so the spans never overlap and add up to the time since the first mark; what no step covers is `other`."""
+
+    def __init__(self):
+        self.started = self.last = deadline_now()
+        self.spans = {'other': 0.0}
+
+    def mark(self, name, at=None):
+        """`name` ends now, or at the moment `at` recorded since the last mark."""
+        ended = deadline_now()
+        ended = sorted((self.last, ended if at is None else at, ended))[1]
+        self.spans[name] = self.spans.get(name, 0.0) + ended - self.last
+        self.last = ended
+
+    def drop(self, name):
+        """The step did not complete: its time is no step's."""
+        self.spans['other'] += self.spans.pop(name, 0.0)
+
+
 def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readback=None, ranges=None,
              deadline=None, hooks=None, rebind=False, fixture_root=None, probe=None):
     """Run one clone. Returns its record (also written to `out`, the m4/backfill/<clone>.json path). With `rebind`
@@ -373,25 +394,17 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
         return client_ended(box['client'])
 
     t0 = None
-    # S2D-R9: name every serial step. A step this clone did not run stays None. `integrity` is the
-    # number `rebind` already stored; it is not folded into the scale span.
-    step_times = {name: None for name in (
-        'rebind', 'integrity', 'outbox', 'first_ready', 'index', 'client', 'stop', 'readback')}
+    steps = Steps()           # S2D-R9: a step this clone did not run, or did not complete, is None in the record
     try:
         if rebind:
-            rebind_started = time.monotonic()
-            try:
-                rec['project_row'] = clone_project.rebind(helper, project, fixture_root)
-            finally:
-                step_times['rebind'] = time.monotonic() - rebind_started
+            rec['project_row'] = clone_project.rebind(helper, project, fixture_root)
+            steps.mark('rebind', deadline_now() - (rec['project_row'].get('integrity_s') or 0.0))
+            steps.mark('integrity')   # rebind's last part, which it timed itself
         before = None
         if helper is not None and fixture_readback is not None:
-            outbox_started = time.monotonic()
-            try:
-                before, mismatched = candidate_readback.outbox_before(helper, project / '.hoh/state.db', fixture_readback)
-                rec['outbox_before'] = candidate_readback.snapshot_summary(before)
-            finally:
-                step_times['outbox'] = time.monotonic() - outbox_started
+            before, mismatched = candidate_readback.outbox_before(helper, project / '.hoh/state.db', fixture_readback)
+            rec['outbox_before'] = candidate_readback.snapshot_summary(before)
+            steps.mark('outbox')
             if mismatched:
                 bad += mismatched
                 return rec
@@ -414,6 +427,7 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
             bad.append({'code': 'BACKFILL_FIRST_READY_BOUND', 'detail': f'no ready host within {FIRST_READY_S} s',
                         'identity': first['identity']})
             return rec
+        steps.mark('first_ready', first['ready_mono'])
         ident = first['identity']
         hosts.append(ident)
         rec['first_ready_s'] = first['ready_mono'] - t0
@@ -457,6 +471,7 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
             rec['bytes_at_kill'] = len(log.stream())
             kill_mono, ended_mono = kill(ident)
             rec['kill_mono'], rec['killed_ended_mono'] = kill_mono, ended_mono
+            steps.mark('index', kill_mono)
             # Immediately after the end is confirmed: the whole stream again (M4T03R-306 step 1).
             stream = log.reread()
             found, _ = records_of(log)
@@ -474,6 +489,7 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
             if not within(kill_mono, second['ready_mono'], READY_S):
                 bad.append({'code': 'BACKFILL_READY_BOUND', 'detail': f'no restarted ready host within {READY_S} s'})
                 return rec
+            steps.mark('kill_restart', second['ready_mono'])
             restarted = second['identity']
             hosts.append(restarted)
             rec['identities'].append({'pid': restarted[0], 'start_time': restarted[1], 'boot_id': restarted[2],
@@ -511,22 +527,23 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
         ready = budget.wait(ready_read, POLL_S)
         if ready.ok:
             rec['index_ready_s'] = ready.at - t0
+            steps.mark('index', ready.at)
             rec['index_ready_mono'] = ready.at   # M4-T10 S1: the read time itself (clause (2)'s resume clock)
         else:   # (a) judged by when the line was read, never by a read that started before the deadline
             rec['index_ready_late_s'] = None if not ready.value else ready.at - t0
             bad.append({'code': 'BACKFILL_NOT_READY', 'detail': 'index_ready=true not read before the deadline'})
         rec['client'] = client_result(watch, t0)
+        steps.mark('client')
         if rec['client'].get('facility_fail'):
             bad.append({'code': 'BACKFILL_CLIENT_FACILITY', 'detail': rec['client']})
         if probe is not None:
             probe.ready(first['host'], ready.ok)
+            steps.mark('probe_ready')
         # The client's and the host's ends, proven (c) before the stopped host's log and store are read.
         owner.end(client_duty)
-        stop_started = time.monotonic()
-        try:
-            owner.end(host_duty)
-        finally:
-            step_times['stop'] = time.monotonic() - stop_started
+        steps.mark('other')
+        owner.end(host_duty)
+        steps.mark('stop')
         if probe is not None:
             probe.host_ended()
         if not stopped[0]:
@@ -537,22 +554,20 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
         bad += [{'code': c, 'detail': d} for c, d in backfill_log.attribute(found, torn, hosts, kills)]
         rec.update(log_fields(log, found, torn, hosts, kills))
         if helper is not None and fixture_readback is not None:
-            readback_started = time.monotonic()
-            try:
-                db = project / '.hoh/state.db'
-                control = probe.control_runs() if probe is not None else frozenset()
-                inv, facts = candidate_readback.invariants(helper, db, project / '.hoh/objects', fixture_readback, ranges,
-                                                           mode='--readonly', before=before, control_runs=control)
-                rec['invariants'] = facts
-                bad += inv
-                rec['index'] = candidate_readback.index_digest(helper, db, fixture_readback['max_seq'], mode='--readonly',
-                                                               control_runs=control)
-                if not rec['index']['complete']:
-                    bad.append({'code': 'BACKFILL_INVARIANT', 'detail': 'the index at the fixture watermark is incomplete'})
-                if probe is not None:
-                    probe.stopped(helper, db)
-            finally:
-                step_times['readback'] = time.monotonic() - readback_started
+            steps.mark('other')
+            db = project / '.hoh/state.db'
+            control = probe.control_runs() if probe is not None else frozenset()
+            inv, facts = candidate_readback.invariants(helper, db, project / '.hoh/objects', fixture_readback, ranges,
+                                                       mode='--readonly', before=before, control_runs=control)
+            rec['invariants'] = facts
+            bad += inv
+            rec['index'] = candidate_readback.index_digest(helper, db, fixture_readback['max_seq'], mode='--readonly',
+                                                           control_runs=control)
+            if not rec['index']['complete']:
+                bad.append({'code': 'BACKFILL_INVARIANT', 'detail': 'the index at the fixture watermark is incomplete'})
+            if probe is not None:
+                probe.stopped(helper, db)
+            steps.mark('readback')
         return rec
     except (OSError, ValueError, backfill_log.LogError, candidate_readback.ReadbackError,
             clone_project.ProjectError) as exc:
@@ -579,17 +594,14 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
                 rec['client'] = client_observation(watch)
             rec['status'] = 'FAIL' if bad else 'PASS'
             rec['reason'] = bad[0]['code'] if bad else None
-            if isinstance(rec.get('first_ready_s'), (int, float)):
-                step_times['first_ready'] = rec['first_ready_s']
-            if isinstance(rec.get('index_ready_s'), (int, float)):
-                step_times['index'] = rec['index_ready_s']
+            steps.mark('other')
+            if 'index_ready_mono' not in rec:   # what the index took before the kill, or before an early end
+                steps.drop('index')
+            rec['steps_s'] = {step: steps.spans.get(step) for step in (*enospc.CLONE_STEPS, 'other')}
+            rec['steps_wall_s'] = steps.last - steps.started
+            # Not a serial step: the client ran beside the first ready and the index.
             client = rec.get('client')
-            if isinstance(client, dict) and isinstance(client.get('ended_s'), (int, float)):
-                step_times['client'] = client['ended_s']
-            row = rec.get('project_row')
-            if isinstance(row, dict) and isinstance(row.get('integrity_s'), (int, float)):
-                step_times['integrity'] = row['integrity_s']
-            rec['steps_s'] = step_times
+            rec['concurrent_s'] = {'client_end': client.get('ended_s') if isinstance(client, dict) else None}
             if out is not None:
                 Path(out).parent.mkdir(parents=True, exist_ok=True)
                 Path(out).write_text(json.dumps(rec, indent=1, sort_keys=True, default=str) + '\n')
@@ -716,13 +728,14 @@ def release_phase(evidence, limit_s, say):
         raise
     finally:
         # R-109: phase.json is written whatever the scale record's two writes do.
-        # S2D-R9: install is this phase's service.start; integrity and readback are the clones' own numbers.
-        rolled = {}
-        for key in ('integrity', 'readback'):
-            vals = [row['steps_s'][key] for row in results
-                    if isinstance(row.get('steps_s'), dict) and isinstance(row['steps_s'].get(key), (int, float))]
-            rolled[key] = sum(vals) if vals else None
-        summary['steps_s'] = {'install': install_s, 'integrity': rolled['integrity'], 'readback': rolled['readback']}
+        # S2D-R9: install is this phase's service.start; integrity and readback are sums over the clones that have every
+        # step (D8), which are named: a sum over a clone that ended early would look like a fast one.
+        whole = [r for r in results if enospc.judge_step_times(r, tuple(
+            step for step in enospc.CLONE_STEPS if step != ('probe_ready' if r['clone'] == 'backfill-kill' else
+                                                            'kill_restart')))['status'] == 'PASS']
+        summary['steps_s'] = {'install': install_s, **{
+            key: sum(r['steps_s'][key] for r in whole) if whole else None for key in ('integrity', 'readback')}}
+        summary['steps_clones'] = [r['clone'] for r in whole]
         try:
             if probe is not None:
                 try:
