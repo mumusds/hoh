@@ -623,15 +623,24 @@ class Infra(unittest.TestCase):
         'sudo': """case "$2" in
             tee) cat >/dev/null;;
             test) exit 1;;
-            umount) [[ "$STUB_FAIL" != busy ]];;
-            mount) mkdir -p "$6/lost+found";;
+            umount) [[ "$STUB_FAIL" != busy ]] || exit 32
+                    [[ "$STUB_FAIL" == stacked ]] || printf idle > "$STUB_STATE";;
+            mount) [[ "$STUB_FAIL" != mount ]] || exit 32
+                   mkdir -p "$6/lost+found"
+                   if [[ -f "$STUB_STATE" ]]; then printf mounted > "$STUB_STATE"; fi;;
             chown) [[ "$4" != "$HOH_ENOSPC_CLONE_MOUNT" || "$STUB_FAIL" != chown ]];;
             esac""",
         'umount': 'exit 1', 'mount': 'exit 1',
-        'mkfs.ext4': '', 'npx': '',
-        'mountpoint': '[ -n "$STUB_MOUNTED" ]',
+        'mkfs.ext4': '[[ "$STUB_FAIL" != mkfs ]]', 'npx': '',
+        'mountpoint': """if [[ -f "$STUB_STATE" ]]; then
+            [[ $(<"$STUB_STATE") == mounted ]] && exit 0
+            [[ "$STUB_FAIL" == mountpoint-error ]] && exit 1
+        elif [[ -n "$STUB_MOUNTED" ]]; then exit 0; fi
+        exit 32""",
         'findmnt': 'case "$*" in *OPTIONS*) echo "$STUB_MOUNTED";; *) echo "/dev/loop9 ext4 1.9G";; esac',
-        'losetup': 'case "$*" in *BACK-FILE*) echo "$STUB_BACKING";; esac',
+        'losetup': 'case "$*" in *BACK-FILE*) echo "$STUB_BACKING";; '
+                   '-j*) [[ "$STUB_FAIL" != losetup-error ]] || exit 1; '
+                   'if [[ "$STUB_FAIL" == loop ]]; then echo /dev/loop8; fi;; esac',
         'df': 'echo Avail; echo "$STUB_AVAIL"',
         'apt-cache': 'case "$1" in policy) echo "Candidate: 1";; esac',
         'dpkg-query': 'echo "install ok installed"',
@@ -644,6 +653,7 @@ class Infra(unittest.TestCase):
         self.dir = Path(os.path.realpath(tmp.name))
         self.repo, self.log = self.dir / 'repo', self.dir / 'commands.log'
         self.image, self.mount = self.dir / 'a clone.img', self.dir / 'a mount'
+        self.state = self.dir / 'mount-state'
         self.json = self.repo / '.hoh-dev/test-infra.json'
         for rel, text in (('scripts/dev/test-infra.sh', (ROOT / 'scripts/dev/test-infra.sh').read_text()),
                           ('scripts/dev/extract-test-sshd.sh', 'mkdir -p "$1/s/usr/sbin"; cd "$1/s"; printf x > '
@@ -663,7 +673,8 @@ class Infra(unittest.TestCase):
         drop = ('GIT_', 'HOH_')
         base = {k: v for k, v in os.environ.items() if not k.startswith(drop)}
         base.update({'PATH': f'{self.dir / "bin"}:{os.environ["PATH"]}', 'GIT_CEILING_DIRECTORIES': str(self.dir),
-                     'USER': 'dev', 'STUB_LOG': str(self.log), 'STUB_MOUNTED': mounted, 'STUB_BACKING': str(backing),
+                     'USER': 'dev', 'STUB_LOG': str(self.log), 'STUB_STATE': str(self.state),
+                     'STUB_MOUNTED': mounted, 'STUB_BACKING': str(backing),
                      'STUB_AVAIL': str(avail), 'HOH_TEST_SLOT': str(self.dir / 'slot.lock'),
                      'HOH_ENOSPC_IMAGE': str(self.dir / 'e.img'), 'HOH_ENOSPC_MOUNT': str(self.dir / 'e'),
                      'HOH_ENOSPC_CLONE_IMAGE': str(self.image), 'HOH_ENOSPC_CLONE_MOUNT': str(self.mount), **env})
@@ -697,6 +708,7 @@ class Infra(unittest.TestCase):
                 self.assertFalse([c for c in got.commands if c.startswith(('sudo -n mount', 'mkfs', 'sudo -n chown'))])
 
     def recorded(self):
+        self.state.write_text('mounted')
         self.sparse(self.MIB << 20)
         (self.mount / 'lost+found').mkdir(parents=True)
         self.old = {'image': str(self.dir / 'e.img'), 'mount': str(self.dir / 'e'), 'size_mib': 64}
@@ -736,6 +748,87 @@ class Infra(unittest.TestCase):
         self.assertTrue(changes[3].endswith(f'{self.mount} {self.mount}/lost+found'))
         m4 = json.loads(self.json.read_text())['m4']
         self.assertEqual((m4['enospc'], m4['enospc_clone']['image']), (self.old, str(self.image)))
+
+    def test_s2d_reset_resumes_after_mkfs_mount_or_restart(self):
+        """R-302. The stubs remember the successful unmount across calls, including a failed format."""
+        case = self.recorded()
+        for fail in ('mkfs', 'mount', 'restart'):
+            with self.subTest(fail=fail):
+                before = self.json.read_bytes()
+                if fail == 'restart':
+                    self.state.write_text('idle')
+                else:
+                    self.state.write_text('mounted')
+                    first = self.run_infra('--m4-clone-reset', STUB_FAIL=fail, **case)
+                    self.assertNotEqual(first.returncode, 0)
+                    self.assertIn(f'sudo -n umount {self.mount}', first.commands)
+                    self.assertTrue(any(c.startswith('mkfs.ext4 ') for c in first.commands))
+                    self.assertEqual(any(c.startswith('sudo -n mount ') for c in first.commands), fail == 'mount')
+                    self.assertEqual(self.json.read_bytes(), before)
+                self.assertEqual(self.state.read_text(), 'idle')
+                again = self.run_infra('--m4-clone-reset', **case)
+                self.assertEqual(again.returncode, 0, again.stderr)
+                self.assertEqual(self.reset_actions(again), ['mkfs.ext4', 'mount', 'chown'])
+                self.assertEqual(self.state.read_text(), 'mounted')
+                m4 = json.loads(self.json.read_text())['m4']
+                self.assertEqual((m4['enospc'], m4['enospc_clone']['image']), (self.old, str(self.image)))
+
+    @staticmethod
+    def reset_actions(got):
+        return [c.split()[2] if c.startswith('sudo') else c.split()[0] for c in got.commands
+                if c.startswith(('sudo', 'mkfs')) and c != 'sudo -n true']
+
+    def refused_reset(self, case, after_umount=False):
+        before = self.json.read_bytes()
+        got = self.run_infra('--m4-clone-reset', **case)
+        self.assertEqual(self.reset_actions(got), ['umount'] if after_umount else [])
+        self.assertEqual(got.returncode, 69)
+        self.assertEqual(self.json.read_bytes(), before)
+
+    def test_s2d_reset_rechecks_mount_and_loop_before_mkfs(self):
+        """R-308. umount succeeded, but the point is still mounted or the image is still in use."""
+        case = self.recorded()
+        for fail in ('stacked', 'loop', 'mountpoint-error', 'losetup-error'):
+            with self.subTest(fail=fail):
+                self.state.write_text('mounted')
+                self.refused_reset(dict(case, STUB_FAIL=fail), after_umount=True)
+
+    def test_s2d_reset_refuses_an_unmounted_image_in_use_or_missing(self):
+        case = self.recorded()
+        self.state.write_text('idle')
+        for fail in ('loop', 'mountpoint-error', 'losetup-error'):
+            with self.subTest(fail=fail):
+                self.refused_reset(dict(case, STUB_FAIL=fail))
+        self.image.rename(self.dir / 'elsewhere')
+        self.refused_reset(case)
+
+    def test_s2d_reset_checks_backing_size_and_link_before_umount(self):
+        """R-303 A. Exercise the reset branch itself, before any change."""
+        case = self.recorded()
+        other = self.dir / 'foreign'
+        other.write_text('other')
+        with self.subTest(fault='foreign'):
+            self.refused_reset(dict(case, backing=other))
+        self.sparse(5)
+        for fault in ('size', 'link'):
+            if fault == 'link':
+                self.sparse(self.MIB << 20)
+                target = self.image.rename(self.dir / 'target')
+                self.image.symlink_to(target)
+            for state in ('mounted', 'idle'):
+                with self.subTest(fault=fault, state=state):
+                    self.state.write_text(state)
+                    self.refused_reset(case)
+
+    def test_s2d_reset_compares_the_recorded_small_facility_despite_overrides(self):
+        """R-303 D. Only the recorded paths, not the ones supplied today, expose the collision."""
+        case = self.recorded()
+        for key in ('image', 'mount'):
+            with self.subTest(key=key):
+                self.state.write_text('mounted')
+                small = {**self.old, key: self.clone[key]}
+                self.json.write_text(json.dumps({'m4': {'enospc': small, 'enospc_clone': self.clone}}))
+                self.refused_reset(case)
 
     def test_s2d_resume_after_mount_chown_or_record_error(self):
         for fail in ('chown', 'findmnt', 'losetup'):
