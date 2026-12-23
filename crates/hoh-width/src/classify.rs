@@ -99,8 +99,27 @@ pub struct Pane {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stage {
     pub outer: Screen,
+    /// On the tmux paths, the outer screen as tmux's own drawing of the bytes left it, before anything asked tmux to
+    /// draw it again; `outer` is after that. Only where [`live_differs`].
+    pub live: Option<Screen>,
     pub pane: Option<Pane>,
     pub dsr: Option<[u16; 2]>,
+}
+
+/// Whether tmux's own drawing left another screen (`live`) than its redraw did (`outer`): any cell, or the cursor.
+///
+/// One pair of cursors is the same place. After a glyph in the last column tmux's pane waits there for the wrap (column
+/// 128) and so does the outer terminal; a redraw puts the outer cursor back on column 127, where a user sees it in both.
+/// A `live` cursor that waits while the pane does not is a drift.
+pub fn live_differs(live: &Screen, outer: &Screen, pane: &Pane) -> bool {
+    let row = pane.origin[0].saturating_add(pane.cursor[0]);
+    let wrap = pane.origin[1].saturating_add(COLUMNS);
+    let waits = pane.cursor[1] == COLUMNS
+        && live.cursor == [row, wrap]
+        && outer.cursor == [row, wrap.saturating_sub(1)];
+    (live.cursor != outer.cursor && !waits)
+        || live.cells.len() != outer.cells.len()
+        || live.cells.iter().any(|cell| !outer.cells.contains(cell))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,6 +241,10 @@ pub fn classify_cases(cases: &[Case], item: &[u32]) -> Result<Classified, Classi
         let before = &case.before_ruler;
         let after = &case.after_ruler;
         for stage in [before, after] {
+            // A user sees both screens (CR-028 §4 rule 2: the outer cells and cursor as they were measured).
+            if stage.live.is_some() {
+                reasons.insert("live-outer-drift".to_owned());
+            }
             if let Some(pane) = &stage.pane {
                 let absolute = [
                     pane.cursor[0] + pane.origin[0],

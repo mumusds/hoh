@@ -50,8 +50,51 @@ pub struct SnapPane {
 #[serde(deny_unknown_fields)]
 pub struct SnapStage {
     outer: SnapScreen,
+    /// What the outer terminal showed before tmux was asked to draw it once more, where that was something else.
+    #[serde(default, deserialize_with = "a_screen")]
+    live: Option<SnapScreen>,
     pane: Option<SnapPane>,
     dsr: Option<[u16; 2]>,
+}
+
+fn a_screen<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<SnapScreen>, D::Error> {
+    Ok(Some(SnapScreen::deserialize(input)?))
+}
+
+impl SnapStage {
+    /// Why this stage may not carry the `live` it has on `path` (Amendment 7, L2); `None` when it may, or has none.
+    fn live_refused(&self, path: PathKind) -> Option<&'static str> {
+        let live = self.live.as_ref()?;
+        let pane = match path {
+            PathKind::Tmux | PathKind::SshTmux => self.pane.as_ref(),
+            PathKind::Direct | PathKind::Ssh => None,
+        };
+        let Some(pane) = pane else {
+            return Some("live without a pane");
+        };
+        // The place a user sees the cursor in: where the pane says that it waits for the wrap behind the last column, a
+        // cursor that waits there with it is seen on the last column.
+        let last = pane.origin[1].saturating_add(COLUMNS).saturating_sub(1);
+        let waits = pane.cursor[1] == COLUMNS
+            && live.cursor
+                == [
+                    pane.origin[0].saturating_add(pane.cursor[0]),
+                    last.saturating_add(1),
+                ];
+        let seen = if waits {
+            [live.cursor[0], last]
+        } else {
+            live.cursor
+        };
+        let place = |screen: &SnapScreen| {
+            let cells = screen.cells.iter().cloned();
+            cells
+                .map(|SnapCell(row, col, text, wide, rest)| ((row, col), (text, wide, rest)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let same = seen == self.outer.cursor && place(live) == place(&self.outer);
+        same.then_some("live shows what outer shows")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -145,7 +188,7 @@ impl RawCommittedTable {
             "ssh-tmux" => PathKind::SshTmux,
             other => panic!("unknown path in committed table: {other}"),
         };
-        let observations = value["observations"]
+        let observations: Vec<RawObservation> = value["observations"]
             .as_array()
             .unwrap()
             .iter()
@@ -160,6 +203,16 @@ impl RawCommittedTable {
                 cases: serde_json::from_value(o["cases"].clone()).unwrap(),
             })
             .collect();
+        for case in observations.iter().flat_map(|o| &o.cases) {
+            for stage in [&case.before_ruler, &case.after_ruler] {
+                if let Some(why) = stage.live_refused(path) {
+                    panic!(
+                        "committed table: {why}, case {:?}x{}",
+                        case.start, case.copies
+                    );
+                }
+            }
+        }
         let ranges = value["ranges"]
             .as_array()
             .unwrap()
@@ -427,6 +480,10 @@ pub fn classify_four_cases(
                 .unwrap_or([0, 0]);
             if raw_cells_refused(&stage.outer.cells, origin) {
                 reasons.insert("unpaired-continuation".to_owned());
+            }
+            // CR-028 §4 rule 2 judges every screen the outer terminal showed, not only the last.
+            if stage.live.is_some() {
+                reasons.insert("live-outer-drift".to_owned());
             }
         }
         if index == 0 && span <= 0 {

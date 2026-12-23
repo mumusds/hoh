@@ -650,7 +650,15 @@ impl Transport {
             self.pty.wait_marker(marker, &self.stop)?;
         }
         let (outer, wire) = self.pty.snapshot(item)?;
-        Ok((Stage { outer, pane, dsr }, wire))
+        Ok((
+            Stage {
+                outer,
+                live: None,
+                pane,
+                dsr,
+            },
+            wire,
+        ))
     }
 
     pub fn measure(&mut self, item: &[u32]) -> Result<(Observation, Vec<Vec<u8>>)> {
