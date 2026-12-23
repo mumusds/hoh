@@ -34,7 +34,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-const COLUMNS: [u16; 3] = [80, 120, 180];
+pub(super) const COLUMNS: [u16; 3] = [80, 120, 180];
 const ROWS: u16 = 50;
 const RULER: &str = "0123456789";
 const PROMPT: &str = "> ";
@@ -42,14 +42,14 @@ const PROMPT: &str = "> ";
 const LEFT: &str = "~";
 
 #[derive(Clone, Debug)]
-struct Cluster {
-    text: String,
-    span: u16,
+pub(super) struct Cluster {
+    pub(super) text: String,
+    pub(super) span: u16,
 }
 
 /// The clusters of the cases: a decision-2 eligible one, and rule-3 safe ones of two and four columns.
 #[derive(Clone)]
-struct Clusters {
+pub(super) struct Clusters {
     eligible: Cluster,
     /// The last eligible item of the tables, for the last column only.
     eligible_end: Cluster,
@@ -63,7 +63,7 @@ impl Clusters {
     }
 }
 
-fn clusters() -> R<&'static Clusters> {
+pub(super) fn clusters() -> R<&'static Clusters> {
     static PICKED: OnceLock<Result<Clusters, String>> = OnceLock::new();
     PICKED
         .get_or_init(|| pick().map_err(|e| e.to_string()))
@@ -103,15 +103,15 @@ fn pick() -> R<Clusters> {
 /// One line of the input: `before` ASCII cells, the cluster, then the ruler or nothing; and where the cluster must be
 /// (row within the line, column).
 #[derive(Clone)]
-struct Case {
-    name: String,
+pub(super) struct Case {
+    pub(super) name: String,
     before: u16,
-    cluster: Cluster,
+    pub(super) cluster: Cluster,
     ruler: bool,
-    at: (usize, u16),
+    pub(super) at: (usize, u16),
 }
 
-fn cases(width: u16, picked: &Clusters) -> Vec<Case> {
+pub(super) fn cases(width: u16, picked: &Clusters) -> Vec<Case> {
     let mut cases = Vec::new();
     for ruler in [false, true] {
         let tail = if ruler { "-ruler" } else { "" };
@@ -148,10 +148,10 @@ fn cases(width: u16, picked: &Clusters) -> Vec<Case> {
 }
 
 /// A head: where it starts, its text, its columns.
-type Head = (u16, String, u16);
+pub(super) type Head = (u16, String, u16);
 
 impl Case {
-    fn line(&self) -> String {
+    pub(super) fn line(&self) -> String {
         let ruler = if self.ruler { RULER } else { "" };
         format!(
             "{}{}{ruler}",
@@ -168,7 +168,7 @@ impl Case {
     }
 
     /// The rows this line must take in a terminal of `width` columns.
-    fn rows(&self, width: u16) -> Vec<Vec<Head>> {
+    pub(super) fn rows(&self, width: u16) -> Vec<Vec<Head>> {
         let ascii = |from: u16, text: &str| -> Vec<Head> {
             (from..)
                 .zip(text.chars())

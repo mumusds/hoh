@@ -15,6 +15,8 @@
 //! path (`keyboard/width.rs`; CR-048 decision 2 proof 2, CR048-001), one record per width for the same gate.
 //! `test_015_01_corpus_<path>` (2b-2 S2) is every item of the corpus drawn and judged on that path
 //! (`keyboard/corpus.rs`), one record for the same gate. Both are parts of AC-015-01, not the whole of it.
+//! `test_015_01_reports_<path>` (2b-2 S4), on the two tmux paths, is what tmux itself reports directly behind the cluster
+//! of each last-column and exact-fit case (`keyboard/pane_report.rs`), one record per width.
 
 #![cfg(feature = "tui-acceptance")]
 #![forbid(clippy::disallowed_methods)]
@@ -159,4 +161,22 @@ fn test_015_01_corpus_tmux() -> R {
 #[test]
 fn test_015_01_corpus_ssh_tmux() -> R {
     run_corpus(Kind::SshTmux { mouse: false })
+}
+
+/// tmux's own report behind the cluster of every last-column and exact-fit case; the path's identity comes first (`install`).
+fn run_reports(kind: Kind) -> R {
+    let _scope = transport::PathScope::enter();
+    transport::enforce();
+    transport::install(kind)?;
+    keyboard::pane_report::run_reports()
+}
+
+#[test]
+fn test_015_01_reports_tmux() -> R {
+    run_reports(Kind::Tmux { mouse: false })
+}
+
+#[test]
+fn test_015_01_reports_ssh_tmux() -> R {
+    run_reports(Kind::SshTmux { mouse: false })
 }

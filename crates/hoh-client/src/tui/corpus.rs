@@ -290,6 +290,24 @@ mod tests {
         assert!(items.starts_with(want), "{items:?}");
     }
 
+    /// A slot of several rows holds its text in the rows the canvas breaks it into: a cluster one column too wide for
+    /// the row moves whole, one that just fits stays, and the terminal is asked directly behind either.
+    #[test]
+    fn t07s4b2d_a_slot_of_several_rows_is_broken_by_the_canvas() {
+        let line = "78-78-78-78-78-4E2D-7C 0 2";
+        for (width, want) in [
+            (
+                6,
+                "\x1b[6n\x1b[1;1Hxxxxx\x1b[6n\x1b[2;1H中\x1b[6n\x1b[2;3H|",
+            ),
+            (7, "\x1b[6n\x1b[1;1Hxxxxx中\x1b[6n\x1b[2;1H|"),
+        ] {
+            let draws = sent(&format!("0 0 0 {width} {line}\n"));
+            let items = String::from_utf8(draws[0].1.clone()).expect("UTF-8");
+            assert!(items.starts_with(want), "{width} columns: {items:?}");
+        }
+    }
+
     #[test]
     fn t07s4b2c_a_line_that_is_no_slot_is_refused() {
         for line in [

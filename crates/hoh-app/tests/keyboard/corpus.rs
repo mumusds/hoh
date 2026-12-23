@@ -408,7 +408,7 @@ impl Slave for Wire {
 }
 
 impl Wire {
-    fn new() -> R<Self> {
+    fn new(columns: u16) -> R<Self> {
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
         grantpt(&master)?;
         unlockpt(&master)?;
@@ -417,7 +417,7 @@ impl Wire {
         let slave = rustix::fs::open(name.as_c_str(), flags, Mode::empty())?;
         let size = rustix::termios::Winsize {
             ws_row: ROWS,
-            ws_col: COLUMNS,
+            ws_col: columns,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
@@ -428,7 +428,7 @@ impl Wire {
             slave,
             parser: vt100::Parser::new_with_callbacks(
                 cells(ROWS)?,
-                cells(COLUMNS)?,
+                cells(columns)?,
                 0,
                 Answers::default(),
             ),
@@ -466,17 +466,18 @@ type Claim = (u16, u16, Vec<(String, u16)>);
 /// What hoh wrote down of one frame: what it sent to blank the frame before, then the frame, what its canvas claimed for
 /// each slot, and what it read back.
 #[derive(Debug, Default)]
-struct Record {
-    clear: String,
-    items: String,
+pub(super) struct Record {
+    pub(super) clear: String,
+    pub(super) items: String,
     heads: Vec<Claim>,
-    reports: String,
+    pub(super) reports: String,
 }
 
 /// hoh drawing a list on the active path.
-struct Session {
+pub(super) struct Session {
     launched: Launched,
     wire: Wire,
+    columns: u16,
     kind: Kind,
     frames: PathBuf,
     /// How much of `frames` was read, and what is not a whole line yet.
@@ -489,7 +490,7 @@ struct Session {
 }
 
 impl Session {
-    fn open(list: &str) -> R<Self> {
+    pub(super) fn open(list: &str, columns: u16) -> R<Self> {
         let dir = tempfile::Builder::new().prefix("m4t07-s4b-").tempdir()?;
         let root = std::fs::canonicalize(dir.path())?;
         let (work, project) = (root.join("corpus"), root.join("p"));
@@ -498,7 +499,7 @@ impl Session {
         // No other entry of hoh gets past this file (exit 78), so nothing here can look for or start a host.
         std::fs::write(project.join(".hoh/config.toml"), "not a configuration\n")?;
         std::fs::write(work.join("slots"), list)?;
-        let wire = Wire::new()?;
+        let wire = Wire::new(columns)?;
         let env = [(
             "HOH_DEBUG_TUI_CORPUS".to_owned(),
             work.display().to_string(),
@@ -507,6 +508,7 @@ impl Session {
         let mut session = Session {
             launched,
             wire,
+            columns,
             kind: transport::active_kind(),
             frames: work.join("frames"),
             file: None,
@@ -564,7 +566,7 @@ impl Session {
     }
 
     /// Frame `n`, and what hoh read after the reports of the frame before.
-    fn frame(&mut self, n: usize) -> R<(Record, String)> {
+    pub(super) fn frame(&mut self, n: usize) -> R<(Record, String)> {
         let line = self.next_line()?;
         let text = |name: &str| -> R<String> {
             Ok(line[name]
@@ -572,9 +574,10 @@ impl Session {
                 .ok_or_else(|| format!("no {name}: {line}"))?
                 .to_owned())
         };
-        if line["frame"] != json!(n) || line["size"] != json!([COLUMNS, ROWS]) {
+        let columns = self.columns;
+        if line["frame"] != json!(n) || line["size"] != json!([columns, ROWS]) {
             return Err(format!(
-                "frame {n} of {COLUMNS}x{ROWS} expected, hoh drew frame {} of {}",
+                "frame {n} of {columns}x{ROWS} expected, hoh drew frame {} of {}",
                 line["frame"], line["size"]
             )
             .into());
@@ -589,7 +592,7 @@ impl Session {
     }
 
     /// Everything of the frame was seen: hoh may draw the next one. Whatever hoh reads before this key is a report.
-    fn step(&mut self) -> R {
+    pub(super) fn step(&mut self) -> R {
         let status = std::fs::read_to_string(format!("/proc/{}/status", self.launched.app_pid));
         let peak = status.unwrap_or_default().lines().find_map(|l| {
             let kib = l.strip_prefix("VmHWM:")?.trim().strip_suffix(" kB")?;
@@ -638,7 +641,7 @@ impl Session {
     }
 
     /// The end: what came after the last frame's reports, and hoh's exit.
-    fn close(mut self) -> R<String> {
+    pub(super) fn close(mut self) -> R<String> {
         let line = self.next_line()?;
         let late = line["late"].as_str().ok_or("no late")?.to_owned();
         if line["end"] != json!(true) {
@@ -668,15 +671,15 @@ impl Session {
 
 /// One `MoveTo` and the text after it.
 #[derive(Clone, Debug, PartialEq)]
-struct Run {
-    row: u16,
-    column: u16,
-    text: String,
+pub(super) struct Run {
+    pub(super) row: u16,
+    pub(super) column: u16,
+    pub(super) text: String,
 }
 
 /// The runs of what hoh sent for one draw. It asks before each `MoveTo` and at the end, and nowhere else; colours and the
 /// hidden cursor are the only other sequences.
-fn runs(sent: &str) -> Result<Vec<Run>, String> {
+pub(super) fn runs(sent: &str) -> Result<Vec<Run>, String> {
     let pieces: Vec<&str> = sent.split(ASK).collect();
     let [first, middle @ .., last] = &pieces[..] else {
         return Err(format!("hoh asked nothing in {sent:?}"));
@@ -727,7 +730,7 @@ fn plain(text: &str) -> Result<String, String> {
 }
 
 /// The answers to `CSI 6n`, `(row, column)` from zero.
-fn reports(read: &str) -> Result<Vec<(u16, u16)>, String> {
+pub(super) fn reports(read: &str) -> Result<Vec<(u16, u16)>, String> {
     let mut out = Vec::new();
     for piece in read.split_inclusive('R') {
         let at = piece
@@ -1185,7 +1188,7 @@ fn run(
     tamper: impl Fn(usize, &mut Record),
     settled: impl Fn(usize, &[Finding]) -> bool,
 ) -> R<Outcome> {
-    let mut session = Session::open(&list(drawn.iter().map(Vec::as_slice))?)?;
+    let mut session = Session::open(&list(drawn.iter().map(Vec::as_slice))?, COLUMNS)?;
     let mut out = Outcome::default();
     let mut before = Before::first();
     let late = |n: usize, late: &str, out: &mut Outcome| {

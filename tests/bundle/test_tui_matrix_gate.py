@@ -235,10 +235,10 @@ class CorpusGateTests(unittest.TestCase):
         doc = copy.deepcopy(COMMITTED)
         for entry in doc["paths"].values():
             entry["not_applicable"] = entry["mouse_on_not_applicable"] = []
-        plain = [dict(r, not_applicable=[]) for r in records()] + width_records()
+        plain = [dict(r, not_applicable=[]) for r in records()] + width_records() + report_records()
         with tempfile.TemporaryDirectory(prefix="t07b2-gate-") as at:
             files = {name: Path(at) / name for name in ("log", "manifest", "record")}
-            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS), encoding="utf-8")
+            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS, *REPORT_TESTS), encoding="utf-8")
             files["manifest"].write_text(json.dumps(doc), encoding="utf-8")
             argv = [word for name, path in files.items() for word in (f"--{name}", str(path))]
             for recs, code in ((plain, 1), (plain + corpus_records(), 0)):
@@ -269,6 +269,81 @@ class CorpusGateTests(unittest.TestCase):
         ):
             with self.subTest(summary=bad):
                 self.assertEqual(len(GATE.incomplete(whole.replace(good, bad))), 1)
+
+
+REPORT_TESTS = ("test_015_01_reports_tmux", "test_015_01_reports_ssh_tmux")
+
+
+def report_records() -> list[dict]:
+    """One record per tmux path and width, with the cases the committed manifest names."""
+    return [
+        {"path": path_id, "pane_reports": {"columns": columns, "cases": list(entry["pane_reports"]["cases"])}}
+        for path_id, entry in COMMITTED["paths"].items()
+        if "pane_reports" in entry
+        for columns in entry["pane_reports"]["columns"]
+    ]
+
+
+class PaneReportGateTests(unittest.TestCase):
+    """M4-T07 S4b-2 2b-2 S4 (DC-T07S4B2-STEP2 Amendment 5): tmux's own report behind the cluster of every last-column case."""
+
+    def problems(self, log=None, doc=None, recs=None) -> list[str]:
+        return GATE.missing_reports(
+            log or log_for(*REPORT_TESTS), doc or COMMITTED, report_records() if recs is None else recs
+        )
+
+    def test_t07s4b2d_the_committed_manifest_and_a_complete_run_pass(self) -> None:
+        self.assertEqual(self.problems(), [])
+        self.assertEqual(len(report_records()), 6)
+        # The cases are the last-column ones without the composer's, on the tmux paths alone.
+        for path_id, entry in COMMITTED["paths"].items():
+            want = [c for c in entry["last_column"]["cases"] if not c.startswith("cursor-")]
+            got = entry.get("pane_reports")
+            self.assertEqual(got, {"columns": [80, 120, 180], "cases": want} if "tmux" in path_id else None)
+
+    def test_t07s4b2d_a_missing_test_width_case_or_manifest_entry_fails(self) -> None:
+        for name in REPORT_TESTS:
+            failed = log_for(*REPORT_TESTS).replace(f"test {name} ... ok", f"test {name} ... FAILED")
+            for log in (failed, log_for(*[n for n in REPORT_TESTS if n != name])):
+                self.assertEqual(self.problems(log=log), [f"{name} did not pass"])
+        for at, gone in enumerate(report_records()):
+            label = f"{gone['path']} at {gone['pane_reports']['columns']} columns"
+            recs = [r for r in report_records() if r != gone]
+            self.assertEqual(self.problems(recs=recs), [f"{label}: 0 records of tmux's reports, exactly one required"])
+            self.assertEqual(
+                self.problems(recs=report_records() + [gone]),
+                [f"{label}: 2 records of tmux's reports, exactly one required"],
+            )
+            recs = report_records()
+            case = recs[at]["pane_reports"]["cases"].pop(at)
+            self.assertEqual(self.problems(recs=recs), [f"{label}: tmux's reports not finished {[case]}"])
+        for path_id in ("tmux", "ssh-tmux"):
+            for key in ("columns", "cases", None):
+                doc = copy.deepcopy(COMMITTED)
+                if key is None:
+                    del doc["paths"][path_id]["pane_reports"]
+                else:
+                    doc["paths"][path_id]["pane_reports"][key].pop()
+                problems = self.problems(doc=doc)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(f"path {path_id}: manifest pane_reports", problems[0])
+
+    def test_t07s4b2d_a_run_without_tmuxs_reports_is_refused(self) -> None:
+        # main() joins the parts: the log passes them all, the record file has none of tmux's reports.
+        doc = copy.deepcopy(COMMITTED)
+        for entry in doc["paths"].values():
+            entry["not_applicable"] = entry["mouse_on_not_applicable"] = []
+        plain = [dict(r, not_applicable=[]) for r in records()] + width_records() + corpus_records()
+        with tempfile.TemporaryDirectory(prefix="t07b2-gate-") as at:
+            files = {name: Path(at) / name for name in ("log", "manifest", "record")}
+            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS, *REPORT_TESTS), encoding="utf-8")
+            files["manifest"].write_text(json.dumps(doc), encoding="utf-8")
+            argv = [word for name, path in files.items() for word in (f"--{name}", str(path))]
+            for recs, code in ((plain, 1), (plain + report_records(), 0)):
+                files["record"].write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+                with contextlib.redirect_stderr(io.StringIO()) as said:
+                    self.assertEqual(GATE.main(argv), code, said.getvalue())
+                self.assertEqual(said.getvalue().count("0 records of tmux's reports"), 6 * code)
 
 
 class LastColumnGateTests(unittest.TestCase):
@@ -322,10 +397,10 @@ class LastColumnGateTests(unittest.TestCase):
         doc = copy.deepcopy(COMMITTED)
         for entry in doc["paths"].values():
             entry["not_applicable"] = entry["mouse_on_not_applicable"] = []
-        plain = [dict(r, not_applicable=[]) for r in records()]
+        plain = [dict(r, not_applicable=[]) for r in records()] + report_records()
         with tempfile.TemporaryDirectory(prefix="t07b1-gate-") as at:
             files = {name: Path(at) / name for name in ("log", "manifest", "record")}
-            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS), encoding="utf-8")
+            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS, *REPORT_TESTS), encoding="utf-8")
             files["manifest"].write_text(json.dumps(doc), encoding="utf-8")
             argv = [word for name, path in files.items() for word in (f"--{name}", str(path))]
             for recs, code in ((plain + corpus_records(), 1), (plain + width_records() + corpus_records(), 0)):
