@@ -747,6 +747,13 @@ class T10S2CRound(unittest.TestCase):
         ev = self.evidence()
         code, record = self.measured(ev, broken=True)
         self.assertEqual((code, self.reasons(record)), (1, ('NOT_RUN', 'NOT_REACHED')))
+        # A phase that fails before it has anything leaves the round's record too (S2C2-R-112).
+        ev = self.evidence()
+        (ev / 'm4/builds.json').unlink()
+        with self.assertRaises(self.collect.CollectError):
+            self.measured(ev)
+        self.assertEqual(self.reasons(self.record(ev)), ('NOT_RUN', 'NOT_REACHED'))
+        self.assertEqual([(ev / 'm4' / n).exists() for n in ('private.json', 'units/record.json')], [False, False])
 
     def test_s2c_round_refuses_a_clone_whose_backfill_did_not_pass(self):
         kill = json.loads((self.evidence() / 'm4/backfill/backfill-kill.json').read_text())['backfill']
@@ -946,7 +953,7 @@ class T10S2CRound(unittest.TestCase):
 
         def facility(this, ledger):
             seen(this, ledger)
-            raise private.SetupError('DRIVER_IDENTITY_UNREAD', dict(driver='x'))
+            raise private.SetupError('DRIVER_IDENTITY_UNREAD', dict(host_json=dict(token='SECRET')))
 
         def bug(this, ledger):
             seen(this, ledger)
@@ -976,6 +983,20 @@ class T10S2CRound(unittest.TestCase):
                                  ['m4/tui-block/session.json'])
                 [row] = json.loads((ev / 'm4/tui-block/session.json').read_text())['resources']
                 self.assertEqual((row['kind'], row['ended']), ('host', True))
+                # The phase's log says why, and nothing of what a setup error carries (host.json has the host's token).
+                self.assertIn(failure, ' '.join(self.said))
+                self.assertNotIn('SECRET', ' '.join(self.said) + (ev / 'm4/tui-block/session.json').read_text())
+
+    def test_s2c_a_stop_that_raises_leaves_its_type_alone_in_the_record(self):
+        def session(this, ledger):
+            def stop():
+                raise private.SetupError('HOST_STOP', dict(host_json=dict(token='SECRET')))
+            ledger.register('host', 'h', stop=stop, ended=lambda: True)
+        ev = self.evidence()
+        self.measured(ev, session)
+        text = (ev / 'm4/tui-block/session.json').read_text()
+        self.assertEqual([r['stop_error'] for r in json.loads(text)['resources']], ['SetupError'])
+        self.assertNotIn('SECRET', text + ' '.join(self.said))
 
     def test_s2c_the_session_goes_step_by_step_and_an_unbound_run_passes_no_clause(self):
         import tui_path, tui_setup
@@ -1298,7 +1319,7 @@ class T10S2CBarriers(unittest.TestCase):
     def test_s2c_the_idle_window_lies_between_a_ready_index_read_and_a_second_one(self):
         order, row = self.idle_of([])
         self.assertEqual(order, ['end', 'index', 'index'])
-        times = [row['load']['ended_mono_ns'], row['before']['start_mono_ns'], row['before']['end_mono_ns'],
+        times = [row['bursts_ended_mono_ns'], row['load']['ended_mono_ns'], row['before']['start_mono_ns'], row['before']['end_mono_ns'],
                  row['start_mono_ns'], row['end_mono_ns'], row['after']['start_mono_ns'], row['after']['end_mono_ns']]
         self.assertEqual(times, sorted(times))
         self.assertGreaterEqual(row['end_mono_ns'] - row['start_mono_ns'], 50_000_000)
@@ -1311,19 +1332,27 @@ class T10S2CBarriers(unittest.TestCase):
         # An index that does not become ready in time is recorded as it was read, and the driver goes on.
         order, row = self.idle_of([dict(indexed_through=8)] * 99, end=0.3)
         self.assertEqual((row['before']['indexed_through'], row['after']['indexed_through']), (8, 8))
+        self.assertEqual((row['start_mono_ns'], row['end_mono_ns']), (None, None))
 
-    def idle_of(self, changes, end=60):
-        """`idle` with these reads: each differs from a ready one by its own change."""
+    def test_s2c_a_ready_index_read_that_came_after_its_bound_opens_no_window(self):
+        with mock.patch.object(self.round.tui_setup, 'INDEX_S', 0.1):
+            order, row = self.idle_of([], slow=0.2)
+        self.assertEqual((order, row['before']['state']), (['end', 'index', 'index'], 'ready'))
+        self.assertEqual((row['start_mono_ns'], row['end_mono_ns']), (None, None))
+
+    def idle_of(self, changes, end=60, slow=0):
+        """`idle` with these reads: each differs from a ready one by its own change, and takes `slow` seconds."""
         order, changes = [], iter(changes)
 
         def index():
             order.append('index')
             at = time.monotonic_ns()
+            time.sleep(slow)
             read = dict(state='ready', generation=1, indexed_through=9, watermark=9)
             return dict(read, start_mono_ns=at, end_mono_ns=time.monotonic_ns()) | next(changes, {})
         chain = types.SimpleNamespace(end=Deadline.after(end), index=index, end_load=lambda: order.append('end') or dict(
             attempt_id='a', state='SETTLED', ended_mono_ns=time.monotonic_ns()))
-        seen = dict(idle=None)
+        seen = dict(idle=None, bursts=[dict(last_mono_ns=1), dict(last_mono_ns=time.monotonic_ns())])
         self.round.idle(chain, self.d, self.done, seen, 0.05)
         self.assertEqual(json.loads((self.d / 'hold-180x40-1.on').read_text()), dict(id='t10-idle'))
         return order, seen['idle']
@@ -1422,7 +1451,7 @@ class T10S2CWindows(unittest.TestCase):
         """The round's facts of a proven idle window, one second after the last answer."""
         at, second = self.last, 1_000_000_000
         read = dict(state='ready', generation=4, indexed_through=900, watermark=900)
-        idle = dict(load=dict(attempt_id='a', state='SETTLED', ended_mono_ns=at + second),
+        idle = dict(bursts_ended_mono_ns=at + second - 5, load=dict(attempt_id='a', state='SETTLED', ended_mono_ns=at + second),
                     before=dict(read, start_mono_ns=at + 2 * second, end_mono_ns=at + 2 * second + 5),
                     start_mono_ns=at + 2 * second + 6, end_mono_ns=at + 13 * second,
                     after=dict(read, start_mono_ns=at + 13 * second + 1, end_mono_ns=at + 13 * second + 7))
@@ -1455,9 +1484,15 @@ class T10S2CWindows(unittest.TestCase):
                 ('the first read inside the window', dict(before__end_mono_ns=at + 2 * second + 7), 'IDLE_NOT_BRACKETED'),
                 ('the second read inside the window', dict(after__start_mono_ns=at + 13 * second - 1), 'IDLE_NOT_BRACKETED'),
                 ('the load ended after the first read', dict(load__ended_mono_ns=at + 2 * second + 1), 'IDLE_NOT_BRACKETED'),
+                ('the load ended before its last burst', dict(bursts_ended_mono_ns=at + second + 1), 'IDLE_NOT_BRACKETED'),
+                ('a lower watermark', dict(after__watermark=1), 'INDEX_REGRESSED'),
+                ('a lower index', dict(before__indexed_through=901), 'INDEX_REGRESSED'),
+                ('a window that did not open', dict(start_mono_ns=None, end_mono_ns=None), 'IDLE_NOT_OPENED'),
+                ('no window after a read that was not ready', dict(
+                    before__indexed_through=1, start_mono_ns=None, end_mono_ns=None), 'INDEX_NOT_READY'),
                 ('the load alive', dict(load__state=None, load__ended_mono_ns=None), 'LOAD_ALIVE'),
                 ('the load running', dict(load__state='RUNNING'), 'LOAD_ALIVE'),
-                ('an input at its start', dict(load__ended_mono_ns=at - 9, before__start_mono_ns=at - 8,
+                ('an input at its start', dict(bursts_ended_mono_ns=at - 10, load__ended_mono_ns=at - 9, before__start_mono_ns=at - 8,
                                                before__end_mono_ns=at - 7, start_mono_ns=at + 2_000_000), 'INPUT_IN_IDLE')):
             with self.subTest(why):
                 got = self.round.rss_windows(self.model, self.idle(**change))
@@ -1465,15 +1500,31 @@ class T10S2CWindows(unittest.TestCase):
                 clause = self.round.rss_clause(self.model, dict(idle=self.idle(**change)), None)
                 self.assertEqual((clause['status'], clause['reason']), ('NOT_RUN', reason))
 
+    def test_s2c_events_in_the_idle_window_are_counted_by_when_they_can_have_been_written(self):
+        # E7: an event's write lies after `since` and at or before `by`; when it was logged says nothing (S2C2-R-110).
+        start, end = self.idle()['start_mono_ns'], self.idle()['end_mono_ns']
+        for since, by, at, want in (
+                (start, start + 1, start + 2, (1, 1)), (end - 1, end, end + 9, (1, 1)), (start - 1, start + 1, start + 2, (0, 1)),
+                (end - 1, end + 1, end + 1, (0, 1)), (start - 9, end + 9, end + 9, (0, 1)), (start - 9, start - 1, start + 5, (0, 0)),
+                (end, end + 1, end + 1, (0, 0))):
+            with self.subTest(since=since - start, by=by - start):
+                event = types.SimpleNamespace(since=since, by=by, at=at)
+                model = mock.Mock(wraps=self.model, events=(event,), invalid=(), **{
+                    k: getattr(self.model, k) for k in ('sights', 'paced', 'samples', 'attach')})
+                with mock.patch.object(self.path, '_why', lambda _m: None):
+                    got = self.round.rss_windows(model, self.idle())
+                self.assertEqual(got['events_in_idle'], dict(zip(('surely', 'possibly'), want)), got)
+
     def test_s2c_a_missing_or_mistyped_window_fact_fails_and_is_named(self):
-        for path in ('load', 'load__state', 'load__ended_mono_ns', 'start_mono_ns', 'end_mono_ns', 'before', 'after',
+        for path in ('load', 'load__attempt_id', 'load__state', 'load__ended_mono_ns', 'bursts_ended_mono_ns', 'start_mono_ns',
+                     'end_mono_ns', 'before', 'after',
                      *(f'{read}__{k}' for read in ('before', 'after') for k in (
                          'start_mono_ns', 'end_mono_ns', 'state', 'generation', 'indexed_through', 'watermark'))):
-            for value in (KeyError, True, 1.5, [7]):
+            for value in (KeyError, True, 1.5, [7], -1):
                 with self.subTest(path=path, value=value):
                     got = self.round.rss_windows(self.model, self.idle(**{path: value}))
                     self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBSERVATION_INVALID'), got)
-                    self.assertTrue(('idle.' + path.replace('__', '.')).startswith(got['error'].removesuffix('.state'))
+                    self.assertTrue(('idle.' + path.replace('__', '.')).startswith(got['error'].removesuffix('.attempt_id'))
                                     or got['error'].startswith('idle.' + path.replace('__', '.')), got)
         for idle in (None, [], 'idle'):
             self.assertEqual(self.round.rss_windows(self.model, idle)['reason'], 'OBSERVATION_INVALID')
