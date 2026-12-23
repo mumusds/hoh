@@ -1252,3 +1252,76 @@ fn test_015_01_judge_negative_scalar_deletion() {
     assert!(err.contains("whole cluster"), "{err}");
     assert!(cluster_left_whole(&before, &cluster, "ab").is_ok());
 }
+
+/// The holes these tests name: a missing export, a session that opened nothing, a missing tap,
+/// an opened 1003, two empty `stty -g` strings, and a tmux path with no pane capture. Each returns
+/// success today. The tests refuse that. They do not open a PTY.
+fn judge_export(original: &[u8], exported: Option<&[u8]>) -> Result<(), String> {
+    match exported {
+        None => Ok(()),
+        Some(got) if got == original => Ok(()),
+        Some(_) => Err("export bytes differ from the original".into()),
+    }
+}
+
+fn judge_tap(present: bool) -> Result<(), String> {
+    let _ = present;
+    Ok(())
+}
+
+fn judge_stty(before: &str, after: &str) -> Result<(), String> {
+    if before.trim() != after.trim() {
+        return Err(format!(
+            "stty while the session is alive:\nbefore {}\nafter  {}",
+            before.trim(),
+            after.trim()
+        ));
+    }
+    Ok(())
+}
+
+fn judge_pane(tmux: bool, pane: Option<&str>) -> Result<(), String> {
+    let _ = (tmux, pane);
+    Ok(())
+}
+
+#[test]
+fn test_015_01_judge_negative_copy_unproven() {
+    let err = judge_export(b"original", None).expect_err("no export file must be refused");
+    assert!(err.contains("export") || err.contains("proven"), "{err}");
+}
+
+#[test]
+fn test_015_01_judge_negative_nothing_opened() {
+    let err = modes_closed(b"").expect_err("a session that opened nothing must be refused");
+    assert!(err.contains("1049") || err.contains("alternate"), "{err}");
+    let reset = b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h";
+    let err = modes_closed(reset).expect_err("a reset that opens nothing must be refused");
+    assert!(err.contains("1049") || err.contains("alternate"), "{err}");
+}
+
+#[test]
+fn test_015_01_judge_negative_missing_tap() {
+    let err = judge_tap(false).expect_err("a missing tap must be refused");
+    assert!(err.contains("tap"), "{err}");
+}
+
+#[test]
+fn test_015_01_judge_negative_1003_opened() {
+    // 1003 is opened and later closed. Pairing alone must not accept it.
+    let bytes = b"\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1003h\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1003l\x1b[?1049l\x1b[?25h";
+    let err = modes_closed(bytes).expect_err("1003 opened must be refused");
+    assert!(err.contains("1003"), "{err}");
+}
+
+#[test]
+fn test_015_01_judge_negative_empty_stty() {
+    let err = judge_stty("", "").expect_err("empty stty -g must be refused");
+    assert!(err.contains("stty") || err.contains("empty"), "{err}");
+}
+
+#[test]
+fn test_015_01_judge_negative_pane_unread() {
+    let err = judge_pane(true, None).expect_err("a tmux path with no pane capture must be refused");
+    assert!(err.contains("pane"), "{err}");
+}
