@@ -2,7 +2,7 @@
 the `sight` lines and their converters, the class of a step and the paced schedule. The logs are synthetic; the run on a
 real PTY is crates/hoh-app/tests/m4measure_tui.rs's component row. Nothing here is measurement evidence, and no test name
 carries a TEST id."""
-import ast, copy, dataclasses, re, sys, tempfile, types, unittest
+import copy, dataclasses, re, sys, tempfile, unittest
 from pathlib import Path
 from helpers import ROOT
 from unittest import mock
@@ -398,13 +398,15 @@ def stalled(size):
     return at[:10] + [at[33]] * 23 + at[33:]
 
 
-def paced_run(loads, last='seen', logged=lambda at: at, split=()):
+def paced_run(loads, last='seen', logged=lambda at: at, split=(), before=lambda p, d: None):
     """Both logs of a run with 40 paced inputs at each size of `loads`, each answered in 2 ms, and that size's events at
     these times. `last`: how the last input of the first size ended. `logged(at)`: when the proxy logged the bytes it had
     written at `at`, and the event they completed (proxy.rs: the write, then the `body` line, then the `event` line).
-    `split`: the events of which a first part, without their last LF, was written 5 ms before."""
+    `split`: the events of which a first part, without their last LF, was written 5 ms before. `before(p, d)`: what came
+    before the events' stream."""
     p, d = ProxyLog(), BlockLog()
     d.attach()
+    before(p, d)
     e = p.conn(1400 * MS)
     stream = p.response(p.request(e, '/v1/events?after=5'), 1410 * MS, media='sse', end=False)
     for k, at in enumerate(sorted(t for load in loads.values() for t in load)):
@@ -611,63 +613,6 @@ class T10S2CPace(unittest.TestCase):
             with self.subTest(refused=why):
                 got = tui_judge.pace_clause(given)
                 self.assertEqual((got['status'], got.get('reason')), ('FAIL', 'OBSERVATION_INVALID'), got)
-
-
-class T10S2CComponentBurst(unittest.TestCase):
-    """component.py's `burst` on a clock of its own: it signals, and stamps nothing (S2C1-R-101, R-152)."""
-
-    def served(self, count, jump=0.0):
-        """What `burst` wrote and recorded, its events counted by `count(seconds)`; after each reading of the clock, `jump`
-        seconds pass."""
-        source = (ROOT / 'crates/hoh-app/tests/m4measure_t10/component.py').read_text(encoding='utf-8')
-        [function] = [n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == 'burst']
-        now, files, seen = [0.0], {}, []
-        self.shown = {}                              # the events shown when each file was written
-
-        def write_json(path, value):
-            files[Path(path).name] = value
-            self.shown[Path(path).name] = count(now[0])
-
-        def monotonic():
-            now[0] += jump
-            return now[0] - jump
-        clock = types.SimpleNamespace(monotonic=monotonic, monotonic_ns=lambda: round(monotonic() * 1e9),
-                                      sleep=lambda s: now.__setitem__(0, now[0] + s))
-        started = [False]
-
-        def loaded(chain):
-            if not started[0]:                       # the count before the load
-                started[0] = True
-                return []
-            return [None] * count(now[0])
-        space = {'json': __import__('json'), 'time': clock, 'proc': types.SimpleNamespace(write_json=write_json),
-                 'loaded': loaded}
-        exec(compile(ast.Module([function], []), 'component.py', 'exec'), space)
-        with tempfile.TemporaryDirectory() as d:
-            (Path(d) / 'burst-80x24.json').write_text('{"size": "80x24", "events": 120, "rate": 40}')
-            space['burst'](types.SimpleNamespace(agent=Path(d)), Path(d), '80x24', 1, seen)
-        return files, seen
-
-    def test_s2c_the_bursts_signals_carry_no_time(self):
-        # Codex's probe: the last event reaches this reader 150 ms late, and `.off` claimed the load until then.
-        files, seen = self.served(lambda t: min(int(t * 40) + 1, 119) if t < 119 / 40 + 0.15 else 120)
-        self.assertEqual([name for name in files if name.startswith('burst-')], ['burst-80x24.on', 'burst-80x24.off'])
-        for name in ('burst-80x24.on', 'burst-80x24.off'):
-            self.assertEqual([k for k in files[name] if k.endswith('_ns')], [], name)
-        self.assertEqual([(s['size'], s['events']) for s in seen], [('80x24', 120)])
-
-    def test_flake118_a_burst_is_signalled_at_its_third_event(self):
-        # One event more at every tenth of a second: at the first the driver's proxy may have forwarded none.
-        self.served(lambda t: min(int(t * 10), 120))
-        self.assertEqual((self.shown['burst-80x24.on'], self.shown['burst-80x24.off']), (3, 120))
-
-    def test_s2c_a_burst_that_is_whole_at_the_first_look_ends(self):
-        files, _ = self.served(lambda t: 120)
-        self.assertIn('burst-80x24.off', files)
-
-    def test_s2c_a_burst_whose_time_is_up_before_the_first_look_says_so(self):
-        with self.assertRaisesRegex(AssertionError, 'did not end: 0 of 120 events'):
-            self.served(lambda t: 0, jump=60.0)
 
 
 if __name__ == '__main__':

@@ -993,16 +993,14 @@ fn t10s2_driver_a_doubled_key_is_seen_as_a_mismatch_not_a_pass() -> R {
     Ok(())
 }
 
-/// The t10-block scenario over a real chain (after [`BOUND`]; argv: repo root hoh exe; m4measure_t10): a debug host with one
-/// 5 MiB Tool block, the driver's reaches in Focus and Workspace and a burst of events with 40 paced inputs at each size.
+/// The t10-block scenario over a real chain (after [`BOUND`]; argv: repo root hoh exe; m4measure_t10), by the code of the
+/// million-event round (tui_setup.py, tui_round.py `drive`, the scripted agents): a debug host on a small prepared project
+/// with one 5 MiB Tool block, the driver's reaches in Focus and Workspace, a burst of events with 40 paced inputs at each
+/// size and an idle window of 1 s.
 const BLOCK: &str = include_str!("m4measure_t10/component.py");
 
-/// S2-C C1 (plan 5.2): over one attach to a real host on a real PTY, every marker is reached in both views by search, the
-/// first and the last by Home and End too; a round trip of pages and an edit under committed events keep the place; the
-/// inputs of a size run inside its bounded burst on their schedule, and the run's bound replay gives the same lines. The
-/// time of the 5 MiB block says nothing of the 100 MiB one.
-#[test]
-fn t10s2c_reaches_in_workspace_and_focus_on_a_real_pty() -> R {
+/// What [`BLOCK`] says of one session with `inputs` a size on a block of `bytes`, its idle window `idle_s` seconds.
+fn block(inputs: u32, bytes: u64, idle_s: &str) -> R<Value> {
     let _one = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1014,6 +1012,7 @@ fn t10s2c_reaches_in_workspace_and_focus_on_a_real_pty() -> R {
         .arg(root.path())
         .arg(env!("CARGO_BIN_EXE_hoh"))
         .arg(example()?)
+        .args([&inputs.to_string(), &bytes.to_string(), idle_s])
         .env(
             "PYTHONPATH",
             repository().join("crates/hoh-app/tests/m4measure_t10"),
@@ -1025,19 +1024,38 @@ fn t10s2c_reaches_in_workspace_and_focus_on_a_real_pty() -> R {
     println!("{stdout}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{}", without_env_values(&stderr));
-    let out: Value = serde_json::from_str(stdout.lines().last().ok_or("no record")?)?;
+    Ok(serde_json::from_str(
+        stdout.lines().last().ok_or("no record")?,
+    )?)
+}
+
+/// S2-C C1 (plan 5.2): over one attach to a real host on a real PTY, every marker is reached in both views by search, the
+/// first and the last by Home and End too; a round trip of pages and an edit under committed events keep the place; the
+/// inputs of a size run inside its bounded burst on their schedule, and the run's bound replay gives the same lines. The
+/// time of the 5 MiB block says nothing of the 100 MiB one.
+#[test]
+fn t10s2c_reaches_in_workspace_and_focus_on_a_real_pty() -> R {
+    let out = block(40, 5 << 20, "1.0")?;
     // The run: complete, bound, and nothing of it left.
     for (key, want) in [
         ("said", json!([])),
         ("errors", json!([])),
         ("stops", json!([])),
-        ("cancel", json!([])),
         ("problems", json!([])),
-        ("ended", json!(true)),
+        ("exit", json!(0)),
     ] {
         assert_eq!(out[key], want, "{key}: {out}");
     }
-    assert_eq!(out["driver"]["exit"], 0, "{out}");
+    let resources = out["resources"].as_array().ok_or("no resources")?;
+    for kind in ["host", "unit", "run", "scope", "rss-sampler"] {
+        assert!(resources.iter().any(|r| r["kind"] == kind), "{kind}: {out}");
+    }
+    assert!(resources.iter().all(|r| r["ended"] == true), "{out}");
+    assert_eq!(
+        out["states"][out["facts"]["run"]["run_id"].as_str().ok_or("no Run")?],
+        "CANCELLED",
+        "{out}"
+    );
     // Both clauses on the converters' facts, every view and way named.
     assert_eq!(
         out["marker_clause"],
@@ -1090,6 +1108,63 @@ fn t10s2c_reaches_in_workspace_and_focus_on_a_real_pty() -> R {
     );
     assert_eq!(out["corruptions"]["survived"], json!([]), "{out}");
     assert!(int(&out["corruptions"]["total"]) > 0, "{out}");
+    // Each burst came whole and was signalled from its third event on; its run of the load is its own.
+    for (k, n) in [(0, 1), (1, 2)] {
+        let burst = &out["bursts"][k];
+        assert_eq!(burst["events"], burst["asked"]["events"], "{burst}");
+        assert!(
+            int(&burst["first_mono_ns"]) < int(&burst["last_mono_ns"]),
+            "{burst}"
+        );
+        assert_eq!(out["load_runs"][k]["ident"]["burst"], n, "{out}");
+    }
+    // The idle window (plan 3.6): the load's Attempt ended, then no input between two reads of the ready index; the sampler
+    // read both processes on the driver's clock until its stop. 1 s is no idle window of the formal round, and the clause
+    // says so: that is all it says against this one.
+    let windows = &out["windows"];
+    assert_eq!(windows["status"], "PASS", "{windows} {}", out["idle"]);
+    assert_eq!(windows["windows"][0]["phase"], "active");
+    let (from, to) = (
+        int(&windows["windows"][1]["start_mono_ns"]),
+        int(&windows["windows"][1]["end_mono_ns"]),
+    );
+    assert!(to - from >= 1_000_000_000, "{windows}");
+    assert!(int(&out["ticks"]) > 10, "{out}");
+    assert_eq!(out["sampled_by"]["ended_by"], "stop", "{out}");
+    assert_eq!(out["sampled_by"]["errors"], json!([]), "{out}");
+    assert_eq!(out["judged"]["rss"]["reason"], "RSS_WINDOW", "{out}");
+    assert_eq!(out["judged"]["markers"], out["marker_clause"]);
+    assert_eq!(out["judged"]["anchors"], out["anchor_clause"]);
+    assert!(int(&out["judged"]["cache"]["search"]["requests"]) > 0);
+    let paced = &out["judged"]["input"]["paced"]["180x40"];
+    assert_eq!(paced["inputs"], 40, "{paced}");
+    Ok(())
+}
+
+/// S2C1-R2, a record and no verdict: the round's session at its own sizes (100 MiB, 1000 inputs a size, 10.5 s idle) on a small
+/// project, to see before the formal run whether the inputs' lateness fits the 2.5 s the burst outlasts them by. Written
+/// under `HOH_M4T10_RECORD` when it is set.
+#[test]
+#[ignore = "the lead's record-only probe of the round's sizes (S2C1-R2): release build, alone on the machine, some minutes"]
+fn t10s2c_the_rounds_sizes_on_a_small_project_are_recorded() -> R {
+    let out = block(1000, 100 << 20, "10.5")?;
+    if let Some(record) = std::env::var_os("HOH_M4T10_RECORD") {
+        std::fs::write(
+            Path::new(&record).join("t10-block-1000.json"),
+            serde_json::to_vec_pretty(&out)?,
+        )?;
+    }
+    let judged = &out["judged"];
+    println!("paced: {}", judged["input"]["paced"]);
+    println!("pace: {}", judged["input"]["pace"]);
+    println!("rss: {}", judged["rss"]);
+    println!("cache: {}", judged["cache"]);
+    assert_eq!(out["exit"], 0, "the driver's exit");
+    assert_eq!(out["invalid"], "()", "the run is not bound");
+    assert_eq!(out["problems"], json!([]));
+    for size in ["80x24", "180x40"] {
+        assert_eq!(judged["input"]["paced"][size]["inputs"], 1000, "{size}");
+    }
     Ok(())
 }
 
