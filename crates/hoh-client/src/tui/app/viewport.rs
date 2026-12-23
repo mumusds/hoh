@@ -1069,6 +1069,12 @@ mod tests {
             assert_eq!(rows(source.content(text)), kept);
             let full = rows(source.content("  #1 note >bcdefghiZ"));
             assert_eq!(full, ["  #1 note ", " >bcdefghi", "Z"]);
+            // Blanks that crossed the boundary never start a row, so none reads as `  #88` (PK5A-R-100).
+            assert_eq!(
+                rows(source.content("  #1 note    #88 x")),
+                ["  #1 note ", "#88 x"]
+            );
+            assert_eq!(rows(source.content("  #1 note    ")), ["  #1 note "]);
         }
         assert_eq!(rows(Content::plain(text)), plain);
     }
