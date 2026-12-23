@@ -6,17 +6,26 @@
 //! - where exactly its span is left (`exact-fit-*`): it takes the row's last cells and what follows starts a new row;
 //! - where one column less than its span is left (`one-over-*`): it moves whole to the next row;
 //!
-//! each without and with the ruler `0123456789` behind it. The clusters and their spans are the independent
+//! each without and with the ruler `0123456789` behind it; and where the whole terminal is one column narrower than a
+//! cluster's span (`narrow-*`) its ASCII fallback is drawn instead. The clusters and their spans are the independent
 //! classifier's choice from the committed tables (`tools/width-oracle`), never a list here or the product's
 //! `Intersection`: `width_oracle.rs` in hoh-client makes it and holds the committed file to it, and this module takes
 //! that file only for the very tables it was made from.
 //!
-//! Layers: the cells of the outer terminal (vt100); under tmux also the pane's rows (`capture-pane -N`) and its cursor.
-//! hoh moves the cursor before whatever follows a head of several columns, so a terminal that gives the head another
-//! span shows a gap or a lost character in those rows. The cursor is compared where hoh shows one, in the composer:
-//! the column computed from the classifier's spans, the outer cursor, tmux's, and the pane's answer to `CSI 6n`. On the
-//! direct and ssh paths the outer terminal is this test's own vt100: it would answer `CSI 6n` with the same cursor, so
-//! no answer of its own is claimed there.
+//! What is judged is what the terminal did, not what hoh meant (T07B1-R-150; Amendment 5). The terminal gets one row
+//! more, so hoh (and tmux) draws every row again, and those bytes are replayed on a vt100 screen that is full of [`LEFT`]
+//! first: a row the frame did not draw shows it. Three layers, each on its own:
+//! - the cells: how many the terminal itself holds a cluster in, a wide cell and its continuation being two, and a cell
+//!   nobody wrote being none of them;
+//! - the cursor directly after the cluster's own bytes, before anything moves it: hoh sends an absolute move before
+//!   whatever follows a head of several columns and at the end of a frame, and after that move the cursor says only where
+//!   hoh wanted it;
+//! - under tmux the pane's rows, column by column (`capture-pane -N`).
+//!
+//! In the composer the column hoh gives the cursor is compared too: with the classifier's spans, the outer cursor,
+//! tmux's, and the pane's answer to `CSI 6n`. All four are read after hoh's own move, so they show that hoh's column is
+//! the classifier's and reached every layer, not how wide anything was drawn. What tmux itself answers directly after a
+//! cluster is not asked here (that needs a report inside hoh's frame: the acceptance surface of slice 2b-2).
 
 use super::{COLS, Client, Fixture, Stopped, WAIT, transport, world};
 use crate::pty::R;
@@ -29,6 +38,8 @@ const COLUMNS: [u16; 3] = [80, 120, 180];
 const ROWS: u16 = 50;
 const RULER: &str = "0123456789";
 const PROMPT: &str = "> ";
+/// What fills the judge's screen before the frame: hoh draws it nowhere in these cases.
+const LEFT: &str = "~";
 
 #[derive(Clone, Debug)]
 struct Cluster {
@@ -37,12 +48,19 @@ struct Cluster {
 }
 
 /// The clusters of the cases: a decision-2 eligible one, and rule-3 safe ones of two and four columns.
+#[derive(Clone)]
 struct Clusters {
     eligible: Cluster,
     /// The last eligible item of the tables, for the last column only.
     eligible_end: Cluster,
     safe2: Cluster,
     safe4: Cluster,
+}
+
+impl Clusters {
+    fn texts(&self) -> [&str; 4] {
+        [&self.eligible, &self.eligible_end, &self.safe2, &self.safe4].map(|c| c.text.as_str())
+    }
 }
 
 fn clusters() -> R<&'static Clusters> {
@@ -83,7 +101,8 @@ fn pick() -> R<Clusters> {
 }
 
 /// One line of the input: `before` ASCII cells, the cluster, then the ruler or nothing; and where the cluster must be
-/// (row within the line, column), written down per case, not computed by a wrapping routine.
+/// (row within the line, column).
+#[derive(Clone)]
 struct Case {
     name: String,
     before: u16,
@@ -134,6 +153,13 @@ impl Case {
         )
     }
 
+    /// The same line, expected with a span `by` columns off: what no layer may accept.
+    fn off(&self, by: i16) -> Self {
+        let mut other = self.clone();
+        other.cluster.span = other.cluster.span.saturating_add_signed(by);
+        other
+    }
+
     /// The rows this line must take in a terminal of `width` columns.
     fn rows(&self, width: u16) -> Vec<Vec<Head>> {
         let ascii = |from: u16, text: &str| -> Vec<Head> {
@@ -162,39 +188,134 @@ fn text_of(row: &[Head]) -> String {
     row.iter().map(|(_, s, _)| s.as_str()).collect()
 }
 
-/// What the outer terminal shows: its cells and its cursor.
-struct Outer(vt100::Parser);
+/// The bytes a terminal got: those before the frame, on a terminal of `was` rows and columns, then the frame's, which
+/// began when it became `size`.
+struct Stream {
+    before: Vec<u8>,
+    was: (u16, u16),
+    frame: Vec<u8>,
+    size: (u16, u16),
+}
 
-impl Outer {
-    fn of(client: &Client, width: u16) -> R<Self> {
+/// A cluster's bytes in the frame: the cursor when they began and directly after them, before the next byte.
+#[derive(Debug)]
+struct Written {
+    text: String,
+    at: (u16, u16),
+    after: (u16, u16),
+}
+
+/// What the terminal shows after a [`Stream`].
+struct Screen {
+    parser: vt100::Parser,
+    size: (u16, u16),
+    written: Vec<Written>,
+}
+
+/// One cell as the terminal holds it.
+#[derive(Clone, Debug, PartialEq)]
+enum Held {
+    /// Erased or never touched: no byte of the frame is in it.
+    Unwritten,
+    /// A space the program wrote.
+    Blank,
+    /// The second half of a wide cell.
+    Tail,
+    /// Its text, and whether the terminal holds it as wide.
+    Text(String, bool),
+    /// No such cell.
+    Outside,
+}
+
+impl Stream {
+    /// What `client`'s terminal got since `redraw` made it `size`.
+    fn of(client: &Client, redraw: &Redraw) -> Self {
+        let mut before = client.pty.output();
+        let frame = before.split_off(redraw.mark);
+        Self {
+            before,
+            was: redraw.was,
+            frame,
+            size: redraw.size,
+        }
+    }
+
+    fn replay(&self, clusters: &[&str]) -> R<Screen> {
         let size = |n: u16| std::num::NonZeroU16::new(n).ok_or("a terminal has a size");
-        let mut parser = vt100::Parser::new(size(ROWS)?, size(width)?, 0);
-        parser.process(&client.pty.output());
-        Ok(Self(parser))
+        let (rows, cols) = self.size;
+        let mut parser = vt100::Parser::new(size(self.was.0)?, size(self.was.1)?, 0);
+        parser.process(&self.before);
+        parser.screen_mut().set_size(size(rows)?, size(cols)?);
+        let mut written = Vec::new();
+        let mut rest = self.frame.as_slice();
+        while let Some((start, text)) = clusters
+            .iter()
+            .filter_map(|text| {
+                let at = rest
+                    .windows(text.len())
+                    .position(|w| w == text.as_bytes())?;
+                Some((at, *text))
+            })
+            .min()
+        {
+            let (until, from) = rest.split_at(start);
+            parser.process(until);
+            let at = parser.screen().cursor_position();
+            let (own, next) = from.split_at(text.len());
+            parser.process(own);
+            written.push(Written {
+                text: text.to_owned(),
+                at,
+                after: parser.screen().cursor_position(),
+            });
+            rest = next;
+        }
+        parser.process(rest);
+        Ok(Screen {
+            parser,
+            size: self.size,
+            written,
+        })
+    }
+}
+
+impl Screen {
+    fn held(&self, y: u16, x: u16) -> Held {
+        match self.parser.screen().cell(y, x) {
+            None => Held::Outside,
+            Some(c) if c.is_wide_continuation() => Held::Tail,
+            Some(c) if !c.has_contents() => Held::Unwritten,
+            Some(c) if c.contents().trim().is_empty() => Held::Blank,
+            Some(c) => Held::Text(c.contents().to_owned(), c.is_wide()),
+        }
     }
 
-    fn cell(&self, y: u16, x: u16) -> String {
-        self.0
-            .screen()
-            .cell(y, x)
-            .map(|c| c.contents().to_owned())
-            .unwrap_or_default()
-    }
-
-    fn row(&self, y: u16, width: u16) -> String {
-        (0..width)
-            .map(|x| self.cell(y, x))
+    fn row(&self, y: u16) -> String {
+        (0..self.size.1)
+            .map(|x| match self.held(y, x) {
+                Held::Text(text, _) => text,
+                Held::Tail | Held::Outside => String::new(),
+                Held::Unwritten | Held::Blank => " ".to_owned(),
+            })
             .collect::<String>()
             .trim_end()
             .to_owned()
     }
 
     fn cursor(&self) -> (u16, u16) {
-        self.0.screen().cursor_position()
+        self.parser.screen().cursor_position()
+    }
+
+    fn cell(&self, y: u16, x: u16) -> String {
+        match self.held(y, x) {
+            Held::Text(text, _) => text,
+            _ => String::new(),
+        }
     }
 
     /// Every head at its columns, and nothing in any other column of the row.
-    fn holds(&self, y: u16, width: u16, heads: &[Head]) -> Result<(), String> {
+    fn holds(&self, y: u16, heads: &[Head]) -> Result<(), String> {
+        let width = self.size.1;
         let mut x = 0;
         for (at, text, span) in heads {
             for gap in x..*at {
@@ -219,6 +340,97 @@ impl Outer {
             }
         }
         Ok(())
+    }
+
+    /// Nothing reads the cursor at the cluster yet: only where hoh put it after the frame.
+    fn cursor_after(&self, y: u16, at: u16, cluster: &Cluster) -> Result<(), String> {
+        let (text, want) = (&cluster.text, (y, at + cluster.span));
+        let here = self.written.iter().find(|w| w.at == (y, at));
+        if here.is_some_and(|w| w.after != want && w.text != *text) {
+            return Err(format!("{text:?}, expected {want:?}"));
+        }
+        Ok(())
+    }
+}
+
+/// One layer's look at a row.
+type Holds<'a> = &'a dyn Fn(u16, &[Head]) -> Result<(), String>;
+
+/// What each layer has against `case`, whose first row is `y`; `None` where a layer accepts it.
+fn judge(
+    case: &Case,
+    y: u16,
+    screen: &Screen,
+    pane: Option<&Pane>,
+) -> Vec<(&'static str, Option<String>)> {
+    let rows = case.rows(screen.size.1);
+    let every = |holds: Holds| {
+        (y..)
+            .zip(&rows)
+            .find_map(|(y, heads)| holds(y, heads).err())
+    };
+    let (down, at) = case.at;
+    let row = y + u16::try_from(down).unwrap_or(u16::MAX);
+    let mut layers = vec![
+        ("cells", every(&|y, heads| screen.holds(y, heads))),
+        ("cursor", screen.cursor_after(row, at, &case.cluster).err()),
+    ];
+    if let Some(pane) = pane {
+        let width = screen.size.1;
+        layers.push(("pane", every(&|y, heads| pane.holds(y, width, heads))));
+    }
+    layers
+}
+
+/// `case` as it is on every layer, and with a span one column too small and too large on none: what each said against
+/// those two.
+fn accepted(case: &Case, y: u16, screen: &Screen, pane: Option<&Pane>) -> Result<Value, String> {
+    let named = |by: i16, layer: &str, what: &str| {
+        format!(
+            "{} ({:?}, {} columns{}, {} cells before it), {layer}: {what}",
+            case.name,
+            case.cluster.text.escape_unicode().to_string(),
+            case.cluster.span,
+            if by == 0 {
+                String::new()
+            } else {
+                format!(" expected as {by:+}")
+            },
+            case.before
+        )
+    };
+    for (layer, against) in judge(case, y, screen, pane) {
+        if let Some(problem) = against {
+            return Err(named(0, layer, &problem));
+        }
+    }
+    let mut refused = serde_json::Map::new();
+    for by in [-1, 1] {
+        let mut said = serde_json::Map::new();
+        for (layer, against) in judge(&case.off(by), y, screen, pane) {
+            let Some(problem) = against else {
+                return Err(named(by, layer, "accepted"));
+            };
+            said.insert(layer.to_owned(), json!(problem));
+        }
+        refused.insert(format!("{by:+}"), Value::Object(said));
+    }
+    Ok(Value::Object(refused))
+}
+
+/// The terminal's size changed from `was` to `size` when it had got `mark` bytes: hoh, and tmux, draw every row again.
+struct Redraw {
+    was: (u16, u16),
+    mark: usize,
+    size: (u16, u16),
+}
+
+impl Redraw {
+    fn new(client: &Client, was: (u16, u16), size: (u16, u16)) -> R<Self> {
+        client.pty.drained(WAIT)?;
+        let mark = client.pty.output().len();
+        client.pty.resize(size.0, size.1)?;
+        Ok(Self { was, mark, size })
     }
 }
 
@@ -279,7 +491,7 @@ impl Pane {
     }
 }
 
-/// The pane's answer to `CSI 6n`, asked on the application's terminal while the application is stopped, so that the
+/// The pane's answer to `CSI 6n` where hoh left the cursor, asked on the application's terminal while the application is stopped, so that the
 /// answer is read here and not by it. `(row, column)` from zero. Only tmux answers there.
 fn pane_dsr(client: &Client) -> R<(u16, u16)> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -331,62 +543,93 @@ fn settled<T>(mut check: impl FnMut() -> R<Result<T, String>>) -> R<T> {
     }
 }
 
-/// Every case of one input, on every layer; the rows captured per case.
-fn check_body(client: &Client, width: u16, head: &str, cases: &[Case]) -> R<Value> {
+/// Every case of one input on every layer ([`accepted`]); what was captured per case, and the bytes it was judged from.
+fn check_body(
+    client: &Client,
+    redraw: &Redraw,
+    head: &str,
+    cases: &[Case],
+    picked: &Clusters,
+) -> R<(Value, Value)> {
+    let (rows, width) = redraw.size;
     settled(|| {
-        let outer = Outer::of(client, width)?;
+        let stream = Stream::of(client, redraw);
+        let screen = stream.replay(&picked.texts())?;
         let pane = Pane::of(client, width)?;
         let shown = |why: String| {
-            let rows: Vec<String> = (0..ROWS).map(|y| outer.row(y, width)).collect();
+            let rows: Vec<String> = (0..rows).map(|y| screen.row(y)).collect();
             format!("{width} columns: {why}\n{}", rows.join("\n"))
         };
-        let Some(start) = (0..ROWS).find(|y| outer.row(*y, width) == head) else {
+        let Some(start) = (0..rows).find(|y| screen.row(*y) == head) else {
             return Ok(Err(shown(format!("no row {head:?}"))));
         };
         let mut y = start + 1;
         let mut captured = serde_json::Map::new();
         for case in cases {
-            let mut rows = Vec::new();
-            for want in case.rows(width) {
-                let held = outer.holds(y, width, &want).and_then(|()| {
-                    pane.as_ref()
-                        .map_or(Ok(()), |pane| pane.holds(y, width, &want))
-                });
-                if let Err(problem) = held {
-                    return Ok(Err(shown(format!(
-                        "{} ({:?}, {} columns, {} cells before it): {problem}",
-                        case.name,
-                        case.cluster.text.escape_unicode().to_string(),
-                        case.cluster.span,
-                        case.before
-                    ))));
-                }
-                rows.push(json!({
-                    "row": y,
-                    "outer": outer.row(y, width),
-                    "last_cell": outer.cell(y, width - 1),
-                    "pane": pane.as_ref().map(|p| p.rows.get(usize::from(y)).cloned()),
-                }));
-                y += 1;
-            }
+            let refused = match accepted(case, y, &screen, pane.as_ref()) {
+                Ok(refused) => refused,
+                Err(problem) => return Ok(Err(shown(problem))),
+            };
             captured.insert(
                 case.name.clone(),
-                json!({"cluster": case.cluster.text, "span": case.cluster.span,
-                    "at": [case.at.0, case.at.1], "rows": rows}),
+                evidence(case, y, &screen, pane.as_ref(), refused),
             );
+            y += u16::try_from(case.rows(width).len())?;
         }
-        Ok(Ok(Value::Object(captured)))
+        let Ok(frame) = String::from_utf8(stream.frame) else {
+            return Ok(Err(shown("the frame ends inside a character".into())));
+        };
+        let bytes = json!({"first_row": start + 1, "frame": frame, "pane": pane.map(|p| p.rows)});
+        Ok(Ok((Value::Object(captured), bytes)))
     })
 }
 
-/// The composer's row and cursor after `heads`: hoh's column (from the classifier's spans), the outer terminal's, and
-/// under tmux the pane's and its `CSI 6n` answer.
-fn check_cursor(client: &Client, width: u16, heads: &[Head]) -> R<u16> {
+/// What was read for an accepted case: the cluster's bytes, its cells and the one behind them, the cursor directly
+/// after its bytes, the pane's row, and what each layer said against the spans one off.
+fn evidence(case: &Case, y: u16, screen: &Screen, pane: Option<&Pane>, refused: Value) -> Value {
+    let (down, at) = case.at;
+    let row = y + u16::try_from(down).unwrap_or(u16::MAX);
+    let cells: Vec<String> = (at..=at + case.cluster.span)
+        .map(|x| format!("{x}: {:?}", screen.held(row, x)))
+        .collect();
+    let after: Vec<_> = screen
+        .written
+        .iter()
+        .filter(|w| w.at == (row, at) && w.text == case.cluster.text)
+        .map(|w| w.after)
+        .collect();
+    json!({
+        "cluster": case.cluster.text,
+        "bytes": case.cluster.text.bytes().map(|b| format!("{b:02x}")).collect::<String>(),
+        "span": case.cluster.span,
+        "at": [row, at],
+        "cells": cells,
+        "cursor_directly_after": after,
+        "last_cell_of_the_first_row": format!("{:?}", screen.held(y, screen.size.1 - 1)),
+        "rows": (y..).take(case.rows(screen.size.1).len()).map(|y| screen.row(y)).collect::<Vec<_>>(),
+        "pane": pane.map(|p| p.rows.get(usize::from(row)).cloned()),
+        "refused": refused,
+    })
+}
+
+/// The composer's row and cursor after `heads`. The terminal's own column directly after each cluster of `picked`; and
+/// hoh's column (from the classifier's spans) on the outer cursor, tmux's and its `CSI 6n` answer.
+fn check_cursor(client: &Client, redraw: &Redraw, picked: &Clusters, heads: &[Head]) -> R<u16> {
+    let width = redraw.size.1;
     let want = heads.iter().map(|(x, _, n)| x + n).max().unwrap_or(0);
     let row = settled(|| {
-        let outer = Outer::of(client, width)?;
-        let (y, x) = outer.cursor();
-        let mut problem = outer.holds(y, width, heads).err();
+        let screen = Stream::of(client, redraw).replay(&picked.texts())?;
+        let (y, x) = screen.cursor();
+        let mut problem = screen.holds(y, heads).err();
+        for (at, text, span) in heads {
+            if picked.texts().contains(&text.as_str()) {
+                let cluster = Cluster {
+                    text: text.clone(),
+                    span: *span,
+                };
+                problem = problem.or(screen.cursor_after(y, *at, &cluster).err());
+            }
+        }
         if x != want {
             problem = Some(format!("outer cursor {x}, hoh's {want}"));
         }
@@ -405,7 +648,7 @@ fn check_cursor(client: &Client, width: u16, heads: &[Head]) -> R<u16> {
             None => Ok(y),
             Some(why) => Err(format!(
                 "{width} columns, composer: {why}\n{}",
-                outer.row(y, width)
+                screen.row(y)
             )),
         })
     })?;
@@ -418,6 +661,73 @@ fn check_cursor(client: &Client, width: u16, heads: &[Head]) -> R<u16> {
         }
     }
     Ok(want)
+}
+
+/// The rows `line` must take where a cluster's span is one more than the terminal's columns: its fallback (CR-028 section
+/// 4 rule 4), which breaks anywhere, from the row its `<` is on.
+fn narrow_rows(case: &Case) -> Vec<Vec<Head>> {
+    let points: Vec<String> = case
+        .cluster
+        .text
+        .chars()
+        .map(|c| format!("U+{:04X}", u32::from(c)))
+        .collect();
+    let before = "x".repeat(case.before.into());
+    let line = format!("{before}<{}>{RULER}", points.join(" "));
+    let cells: Vec<String> = line.chars().map(String::from).collect();
+    let width = usize::from(case.cluster.span - 1);
+    cells
+        .chunks(width)
+        .skip(usize::from(case.before) / width)
+        .map(|row| {
+            // A blank of the fallback is a cell without text on every layer.
+            (0..)
+                .zip(row)
+                .filter(|(_, c)| *c != " ")
+                .map(|(x, c)| (x, c.clone(), 1))
+                .collect()
+        })
+        .collect()
+}
+
+/// The terminal one column narrower than the cluster of `case`, the last line of the input: the fallback on every layer,
+/// and the layouts of a terminal one column off on none.
+fn check_narrow(client: &Client, redraw: &Redraw, case: &Case) -> R<Value> {
+    let (rows, width) = redraw.size;
+    settled(|| {
+        let screen = Stream::of(client, redraw).replay(&[])?;
+        let pane = Pane::of(client, width)?;
+        let against = |case: &Case, start: u16| {
+            (start..).zip(narrow_rows(case)).find_map(|(y, heads)| {
+                screen
+                    .holds(y, &heads)
+                    .and_then(|()| pane.as_ref().map_or(Ok(()), |p| p.holds(y, width, &heads)))
+                    .err()
+            })
+        };
+        let Some(start) = (0..rows).find(|y| against(case, *y).is_none()) else {
+            let shown: Vec<String> = (0..rows).map(|y| screen.row(y)).collect();
+            return Ok(Err(format!(
+                "{width} columns: no fallback of {:?}\n{}",
+                case.cluster.text,
+                shown.join("\n")
+            )));
+        };
+        for by in [-1, 1] {
+            if (0..rows).any(|y| against(&case.off(by), y).is_none()) {
+                return Ok(Err(format!(
+                    "{width} columns: the layout of a span {by:+} is accepted"
+                )));
+            }
+        }
+        let end = start + u16::try_from(narrow_rows(case).len())?;
+        Ok(Ok(json!({
+            "cluster": case.cluster.text,
+            "span": case.cluster.span,
+            "columns": width,
+            "rows": (start..end).map(|y| screen.row(y)).collect::<Vec<_>>(),
+        })))
+    })
 }
 
 fn paste(client: &mut Client, text: &str) -> R {
@@ -445,8 +755,16 @@ pub(crate) fn run_last_column() -> R {
     for (i, width) in COLUMNS.into_iter().enumerate() {
         let started = Instant::now();
         let label = format!("width-{width}");
-        let mut client =
-            Client::open_in(&fixture.world, &fixture.run, &label, None, ROWS, width, &[])?;
+        let short = ROWS - 1;
+        let mut client = Client::open_in(
+            &fixture.world,
+            &fixture.run,
+            &label,
+            None,
+            short,
+            width,
+            &[],
+        )?;
         let cases = cases(width, picked);
         let mut input = format!("cols{width}");
         for case in &cases {
@@ -459,13 +777,14 @@ pub(crate) fn run_last_column() -> R {
         client.bound_count(1)?;
         fixture.sent(&input, i + 1)?;
         client.wait_draft("")?;
-        let captured = check_body(&client, width, &format!("你：cols{width}"), &cases)?;
+        let redraw = Redraw::new(&client, (short, width), (ROWS, width))?;
+        let head = format!("你：cols{width}");
+        let (mut captured, bytes) = check_body(&client, &redraw, &head, &cases, picked)?;
         let mut done: Vec<String> = cases.iter().map(|c| c.name.clone()).collect();
 
-        let mut heads: Vec<Head> = (0..)
-            .zip(PROMPT.chars())
-            .map(|(x, c)| (x, c.to_string(), 1))
-            .collect();
+        // The prompt's blank is a cell without text.
+        let mut heads: Vec<Head> = vec![(0, PROMPT.trim_end().to_owned(), 1)];
+        let mut x = u16::try_from(PROMPT.len())?;
         let mut draft = String::new();
         let mut columns = serde_json::Map::new();
         for (name, cluster) in [
@@ -478,17 +797,23 @@ pub(crate) fn run_last_column() -> R {
                 paste(&mut client, text)?;
                 draft.push_str(text);
                 client.wait_draft(&draft)?;
-                let x = heads.last().map_or(0, |(x, _, n)| x + n);
                 if text == RULER {
                     heads.extend((x..).zip(RULER.chars()).map(|(x, c)| (x, c.to_string(), 1)));
+                    x += u16::try_from(RULER.len())?;
                 } else {
                     heads.push((x, text.to_owned(), cluster.span));
+                    x += cluster.span;
                 }
-                seen.push(check_cursor(&client, width, &heads)?);
+                seen.push(check_cursor(&client, &redraw, picked, &heads)?);
             }
             done.push(name.to_owned());
             columns.insert(name.to_owned(), json!(seen));
         }
+        let last = cases.last().ok_or("no case")?;
+        let narrow = last.cluster.span - 1;
+        let redraw = Redraw::new(&client, (ROWS, width), (ROWS, narrow))?;
+        captured["narrow-safe-4"] = check_narrow(&client, &redraw, last)?;
+        done.push("narrow-safe-4".to_owned());
         client.close()?;
         assert_eq!(named["cases"], json!(done), "{path}: the manifest's cases");
         transport::record_width(&json!({
@@ -496,6 +821,7 @@ pub(crate) fn run_last_column() -> R {
             "width_columns": width,
             "cases": done,
             "captured": captured,
+            "judged_from": bytes,
             "cursor_columns": columns,
             "milliseconds": u64::try_from(started.elapsed().as_millis())?,
         }))?;
@@ -539,6 +865,167 @@ fn t07s4b2b_the_last_column_cases_say_what_they_mean() -> R {
         }
         let rows: usize = cases.iter().map(|c| c.rows(width).len()).sum();
         assert!(rows + 10 < ROWS.into(), "{rows} rows do not fit");
+    }
+    Ok(())
+}
+
+/// The prefixes come from the clusters' spans: other tables may choose clusters of other spans.
+#[test]
+fn t07s4b2b_the_last_column_cases_follow_the_spans() -> R {
+    transport::enforce_if_matrix();
+    let cluster = |text: &str, span| Cluster {
+        text: text.into(),
+        span,
+    };
+    let picked = Clusters {
+        eligible: cluster("e", 3),
+        eligible_end: cluster("f", 4),
+        safe2: cluster("g", 5),
+        safe4: cluster("h", 6),
+    };
+    for case in cases(80, &picked) {
+        let end = case.before + case.cluster.span;
+        let want = match &case.name {
+            name if name.starts_with("exact-fit") => 80,
+            name if name.starts_with("one-over") => 81,
+            _ => 79 + case.cluster.span,
+        };
+        assert_eq!(end, want, "{}", case.name);
+    }
+    Ok(())
+}
+
+/// One path's committed frame: the bytes its terminal got, the row the cases begin at, and tmux's rows.
+struct Recorded {
+    path: String,
+    first_row: u16,
+    stream: Stream,
+    pane: Option<Pane>,
+}
+
+fn recorded() -> R<Vec<Recorded>> {
+    let platform = transport::platform_id()?;
+    let file = transport::manifest_path(&format!("{platform}.last-column-streams"));
+    let doc: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+    let size = (ROWS, 80);
+    assert_eq!(
+        (&doc["rows"], &doc["columns"]),
+        (&json!(size.0), &json!(size.1))
+    );
+    let mut all = Vec::new();
+    for path in hoh_terminal_width::PATHS {
+        let on = &doc["paths"][path];
+        let pane: Option<Vec<String>> = serde_json::from_value(on["pane"].clone())?;
+        assert_eq!(pane.is_some(), path.ends_with("tmux"), "{path}");
+        all.push(Recorded {
+            path: path.to_owned(),
+            first_row: serde_json::from_value(on["first_row"].clone())?,
+            stream: Stream {
+                before: Vec::new(),
+                was: size,
+                frame: on["frame"].as_str().ok_or("frame")?.into(),
+                size,
+            },
+            pane: pane.map(|rows| Pane {
+                rows,
+                cursor: (0, 0),
+            }),
+        });
+    }
+    Ok(all)
+}
+
+/// `cases` with the row each begins at.
+fn placed(cases: Vec<Case>, first_row: u16, width: u16) -> Vec<(u16, Case)> {
+    let mut y = first_row;
+    let place = |case: Case| {
+        let at = y;
+        y += u16::try_from(case.rows(width).len()).unwrap_or(u16::MAX);
+        (at, case)
+    };
+    cases.into_iter().map(place).collect()
+}
+
+/// The judge on what the four paths' terminals really got: every case, with and without the ruler, is accepted as it is,
+/// and with a span one too small and one too large refused by every layer on its own (T07B1-R-150).
+#[test]
+fn t07s4b2b_every_layer_refuses_a_span_one_off_in_every_case() -> R {
+    transport::enforce_if_matrix();
+    let picked = clusters()?;
+    for on in recorded()? {
+        let screen = on.stream.replay(&picked.texts())?;
+        for (y, case) in placed(cases(80, picked), on.first_row, 80) {
+            let refused = accepted(&case, y, &screen, on.pane.as_ref())
+                .map_err(|e| format!("{}: {e}", on.path))?;
+            let layers = if on.pane.is_some() { 3 } else { 2 };
+            for by in ["-1", "+1"] {
+                assert_eq!(refused[by].as_object().map(|l| l.len()), Some(layers));
+            }
+            println!(
+                "{} {}: -1 and +1 refused by {layers} layers",
+                on.path, case.name
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A terminal that draws the head in one column where hoh and the tables say two: hoh moves the cursor to where it
+/// wants the rest, so only the head's own cells, the cursor directly after it and the length of tmux's row tell.
+#[test]
+fn t07s4b2b_a_head_the_terminal_draws_narrower_is_refused() -> R {
+    transport::enforce_if_matrix();
+    let mut picked = clusters()?.clone();
+    let real = std::mem::replace(&mut picked.eligible.text, "^".into());
+    for mut on in recorded()? {
+        let frame = String::from_utf8(on.stream.frame)?;
+        assert!(frame.contains(&real) && !frame.contains('^'), "{}", on.path);
+        on.stream.frame = frame.replace(&real, "^").into();
+        for row in on.pane.iter_mut().flat_map(|p| &mut p.rows) {
+            // The column hoh meant the head to have stays a cell nobody wrote.
+            *row = row.replace(&real, "^ ");
+        }
+        let screen = on.stream.replay(&picked.texts())?;
+        for (y, case) in placed(cases(80, &picked), on.first_row, 80) {
+            if case.cluster.text != "^" {
+                continue;
+            }
+            for (layer, against) in judge(&case, y, &screen, on.pane.as_ref()) {
+                assert!(against.is_some(), "{} {}: {layer}", on.path, case.name);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Nothing an earlier frame left passes for this one's: neither a whole right frame before one that drew nothing, nor
+/// the cells of a row that this frame did not blank.
+#[test]
+fn t07s4b2b_what_an_earlier_frame_left_is_refused() -> R {
+    transport::enforce_if_matrix();
+    let picked = clusters()?;
+    for on in recorded()? {
+        let frame = String::from_utf8(on.stream.frame)?;
+        let kept = frame
+            .replace("\x1b[2J", "")
+            .replace("\x1b[K", "")
+            .replace("\x1b[J", "");
+        assert_ne!(kept, frame, "{}: the frame blanks its rows", on.path);
+        for (before, frame) in [(frame, String::new()), (String::new(), kept)] {
+            let stream = Stream {
+                before: before.into(),
+                frame: frame.into(),
+                ..on.stream
+            };
+            let screen = stream.replay(&picked.texts())?;
+            let (y, case) = placed(cases(80, picked), on.first_row, 80).remove(0);
+            let against = judge(&case, y, &screen, None).remove(0).1;
+            assert!(
+                against.as_ref().is_some_and(|e| e.contains(LEFT)),
+                "{}: {against:?}",
+                on.path
+            );
+        }
     }
     Ok(())
 }

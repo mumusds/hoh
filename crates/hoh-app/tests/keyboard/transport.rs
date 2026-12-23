@@ -130,10 +130,6 @@ thread_local! {
     static NA: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
 }
 
-pub(crate) fn activate(kind: Kind) {
-    ACTIVE.with(|k| k.set(kind));
-}
-
 pub(crate) fn active_kind() -> Kind {
     ACTIVE.with(|k| k.get())
 }
@@ -286,7 +282,10 @@ pub(crate) fn record_variant(kind: Kind) -> R {
 #[allow(dead_code)]
 // only the matrix records widths
 pub(super) fn record_width(record: &Value) -> R {
-    eprintln!("S4B2B_WIDTH {record}");
+    // The bytes it was judged from stay in the record file.
+    let mut said = record.clone();
+    said.as_object_mut().map(|r| r.remove("judged_from"));
+    eprintln!("S4B2B_WIDTH {said}");
     if let Some(path) = std::env::var_os("HOH_TUI_MATRIX_RECORD") {
         let mut file = fs::OpenOptions::new()
             .append(true)

@@ -105,7 +105,8 @@
           "one-over-safe-4-ruler",
           "cursor-eligible-2",
           "cursor-safe-2",
-          "cursor-safe-4"
+          "cursor-safe-4",
+          "narrow-safe-4"
         ],
         "columns": [
           80,
@@ -227,7 +228,8 @@
           "one-over-safe-4-ruler",
           "cursor-eligible-2",
           "cursor-safe-2",
-          "cursor-safe-4"
+          "cursor-safe-4",
+          "narrow-safe-4"
         ],
         "columns": [
           80,
@@ -363,7 +365,8 @@
           "one-over-safe-4-ruler",
           "cursor-eligible-2",
           "cursor-safe-2",
-          "cursor-safe-4"
+          "cursor-safe-4",
+          "narrow-safe-4"
         ],
         "columns": [
           80,
@@ -611,7 +614,8 @@
           "one-over-safe-4-ruler",
           "cursor-eligible-2",
           "cursor-safe-2",
-          "cursor-safe-4"
+          "cursor-safe-4",
+          "narrow-safe-4"
         ],
         "columns": [
           80,
