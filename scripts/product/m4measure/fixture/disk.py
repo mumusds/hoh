@@ -6,7 +6,6 @@ and never under /tmp. Mounts are read from /proc/self/mountinfo: the mount of a 
 whose mount point is the longest prefix of the path's real path. Standard library only.
 """
 from __future__ import annotations
-import json
 import os
 from pathlib import Path
 
@@ -55,52 +54,9 @@ def mount_of(path: Path) -> dict:
     return best
 
 
-def recorded_ext4_loop(real: str, mine: dict, parent: Path, infra: Path) -> bool:
-    """True when `real` is on an ext4 mount recorded as m4.enospc or m4.enospc_clone.
-
-    The image must be a regular file whose real path is under `parent` (the project disk). tmpfs is not accepted
-    here; `on_disk` also rejects tmpfs and /tmp before this is called.
-    """
-    if mine.get('fstype') != 'ext4':
-        return False
-    try:
-        data = json.loads(Path(infra).read_text())
-    except (OSError, ValueError):
-        return False
-    m4 = data.get('m4') if isinstance(data, dict) else None
-    if not isinstance(m4, dict):
-        return False
-    parent_real = os.path.realpath(parent)
-    for key in ('enospc', 'enospc_clone'):
-        rec = m4.get(key)
-        if not isinstance(rec, dict):
-            continue
-        if rec.get('fstype', 'ext4') != 'ext4':
-            continue
-        image, mount = rec.get('image'), rec.get('mount')
-        if not isinstance(image, str) or not isinstance(mount, str):
-            continue
-        if not os.path.isfile(image):
-            continue
-        image_real = os.path.realpath(image)
-        if not (image_real == parent_real or image_real.startswith(parent_real.rstrip('/') + '/')):
-            continue
-        if not os.path.isdir(mount):
-            continue
-        mount_real = os.path.realpath(mount)
-        if real == mount_real or real.startswith(mount_real.rstrip('/') + '/'):
-            return True
-    return False
-
-
-def on_disk(path: Path, parent: Path = DISK_PARENT, *, infra: Path | None = None) -> dict:
+def on_disk(path: Path, parent: Path = DISK_PARENT) -> dict:
     """The mount of `path`, checked against the project disk's parent directory: the same mount source and file system
-    type, not a tmpfs, not under /tmp. A DiskError names what differs.
-
-    One allowance (S2D-R1): after the tmpfs and /tmp checks, an ext4 mount recorded in test-infra.json whose image is
-    a regular file under `parent`. A different source that is not that record still fails. `infra` selects the record
-    file; the default is this checkout's `.hoh-dev/test-infra.json`.
-    """
+    type, not a tmpfs, not under /tmp. A DiskError names what differs."""
     real = os.path.realpath(path)
     if real == '/tmp' or real.startswith('/tmp/'):
         raise DiskError(f'{real}: under /tmp, not on the project disk')
@@ -109,9 +65,6 @@ def on_disk(path: Path, parent: Path = DISK_PARENT, *, infra: Path | None = None
         if m['fstype'] == 'tmpfs':
             raise DiskError(f'{m["mount_point"]}: a tmpfs, not the project disk')
     if (mine['source'], mine['fstype']) != (disk['source'], disk['fstype']):
-        infra_path = Path(infra) if infra is not None else REPO / '.hoh-dev' / 'test-infra.json'
-        if recorded_ext4_loop(real, mine, parent, infra_path):
-            return {'path': real, 'mount': mine, 'disk_parent': str(parent), 'disk': disk, 'recorded_ext4_loop': True}
         raise DiskError(f'{real}: on {mine["source"]} ({mine["fstype"]}), the project disk parent {parent} on '
                         f'{disk["source"]} ({disk["fstype"]})')
     return {'path': real, 'mount': mine, 'disk_parent': str(parent), 'disk': disk}
