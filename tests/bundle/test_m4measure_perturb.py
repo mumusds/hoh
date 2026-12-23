@@ -104,7 +104,7 @@ class T10S2CPerturb(unittest.TestCase):
     """The loaded A/B (S2-C): one arm's three scenarios from the live journals of its two runs, and their bounds. The logs
     are test_m4measure_t10.py's: 40 inputs a size, 30 ms apart, each seen after 2 ms, under an event every 25 ms."""
 
-    def arm(self, capture='on', unpaced=None, session=None, inputs=40):
+    def arm(self, capture='on', unpaced=None, session=None, inputs=40, logged=lambda at: at):
         import test_m4measure_t10 as t10
 
         def before(_p, d):
@@ -113,7 +113,8 @@ class T10S2CPerturb(unittest.TestCase):
         loads = {size: t10.every_25_ms(size) for size in t10.SIZES}
         # The second size's first unpaced input is its resize, 190 ms before the others.
         early = {size: [t - 250 * MS for t in load] for size, load in loads.items()}
-        runs = dict(unpaced=t10.paced_run(unpaced or early), session=t10.paced_run(session or loads, before=before))
+        runs = dict(unpaced=t10.paced_run(unpaced or early, logged=logged),
+                    session=t10.paced_run(session or loads, before=before, logged=logged))
         with tempfile.TemporaryDirectory(prefix='m4t10c2-') as parent:
             dirs, watches = {}, {}
             for name, (p, d) in runs.items():
@@ -140,7 +141,8 @@ class T10S2CPerturb(unittest.TestCase):
             self.assertEqual(on['paced'][size]['late_ns']['max'], 0)
         self.assertEqual((on['unpaced']['80x24']['inputs'], on['unpaced']['80x24']['p95_ns']), (40, 2 * MS))
         self.assertAlmostEqual(on['unpaced']['80x24']['rate_per_s'], 40 / 1.172)
-        self.assertEqual(on['load'], {run: dict.fromkeys(judge.TERMINAL_SIZES, 25 * MS) for run in ('unpaced', 'session')})
+        # A gap counts from the line before the earlier write (E7): one period longer than the 25 ms.
+        self.assertEqual(on['load'], {run: dict.fromkeys(judge.TERMINAL_SIZES, 50 * MS) for run in ('unpaced', 'session')})
         # The one page (30 ms) and the attach to the first screen, one p95 over both.
         self.assertEqual((on['paging']['pages'], on['paging']['p95_ns']), (1, max(30 * MS, on['paging']['first_screen_ns'])))
         for key in ('event_p95', 'merge_windows'):
@@ -152,6 +154,19 @@ class T10S2CPerturb(unittest.TestCase):
                             ('one size', dict(session={'80x24': whole['80x24']})), ('too few', dict(inputs=41))):
             with self.subTest(why), self.assertRaises(tui_perturb.Unusable):
                 self.arm(**change)
+
+    def test_s2c_an_arm_whose_load_left_before_the_last_answer_is_no_arm(self):
+        # E7 for the A/B too: the proxy writes first and logs after. The last event left 64 us before the last answer and its
+        # lines come 1 us after it: by the lines' own times the load covers the inputs.
+        import test_m4measure_t10 as t10
+        answer = t10.FIRST_AT['180x40'] + 1172 * MS
+        for run, lead in (('unpaced', 250 * MS), ('session', 0)):
+            whole = {size: [t - lead for t in t10.every_25_ms(size)] for size in t10.SIZES}
+            late = lambda at: at + 65_508  # noqa: E731
+            self.arm(**{run: dict(whole, **{'180x40': whole['180x40'] + [answer + 90 * MS]})}, logged=late)
+            whole['180x40'] = [t for t in whole['180x40'] if t < answer - MS] + [answer - 64_385]
+            with self.subTest(run), self.assertRaisesRegex(tui_perturb.Unusable, 'LOAD_NOT_COVERING'):
+                self.arm(**{run: whole}, logged=late)
 
     def test_s2c_each_loaded_scenario_is_held_to_its_own_bounds(self):
         from copy import deepcopy

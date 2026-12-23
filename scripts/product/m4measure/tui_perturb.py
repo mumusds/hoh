@@ -107,14 +107,14 @@ def loaded_facts(unpaced: Path, session: Path, arm: str, watches: dict, inputs: 
     Both runs' inputs of a size lie inside their load by the proxy's event lines (tui_judge.pace_clause's own rule). What
     needs an event's marker on the screen is not run before S3-A."""
     both, run, first = _read(unpaced, arm, watches['unpaced'])
-    spans = {size: (mine[0].start, mine[-1].visible) for size, mine in run['samples'] if mine}
+    spans = {size: (len(mine), mine[0].start, mine[-1].start, mine[-1].visible) for size, mine in run['samples'] if mine}
     out = dict(capture=arm, unpaced=_sizes(run, inputs), load={'unpaced': _covered(both, spans)})
     both, run, second = _read(session, arm, watches['session'])
     paced = dict(run['paced'])
     if set(paced) != set(judge.TERMINAL_SIZES) or any(len(rows) < inputs or None in [r[2] for r in rows]
                                                       for rows in paced.values()):
         raise Unusable(f'the paced inputs of {sorted(paced)}: {inputs} confirmed ones a size needed')
-    out['load']['session'] = _covered(both, {size: (rows[0][1], rows[-1][2]) for size, rows in paced.items()})
+    out['load']['session'] = _covered(both, {size: (len(rows), rows[0][1], rows[-1][1], rows[-1][2]) for size, rows in paced.items()})
     out['paced'] = tui_judge.paced_figures(run['paced'])
     pages = [s.frame - s.action for s in run['sights'] if s.via == 'page']
     pages += [s.visible - s.start for _, mine in run['samples'] for s in mine if s.input == 'paced_page']
@@ -126,14 +126,17 @@ def loaded_facts(unpaced: Path, session: Path, arm: str, watches: dict, inputs: 
 
 
 def _covered(both, spans: dict) -> dict:
-    """tui_judge.pace_clause on the forwarded events around each size's inputs; Unusable when it does not pass."""
-    at, sizes = sorted(line.mono_ns for line in both.all('proxy', 'event')), []
-    for size, (first, end) in spans.items():
-        before, after = [t for t in at if t <= first][-1:], [t for t in at if t >= end][:1]
-        under = [t for t in at if before[0] <= t <= after[0]] if before and after else []
-        sizes.append(dict(size=size, before_mono_ns=before[0] if before else None, after_mono_ns=after[0] if after else None,
-                          max_gap_ns=max([0] + [b - a for a, b in zip(under, under[1:])]) if under else None))
-    got = tui_judge.pace_clause(dict(invalid=[], sizes=sizes))
+    """tui_judge.pace_clause on the load under each size's inputs (`spans`: how many, the first and the last one's start, the
+    last one's answer), bounded as the round's is (tui_path.load_under on the proxy's one pass); Unusable when it does not
+    pass."""
+    proxy = tui_path._Proxy(both.proxy)
+    try:
+        proxy.run()
+    except tui_path.Unplaced as exc:
+        raise Unusable(str(exc)) from None
+    got = tui_judge.pace_clause(dict(invalid=[], sizes=[
+        dict(size=size, inputs=inputs, span_ns=last - first, **tui_path.load_under(proxy.events, first, end))
+        for size, (inputs, first, last, end) in spans.items()]))
     if got['status'] != 'PASS':
         raise Unusable(f'the inputs were not inside their load: {got}')
     return got['max_gap_ns']

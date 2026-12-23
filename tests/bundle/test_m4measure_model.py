@@ -160,7 +160,8 @@ class T10S2BR6CSealed(unittest.TestCase):
         # r5 M6: each converter and every module function it reaches; a name outside the list (a file, a counter, a
         # mutable global, a look-back constant read here) fails.
         # Nor what an object says of itself (C20): no repr, no str() of one, no isinstance.
-        functions = {'_why', 'sealed', '_digest', '_canonical', '_attempt', 'cache_facts', 'detach_sample', 'input_samples'}
+        functions = {'_why', 'sealed', '_digest', '_canonical', '_attempt', 'cache_facts', 'detach_sample', 'input_samples',
+                     'load_under'}
         pinned = functions | {'Model', 'result', 'judge', 'tui_judge', '_DERIVED', '_RECORDS', 'hashlib', 'fields',
                               'all', 'any', 'bool', 'dict', 'enumerate', 'getattr', 'int', 'len', 'list', 'map', 'next', 'set',
                               'sorted', 'str', 'tuple', 'type', 'vars', 'zip', 'TypeError'}
