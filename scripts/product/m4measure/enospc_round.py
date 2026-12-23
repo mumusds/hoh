@@ -14,6 +14,7 @@ import errno
 import os
 import shutil
 import signal
+import threading
 from pathlib import Path
 
 import backfill
@@ -21,6 +22,7 @@ import candidate_readback
 import clone_project
 import collect
 import enospc
+import proc
 from deadline import Deadline, now
 from owned import Owned, all_ended
 
@@ -89,7 +91,17 @@ class Round:
         if self.handle is None:
             return True
         state = self.service.p.show(private.host_unit(self.project), 'LoadState,ActiveState,SubState')
-        return private.unit_gone(state) and not (self.identity and private.alive_as(*self.identity[:2]))
+        if not private.unit_gone(state):
+            return False
+        if not self.identity:
+            return None
+        try:
+            start = proc.start_time(self.identity[0])
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH):
+                return True
+            raise  # Owned records an unreadable end as unknown
+        return start != self.identity[1] if start.isdecimal() else None
 
     def _discard(self):
         return {name: self.held.discard(name) for name in list(self.held.files)}
@@ -141,9 +153,11 @@ class Round:
                         stop=lambda: handle.client_stop(None), ended=lambda: handle.client_ended(None),
                         creates=[self.host_duty, kid.place])
         self.client_duty = self.ledger.duties[-1]
+        self.rec['host_started'] = True if self.service.records['clones']['enospc']['registered'] else None
         first = backfill.wait_ready(self.project, now(), self.work.remaining(backfill.FIRST_READY_S))
         self.identity, self.host = first['identity'], first['host']
-        self.rec.update(host_started=self.identity is not None, host_identity=self.identity)
+        self.rec.update(host_started=True if self.identity else self.rec['host_started'],
+                        host_identity=self.identity, ready=bool(first['ready_mono']))
         if not first['ready_mono']:
             raise RuntimeError('the candidate host did not become ready')
         bad = backfill.unit_mismatch(self.identity, handle.unit(self.identity[0]), restarts=0)
@@ -273,7 +287,7 @@ def execute(inputs, held, bound, rec) -> None:
 def run(evidence, inputs, bound, field, say) -> None:
     """The round, its record and the phase's `field`. Only an interrupt leaves it, after the cleanup and the record."""
     rec = {'gate': False, 'mode': 'component', 'status': 'FAIL', 'reason': 'ROUND_INTERRUPTED', 'host_started': False,
-           'failures': [], 'steps': [], 'answers': [], 'not_observed': list(JUDGED)}
+           'failures': [], 'steps': [], 'answers': [], 'ready': False}
     try:
         if Deadline(bound.end - CLEANUP_S - WORK_MIN_S).expired():
             rec.update(status='NOT_EXECUTED', reason='ROUND_BUDGET', left_s=bound.remaining())
@@ -283,11 +297,18 @@ def run(evidence, inputs, bound, field, say) -> None:
                 execute(inputs, held, bound, rec)
         except Exception as exc:
             _fail(rec, getattr(exc, 'code', 'ENOSPC_ROUND'), f'{type(exc).__name__}: {exc}')
-        rec['not_observed'] = [name for name in JUDGED if name not in rec]
-        status = 'FAIL' if rec['failures'] else 'INCOMPLETE' if rec['not_observed'] else 'PASS'
-        rec.update(status=status, reason=rec['failures'][0]['code'] if rec['failures'] else
-                   None if status == 'PASS' else 'NOT_OBSERVED')
+        rec['reason'] = None
     finally:
+        rec['not_observed'] = [name for name in JUDGED if name not in rec]
+        if rec.get('private', {}).get('clones', {}).get('enospc', {}).get('registered'):
+            rec['host_started'] = True
+        if rec['reason'] is None:
+            if rec['failures']:
+                rec['reason'] = rec['failures'][0]['code']
+            elif rec['not_observed']:
+                rec.update(status='INCOMPLETE', reason='NOT_OBSERVED')
+            else:
+                rec['status'] = 'PASS'
         _write(Path(evidence), rec, field, say)
 
 
@@ -299,6 +320,13 @@ def _write(evidence, rec, field, say) -> None:
         collect.bound_json(evidence, path, {'subcase': 'enospc', 'record': rec, 'files': []})
         field['record'] = {'path': collect.relative(evidence, path), 'sha256': collect.sha256_file(path)}
     except Exception as exc:
-        field.update(status='FAIL', reason='RECORD_WRITE', error=f'{type(exc).__name__}: {exc}',
-                     seen={key: rec[key] for key in ('status', 'reason', 'host_started', 'steps')})
-        say(f'warning: m4/enospc/record.json: {type(exc).__name__}: {exc}')
+        field.update(status='FAIL', reason='RECORD_WRITE', error=f'{type(exc).__name__}: {exc}', seen=rec)
+        # Only this thread's part (proc.write_json); no directory scan and no fallback record.
+        try:
+            path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}.part').unlink(missing_ok=True)
+        except OSError as error:
+            field['part_error'] = str(error)
+        try:
+            say(f'warning: m4/enospc/record.json: {type(exc).__name__}: {exc}')
+        except Exception as error:
+            field['warning_error'] = str(error)

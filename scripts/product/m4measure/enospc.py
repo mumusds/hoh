@@ -14,6 +14,8 @@ import os
 import stat
 from pathlib import Path
 
+import lifecycle
+
 SEGMENT_BYTES = 8_388_608
 SEGMENTS = 5
 MIN_FREE = 32 << 20
@@ -233,13 +235,21 @@ class Held:
         (D4). `seen` keeps what was observed, also of a fill that fails; such a fill removes its file."""
         seen.update(name=name, bytes=0, errno=None, available_before=self.available(), available_after=None)
         try:
-            with self._directory() as directory:
+            with self._directory() as directory, lifecycle.recording():
+                self.files[name] = None  # planned before open; a missing inode never authorizes unlink
                 fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
                 try:
                     self.files[name] = _identity(os.fstat(fd))
                     self._write(fd, seen, leave)
                 finally:
-                    os.close(fd)
+                    fault = lifecycle.release(fd, 'filler close')
+                    if fault:
+                        seen['close_errno'] = fault.errno
+                        if seen['errno'] is None:
+                            seen['errno'] = fault.errno
+                if fault:  # a pending interrupt already propagated with the close fact intact
+                    with _refusal(seen):
+                        raise OSError(fault.errno, fault.text)
             seen['available_after'] = self.available()
             if leave is not None and seen['available_after'] > leave:
                 raise FacilityError('LOW_SPACE_NOT_REACHED', f'{seen["available_after"]} bytes available, not {leave}')
@@ -272,10 +282,10 @@ class Held:
 
     def discard(self, name) -> str:
         """Remove a filler this round created, by its identity."""
-        if name not in self.files or self.absent(name):
+        if self.absent(name):
             return 'absent'
         with self._directory() as directory:
-            if _identity(os.stat(name, dir_fd=directory, follow_symlinks=False)) != self.files[name]:
+            if _identity(os.stat(name, dir_fd=directory, follow_symlinks=False)) != self.files.get(name):
                 raise FacilityError('FACILITY_LOST', f'{self.path / name} is not the file this round created')
             os.unlink(name, dir_fd=directory)
         return 'removed'
@@ -323,19 +333,13 @@ def seed_logs(log_dir, *, segment=SEGMENT_BYTES) -> dict:
 
     def write(name: str, n: int, size: int) -> None:
         path = log_dir / name
-        marker = b'S2D' + bytes([n]) + b'\x00' * 12
-        fill = bytes([0xA0 + (n % 90)])
+        marker = b'S2D' + bytes([n]) + bytes(12)
         with open(path, 'wb') as fh:
-            if size <= len(marker):
-                fh.write(marker[:size])
-            else:
-                fh.write(marker)
-                left = size - len(marker)
-                chunk = fill * min(left, 1 << 20)
-                while left:
-                    nwrite = min(left, len(chunk))
-                    fh.write(chunk[:nwrite])
-                    left -= nwrite
+            fh.write(marker[:size])
+            left = size - min(size, len(marker))
+            chunk = bytes([0xA0 + n]) * min(left, 1 << 20)
+            while left:
+                left -= fh.write(chunk[:left])
         files[name] = {'sha256': _sha256(path), 'bytes': size, 'path': str(path)}
 
     for n in (1, 2, 3, 4):
