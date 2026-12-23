@@ -5348,6 +5348,31 @@ fn s3b_fix3_350_the_loop_waits_only_through_paint_then_wait() {
     );
 }
 
+/// FLAKE-113. The two lines that let a round go on while events are queued sit in `event_loop`, which no test runs
+/// without a terminal: it hands what the round says to the wait, and that wait is asked nowhere else.
+#[test]
+fn t10tx_the_loop_hands_a_round_left_behind_to_its_wait() {
+    let fns = extract_functions(include_str!("../tui.rs")).expect("parse tui.rs");
+    let event_loop = fn_named(&fns, "event_loop").expect("event_loop");
+    let code: String = strip_code(&event_loop.interior)
+        .split_whitespace()
+        .collect();
+    let once = |what: &str| assert_eq!(code.matches(what).count(), 1, "{what} in event_loop");
+    once("letround=take_events_until(app,link,||stdin_ready(&stdin));");
+    once("behind=round.behind;");
+    assert_eq!(
+        code.matches("behind=").count(),
+        2,
+        "behind is set elsewhere"
+    );
+    once("wait_behind(&stdin,left,(!left.is_zero()).then_some(&block_queue),behind,)");
+    once("Wait::Interrupted|Wait::Blocks|Wait::Events=>continue,");
+    assert_eq!(
+        callers(&fns, "wait_behind"),
+        Some(vec!["event_loop".to_owned()])
+    );
+}
+
 struct FnItem {
     name: String,
     full: String,
