@@ -2663,6 +2663,18 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
                 with self.assertRaisesRegex(ContractViolation, 'test -s'):
                     validate_workflow_text(mutated, root=ROOT)
 
+    def test_mutant_ci_app_shard_any_other_line_of_the_step_is_rejected(self):
+        # CIAPP-R-101: after the guard one line can shrink the selection, and the shard is green on `--lib` alone.
+        for fname in ('ci-app-listed-args', 'ci-app-rest-args'):
+            guard = f'          test -s "$RUNNER_TEMP/{fname}"\n'
+            self.assertIn(guard, self.raw_text)
+            for line in (f'echo --lib > "$RUNNER_TEMP/{fname}"', 'cd "$RUNNER_TEMP"; echo --lib > ci-app*', 'RUNNER_TEMP=/tmp',
+                         'export PATH=/tmp:$PATH'):
+                with self.subTest(fname=fname, line=line):
+                    mutated = self.raw_text.replace(guard, guard + f'          {line}\n', 1)
+                    with self.assertRaisesRegex(ContractViolation, 'no other line'):
+                        validate_workflow_text(mutated, root=ROOT)
+
     def test_mutant_ci_app_shard_swapping_listed_and_rest_is_rejected(self):
         self.assertIn('ci_app_shard.py listed', self.raw_text, 'listed mode is missing')
         self.assertIn('ci_app_shard.py rest', self.raw_text, 'rest mode is missing')
