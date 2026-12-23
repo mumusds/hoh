@@ -14,6 +14,8 @@ unifies features under `--workspace --exclude`). Do not switch the shards to `-p
 Reads `cargo metadata --format-version 1 --locked --offline --no-deps`.
 Does not rewrite Cargo.lock. A listed name that is not exactly an integration-test
 target makes `listed` and `check` exit 2 and print nothing, so CI cannot run a partial list.
+A target with required-features makes every mode exit 2.
+Examples with test = false and benches are not selected: `clippy --all-targets` in product-static compiles them.
 """
 
 from __future__ import annotations
@@ -71,6 +73,9 @@ def _executed(data: dict, excludes: tuple[str, ...]) -> tuple[list[tuple[str, st
         for target in pkg['targets']:
             kinds = set(target['kind'])
             name = target['name']
+            if target.get('required-features'):
+                return None, (f"{pkg['name']} {target['kind'][0]}:{name} has required-features: today's command skips it, "
+                              '--test NAME fails on it; decide where it runs')
             if 'lib' in kinds or 'proc-macro' in kinds:
                 if target.get('test', True):
                     executed.append((pkg['name'], 'lib'))
