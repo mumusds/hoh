@@ -5,7 +5,12 @@ one changed byte there fails every formal run with FIXTURE_PROVENANCE. This list
 it means that the fixture has to be prepared again: a decision of the lead, never a side effect of another slice.
 It has one entry per directory, in the order of IDENTITY_DIRS: the package of the builder, then its read helper."""
 import hashlib
+import os
+import subprocess
 import sys
+import tempfile
+from pathlib import Path
+from unittest import mock
 import unittest
 from helpers import ROOT
 
@@ -28,6 +33,26 @@ IDENTITY = ({
 
 
 class IdentitySet(unittest.TestCase):
+    def test_s2d_identity_rejects_empty_lists_and_tracked_target_files(self):
+        with self.subTest(case='both empty'), mock.patch.object(fixture_verify, 'IDENTITY_DIRS', ()), mock.patch(__name__ + '.IDENTITY', ()):
+            with self.assertRaises(AssertionError):
+                self.test_s2d_the_fixture_identity_set_is_the_prebuilt_fixtures()
+        with tempfile.TemporaryDirectory(prefix='s2d1f2-identity-') as d:
+            root = Path(d)
+            target = root / 'builder/target'
+            target.mkdir(parents=True)
+            env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+            subprocess.run(['git', 'init', '-q', d], check=True, env=env)
+            with mock.patch(__name__ + '.ROOT', root), mock.patch.object(fixture_verify, 'IDENTITY_DIRS', ('builder',)):
+                with self.subTest(case='directory empty'), mock.patch(__name__ + '.IDENTITY', ({},)), self.assertRaises(AssertionError):
+                    self.test_s2d_the_fixture_identity_set_is_the_prebuilt_fixtures()
+                (root / 'builder/a').write_bytes(b'a')
+                (target / 'b').write_bytes(b'b')
+                subprocess.run(['git', '-C', d, 'add', '-f', 'builder/a', 'builder/target/b'], check=True, env=env)
+                with mock.patch(__name__ + '.IDENTITY', ({'a': hashlib.sha256(b'a').hexdigest()},)):
+                    with self.assertRaisesRegex(AssertionError, 'target/b'):
+                        self.test_s2d_the_fixture_identity_set_is_the_prebuilt_fixtures()
+
     def test_s2d_the_fixture_identity_set_is_the_prebuilt_fixtures(self):
         self.assertEqual(len(fixture_verify.IDENTITY_DIRS), len(IDENTITY))
         changed = []
