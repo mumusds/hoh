@@ -130,7 +130,7 @@ class Round:
 
     def judge(self, model, nonce):
         """The clauses on the bound run, the round's identities and clocks as the run's logs give them."""
-        sampled = _sampled(self.files)
+        sampled = None if model.invalid else _sampled(self.files, self.seen.get('host'), _process(*model.tui))
         self.clauses.update(judged(model, self.seen, sampled, nonce))
         if not model.invalid:
             clock = dict(zip(('boot_id', 'time_ns'), model.boot))
@@ -273,7 +273,7 @@ def _given(evidence, failed):
     of them (`failed`); the earlier phases and the clone are what this execution's bound records say of themselves."""
     if failed:
         raise Refused('EARLIER_FAILED', f'{", ".join(failed)} of this phase')
-    m4, what = evidence / 'm4', None
+    m4, what, said = evidence / 'm4', None, {}
 
     def proven(whether):
         if not whether:
@@ -281,24 +281,28 @@ def _given(evidence, failed):
     try:
         for name in phases.PHASES[:phases.PHASES.index('measure')]:
             what = f'phase {name}'
-            said = collect.read_bound(evidence, m4 / 'phases' / f'{name}.json')
-            proven(said['phase'] == name)
-            if said['status'] == 'FAIL':
+            said[name] = phase = collect.read_bound(evidence, m4 / 'phases' / f'{name}.json')
+            proven(phase['phase'] == name)
+            if phase['status'] == 'FAIL':
                 raise Refused('EARLIER_FAILED', what)
-            proven(said['status'] == 'PASS')
+            proven(phase['status'] == 'PASS')
         what = 'the clones of the fixture'
         fixture = collect.read_bound(evidence, m4 / 'fixture.json')['fixture']
         record = collect.read_bound(evidence, collect.checked_file(evidence, fixture['record']))['record']
         roots = [(c['name'], c['root']) for c in record['clones']]
         collect.relative(evidence, m4 / 'release-root.json')        # release.root makes one that is not there
         clone = release.root(evidence) / CLONE
-        proven(record['status'] == 'PASS' and sorted(n for n, _ in roots) == ['backfill-kill', CLONE]
+        proven(said['fixture_verify']['fixture_record'] == fixture['record']
+               and record['status'] == 'PASS' and sorted(n for n, _ in roots) == ['backfill-kill', CLONE]
                and dict(roots)[CLONE] == str(clone) and clone.is_dir() and not clone.is_symlink())
         what = f'the backfill of {CLONE}'
-        phase = collect.read_bound(evidence, m4 / 'backfill/phase.json')['backfill_phase']
-        [ref] = [c['record'] for c in phase['clones'] if c['clone'] == CLONE]
+        path = m4 / 'backfill/phase.json'
+        phase = collect.read_bound(evidence, path)['backfill_phase']
+        proven(said['backfill']['backfill_record'] == dict(path='m4/backfill/phase.json', clones=phase['clones'],
+                                                           sha256=collect.sha256_file(path)))
+        [(ref, status)] = [(c['record'], c['status']) for c in phase['clones'] if c['clone'] == CLONE]
         done = collect.read_bound(evidence, collect.checked_file(evidence, ref))['backfill']
-        proven(ref['path'] == f'm4/backfill/{CLONE}.json' and phase['status'] == done['status'] == 'PASS'
+        proven(ref['path'] == f'm4/backfill/{CLONE}.json' and phase['status'] == status == done['status'] == 'PASS'
                and done['clone'] == CLONE and done['project'] == str(clone / 'project') and done['kill'] is False
                and done['resources_ended'] is True)
         manifest = json.loads(collect.checked_file(evidence, fixture['manifest']).read_text())
@@ -552,20 +556,23 @@ def rss_windows(m, idle) -> dict:
 
 
 # -- the judges ----------------------------------------------------------------------------------------------------------------
-def _sampled(files):
-    """(the sampler's ticks, its facts) from its files' bytes; None unless the ticks are whole, from slot 0 on, and its facts
-    are, byte for byte, what its own accounting makes of them: ended by its stop, without an error."""
+def _sampled(files, host, tui):
+    """(the sampler's ticks, its facts) from its files' bytes; None unless every line is as the sampler writes one, of these
+    two processes, in slots from 0 on, and its facts are, byte for byte, what its own accounting makes of these very bytes
+    (their length and digest among them) and of these two processes: ended by its stop, without an error."""
     try:
         ticks, said = files['rss-ticks.jsonl'], files['rss-facts.json']
         rows, facts = [json.loads(line) for line in ticks.splitlines()], json.loads(said)
-        slots = [row['slot'] for row in rows]
-        again = rss_poll.Sampler(*(facts['pids'][role] for role in rss_poll.ROLES))
+        slots, pids = [row['slot'] for row in rows], dict(host=host['pid'], tui=tui['pid'])
+        again = rss_poll.Sampler(*(pids[role] for role in rss_poll.ROLES))
         again.t0, again.ended_by = facts['t0_mono_ns'], 'stop'
         for row in rows:
             again.take(row)
-        whole = ticks.endswith(b'\n') and slots[:1] == [0] and all(type(k) is int for k in slots) \
+        again.wrote(ticks)
+        whole = ticks == b''.join(map(rss_poll.line, rows)) and slots[:1] == [0] and all(type(k) is int for k in slots) \
             and all(a < b for a, b in zip(slots, slots[1:])) and not again.errors \
-            and said == (json.dumps(again.facts(facts['clock']), sort_keys=True) + '\n').encode()
+            and all(row[role]['pid'] == pid for row in rows for role, pid in pids.items()) \
+            and said == rss_poll.line(again.facts(facts['clock']))
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
     return (rows, facts) if whole else None

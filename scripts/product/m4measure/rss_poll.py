@@ -28,11 +28,13 @@ Output: <ticks.jsonl>, one line per tick in judge.rss_bounds' tick shape without
 the ticks: tui_judge.rss_phase_ticks) plus the tick's slot: {t_mono_ns, slot, source: proc_status_vmrss, host: {pid,
 start_time, vm_rss_kib}, tui: {...}}. After the first tick it writes <ready.json> ({pid, t0_mono_ns, first_ns}); on
 SIGTERM it writes <facts.json> (first and last tick, count, largest gap, skipped slots, largest lateness against the
-schedule, the identities and gone ticks per role, its clock identity {boot_id, time_ns}, errors, `ended_by`) and exits
-0. Each JSON file is written whole under a temporary name, then renamed. Facts only: nothing here judges.
+schedule, the identities and gone ticks per role, its clock identity {boot_id, time_ns}, errors, `ended_by`, and the
+length and SHA-256 of exactly the bytes it wrote to <ticks.jsonl>) and exits 0. Each JSON file is written whole under a
+temporary name, then renamed. Facts only: nothing here judges.
 """
 import ctypes
 import errno
+import hashlib
 import json
 import os
 import signal
@@ -121,6 +123,7 @@ class Sampler:
         self.ticks = self.skipped = self.largest_gap_ns = self.max_late_ns = 0
         self.roles = {role: {'pid': pid, 'identities': [], 'gone': {'ticks': 0, 'first_ns': None, 'last_ns': None}}
                       for role, pid in self.pids.items()}
+        self.size, self.digest = 0, hashlib.sha256()      # of the bytes in the file of ticks
         self.errors = []
         self.ended_by = None   # 'stop' (the SIGTERM the orchestrator sent) or 'starter ended'
 
@@ -169,6 +172,11 @@ class Sampler:
         self.skipped += slot - self.slot - 1
         self.slot = slot
 
+    def wrote(self, raw):
+        """These bytes are in the file of ticks, after those before."""
+        self.size += len(raw)
+        self.digest.update(raw)
+
     def run(self, emit, stopped, ready=None):
         """Tick at t0 + k x RSS_INTERVAL_NS until stopped() holds (checked before each tick); emit(row) each tick,
         ready() once after the first."""
@@ -189,13 +197,18 @@ class Sampler:
                 't0_mono_ns': self.t0, 'ticks': self.ticks, 'first_ns': self.first_ns, 'last_ns': self.last_ns,
                 'largest_gap_ns': self.largest_gap_ns, 'skipped_slots': self.skipped, 'max_late_ns': self.max_late_ns,
                 'roles': self.roles, 'ended_by': self.ended_by, 'errors': self.errors[:MAX_ERRORS],
-                'error_count': len(self.errors)}
+                'error_count': len(self.errors), 'ticks_bytes': self.size, 'ticks_sha256': self.digest.hexdigest()}
+
+
+def line(value):
+    """The one form a value has in this process's files."""
+    return (json.dumps(value, sort_keys=True) + '\n').encode()
 
 
 def write(path, value):
     part = path + '.partial'
-    with open(part, 'w') as f:
-        f.write(json.dumps(value, sort_keys=True) + '\n')
+    with open(part, 'wb') as f:
+        f.write(line(value))
     os.replace(part, path)
 
 
@@ -217,10 +230,12 @@ def main(argv):
     except OSError as exc:
         sampler.errors.append(f'clock: {type(exc).__name__}: {exc}'[:300])
     try:
-        with open(ticks_path, 'x') as ticks:
+        with open(ticks_path, 'xb') as ticks:
             def emit(row):
-                ticks.write(json.dumps(row, sort_keys=True) + '\n')
+                raw = line(row)
+                ticks.write(raw)
                 ticks.flush()
+                sampler.wrote(raw)
             if follows:
                 sampler.run(emit, lambda: bool(ended), lambda: write(ready, {
                     'pid': os.getpid(), 't0_mono_ns': sampler.t0, 'first_ns': sampler.first_ns}))
