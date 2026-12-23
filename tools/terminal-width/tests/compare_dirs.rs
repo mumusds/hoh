@@ -2,6 +2,8 @@
 //! copies of the committed tables (T07S1F1-001; AC-015-01 "重生成版本/表与提交表逐项相等"). The unit tests of model.rs hold the
 //! parts; this holds the command: which directories it reads, its exit code and what it names. It starts no terminal, and
 //! it is no source of the measurer's identity.
+#![forbid(clippy::disallowed_methods)]
+#![forbid(unsafe_code)]
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
