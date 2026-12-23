@@ -46,6 +46,21 @@ def alive_as(pid: int, start: str) -> bool:
         return False
 
 
+def same_process(pid: int, start) -> bool | None:
+    """Whether the process `pid` that started at `start` is still there (a zombie is): False only when /proc has no such
+    process or a whole stat line shows another start time; None (unknown) for every other error or content. A stat line is
+    whole when its one newline ends it and it has fields after the start time."""
+    try:
+        with open(f'/proc/{pid}/stat', 'rb') as f:
+            raw = f.read()
+    except OSError as exc:
+        return False if exc.errno in (errno.ENOENT, errno.ESRCH) else None
+    fields, start = raw.rpartition(b')')[2].split(), str(start).encode()
+    if raw.find(b'\n') != len(raw) - 1 or len(fields) <= 20 or not fields[19].isdigit() or not start.isdigit():
+        return None
+    return fields[19] == start
+
+
 def ancestors(pid: int | None = None) -> list[tuple[int, str]]:
     """(pid, start_time) of every ancestor of `pid` (default: this process), nearest first."""
     out, cur = [], parent(pid or os.getpid())
