@@ -1009,7 +1009,17 @@ fn outcome(
 /// could not be read is said with its SSE id, and that no event after it is followed (docs/adr/ADR-031.md decision 10).
 #[cfg(test)]
 fn take_events(app: &mut App, link: &Link) -> bool {
-    take_events_until(app, link, || false)
+    take_events_until(app, link, || false).changed
+}
+
+/// What one round of [`take_events_until`] did.
+struct Round {
+    /// Something on the screen may have changed.
+    changed: bool,
+    /// It took messages and left some queued: the loop goes on after its draw instead of sitting out the idle wait, or
+    /// with slow events the screen would fall behind by up to a TICK for each round. Never true for a round that took
+    /// nothing (a refused connection leaves its queue as it is): that would spin.
+    behind: bool,
 }
 
 /// Like [`take_events`], but returns before the next event when `yield_now` is true so a waiting
@@ -1019,23 +1029,29 @@ fn take_events(app: &mut App, link: &Link) -> bool {
 /// and after every message, so a key waiting at `Got::Up` or at the last catch-up event cannot
 /// skip it. While stale, an applied run event does not getRun; one refresh follows the catch-up
 /// (ADR-041 S4, decision 31; M4T02S4-101, M4T02S4-205).
-fn take_events_until(app: &mut App, link: &Link, yield_now: impl Fn() -> bool) -> bool {
+fn take_events_until(app: &mut App, link: &Link, yield_now: impl Fn() -> bool) -> Round {
+    let idle = |changed| Round {
+        changed,
+        behind: false,
+    };
     if link.connection.refused().is_some() {
         if app.is_stale() {
-            return false;
+            return idle(false);
         }
         app.mark_stale();
-        return true;
+        return idle(true);
     }
     let mut any = settle_stale(app, link, true);
     // A key already in the kernel buffer must not wait behind this batch's getRun.
     if yield_now() {
-        return any;
+        return idle(any);
     }
     any |= settle_stale(app, link, false);
     let start = std::time::Instant::now();
+    let mut took = false;
     while let Ok(got) = link.events.try_recv() {
         any = true;
+        took = true;
         link.budget.release(&got);
         match got {
             Got::Window(window) => {
@@ -1098,13 +1114,19 @@ fn take_events_until(app: &mut App, link: &Link, yield_now: impl Fn() -> bool) -
         }
         // A key already waiting (Ctrl+C during an event storm) is handled before the next getRun.
         if yielding {
-            return any;
+            return Round {
+                changed: any,
+                behind: link.budget.waiting(),
+            };
         }
     }
     if settle_stale(app, link, yield_now()) {
         any = true;
     }
-    any
+    Round {
+        changed: any,
+        behind: took && link.budget.waiting(),
+    }
 }
 
 /// The pending stale re-check, then a deferred snapshot refresh once not stale and not yielding.
@@ -2143,14 +2165,11 @@ fn event_loop(
                 *link = Some(conn.resume(&run_id, project_events, h));
             }
         }
-        // A round that took events and left some queued goes on after its draw instead of sitting out the idle wait: at
-        // one slow event a round the screen would fall behind by up to a TICK for each of them.
         let mut behind = false;
-        if let Some(link) = link.as_ref()
-            && take_events_until(app, link, || stdin_ready(&stdin))
-        {
-            dirty = true;
-            behind = link.budget.waiting();
+        if let Some(link) = link.as_ref() {
+            let round = take_events_until(app, link, || stdin_ready(&stdin));
+            dirty |= round.changed;
+            behind = round.behind;
         }
         loop {
             match effects.try_recv() {

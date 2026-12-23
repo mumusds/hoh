@@ -186,14 +186,47 @@ fn t10tx_a_round_that_leaves_events_queued_says_so() -> R {
     // The first look is before any message; each later one follows a message.
     let looks = std::cell::Cell::new(0);
     let second = || looks.replace(looks.get() + 1) == 2;
-    assert!(super::take_events_until(&mut app, &link, second));
+    let round = super::take_events_until(&mut app, &link, second);
     assert_eq!(link.budget.observed().0, 2);
-    assert!(link.budget.waiting());
+    assert!(round.changed && round.behind);
+    // A key that waits at once leaves the queue, but its round took nothing: the wait sees the key.
+    assert!(!super::take_events_until(&mut app, &link, || true).behind);
     while link.budget.waiting() {
         assert!(begin.elapsed() < WAIT, "the queue was not taken");
         take_events(&mut app, &link);
     }
     assert_eq!(link.budget.observed().0, 0);
+    Ok(())
+}
+
+/// A refused connection leaves its queue as it is. Its rounds are never `behind`, attached or not, or the loop would
+/// spin on what it does not take (TBW-R-101).
+#[test]
+fn t10tx_a_refused_connection_with_a_queue_does_not_spin() -> R {
+    for attached in [false, true] {
+        let peer = Peer::new()?;
+        let link = peer.conn.resume("R", false, 10);
+        let (mut s, _) = peer.accept()?;
+        start(&mut s)?;
+        chunk(&mut s, &event(11, 1))?;
+        let begin = Instant::now();
+        while !link.budget.waiting() {
+            assert!(begin.elapsed() < WAIT, "the reader queued nothing");
+            std::thread::yield_now();
+        }
+        crate::connection::answered(&link.host(), 403);
+        assert!(link.connection.refused().is_some());
+        let mut app = App::new("project".into(), history::History::load(peer.root.path()))
+            .with_global_root(None);
+        if attached {
+            app.attach("R", "RUNNING");
+        }
+        for _ in 0..3 {
+            let round = super::take_events_until(&mut app, &link, || false);
+            assert!(link.budget.waiting(), "attached {attached}");
+            assert!(!round.behind, "attached {attached}");
+        }
+    }
     Ok(())
 }
 
