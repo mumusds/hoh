@@ -411,6 +411,8 @@ except (OSError, ValueError, RuntimeError) as error:
 '''
 
 
+# The width parts the matrix gate asks of the platform manifest (last column: 2b-1).
+WIDTH_PARTS = ('last_column',)
 BUILD = ['-p', 'hoh-terminal-width', '--locked', '--release', '--example', 'terminal-width',
          '--message-format=json-render-diagnostics']
 
@@ -434,8 +436,10 @@ class CheckPhase(unittest.TestCase):
         manifests = self.repo / 'tests' / 'fixtures' / 'tui-matrix'
         manifests.mkdir(parents=True)
         row = {'sent': '0d', 'received': '0d'}
+        committed = read(ROOT / 'tests/fixtures/tui-matrix/ubuntu-26.04-x86_64.json')['paths']
         (manifests / f'{_platform()}.json').write_text(json.dumps({'platform': _platform(), 'paths': {
-            name: {'delivery': [row]} for name in PATHS}}), encoding='utf-8')
+            name: {'delivery': [row], **{part: committed[name][part] for part in WIDTH_PARTS}}
+            for name in PATHS}}), encoding='utf-8')
         tool = self.repo / 'tools' / 'terminal-width'
         tool.mkdir(parents=True)
         for helper in (ROOT / 'tools' / 'terminal-width').glob('built_*.py'):
@@ -498,13 +502,13 @@ class CheckPhase(unittest.TestCase):
                 code, order, _stdout, stderr = self.run_script(target=target)
                 self.assertEqual(code, 0, stderr[-800:])
                 self.assertEqual(order, [
-                    ['cargo test'], ['cargo test matrix'], ['gate'], ['cargo build', *BUILD],
+                    ['draw-path guard'], ['cargo test'], ['cargo test matrix'], ['gate'], ['cargo build', *BUILD],
                     ['driver', '--side-by-side', '--slot-held', '--binary', str(binary),
                      '--out', str(self.evidence / 'terminal-width')]])
                 self.assertEqual(binary.read_text(encoding='utf-8'), 'fresh')
                 rows = (self.evidence / 'test-results.jsonl').read_text(encoding='utf-8').splitlines()
                 results = [json.loads(row)['test_id'] for row in rows]
-                self.assertEqual(results, ['TEST-001-01', 'TEST-002-01', *['TEST-015-02'] * 4])
+                self.assertEqual(results, ['TEST-001-01', 'TEST-002-01', *['TEST-015-01'] * 4, *['TEST-015-02'] * 4])
                 self.assertTrue((self.evidence / 'tui-matrix-variants.jsonl').is_file())
                 self.assertTrue((self.evidence / 'terminal-width' / 'measured').is_file())
 
@@ -543,8 +547,8 @@ class CheckPhase(unittest.TestCase):
                     self.assertIn(line, stderr.splitlines())
 
     def output_of(self, order):
-        self.assertEqual(order[4][0], 'driver')
-        out = Path(order[4][order[4].index('--out') + 1])
+        self.assertEqual(order[5][0], 'driver')
+        out = Path(order[5][order[5].index('--out') + 1])
         kept = out.parent
         self.assertEqual((out.name, kept.parent), ('terminal-width', self.repo / '.hoh-dev' / 'self-tests'))
         return out, kept
@@ -577,10 +581,10 @@ class CheckPhase(unittest.TestCase):
 
     def test_t07s4b2c_signal_in_an_earlier_phase_ends_the_script_as_before(self):
         proc = self.start({'tests_hold': 60})
-        self.assertTrue(wait_for(lambda: self.order() == [['cargo test']]), 'cargo test never started')
+        self.assertTrue(wait_for(lambda: self.order() == [['draw-path guard'], ['cargo test']]), 'cargo test never started')
         os.killpg(proc.pid, signal.SIGTERM)
         code, order, _stdout, _stderr = self.finish(proc)
-        self.assertEqual((code, order), (-signal.SIGTERM, [['cargo test']]))
+        self.assertEqual((code, order), (-signal.SIGTERM, [['draw-path guard'], ['cargo test']]))
 
 
 def _platform() -> str:
@@ -632,9 +636,9 @@ raise SystemExit(plan.get('driver_exit', 0))
 '''
 
 FAKE_CARGO = r'''
-def report(tests):
-    result = 'ignored' if plan.get('all_ignored') else 'ok'
-    passed = 0 if plan.get('all_ignored') else len(tests)
+def report(tests, ignored=plan.get('all_ignored')):
+    result = 'ignored' if ignored else 'ok'
+    passed = 0 if ignored else len(tests)
     print(f'\nrunning {len(tests)} tests')
     for name in tests:
         print(f'test {name} ... {result}')
@@ -662,9 +666,14 @@ if args[0] == 'build':
         artifact('example', 'terminal-width', str(executable))
     print(json.dumps({'reason': 'build-finished', 'success': True}))
     raise SystemExit(plan.get('build_exit', 0))
+if 'ui_glyph_inventory' in args:
+    note('draw-path guard')
+    report(['t07s4b2b_every_draw_path_goes_through_the_canvas'], ignored=False)
+    raise SystemExit(0)
 if 'tui_matrix' in args:
     note('cargo test matrix')
-    report([f'test_015_02_{name}' for name in ('direct', 'ssh', 'tmux', 'ssh_tmux')])
+    report([f'test_015_0{part}_{name}' for part in ('1', '2') for name in ('direct', 'ssh', 'tmux', 'ssh_tmux')])
+    paths = json.loads(next(Path('tests/fixtures/tui-matrix').glob('*.json')).read_text())['paths']
     kb = ['multiline', 'shift-enter', 'escape-timing', 'layers', 'history', 'noops', 'rearm', 'palette-cancel',
           'detach-cancel', 'ctrl-c', 'armed-list', 'rejected-paste', 'rejected-history', 'bounded-paste']
     sgr = ['sgr-coordinate-300', 'sgr-truncated-x10', 'sgr-bounded', 'sgr-split-after-csi', 'sgr-winch-stream']
@@ -674,6 +683,10 @@ if 'tui_matrix' in args:
         for path, mouse in variants[:-1] if plan.get('drop_variant') else variants:
             cases = kb + (sgr if path == 'direct' else []) + (['mouse-capture-exit-pairing'] if mouse else [])
             record.write(json.dumps({'path': path, 'tmux_mouse': mouse, 'cases': cases, 'not_applicable': []}) + '\n')
+        for path, entry in paths.items():
+            for columns in entry['last_column']['columns']:
+                record.write(json.dumps({'path': path, 'width_columns': columns,
+                                         'cases': entry['last_column']['cases']}) + '\n')
     raise SystemExit(plan.get('matrix_exit', 0))
 note('cargo test')
 time.sleep(plan.get('tests_hold', 0))
