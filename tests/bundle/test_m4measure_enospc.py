@@ -7,11 +7,14 @@ that mount). Names are test_s2d_*: a test_064_NN name would mint a TEST row.
 import ast
 import contextlib
 import errno
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -25,25 +28,40 @@ import enospc  # noqa: E402
 import enospc_round  # noqa: E402
 
 
+LOGS = ('host.log', 'host.log.1', 'host.log.2', 'host.log.3', 'host.log.4')
+
+
 def _pass_rotation():
     """One rotation of a seeded log: .1→.2, .2→.3, .3→.4, oldest `d` gone, nothing over 8 MiB."""
-    seeded = {'host.log': 'live', 'host.log.1': 'a', 'host.log.2': 'b', 'host.log.3': 'c', 'host.log.4': 'd'}
+    full = enospc.SEGMENT_BYTES
+    seeded = {name: {'sha256': sha, 'bytes': full - (name == 'host.log')}
+              for name, sha in zip(LOGS, ('live', 'a', 'b', 'c', 'd'))}
     after = {
         'host.log': {'sha256': 'fresh', 'bytes': 100},
-        'host.log.1': {'sha256': 'live-filled', 'bytes': enospc.SEGMENT_BYTES},
-        'host.log.2': {'sha256': 'a', 'bytes': enospc.SEGMENT_BYTES},
-        'host.log.3': {'sha256': 'b', 'bytes': enospc.SEGMENT_BYTES},
-        'host.log.4': {'sha256': 'c', 'bytes': enospc.SEGMENT_BYTES},
+        'host.log.1': {'sha256': 'live-filled', 'bytes': full, 'head_sha256': 'live'},
+        'host.log.2': {'sha256': 'a', 'bytes': full},
+        'host.log.3': {'sha256': 'b', 'bytes': full},
+        'host.log.4': {'sha256': 'c', 'bytes': full},
     }
     return {'seeded': seeded, 'after': after, 'attempts_same': True, 'objects_same': True,
             'disk_full': False, 'healthz': 200}
 
 
-def _low(send=503, pause=202, cancel=202, **flags):
-    facts = {'send': {'status': send}, 'pause': {'status': pause}, 'cancel': {'status': cancel},
+def _reference(**change):
+    item = {'path': '.hoh/objects/aa/bb', 'expected': 'abc', 'actual': 'abc', 'missing': False, **change}
+    return {'objects': [item], 'registered': [item['path']], 'digest_same': True, 'deletions': 0}
+
+
+def _low(send=503, pause=202, cancel=202, full=503, code='STORAGE_LOW_SPACE', **flags):
+    facts = {'send': {'status': send, 'body': {'code': code}}, 'full': {'status': full, 'body': {'code': code}},
+             'pause': {'status': pause}, 'cancel': {'status': cancel}, 'controls_persisted': True,
              'command_row': False, 'input_row': False, 'input_accepted': False, 'public_message': False}
     facts.update(flags)
     return facts
+
+
+def _codes(got):
+    return [failure['code'] for failure in got['failures']]
 
 
 class Disk:
@@ -84,6 +102,9 @@ class World:
         import private
         import scale_probe
         self.case, self.calls, self.sent, self.said = case, [], [], []
+        self.commands, self.inputs, self.events, self.reads = [], [], [(7, 'input.accepted', 'before')], []
+        self.leak = None            # what a refused SendInput leaves in the store, or 'control': a lost PauseRun row
+        self.stopped = lambda: None   # what happens once the host has stopped
         self.alive = False          # the round's host process
         self.unit_active = False    # its unit
         self.stop_works, self.client_state = True, {'LoadState': 'not-found'}
@@ -109,6 +130,8 @@ class World:
             path = self.project / '.hoh' / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
+        self.artifacts = {f'a{n}': [enospc._sha256(self.project / '.hoh/objects' / rel), f'.hoh/objects/{rel}', 3,
+                                    'text/plain'] for n, rel in ((1, 'aa/one'), (2, 'bb/two'))}
         env = {k: v for k, v in os.environ.items() if k != 'HOH_M4_EXEC_ID'}
         self.patch(mock.patch.dict(os.environ, env, clear=True))
         self.exec_id = collect.begin(self.ev)['exec_id']
@@ -149,6 +172,8 @@ class World:
             def systemctl(self, verb, unit):
                 world.calls.append((verb, unit))
                 if world.stop_works and unit.startswith('hoh-host@'):
+                    if world.alive:
+                        world.stopped()
                     world.alive = world.unit_active = False
                 return subprocess.CompletedProcess([verb, unit], 0 if world.stop_works else 1, '', '')
 
@@ -171,6 +196,7 @@ class World:
         self.patch(mock.patch.object(backfill, 'start_time', side_effect=lambda pid: self.alive and self.START or None))
         self.patch(mock.patch.object(backfill, 'healthz', side_effect=lambda port, dl: self.alive))
         self.patch(mock.patch.object(clone_project, 'rebind', side_effect=self.rebind))
+        self.patch(mock.patch.object(candidate_readback, 'select', side_effect=self.select))
         self.patch(mock.patch.object(scale_probe, 'exchange', side_effect=self.exchange))
         self.wire()
 
@@ -219,6 +245,32 @@ class World:
         self.calls.append(('rebind', str(project)))
         return {'project_id': 'p'}
 
+    def select(self, helper, db, sql, mode):
+        """The rows the round asks for, from what the commands left."""
+        self.case.assertEqual((helper, db.name, mode), ('/x/helper', 'state.db', '--readonly'))
+        table = re.search(r'FROM (\w+)', sql).group(1)
+        self.reads.append((table, self.alive))
+        ids = re.findall(r"'([^']+)'", sql)
+        if table == 'artifacts':
+            return [[name, *row] for name, row in self.artifacts.items()]
+        if table != 'events':
+            return [[name] for name in {'commands': self.commands, 'input_queue': self.inputs}[table] if name in ids]
+        if 'max(seq)' in sql:
+            return [[max(seq for seq, _kind, _text in self.events)]]
+        self.case.assertIn('seq > 7 ', sql)
+        return [[kind] for kind in sorted({kind for seq, kind, text in self.events
+                                           if seq > 7 and any(name in text for name in ids)})]
+
+    def stored(self, kind, command, leak=None):
+        """An accepted command's rows and events; of a refused one only what `leak` names."""
+        if leak in (None, 'command'):
+            self.commands.append(command)
+        if kind == 'SendInput':
+            if leak in (None, 'input'):
+                self.inputs.append(f'{command}/input')
+            self.events += [(8, name, f'{{"command_id":"{command}"}}') for name in ('input.accepted', 'public.message')
+                            if leak in (None, name)]
+
     def host_starts(self, project):
         """The started host: host.json, and its first line, which meets the full segment and rotates it."""
         self.calls.append(('host', str(project)))
@@ -243,7 +295,12 @@ class World:
         got = {'status': 202, 'body': {'command_id': body['command_id']}, 'late': False}
         if low and body['kind'] == 'SendInput':
             got.update(status=503, body={'code': 'STORAGE_LOW_SPACE'})
-        return self.answer(got, body)
+        got = self.answer(got, body)
+        if got['status'] != 202:
+            self.stored(body['kind'], body['command_id'], self.leak or 'nothing')
+        elif self.leak != 'control' or body['kind'] != 'PauseRun':
+            self.stored(body['kind'], body['command_id'])
+        return got
 
     answer = staticmethod(lambda got, body: got)
 
@@ -463,9 +520,9 @@ class Facility(unittest.TestCase):
         self.assertEqual(seen['available_after'], 100 << 20)
 
     def test_s2d_emptiness_rejects_a_leftover(self):
-        got = enospc.judge_emptiness({'entries': ['leftover.bin']})
+        got = enospc.judge_emptiness({'entries': ['leftover.bin'], 'lost_found': []})
         self.assertEqual((got['status'], got['reason']), ('FAIL', 'MOUNT_NOT_EMPTY'))
-        self.assertEqual(enospc.judge_emptiness({'entries': []})['status'], 'PASS')
+        self.assertEqual(enospc.judge_emptiness({'entries': [], 'lost_found': []})['status'], 'PASS')
 
     def test_s2d_emptiness_knows_ext4_s_own_directory(self):
         """S2D1-R-112: lost+found is the image's own, while something in it is a leftover."""
@@ -648,6 +705,75 @@ class Infra(unittest.TestCase):
                 self.assertFalse(self.image.exists())
 
 
+class Complete(unittest.TestCase):
+    """S2D1-R-150, R-151: a judge never passes, and never raises, on facts that are not all there and typed."""
+    GOOD = ((enospc.judge_log_rotation, _pass_rotation()), (enospc.judge_reference, _reference()),
+            (enospc.judge_low_space, _low()),
+            (enospc.judge_emptiness, {'entries': ['lost+found'], 'lost_found': []}),
+            (enospc.judge_step_times, {'steps_s': {name: 1.0 for name in enospc.PHASE_STEPS}}))
+
+    # Facts that are typed and all there, and that fail for what they say.
+    SAID = {'facts.objects[0].actual': 'OBJECT_MISSING', 'facts.send.body': 'LOW_SPACE_CODE',
+            'facts.full.body': 'LOW_SPACE_CODE', 'facts.send.body.code': 'LOW_SPACE_CODE',
+            'facts.full.body.code': 'LOW_SPACE_CODE', 'facts': 'STEP_MISSING', 'facts.steps_s': 'STEP_MISSING',
+            **{f'facts.steps_s.{name}': 'STEP_MISSING' for name in enospc.PHASE_STEPS}}
+
+    def broken(self, value, name='facts'):
+        """(field, the facts with that one field missing or of another kind)"""
+        wrong = {bool: [None, 1, 'x'], int: [None, True, -1, 1.5, float('nan'), 'x'], str: [None, '', 1, True],
+                 float: [None, True, -1.0, float('nan'), float('inf'), 'x'], dict: [None, [], 'x', {}],
+                 list: [None, {}, 'x', *([[]] if value and name != 'facts.entries' else [])]}[type(value)]
+        yield from ((name, item) for item in wrong)
+        for key in value if type(value) is dict else range(len(value)) if type(value) is list else ():
+            field = f'{name}.{key}' if type(value) is dict else f'{name}[{key}]'
+            if type(value) is dict:
+                yield field, {k: v for k, v in value.items() if k != key}
+            for inner, item in self.broken(value[key], field):
+                copy = value.copy()
+                copy[key] = item
+                yield inner, copy
+
+    def test_s2d_no_judge_passes_incomplete_facts(self):
+        for judge, good in self.GOOD:
+            with self.subTest(judge=judge.__doc__.splitlines()[0], field=None):
+                self.assertEqual(judge(good)['status'], 'PASS')
+            for field, facts in self.broken(good):
+                with self.subTest(judge=judge.__doc__.splitlines()[0], field=field, facts=repr(facts)[:200]):
+                    got = judge(facts)
+                    self.assertEqual(got['status'], 'FAIL')
+                    if got['reason'] != self.SAID.get(field):
+                        self.assertEqual(got['reason'], 'OBSERVATION_INVALID', got)
+                        self.assertTrue(got['failures'][0]['detail'].startswith(field), got)
+
+
+class RotationRed(unittest.TestCase):
+    def test_s2d_no_rotation_verdict_from_incomplete_facts(self):
+        """S2D1-R-150: the reviewer's shapes, each a PASS of the judge that takes what it is given."""
+        full = enospc.SEGMENT_BYTES
+
+        def facts():
+            got = _pass_rotation()
+            got['seeded'] = {name: item['sha256'] for name, item in got['seeded'].items()}
+            return got
+        without = facts()
+        del without['after']['host.log'], without['after']['host.log.1']
+        cut = facts()
+        cut['after']['host.log.1']['bytes'] = 0
+        named, untyped, sick = facts(), facts(), facts()
+        named['after']['host.log.-1'] = {'sha256': 'x', 'bytes': 1}
+        del named['after']['host.log']
+        untyped['after']['host.log.1']['bytes'] = None
+        sick.update(healthz=500)
+        del sick['disk_full']
+        self.assertEqual(enospc.judge_log_rotation(facts())['status'], 'PASS', full)
+        for what, wrong in (('nothing seeded, nothing left', {'seeded': {}, 'after': {}, 'attempts_same': True,
+                                                              'objects_same': True, 'disk_full': True, 'healthz': 200}),
+                            ('no host.log and no host.log.1', without), ('host.log.1 cut to nothing', cut),
+                            ('host.log.-1', named), ('a size of null', untyped), ('healthz 500', sick)):
+            with self.subTest(what=what):
+                self.assertEqual(enospc.judge_log_rotation(wrong)['status'], 'FAIL')
+
+
 class Rotation(unittest.TestCase):
     def test_s2d_seed_is_four_full_segments_and_a_short_live_log(self):
         with tempfile.TemporaryDirectory(prefix='t10s2d1-seed-') as d:
@@ -672,19 +798,40 @@ class Rotation(unittest.TestCase):
         self.assertEqual((got['status'], got['reason']), ('FAIL', 'SEGMENT_OVERSIZE'))
 
     def test_s2d_rotation_rejects_a_sixth_segment(self):
-        facts = _pass_rotation()
-        facts['after']['host.log.5'] = {'sha256': 'e', 'bytes': 10}
-        got = enospc.judge_log_rotation(facts)
-        self.assertEqual(got['status'], 'FAIL')
-        self.assertIn('SEGMENT_COUNT', [f['code'] for f in got['failures']])
+        """S2D1-R-150: also under a name no number belongs to."""
+        for name in ('host.log.5', 'host.log.-1', 'host.log.0', 'host.log.01', 'host.log.old'):
+            with self.subTest(name=name):
+                facts = _pass_rotation()
+                facts['after'][name] = {'sha256': 'e', 'bytes': 10}
+                got = enospc.judge_log_rotation(facts)
+                self.assertEqual((got['status'], _codes(got)), ('FAIL', ['SEGMENT_COUNT']))
 
     def test_s2d_rotation_rejects_no_rotation(self):
-        seeded = {'host.log': 'live', 'host.log.1': 'a', 'host.log.2': 'b', 'host.log.3': 'c', 'host.log.4': 'd'}
-        after = {name: {'sha256': sha, 'bytes': 10} for name, sha in seeded.items()}
-        got = enospc.judge_log_rotation({'seeded': seeded, 'after': after, 'attempts_same': True,
-                                         'objects_same': True, 'disk_full': False, 'healthz': 200})
+        facts = _pass_rotation()
+        facts['after'] = {name: dict(item, bytes=10) for name, item in facts['seeded'].items()}
+        facts['after']['host.log.1']['head_sha256'] = 'a'
+        got = enospc.judge_log_rotation(facts)
         self.assertEqual(got['status'], 'FAIL')
-        self.assertIn('NO_ROTATION', [f['code'] for f in got['failures']])
+        self.assertIn('NO_ROTATION', _codes(got))
+
+    def test_s2d_rotation_rejects_a_first_segment_that_is_not_the_seeded_log(self):
+        """S2D1-R-150: cut to nothing, cut to its seed, or begun with other bytes."""
+        for change in ({'bytes': 0}, {'bytes': enospc.SEGMENT_BYTES - 1}, {'head_sha256': 'other'}):
+            with self.subTest(change=change):
+                facts = _pass_rotation()
+                facts['after']['host.log.1'].update(change)
+                self.assertEqual(_codes(enospc.judge_log_rotation(facts)), ['SEGMENT_SHIFT'])
+
+    def test_s2d_rotation_rejects_the_oldest_seed_still_there(self):
+        """S2D1-R-154, the reviewer's M1: only this clause sees it."""
+        facts = _pass_rotation()
+        facts['after']['host.log.1']['sha256'] = 'd'
+        self.assertEqual(_codes(enospc.judge_log_rotation(facts)), ['OLDEST_RETAINED'])
+
+    def test_s2d_rotation_rejects_seeds_that_are_not_told_apart(self):
+        facts = _pass_rotation()
+        facts['seeded']['host.log.4']['sha256'] = 'c'
+        self.assertEqual(enospc.judge_log_rotation(facts)['reason'], 'OBSERVATION_INVALID')
 
     def test_s2d_rotation_rejects_a_changed_attempt_or_object(self):
         for key in ('attempts_same', 'objects_same'):
@@ -703,29 +850,36 @@ class Rotation(unittest.TestCase):
         facts['healthz'] = 200
         self.assertEqual(enospc.judge_log_rotation(facts)['status'], 'PASS')
 
+    def test_s2d_rotation_judges_what_the_host_s_writer_leaves(self):
+        """The seeded files after the writer's own steps (log.rs `rotate`), with the digests of real bytes."""
+        with tempfile.TemporaryDirectory(prefix='t10s2d1-rotate-') as d, mock.patch.object(enospc, 'SEGMENT_BYTES', 64):
+            d = Path(d)
+            seeded = enospc.seed_logs(d, segment=64)['files']
+            for rotations, want in ((1, []), (2, ['SEGMENT_SHIFT'])):
+                World.rotate(d)
+                after = {name: {'sha256': enospc._sha256(d / name), 'bytes': (d / name).stat().st_size}
+                         for name in LOGS}
+                after['host.log.1']['head_sha256'] = hashlib.sha256((d / 'host.log.1').read_bytes()[:63]).hexdigest()
+                got = enospc.judge_log_rotation({**_pass_rotation(), 'seeded': seeded, 'after': after})
+                self.assertEqual(sorted(set(_codes(got))), want, (rotations, got))
+
 
 class Reference(unittest.TestCase):
     def test_s2d_reference_accepts_an_unchanged_readback(self):
-        facts = {'objects': [{'path': '.hoh/objects/aa/bb', 'expected': 'abc', 'actual': 'abc', 'missing': False}],
-                 'digest_same': True, 'deletions': 0}
-        self.assertEqual(enospc.judge_reference(facts)['status'], 'PASS')
+        self.assertEqual(enospc.judge_reference(_reference())['status'], 'PASS')
 
     def test_s2d_reference_rejects_a_missing_or_changed_object(self):
-        missing = {'objects': [{'path': '.hoh/objects/aa/bb', 'expected': 'abc', 'actual': None, 'missing': True}],
-                   'digest_same': True, 'deletions': 0}
-        got = enospc.judge_reference(missing)
+        got = enospc.judge_reference(_reference(actual=None, missing=True))
         self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBJECT_MISSING'))
-        changed = {'objects': [{'path': '.hoh/objects/aa/bb', 'expected': 'abc', 'actual': 'def', 'missing': False}],
-                   'digest_same': True, 'deletions': 0}
-        got = enospc.judge_reference(changed)
+        got = enospc.judge_reference(_reference(actual='def'))
         self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBJECT_CHANGED'))
 
-    def test_s2d_readback_compares_every_registered_object_hash(self):
-        # The helper's readback walks every artifacts row against the object file (candidate_readback.fixture_fields).
-        text = (PKG / 'candidate_readback.py').read_text()
-        self.assertIn("by_path[path] != (sha, size)", text)
-        self.assertIn("'missing'", text)
-        self.assertIn("'mismatched'", text)
+    def test_s2d_reference_rejects_a_changed_row_a_deletion_and_another_set(self):
+        """S2D1-R-154, the reviewer's M2: each clause alone."""
+        for change, want in (({'digest_same': False}, 'DIGEST_CHANGED'), ({'deletions': 1}, 'DELETIONS'),
+                             ({'registered': ['.hoh/objects/aa/bb', '.hoh/objects/cc/dd']}, 'OBJECT_SET')):
+            with self.subTest(want=want):
+                self.assertEqual(_codes(enospc.judge_reference({**_reference(), **change})), [want])
 
 
 class LowSpace(unittest.TestCase):
@@ -733,11 +887,24 @@ class LowSpace(unittest.TestCase):
         got = enospc.judge_low_space(_low(send=202))
         self.assertEqual((got['status'], got['reason']), ('FAIL', 'LOW_SPACE_ACCEPTED'))
 
+    def test_s2d_a_full_disk_rejects_a_202_and_any_other_status(self):
+        """S2D1-R-154, the reviewer's M3."""
+        self.assertEqual(_codes(enospc.judge_low_space(_low(full=202))), ['LOW_SPACE_ACCEPTED'])
+        self.assertEqual(_codes(enospc.judge_low_space(_low(full=500))), ['FULL_DISK_STATUS'])
+
+    def test_s2d_low_space_takes_only_the_product_s_own_refusal(self):
+        """S2D1-R-151: a 503 of another cause is not the storage guard's (crates/hoh-app/src/host/http.rs)."""
+        for code in ('DB_BUSY', None):
+            with self.subTest(code=code):
+                self.assertEqual(_codes(enospc.judge_low_space(_low(code=code))), ['LOW_SPACE_CODE'] * 2)
+        self.assertIn('"code":"STORAGE_LOW_SPACE"', (ROOT / 'crates/hoh-app/src/host/http.rs').read_text())
+
     def test_s2d_low_space_accepts_503_and_requires_pause_and_cancel(self):
         self.assertEqual(enospc.judge_low_space(_low())['status'], 'PASS')
         got = enospc.judge_low_space(_low(pause=503))
         self.assertEqual(got['status'], 'FAIL')
-        self.assertIn('PAUSE_NOT_ACCEPTED', [f['code'] for f in got['failures']])
+        self.assertIn('PAUSE_NOT_ACCEPTED', _codes(got))
+        self.assertEqual(_codes(enospc.judge_low_space(_low(controls_persisted=False))), ['CONTROL_NOT_PERSISTED'])
 
     def test_s2d_low_space_rejects_a_command_row_or_a_public_message(self):
         for key in ('command_row', 'input_row', 'input_accepted', 'public_message'):
@@ -798,6 +965,7 @@ class Round(unittest.TestCase):
         self.assertEqual(rec['fills']['full']['errno'], errno.ENOSPC)
         self.assertLess(rec['fills']['low']['available_after'], enospc.MIN_FREE)
         self.assertTrue(rec['host_started'])
+        self.assertEqual(rec['not_observed'], [])
         # The sealing step takes the record as a subcase that is no gate.
         sub = collect._read_subcase(world.ev, world.ev / 'm4/enospc/record.json')
         self.assertEqual((sub['record']['gate'], sub['record']['mode']), (False, 'component'))
@@ -858,7 +1026,7 @@ class Round(unittest.TestCase):
 
     def test_s2d_round_fails_a_202_under_low_space(self):
         world = World(self)
-        world.answer = lambda got, body: {**got, 'status': 202}
+        world.answer = lambda got, body: {**got, 'status': 202}   # the store then has the rows, too
         rec = world.round()
         self.reason(rec, 'LOW_SPACE_ACCEPTED')
 
@@ -952,6 +1120,49 @@ class Round(unittest.TestCase):
         self.assertGreaterEqual(len(owned_client), 1)
 
 
+    def test_s2d_the_refused_commands_are_looked_for_in_the_stopped_store(self):
+        """S2D1-R-152: a row or an event of a refused command is seen, and only after the host's proven end."""
+        for leak, want in (('command', 'COMMAND_ROW'), ('input', 'INPUT_ROW'), ('input.accepted', 'INPUT_ACCEPTED'),
+                           ('public.message', 'PUBLIC_MESSAGE'), ('control', 'CONTROL_NOT_PERSISTED')):
+            with self.subTest(leak=leak):
+                world = World(self)
+                world.leak = leak
+                rec = world.round()
+                self.reason(rec, want)
+                self.assertEqual(rec['not_observed'], [])
+                self.assertEqual({alive for table, alive in world.reads if table != 'artifacts'}, {False})
+
+    def test_s2d_the_full_disk_needs_the_product_s_own_refusal(self):
+        for status, want in ((202, 'LOW_SPACE_ACCEPTED'), (500, 'FULL_DISK_STATUS')):
+            with self.subTest(status=status):
+                world = World(self)
+                world.answer = lambda got, body, world=world: \
+                    {**got, 'status': status} if world.disk.available() < 4096 else got
+                self.reason(world.round(), want)
+
+    def test_s2d_the_readback_sees_a_changed_and_a_lost_object(self):
+        """Every registered object's file against its row, after the stop."""
+        for harm, want in ((lambda hoh: (hoh / 'objects/aa/one').write_text('other'), 'OBJECT_CHANGED'),
+                           (lambda hoh: (hoh / 'objects/bb/two').unlink(), 'OBJECT_MISSING')):
+            with self.subTest(want=want):
+                world = World(self)
+                world.stopped = lambda world=world, harm=harm: harm(world.host_project / '.hoh')
+                self.reason(world.round(), want)
+        world = World(self)
+        world.stopped = lambda: world.artifacts.pop('a1')
+        rec = world.round()
+        self.reason(rec, 'OBJECT_SET')
+        self.assertIn('DELETIONS', _codes(rec))
+
+    def test_s2d_a_round_that_did_not_observe_everything_is_no_pass(self):
+        """S2D1-R-152."""
+        world = World(self)
+        with mock.patch.object(enospc_round.Round, 'readback', lambda self: None):
+            rec = world.round()
+        self.assertEqual((rec['status'], rec['reason'], rec['not_observed']),
+                         ('INCOMPLETE', 'NOT_OBSERVED', ['reference']))
+
+
 class Phase(unittest.TestCase):
     """S2D1-R-107: the round is one step of the phase's own leader, never of publishing a record."""
 
@@ -1041,88 +1252,115 @@ class StepTimes(unittest.TestCase):
         got = enospc.judge_step_times({'steps_s': steps})
         self.assertEqual((got['status'], got['reason']), ('FAIL', 'STEP_MISSING'))
 
-    def test_s2d_backfill_record_names_each_serial_step(self):
+    def test_s2d_step_times_are_real_numbers(self):
+        """S2D1-R-151: a step that is there but is no time is not a missing one."""
+        for wrong in (True, -1, float('nan'), float('inf'), '1'):
+            with self.subTest(wrong=wrong):
+                got = enospc.judge_step_times({'install': wrong, 'integrity': 1, 'readback': 0.0})
+                self.assertEqual(got['failures'], [{'code': 'OBSERVATION_INVALID', 'detail': 'facts.steps_s.install'}])
+
+    def subcase(self, client_s=0.0, ready_s=0.0, index_s=0.0):
+        """The real normal clone over a fake host: ready after `ready_s`, its index `index_s` later, the client ended
+        `client_s` after its start. (record, the wall time around it)"""
         import backfill
-        from unittest import mock
         with tempfile.TemporaryDirectory(prefix='t10s2d1-steps-') as d:
             project = Path(d) / 'project'
             (project / '.hoh').mkdir(parents=True)
             ident = (os.getpid(), '1', 'b')
-            line = (f'ui.backfill.progress host_pid={ident[0]} host_start_time={ident[1]} boot_id={ident[2]} '
-                    f'generation=1 indexed_through=1 target_watermark=1 index_ready=true\n')
-            (project / '.hoh/host.log').write_text(
-                f'ui.backfill.begin host_pid={ident[0]} host_start_time={ident[1]} boot_id={ident[2]} '
-                f'generation=1 indexed_through=0 target_watermark=1 index_ready=false\n' + line)
-            launch = backfill.Launch(client=lambda ledger: type('C', (), {'poll': lambda self: 0,
-                                                                          'result': lambda self: (0, '')})(),
-                                    unit=lambda pid: {'MainPID': str(pid)}, stop=lambda: {'exit': 0})
-            ready = {'identity': ident, 'host': {}, 'ready_mono': backfill.mono()}
-            with mock.patch.object(backfill, 'wait_ready', return_value=ready):
+            line = (f'host_pid={ident[0]} host_start_time={ident[1]} boot_id={ident[2]} generation=1 '
+                    'indexed_through={0} target_watermark=1 index_ready={1}\n')
+            (project / '.hoh/host.log').write_text('ui.backfill.begin ' + line.format(0, 'false'))
+            started = backfill.mono()
+
+            class Client:
+                def poll(self):
+                    return 0 if backfill.mono() - started >= client_s else None
+
+                def result(self):
+                    return 0, ''
+
+            def indexed():
+                with open(project / '.hoh/host.log', 'a') as fh:
+                    fh.write('ui.backfill.progress ' + line.format(1, 'true'))
+
+            def ready(*_a, **_kw):
+                time.sleep(ready_s)
+                got = {'identity': ident, 'host': {}, 'ready_mono': backfill.mono()}
+                timer = threading.Timer(index_s, indexed)
+                timer.start()
+                self.addCleanup(timer.join)
+                return got
+            launch = backfill.Launch(client=lambda ledger: Client(), unit=lambda pid: {'MainPID': str(pid)},
+                                     stop=lambda: {'exit': 0})
+            with mock.patch.object(backfill, 'wait_ready', side_effect=ready):
                 rec = backfill.subcase('backfill-normal', project, launch, kill_it=False, out=None,
                                        deadline=backfill.deadline_now() + 5)
-            self.assertIn('steps_s', rec)
-            for name in enospc.CLONE_STEPS:
-                self.assertIn(name, rec['steps_s'], name)
-            for name in ('first_ready', 'index', 'client', 'stop'):
-                self.assertIsInstance(rec['steps_s'][name], (int, float), name)
+            return rec, backfill.mono() - started
+
+    def test_s2d_backfill_record_names_each_serial_step(self):
+        rec, _wall = self.subcase()
+        self.assertIn('steps_s', rec)
+        for name in enospc.CLONE_STEPS:
+            self.assertIn(name, rec['steps_s'], name)
+        for name in ('first_ready', 'index', 'client', 'stop'):
+            self.assertIsInstance(rec['steps_s'][name], (int, float), name)
+        for name in ('rebind', 'integrity', 'outbox', 'kill_restart', 'probe_ready', 'readback'):
+            self.assertIsNone(rec['steps_s'][name], name)
+
+    def test_s2d_the_steps_of_a_clone_never_add_up_to_more_than_its_time(self):
+        """S2D1-R-153: the client runs beside the first ready and the index, and the index begins at the ready host."""
+        rec, wall = self.subcase(client_s=0.6, ready_s=0.2, index_s=0.2)
+        steps = rec['steps_s']
+        self.assertLessEqual(sum(v for v in steps.values() if v is not None), wall, steps)
+        self.assertAlmostEqual(sum(v for v in steps.values() if v is not None), rec['steps_wall_s'], delta=0.001)
+        for name, want in (('first_ready', 0.2), ('index', 0.2), ('client', 0.2)):
+            self.assertAlmostEqual(steps[name], want, delta=0.15, msg=steps)
+        self.assertGreaterEqual(rec['concurrent_s']['client_end'], 0.5)
+
+    def test_s2d_a_mark_stays_between_the_last_one_and_now(self):
+        import backfill
+        steps = backfill.Steps()
+        steps.mark('a', steps.last - 5)
+        self.assertEqual(steps.spans['a'], 0.0)
+        steps.mark('b', backfill.mono() + 5)
+        self.assertLess(steps.spans['b'], 1)
+        steps.drop('b')
+        self.assertNotIn('b', steps.spans)
+        self.assertAlmostEqual(sum(steps.spans.values()), steps.last - steps.started, delta=0.001)
+
+    def phase(self, **kill):
+        """The phase's summary over two stood-in clones with all their steps, the kill clone's changed by `kill`."""
+        import backfill
+        import collect
+        world = World(self)
+        world.infra.unlink()
+
+        def sub(name, project, launch, **kw):
+            del project, launch, kw
+            apart = 'kill_restart' if name == 'backfill-normal' else 'probe_ready'
+            steps = {step: None if step == apart else 0.5 for step in enospc.CLONE_STEPS}
+            steps.update({'integrity': 1.5, 'readback': 2.25, **(kill if name == 'backfill-kill' else {})})
+            return {'clone': name, 'status': 'PASS', 'reason': None, 'failures': [], 'index': {'digest': 'd'},
+                    'host_down': True, 'resources_ended': True, 'steps_s': steps}
+        with mock.patch.object(backfill, 'subcase', side_effect=sub):
+            self.assertEqual(backfill.release_phase(world.ev, 500, lambda text: None), 0)
+        return collect.read_bound(world.ev, world.ev / 'm4/backfill/phase.json')['backfill_phase']
 
     def test_s2d_phase_record_names_install_integrity_and_readback(self):
-        import collect
-        import backfill
-        import types
-        from unittest import mock
-        with tempfile.TemporaryDirectory(prefix='t10s2d1-phase-') as raw:
-            ev = Path(raw)
-            env = mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != 'HOH_M4_EXEC_ID'}, clear=True)
-            env.start()
-            self.addCleanup(env.stop)
-            collect.begin(ev)
-            (ev / 'm4/fixture').mkdir(parents=True)
+        summary = self.phase()
+        self.assertIsInstance(summary['steps_s']['install'], (int, float))
+        self.assertGreaterEqual(summary['steps_s']['install'], 0)
+        self.assertEqual(summary['steps_s']['integrity'], 3.0)
+        self.assertEqual(summary['steps_s']['readback'], 4.5)
+        self.assertEqual(summary['steps_clones'], ['backfill-normal', 'backfill-kill'])
 
-            def put(rel, data):
-                p = ev / rel
-                p.write_text(json.dumps(data))
-                return {'path': rel, 'sha256': collect.sha256_file(p)}
-
-            clones = [{'name': n, 'root': str(ev / 'clones' / n)} for n in ('backfill-normal', 'backfill-kill')]
-            record = put('m4/fixture/record.json', {'record': {'status': 'PASS', 'clones': clones}})
-            manifest = put('m4/fixture/manifest.json', {'readback': {'iterations': [['run-1', 1, 'c', 'repair', 1, 2, 'i']],
-                                                                    'max_seq': 2}})
-            collect.bound_json(ev, ev / 'm4/fixture.json', {'fixture': {'record': record, 'manifest': manifest,
-                                                                        'root': '/prepared/fixture-root'}})
-            collect.bound_json(ev, ev / 'm4/builds.json', {'builds': {
-                'helper': {'binary': str(ev / 'no-helper')},
-                'candidate': {'binaries': {'hoh': {'path': str(ev / 'no-hoh')}}}}})
-            (ev / 'm4/fixture/ranges.txt').write_text('0 2\n')
-
-            class Service:
-                def __init__(self, parent, exec_id, hoh, projects, trace2_for=None):
-                    del exec_id, hoh, projects, trace2_for
-                    self.records = {'fake': True}
-                    self.p = types.SimpleNamespace(root=Path(parent) / 't10s2d1-fake-private-root')
-                    self.trace2 = None
-
-                def start(self):
-                    return None
-
-                def launch(self, name, project, run):
-                    return ('launch', name, str(project), run)
-
-            def sub(name, project, launch, **kw):
-                del project, launch, kw
-                return {'clone': name, 'status': 'PASS', 'reason': None, 'failures': [], 'index': {'digest': 'd'},
-                        'host_down': True, 'resources_ended': True,
-                        'steps_s': {'integrity': 1.5, 'readback': 2.25}}
-
-            with mock.patch.dict(sys.modules, {'private': types.SimpleNamespace(Backfill=Service)}), \
-                    mock.patch.object(backfill, 'subcase', side_effect=sub):
-                self.assertEqual(backfill.release_phase(ev, 500, lambda text: None), 0)
-            summary = collect.read_bound(ev, ev / 'm4/backfill/phase.json')['backfill_phase']
-            self.assertIn('steps_s', summary)
-            self.assertIsInstance(summary['steps_s']['install'], (int, float))
-            self.assertGreaterEqual(summary['steps_s']['install'], 0)
-            self.assertEqual(summary['steps_s']['integrity'], 3.0)
-            self.assertEqual(summary['steps_s']['readback'], 4.5)
+    def test_s2d_a_phase_sum_leaves_out_a_clone_without_every_step(self):
+        """S2D1-R-153: half a clone's times are no fast clone; a bool is no time."""
+        for kill in ({'client': None}, {'readback': True}):
+            with self.subTest(kill=kill):
+                summary = self.phase(**kill)
+                self.assertEqual((summary['steps_s']['integrity'], summary['steps_s']['readback']), (1.5, 2.25))
+                self.assertEqual(summary['steps_clones'], ['backfill-normal'])
 
 
 class SlotFill(unittest.TestCase):
