@@ -6,7 +6,7 @@ closed: gate false, mode component, each clause a decision. A clause nothing was
 
 - `clear`: nothing starts unless every earlier phase and round of this execution is recorded PASS and its resources are
   recorded ended, the clone is the one whose backfill passed, and the phase has the time.
-- `run`: the clone's project (tui_setup.py), the block, the driver with its bursts, the bound replay,
+- `run`: the clone's project (tui_setup.py), the block, the driver with its bursts and its idle window, the bound replay,
   the judges. It is bounded by the phase's end less what the cleanup and the phase itself need.
 - the exit: a round that was started and did not come to its judges, or has a resource not read back ended, or found no
   time, makes the phase fail (`blocked`). A clause that fails is recorded and does not, until S4. A round not started for
@@ -41,6 +41,7 @@ BOUND_RUN = 'tui-block-1'
 CLONE = 'backfill-normal'            # never the kill clone: its host was killed on purpose
 INPUTS = 1000                        # the paced inputs of a size
 ON_EVENT = 3                         # `.on` once so many events of a burst were seen (S2C1-R4)
+IDLE_S = 10.5
 STARTUP_S = 5                        # the phase's clock starts before this process
 PHASE_RESERVE_S, CLEANUP_S = 20, 90  # the phase's own end; this round's cleanup (a cancellation waits up to 60 s)
 INTERRUPTED_S = 3                    # a stopped phase gives its leader 5 s (phases.STOP_GRACE)
@@ -271,12 +272,13 @@ def _session(this, chain, ledger):
         this.fail('DRIVER_EXIT' if seen['driver_exit'] != 0 else 'RUN_NOT_BOUND')
 
 
-def drive(chain, d, plan, ledger, seen, files, **kw):
-    """The scenario t10-block on one attach: its bursts, served as the driver asks for them."""
+def drive(chain, d, plan, ledger, seen, files, idle_s=IDLE_S, **kw):
+    """The scenario t10-block on one attach: its bursts, then its idle window, served as the driver asks for them."""
     first = kw.pop('first', 1)
     done = d / 'driver.exit'
     todo = [(f'burst-{size}.json', lambda n=n, size=size: burst(chain, d, size, n, done, seen))
             for n, size in enumerate(judge.TERMINAL_SIZES, first)]
+    todo.append((f'hold-{judge.TERMINAL_SIZES[-1]}-1.json', lambda: idle(chain, d, done, seen, idle_s)))
     attach(chain, d, todo, ledger, seen, files, scenario='t10-block', expectations=plan, **kw)
 
 
@@ -367,6 +369,97 @@ def burst(chain, d, size, n, done, seen):
         proc.write_json(d / f'burst-{size}.{answer}', {'size': size})
 
 
+def idle(chain, d, done, seen, seconds):
+    """The idle window: the load's Attempt ended, then `seconds` without input between two reads of the index. What does not
+    come is left out: the window then proves nothing (rss_windows), and the driver goes on."""
+    hold = d / f'hold-{judge.TERMINAL_SIZES[-1]}-1.json'
+    tui_setup.check('idle', json.loads(hold.read_bytes()) == {'id': 't10-idle', 'hold_ms': 0}, 'not the idle hold')
+    row = seen['idle'] = dict(load=chain.end_load(), before=None, start_mono_ns=None, end_mono_ns=None, after=None)
+
+    def ready():
+        row['before'] = read = chain.index()
+        return read['state'] == 'ready' and None not in (read['indexed_through'], read['watermark']) \
+            and read['indexed_through'] >= read['watermark']
+    Deadline.after(tui_setup.INDEX_S).earliest(chain.end).wait(ready, 0.2, until=done.exists)
+    row['start_mono_ns'] = time.monotonic_ns()
+    pause = Deadline.after(seconds)
+    while not pause.reached() and not done.exists():
+        pause.sleep(0.1)
+    row['end_mono_ns'] = time.monotonic_ns()
+    row['after'] = chain.index()
+    proc.write_json(hold.with_suffix('.on'), {'id': 't10-idle'})
+
+
+# -- the RSS windows (plan 3.6) -------------------------------------------------------------------------------------------
+_INDEX_READ = {'start_mono_ns': int, 'end_mono_ns': int, 'state': str, 'watermark': int}
+_READY = {'generation': int, 'indexed_through': int}      # null while the index is rebuilding (ui_projection.rs)
+
+
+def rss_windows(m, idle) -> dict:
+    """The active and the idle window on the sealed model `m`, or why there is none. PASS carries `windows`, as tui_judge.rss_phase_ticks takes them,
+    and `events_in_idle`, the events forwarded to the TUI in the idle one.
+
+    Active: from the first key of the large block's reaches after the stable attach to the last paced input at the last
+    size, both from the driver's log. Idle: `idle`, the round's own facts: {load: {state, ended_mono_ns}, before,
+    start_mono_ns, end_mono_ns, after}, `before` and `after` one read each of the load's Run over TCP between two stamps. It
+    counts only when the load's Attempt had ended before the first read, no input started after the last one was answered
+    (none at or after the window's start), and the two reads bracket it, both ready, of one generation, each indexed up to
+    its own answer's watermark. Facts that are whole and do not prove that are NOT_RUN with the reason; a missing or
+    mistyped one is FAIL OBSERVATION_INVALID and names the field."""
+    def refused(field):
+        return result('FAIL', 'OBSERVATION_INVALID', error=field)
+
+    def unproven(reason, **more):
+        return result('NOT_RUN', reason, **more)
+    why = tui_path._why(m)
+    if why:
+        return refused(why)
+    paced = dict(m.paced).get(judge.TERMINAL_SIZES[-1])
+    sights = [s.action for s in m.sights if s.action >= m.attach.stable]
+    if not sights or not paced:
+        return unproven('ACTIVE_UNOBSERVED', sights=len(sights), paced=len(paced or ()))
+    if not isinstance(idle, dict):
+        return refused('idle')
+    load = idle.get('load')
+    if not isinstance(load, dict) or 'state' not in load or not (load['state'] is None or isinstance(load['state'], str)):
+        return refused('idle.load.state')
+    if load['state'] != 'SETTLED':
+        return unproven('LOAD_ALIVE', state=load['state'])
+    if type(load.get('ended_mono_ns')) is not int:
+        return refused('idle.load.ended_mono_ns')
+    for name in ('start_mono_ns', 'end_mono_ns'):
+        if type(idle.get(name)) is not int:
+            return refused(f'idle.{name}')
+    reads = []
+    for name in ('before', 'after'):
+        read = idle.get(name)
+        if not isinstance(read, dict):
+            return refused(f'idle.{name}')
+        for key, kind in {**_INDEX_READ, **(_READY if read.get('state') == 'ready' else {})}.items():
+            if type(read.get(key)) is not kind:
+                return refused(f'idle.{name}.{key}')
+        reads.append(read)
+    before, after = reads
+    for name, read in (('before', before), ('after', after)):
+        if read['state'] != 'ready' or read['indexed_through'] < read['watermark']:
+            return unproven('INDEX_NOT_READY', read=name, **{k: read.get(k) for k in ('state', 'indexed_through',
+                                                                                      'watermark')})
+    if before['generation'] != after['generation']:
+        return unproven('INDEX_REBUILT', generations=[before['generation'], after['generation']])
+    order = [load['ended_mono_ns'], before['start_mono_ns'], before['end_mono_ns'], idle['start_mono_ns'],
+             idle['end_mono_ns'], after['start_mono_ns'], after['end_mono_ns']]
+    if order != sorted(order):
+        return unproven('IDLE_NOT_BRACKETED', order_mono_ns=order)
+    last = max([s.action for s in m.sights] + [s.visible for _, mine in m.samples for s in mine]
+               + [t for _, mine in m.paced for _, start, answer in mine for t in (start, answer) if t is not None])
+    if deadline.ordered(idle['start_mono_ns'], last):
+        return unproven('INPUT_IN_IDLE', last_input_mono_ns=last, start_mono_ns=idle['start_mono_ns'])
+    windows = [{'phase': 'active', 'start_mono_ns': min(sights), 'end_mono_ns': paced[-1][1]},
+               {'phase': 'idle', 'start_mono_ns': idle['start_mono_ns'], 'end_mono_ns': idle['end_mono_ns']}]
+    return result('PASS', windows=windows, events_in_idle=len(
+        [e for e in m.events if deadline.ordered(idle['start_mono_ns'], e.at) and deadline.ordered(e.at, idle['end_mono_ns'])]))
+
+
 # -- the judges ----------------------------------------------------------------------------------------------------------------
 def _sampled(files):
     """(the sampler's ticks, its facts); (None, None) when it left none that can be read."""
@@ -378,6 +471,25 @@ def _sampled(files):
     return rows, sampled if isinstance(sampled, dict) else None
 
 
+def search_facts(cache) -> dict:
+    """The host's search requests in tui_path.cache_facts' answer, which no bound of the cache clause counts (Q12: "在途页≤2"
+    is of descriptor and body pages): how many, and the most of them and of the pages in flight at one instant. Reported,
+    never judged."""
+    if cache['invalid']:
+        return dict(requests=None, in_flight_peak=None, with_pages_in_flight_peak=None, invalid=cache['invalid'])
+
+    def peak(rows):
+        # At one instant a start counts before an end, as in the cache clause.
+        level = most = 0
+        for _, _, step in sorted([(r['start_mono_ns'], 0, 1) for r in rows] + [(r['end_mono_ns'], 1, -1) for r in rows]):
+            level += step
+            most = max(most, level)
+        return most
+    search = [r for r in cache['requests'] if r['kind'] == 'other' and r['path'].partition('?')[0].endswith('/search')]
+    pages = [r for r in cache['requests'] if r['kind'] in tui_judge.PAGE_KINDS]
+    return dict(requests=len(search), in_flight_peak=peak(search), with_pages_in_flight_peak=peak(search + pages), invalid=[])
+
+
 def judged(model, seen, ticks, sampled, nonce) -> dict:
     """The five clauses of this round on the sealed model. A run the driver did not end well passes none."""
     pace = tui_judge.pace_clause(tui_path.pace_facts(model))
@@ -385,16 +497,30 @@ def judged(model, seen, ticks, sampled, nonce) -> dict:
     if given['status'] == 'PASS' and pace['status'] != 'PASS':
         given = dict(given, status='FAIL', reason=pace['reason'])
     out = dict(
-        input=dict(given, pace=pace),
+        input=dict(given, pace=pace, paced=tui_judge.paced_figures(model.paced if not model.invalid else ())),
         rss=rss_clause(model, seen, ticks, sampled),
         markers=tui_judge.marker_clause(dict(tui_path.marker_facts(model), nonce=nonce)),
         anchors=tui_judge.anchor_clause(tui_path.anchor_facts(model)),
-        cache=tui_path.cache_verdict(model))
+        cache=dict(tui_path.cache_verdict(model), search=search_facts(tui_path.cache_facts(model))))
     if seen.get('driver_exit') != 0:
         out = {c: dict(v, status='FAIL', reason='DRIVER_EXIT') if v['status'] == 'PASS' else v for c, v in out.items()}
     return out
 
 
 def rss_clause(model, seen, ticks, sampled) -> dict:
-    """AC-064-02's RSS: no window of it is proven yet."""
-    return result('NOT_RUN', 'IDLE_WINDOW')
+    """AC-064-02's RSS over the windows the run and the two index reads prove (rss_windows)."""
+    found = rss_windows(model, seen.get('idle'))
+    if found['status'] != 'PASS':
+        return found
+    windows = found['windows']
+    if ticks is None or sampled is None or sampled.get('errors') != [] \
+            or sampled.get('ended_by') != 'stop':
+        return result('FAIL', 'OBSERVATION_INVALID', error='the sampler: no ticks, an error, or not ended by its stop',
+                      windows=windows)
+    clock = dict(zip(('boot_id', 'time_ns'), model.boot))
+    labelled = tui_judge.rss_phase_ticks(ticks, windows, {'sampler': sampled.get('clock'), 'driver': clock},
+                                         {'host': seen.get('host'), 'tui': _process(*model.tui)})
+    if labelled['status'] != 'PASS':
+        return dict(labelled, windows=windows)
+    return dict(judge.rss_bounds(labelled['ticks']), windows=windows, counted=labelled['counted'],
+                events_in_idle=found['events_in_idle'])

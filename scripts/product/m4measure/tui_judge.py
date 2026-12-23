@@ -54,6 +54,7 @@ import itertools
 import math
 import judge
 from derive import result
+from tui_rules import PACE_NS
 
 # AC-064-02 When "开Workspace/Focus"; Given "首/中/尾唯一标记"; plan P4: M4T10-FIRST-<nonce>, -MIDDLE-, -LAST-.
 VIEWS = ('workspace', 'focus')
@@ -378,6 +379,23 @@ def _pace_clause(facts):
         if sizes[size] > MAX_LOAD_GAP_NS:
             return result('FAIL', 'LOAD_GAP', size=size, max_gap_ns=sizes[size], limit_ns=MAX_LOAD_GAP_NS)
     return result('PASS', max_gap_ns=sizes)
+
+
+def paced_figures(paced) -> dict:
+    """The paced inputs' own figures per terminal size, beside the overall p95 that keeps the search keys (E6): from the
+    model's schedule ((size, ((slot, start, answer), ...)), ...), an answer null for an input unseen within its bound.
+    `p95_ns` is of the answered ones; `late_ns` how long after its slot an input was sent; `rate_hz` how many were really
+    sent a second. Reported, never judged."""
+    out = {}
+    for size, rows in paced:
+        starts, late = [start for _, start, _ in rows], [start - slot for slot, start, _ in rows]
+        seen = [answer - start for _, start, answer in rows if answer is not None]
+        span = starts[-1] - starts[0]
+        out[size] = {'inputs': len(rows), 'timeouts': len(rows) - len(seen), 'p95_ns': judge.p95(seen) if seen else None,
+                     'late_ns': {'p50': sorted(late)[(len(late) - 1) // 2], 'p95': judge.p95(late), 'max': max(late),
+                                 'over_one_slot': sum(v > PACE_NS for v in late)},
+                     'span_ns': span, 'rate_hz': round((len(rows) - 1) * 1e9 / span, 3) if span else None}
+    return out
 
 
 # -- P3: the cache bounds and the attach rule, as the counting proxy observes them -----------------------------------
