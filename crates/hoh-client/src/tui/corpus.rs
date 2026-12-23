@@ -10,10 +10,12 @@
 //! hex joined by `-` and `ruler` is 1 when `|` follows the text; and `frames`, written here: a JSON line when hoh is
 //! ready, then one a frame: what was sent for the blank frame and for the frame, and what was read. Every frame waits
 //! for a line feed on the terminal; whatever is read before it, after the answers asked for, is in the next line's `late`.
+//!
+//! A frame's line also holds what the canvas claimed in each slot ([`claimed`]).
 
 use super::{ClientEvent, Wait, canvas, code, hangup, require_width, terminal, wait};
 use ratatui::backend::CrosstermBackend;
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Line;
@@ -95,8 +97,22 @@ fn paint(frame: &mut Frame, slots: &[Slot]) {
 }
 
 /// The heads the canvas put into a slot, each with the columns it claimed for it.
-fn claimed(_buffer: &Buffer, _area: Rect) -> Vec<(&str, u16)> {
-    Vec::new()
+///
+/// These are the canvas's own numbers and the only ones it acts on: the place of the next head and what ratatui's diff
+/// steps by. They are read from the frame it drew, not worked out here.
+fn claimed(buffer: &Buffer, area: Rect) -> Vec<(&str, u16)> {
+    let mut heads = Vec::new();
+    for y in area.y..area.bottom() {
+        let mut x = area.x;
+        while x < area.right()
+            && let Some(cell) = buffer.cell((x, y))
+            && let CellDiffOption::ForcedWidth(columns) = cell.diff_option
+        {
+            heads.push((cell.symbol(), columns.get()));
+            x += columns.get();
+        }
+    }
+    heads
 }
 
 /// The backend's output, kept until the draw is complete: ratatui also flushes before its end.
