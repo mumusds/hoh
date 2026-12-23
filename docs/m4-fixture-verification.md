@@ -85,9 +85,9 @@ phase runner 从前者取阶段记录的 reason，即 TEST-064-01 `m4_measure::p
 
 ## ENOSPC 克隆与轮次（S2-D 第 1 部分，S2D-R1、R2、R3、R4、R9）
 
-第二份回环镜像由 `scripts/dev/test-infra.sh --m4-clone` 创建，不属于 `--m4-only`，因此 CI 的 `--m4-only` 不会造它。镜像为稀疏 ext4，挂载选项 `loop,nosuid,nodev`，属主是运行脚本的用户，记在 `.hoh-dev/test-infra.json` 的 `m4.enospc_clone`。这一项写在原有的 `m4` 赋值之后，不删掉已有的 `m4.enospc`（64 MiB，恢复测试继续用它）。检查本身不挂载。设施缺失或不符合（不是 ext4、不在 mountinfo、属主不是当前用户、镜像不是记录的那个普通文件）是 `FACILITY_MISSING`，失败，从不记为跳过。
+第二份回环镜像由 `scripts/dev/test-infra.sh --m4-clone` 创建，不属于 `--m4-only`，因此 CI 的 `--m4-only` 不会造它。镜像为稀疏 ext4，挂载选项 `loop,nosuid,nodev`，属主是运行脚本的用户，记在 `.hoh-dev/test-infra.json` 的 `m4.enospc_clone`。不带 `--m4-clone` 的运行（`--m4-only` 与完整运行）保留已有的这一项；64 MiB 的 `m4.enospc` 不变，恢复测试继续用它。两个路径都须是绝对路径，且不得与 64 MiB 设施相同（退出 64）。改动任何东西之前先核对现状：已有镜像须恰为记录的大小，已有挂载须是由该镜像支撑的 ext4 且带 `nosuid,nodev`，否则退出 69、只说一行、什么都不改。挂载后把挂载点与 `lost+found` 都交给该用户，因为轮次要读得到它是空的。记录里的 `cleanup` 命令按 shell 规则加引号。设施缺失是轮次的失败，从不记为跳过。
 
-`ENOSPC_CLONE_MIB=2048` 是上界，不是测量值。加数写在 `scripts/dev/test-infra.sh` 的注释里：state.db 784461824、对象 173365637、其余项目文件 143，合一个项目 957827604；索引增长未测，按另一份 state.db 784461824 封顶；WAL 峰值 `2 * 1000 * 4096 = 8192000`（默认 `wal_autocheckpoint` 1000 页，检查点进行时还可以再积一轮）；预置日志 `4 * 8388608 + 8388607 = 41943039`；`min_free` 33554432；余量 67108864。合计 1893087763 字节，约 1805 MiB，向上取 2048 MiB。创建前要求镜像所在文件系统的剩余字节不少于镜像大小再加 1 GiB。
+`ENOSPC_CLONE_MIB=2048` 是上界，不是测量值。加数写在 `scripts/dev/test-infra.sh` 的注释里：state.db 784461824、对象 173365637、其余项目文件 143，合一个项目 957827604；索引增长未测，按另一份 state.db 784461824 封顶；WAL 峰值 `2 * 1000 * 4096 = 8192000`（默认 `wal_autocheckpoint` 1000 页，检查点进行时还可以再积一轮）；预置日志 `4 * 8388608 + 8388607 = 41943039`；`min_free` 33554432；余量 67108864。合计 1893087763 字节，约 1805 MiB，向上取 2048 MiB。未列入合计、由向上取整覆盖的有：21,006 个对象按 4 KiB 块对齐（约 +34 MiB）与 ext4 自身的开销（131072 个 256 字节 inode 共 32 MiB，另有日志）。每次带 `--m4-clone` 的运行都要求镜像所在文件系统的剩余字节不少于这份稀疏镜像尚未占用的字节再加 1 GiB。
 
 `fixture/` 与 `sqlite-helper/` 是 `fixture_verify` 的身份集（`IDENTITY_DIRS`）：其中每个受跟踪的字节都要与预制的百万事件 fixture 的清单一致，改一处就让每次正式运行以 `FIXTURE_PROVENANCE` 失败。`tests/bundle/test_m4measure_identity.py` 固定这份清单，所以这种改动先在 bundle 里失败。要改它就得重新预制 fixture，由 lead 决定。`on_disk` 因此保持原样，只接受项目盘；轮次对自己的挂载点另作证明，不经过它。
 
