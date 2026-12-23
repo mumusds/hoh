@@ -162,10 +162,13 @@ fn terminal_entry_requires_width_preflight() {
         .1
         .split_once("terminal::enter(mouse)")
         .expect("raw mode entry")
+        .0
+        .split_once("conn.bootstrap(")
+        .expect("attach reader starts before raw mode")
         .0;
     assert!(
         run.contains("canvas::load()"),
-        "no width preflight before raw mode"
+        "no width preflight before attach reader and raw mode"
     );
 }
 
