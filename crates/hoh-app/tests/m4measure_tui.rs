@@ -1047,7 +1047,7 @@ fn t10s2c_reaches_in_workspace_and_focus_on_a_real_pty() -> R {
         assert_eq!(out[key], want, "{key}: {out}");
     }
     let resources = out["resources"].as_array().ok_or("no resources")?;
-    for kind in ["host", "unit", "run", "scope", "rss-sampler"] {
+    for kind in ["host", "events", "unit", "run", "scope", "rss-sampler"] {
         assert!(resources.iter().any(|r| r["kind"] == kind), "{kind}: {out}");
     }
     assert!(resources.iter().all(|r| r["ended"] == true), "{out}");
@@ -1055,8 +1055,16 @@ fn t10s2c_reaches_in_workspace_and_focus_on_a_real_pty() -> R {
     assert_eq!(out["states"][run], "CANCELLED", "{out}");
     // Nothing of the round is left where all of it lived; its cancellation went cleanly; the driver put the socket back.
     assert_eq!(out["slice"], json!(["empty", "empty"]), "{out}");
-    let cancelled = json!([{"ok": true, "errors": 0, "states": {run: "CANCELLED"}}]);
-    assert_eq!(out["cancel"], cancelled, "{out}");
+    // Every answer of its stops (a client that ended late has it stopped again), and no error of one.
+    let cancelled = json!({"ok": true, "errors": 0, "states": {run: "CANCELLED"}});
+    let cancel = out["cancel"].as_array().ok_or("no cancellation")?;
+    assert_eq!(cancel.len(), 1, "{out}");
+    let stops = cancel[0].as_object().ok_or("no stop")?;
+    assert!(stops.contains_key("stop"), "{out}");
+    for (stop, said) in stops {
+        assert!(["stop", "restop"].contains(&stop.as_str()), "{stop}: {out}");
+        assert_eq!(*said, cancelled, "{stop}: {out}");
+    }
     assert!(out["socket"]["host.sock"].is_array(), "{out}");
     assert_eq!(out["socket"]["m4px.sock"], Value::Null, "{out}");
     // Both clauses on the converters' facts, every view and way named.

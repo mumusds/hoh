@@ -100,7 +100,7 @@ def component(root, hoh, exe, inputs, size, idle_s):
         Deadline.after(30).wait(lambda: tui_setup.slice_state(*measured) != 'populated')
         out['slice'].append(tui_setup.slice_state(*measured))
         out['resources'] = [dict(kind=r['kind'], ended=r['ended']) for r in ledger.rows()]
-        out.update(cancel=[r.get('stop') for r in ledger.rows() if r['kind'] == 'run'], socket=seen['socket'])
+        out.update(cancel=[{k: v for k, v in r.items() if 'stop' in k} for r in ledger.rows() if r['kind'] == 'run'], socket=seen['socket'])
         out['states'] = chain.run_state
         record = os.environ.get('HOH_M4T10_RECORD')
         if record:
