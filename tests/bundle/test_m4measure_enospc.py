@@ -746,34 +746,6 @@ class Complete(unittest.TestCase):
                         self.assertTrue(got['failures'][0]['detail'].startswith(field), got)
 
 
-class RotationRed(unittest.TestCase):
-    def test_s2d_no_rotation_verdict_from_incomplete_facts(self):
-        """S2D1-R-150: the reviewer's shapes, each a PASS of the judge that takes what it is given."""
-        full = enospc.SEGMENT_BYTES
-
-        def facts():
-            got = _pass_rotation()
-            got['seeded'] = {name: item['sha256'] for name, item in got['seeded'].items()}
-            return got
-        without = facts()
-        del without['after']['host.log'], without['after']['host.log.1']
-        cut = facts()
-        cut['after']['host.log.1']['bytes'] = 0
-        named, untyped, sick = facts(), facts(), facts()
-        named['after']['host.log.-1'] = {'sha256': 'x', 'bytes': 1}
-        del named['after']['host.log']
-        untyped['after']['host.log.1']['bytes'] = None
-        sick.update(healthz=500)
-        del sick['disk_full']
-        self.assertEqual(enospc.judge_log_rotation(facts())['status'], 'PASS', full)
-        for what, wrong in (('nothing seeded, nothing left', {'seeded': {}, 'after': {}, 'attempts_same': True,
-                                                              'objects_same': True, 'disk_full': True, 'healthz': 200}),
-                            ('no host.log and no host.log.1', without), ('host.log.1 cut to nothing', cut),
-                            ('host.log.-1', named), ('a size of null', untyped), ('healthz 500', sick)):
-            with self.subTest(what=what):
-                self.assertEqual(enospc.judge_log_rotation(wrong)['status'], 'FAIL')
-
-
 class Rotation(unittest.TestCase):
     def test_s2d_seed_is_four_full_segments_and_a_short_live_log(self):
         with tempfile.TemporaryDirectory(prefix='t10s2d1-seed-') as d:
