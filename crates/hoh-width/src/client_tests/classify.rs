@@ -8,6 +8,7 @@ mod tests {
     fn stage(cursor: [u16; 2], cells: Vec<Cell>) -> Stage {
         Stage {
             outer: Screen { cursor, cells },
+            live: None,
             pane: None,
             dsr: None,
         }
@@ -112,6 +113,7 @@ mod tests {
         };
         let stage = |cursor: [u16; 2], cells: Vec<Cell>| Stage {
             outer: Screen { cursor, cells },
+            live: None,
             pane: None,
             dsr: None,
         };

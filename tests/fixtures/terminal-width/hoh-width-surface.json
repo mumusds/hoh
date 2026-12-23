@@ -2385,6 +2385,30 @@
                           "type": {
                             "resolved_path": {
                               "args": null,
+                              "path": "Screen"
+                            }
+                          }
+                        }
+                      ],
+                      "constraints": []
+                    }
+                  },
+                  "path": "Option"
+                }
+              },
+              "kind": "struct_field",
+              "path": "live"
+            },
+            {
+              "inner": {
+                "resolved_path": {
+                  "args": {
+                    "angle_bracketed": {
+                      "args": [
+                        {
+                          "type": {
+                            "resolved_path": {
+                              "args": null,
                               "path": "Pane"
                             }
                           }
@@ -2790,6 +2814,77 @@
     },
     "kind": "function",
     "path": "hoh_width::classify::has_unpaired_continuation"
+  },
+  {
+    "inner": {
+      "default_unstable": null,
+      "generics": {
+        "params": [],
+        "where_predicates": []
+      },
+      "has_body": true,
+      "header": {
+        "abi": "Rust",
+        "is_async": false,
+        "is_const": false,
+        "is_unsafe": false
+      },
+      "sig": {
+        "inputs": [
+          [
+            "live",
+            {
+              "borrowed_ref": {
+                "is_mutable": false,
+                "lifetime": null,
+                "type": {
+                  "resolved_path": {
+                    "args": null,
+                    "path": "Screen"
+                  }
+                }
+              }
+            }
+          ],
+          [
+            "outer",
+            {
+              "borrowed_ref": {
+                "is_mutable": false,
+                "lifetime": null,
+                "type": {
+                  "resolved_path": {
+                    "args": null,
+                    "path": "Screen"
+                  }
+                }
+              }
+            }
+          ],
+          [
+            "pane",
+            {
+              "borrowed_ref": {
+                "is_mutable": false,
+                "lifetime": null,
+                "type": {
+                  "resolved_path": {
+                    "args": null,
+                    "path": "Pane"
+                  }
+                }
+              }
+            }
+          ]
+        ],
+        "is_c_variadic": false,
+        "output": {
+          "primitive": "bool"
+        }
+      }
+    },
+    "kind": "function",
+    "path": "hoh_width::classify::live_differs"
   },
   {
     "inner": {
@@ -3728,6 +3823,30 @@
                                 "type": {
                                   "resolved_path": {
                                     "args": null,
+                                    "path": "Screen"
+                                  }
+                                }
+                              }
+                            ],
+                            "constraints": []
+                          }
+                        },
+                        "path": "Option"
+                      }
+                    },
+                    "kind": "struct_field",
+                    "path": "live"
+                  },
+                  {
+                    "inner": {
+                      "resolved_path": {
+                        "args": {
+                          "angle_bracketed": {
+                            "args": [
+                              {
+                                "type": {
+                                  "resolved_path": {
+                                    "args": null,
                                     "path": "Pane"
                                   }
                                 }
@@ -3775,6 +3894,77 @@
           },
           "kind": "struct",
           "path": "hoh_width::classify::Stage"
+        },
+        {
+          "inner": {
+            "default_unstable": null,
+            "generics": {
+              "params": [],
+              "where_predicates": []
+            },
+            "has_body": true,
+            "header": {
+              "abi": "Rust",
+              "is_async": false,
+              "is_const": false,
+              "is_unsafe": false
+            },
+            "sig": {
+              "inputs": [
+                [
+                  "live",
+                  {
+                    "borrowed_ref": {
+                      "is_mutable": false,
+                      "lifetime": null,
+                      "type": {
+                        "resolved_path": {
+                          "args": null,
+                          "path": "Screen"
+                        }
+                      }
+                    }
+                  }
+                ],
+                [
+                  "outer",
+                  {
+                    "borrowed_ref": {
+                      "is_mutable": false,
+                      "lifetime": null,
+                      "type": {
+                        "resolved_path": {
+                          "args": null,
+                          "path": "Screen"
+                        }
+                      }
+                    }
+                  }
+                ],
+                [
+                  "pane",
+                  {
+                    "borrowed_ref": {
+                      "is_mutable": false,
+                      "lifetime": null,
+                      "type": {
+                        "resolved_path": {
+                          "args": null,
+                          "path": "Pane"
+                        }
+                      }
+                    }
+                  }
+                ]
+              ],
+              "is_c_variadic": false,
+              "output": {
+                "primitive": "bool"
+              }
+            }
+          },
+          "kind": "function",
+          "path": "hoh_width::classify::live_differs"
         },
         {
           "inner": {
@@ -6696,6 +6886,80 @@
       "sig": {
         "inputs": [
           [
+            "path",
+            {
+              "resolved_path": {
+                "args": null,
+                "path": "super::TerminalPath"
+              }
+            }
+          ],
+          [
+            "cases",
+            {
+              "borrowed_ref": {
+                "is_mutable": false,
+                "lifetime": null,
+                "type": {
+                  "slice": {
+                    "resolved_path": {
+                      "args": null,
+                      "path": "super::classify::Case"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        ],
+        "is_c_variadic": false,
+        "output": {
+          "resolved_path": {
+            "args": {
+              "angle_bracketed": {
+                "args": [
+                  {
+                    "type": {
+                      "tuple": []
+                    }
+                  },
+                  {
+                    "type": {
+                      "resolved_path": {
+                        "args": null,
+                        "path": "super::TableError"
+                      }
+                    }
+                  }
+                ],
+                "constraints": []
+              }
+            },
+            "path": "Result"
+          }
+        }
+      }
+    },
+    "kind": "function",
+    "path": "hoh_width::observed::check_live"
+  },
+  {
+    "inner": {
+      "default_unstable": null,
+      "generics": {
+        "params": [],
+        "where_predicates": []
+      },
+      "has_body": true,
+      "header": {
+        "abi": "Rust",
+        "is_async": false,
+        "is_const": false,
+        "is_unsafe": false
+      },
+      "sig": {
+        "inputs": [
+          [
             "obj",
             {
               "borrowed_ref": {
@@ -8966,6 +9230,80 @@
           },
           "kind": "function",
           "path": "hoh_width::observed::has_required_layers"
+        },
+        {
+          "inner": {
+            "default_unstable": null,
+            "generics": {
+              "params": [],
+              "where_predicates": []
+            },
+            "has_body": true,
+            "header": {
+              "abi": "Rust",
+              "is_async": false,
+              "is_const": false,
+              "is_unsafe": false
+            },
+            "sig": {
+              "inputs": [
+                [
+                  "path",
+                  {
+                    "resolved_path": {
+                      "args": null,
+                      "path": "super::TerminalPath"
+                    }
+                  }
+                ],
+                [
+                  "cases",
+                  {
+                    "borrowed_ref": {
+                      "is_mutable": false,
+                      "lifetime": null,
+                      "type": {
+                        "slice": {
+                          "resolved_path": {
+                            "args": null,
+                            "path": "super::classify::Case"
+                          }
+                        }
+                      }
+                    }
+                  }
+                ]
+              ],
+              "is_c_variadic": false,
+              "output": {
+                "resolved_path": {
+                  "args": {
+                    "angle_bracketed": {
+                      "args": [
+                        {
+                          "type": {
+                            "tuple": []
+                          }
+                        },
+                        {
+                          "type": {
+                            "resolved_path": {
+                              "args": null,
+                              "path": "super::TableError"
+                            }
+                          }
+                        }
+                      ],
+                      "constraints": []
+                    }
+                  },
+                  "path": "Result"
+                }
+              }
+            }
+          },
+          "kind": "function",
+          "path": "hoh_width::observed::check_live"
         },
         {
           "inner": {
@@ -11285,6 +11623,44 @@
         "where_predicates": []
       },
       "kind": {
+        "tuple": [
+          {
+            "inner": {
+              "resolved_path": {
+                "args": {
+                  "angle_bracketed": {
+                    "args": [
+                      {
+                        "type": {
+                          "resolved_path": {
+                            "args": null,
+                            "path": "crate::classify::Screen"
+                          }
+                        }
+                      }
+                    ],
+                    "constraints": []
+                  }
+                },
+                "path": "Option"
+              }
+            },
+            "kind": "struct_field",
+            "path": "0"
+          }
+        ]
+      }
+    },
+    "kind": "struct",
+    "path": "hoh_width::width_serde::Live"
+  },
+  {
+    "inner": {
+      "generics": {
+        "params": [],
+        "where_predicates": []
+      },
+      "kind": {
         "plain": {
           "fields": [
             {
@@ -11511,6 +11887,16 @@
               },
               "kind": "struct_field",
               "path": "outer"
+            },
+            {
+              "inner": {
+                "resolved_path": {
+                  "args": null,
+                  "path": "Live"
+                }
+              },
+              "kind": "struct_field",
+              "path": "live"
             },
             {
               "inner": {
@@ -11789,6 +12175,16 @@
                   {
                     "inner": {
                       "resolved_path": {
+                        "args": null,
+                        "path": "Live"
+                      }
+                    },
+                    "kind": "struct_field",
+                    "path": "live"
+                  },
+                  {
+                    "inner": {
+                      "resolved_path": {
                         "args": {
                           "angle_bracketed": {
                             "args": [
@@ -11985,6 +12381,44 @@
           },
           "kind": "struct",
           "path": "hoh_width::width_serde::ObservationMirror"
+        },
+        {
+          "inner": {
+            "generics": {
+              "params": [],
+              "where_predicates": []
+            },
+            "kind": {
+              "tuple": [
+                {
+                  "inner": {
+                    "resolved_path": {
+                      "args": {
+                        "angle_bracketed": {
+                          "args": [
+                            {
+                              "type": {
+                                "resolved_path": {
+                                  "args": null,
+                                  "path": "crate::classify::Screen"
+                                }
+                              }
+                            }
+                          ],
+                          "constraints": []
+                        }
+                      },
+                      "path": "Option"
+                    }
+                  },
+                  "kind": "struct_field",
+                  "path": "0"
+                }
+              ]
+            }
+          },
+          "kind": "struct",
+          "path": "hoh_width::width_serde::Live"
         }
       ]
     },
@@ -12535,6 +12969,30 @@
                                       "type": {
                                         "resolved_path": {
                                           "args": null,
+                                          "path": "Screen"
+                                        }
+                                      }
+                                    }
+                                  ],
+                                  "constraints": []
+                                }
+                              },
+                              "path": "Option"
+                            }
+                          },
+                          "kind": "struct_field",
+                          "path": "live"
+                        },
+                        {
+                          "inner": {
+                            "resolved_path": {
+                              "args": {
+                                "angle_bracketed": {
+                                  "args": [
+                                    {
+                                      "type": {
+                                        "resolved_path": {
+                                          "args": null,
                                           "path": "Pane"
                                         }
                                       }
@@ -12582,6 +13040,77 @@
                 },
                 "kind": "struct",
                 "path": "hoh_width::classify::Stage"
+              },
+              {
+                "inner": {
+                  "default_unstable": null,
+                  "generics": {
+                    "params": [],
+                    "where_predicates": []
+                  },
+                  "has_body": true,
+                  "header": {
+                    "abi": "Rust",
+                    "is_async": false,
+                    "is_const": false,
+                    "is_unsafe": false
+                  },
+                  "sig": {
+                    "inputs": [
+                      [
+                        "live",
+                        {
+                          "borrowed_ref": {
+                            "is_mutable": false,
+                            "lifetime": null,
+                            "type": {
+                              "resolved_path": {
+                                "args": null,
+                                "path": "Screen"
+                              }
+                            }
+                          }
+                        }
+                      ],
+                      [
+                        "outer",
+                        {
+                          "borrowed_ref": {
+                            "is_mutable": false,
+                            "lifetime": null,
+                            "type": {
+                              "resolved_path": {
+                                "args": null,
+                                "path": "Screen"
+                              }
+                            }
+                          }
+                        }
+                      ],
+                      [
+                        "pane",
+                        {
+                          "borrowed_ref": {
+                            "is_mutable": false,
+                            "lifetime": null,
+                            "type": {
+                              "resolved_path": {
+                                "args": null,
+                                "path": "Pane"
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    ],
+                    "is_c_variadic": false,
+                    "output": {
+                      "primitive": "bool"
+                    }
+                  }
+                },
+                "kind": "function",
+                "path": "hoh_width::classify::live_differs"
               },
               {
                 "inner": {
@@ -14263,6 +14792,80 @@
                 },
                 "kind": "function",
                 "path": "hoh_width::observed::has_required_layers"
+              },
+              {
+                "inner": {
+                  "default_unstable": null,
+                  "generics": {
+                    "params": [],
+                    "where_predicates": []
+                  },
+                  "has_body": true,
+                  "header": {
+                    "abi": "Rust",
+                    "is_async": false,
+                    "is_const": false,
+                    "is_unsafe": false
+                  },
+                  "sig": {
+                    "inputs": [
+                      [
+                        "path",
+                        {
+                          "resolved_path": {
+                            "args": null,
+                            "path": "super::TerminalPath"
+                          }
+                        }
+                      ],
+                      [
+                        "cases",
+                        {
+                          "borrowed_ref": {
+                            "is_mutable": false,
+                            "lifetime": null,
+                            "type": {
+                              "slice": {
+                                "resolved_path": {
+                                  "args": null,
+                                  "path": "super::classify::Case"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    ],
+                    "is_c_variadic": false,
+                    "output": {
+                      "resolved_path": {
+                        "args": {
+                          "angle_bracketed": {
+                            "args": [
+                              {
+                                "type": {
+                                  "tuple": []
+                                }
+                              },
+                              {
+                                "type": {
+                                  "resolved_path": {
+                                    "args": null,
+                                    "path": "super::TableError"
+                                  }
+                                }
+                              }
+                            ],
+                            "constraints": []
+                          }
+                        },
+                        "path": "Result"
+                      }
+                    }
+                  }
+                },
+                "kind": "function",
+                "path": "hoh_width::observed::check_live"
               },
               {
                 "inner": {
@@ -16597,6 +17200,16 @@
                         {
                           "inner": {
                             "resolved_path": {
+                              "args": null,
+                              "path": "Live"
+                            }
+                          },
+                          "kind": "struct_field",
+                          "path": "live"
+                        },
+                        {
+                          "inner": {
+                            "resolved_path": {
                               "args": {
                                 "angle_bracketed": {
                                   "args": [
@@ -16793,6 +17406,44 @@
                 },
                 "kind": "struct",
                 "path": "hoh_width::width_serde::ObservationMirror"
+              },
+              {
+                "inner": {
+                  "generics": {
+                    "params": [],
+                    "where_predicates": []
+                  },
+                  "kind": {
+                    "tuple": [
+                      {
+                        "inner": {
+                          "resolved_path": {
+                            "args": {
+                              "angle_bracketed": {
+                                "args": [
+                                  {
+                                    "type": {
+                                      "resolved_path": {
+                                        "args": null,
+                                        "path": "crate::classify::Screen"
+                                      }
+                                    }
+                                  }
+                                ],
+                                "constraints": []
+                              }
+                            },
+                            "path": "Option"
+                          }
+                        },
+                        "kind": "struct_field",
+                        "path": "0"
+                      }
+                    ]
+                  }
+                },
+                "kind": "struct",
+                "path": "hoh_width::width_serde::Live"
               }
             ]
           },
@@ -21787,6 +22438,71 @@
       "for": {
         "resolved_path": {
           "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [
+          {
+            "kind": {
+              "type": {
+                "bounds": [],
+                "default": null,
+                "is_synthetic": false
+              }
+            },
+            "name": "T"
+          }
+        ],
+        "where_predicates": [
+          {
+            "bound_predicate": {
+              "bounds": [
+                {
+                  "outlives": "'static"
+                },
+                {
+                  "trait_bound": {
+                    "generic_params": [],
+                    "modifier": "maybe",
+                    "trait": {
+                      "args": null,
+                      "path": "Sized"
+                    }
+                  }
+                }
+              ],
+              "generic_params": [],
+              "type": {
+                "generic": "T"
+              }
+            }
+          }
+        ]
+      },
+      "is_negative": false,
+      "is_synthetic": false,
+      "is_unsafe": false,
+      "items": [
+        "type_id"
+      ],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": null,
+        "path": "Any"
+      }
+    },
+    "kind": "impl",
+    "path": "impl core::any::Any for hoh_width::width_serde::Live"
+  },
+  {
+    "inner": {
+      "blanket_impl": {
+        "generic": "T"
+      },
+      "for": {
+        "resolved_path": {
+          "args": null,
           "path": "ObservationMirror"
         }
       },
@@ -24267,6 +24983,79 @@
       "for": {
         "resolved_path": {
           "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [
+          {
+            "kind": {
+              "type": {
+                "bounds": [],
+                "default": null,
+                "is_synthetic": false
+              }
+            },
+            "name": "T"
+          }
+        ],
+        "where_predicates": [
+          {
+            "bound_predicate": {
+              "bounds": [
+                {
+                  "trait_bound": {
+                    "generic_params": [],
+                    "modifier": "maybe",
+                    "trait": {
+                      "args": null,
+                      "path": "Sized"
+                    }
+                  }
+                }
+              ],
+              "generic_params": [],
+              "type": {
+                "generic": "T"
+              }
+            }
+          }
+        ]
+      },
+      "is_negative": false,
+      "is_synthetic": false,
+      "is_unsafe": false,
+      "items": [
+        "borrow"
+      ],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": {
+          "angle_bracketed": {
+            "args": [
+              {
+                "type": {
+                  "generic": "T"
+                }
+              }
+            ],
+            "constraints": []
+          }
+        },
+        "path": "Borrow"
+      }
+    },
+    "kind": "impl",
+    "path": "impl core::borrow::Borrow for hoh_width::width_serde::Live"
+  },
+  {
+    "inner": {
+      "blanket_impl": {
+        "generic": "T"
+      },
+      "for": {
+        "resolved_path": {
+          "args": null,
           "path": "ObservationMirror"
         }
       },
@@ -26630,6 +27419,79 @@
     },
     "kind": "impl",
     "path": "impl core::borrow::BorrowMut for hoh_width::width_serde::CellMirror"
+  },
+  {
+    "inner": {
+      "blanket_impl": {
+        "generic": "T"
+      },
+      "for": {
+        "resolved_path": {
+          "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [
+          {
+            "kind": {
+              "type": {
+                "bounds": [],
+                "default": null,
+                "is_synthetic": false
+              }
+            },
+            "name": "T"
+          }
+        ],
+        "where_predicates": [
+          {
+            "bound_predicate": {
+              "bounds": [
+                {
+                  "trait_bound": {
+                    "generic_params": [],
+                    "modifier": "maybe",
+                    "trait": {
+                      "args": null,
+                      "path": "Sized"
+                    }
+                  }
+                }
+              ],
+              "generic_params": [],
+              "type": {
+                "generic": "T"
+              }
+            }
+          }
+        ]
+      },
+      "is_negative": false,
+      "is_synthetic": false,
+      "is_unsafe": false,
+      "items": [
+        "borrow_mut"
+      ],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": {
+          "angle_bracketed": {
+            "args": [
+              {
+                "type": {
+                  "generic": "T"
+                }
+              }
+            ],
+            "constraints": []
+          }
+        },
+        "path": "BorrowMut"
+      }
+    },
+    "kind": "impl",
+    "path": "impl core::borrow::BorrowMut for hoh_width::width_serde::Live"
   },
   {
     "inner": {
@@ -35090,6 +35952,58 @@
       "for": {
         "resolved_path": {
           "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [
+          {
+            "kind": {
+              "type": {
+                "bounds": [],
+                "default": null,
+                "is_synthetic": false
+              }
+            },
+            "name": "T"
+          }
+        ],
+        "where_predicates": []
+      },
+      "is_negative": false,
+      "is_synthetic": false,
+      "is_unsafe": false,
+      "items": [
+        "from"
+      ],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": {
+          "angle_bracketed": {
+            "args": [
+              {
+                "type": {
+                  "generic": "T"
+                }
+              }
+            ],
+            "constraints": []
+          }
+        },
+        "path": "From"
+      }
+    },
+    "kind": "impl",
+    "path": "impl core::convert::From for hoh_width::width_serde::Live"
+  },
+  {
+    "inner": {
+      "blanket_impl": {
+        "generic": "T"
+      },
+      "for": {
+        "resolved_path": {
+          "args": null,
           "path": "ObservationMirror"
         }
       },
@@ -37957,6 +38871,100 @@
     },
     "kind": "impl",
     "path": "impl core::convert::Into for hoh_width::width_serde::CellMirror"
+  },
+  {
+    "inner": {
+      "blanket_impl": {
+        "generic": "T"
+      },
+      "for": {
+        "resolved_path": {
+          "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [
+          {
+            "kind": {
+              "type": {
+                "bounds": [],
+                "default": null,
+                "is_synthetic": false
+              }
+            },
+            "name": "T"
+          },
+          {
+            "kind": {
+              "type": {
+                "bounds": [],
+                "default": null,
+                "is_synthetic": false
+              }
+            },
+            "name": "U"
+          }
+        ],
+        "where_predicates": [
+          {
+            "bound_predicate": {
+              "bounds": [
+                {
+                  "trait_bound": {
+                    "generic_params": [],
+                    "modifier": "none",
+                    "trait": {
+                      "args": {
+                        "angle_bracketed": {
+                          "args": [
+                            {
+                              "type": {
+                                "generic": "T"
+                              }
+                            }
+                          ],
+                          "constraints": []
+                        }
+                      },
+                      "path": "From"
+                    }
+                  }
+                }
+              ],
+              "generic_params": [],
+              "type": {
+                "generic": "U"
+              }
+            }
+          }
+        ]
+      },
+      "is_negative": false,
+      "is_synthetic": false,
+      "is_unsafe": false,
+      "items": [
+        "into"
+      ],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": {
+          "angle_bracketed": {
+            "args": [
+              {
+                "type": {
+                  "generic": "U"
+                }
+              }
+            ],
+            "constraints": []
+          }
+        },
+        "path": "Into"
+      }
+    },
+    "kind": "impl",
+    "path": "impl core::convert::Into for hoh_width::width_serde::Live"
   },
   {
     "inner": {
@@ -41029,6 +42037,101 @@
     },
     "kind": "impl",
     "path": "impl core::convert::TryFrom for hoh_width::width_serde::CellMirror"
+  },
+  {
+    "inner": {
+      "blanket_impl": {
+        "generic": "T"
+      },
+      "for": {
+        "resolved_path": {
+          "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [
+          {
+            "kind": {
+              "type": {
+                "bounds": [],
+                "default": null,
+                "is_synthetic": false
+              }
+            },
+            "name": "T"
+          },
+          {
+            "kind": {
+              "type": {
+                "bounds": [],
+                "default": null,
+                "is_synthetic": false
+              }
+            },
+            "name": "U"
+          }
+        ],
+        "where_predicates": [
+          {
+            "bound_predicate": {
+              "bounds": [
+                {
+                  "trait_bound": {
+                    "generic_params": [],
+                    "modifier": "none",
+                    "trait": {
+                      "args": {
+                        "angle_bracketed": {
+                          "args": [
+                            {
+                              "type": {
+                                "generic": "T"
+                              }
+                            }
+                          ],
+                          "constraints": []
+                        }
+                      },
+                      "path": "Into"
+                    }
+                  }
+                }
+              ],
+              "generic_params": [],
+              "type": {
+                "generic": "U"
+              }
+            }
+          }
+        ]
+      },
+      "is_negative": false,
+      "is_synthetic": false,
+      "is_unsafe": false,
+      "items": [
+        "Error",
+        "try_from"
+      ],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": {
+          "angle_bracketed": {
+            "args": [
+              {
+                "type": {
+                  "generic": "U"
+                }
+              }
+            ],
+            "constraints": []
+          }
+        },
+        "path": "TryFrom"
+      }
+    },
+    "kind": "impl",
+    "path": "impl core::convert::TryFrom for hoh_width::width_serde::Live"
   },
   {
     "inner": {
@@ -44114,6 +45217,101 @@
       "for": {
         "resolved_path": {
           "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [
+          {
+            "kind": {
+              "type": {
+                "bounds": [],
+                "default": null,
+                "is_synthetic": false
+              }
+            },
+            "name": "T"
+          },
+          {
+            "kind": {
+              "type": {
+                "bounds": [],
+                "default": null,
+                "is_synthetic": false
+              }
+            },
+            "name": "U"
+          }
+        ],
+        "where_predicates": [
+          {
+            "bound_predicate": {
+              "bounds": [
+                {
+                  "trait_bound": {
+                    "generic_params": [],
+                    "modifier": "none",
+                    "trait": {
+                      "args": {
+                        "angle_bracketed": {
+                          "args": [
+                            {
+                              "type": {
+                                "generic": "T"
+                              }
+                            }
+                          ],
+                          "constraints": []
+                        }
+                      },
+                      "path": "TryFrom"
+                    }
+                  }
+                }
+              ],
+              "generic_params": [],
+              "type": {
+                "generic": "U"
+              }
+            }
+          }
+        ]
+      },
+      "is_negative": false,
+      "is_synthetic": false,
+      "is_unsafe": false,
+      "items": [
+        "Error",
+        "try_into"
+      ],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": {
+          "angle_bracketed": {
+            "args": [
+              {
+                "type": {
+                  "generic": "U"
+                }
+              }
+            ],
+            "constraints": []
+          }
+        },
+        "path": "TryInto"
+      }
+    },
+    "kind": "impl",
+    "path": "impl core::convert::TryInto for hoh_width::width_serde::Live"
+  },
+  {
+    "inner": {
+      "blanket_impl": {
+        "generic": "T"
+      },
+      "for": {
+        "resolved_path": {
+          "args": null,
           "path": "ObservationMirror"
         }
       },
@@ -44485,6 +45683,61 @@
     },
     "kind": "impl",
     "path": "impl core::convert::TryInto for hoh_width::width_serde::StageMirror"
+  },
+  {
+    "inner": {
+      "blanket_impl": null,
+      "for": {
+        "resolved_path": {
+          "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [],
+        "where_predicates": []
+      },
+      "is_negative": false,
+      "is_synthetic": false,
+      "is_unsafe": false,
+      "items": [
+        {
+          "inner": {
+            "default_unstable": null,
+            "generics": {
+              "params": [],
+              "where_predicates": []
+            },
+            "has_body": true,
+            "header": {
+              "abi": "Rust",
+              "is_async": false,
+              "is_const": false,
+              "is_unsafe": false
+            },
+            "sig": {
+              "inputs": [],
+              "is_c_variadic": false,
+              "output": {
+                "resolved_path": {
+                  "args": null,
+                  "path": "Live"
+                }
+              }
+            }
+          },
+          "kind": "function",
+          "path": "default"
+        }
+      ],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": null,
+        "path": "Default"
+      }
+    },
+    "kind": "impl",
+    "path": "impl core::default::Default for hoh_width::width_serde::Live"
   },
   {
     "inner": {
@@ -46595,6 +47848,98 @@
     },
     "kind": "impl",
     "path": "impl core::fmt::Debug for hoh_width::width_serde::CellMirror"
+  },
+  {
+    "inner": {
+      "blanket_impl": null,
+      "for": {
+        "resolved_path": {
+          "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [],
+        "where_predicates": []
+      },
+      "is_negative": false,
+      "is_synthetic": false,
+      "is_unsafe": false,
+      "items": [
+        {
+          "inner": {
+            "default_unstable": null,
+            "generics": {
+              "params": [],
+              "where_predicates": []
+            },
+            "has_body": true,
+            "header": {
+              "abi": "Rust",
+              "is_async": false,
+              "is_const": false,
+              "is_unsafe": false
+            },
+            "sig": {
+              "inputs": [
+                [
+                  "self",
+                  {
+                    "borrowed_ref": {
+                      "is_mutable": false,
+                      "lifetime": null,
+                      "type": {
+                        "generic": "Self"
+                      }
+                    }
+                  }
+                ],
+                [
+                  "f",
+                  {
+                    "borrowed_ref": {
+                      "is_mutable": true,
+                      "lifetime": null,
+                      "type": {
+                        "resolved_path": {
+                          "args": {
+                            "angle_bracketed": {
+                              "args": [
+                                {
+                                  "lifetime": "'_"
+                                }
+                              ],
+                              "constraints": []
+                            }
+                          },
+                          "path": "$crate::fmt::Formatter"
+                        }
+                      }
+                    }
+                  }
+                ]
+              ],
+              "is_c_variadic": false,
+              "output": {
+                "resolved_path": {
+                  "args": null,
+                  "path": "$crate::fmt::Result"
+                }
+              }
+            }
+          },
+          "kind": "function",
+          "path": "fmt"
+        }
+      ],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": null,
+        "path": "Debug"
+      }
+    },
+    "kind": "impl",
+    "path": "impl core::fmt::Debug for hoh_width::width_serde::Live"
   },
   {
     "inner": {
@@ -48920,6 +50265,71 @@
       "for": {
         "resolved_path": {
           "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [
+          {
+            "kind": {
+              "type": {
+                "bounds": [],
+                "default": null,
+                "is_synthetic": false
+              }
+            },
+            "name": "T"
+          }
+        ],
+        "where_predicates": [
+          {
+            "bound_predicate": {
+              "bounds": [
+                {
+                  "trait_bound": {
+                    "generic_params": [],
+                    "modifier": "maybe",
+                    "trait": {
+                      "args": null,
+                      "path": "Sized"
+                    }
+                  }
+                }
+              ],
+              "generic_params": [],
+              "type": {
+                "generic": "T"
+              }
+            }
+          }
+        ]
+      },
+      "is_negative": false,
+      "is_synthetic": false,
+      "is_unsafe": false,
+      "items": [
+        "lower_bound",
+        "upper_bound"
+      ],
+      "provided_trait_methods": [
+        "size_hint"
+      ],
+      "trait": {
+        "args": null,
+        "path": "SizeHint"
+      }
+    },
+    "kind": "impl",
+    "path": "impl core::io::size_hint::SizeHint for hoh_width::width_serde::Live"
+  },
+  {
+    "inner": {
+      "blanket_impl": {
+        "generic": "T"
+      },
+      "for": {
+        "resolved_path": {
+          "args": null,
           "path": "ObservationMirror"
         }
       },
@@ -50030,6 +51440,32 @@
       "for": {
         "resolved_path": {
           "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [],
+        "where_predicates": []
+      },
+      "is_negative": false,
+      "is_synthetic": true,
+      "is_unsafe": false,
+      "items": [],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": null,
+        "path": "Freeze"
+      }
+    },
+    "kind": "impl",
+    "path": "impl core::marker::Freeze for hoh_width::width_serde::Live"
+  },
+  {
+    "inner": {
+      "blanket_impl": null,
+      "for": {
+        "resolved_path": {
+          "args": null,
           "path": "ObservationMirror"
         }
       },
@@ -50927,6 +52363,32 @@
     },
     "kind": "impl",
     "path": "impl core::marker::Send for hoh_width::width_serde::CellMirror"
+  },
+  {
+    "inner": {
+      "blanket_impl": null,
+      "for": {
+        "resolved_path": {
+          "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [],
+        "where_predicates": []
+      },
+      "is_negative": false,
+      "is_synthetic": true,
+      "is_unsafe": false,
+      "items": [],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": null,
+        "path": "Send"
+      }
+    },
+    "kind": "impl",
+    "path": "impl core::marker::Send for hoh_width::width_serde::Live"
   },
   {
     "inner": {
@@ -52412,6 +53874,32 @@
       "for": {
         "resolved_path": {
           "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [],
+        "where_predicates": []
+      },
+      "is_negative": false,
+      "is_synthetic": true,
+      "is_unsafe": false,
+      "items": [],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": null,
+        "path": "Sync"
+      }
+    },
+    "kind": "impl",
+    "path": "impl core::marker::Sync for hoh_width::width_serde::Live"
+  },
+  {
+    "inner": {
+      "blanket_impl": null,
+      "for": {
+        "resolved_path": {
+          "args": null,
           "path": "ObservationMirror"
         }
       },
@@ -53316,6 +54804,32 @@
       "for": {
         "resolved_path": {
           "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [],
+        "where_predicates": []
+      },
+      "is_negative": false,
+      "is_synthetic": true,
+      "is_unsafe": false,
+      "items": [],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": null,
+        "path": "Unpin"
+      }
+    },
+    "kind": "impl",
+    "path": "impl core::marker::Unpin for hoh_width::width_serde::Live"
+  },
+  {
+    "inner": {
+      "blanket_impl": null,
+      "for": {
+        "resolved_path": {
+          "args": null,
           "path": "ObservationMirror"
         }
       },
@@ -54213,6 +55727,32 @@
     },
     "kind": "impl",
     "path": "impl core::marker::UnsafeUnpin for hoh_width::width_serde::CellMirror"
+  },
+  {
+    "inner": {
+      "blanket_impl": null,
+      "for": {
+        "resolved_path": {
+          "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [],
+        "where_predicates": []
+      },
+      "is_negative": false,
+      "is_synthetic": true,
+      "is_unsafe": false,
+      "items": [],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": null,
+        "path": "UnsafeUnpin"
+      }
+    },
+    "kind": "impl",
+    "path": "impl core::marker::UnsafeUnpin for hoh_width::width_serde::Live"
   },
   {
     "inner": {
@@ -55454,6 +56994,45 @@
       "for": {
         "resolved_path": {
           "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [
+          {
+            "kind": {
+              "type": {
+                "bounds": [],
+                "default": null,
+                "is_synthetic": false
+              }
+            },
+            "name": "T"
+          }
+        ],
+        "where_predicates": []
+      },
+      "is_negative": false,
+      "is_synthetic": false,
+      "is_unsafe": false,
+      "items": [],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": null,
+        "path": "SizedTypeProperties"
+      }
+    },
+    "kind": "impl",
+    "path": "impl core::mem::SizedTypeProperties for hoh_width::width_serde::Live"
+  },
+  {
+    "inner": {
+      "blanket_impl": {
+        "generic": "T"
+      },
+      "for": {
+        "resolved_path": {
+          "args": null,
           "path": "ObservationMirror"
         }
       },
@@ -56408,6 +57987,32 @@
       "for": {
         "resolved_path": {
           "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [],
+        "where_predicates": []
+      },
+      "is_negative": false,
+      "is_synthetic": true,
+      "is_unsafe": false,
+      "items": [],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": null,
+        "path": "RefUnwindSafe"
+      }
+    },
+    "kind": "impl",
+    "path": "impl core::panic::unwind_safe::RefUnwindSafe for hoh_width::width_serde::Live"
+  },
+  {
+    "inner": {
+      "blanket_impl": null,
+      "for": {
+        "resolved_path": {
+          "args": null,
           "path": "ObservationMirror"
         }
       },
@@ -57305,6 +58910,32 @@
     },
     "kind": "impl",
     "path": "impl core::panic::unwind_safe::UnwindSafe for hoh_width::width_serde::CellMirror"
+  },
+  {
+    "inner": {
+      "blanket_impl": null,
+      "for": {
+        "resolved_path": {
+          "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [],
+        "where_predicates": []
+      },
+      "is_negative": false,
+      "is_synthetic": true,
+      "is_unsafe": false,
+      "items": [],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": null,
+        "path": "UnwindSafe"
+      }
+    },
+    "kind": "impl",
+    "path": "impl core::panic::unwind_safe::UnwindSafe for hoh_width::width_serde::Live"
   },
   {
     "inner": {
@@ -60983,6 +62614,145 @@
       "for": {
         "resolved_path": {
           "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [
+          {
+            "kind": {
+              "lifetime": {
+                "outlives": []
+              }
+            },
+            "name": "'de"
+          }
+        ],
+        "where_predicates": []
+      },
+      "is_negative": false,
+      "is_synthetic": false,
+      "is_unsafe": false,
+      "items": [
+        {
+          "inner": {
+            "default_unstable": null,
+            "generics": {
+              "params": [
+                {
+                  "kind": {
+                    "type": {
+                      "bounds": [
+                        {
+                          "trait_bound": {
+                            "generic_params": [],
+                            "modifier": "none",
+                            "trait": {
+                              "args": {
+                                "angle_bracketed": {
+                                  "args": [
+                                    {
+                                      "lifetime": "'de"
+                                    }
+                                  ],
+                                  "constraints": []
+                                }
+                              },
+                              "path": "Deserializer"
+                            }
+                          }
+                        }
+                      ],
+                      "default": null,
+                      "is_synthetic": false
+                    }
+                  },
+                  "name": "D"
+                }
+              ],
+              "where_predicates": []
+            },
+            "has_body": true,
+            "header": {
+              "abi": "Rust",
+              "is_async": false,
+              "is_const": false,
+              "is_unsafe": false
+            },
+            "sig": {
+              "inputs": [
+                [
+                  "deserializer",
+                  {
+                    "generic": "D"
+                  }
+                ]
+              ],
+              "is_c_variadic": false,
+              "output": {
+                "resolved_path": {
+                  "args": {
+                    "angle_bracketed": {
+                      "args": [
+                        {
+                          "type": {
+                            "generic": "Self"
+                          }
+                        },
+                        {
+                          "type": {
+                            "qualified_path": {
+                              "args": null,
+                              "name": "Error",
+                              "self_type": {
+                                "generic": "D"
+                              },
+                              "trait": {
+                                "args": null,
+                                "path": ""
+                              }
+                            }
+                          }
+                        }
+                      ],
+                      "constraints": []
+                    }
+                  },
+                  "path": "Result"
+                }
+              }
+            }
+          },
+          "kind": "function",
+          "path": "deserialize"
+        }
+      ],
+      "provided_trait_methods": [
+        "deserialize_in_place"
+      ],
+      "trait": {
+        "args": {
+          "angle_bracketed": {
+            "args": [
+              {
+                "lifetime": "'de"
+              }
+            ],
+            "constraints": []
+          }
+        },
+        "path": "Deserialize"
+      }
+    },
+    "kind": "impl",
+    "path": "impl serde_core::de::Deserialize for hoh_width::width_serde::Live"
+  },
+  {
+    "inner": {
+      "blanket_impl": null,
+      "for": {
+        "resolved_path": {
+          "args": null,
           "path": "ObservationMirror"
         }
       },
@@ -62196,6 +63966,84 @@
     },
     "kind": "impl",
     "path": "impl serde_core::de::DeserializeOwned for hoh_width::width_serde::CellMirror"
+  },
+  {
+    "inner": {
+      "blanket_impl": {
+        "generic": "T"
+      },
+      "for": {
+        "resolved_path": {
+          "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [
+          {
+            "kind": {
+              "type": {
+                "bounds": [],
+                "default": null,
+                "is_synthetic": false
+              }
+            },
+            "name": "T"
+          }
+        ],
+        "where_predicates": [
+          {
+            "bound_predicate": {
+              "bounds": [
+                {
+                  "trait_bound": {
+                    "generic_params": [
+                      {
+                        "kind": {
+                          "lifetime": {
+                            "outlives": []
+                          }
+                        },
+                        "name": "'de"
+                      }
+                    ],
+                    "modifier": "none",
+                    "trait": {
+                      "args": {
+                        "angle_bracketed": {
+                          "args": [
+                            {
+                              "lifetime": "'de"
+                            }
+                          ],
+                          "constraints": []
+                        }
+                      },
+                      "path": "Deserialize"
+                    }
+                  }
+                }
+              ],
+              "generic_params": [],
+              "type": {
+                "generic": "T"
+              }
+            }
+          }
+        ]
+      },
+      "is_negative": false,
+      "is_synthetic": false,
+      "is_unsafe": false,
+      "items": [],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": null,
+        "path": "DeserializeOwned"
+      }
+    },
+    "kind": "impl",
+    "path": "impl serde_core::de::DeserializeOwned for hoh_width::width_serde::Live"
   },
   {
     "inner": {
@@ -63584,6 +65432,148 @@
     },
     "kind": "impl",
     "path": "impl serde_core::ser::Serialize for hoh_width::width_serde::CellMirror"
+  },
+  {
+    "inner": {
+      "blanket_impl": null,
+      "for": {
+        "resolved_path": {
+          "args": null,
+          "path": "Live"
+        }
+      },
+      "generics": {
+        "params": [],
+        "where_predicates": []
+      },
+      "is_negative": false,
+      "is_synthetic": false,
+      "is_unsafe": false,
+      "items": [
+        {
+          "inner": {
+            "default_unstable": null,
+            "generics": {
+              "params": [
+                {
+                  "kind": {
+                    "type": {
+                      "bounds": [],
+                      "default": null,
+                      "is_synthetic": false
+                    }
+                  },
+                  "name": "__S"
+                }
+              ],
+              "where_predicates": [
+                {
+                  "bound_predicate": {
+                    "bounds": [
+                      {
+                        "trait_bound": {
+                          "generic_params": [],
+                          "modifier": "none",
+                          "trait": {
+                            "args": null,
+                            "path": "_serde::Serializer"
+                          }
+                        }
+                      }
+                    ],
+                    "generic_params": [],
+                    "type": {
+                      "generic": "__S"
+                    }
+                  }
+                }
+              ]
+            },
+            "has_body": true,
+            "header": {
+              "abi": "Rust",
+              "is_async": false,
+              "is_const": false,
+              "is_unsafe": false
+            },
+            "sig": {
+              "inputs": [
+                [
+                  "self",
+                  {
+                    "borrowed_ref": {
+                      "is_mutable": false,
+                      "lifetime": null,
+                      "type": {
+                        "generic": "Self"
+                      }
+                    }
+                  }
+                ],
+                [
+                  "__serializer",
+                  {
+                    "generic": "__S"
+                  }
+                ]
+              ],
+              "is_c_variadic": false,
+              "output": {
+                "resolved_path": {
+                  "args": {
+                    "angle_bracketed": {
+                      "args": [
+                        {
+                          "type": {
+                            "qualified_path": {
+                              "args": null,
+                              "name": "Ok",
+                              "self_type": {
+                                "generic": "__S"
+                              },
+                              "trait": {
+                                "args": null,
+                                "path": ""
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "type": {
+                            "qualified_path": {
+                              "args": null,
+                              "name": "Error",
+                              "self_type": {
+                                "generic": "__S"
+                              },
+                              "trait": {
+                                "args": null,
+                                "path": ""
+                              }
+                            }
+                          }
+                        }
+                      ],
+                      "constraints": []
+                    }
+                  },
+                  "path": "_serde::__private230::Result"
+                }
+              }
+            }
+          },
+          "kind": "function",
+          "path": "serialize"
+        }
+      ],
+      "provided_trait_methods": [],
+      "trait": {
+        "args": null,
+        "path": "Serialize"
+      }
+    },
+    "kind": "impl",
+    "path": "impl serde_core::ser::Serialize for hoh_width::width_serde::Live"
   },
   {
     "inner": {

@@ -3,7 +3,7 @@
 
 use super::classify::{
     CANONICAL_CASES, Case, CaseResults, Cell, Observation, Pane, RULER, Screen, Stage,
-    classify_cases,
+    classify_cases, live_differs,
 };
 use super::{Measure, PathTable, Range, TableError, TerminalPath};
 use alloc::borrow::ToOwned;
@@ -65,6 +65,24 @@ fn has_required_layers(path: TerminalPath, cases: &[Case]) -> bool {
     })
 }
 
+/// A `live` screen stands only where tmux drew into a pane, and only where it is another one than `outer`: a stage has
+/// one spelling (DC-T07S4B2-STEP2 Amendment 7, L2).
+fn check_live(path: TerminalPath, cases: &[Case]) -> Result<(), TableError> {
+    let has_pane = matches!(path, TerminalPath::Tmux | TerminalPath::SshTmux);
+    for case in cases {
+        for stage in [&case.before_ruler, &case.after_ruler] {
+            let Some(live) = &stage.live else { continue };
+            let Some(pane) = stage.pane.as_ref().filter(|_| has_pane) else {
+                return Err(invalid("live outer screen on a path without a pane"));
+            };
+            if !live_differs(live, &stage.outer, pane) {
+                return Err(invalid("live outer screen is the same as the outer one"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn invalid(reason: &str) -> TableError {
     TableError::InvalidMeasurements(reason.to_owned())
 }
@@ -87,6 +105,7 @@ struct PreparedObservation {
 impl PreparedObservation {
     fn new(path: TerminalPath, observation: Observation) -> Result<Self, TableError> {
         check_cases(&observation.cases)?;
+        check_live(path, &observation.cases)?;
         match (observation.cells, observation.unsafe_reasons.is_empty()) {
             (Some(cells), true) if cells > 0 => {}
             (None, false) if observation.unsafe_reasons.iter().all(|s| !s.is_empty()) => {}
@@ -669,13 +688,14 @@ fn parse_pane(value: &Value) -> Result<Pane, TableError> {
 
 fn parse_stage(value: &Value) -> Result<Stage, TableError> {
     let obj = expect_object(value)?;
-    deny_unknown(obj, &["outer", "pane", "dsr"])?;
+    deny_unknown(obj, &["outer", "live", "pane", "dsr"])?;
     let pane = match require(obj, "pane")? {
         Value::Null => None,
         other => Some(parse_pane(other)?),
     };
     Ok(Stage {
         outer: parse_screen(require(obj, "outer")?)?,
+        live: obj.get("live").map(parse_screen).transpose()?,
         pane,
         dsr: expect_opt_pair(require(obj, "dsr")?)?,
     })

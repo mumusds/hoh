@@ -35,6 +35,8 @@ struct PaneMirror {
 #[serde(deny_unknown_fields)]
 struct StageMirror {
     outer: Screen,
+    #[serde(default)]
+    live: Live,
     pane: Option<Pane>,
     dsr: Option<[u16; 2]>,
 }
@@ -54,6 +56,16 @@ struct ObservationMirror {
     cells: Option<u16>,
     unsafe_reasons: Vec<String>,
     cases: Vec<Case>,
+}
+
+/// The field `live`: a screen or not there; `null` is no second spelling of that.
+#[derive(Debug, Default, Serialize)]
+struct Live(Option<Screen>);
+
+impl<'de> Deserialize<'de> for Live {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Live(Some(Screen::deserialize(deserializer)?)))
+    }
 }
 
 impl Serialize for Cell {
@@ -117,8 +129,13 @@ impl<'de> Deserialize<'de> for Pane {
 
 impl Serialize for Stage {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("Stage", 3)?;
+        let fields = 3 + usize::from(self.live.is_some());
+        let mut state = serializer.serialize_struct("Stage", fields)?;
         state.serialize_field("outer", &self.outer)?;
+        match &self.live {
+            Some(live) => state.serialize_field("live", live)?,
+            None => state.skip_field("live")?,
+        }
         state.serialize_field("pane", &self.pane)?;
         state.serialize_field("dsr", &self.dsr)?;
         state.end()
@@ -130,6 +147,7 @@ impl<'de> Deserialize<'de> for Stage {
         let stage = StageMirror::deserialize(deserializer)?;
         Ok(Stage {
             outer: stage.outer,
+            live: stage.live.0,
             pane: stage.pane,
             dsr: stage.dsr,
         })

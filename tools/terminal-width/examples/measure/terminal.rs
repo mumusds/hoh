@@ -100,12 +100,14 @@ pub fn direct(item: &[u32]) -> Result<(Observation, Vec<Vec<u8>>)> {
         parser.process(&bytes);
         let before_ruler = Stage {
             outer: screen(parser.screen(), item),
+            live: None,
             pane: None,
             dsr: None,
         };
         parser.process(RULER.as_bytes());
         let after_ruler = Stage {
             outer: screen(parser.screen(), item),
+            live: None,
             pane: None,
             dsr: None,
         };
