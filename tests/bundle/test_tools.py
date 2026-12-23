@@ -848,7 +848,7 @@ with open(sys.argv[1], "a") as out:
     for path in ("direct", "ssh", "tmux", "ssh-tmux"):
         for columns in (80, 120, 180):
             out.write(json.dumps({"path": path, "width_columns": columns, "cases": fits + [
-                "cursor-eligible-2", "cursor-safe-2", "cursor-safe-4"]}) + "\n")
+                "cursor-eligible-2", "cursor-safe-2", "cursor-safe-4", "narrow-safe-4"]}) + "\n")
 PY
   printf '\n' >&2
   printf 'hoh host: verification reconciled host_epoch=3' >&2; printf '\n' >&2

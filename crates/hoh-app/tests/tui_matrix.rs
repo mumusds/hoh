@@ -83,16 +83,11 @@ fn test_015_02_ssh_tmux() -> R {
     run_path(Kind::SshTmux { mouse: false })
 }
 
-/// The delivery table and the path's identity first (`install`), as the keyboard set does. The direct path delivers
-/// every byte as it is and has no wrapper: the empty table says so, and `test_015_02_direct` checks its identity.
+/// The delivery table and the path's identity first (`install`), as the keyboard set does.
 fn run_width(kind: Kind) -> R {
     let _scope = transport::PathScope::enter();
     transport::enforce();
-    if matches!(kind, Kind::Direct) {
-        transport::activate(kind);
-    } else {
-        transport::install(kind)?;
-    }
+    transport::install(kind)?;
     keyboard::width::run_last_column()
 }
 
@@ -114,4 +109,25 @@ fn test_015_01_ssh() -> R {
 #[test]
 fn test_015_01_ssh_tmux() -> R {
     run_width(Kind::SshTmux { mouse: false })
+}
+
+/// The direct measurement starts no foreman, so its owned directory waits for none and goes at once: it was kept, after
+/// 5 s, in every run (T07B1-R-152).
+#[test]
+fn t07s4b2b_the_direct_measurement_leaves_no_directory() -> R {
+    transport::enforce();
+    let owned = || -> R<usize> {
+        let mine = std::process::id();
+        let mut dirs = 0;
+        for entry in std::fs::read_dir(std::env::temp_dir())? {
+            let owner = std::fs::read(entry?.path().join("owner.json")).unwrap_or_default();
+            let owner: serde_json::Value = serde_json::from_slice(&owner).unwrap_or_default();
+            dirs += usize::from(owner["task"] == "M4-T07-s3b" && owner["pid"] == mine);
+        }
+        Ok(dirs)
+    };
+    let before = owned()?;
+    transport::measure(Kind::Direct)?;
+    assert_eq!(owned()?, before, "owned directories of this process");
+    Ok(())
 }

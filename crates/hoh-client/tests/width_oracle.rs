@@ -1716,14 +1716,49 @@ mod tests {
         );
     }
 
+    /// The one platform whose tables the choice below reads, if the manifest measures exactly that one.
+    fn measured_platform(manifest: &Value) -> Result<&'static str, String> {
+        const READ: &str = "ubuntu-26.04-x86_64";
+        let measured: Vec<&String> = manifest["measurements"]
+            .as_object()
+            .map(|m| m.keys().collect())
+            .unwrap_or_default();
+        if measured.is_empty() {
+            return Err(format!(
+                "the manifest measures {measured:?}, the clusters are chosen from {READ} alone"
+            ));
+        }
+        Ok(READ)
+    }
+
+    #[test]
+    fn t07s4b2b_a_platform_the_choice_does_not_read_is_refused() {
+        let measured = |platforms: &[&str]| {
+            let entries = platforms.iter().map(|p| ((*p).to_owned(), Value::Null));
+            serde_json::json!({"measurements": entries.collect::<serde_json::Map<_, _>>()})
+        };
+        assert!(measured_platform(&measured(&["ubuntu-26.04-x86_64"])).is_ok());
+        for platforms in [
+            &["ubuntu-24.04-x86_64", "ubuntu-26.04-x86_64"][..],
+            &["ubuntu-24.04-x86_64"],
+            &[],
+        ] {
+            let got = measured_platform(&measured(platforms));
+            assert!(got.is_err(), "{platforms:?} accepted: {got:?}");
+        }
+    }
+
     /// The clusters the last-column cases of `tui_matrix` draw on the four paths (M4-T07 S4b-2 2b-1): this crate's test
     /// has the independent classifier, hoh-app does not, so its choice from the committed tables is committed with the
     /// tables' digests. A hand edit fails here; a table that changed fails here and in `tui_matrix`. Taken in order
-    /// (sequences, then the first code point of each range) and only if one grapheme between two ASCII characters.
+    /// (sequences, then the first code point of each range) and only if one grapheme between two ASCII characters. The
+    /// product's table is the intersection over every measured platform, so the choice stands only while these four
+    /// tables are all there are (`measured_platform`, T07B1-R-151).
     #[test]
     fn t07s4b2b_the_matrix_clusters_are_the_classifiers_choice() {
         let root = repo_root().join("tests/fixtures");
-        let platform = "ubuntu-26.04-x86_64";
+        let manifest = std::fs::read(root.join("terminal-width/manifest.json")).unwrap();
+        let platform = measured_platform(&serde_json::from_slice(&manifest).unwrap()).unwrap();
         let (mut tables, mut digests) = (Vec::new(), serde_json::Map::new());
         for path in ["direct", "ssh", "tmux", "ssh-tmux"] {
             let name = format!("{path}.json");
