@@ -189,6 +189,17 @@ fn put(buf: &mut Buffer, x: u16, y: u16, symbol: &str, cells: usize, style: Styl
     // A non-clearing overlay (search or status continuation) may
     // replace only a prefix of a previous wide glyph.
     let end = x + span.get();
+    // Every caller cut its area to the frame's. The draw-path guard cannot follow a
+    // rectangle's numbers through MIR; this can (CR-048 decision 2, proof 1).
+    let area = buf.area;
+    debug_assert!(
+        x >= area.x && end <= area.right() && y >= area.y && y < area.bottom(),
+        "a head outside the frame: columns {x}..{end} of {}..{}, row {y} of {}..{}",
+        area.x,
+        area.right(),
+        area.y,
+        area.bottom(),
+    );
     if buf[(x, y)].diff_option == CellDiffOption::Skip
         || (end < buf.area.right() && buf[(end, y)].diff_option == CellDiffOption::Skip)
     {
@@ -371,4 +382,13 @@ pub(super) fn panel(frame: &mut Frame, area: Rect, title: &str) -> Rect {
     let top = Rect::new(inner.x, area.y, inner.width, 1);
     paint_row(frame.buffer_mut(), top, &Line::from(title));
     inner
+}
+
+/// No entry point can place this head (`t07s4b2b_every_canvas_entry_point_cuts_its_area_to_the_frame`).
+#[cfg(all(test, debug_assertions))]
+#[test]
+#[should_panic(expected = "a head outside the frame: columns 6..8 of 0..7, row 0 of 0..3")]
+fn t07s4b2b_a_head_outside_the_frame_is_refused() {
+    let mut buf = Buffer::empty(Rect::new(0, 0, 7, 3));
+    put(&mut buf, 6, 0, "中", 2, Style::default());
 }

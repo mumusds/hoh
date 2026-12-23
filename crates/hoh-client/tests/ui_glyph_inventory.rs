@@ -8518,6 +8518,20 @@ fn test_t07s4b2_d2_promoted_constants_of_the_seam_are_exempt() {
 
 // ---------------------------------------------------------------------------------------------------------------
 // The draw-path guard (CR-048 decision 2, proof 1; DC-T07S4B2-STEP2 Amendment 2, B1 and B2)
+//
+// Every production body of the workspace, in the dev and the release profile, may name of the crates that draw or measure
+// (ratatui's, crossterm, unicode-width, unicode-truncate, wide character functions) only what `OUTSIDE_CANVAS` or, in
+// `tui::canvas`, `INSIDE_CANVAS` holds. Anything else fails, so a new way to draw or measure is looked at when it is
+// first used. The names are the ones rustc resolved, so an import's own name, a closure, a generic bound or a function
+// pointer changes nothing; the HIR rules above refuse the re-exports and renames that would change a printed name.
+//
+// What it does not show, and what does:
+// - That a rectangle lies in the frame. MIR has the arithmetic, not its values. No frame but the whole terminal can be
+//   made (`Terminal::new` only); every canvas function that takes the frame's cells also cuts its area to
+//   `Frame::area` (`draw_coverage`); `put` asserts it for every head in debug builds, and indexing a cell outside the
+//   buffer panics in every build.
+// - Bytes written to stdout beside ratatui, and a column count made of `chars().count()` or `len()`: no item of these
+//   crates is in them. A PTY case sees their effect only on the screens it draws; W9 locks the edges of `hoh_width`.
 
 /// The packages other than ratatui's own that draw on a terminal or measure text for one.
 const DRAW_PACKAGES: &[&str] = &["crossterm", "unicode-width", "unicode-truncate"];
@@ -8581,6 +8595,19 @@ fn segments_after(t: &[Tok], end: usize) -> Vec<String> {
     out
 }
 
+/// Where the word `word` is in `t` outside every pair of angle brackets.
+fn top_level(t: &[Tok], word: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    t.iter().position(|token| {
+        match token {
+            Tok::Lt => depth += 1,
+            Tok::Gt => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && ident(Some(token)) == Some(word)
+    })
+}
+
 /// The items of the drawing and measuring crates a MIR line names, whether it calls them, takes them as a function
 /// pointer or only has a local of their type. A path is its own name (`ratatui::text::Line::width`). A trait method is
 /// `Trait::method` for a trait of these crates and `<Type as Trait>::method` for a type of theirs under another
@@ -8590,20 +8617,34 @@ fn draw_items(t: &[Tok]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let watched = |segs: &[String]| draws_or_measures(&segs[0]) || wide_char_call(segs);
     for r in runs(t) {
-        let mut whole = r.segs.clone();
+        let mut found = false;
         if r.imp
             && let Some(close) = angle_end(t, r.end + 1)
+            && !["core", "alloc", "std"].contains(&r.segs[0].as_str())
         {
             let method = segments_after(t, close);
-            for inner in runs(&t[r.end + 3..close]) {
-                if watched(&inner.segs) {
-                    out.insert(canonical(&[inner.segs, method.clone()].concat()));
+            let inner = &t[r.end + 3..close];
+            let split = top_level(inner, "for").unwrap_or(inner.len());
+            for part in [&inner[..split], &inner[split..]] {
+                let first = runs(part).into_iter().find(|r| r.segs[0] != "for");
+                if let Some(of) = first.filter(|r| watched(&r.segs)) {
+                    out.insert(canonical(&[of.segs, method.clone()].concat()));
+                    found = true;
                 }
             }
-            whole.extend(method);
-        }
-        if watched(&whole) {
-            out.insert(canonical(&whole));
+            if !found && watched(&r.segs) {
+                out.insert(canonical(&[r.segs.clone(), method].concat()));
+            }
+        } else if watched(&r.segs) {
+            let name = canonical(&r.segs);
+            // `Rect { x: .., }` builds one by hand; after an arrow it is a body's return type.
+            if name == "ratatui::layout::Rect"
+                && t.get(r.end) == Some(&Tok::P('{'))
+                && (r.at == 0 || t[r.at - 1] != Tok::Arrow)
+            {
+                out.insert(format!("{name} {{}}"));
+            }
+            out.insert(name);
         }
     }
     for open in 0..t.len() {
@@ -8619,15 +8660,7 @@ fn draw_items(t: &[Tok]) -> BTreeSet<String> {
         if method.is_empty() || ident(inner.first()) == Some("impl") {
             continue;
         }
-        let mut depth = 0usize;
-        let split = inner.iter().position(|token| {
-            match token {
-                Tok::Lt => depth += 1,
-                Tok::Gt => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            depth == 0 && ident(Some(token)) == Some("as")
-        });
+        let split = top_level(inner, "as");
         let first = |part: &[Tok]| runs(part).into_iter().next().map(|r| r.segs);
         let owner = first(&inner[..split.unwrap_or(inner.len())]);
         let method = method.join("::");
@@ -8654,17 +8687,379 @@ fn draw_items(t: &[Tok]) -> BTreeSet<String> {
     out
 }
 
-/// An item a body may name: the item, the bodies that may (every one when empty; a body stands for its closures and
+/// Items a body may name: the items, the bodies that may (every one when empty; a body stands for its closures and
 /// constants, `<impl>` for an impl block wherever it is), and why.
-type Listed = (&'static str, &'static [&'static str], &'static str);
+struct Listed {
+    items: &'static [&'static str],
+    bodies: &'static [&'static str],
+    why: &'static str,
+}
 
 /// What the production code outside `tui::canvas` may reach of the crates that draw or measure. An item not here is
 /// refused, by whatever name, trait, closure or pointer it is reached.
-const OUTSIDE_CANVAS: &[Listed] = &[];
+const OUTSIDE_CANVAS: &[Listed] = &[
+    Listed {
+        items: &[
+            "ratatui::crossterm::event::Event",
+            "ratatui::crossterm::event::Event::Key",
+            "ratatui::crossterm::event::Event::Mouse",
+            "ratatui::crossterm::event::Event::Paste",
+            "ratatui::crossterm::event::KeyCode",
+            "ratatui::crossterm::event::KeyCode::BackTab",
+            "ratatui::crossterm::event::KeyCode::Backspace",
+            "ratatui::crossterm::event::KeyCode::Char",
+            "ratatui::crossterm::event::KeyCode::Delete",
+            "ratatui::crossterm::event::KeyCode::Down",
+            "ratatui::crossterm::event::KeyCode::End",
+            "ratatui::crossterm::event::KeyCode::Enter",
+            "ratatui::crossterm::event::KeyCode::Esc",
+            "ratatui::crossterm::event::KeyCode::F",
+            "ratatui::crossterm::event::KeyCode::Home",
+            "ratatui::crossterm::event::KeyCode::Insert",
+            "ratatui::crossterm::event::KeyCode::Left",
+            "ratatui::crossterm::event::KeyCode::PageDown",
+            "ratatui::crossterm::event::KeyCode::PageUp",
+            "ratatui::crossterm::event::KeyCode::Right",
+            "ratatui::crossterm::event::KeyCode::Tab",
+            "ratatui::crossterm::event::KeyCode::Up",
+            "ratatui::crossterm::event::KeyEvent",
+            "ratatui::crossterm::event::KeyEvent::new",
+            "ratatui::crossterm::event::KeyEvent::new_with_kind",
+            "ratatui::crossterm::event::KeyEventKind",
+            "ratatui::crossterm::event::KeyEventKind::Press",
+            "ratatui::crossterm::event::KeyEventKind::Release",
+            "ratatui::crossterm::event::KeyEventKind::Repeat",
+            "ratatui::crossterm::event::KeyEventState",
+            "ratatui::crossterm::event::KeyModifiers",
+            "ratatui::crossterm::event::KeyModifiers::ALT",
+            "ratatui::crossterm::event::KeyModifiers::CONTROL",
+            "ratatui::crossterm::event::KeyModifiers::HYPER",
+            "ratatui::crossterm::event::KeyModifiers::META",
+            "ratatui::crossterm::event::KeyModifiers::NONE",
+            "ratatui::crossterm::event::KeyModifiers::SHIFT",
+            "ratatui::crossterm::event::KeyModifiers::SUPER",
+            "ratatui::crossterm::event::KeyModifiers::bits",
+            "ratatui::crossterm::event::KeyModifiers::contains",
+            "ratatui::crossterm::event::KeyModifiers::intersects",
+            "ratatui::crossterm::event::KeyModifiers::is_empty",
+            "ratatui::crossterm::event::KeyModifiers::remove",
+            "ratatui::crossterm::event::MouseButton",
+            "ratatui::crossterm::event::MouseButton::Left",
+            "ratatui::crossterm::event::MouseButton::Middle",
+            "ratatui::crossterm::event::MouseButton::Right",
+            "ratatui::crossterm::event::MouseEvent",
+            "ratatui::crossterm::event::MouseEventKind",
+            "ratatui::crossterm::event::MouseEventKind::Down",
+            "ratatui::crossterm::event::MouseEventKind::Drag",
+            "ratatui::crossterm::event::MouseEventKind::Moved",
+            "ratatui::crossterm::event::MouseEventKind::ScrollDown",
+            "ratatui::crossterm::event::MouseEventKind::ScrollLeft",
+            "ratatui::crossterm::event::MouseEventKind::ScrollRight",
+            "ratatui::crossterm::event::MouseEventKind::ScrollUp",
+            "ratatui::crossterm::event::MouseEventKind::Up",
+            "ratatui::crossterm::event::_::InternalBitFlags",
+            "<ratatui::crossterm::event::KeyCode as std::cmp::PartialEq>::eq",
+            "<ratatui::crossterm::event::KeyCode as std::hash::Hash>::hash",
+            "<ratatui::crossterm::event::KeyEventKind as std::cmp::PartialEq>::eq",
+            "<ratatui::crossterm::event::KeyEventKind as std::cmp::PartialEq>::ne",
+            "<ratatui::crossterm::event::KeyModifiers as std::cmp::PartialEq>::eq",
+            "<ratatui::crossterm::event::KeyModifiers as std::cmp::PartialEq>::ne",
+            "<ratatui::crossterm::event::KeyModifiers as std::hash::Hash>::hash",
+            "<ratatui::crossterm::event::KeyModifiers as std::ops::BitOr>::bitor",
+            "<ratatui::crossterm::event::KeyModifiers as std::ops::BitOrAssign>::bitor_assign",
+            "<ratatui::crossterm::event::KeyModifiers as std::ops::Sub>::sub",
+        ],
+        bodies: &[],
+        why: "decoded keys and mouse events: input, nothing here is drawn",
+    },
+    Listed {
+        items: &[
+            "ratatui::style::Color",
+            "ratatui::style::Color::Blue",
+            "ratatui::style::Color::Cyan",
+            "ratatui::style::Color::Green",
+            "ratatui::style::Color::LightRed",
+            "ratatui::style::Color::Magenta",
+            "ratatui::style::Color::Red",
+            "ratatui::style::Color::Yellow",
+            "ratatui::style::Modifier",
+            "ratatui::style::Modifier::BOLD",
+            "ratatui::style::Modifier::REVERSED",
+            "ratatui::style::Style",
+            "ratatui::style::Style::add_modifier",
+            "ratatui::style::Style::fg",
+            "ratatui::style::Style::new",
+            "<ratatui::style::Modifier as std::ops::BitOr>::bitor",
+            "<ratatui::style::Style as std::default::Default>::default",
+        ],
+        bodies: &[],
+        why: "colours and attributes: they change no column",
+    },
+    Listed {
+        items: &[
+            "ratatui::text::Line",
+            "ratatui::text::Line::style",
+            "ratatui::text::Span",
+            "ratatui::text::Span::raw",
+            "ratatui::text::Span::styled",
+            "<ratatui::text::Line as std::clone::Clone>::clone",
+            "<ratatui::text::Line as std::convert::From>::from",
+            "<ratatui::text::Line as std::string::ToString>::to_string",
+        ],
+        bodies: &[],
+        why: "styled text on its way to the canvas: built, restyled and read back as a string, never measured or drawn",
+    },
+    Listed {
+        items: &["ratatui::Frame"],
+        bodies: &[],
+        why: "the frame handed on to the canvas; what may be called on it is listed below",
+    },
+    Listed {
+        items: &["ratatui::Frame::area"],
+        bodies: &["tui::app::<impl>::layout", "tui::app::<impl>::paint_tiny"],
+        why: "the one source of a frame's rectangles: the terminal's size as ratatui read it",
+    },
+    Listed {
+        items: &["ratatui::Frame::set_cursor_position"],
+        bodies: &[],
+        why: "places the cursor, writes no cell; its column is counted with the canvas's measured widths",
+    },
+    Listed {
+        items: &[
+            "ratatui::layout::Rect",
+            "ratatui::layout::Rect::bottom",
+            "ratatui::layout::Rect::right",
+            "ratatui::layout::Rect::contains",
+            "ratatui::layout::Position",
+            "<ratatui::layout::Rect as std::clone::Clone>::clone",
+        ],
+        bodies: &[],
+        why: "edges and hit tests of rectangles that were cut from the frame's",
+    },
+    Listed {
+        items: &["ratatui::layout::Rect {}"],
+        bodies: &[
+            "tui::app::<impl>::plan_frame",
+            "tui::app::<impl>::paint_tiny",
+            "tui::app::<impl>::draw_menu",
+            "tui::app::hit_rows",
+        ],
+        why: "rectangles written out field by field, each from the fields of the one it cuts; a new place is looked at and added here",
+    },
+    Listed {
+        items: &["<ratatui::layout::Rect as std::default::Default>::default"],
+        bodies: &["tui::app::<impl>::plan_frame", "tui::app::<impl>::default"],
+        why: "the empty rectangle: nothing is drawn in it",
+    },
+    Listed {
+        items: &["<ratatui::layout::Rect as std::iter::IntoIterator>::into_iter"],
+        bodies: &["tui::settings::<impl>::draw"],
+        why: "walks the array of rectangles a split returned",
+    },
+    Listed {
+        items: &[
+            "ratatui::layout::Constraint",
+            "ratatui::layout::Constraint::Length",
+            "ratatui::layout::Constraint::Min",
+            "ratatui::layout::Layout",
+            "ratatui::layout::Layout::areas",
+            "ratatui::layout::Layout::vertical",
+        ],
+        bodies: &[
+            "tui::app::<impl>::plan_frame",
+            "tui::settings::<impl>::draw",
+        ],
+        why: "splits a rectangle into parts of it",
+    },
+    Listed {
+        items: &[
+            "ratatui::layout::Layout::horizontal",
+            "ratatui::layout::Layout::split",
+        ],
+        bodies: &["tui::app::<impl>::plan_frame"],
+        why: "splits a rectangle into parts of it",
+    },
+    Listed {
+        items: &["ratatui::Terminal", "ratatui::backend::CrosstermBackend"],
+        bodies: &["tui::event_loop", "tui::paint", "tui::write_debug_frame"],
+        why: "the one terminal and its backend, by type",
+    },
+    Listed {
+        items: &["ratatui::Terminal::new"],
+        bodies: &["tui::event_loop", "tui::write_debug_frame"],
+        why: "a full-screen terminal: no other viewport and no resize by hand, so a frame's area is the terminal's",
+    },
+    Listed {
+        items: &["ratatui::backend::CrosstermBackend::new"],
+        bodies: &["tui::event_loop"],
+        why: "the backend over the client's own output",
+    },
+    Listed {
+        items: &["ratatui::Terminal::draw"],
+        bodies: &["tui::paint", "tui::write_debug_frame"],
+        why: "runs one frame: the app draws it through the canvas and ratatui sends the changed cells",
+    },
+    Listed {
+        items: &["ratatui::CompletedFrame"],
+        bodies: &["tui::paint", "tui::write_debug_frame"],
+        why: "what a draw returns; it is dropped",
+    },
+    Listed {
+        items: &[
+            "ratatui::Terminal::backend",
+            "ratatui::backend::TestBackend",
+            "ratatui::backend::TestBackend::new",
+            "ratatui::backend::TestBackend::buffer",
+            "ratatui::buffer::Buffer",
+        ],
+        bodies: &["tui::write_debug_frame"],
+        why: "debug builds only: the same state drawn in memory and read back as rows for a test's file, never sent to a terminal",
+    },
+    Listed {
+        items: &["ratatui::crossterm::Command"],
+        bodies: &["tui::terminal::ansi"],
+        why: "the bytes of a mode command below",
+    },
+    Listed {
+        items: &[
+            "ratatui::crossterm::event::EnableBracketedPaste",
+            "ratatui::crossterm::terminal::EnterAlternateScreen",
+        ],
+        bodies: &["tui::terminal::open_with"],
+        why: "terminal modes on the way in: no text",
+    },
+    Listed {
+        items: &[
+            "ratatui::crossterm::cursor::Show",
+            "ratatui::crossterm::event::DisableBracketedPaste",
+            "ratatui::crossterm::terminal::LeaveAlternateScreen",
+        ],
+        bodies: &["tui::terminal::close"],
+        why: "terminal modes on the way out: no text",
+    },
+    Listed {
+        items: &["ratatui::crossterm::terminal::enable_raw_mode"],
+        bodies: &["tui::terminal::enter"],
+        why: "the terminal's line discipline: no text",
+    },
+    Listed {
+        items: &["ratatui::crossterm::terminal::disable_raw_mode"],
+        bodies: &["tui::terminal::restore"],
+        why: "the terminal's line discipline: no text",
+    },
+    Listed {
+        items: &["ratatui::crossterm::terminal::size"],
+        bodies: &["tui::viewport_rows"],
+        why: "how many rows a history page asks for; no rectangle comes from it",
+    },
+];
 
 /// What `tui::canvas` itself may reach. It draws cells and clears them; it has no text call and no width call of
 /// ratatui's, so a width can only come from the measured table.
-const INSIDE_CANVAS: &[Listed] = &[];
+const INSIDE_CANVAS: &[Listed] = &[
+    Listed {
+        items: &[
+            "ratatui::Frame",
+            "ratatui::Frame::area",
+            "ratatui::Frame::buffer_mut",
+        ],
+        bodies: &[],
+        why: "the frame being drawn: its size, which every entry point cuts its rectangle to, and its cells",
+    },
+    Listed {
+        items: &[
+            "ratatui::layout::Rect",
+            "ratatui::layout::Rect::bottom",
+            "ratatui::layout::Rect::right",
+            "ratatui::layout::Rect::intersection",
+            "ratatui::layout::Rect::is_empty",
+        ],
+        bodies: &[],
+        why: "the rectangle asked for, cut to the frame's",
+    },
+    Listed {
+        items: &["ratatui::layout::Rect::new"],
+        bodies: &["tui::canvas::panel"],
+        why: "one border cell, the title's row and the 3x3 sample, inside the panel's cut rectangle",
+    },
+    Listed {
+        items: &["ratatui::layout::Rect {}"],
+        bodies: &["tui::canvas::lines"],
+        why: "one row of the cut rectangle",
+    },
+    Listed {
+        items: &[
+            "ratatui::buffer::Buffer",
+            "ratatui::buffer::Cell",
+            "ratatui::buffer::CellDiffOption",
+            "<ratatui::buffer::Buffer as std::ops::Index>::index",
+            "<ratatui::buffer::CellDiffOption as std::cmp::PartialEq>::eq",
+        ],
+        bodies: &[],
+        why: "reads a cell, and whether it is the continuation of a wide head; indexing outside the frame panics",
+    },
+    Listed {
+        items: &[
+            "<ratatui::buffer::Buffer as std::ops::IndexMut>::index_mut",
+            "ratatui::buffer::Cell::reset",
+            "ratatui::buffer::CellDiffOption::Skip",
+        ],
+        bodies: &["tui::canvas::put", "tui::canvas::erase"],
+        why: "blanks cells and marks continuations",
+    },
+    Listed {
+        items: &[
+            "ratatui::buffer::Cell::set_symbol",
+            "ratatui::buffer::Cell::set_style",
+            "ratatui::buffer::Cell::set_diff_option",
+            "ratatui::buffer::CellDiffOption::ForcedWidth",
+        ],
+        bodies: &["tui::canvas::put"],
+        why: "the one place a head is written, with its measured span",
+    },
+    Listed {
+        items: &["ratatui::buffer::Buffer::set_style"],
+        bodies: &["tui::canvas::lines"],
+        why: "the base style of a row's padding: it changes no symbol",
+    },
+    Listed {
+        items: &[
+            "ratatui::buffer::Buffer::empty",
+            "ratatui::widgets::Block",
+            "ratatui::widgets::Block::bordered",
+            "ratatui::widgets::Block::inner",
+            "ratatui::widgets::Widget",
+            "ratatui::widgets::Widget::render",
+        ],
+        bodies: &["tui::canvas::panel"],
+        why: "an empty bordered block in a 3x3 buffer of its own, read for its eight border symbols; it never touches the frame",
+    },
+    Listed {
+        items: &["ratatui::buffer::Cell::symbol"],
+        bodies: &["tui::canvas::panel", "tui::canvas::buffer_rows"],
+        why: "reads a sample's border symbol; in debug builds the replay's rows",
+    },
+    Listed {
+        items: &[
+            "ratatui::style::Style",
+            "ratatui::style::Style::patch",
+            "<ratatui::style::Style as std::cmp::PartialEq>::ne",
+            "<ratatui::style::Style as std::default::Default>::default",
+        ],
+        bodies: &[],
+        why: "styles: they change no column",
+    },
+    Listed {
+        items: &[
+            "ratatui::text::Line",
+            "ratatui::text::Span",
+            "<ratatui::text::Line as std::convert::From>::from",
+            "<ratatui::text::Line as std::iter::IntoIterator>::into_iter",
+        ],
+        bodies: &[],
+        why: "the text to draw, read span by span",
+    },
+];
 
 /// A body's name with the source position of its impl block left out.
 fn stable_body(name: &str) -> String {
@@ -8689,15 +9084,18 @@ fn in_canvas(package: &str, body: &str) -> bool {
     package == "hoh-client" && body.starts_with("tui::canvas::")
 }
 
+/// Whether `body` is one of `bodies` or a closure or constant of one.
+fn among(bodies: &[&str], body: &str) -> bool {
+    bodies.iter().any(|b| {
+        body.strip_prefix(b)
+            .is_some_and(|r| r.is_empty() || r.starts_with("::"))
+    })
+}
+
 /// The entry of `list` that lets `body` name `item`.
 fn listing(list: &'static [Listed], body: &str, item: &str) -> Option<&'static Listed> {
-    list.iter().find(|(name, bodies, _)| {
-        *name == item
-            && (bodies.is_empty()
-                || bodies.iter().any(|b| {
-                    body.strip_prefix(b)
-                        .is_some_and(|r| r.is_empty() || r.starts_with("::"))
-                }))
+    list.iter().find(|entry| {
+        entry.items.contains(&item) && (entry.bodies.is_empty() || among(entry.bodies, body))
     })
 }
 
@@ -8726,11 +9124,139 @@ fn draw_hits(scan: &Scan) -> Vec<String> {
     hits.into_iter().collect()
 }
 
+/// The bodies of hoh-client a scan of the product reads at least, per profile (dev 5030, release 4952 when this was written).
+const CLIENT_BODIES_FLOOR: usize = 4000;
+
+/// The canvas's entry points that draw, and the one place a head is written.
+const CANVAS_FUNCTIONS: &[&str] = &[
+    "lines",
+    "line",
+    "page",
+    "clear",
+    "panel",
+    "paint_row",
+    "put",
+    "erase",
+];
+
+/// Painters known to draw, and what they call of the canvas.
+const CANVAS_CALLERS: &[(&str, &str)] = &[
+    ("tui::app::<impl>::paint_standard", "lines"),
+    ("tui::app::<impl>::paint_compact", "lines"),
+    ("tui::app::<impl>::paint_tiny", "line"),
+    ("tui::app::<impl>::draw_lines_page", "page"),
+    ("tui::app::<impl>::draw_menu", "panel"),
+    ("tui::settings::<impl>::draw", "lines"),
+];
+
+/// What shows that `scan` read the client's drawing code at all, in every one of `profiles`: enough bodies, the canvas's
+/// functions with the cells they touch, the known painters calling them; and that every canvas function that takes the
+/// frame's cells cut its rectangle to the frame's first. Empty when all of it holds.
+fn draw_coverage(scan: &Scan, profiles: &[&str], floor: usize) -> Vec<String> {
+    let mut problems = Vec::new();
+    for profile in profiles {
+        let bodies: Vec<(String, &MirBody)> = scan
+            .mir_bodies
+            .get(*profile)
+            .into_iter()
+            .flatten()
+            .filter(|b| b.package == "hoh-client")
+            .map(|b| (stable_body(&b.name), b))
+            .collect();
+        if bodies.len() < floor {
+            problems.push(format!(
+                "{profile}: {} bodies of hoh-client read, at least {floor} expected",
+                bodies.len()
+            ));
+        }
+        let of = |name: &str| -> Vec<&MirBody> {
+            bodies
+                .iter()
+                .filter(|(body, _)| among(&[name], body))
+                .map(|(_, b)| *b)
+                .collect()
+        };
+        for function in CANVAS_FUNCTIONS {
+            let name = format!("tui::canvas::{function}");
+            let items: BTreeSet<&str> = of(&name)
+                .iter()
+                .flat_map(|b| b.draws.iter().map(String::as_str))
+                .collect();
+            if items.is_empty() {
+                problems.push(format!("{profile}: {name} was not read"));
+            }
+            if items.contains("ratatui::Frame::buffer_mut")
+                && !(items.contains("ratatui::Frame::area")
+                    && items.contains("ratatui::layout::Rect::intersection"))
+            {
+                problems.push(format!(
+                    "{profile}: {name} takes the frame's cells and does not cut its rectangle to the frame's"
+                ));
+            }
+        }
+        for (caller, function) in CANVAS_CALLERS {
+            let called = ["tui", "canvas", *function];
+            if !of(caller)
+                .iter()
+                .flat_map(|b| &b.runs)
+                .any(|r| r.iter().eq(called))
+            {
+                problems.push(format!(
+                    "{profile}: {caller} was not seen calling canvas::{function}"
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// The entries no body needs any more, in any profile: an item nobody reaches, or a body that reaches none of its
+/// entry's items.
+fn stale_listings(scan: &Scan) -> Vec<String> {
+    let mut stale = Vec::new();
+    let bodies: Vec<(String, &MirBody)> = scan
+        .mir_bodies
+        .values()
+        .flatten()
+        .filter(|b| b.package == "hoh-client")
+        .map(|b| (stable_body(&b.name), b))
+        .collect();
+    for (canvas, list) in [(true, INSIDE_CANVAS), (false, OUTSIDE_CANVAS)] {
+        let side: Vec<&(String, &MirBody)> = bodies
+            .iter()
+            .filter(|(name, _)| in_canvas("hoh-client", name) == canvas)
+            .collect();
+        for entry in list {
+            assert!(!entry.why.is_empty());
+            let within = |of: &[&str], items: &[&str]| {
+                side.iter().any(|(name, b)| {
+                    (of.is_empty() || among(of, name)) && items.iter().any(|i| b.draws.contains(*i))
+                })
+            };
+            stale.extend(
+                entry
+                    .items
+                    .iter()
+                    .filter(|item| !within(entry.bodies, &[item]))
+                    .map(|item| format!("{item} (inside the canvas: {canvas})")),
+            );
+            stale.extend(
+                entry
+                    .bodies
+                    .iter()
+                    .filter(|body| !within(&[body], entry.items))
+                    .map(|body| format!("{body} for {:?}", entry.items)),
+            );
+        }
+    }
+    stale
+}
+
 /// A canvas with nothing but listed items, the shape of the product's. `PLANT` stands in `tui`, `INSIDE` in the canvas.
 const DRAW_PLANT: &str = r#"pub mod tui {
     pub mod canvas {
         use ratatui::{Frame, buffer::CellDiffOption, layout::Rect, style::Style, text::Line};
-        pub fn line(frame: &mut Frame, area: Rect, text: &Line<'_>) {
+        pub fn put(frame: &mut Frame, area: Rect, text: &Line<'_>) {
             let area = area.intersection(frame.area());
             let buf = frame.buffer_mut();
             for span in &text.spans {
@@ -8742,9 +9268,8 @@ const DRAW_PLANT: &str = r#"pub mod tui {
         }
         INSIDE
     }
-    pub fn paint(frame: &mut ratatui::Frame) {
-        let area = frame.area();
-        canvas::line(frame, area, &ratatui::text::Line::from("ok"));
+    pub fn paint(frame: &mut ratatui::Frame, area: ratatui::layout::Rect) {
+        canvas::put(frame, area, &ratatui::text::Line::from("ok"));
     }
     PLANT
 }
@@ -8803,7 +9328,7 @@ fn t07s4b2b_the_listed_canvas_and_its_caller_are_accepted() {
         .map(|b| b.name.as_str())
         .collect();
     assert!(
-        seen.contains("tui::canvas::line") && seen.contains("tui::paint"),
+        seen.contains("tui::canvas::put") && seen.contains("tui::paint"),
         "the scan read no drawing items: {seen:?}"
     );
 }
@@ -9080,13 +9605,112 @@ fn t07s4b2b_a_width_crate_keeps_its_name_and_is_reached_directly() {
     );
 }
 
+/// The names rustc 1.99.1 prints that no plant above has: libc's wide character functions (its crate declares none for
+/// this target, and an `extern` block may), a type of these crates in a std impl, and a rectangle written out.
+#[test]
+fn t07s4b2b_the_names_the_guard_reads_in_a_mir_line() {
+    let items =
+        |line: &str| -> Vec<String> { draw_items(&lex(line).unwrap()).into_iter().collect() };
+    for (line, want) in [
+        (
+            "_3 = libc::wcwidth(move _4) -> [return: bb1, unwind continue];",
+            vec!["libc::wcwidth"],
+        ),
+        (
+            "_3 = libc::wcslen(move _4) -> [return: bb1, unwind continue];",
+            vec!["libc::wcslen"],
+        ),
+        (
+            "_3 = tui::shim::wcswidth(move _4, move _5) -> [return: bb1, unwind continue];",
+            vec!["tui::shim::wcswidth"],
+        ),
+        (
+            "_3 = libc::getpid() -> [return: bb1, unwind continue];",
+            vec![],
+        ),
+        (
+            "_3 = core::slice::<impl [ratatui::text::Line<'_>]>::iter(copy _2) -> [return: bb1, unwind continue];",
+            vec!["ratatui::text::Line"],
+        ),
+        (
+            "_3 = ratatui_core::terminal::render::<impl ratatui::Terminal<ratatui::backend::TestBackend>>::draw::<{closure@a.rs:1:1: 1:2}>(copy _2);",
+            vec![
+                "ratatui::Terminal",
+                "ratatui::Terminal::draw",
+                "ratatui::backend::TestBackend",
+            ],
+        ),
+        (
+            "_3 = ratatui::layout::Rect { x: move _4, y: move _5, width: move _6, height: const 1_u16 };",
+            vec!["ratatui::layout::Rect", "ratatui::layout::Rect {}"],
+        ),
+        (
+            "fn tui::cut(_1: ratatui::layout::Rect) -> ratatui::layout::Rect {",
+            vec!["ratatui::layout::Rect"],
+        ),
+    ] {
+        assert_eq!(items(line), want, "{line}");
+    }
+}
+
+/// A scan that read nothing, or read a tree whose drawing code is elsewhere, has no hit and still fails.
+#[test]
+fn t07s4b2b_a_guard_that_reads_nothing_fails() {
+    let empty = Scan::default();
+    assert_eq!(draw_hits(&empty), Vec::<String>::new());
+    let problems = draw_coverage(&empty, &["dev", "release"], CLIENT_BODIES_FLOOR);
+    let each = 1 + CANVAS_FUNCTIONS.len() + CANVAS_CALLERS.len();
+    assert_eq!(problems.len(), 2 * each, "{problems:#?}");
+
+    let mut elsewhere = Scan::default();
+    let body = |i: usize| mir_body("hoh-client", &format!("tui::other::f{i}"), &[]);
+    for profile in ["dev", "release"] {
+        let bodies = (0..CLIENT_BODIES_FLOOR).map(body).collect();
+        elsewhere.mir_bodies.insert(profile.into(), bodies);
+    }
+    assert_eq!(draw_hits(&elsewhere), Vec::<String>::new());
+    let problems = draw_coverage(&elsewhere, &["dev", "release"], CLIENT_BODIES_FLOOR);
+    assert_eq!(problems.len(), 2 * (each - 1), "{problems:#?}");
+    assert!(!stale_listings(&elsewhere).is_empty());
+}
+
+/// An entry point of the canvas that draws where it is told, without cutting to the frame, is named.
+#[test]
+fn t07s4b2b_a_canvas_function_that_does_not_cut_to_the_frame_is_named() {
+    let inside = "pub fn clear(frame: &mut Frame, area: Rect) {
+            frame.buffer_mut()[(area.x, area.y)].reset();
+        }";
+    let scan = draw_plant("", inside, "", "").unwrap();
+    let problems = draw_coverage(&scan, &["dev"], 1);
+    let uncut = |name: &str| {
+        format!(
+            "dev: tui::canvas::{name} takes the frame's cells and does not cut its rectangle to the frame's"
+        )
+    };
+    assert!(problems.contains(&uncut("clear")), "{problems:#?}");
+    assert!(!problems.contains(&uncut("put")), "{problems:#?}");
+}
+
 /// CR-048 decision 2, proof 1.
 #[test]
 fn t07s4b2b_every_draw_path_goes_through_the_canvas() {
     let (ws, scan) = product().as_ref().unwrap();
+    let mut problems = draw_coverage(scan, &["dev", "release"], CLIENT_BODIES_FLOOR);
+    problems.extend(
+        stale_listings(scan)
+            .into_iter()
+            .map(|s| format!("stale: {s}")),
+    );
     for (name, _) in MEASURING_DEPENDENCIES {
-        assert!(ws.measuring.contains(*name), "stale: {name}");
+        if !ws.measuring.contains(*name) {
+            problems.push(format!("stale: {name} in MEASURING_DEPENDENCIES"));
+        }
     }
+    for (profile, bodies) in &scan.mir_bodies {
+        let n = bodies.iter().filter(|b| b.package == "hoh-client").count();
+        println!("{profile}: {n} bodies of hoh-client");
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
     let hits = draw_hits(scan);
     assert!(
         hits.is_empty(),
