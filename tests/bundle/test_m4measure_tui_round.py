@@ -461,5 +461,458 @@ class T10S2CAgents(unittest.TestCase):
                     self.assertEqual(json.loads((Path(d) / 'out.jsonl').read_text())['role'], 't10reader')
 
 
+LIMITS = dict(debug_integration=500, release_build=100, fixture_verify=20, backfill=100, measure=2000)
+JUDGED = ('input', 'rss', 'markers', 'anchors', 'cache')
+DEFERRED = ('event', 'windows', 'start_identity')
+
+
+class T10S2CRound(unittest.TestCase):
+    """The round's place in measure.run, what it refuses to start on, its cleanup and its one record. measure.run is the real
+    one; the paths before the round are stand-ins that leave their real records."""
+
+    def setUp(self):
+        import collect, measure, tui_round
+        self.collect, self.measure, self.round = collect, measure, tui_round
+        self.root = Path(tempfile.mkdtemp(prefix='m4t10c2-'))
+        self.addCleanup(subprocess.run, ['rm', '-rf', '--', str(self.root)], check=True, timeout=60)
+        self.said, self.order, self.count = [], [], 0
+        environment = self.root / 'environment.json'
+        environment.write_text(json.dumps(dict(m4_reference=dict(phase_limits=LIMITS))))
+        clean = mock.patch.dict(os.environ, HOH_M4_ENVIRONMENT=str(environment), HOH_M4_FEASIBILITY='0')
+        clean.start()
+        self.addCleanup(clean.stop)
+        os.environ.pop('HOH_M4_EXEC_ID', None)      # restored with the rest
+
+    def bound(self, ev, path, data):
+        self.collect.bound_json(ev, ev / 'm4' / path, data)
+
+    def evidence(self):
+        """An execution whose four phases before `measure` passed: their records, the two clones, the builds."""
+        self.count += 1
+        ev = self.root / f'ev{self.count}'
+        ev.mkdir()
+        for phase in ('debug_integration', 'release_build', 'fixture_verify', 'backfill'):
+            self.bound(ev, f'phases/{phase}.json', dict(phase=phase, status='PASS'))
+        self.bound(ev, 'builds.json', dict(builds=dict(candidate=dict(binaries=dict(
+            hoh=dict(path='/b/hoh'), m4_measure=dict(path='/b/m4'))), helper=dict(binary='/b/helper'))))
+        files = {}
+        for name, value in (('record', dict(record=dict(status='PASS', clones=[
+                dict(name=n, root=f'/clones/{n}') for n in ('backfill-kill', 'backfill-normal')]))),
+                ('manifest', dict(readback=dict(iterations=[[FIXTURE_RUN, 1]])))):
+            path = ev / f'm4/fixture/{name}-of-fixture.json'
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(json.dumps(value))
+            files[name] = dict(path=f'm4/fixture/{name}-of-fixture.json', sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        self.bound(ev, 'fixture.json', dict(fixture=files))
+        for name in ('backfill-kill', 'backfill-normal'):
+            self.bound(ev, f'backfill/{name}.json', dict(backfill=dict(clone=name, status='PASS', reason=None,
+                                                                      resources_ended=True)))
+        return ev
+
+    def measured(self, ev, session=None, *, unended=(), path=None, t05='PASS', broken=False,
+                 deferred='S3-A'):
+        """measure.run with the round's session replaced by `session(round, ledger)`: (its exit, the round's record)."""
+        test = self
+
+        class Chain:
+            def __init__(self, _priv, name, *_a, **_kw):
+                self.name = name
+
+            def run_load(self):
+                test.order.append(self.name)
+                return dict(path or dict(status='PASS'))
+
+            def stop_host(self):
+                return dict(ok=self.name not in unended)
+
+            def host_ended(self):
+                return self.name not in unended
+
+        def t05_run(_ev, _priv, _hoh, _exe, _helper, ledger, _say):
+            test.order.append('t05')
+            ledger.register('host', 'T05', stop=lambda: dict(ok=True), ended=lambda: 't05' not in unended)
+            return dict(gate=False, mode='component', status=t05, reason=None if t05 == 'PASS' else 'DRIVER_EXIT')
+
+        def tui_session(this, chain, ledger):
+            test.order.append('tui-block')
+            test.chain, test.given_end = chain, chain.end.end
+            if session is not None:
+                session(this, ledger)
+        priv = mock.Mock(records={}, root=self.root / 'priv', exec_id='x' * 16)
+        if broken:
+            priv.start.side_effect = private.SetupError('ENVELOPE_SETUP', 'no manager')
+        m = self.measure
+        with mock.patch.object(m.private, 'Private', return_value=priv), mock.patch.object(m.disk, 'on_disk'), \
+                mock.patch.object(m, 'real_state', return_value=dict(units={}, hosts=[])), \
+                mock.patch.object(m.setup, 'Chain', Chain), mock.patch.object(m.t05_round, 'run', t05_run), \
+                mock.patch.object(self.round, '_session', tui_session):
+            code = m.run(ev, self.said.append, False)
+        return code, self.record(ev, deferred)
+
+    def sub(self, ev):
+        """The round's subcase, its files' digests checked (the stand-in T05 record is no whole one)."""
+        return self.collect._read_subcase(ev, ev / 'm4/tui-block/record.json')
+
+    def record(self, ev, deferred='S3-A'):
+        import tui_judge
+        record = self.sub(ev)['record']
+        self.assertEqual(tui_judge.record_problems(record), [])
+        self.assertEqual((record['gate'], record['mode']), (False, 'component'))
+        for clause in DEFERRED:
+            self.assertEqual(record['clauses'][clause], dict(status='NOT_RUN', reason=deferred))
+        self.assertEqual(record['detach'], dict(status='NOT_RUN', reason='S3-A'))
+        return record
+
+    def reasons(self, record):
+        got = {(record['clauses'][c]['status'], record['clauses'][c].get('reason')) for c in JUDGED}
+        self.assertEqual(len(got), 1, record['clauses'])
+        return got.pop()
+
+    def test_s2c_tui_round_runs_after_the_t05_round_on_the_normal_clone_only(self):
+        ev = self.evidence()
+
+        def passed(this, _ledger):
+            this.clauses.update({c: dict(status='PASS') for c in JUDGED})
+            _ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True)
+        code, record = self.measured(ev, passed)
+        self.assertEqual(self.order, ['service', 'scope', 't05', 'tui-block'])
+        self.assertEqual(self.chain.project, Path('/clones/backfill-normal/project'))
+        self.assertEqual(self.chain.fixture_run, FIXTURE_RUN)
+        self.assertEqual((code, self.reasons(record), record['failures']), (0, ('PASS', None), []))
+        self.assertEqual(set(record['seconds']), {'other', 'cleanup'})
+        # A judged FAIL is recorded; the phase's exit does not know it before S4.
+        code, record = self.measured(self.evidence(), lambda this, ledger: (
+            passed(this, ledger), this.clauses.update(rss=dict(status='FAIL', reason='RSS_LIMIT'))))
+        self.assertEqual((code, record['clauses']['rss']['reason']), (0, 'RSS_LIMIT'))
+
+    def refused(self, ev, reason, **kw):
+        before = len(self.order)
+        code, record = self.measured(ev, **kw)
+        self.assertNotIn('tui-block', self.order[before:], 'the round started')
+        self.assertEqual(self.reasons(record), ('NOT_RUN', reason), record)
+        self.assertTrue(record['failures'][0].startswith(reason + ': '), record['failures'])
+        self.assertEqual(record['identities'], dict.fromkeys(('timer', 'renderer', 'host', 'agent')))
+        self.assertEqual(self.sub(ev)['files'], [])
+        return code
+
+    def test_s2c_round_never_starts_when_an_earlier_resource_is_not_proven_stopped(self):
+        for name in ('service', 'scope', 't05'):
+            with self.subTest(unended=name):
+                self.assertEqual(self.refused(self.evidence(), 'EARLIER_FAILED', unended=(name,)), 1)
+        # Each earlier record is read, not only this process's list of failures: one that says PASS and does not prove
+        # every end refuses too.
+        for name, path in (('service', 'setup/service.json'), ('scope', 'setup/scope.json'), ('t05', 't05/record.json')):
+            for why, rows in (('an unknown end', [dict(kind='host', ended=None)]), ('a false end', [
+                    dict(kind='unit', ended=True), dict(kind='host', ended=False)]), ('no resource', [])):
+                with self.subTest(record=name, why=why):
+                    ev = self.evidence()
+                    for each in ('setup/service.json', 'setup/scope.json'):
+                        self.bound(ev, each, dict(status='PASS', resources=[dict(ended=True)]))
+                    self.bound(ev, 't05/record.json', dict(record=dict(status='PASS', resources=[dict(ended=True)])))
+                    self.assertIsNone(self.round._earlier(ev, []), 'whole evidence was refused')
+                    self.bound(ev, path, dict(record=dict(status='PASS', resources=rows)) if name == 't05'
+                               else dict(status='PASS', resources=rows))
+                    self.assertEqual(self.round._earlier(ev, []), ('EARLIER_NOT_ENDED', name))
+
+    def test_s2c_round_never_starts_when_an_earlier_round_or_phase_did_not_pass(self):
+        self.assertEqual(self.refused(self.evidence(), 'EARLIER_FAILED', t05='FAIL'), 1)
+        self.assertEqual(self.refused(self.evidence(), 'EARLIER_FAILED', path=dict(status='FAIL', reason='X')), 1)
+        for phase in ('debug_integration', 'release_build', 'fixture_verify', 'backfill'):
+            for status, reason in (('FAIL', 'EARLIER_FAILED'), ('SKIPPED', 'EARLIER_FAILED'), (None, 'EARLIER_NOT_EXECUTED')):
+                with self.subTest(phase=phase, status=status):
+                    ev = self.evidence()
+                    if status is None:
+                        (ev / f'm4/phases/{phase}.json').unlink()
+                    else:
+                        self.bound(ev, f'phases/{phase}.json', dict(phase=phase, status=status))
+                    # The phase that failed has said so: the SSE and T05 rows of this one keep their exit.
+                    self.assertEqual(self.refused(ev, reason), 0)
+        ev = self.evidence()
+        code, record = self.measured(ev, broken=True)
+        self.assertEqual((code, self.reasons(record)), (1, ('NOT_RUN', 'NOT_REACHED')))
+
+    def test_s2c_round_refuses_a_clone_whose_backfill_did_not_pass(self):
+        good = dict(clone='backfill-normal', status='PASS', reason=None, resources_ended=True)
+        for why, given, reason in (
+                ('missing', None, 'EARLIER_NOT_EXECUTED'), ('failed', dict(good, status='FAIL'), 'EARLIER_FAILED'),
+                ('not ended', dict(good, resources_ended=False), 'EARLIER_NOT_ENDED'),
+                ('unknown end', dict(good, resources_ended=None), 'EARLIER_NOT_ENDED'),
+                ('no word of the end', {k: v for k, v in good.items() if k != 'resources_ended'}, 'EARLIER_NOT_ENDED'),
+                ('another execution', 'other', 'EARLIER_NOT_EXECUTED'), ('no record', [], 'EARLIER_NOT_EXECUTED')):
+            with self.subTest(why):
+                ev = self.evidence()
+                path = ev / 'm4/backfill/backfill-normal.json'
+                if given is None:
+                    path.unlink()
+                elif given == 'other':
+                    old = json.loads(path.read_text())
+                    old['run']['exec_id'] = 'another'
+                    path.write_text(json.dumps(old))
+                else:
+                    self.bound(ev, 'backfill/backfill-normal.json', dict(backfill=given))
+                self.assertEqual(self.refused(ev, reason), 0)
+
+    def test_s2c_round_without_its_clone_or_its_time_starts_nothing_and_fails_the_phase(self):
+        ev = self.evidence()
+        fixture = json.loads((ev / 'm4/fixture.json').read_text())
+        record = ev / 'm4/fixture/record-of-fixture.json'
+        record.write_text(json.dumps(dict(record=dict(clones=[dict(name='backfill-kill', root='/clones/backfill-kill')]))))
+        fixture['fixture']['record']['sha256'] = hashlib.sha256(record.read_bytes()).hexdigest()
+        self.bound(ev, 'fixture.json', dict(fixture=fixture['fixture']))
+        self.assertEqual(self.refused(ev, 'ROUND_INPUT'), 1)
+        # The phase's end less its own reserve and the round's cleanup leaves less than the round needs at least.
+        need = self.round.LEAST_S + self.round.PHASE_RESERVE_S + self.round.CLEANUP_S + self.round.STARTUP_S
+        for measure, starts in ((need - 1, False), (need + 30, True)):
+            with self.subTest(measure=measure):
+                Path(os.environ['HOH_M4_ENVIRONMENT']).write_text(json.dumps(dict(m4_reference=dict(
+                    phase_limits=dict(LIMITS, measure=measure)))))
+                if starts:
+                    before = time.monotonic()
+                    self.measured(self.evidence())
+                    self.assertEqual(self.order[-1], 'tui-block')
+                    self.assertLessEqual(self.given_end - before, measure - 20 - 90)
+                else:
+                    self.assertEqual(self.refused(self.evidence(), 'ROUND_BUDGET'), 1)
+
+    def test_s2c_a_feasibility_run_ends_with_its_work_time(self):
+        with mock.patch.dict(os.environ, HOH_M4_FEASIBILITY='1', HOH_M4_WORK_MONO=str(time.monotonic() + 100)):
+            self.assertEqual(self.refused(self.evidence(), 'ROUND_BUDGET'), 1)
+
+    def test_s2c_record_is_written_when_the_session_fails(self):
+        def seen(this, ledger):
+            ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True)
+            this.identities['host'] = dict(pid=7, start_time=9)
+            this.mark('host')
+
+        def step(this, ledger):
+            seen(this, ledger)
+            error = setup.StepFailed('block', 'a detail that is not public')
+            error.public_detail = 'the block is not whole'
+            raise error
+
+        def facility(this, ledger):
+            seen(this, ledger)
+            raise private.SetupError('DRIVER_IDENTITY_UNREAD', dict(driver='x'))
+
+        def bug(this, ledger):
+            seen(this, ledger)
+            raise RuntimeError('what it says goes to the log')
+
+        def late(this, ledger):
+            seen(this, ledger)
+            this.clauses['input'] = dict(status='FAIL', reason='P95')
+            raise OSError('gone')
+        for session, reason, failure in (
+                (step, 'TUI_STEP_FAILED', 'TUI_STEP_FAILED: block: the block is not whole'),
+                (facility, 'DRIVER_IDENTITY_UNREAD', 'DRIVER_IDENTITY_UNREAD: setup'),
+                (bug, 'TUI_ROUND_ERROR', 'TUI_ROUND_ERROR: RuntimeError'),
+                (late, 'TUI_ROUND_ERROR', 'TUI_ROUND_ERROR: OSError')):
+            with self.subTest(session=session.__name__):
+                ev = self.evidence()
+                code, record = self.measured(ev, session)
+                self.assertEqual(code, 1)
+                self.assertEqual(record['failures'], [failure])
+                # What was seen before the failure stays; the rest is not run, for its reason.
+                self.assertEqual(record['identities']['host'], dict(pid=7, start_time=9))
+                self.assertEqual(set(record['seconds']), {'host', 'other', 'cleanup'})
+                self.assertEqual(record['clauses']['rss'], dict(status='NOT_RUN', reason=reason))
+                self.assertEqual(record['clauses']['input'], dict(status='FAIL', reason='P95') if session is late
+                                 else dict(status='NOT_RUN', reason=reason))
+                self.assertEqual([f['path'] for f in self.sub(ev)['files']],
+                                 ['m4/tui-block/session.json'])
+                [row] = json.loads((ev / 'm4/tui-block/session.json').read_text())['resources']
+                self.assertEqual((row['kind'], row['ended']), ('host', True))
+
+    def test_s2c_the_session_goes_step_by_step_and_an_unbound_run_passes_no_clause(self):
+        import tui_path, tui_setup
+        ev = self.evidence()
+        host = FakeHost(self)
+        host.history()
+        priv = FakePrivate(self, host)
+        asked = {}
+
+        def plan(**kw):
+            asked.update(kw, first=kw['served'](PART - 2, 4))
+            return {}
+
+        def drive(chain, d, _plan, _ledger, seen, _files):
+            d.mkdir()
+            asked['host'] = chain.host
+            seen.update(driver_exit=0, bursts=[], idle=None)
+        this = self.round.Round(ev, self.said.append)
+        this.project, this.fixture_run, this.end = clone(self), FIXTURE_RUN, Deadline.after(60)
+        with mock.patch.object(setup, 'envelope', return_value=dict(problems=[])), \
+                mock.patch.object(tui_setup.CloneChain, 'command', lambda _self, argv, **_k: said_by_tool20(argv)), \
+                mock.patch.object(tui_path, 'block_expectations', plan), mock.patch.object(self.round, 'drive', drive):
+            with owned.Owned('test-tui-block') as ledger:
+                self.round.run(this, priv, '/b/hoh', '/b/m4', '/b/helper', ledger)
+            this.publish()
+        record = self.record(ev)
+        self.assertEqual((asked['block_id'], asked['run'], asked['reader_role'], asked['inputs'], asked['first']),
+                         (BLOCK, RUN, 't10reader', 1000, b'AABB'))
+        # /proc's start time is text, the judges' a number.
+        self.assertEqual(record['identities']['host'], dict(pid=asked['host']['pid'],
+                                                            start_time=int(asked['host']['start_time'])))
+        self.assertEqual(list(record['seconds']), ['prepare', 'producer', 'host', 'team', 'run', 'block', 'plan', 'driver',
+                                                   'bind', 'judge', 'other', 'cleanup'])
+        # No measured binary is there to replay the run: bound as invalid, and no clause passes on it.
+        self.assertEqual(record['failures'], ['RUN_NOT_BOUND'])
+        self.assertTrue(this.blocked)
+        self.assertEqual({c: record['clauses'][c]['status'] for c in JUDGED}, dict(dict.fromkeys(JUDGED, 'FAIL'), rss='NOT_RUN'))
+        text = (ev / 'm4/tui-block/session.json').read_text()
+        self.assertNotIn('t' * 8, text, "the host's token is in the record")
+        said = json.loads(text)
+        self.assertEqual([(r['kind'], r['ended']) for r in said['resources']], [('host', True), ('run', True)])
+        self.assertEqual(said['chain']['block']['block_id'], BLOCK)
+
+    def test_s2c_an_interrupt_cleans_up_writes_the_record_and_goes_on(self):
+        class Stopped(BaseException):
+            pass
+        stopped = []
+
+        def session(this, ledger):
+            ledger.register('host', 'h', stop=lambda: stopped.append(self.chain.end.remaining()), ended=lambda: True)
+            raise Stopped
+        ev = self.evidence()
+        with self.assertRaises(Stopped):
+            self.measured(ev, session)
+        # The phase runner gives its leader five seconds.
+        self.assertEqual(len(stopped), 1)
+        self.assertLess(stopped[0], 5)
+        record = self.record(ev)
+        self.assertEqual((self.reasons(record), record['failures']), (('NOT_RUN', 'INTERRUPTED'), ['INTERRUPTED']))
+        self.assertTrue((ev / 'm4/private.json').exists())
+
+    def test_s2c_no_clause_passes_when_a_resource_of_the_round_is_not_read_back_ended(self):
+        for why, ended in (('alive', lambda: False), ('unknown', lambda: None), ('unreadable', lambda: 1 / 0)):
+            with self.subTest(why):
+                def session(this, ledger):
+                    this.clauses.update({c: dict(status='PASS') for c in JUDGED})
+                    this.clauses['rss'] = dict(status='FAIL', reason='RSS_LIMIT')
+                    ledger.register('host', 'the host', stop=lambda: dict(ok=True), ended=ended)
+                ev = self.evidence()
+                code, record = self.measured(ev, session)
+                self.assertEqual(code, 1)
+                self.assertEqual(record['clauses']['input'], dict(status='FAIL', reason='RESOURCES_NOT_ENDED'))
+                self.assertEqual(record['clauses']['rss'], dict(status='FAIL', reason='RSS_LIMIT'))
+                self.assertIn('the host', record['failures'][0])
+        # A round that registered nothing proved nothing.
+        code, record = self.measured(self.evidence(), lambda this, _l: this.clauses.update(
+            {c: dict(status='PASS') for c in JUDGED}))
+        self.assertEqual((code, self.reasons(record)), (1, ('FAIL', 'RESOURCES_NOT_ENDED')))
+
+    def test_s2c_the_record_is_one_and_an_invalid_one_says_so(self):
+        def session(this, ledger):
+            ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True)
+            this.identities['host'] = dict(pid='7')
+        code, record = self.measured(self.evidence(), session, deferred='RECORD_INVALID')
+        self.assertEqual((code, self.collect and record['clauses']['input']['reason']), (1, 'RECORD_INVALID'))
+        self.assertIn('identities', ' '.join(record['failures']))
+        # A record that cannot be written is said in the phase's log and fails the phase; no other file takes its place.
+        ev = self.evidence()
+        self.bound(ev, 'tui-block/record.json', dict(subcase='tui-block', record=dict(gate=False, mode='component'),
+                                                     files=[]))
+        before = (ev / 'm4/tui-block/record.json').read_bytes()
+        this = self.round.Round(ev, self.said.append)
+        this.publish()
+        self.assertTrue(this.blocked)
+        self.assertIn('RECORD_NOT_WRITTEN', self.said[-1])
+        self.assertEqual((ev / 'm4/tui-block/record.json').read_bytes(), before)
+
+    def test_s2c_record_leaves_both_rows_not_delivered(self):
+        import derive
+        for test in ('TEST-015-05', 'TEST-064-02'):
+            self.assertIsNone(derive.REQUIRED[test]['release'], test)
+        self.assertNotIn('tui-block', (PKG / 'derive.py').read_text())
+
+    def test_s2c_only_measure_run_starts_the_round_and_a_published_record_starts_nothing(self):
+        callers = {}
+        for source in sorted(PKG.glob('*.py')):
+            for node in ast.walk(ast.parse(source.read_text())):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                        and isinstance(node.func.value, ast.Name) and node.func.value.id == 'tui_round':
+                    callers.setdefault(source.name, []).append(node.func.attr)
+        self.assertEqual(callers, {'measure.py': ['Round', 'run']})
+        # The real publications of a phase, refused, failed or passed, and of one never executed: no session begins.
+        import phases
+        with mock.patch.object(self.round, 'run', side_effect=AssertionError('a round began')) as began, \
+                mock.patch.object(self.round, '_session', side_effect=AssertionError('a session began')) as session:
+            for status in ('PASS', 'FAIL', 'SKIPPED'):
+                ev = self.evidence()
+                phases._publish_phase(ev / 'm4/phases', dict(phase='measure', status=status), self.said.append)
+            with mock.patch.dict(os.environ, HOH_EVIDENCE_DIR=str(self.evidence())):
+                phases.not_executed('measure', 'PHASE_NOT_EXECUTED')
+            this = self.round.Round(self.evidence(), self.said.append)
+            this.publish()
+        self.assertEqual((began.call_count, session.call_count), (0, 0))
+
+
+class T10S2CBarriers(unittest.TestCase):
+    """The driver's question for a burst, answered from the event stream."""
+
+    def setUp(self):
+        import tui_round
+        self.round = tui_round
+        self.d = Path(tempfile.mkdtemp(prefix='m4t10c2-'))
+        self.addCleanup(subprocess.run, ['rm', '-rf', '--', str(self.d)], check=True, timeout=60)
+        self.done = self.d / 'driver.exit'
+        (self.d / 'burst-80x24.json').write_text('{"size": "80x24", "events": 120, "rate": 40}')
+
+    def burst(self, counts, end=60):
+        """`burst` over a chain whose stream shows these counts, one a look (the last one from then on): what it asked, what
+        it wrote with the count seen by then, its row."""
+        shown = iter(counts)
+        now, asked, wrote = [5], [], []
+        chain = types.SimpleNamespace(end=Deadline.after(end), loaded=lambda: 5)
+
+        def loaded():
+            now[0] = next(shown, now[0] - 5) + 5        # five events of the appender came before the load
+            return now[0]
+        original = self.round.proc.write_json
+
+        def write_json(path, value):
+            wrote.append((Path(path).name, value, now[0] - 5))
+            original(path, value)
+        seen = dict(bursts=[])
+
+        def ask(n, load):
+            asked.append((n, load))
+            chain.loaded = loaded
+        chain.ask_burst = ask
+        with mock.patch.object(self.round.proc, 'write_json', write_json):
+            self.round.burst(chain, self.d, '80x24', 1, self.done, seen)
+        self.assertEqual(asked, [(1, dict(size='80x24', events=120, rate=40))])
+        return wrote, seen['bursts'][0]
+
+    def test_s2c_a_burst_is_signalled_from_its_third_event_on_and_after_its_last(self):
+        wrote, row = self.burst([0, 1, 2, 2, 3, 60, 119, 119, 120])
+        # The first two may come before a pause of the agent's start (S2C1-R4); no signal carries a time (S2C1-R-101).
+        self.assertEqual(wrote, [('burst-80x24.on', dict(size='80x24'), 3), ('burst-80x24.off', dict(size='80x24'), 120)])
+        self.assertEqual((row['size'], row['events']), ('80x24', 120))
+        self.assertLess(row['first_mono_ns'], row['last_mono_ns'])
+
+    def test_s2c_a_burst_that_is_whole_at_the_first_look_ends(self):
+        wrote, _ = self.burst([120])
+        self.assertEqual([w[0] for w in wrote], ['burst-80x24.on', 'burst-80x24.off'])
+
+    def test_s2c_a_burst_that_does_not_come_whole_says_so_unless_the_driver_ended(self):
+        with self.assertRaises(setup.StepFailed) as refused:
+            self.burst([0], end=0)
+        self.assertEqual(refused.exception.step, 'burst')
+        with self.assertRaises(setup.StepFailed):
+            self.burst([0, 3, 119], end=0.1)
+        self.assertFalse((self.d / 'burst-80x24.off').exists())
+        self.done.write_text('1')                    # the driver ended first: its own exit says why
+        wrote, row = self.burst([0, 1])
+        self.assertEqual((wrote, row['last_mono_ns']), ([], None))
+
+    def test_s2c_a_burst_the_plan_does_not_have_is_refused(self):
+        for load in (dict(size='180x40', events=120, rate=40), dict(size='80x24', events=True, rate=40),
+                     dict(size='80x24', events=120, rate=80), dict(size='80x24', events=2, rate=40)):
+            with self.subTest(load=load), self.assertRaises(setup.StepFailed):
+                (self.d / 'burst-80x24.json').write_text(json.dumps(load))
+                self.burst([120])
+
+
 if __name__ == '__main__':
     unittest.main()
