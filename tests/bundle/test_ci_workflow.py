@@ -12,8 +12,11 @@ and verifies:
   3. Every shard's essential steps (`cargo test`, `static`, `cargo deny`, fault
      matrix, and `ui_glyph_inventory`) have no `if:`, no `continue-on-error`, no
      error suppression, and actually execute tests (not `--no-run`/`--list`/`--skip`).
-  4. `product-app`'s `--exclude` set equals the union of the other shards' `-p`
-     sets, and every workspace package and test target runs exactly once.
+  4. `product-app` and `product-app-listed` share one `--exclude` set equal to
+     the union of the other shards' `-p` sets. The listed shard runs one written
+     target list; the complement shard runs every other target of that command
+     (lib, bin, integration, `test = true` example, and doctests). Every
+     workspace test target runs exactly once.
   5. Timeouts are bounded and consistent, and the workflow comment documents
      GitHub's dependent-job rerun guarantee with the official docs URL.
   6. A step that installs packages with apt has a short step timeout of its own
@@ -30,6 +33,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tomllib
 import unittest
 from collections import Counter
@@ -43,8 +47,24 @@ WORKFLOW = ROOT / '.github/workflows/bundle-ci.yml'
 WORKFLOW_SHA256 = '97dc052340df2705c4f84fbe055dea71ff685a4626e87506f800d21c728dace4'
 OLD_VERIFIER = ROOT / 'scripts/dev/verify_ci_jobs.py'
 RERUN_DOCS_URL = 'https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs'
-EXPECTED_SHARDS = frozenset({'product-static', 'product-app', 'product-client', 'product-core-agents'})
+EXPECTED_SHARDS = frozenset({
+    'product-static', 'product-app', 'product-app-listed', 'product-client', 'product-core-agents',
+})
 SELFTEST_EXACT = 'persistence::selftest::tests::a_file_system_that_fills_before_the_probes_commit_is_db_full'
+# CI-APP-SHARD: the cargo line stays a top-level `cargo test`. Selectors come from one of these two
+# files, written by scripts/dev/ci_app_shard.py. No other command substitution is accepted.
+_CI_APP_LISTED_ARGS = '$(< "$RUNNER_TEMP/ci-app-listed-args")'
+_CI_APP_REST_ARGS = '$(< "$RUNNER_TEMP/ci-app-rest-args")'
+_CI_APP_SHARD_SCRIPT = 'scripts/dev/ci_app_shard.py'
+_SHARD_ARG_CACHE: dict[tuple[str, tuple[str, ...], str], str] = {}
+_APP_SHARD_PREREQS = (
+    ('strace install (TEST-006-02)', 'apt-get install -y -q strace'),
+    ('tmux install (tui_pty tmux mouse-on probe, M4-T07 S3a)', 'apt-get install -y -q strace tmux'),
+    ('user systemd manager (linger)', 'loginctl enable-linger'),
+    ('M4 measurement facility (TEST-064-04)', 'bash scripts/dev/test-infra.sh --m4-only'),
+    ('unpacked test sshd (AC-015-02)', 'scripts/dev/extract-test-sshd.sh'),
+    ('UTF-8 locale for the TUI smoke', 'LC_ALL=C.UTF-8'),
+)
 
 
 class YamlParseError(ValueError):
@@ -776,6 +796,8 @@ def discover_workspace_targets(root: Path = ROOT) -> dict[str, set[str]]:
       - 'doc'       (doc tests on the library crate, when doctest != false)
       - 'bin:<n>'   (binary crate unit tests)
       - 'test:<n>'  (integration test binary under tests/)
+      - 'example:<n>' (example whose Cargo `test` flag is true; auto-examples
+        default to test=false and are compiled, not executed, by `cargo test`)
     """
     ws_toml = tomllib.loads((root / 'Cargo.toml').read_text(encoding='utf-8'))
     members = ws_toml['workspace']['members']
@@ -820,6 +842,13 @@ def discover_workspace_targets(root: Path = ROOT) -> dict[str, set[str]]:
                     tests.add(p.name)
         for t in tests:
             targets.add(f'test:{t}')
+
+        # Cargo's default for an example is test=false: `cargo test` compiles it and does not run it.
+        # Only an explicit `test = true` (today: hoh-app's m4_measure, hoh-terminal-width's terminal-width)
+        # is part of the executed set. Do not scan examples/ — an auto example is not executed.
+        for ex in cfg.get('example', []):
+            if ex.get('test', False) is True:
+                targets.add(f'example:{ex["name"]}')
 
         result[pkg] = targets
     return result
@@ -873,11 +902,112 @@ def _check_no_shell_suppression(script: str, label: str, *, allow_conditionals: 
                     raise ContractViolation(f'{label}: conditional/early-exit wrapper forbidden in essential step: {line!r}')
 
 
-def _parse_cargo_test_line(line: str, label: str) -> dict[str, Any]:
+def _non_doc_target_selectors(parsed: dict[str, Any]) -> bool:
+    return any((
+        parsed['lib'], parsed['bins'], parsed['tests'], parsed['examples'], parsed['all_targets'],
+        parsed['bin_names'], parsed['test_names'], parsed['example_names'],
+    ))
+
+
+def _ci_app_shard_stdout(mode: str, excludes: tuple[str, ...], root: Path, label: str) -> str:
+    """One selector line from scripts/dev/ci_app_shard.py. Cached per process; plants call the script themselves."""
+    key = (mode, excludes, str(root.resolve()))
+    cached = _SHARD_ARG_CACHE.get(key)
+    if cached is not None:
+        return cached
+    script = root / _CI_APP_SHARD_SCRIPT
+    if not script.is_file():
+        raise ContractViolation(f'{label}: scripts/dev/ci_app_shard.py is missing')
+    cmd = [sys.executable, str(script), mode]
+    for name in excludes:
+        cmd.extend(['--exclude', name])
+    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=180)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or '').strip().splitlines()
+        tail = detail[-1] if detail else ''
+        raise ContractViolation(f'{label}: ci_app_shard.py {mode} exited {proc.returncode}: {tail}')
+    text = proc.stdout.strip('\n')
+    if not text or '\n' in text or text != text.strip():
+        raise ContractViolation(f'{label}: ci_app_shard.py {mode} must print one selector line')
+    if re.search(r'[|;&`$<>]', text):
+        raise ContractViolation(f'{label}: ci_app_shard.py {mode} printed a shell metacharacter')
+    _SHARD_ARG_CACHE[key] = text
+    return text
+
+
+def _expand_ci_app_shard_args(line: str, label: str, root: Path) -> str:
+    """Replace only the two pinned `$(< "$RUNNER_TEMP/...")` suffixes with the script's selector line."""
+    mode: str | None = None
+    suffix = ''
+    if line.endswith(_CI_APP_LISTED_ARGS):
+        mode, suffix = 'listed', _CI_APP_LISTED_ARGS
+    elif line.endswith(_CI_APP_REST_ARGS):
+        mode, suffix = 'rest', _CI_APP_REST_ARGS
+    elif '$(' in line:
+        raise ContractViolation(
+            f'{label}: cargo test may only substitute {_CI_APP_LISTED_ARGS!r} or {_CI_APP_REST_ARGS!r}'
+        )
+    if mode is None:
+        return line
+    prefix = line[: -len(suffix)].rstrip()
+    if '$(' in prefix:
+        raise ContractViolation(f'{label}: cargo test command substitution is not the pinned shard arg file')
+    parsed = _parse_cargo_test_line(prefix, label, root)
+    if not parsed['workspace']:
+        raise ContractViolation(f'{label}: shard arg file is only valid on `cargo test --workspace`')
+    args = _ci_app_shard_stdout(mode, tuple(parsed['excludes']), root, label)
+    return prefix + ' ' + args
+
+
+def _excludes_on_shard_script_line(line: str, label: str) -> list[str]:
+    head, sep, _tail = line.partition('>')
+    if not sep:
+        raise ContractViolation(f'{label}: shard script line must redirect to the arg file')
+    tokens = shlex.split(head.strip())
+    excludes: list[str] = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i] == '--exclude':
+            if i + 1 >= len(tokens):
+                raise ContractViolation(f'{label}: missing value after --exclude on the shard script line')
+            excludes.append(tokens[i + 1])
+            i += 2
+            continue
+        i += 1
+    return excludes
+
+
+def _require_shard_arg_guard(lines: list[str], mode: str, label: str) -> list[str]:
+    """The step must write the arg file, refuse an empty file, then run cargo. Otherwise an empty
+    substitution becomes `cargo test --workspace` and repeats the other shard."""
+    fname = 'ci-app-listed-args' if mode == 'listed' else 'ci-app-rest-args'
+    suffix = _CI_APP_LISTED_ARGS if mode == 'listed' else _CI_APP_REST_ARGS
+    script_mark = f'python3 {_CI_APP_SHARD_SCRIPT} {mode} '
+    redirect = f'> "$RUNNER_TEMP/{fname}"'
+    guard = f'test -s "$RUNNER_TEMP/{fname}"'
+    py = [
+        i for i, line in enumerate(lines)
+        if line.startswith(script_mark) and line.rstrip().endswith(redirect)
+    ]
+    guards = [i for i, line in enumerate(lines) if line == guard]
+    cargos = [
+        i for i, line in enumerate(lines)
+        if line.startswith('cargo test ') and line.endswith(suffix)
+    ]
+    if len(py) != 1 or len(guards) != 1 or len(cargos) != 1 or not (py[0] < guards[0] < cargos[0]):
+        raise ContractViolation(
+            f'{label}: `test -s "$RUNNER_TEMP/{fname}"` must sit between '
+            f'`ci_app_shard.py {mode}` and `cargo test`'
+        )
+    return _excludes_on_shard_script_line(lines[py[0]], label)
+
+
+def _parse_cargo_test_line(line: str, label: str, root: Path = ROOT) -> dict[str, Any]:
     """Parse a top-level `cargo test ...` command into structured options."""
     # Reject shell control structures or pipelines around cargo test.
     if re.search(r'[|;&`]', line):
         raise ContractViolation(f'{label}: unexpected shell operator in cargo test command: {line!r}')
+    line = _expand_ci_app_shard_args(line, label, root)
     tokens = shlex.split(line)
     if len(tokens) < 2 or tokens[0] != 'cargo' or tokens[1] != 'test':
         raise ContractViolation(f'{label}: expected top-level `cargo test`, got {line!r}')
@@ -903,6 +1033,8 @@ def _parse_cargo_test_line(line: str, label: str) -> dict[str, Any]:
         'all_targets': False,
         'bin_names': [],
         'test_names': [],
+        'examples': False,
+        'example_names': [],
         'no_run': False,
         'no_fail_fast': False,
         'ignored': False,
@@ -931,6 +1063,8 @@ def _parse_cargo_test_line(line: str, label: str) -> dict[str, Any]:
             info['bins'] = True
         elif arg == '--tests':
             info['tests'] = True
+        elif arg == '--examples':
+            info['examples'] = True
         elif arg == '--all-targets':
             info['all_targets'] = True
         elif arg in ('-p', '--package'):
@@ -961,6 +1095,13 @@ def _parse_cargo_test_line(line: str, label: str) -> dict[str, Any]:
             i += 1
         elif arg.startswith('--bin='):
             info['bin_names'].append(arg.split('=', 1)[1])
+        elif arg == '--example':
+            if i + 1 >= len(cargo_args):
+                raise ContractViolation(f'{label}: missing value after --example')
+            info['example_names'].append(cargo_args[i + 1])
+            i += 1
+        elif arg.startswith('--example='):
+            info['example_names'].append(arg.split('=', 1)[1])
         else:
             raise ContractViolation(f'{label}: unexpected cargo test argument {arg!r} in {line!r}')
         i += 1
@@ -1162,7 +1303,9 @@ def check_shard_steps_unconditional_and_runnable(workflow: dict[str, Any]) -> No
     found_selftest = 0
     found_client_tests = 0
     found_core_agents_tests = 0
-    found_app_tests = 0
+    found_listed = 0
+    found_rest = 0
+    found_doc = 0
 
     for shard in shards:
         job = jobs[shard]
@@ -1210,7 +1353,7 @@ def check_shard_steps_unconditional_and_runnable(workflow: dict[str, Any]) -> No
                     found_deny += 1
                 elif re.match(r'^cargo\s+test\b', line):
                     _check_no_shell_suppression(run_script, label, allow_conditionals=False)
-                    if shard in ('product-app', 'product-client') and not fetched:
+                    if shard in ('product-app', 'product-app-listed', 'product-client') and not fetched:
                         raise ContractViolation(f'{label}: a separate `cargo fetch --locked` step must precede tests')
                     parsed = _parse_cargo_test_line(line, label)
                     if parsed['no_run']:
@@ -1248,9 +1391,41 @@ def check_shard_steps_unconditional_and_runnable(workflow: dict[str, Any]) -> No
                                 f'{label}: normal cargo test must not filter test names ({parsed["harness_filters"]!r})'
                             )
                         if parsed['workspace']:
-                            if shard != 'product-app':
-                                raise ContractViolation(f'{label}: `cargo test --workspace` must live in `product-app`')
-                            found_app_tests += 1
+                            if shard not in ('product-app', 'product-app-listed'):
+                                raise ContractViolation(
+                                    f'{label}: `cargo test --workspace` must live in '
+                                    '`product-app` or `product-app-listed`'
+                                )
+                            if parsed['doc']:
+                                if shard != 'product-app' or _non_doc_target_selectors(parsed):
+                                    raise ContractViolation(
+                                        f'{label}: `--doc` runs only as its own command in `product-app`'
+                                    )
+                                found_doc += 1
+                            elif shard == 'product-app-listed':
+                                if not line.endswith(_CI_APP_LISTED_ARGS):
+                                    raise ContractViolation(
+                                        f'{label}: product-app-listed must read {_CI_APP_LISTED_ARGS}'
+                                    )
+                                py_excludes = _require_shard_arg_guard(lines, 'listed', label)
+                                if py_excludes != parsed['excludes']:
+                                    raise ContractViolation(
+                                        f'{label}: ci_app_shard.py --exclude list must equal '
+                                        'the cargo test --exclude list'
+                                    )
+                                found_listed += 1
+                            else:
+                                if not line.endswith(_CI_APP_REST_ARGS):
+                                    raise ContractViolation(
+                                        f'{label}: product-app complement must read {_CI_APP_REST_ARGS}'
+                                    )
+                                py_excludes = _require_shard_arg_guard(lines, 'rest', label)
+                                if py_excludes != parsed['excludes']:
+                                    raise ContractViolation(
+                                        f'{label}: ci_app_shard.py --exclude list must equal '
+                                        'the cargo test --exclude list'
+                                    )
+                                found_rest += 1
                         elif shard == 'product-client':
                             found_client_tests += 1
                         elif shard == 'product-core-agents':
@@ -1261,7 +1436,9 @@ def check_shard_steps_unconditional_and_runnable(workflow: dict[str, Any]) -> No
     required_counts = {
         'static.sh': found_static,
         'cargo deny --locked check': found_deny,
-        'product-app workspace tests': found_app_tests,
+        'product-app-listed tests': found_listed,
+        'product-app complement tests': found_rest,
+        'product-app doctests': found_doc,
         'product-client tests (incl. ui_glyph_inventory)': found_client_tests,
         'product-core-agents tests': found_core_agents_tests,
         'fault matrix db_faults --ignored': found_db_faults,
@@ -1271,20 +1448,17 @@ def check_shard_steps_unconditional_and_runnable(workflow: dict[str, Any]) -> No
         if count != 1:
             raise ContractViolation(f'Essential check {desc!r} must run exactly once, found {count}')
 
-    # Verify product-app retains all prerequisites the old single `product` job ran that are not in another shard.
-    app_runs = '\n'.join(
-        step.get('run', '') for step in (jobs['product-app'].get('steps') or []) if isinstance(step.get('run'), str)
-    )
-    for prereq_name, marker in (
-        ('strace install (TEST-006-02)', 'apt-get install -y -q strace'),
-        ('tmux install (tui_pty tmux mouse-on probe, M4-T07 S3a)', 'apt-get install -y -q strace tmux'),
-        ('user systemd manager (linger)', 'loginctl enable-linger'),
-        ('M4 measurement facility (TEST-064-04)', 'bash scripts/dev/test-infra.sh --m4-only'),
-        ('unpacked test sshd (AC-015-02)', 'scripts/dev/extract-test-sshd.sh'),
-        ('UTF-8 locale for the TUI smoke', 'LC_ALL=C.UTF-8'),
-    ):
-        if marker not in app_runs:
-            raise ContractViolation(f'`product-app` is missing prerequisite {prereq_name!r} ({marker!r})')
+    # Both app shards repeat the prerequisites the old single `product` job ran that are not in another shard.
+    # Sharing them would need a third-party action or a new permission, so each job carries its own copy.
+    for shard in ('product-app', 'product-app-listed'):
+        if shard not in jobs:
+            raise ContractViolation(f'`{shard}` shard is missing')
+        app_runs = '\n'.join(
+            step.get('run', '') for step in (jobs[shard].get('steps') or []) if isinstance(step.get('run'), str)
+        )
+        for prereq_name, marker in _APP_SHARD_PREREQS:
+            if marker not in app_runs:
+                raise ContractViolation(f'`{shard}` is missing prerequisite {prereq_name!r} ({marker!r})')
 
 
 def _targets_run_by_command(
@@ -1319,10 +1493,14 @@ def _targets_run_by_command(
         parsed['doc'],
         parsed['bins'],
         parsed['tests'],
+        parsed['examples'],
         parsed['all_targets'],
         parsed['bin_names'],
         parsed['test_names'],
+        parsed['example_names'],
     ])
+    if parsed['doc'] and _non_doc_target_selectors(parsed):
+        raise ContractViolation(f'{label}: cannot mix `--doc` with other target selectors')
 
     selected: list[tuple[str, str]] = []
     for pkg in pkgs:
@@ -1339,29 +1517,56 @@ def _targets_run_by_command(
         if parsed['bins']:
             chosen.update(t for t in avail if t.startswith('bin:'))
         if parsed['tests']:
-            # Cargo `--tests` runs lib, bins, and integration tests, NOT doc-tests.
-            chosen.update(t for t in avail if t != 'doc')
+            # Cargo `--tests` runs lib, bins, and integration tests, NOT examples and NOT doc-tests.
+            chosen.update(t for t in avail if t != 'doc' and not t.startswith('example:'))
+        if parsed['examples']:
+            chosen.update(t for t in avail if t.startswith('example:'))
         if parsed['all_targets']:
             # Cargo `--all-targets` runs lib, bins, integration tests, examples, benches, NOT doc-tests.
             chosen.update(t for t in avail if t != 'doc')
         for b in parsed['bin_names']:
             key = f'bin:{b}'
-            if key not in avail:
+            if key in avail:
+                chosen.add(key)
+            elif not parsed['workspace']:
                 raise ContractViolation(f'{label}: unknown bin target {key!r} in {pkg!r}')
-            chosen.add(key)
-        for t in parsed['test_names']:
-            key = f'test:{t}'
-            if key not in avail:
+        for tname in parsed['test_names']:
+            key = f'test:{tname}'
+            if key in avail:
+                chosen.add(key)
+            elif not parsed['workspace']:
                 raise ContractViolation(f'{label}: unknown test target {key!r} in {pkg!r}')
-            chosen.add(key)
+        for ename in parsed['example_names']:
+            key = f'example:{ename}'
+            if key in avail:
+                chosen.add(key)
+            elif not parsed['workspace']:
+                raise ContractViolation(f'{label}: unknown example target {key!r} in {pkg!r}')
         for t in sorted(chosen):
             selected.append((pkg, t))
+
+    # `--workspace --test NAME` runs that integration test in every package that has it, and fails
+    # only when none do. A `-p` command already failed above when its package lacks the target.
+    if parsed['workspace']:
+        for b in parsed['bin_names']:
+            if not any(t == f'bin:{b}' for _, t in selected):
+                raise ContractViolation(f'{label}: unknown bin target {b!r}')
+        for tname in parsed['test_names']:
+            if not any(t == f'test:{tname}' for _, t in selected):
+                raise ContractViolation(f'{label}: unknown test target {tname!r}')
+        for ename in parsed['example_names']:
+            if not any(t == f'example:{ename}' for _, t in selected):
+                raise ContractViolation(f'{label}: unknown example target {ename!r}')
 
     return pkgs, selected
 
 
 def check_package_and_test_target_partition(workflow: dict[str, Any], root: Path = ROOT) -> None:
-    """Verify `--exclude` == union of other shards' `-p`, and every package & target runs once."""
+    """Verify the app shards' `--exclude` set equals the other shards' `-p` set, and every target runs once.
+
+    A package in the app set is split across `product-app-listed`, the complement and `--doc`, so a package
+    may appear in more than one command. Each test target still runs exactly once.
+    """
     workspace_targets = discover_workspace_targets(root)
     if ('hoh-client', 'test:ui_glyph_inventory') not in {
         (p, t) for p, ts in workspace_targets.items() for t in ts
@@ -1371,10 +1576,12 @@ def check_package_and_test_target_partition(workflow: dict[str, Any], root: Path
     jobs = workflow['jobs']
     shards = _product_shards(jobs)
 
-    app_excludes: list[str] | None = None
+    app_exclude_sets: list[tuple[str, ...]] = []
     other_shard_pkgs: list[str] = []
-    pkg_counts: Counter[str] = Counter()
     target_counts: Counter[tuple[str, str]] = Counter()
+    saw_listed = False
+    saw_rest = False
+    saw_doc = False
 
     for shard in shards:
         for idx, step in enumerate(jobs[shard].get('steps') or []):
@@ -1385,23 +1592,48 @@ def check_package_and_test_target_partition(workflow: dict[str, Any], root: Path
             for line in _logical_shell_lines(run_script):
                 if not re.match(r'^cargo\s+test\b', line):
                     continue
-                parsed = _parse_cargo_test_line(line, label)
+                parsed = _parse_cargo_test_line(line, label, root)
                 if parsed['ignored']:
                     continue
-                pkgs, targets = _targets_run_by_command(parsed, workspace_targets, label)
+                _pkgs, targets = _targets_run_by_command(parsed, workspace_targets, label)
                 if parsed['workspace']:
-                    if shard != 'product-app':
-                        raise ContractViolation(f'{label}: `--workspace` command must be in `product-app`')
-                    if app_excludes is not None:
-                        raise ContractViolation('Multiple `cargo test --workspace` commands found')
-                    app_excludes = list(parsed['excludes'])
+                    if shard not in ('product-app', 'product-app-listed'):
+                        raise ContractViolation(
+                            f'{label}: `--workspace` command must be in `product-app` or `product-app-listed`'
+                        )
+                    app_exclude_sets.append(tuple(parsed['excludes']))
+                    if parsed['doc']:
+                        if shard != 'product-app' or _non_doc_target_selectors(parsed):
+                            raise ContractViolation(f'{label}: `--doc` runs only as its own command in `product-app`')
+                        if saw_doc:
+                            raise ContractViolation('multiple `cargo test --doc` commands found')
+                        saw_doc = True
+                    elif shard == 'product-app-listed':
+                        if not line.endswith(_CI_APP_LISTED_ARGS):
+                            raise ContractViolation(f'{label}: product-app-listed must read {_CI_APP_LISTED_ARGS}')
+                        if saw_listed:
+                            raise ContractViolation('multiple listed `cargo test --workspace` commands found')
+                        saw_listed = True
+                    elif shard == 'product-app':
+                        if not line.endswith(_CI_APP_REST_ARGS):
+                            raise ContractViolation(f'{label}: product-app complement must read {_CI_APP_REST_ARGS}')
+                        if saw_rest:
+                            raise ContractViolation('multiple complement `cargo test --workspace` commands found')
+                        saw_rest = True
+                    else:
+                        raise ContractViolation(f'{label}: unexpected workspace test in {shard}')
                 else:
-                    other_shard_pkgs.extend(pkgs)
-                pkg_counts.update(pkgs)
+                    other_shard_pkgs.extend(_pkgs)
                 target_counts.update(targets)
 
-    if app_excludes is None:
-        raise ContractViolation('`product-app` must run `cargo test --workspace --exclude ... --locked`')
+    if not saw_listed or not saw_rest or not saw_doc:
+        raise ContractViolation(
+            '`product-app-listed` must run the written list, and `product-app` must run the computed '
+            f'complement and `--doc` (listed={saw_listed}, rest={saw_rest}, doc={saw_doc})'
+        )
+    if len(set(app_exclude_sets)) != 1:
+        raise ContractViolation(f'app shards disagree on `--exclude`: {app_exclude_sets!r}')
+    app_excludes = list(app_exclude_sets[0])
 
     if len(other_shard_pkgs) != len(set(other_shard_pkgs)):
         dups = sorted(p for p, c in Counter(other_shard_pkgs).items() if c > 1)
@@ -1412,10 +1644,6 @@ def check_package_and_test_target_partition(workflow: dict[str, Any], root: Path
             f'`product-app` --exclude set {sorted(app_excludes)} != '
             f'other shards -p set {sorted(set(other_shard_pkgs))}'
         )
-
-    for pkg in sorted(workspace_targets):
-        if pkg_counts[pkg] != 1:
-            raise ContractViolation(f'Workspace package {pkg!r} runs {pkg_counts[pkg]} times (expected 1)')
 
     for pkg, targets in sorted(workspace_targets.items()):
         for target in sorted(targets):
@@ -1459,6 +1687,35 @@ def check_timeouts_and_rerun_doc_comment(workflow: dict[str, Any], raw_text: str
             f'`product-app` job timeout-minutes must stay >= 100 (old single-job limit), got {app_timeout!r}'
         )
 
+    # CI-APP-SHARD: both app jobs keep the 100 min job and 80 min workspace-test step as hang guards.
+    # The old `>= 100` check stays; this one also refuses raising either limit.
+    for shard in ('product-app', 'product-app-listed'):
+        if shard not in jobs:
+            raise ContractViolation(f'`{shard}` shard is missing')
+        exact = jobs[shard].get('timeout-minutes')
+        if exact != 100:
+            raise ContractViolation(
+                f'`{shard}` job timeout-minutes must stay 100 (hang guard; do not raise it), got {exact!r}'
+            )
+        ws_steps = []
+        for idx, step in enumerate(jobs[shard].get('steps') or []):
+            run_script = step.get('run')
+            if not isinstance(run_script, str):
+                continue
+            if any(
+                re.match(r'^cargo\s+test\b', line) and '--workspace' in line
+                for line in _logical_shell_lines(run_script)
+            ):
+                ws_steps.append((idx, step))
+        if len(ws_steps) != 1:
+            raise ContractViolation(f'`{shard}` must have exactly one workspace test step, found {len(ws_steps)}')
+        sto = ws_steps[0][1].get('timeout-minutes')
+        if sto != 80:
+            raise ContractViolation(
+                f'`{shard}` workspace test step timeout-minutes must stay 80 '
+                f'(hang guard; do not raise it), got {sto!r}'
+            )
+
     for shard in _product_shards(jobs):
         job = jobs[shard]
         jto = job.get('timeout-minutes')
@@ -1483,7 +1740,7 @@ def check_timeouts_and_rerun_doc_comment(workflow: dict[str, Any], raw_text: str
                     )
 
 
-# S2BCI-R-101: only the reviewed product-app sshd preparation has a here-document.
+# S2BCI-R-101: only the reviewed product-app sshd preparation (copied verbatim onto product-app-listed) has a here-document.
 # Pin the parsed script too, so a different script cannot hide a required command
 # even in mutant tests that run without the whole-workflow digest check.
 SSH_SETUP_SHA256 = '590f0d6057181422807b4c9134446c1ec9216a1b7aa6787b59d3c7d84c013492'
@@ -1517,7 +1774,8 @@ def check_no_custom_shell_and_plain_shard_scripts(workflow: dict[str, Any]) -> N
             if job_name.startswith('product-') and isinstance(run, str):
                 for pat, what in _SHARD_SCRIPT_FORBIDDEN:
                     if pat.search(run):
-                        if (what == 'here-document' and job_name == 'product-app'
+                        if (what == 'here-document'
+                                and job_name in ('product-app', 'product-app-listed')
                                 and hashlib.sha256(run.encode()).hexdigest() == SSH_SETUP_SHA256):
                             continue
                         raise ContractViolation(f'{job_name} step {idx}: {what} is not accepted in a shard script')
@@ -1783,7 +2041,8 @@ class BundleCiWorkflowContractTest(unittest.TestCase):
 
     def test_preprnff_r_100_every_multi_target_test_run_passes_no_fail_fast(self):
         check_multi_target_test_runs_do_not_fail_fast(self.doc, root=ROOT)
-        # Exactly the three multi-target runs carry the flag; the single-target fault-matrix runs stay as they are.
+        # The multi-target runs carry the flag; the single-target fault-matrix runs stay as they are.
+        # product-app has two (complement + doctests). db_faults --ignored does not.
         flagged = sorted(
             (shard, idx)
             for shard in _product_shards(self.doc['jobs'])
@@ -1792,7 +2051,10 @@ class BundleCiWorkflowContractTest(unittest.TestCase):
             for line in _logical_shell_lines(step['run'])
             if re.match(r'^cargo\s+test\b', line) and _parse_cargo_test_line(line, shard)['no_fail_fast']
         )
-        self.assertEqual([shard for shard, _ in flagged], ['product-app', 'product-client', 'product-core-agents'])
+        self.assertEqual(
+            [shard for shard, _ in flagged],
+            ['product-app', 'product-app', 'product-app-listed', 'product-client', 'product-core-agents'],
+        )
 
 
 class CargoTestLineParserTest(unittest.TestCase):
@@ -1803,6 +2065,21 @@ class CargoTestLineParserTest(unittest.TestCase):
         # After `--` it is a test harness flag, which libtest does not have.
         with self.assertRaises(ContractViolation):
             _parse_cargo_test_line('cargo test -p hoh-client --locked -- --no-fail-fast', 'probe')
+
+    def test_ci_app_shard_parser_accepts_example_selectors(self):
+        parsed = _parse_cargo_test_line(
+            'cargo test --workspace --exclude hoh-core --locked --lib --bins --example m4_measure --test host',
+            'probe',
+        )
+        self.assertEqual(parsed['example_names'], ['m4_measure'])
+        self.assertTrue(parsed['lib'] and parsed['bins'])
+        self.assertEqual(parsed['test_names'], ['host'])
+        parsed_examples = _parse_cargo_test_line('cargo test -p hoh-app --locked --examples', 'probe')
+        self.assertTrue(parsed_examples['examples'])
+
+    def test_ci_app_shard_parser_rejects_an_unpinned_substitution(self):
+        with self.assertRaises(ContractViolation):
+            _parse_cargo_test_line('cargo test --workspace --locked $(echo selectors)', 'probe')
 
 
 class BundleCiWorkflowMutantTest(unittest.TestCase):
@@ -1884,13 +2161,14 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
             check_product_aggregator_structure(doc2)
 
     def test_s2bci_r100_locked_fetch_precedes_the_first_test_of_each_dependent_shard(self):
-        for shard in ('product-app', 'product-client'):
+        for shard in ('product-app', 'product-app-listed', 'product-client'):
             for change, reason in (
                 ('missing', 'cargo fetch --locked'), ('late', 'cargo fetch --locked'),
                 ('unlocked', 'cargo fetch --locked'), ('suppressed', 'cargo fetch --locked'),
                 ('if', 'step must not have `if:`'), ('continue-on-error', 'step must not have `continue-on-error`'),
             ):
                 with self.subTest(shard=shard, change=change):
+                    self.assertIn(shard, self.base_doc['jobs'], f'{shard} shard is missing')
                     doc = self._clone()
                     steps = doc['jobs'][shard]['steps']
                     fetch, = [s for s in steps if s.get('run', '').strip() == 'cargo fetch --locked']
@@ -1909,11 +2187,14 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
                         check_shard_steps_unconditional_and_runnable(doc)
 
     def test_s2bci_r101_an_edit_to_the_ssh_here_document_is_not_exempt(self):
-        doc = self._clone()
-        setup, = [s for s in doc['jobs']['product-app']['steps'] if '<<' in s.get('run', '')]
-        setup['run'] += '\n:'
-        with self.assertRaisesRegex(ContractViolation, 'product-app .*here-document'):
-            check_no_custom_shell_and_plain_shard_scripts(doc)
+        for shard in ('product-app', 'product-app-listed'):
+            with self.subTest(shard=shard):
+                self.assertIn(shard, self.base_doc['jobs'], f'{shard} shard is missing')
+                doc = self._clone()
+                setup, = [s for s in doc['jobs'][shard]['steps'] if '<<' in s.get('run', '')]
+                setup['run'] += '\n:'
+                with self.assertRaisesRegex(ContractViolation, shard + ' .*here-document'):
+                    check_no_custom_shell_and_plain_shard_scripts(doc)
 
     def test_mutant_08_cisplit102_static_step_has_if_false(self):
         doc = self._clone()
@@ -2049,40 +2330,44 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
                 check_timeouts_and_rerun_doc_comment(with_timeout(timeout), self.raw_text)
 
     def test_mutant_ci_apt_hang_installation_step_without_or_with_a_long_timeout(self):
-        for timeout in (None, 0, 16, 100, True, '10'):
-            with self.subTest(timeout=timeout):
-                doc = self._clone()
-                steps = [s for s in doc['jobs']['product-app']['steps'] if 'apt-get install' in str(s.get('run', ''))]
-                self.assertEqual(len(steps), 1)
-                if timeout is None:
-                    steps[0].pop('timeout-minutes', None)
-                else:
-                    steps[0]['timeout-minutes'] = timeout
-                with self.assertRaises(ContractViolation):
-                    check_package_install_steps_time_out_early(doc)
         doc = self._clone()
         doc['jobs']['bundle']['steps'].append({'run': 'sudo apt update -q'})
         with self.assertRaises(ContractViolation):
             check_package_install_steps_time_out_early(doc)
+        for shard in ('product-app', 'product-app-listed'):
+            self.assertIn(shard, self.base_doc['jobs'], f'{shard} shard is missing')
+            for timeout in (None, 0, 16, 100, True, '10'):
+                with self.subTest(shard=shard, timeout=timeout):
+                    doc = self._clone()
+                    steps = [s for s in doc['jobs'][shard]['steps'] if 'apt-get install' in str(s.get('run', ''))]
+                    self.assertEqual(len(steps), 1)
+                    if timeout is None:
+                        steps[0].pop('timeout-minutes', None)
+                    else:
+                        steps[0]['timeout-minutes'] = timeout
+                    with self.assertRaises(ContractViolation):
+                        check_package_install_steps_time_out_early(doc)
 
     def test_mutant_low8_r_101_sshd_download_step_without_or_with_a_long_timeout(self):
-        for timeout in (None, 0, 16, 100, True, '10'):
-            with self.subTest(timeout=timeout):
-                doc = self._clone()
-                matches = [
-                    (idx, s)
-                    for idx, s in enumerate(doc['jobs']['product-app']['steps'])
-                    if 'extract-test-sshd.sh' in str(s.get('run', ''))
-                ]
-                self.assertEqual(len(matches), 1)
-                idx, step = matches[0]
-                if timeout is None:
-                    step.pop('timeout-minutes', None)
-                else:
-                    step['timeout-minutes'] = timeout
-                with self.assertRaises(ContractViolation) as cm:
-                    check_package_install_steps_time_out_early(doc)
-                self.assertIn(f'product-app.steps[{idx}]', str(cm.exception))
+        for shard in ('product-app', 'product-app-listed'):
+            self.assertIn(shard, self.base_doc['jobs'], f'{shard} shard is missing')
+            for timeout in (None, 0, 16, 100, True, '10'):
+                with self.subTest(shard=shard, timeout=timeout):
+                    doc = self._clone()
+                    matches = [
+                        (idx, s)
+                        for idx, s in enumerate(doc['jobs'][shard]['steps'])
+                        if 'extract-test-sshd.sh' in str(s.get('run', ''))
+                    ]
+                    self.assertEqual(len(matches), 1)
+                    idx, step = matches[0]
+                    if timeout is None:
+                        step.pop('timeout-minutes', None)
+                    else:
+                        step['timeout-minutes'] = timeout
+                    with self.assertRaises(ContractViolation) as cm:
+                        check_package_install_steps_time_out_early(doc)
+                    self.assertIn(f'{shard}.steps[{idx}]', str(cm.exception))
 
     def test_mutant_low8_r_102_multi_target_ignored_run_without_no_fail_fast(self):
         # LOW8-R-102: `--ignored` is not an exemption from `--no-fail-fast`; len(targets) > 1 decides for ignored and
@@ -2106,16 +2391,25 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
         check_multi_target_test_runs_do_not_fail_fast(doc_no_run, root=ROOT)
 
     def test_mutant_preprnff_r_100_a_multi_target_run_that_stops_at_the_first_failing_binary(self):
-        for shard in ('product-app', 'product-client', 'product-core-agents'):
+        # product-app's complement and its doctests are two cargo lines; the fault-matrix step is not one of them.
+        expected = {
+            'product-app': 2,
+            'product-app-listed': 1,
+            'product-client': 1,
+            'product-core-agents': 1,
+        }
+        for shard, want in expected.items():
             with self.subTest(shard=shard):
+                self.assertIn(shard, self.base_doc['jobs'], f'{shard} shard is missing')
                 doc = self._clone()
                 n = 0
                 for step in doc['jobs'][shard]['steps']:
                     run = step.get('run')
-                    if isinstance(run, str) and 'cargo test' in run and '--ignored' not in run:
-                        step['run'] = run.replace(' --no-fail-fast', '')
-                        n += 1
-                self.assertEqual(n, 1)
+                    if not isinstance(run, str) or 'cargo test' not in run or '--ignored' in run:
+                        continue
+                    n += sum(1 for line in _logical_shell_lines(run) if re.match(r'^cargo\s+test\b', line))
+                    step['run'] = run.replace(' --no-fail-fast', '')
+                self.assertEqual(n, want, shard)
                 with self.assertRaises(ContractViolation):
                     check_multi_target_test_runs_do_not_fail_fast(doc, root=ROOT)
 
@@ -2336,6 +2630,84 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
             with self.subTest(case=name):
                 with self.assertRaises(YamlParseError):
                     validate_workflow_text(mutated, root=ROOT)
+
+    def test_mutant_ci_app_shard_db_faults_stays_on_the_complement_only(self):
+        self.assertIn('product-app-listed', self.base_doc['jobs'], 'product-app-listed shard is missing')
+        doc = self._clone()
+        src = next(s for s in doc['jobs']['product-app']['steps'] if 'db_faults' in str(s.get('run', '')))
+        doc['jobs']['product-app-listed']['steps'].append(copy.deepcopy(src))
+        with self.assertRaisesRegex(ContractViolation, 'db_faults'):
+            check_shard_steps_unconditional_and_runnable(doc)
+
+    def test_mutant_ci_app_shard_job_and_step_limits_are_not_raised(self):
+        for shard in ('product-app', 'product-app-listed'):
+            self.assertIn(shard, self.base_doc['jobs'], f'{shard} shard is missing')
+            for job_to, step_to in ((99, 80), (120, 80), (100, 90), (150, 120)):
+                with self.subTest(shard=shard, job_to=job_to, step_to=step_to):
+                    doc = self._clone()
+                    doc['jobs'][shard]['timeout-minutes'] = job_to
+                    step = next(
+                        s for s in doc['jobs'][shard]['steps']
+                        if isinstance(s.get('run'), str) and 'cargo test --workspace' in s['run']
+                    )
+                    step['timeout-minutes'] = step_to
+                    with self.assertRaisesRegex(ContractViolation, 'must stay'):
+                        check_timeouts_and_rerun_doc_comment(doc, self.raw_text)
+
+    def test_mutant_ci_app_shard_test_s_guard_is_required(self):
+        for fname in ('ci-app-listed-args', 'ci-app-rest-args'):
+            with self.subTest(fname=fname):
+                needle = f'test -s "$RUNNER_TEMP/{fname}"\n'
+                self.assertIn(needle, self.raw_text, 'test -s guard is missing')
+                mutated = self.raw_text.replace(needle, '', 1)
+                with self.assertRaisesRegex(ContractViolation, 'test -s'):
+                    validate_workflow_text(mutated, root=ROOT)
+
+    def test_mutant_ci_app_shard_swapping_listed_and_rest_is_rejected(self):
+        self.assertIn('ci_app_shard.py listed', self.raw_text, 'listed mode is missing')
+        self.assertIn('ci_app_shard.py rest', self.raw_text, 'rest mode is missing')
+        swapped = self.raw_text.replace('ci-app-listed-args', 'ci-app-TMP-args')
+        swapped = swapped.replace('ci-app-rest-args', 'ci-app-listed-args')
+        swapped = swapped.replace('ci-app-TMP-args', 'ci-app-rest-args')
+        swapped = swapped.replace('ci_app_shard.py listed', 'ci_app_shard.py MODETMP')
+        swapped = swapped.replace('ci_app_shard.py rest', 'ci_app_shard.py listed')
+        swapped = swapped.replace('ci_app_shard.py MODETMP', 'ci_app_shard.py rest')
+        with self.assertRaisesRegex(ContractViolation, 'ci-app-listed-args|ci-app-rest-args'):
+            validate_workflow_text(swapped, root=ROOT)
+
+    def test_mutant_ci_app_shard_piping_cargo_test_is_rejected(self):
+        anchor = (
+            'cargo test --workspace --exclude hoh-core --exclude hoh-agents '
+            '--exclude hoh-client --exclude hoh-terminal-width --locked --no-fail-fast'
+        )
+        self.assertIn(anchor, self.raw_text)
+        mutated = self.raw_text.replace(anchor, anchor + ' | cat', 1)
+        with self.assertRaisesRegex(ContractViolation, 'shell operator'):
+            check_shard_steps_unconditional_and_runnable(parse_yaml(mutated))
+
+    def test_mutant_ci_app_shard_dropping_lc_all_is_rejected(self):
+        for shard in ('product-app', 'product-app-listed'):
+            with self.subTest(shard=shard):
+                self.assertIn(shard, self.base_doc['jobs'], f'{shard} shard is missing')
+                doc = self._clone()
+                found = False
+                for step in doc['jobs'][shard]['steps']:
+                    run = step.get('run')
+                    if isinstance(run, str) and 'LC_ALL=C.UTF-8' in run:
+                        step['run'] = run.replace('export LC_ALL=C.UTF-8\n', '')
+                        found = True
+                self.assertTrue(found, f'{shard} has no LC_ALL=C.UTF-8 line')
+                with self.assertRaisesRegex(ContractViolation, 'LC_ALL=C.UTF-8'):
+                    check_shard_steps_unconditional_and_runnable(doc)
+
+    def test_mutant_ci_app_shard_listed_job_dropped_from_product_needs(self):
+        self.assertIn('product-app-listed', self.base_doc['jobs'], 'product-app-listed shard is missing')
+        doc = self._clone()
+        doc['jobs']['product']['needs'] = [
+            s for s in doc['jobs']['product']['needs'] if s != 'product-app-listed'
+        ]
+        with self.assertRaises(ContractViolation):
+            check_product_aggregator_structure(doc)
 
 
 if __name__ == '__main__':
