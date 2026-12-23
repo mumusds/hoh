@@ -358,9 +358,9 @@ class T10S2CCloneChain(unittest.TestCase):
                          [(RUN + '-tool', 't10reader', False, ['REQ-900']),
                           (RUN + '-append', 'researcher', False, ['REQ-900'])])
         rows = ledger.close()
-        self.assertEqual([(r['kind'], r['ended']) for r in rows], [('host', True), ('run', True)])
+        self.assertEqual([(r['kind'], r['ended']) for r in rows], [('host', True), ('events', True), ('run', True)])
         self.assertEqual(host.states[RUN], 'CANCELLED')
-        self.assertEqual(rows[1]['stop']['states'], {RUN: 'CANCELLED'})
+        self.assertEqual(rows[2]['stop']['states'], {RUN: 'CANCELLED'})
 
     def test_s2c_the_block_is_made_by_the_producer_itself(self):
         # The one step the other tests answer for: the producer run as the round runs it.
@@ -410,7 +410,8 @@ class T10S2CCloneChain(unittest.TestCase):
         with self.assertRaises(setup.StepFailed):
             chain.build()
         self.assertIsNone(chain.runs_ended(), 'a Run nobody named, its host alive')
-        self.assertEqual([(r['kind'], r['ended']) for r in ledger.close()], [('host', True), ('run', None)])
+        self.assertEqual([(r['kind'], r['ended']) for r in ledger.close()],
+                         [('host', True), ('events', True), ('run', None)])
 
     def test_s2c_a_host_that_proc_does_not_answer_for_is_not_ended(self):
         # Its row, and the chain's own word on its stop, which says no more than /proc does (S2C2-R-202).
@@ -455,8 +456,38 @@ class T10S2CCloneChain(unittest.TestCase):
         with mock.patch.object(host, 'command', lambda body: (202, dict(status='ACCEPTED'))):
             chain.end = Deadline.after(0.2)
             rows = ledger.close()
-        self.assertEqual([(r['kind'], r['ended']) for r in rows], [('host', True), ('run', False)])
-        self.assertEqual(rows[1]['stop']['ok'], False)
+        self.assertEqual([(r['kind'], r['ended']) for r in rows], [('host', True), ('events', True), ('run', False)])
+        self.assertEqual(rows[2]['stop']['ok'], False)
+
+    def test_s2c_the_reader_of_the_events_ends_between_the_run_and_the_host_or_is_not_ended(self):
+        for stuck in (False, True):
+            with self.subTest(stuck=stuck):
+                ledger = owned.Owned('test-tui-block')
+                chain, host, priv = chain_of(self, ledger)
+                chain.prepare()
+                chain.build()
+                order, out = [], threading.Event()
+                self.addCleanup(out.set)
+                for name in ('end_runs', 'close', 'stop_host'):
+                    duty = next(d for d in ledger.duties if d.stop == getattr(chain, name))
+                    duty.stop = lambda stop=duty.stop, name=name: order.append(name) or stop()
+                if stuck:                   # a reader that its stream's end does not wake
+                    chain.close()
+                    chain.thread = threading.Thread(target=out.wait, daemon=True)
+                    chain.thread.start()
+                with mock.patch.object(setup, 'SSE_JOIN_S', 0.15):
+                    rows = ledger.close()
+                self.assertEqual(order, ['end_runs', 'close', 'stop_host'])
+                self.assertEqual([(r['kind'], r['ended']) for r in rows], [('host', True), ('events', not stuck), ('run', True)])
+        # No stream was opened: nothing of it can be left.
+        ledger = owned.Owned('test-tui-block')
+        chain, host, priv = chain_of(self, ledger)
+        chain.info = dict(port=9)
+        with mock.patch.object(chain, 'snapshot', return_value=dict(watermark=5)), mock.patch.object(
+                http.client.HTTPConnection, 'connect', side_effect=ConnectionRefusedError(111, 'x')), \
+                self.assertRaises(OSError):
+            chain.start_events()
+        self.assertEqual([(r['kind'], r['ended']) for r in ledger.close()], [('events', True)])
 
     def test_s2c_no_exchange_outlives_the_rounds_bound(self):
         import http.client
@@ -1226,7 +1257,8 @@ class T10S2CRound(unittest.TestCase):
         text = (ev / 'm4/tui-block/session.json').read_text()
         self.assertNotIn('t' * 8, text, "the host's token is in the record")
         said = json.loads(text)
-        self.assertEqual([(r['kind'], r['ended']) for r in said['resources']], [('host', True), ('run', True)])
+        self.assertEqual([(r['kind'], r['ended']) for r in said['resources']],
+                         [('host', True), ('events', True), ('run', True)])
         self.assertEqual(said['chain']['block']['block_id'], BLOCK)
 
     def lives(self, table):
@@ -1364,14 +1396,28 @@ class T10S2CRound(unittest.TestCase):
                 self.populated(False)
 
     def test_s2c_a_run_whose_cancellation_went_wrong_fails_the_round_whatever_its_end(self):
-        for why, stop in (('errors', lambda: dict(ok=False, errors=1)), ('raised', lambda: 1 / 0)):
+        good, bad = lambda: dict(ok=True, errors=0), lambda: dict(ok=False, errors=1)  # noqa: E731
+        for why, first, again, ok in (
+                ('well', good, None, True), ('errors', bad, None, False), ('raised', lambda: 1 / 0, None, False),
+                ('twice well', good, good, True),
+                # Its creator ended late, so the ledger stopped it again (S2C2-R-204).
+                ('errors at the second stop', good, bad, False), ('the second stop raised', good, lambda: 1 / 0, False),
+                ('errors at the first of two', bad, good, False)):
             with self.subTest(why):
+                stops, asked = iter([first, again]), []
+
                 def session(this, ledger):
                     this.clauses.update({c: dict(status='PASS') for c in JUDGED})
-                    ledger.register('run', 'Run L', stop=stop, ended=lambda: True)
-                code, record = self.measured(self.evidence(), session)
-                self.assertEqual((code, self.reasons(record)), (1, ('FAIL', 'CANCEL_ERRORS')))
-                self.assertEqual(record['failures'], ['CANCEL_ERRORS', 'END_NOT_PROVEN'])
+                    run = ledger.register('run', 'Run L', stop=lambda: next(stops)(), ended=lambda: True)
+                    if again is not None:
+                        ledger.register('unit', 'the client', stop=lambda: dict(ok=True), stop_s=0.05, creates=(run,),
+                                        ended=lambda: asked.append(1) or len(asked) > 2)
+                ev = self.evidence()
+                code, record = self.measured(ev, session)
+                self.assertEqual((code, self.reasons(record)), (0, ('PASS', None)) if ok else (1, ('FAIL', 'CANCEL_ERRORS')))
+                self.assertEqual(record['failures'], [] if ok else ['CANCEL_ERRORS', 'END_NOT_PROVEN'])
+                rows = json.loads((ev / 'm4/tui-block/session.json').read_text())['resources']
+                self.assertEqual({'restop', 'restop_error'} & rows[0].keys() != set(), again is not None)
 
     def test_s2c_the_samplers_files_are_read_once_and_published_as_they_were_judged(self):
         d = self.root / 'rss'
@@ -1611,6 +1657,52 @@ class T10S2CAttach(unittest.TestCase):
                   for one in (2002, 2003, 2004))):
             with self.subTest(why):
                 self.assertEqual(self.attached('driver', stat=stat)[0], step)
+
+
+class T10S2CHandover(unittest.TestCase):
+    """The sampler from its fork until the ledger has its handle, and what a child's row says of a start that went wrong."""
+
+    def test_s2c_the_sampler_is_the_ledgers_whenever_the_bound_ends(self):
+        import deadline, tui_round
+        root = Path(tempfile.mkdtemp(prefix='m4t10c2-'))
+        self.addCleanup(subprocess.run, ['rm', '-rf', '--', str(root)], check=True, timeout=60)
+        made, original = [], subprocess.Popen
+
+        def popen(*args, **kw):
+            made.append(original(*args, **kw))
+            self.addCleanup(made[0].wait, 10)
+            self.addCleanup(made[0].kill)
+            time.sleep(0.5)                     # the child is there; its handle is on its way
+            return made[0]
+        me = dict(pid=os.getpid(), start_time='1')
+        chain = types.SimpleNamespace(host=me, end=Deadline.after(60))
+        ledger = owned.Owned('test-sampler')
+        with mock.patch.object(owned.subprocess, 'Popen', popen), contextlib.suppress(deadline.Late):
+            with deadline.ends(Deadline.after(0.2)):
+                tui_round._sample(chain, me, ledger, {}, {}, root / 'driver')
+                time.sleep(5)
+                self.fail('the bound never came')
+        [row] = ledger.close()
+        self.assertEqual((row['kind'], row['started'], row['ended'], row['identity'].get('pid')),
+                         ('rss-sampler', True, True, made[0].pid))
+        self.assertIsNotNone(made[0].returncode, 'the ledger did not wait for its child')
+
+    def test_s2c_a_child_whose_handle_never_came_is_not_ended(self):
+        def refuses():
+            raise ValueError('x')
+        for why, argv, kw, ended in (
+                ('it ran', ['true'], {}, True), ('no such program', ['/nowhere/x'], {}, True),
+                ('a wrong argument', ['true'], dict(bufsize=0, cwd='a\0b'), True),
+                ('it failed before its exec', ['true'], dict(preexec_fn=refuses), True),
+                ('interrupted', None, {}, None)):
+            with self.subTest(why):
+                ledger = owned.Owned('test-popen')
+                cut = mock.patch.object(owned.subprocess, 'Popen', side_effect=KeyboardInterrupt) if argv is None \
+                    else contextlib.nullcontext()
+                with cut, contextlib.suppress(OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt):
+                    child = ledger.popen(argv or ['true'], **kw)
+                    child.wait(10)
+                self.assertEqual([r['ended'] for r in ledger.close()], [ended])
 
 
 class T10S2CWindows(unittest.TestCase):
