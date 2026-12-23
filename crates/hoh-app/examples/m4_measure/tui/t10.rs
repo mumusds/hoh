@@ -1126,6 +1126,8 @@ mod tests {
     enum Mute {
         /// The body's first row is no row of the producer's, nor the tail of one.
         Row,
+        /// The status row has no event number.
+        Number,
     }
 
     /// What the fake saw: the keys since its start, and those before the first load was asked for.
@@ -1463,11 +1465,15 @@ mod tests {
             out.resize(usize::from(self.size.rows) - 2, String::new());
             out.push(format!("> {}", self.draft));
             // The count and the latest event's number are two numbers (app.rs paint_standard).
-            out.push(format!(
-                " BUILD │ 已载入事件 {} · #{1} · 已跟到 {1} │ Enter 发送",
-                self.events,
-                self.events + 150
-            ));
+            out.push(if self.mute(Mute::Number) {
+                " BUILD │ 载入中事件 #".to_owned()
+            } else {
+                format!(
+                    " BUILD │ 已载入事件 {} · #{1} · 已跟到 {1} │ Enter 发送",
+                    self.events,
+                    self.events + 150
+                )
+            });
             out
         }
 
@@ -1715,20 +1721,54 @@ mod tests {
         assert_eq!(places, [(json!(">"), json!(0)), (json!(">"), json!(320))]);
     }
 
-    /// S2C1-R-102: a frame whose body does not start with the producer's bytes gives no sight: the run stops there.
+    /// S2C1-R-150: what a sight may be of after an input that timed out are the frames from the first one that shows its state:
+    /// none of those the load drew while it was awaited.
     #[test]
-    fn t10s2c_a_frame_without_its_place_gives_no_sight() {
+    fn t10s2c_the_frames_kept_after_a_late_input_show_its_state() {
         let way = Way {
-            mute: Some((6, Mute::Row)),
+            moved: Some((4, Duration::from_millis(600), 5)),
             ..Way::default()
         };
-        let (result, view, _) = burst(way, 5_000, false);
-        assert_eq!(anchors(&view).len(), 1, "the one before the edit");
-        let error = result.unwrap_err();
-        assert!(
-            matches!(error.downcast_ref::<Stop>(), Some(Stop::Required(why)) if why == "T10 anchor"),
-            "{error}"
-        );
+        let (result, view, _) = played(way, 300, |script| {
+            script.editor()?;
+            script.section.env.write_file(
+                &burst_file(SIZES[0], "json"),
+                &json!({"size": SIZES[0].name(), "events": script.plan.events(), "rate": RATE}),
+            )?;
+            script
+                .section
+                .wait_file(&burst_file(SIZES[0], "on"), 30 * SECOND)?;
+            script.loaded = true;
+            for k in 0..4 {
+                script.paced(k)?;
+            }
+            assert_eq!(script.draft, "ab");
+            assert!(!script.seen.is_empty());
+            let shown: Vec<_> = script.seen.iter().map(|(f, _)| f.editor_row()).collect();
+            assert!(shown.iter().all(|r| *r == editor_text("ab")), "{shown:?}");
+            Ok(())
+        });
+        result.unwrap();
+        assert_eq!(lateness(&view)[3].1, "timeout");
+    }
+
+    /// S2C1-R-102, R-103: a frame whose body does not start with the producer's bytes, or whose status row names no event,
+    /// gives no sight: the run stops there.
+    #[test]
+    fn t10s2c_a_frame_without_its_place_or_its_event_gives_no_sight() {
+        for part in [Mute::Row, Mute::Number] {
+            let way = Way {
+                mute: Some((6, part)),
+                ..Way::default()
+            };
+            let (result, view, _) = burst(way, 5_000, false);
+            assert_eq!(anchors(&view).len(), 1, "the one before the edit");
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error.downcast_ref::<Stop>(), Some(Stop::Required(why)) if why == "T10 anchor"),
+                "{error}"
+            );
+        }
     }
 
     /// Q9: under the load, an input past its bound is a `timeout` line and no more: it is not sent again, the script goes on,
@@ -1798,6 +1838,21 @@ mod tests {
             want.push(format!("workspace/{s}"));
         }
         assert_eq!(shown, want);
+        // S2C1-R-103: the event each frame's own status row names. The fake draws 150 more than its count: 1 before the
+        // first load, 120 a load. An edit is some 150 ms inside its load, of 40 events a second.
+        let events: Vec<i64> = live
+            .iter()
+            .map(|s| s["event_seq"].as_i64().unwrap_or(-1))
+            .collect();
+        assert_eq!(events[..15], [151; 15]);
+        assert_eq!(events[17..20], [271; 3]);
+        for (first, before, after) in [(151, events[15], events[16]), (271, events[20], events[21])]
+        {
+            assert!(
+                first <= before && before < after && after <= first + 120,
+                "{events:?}"
+            );
+        }
         // A sight edited in the journal: the replay finds the difference and keeps its own line.
         let file = dir.path().join(super::super::tui_env::JOURNAL);
         let text = std::fs::read_to_string(&file).unwrap();

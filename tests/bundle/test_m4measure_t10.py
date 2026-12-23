@@ -31,12 +31,12 @@ KEYS = {'paced_type': 'paced', 'paced_erase': 'paced', 'paced_scope': 'paced', '
 class BlockLog(DriverLog):
     """The driver's log of a t10-block run: DriverLog's, with the lines of the scenario."""
 
-    def sight(self, view, via, name=None, row=5, text=None, offset=0, block=BLOCK, of=None):
-        """What the last frame shows, or the frame `of`."""
+    def sight(self, view, via, name=None, row=5, text=None, offset=0, block=BLOCK, of=None, event=6):
+        """What the last frame shows, or the frame `of`; `event`: the latest event it names."""
         frame = [line['seq'] for line in self.lines if line['kind'] == 'frame'][-1] if of is None else of
         return self.add('sight', of=frame, what='anchor' if name is None else 'marker', view=view, via=via,
                         name=name, row=row, text=text if name is None else f'M4T10-{name.upper()}-{NONCE}', block=block,
-                        grapheme_offset=offset)
+                        grapheme_offset=offset, event_seq=event)
 
 
 # The paced inputs' slots are 30 ms apart; each start's lateness is by hand. The fourth is slow: 150 ms on the screen, so
@@ -83,10 +83,10 @@ def block_run():
     for k, start in enumerate(STARTS):
         name = ['paced_type', 'paced_erase', 'paced_scope', 'paced_page', 'paced_page', 'paced_scope'][k]
         if k == 0:
-            d.sight('workspace', 'edit', text=FIRST[0])
+            d.sight('workspace', 'edit', text=FIRST[0], event=7)
         d.key(name, '>', start, latency=SLOW if k == 3 else FAST)
         if k == 1:
-            d.sight('workspace', 'edit', text=FIRST[0])
+            d.sight('workspace', 'edit', text=FIRST[0], event=9)
     for ident, at in zip('7 8 9 10 11'.split(), LOAD):
         p.event(stream, ident, at)
     d.end_phase(8 * S)
@@ -198,8 +198,8 @@ class T10S2CSights(unittest.TestCase):
         top = dict(block=BLOCK, grapheme_offset=0, text=FIRST[0], row=5)
         self.assertEqual(anchors, dict(
             invalid=[], round_trips=[dict(view=v, before=place, after=place) for v in ('focus', 'workspace')],
-            # The events at 5 and 20 ms, inside the edit; the third is after it.
-            edits=[dict(before=top, after=top, committed=2)]))
+            # Drawn between its frames: the events 8 and 9 of the four forwarded from 7 on.
+            edits=[dict(before=top, after=top, events_drawn=2)]))
         self.assertEqual(tui_judge.anchor_clause(anchors)['status'], 'PASS')
 
     def test_s2c_a_missing_sight_or_a_moved_anchor_fails_its_clause(self):
@@ -221,6 +221,26 @@ class T10S2CSights(unittest.TestCase):
                 moved = edit(self.driver, 'sight', trip + 1, grapheme_offset=52_428_800 + by, text=text)
                 got = tui_judge.anchor_clause(tui_path.anchor_facts(model(self.proxy, moved)))
                 self.assertEqual((got['status'], got['reason'], got['view']), ('FAIL', 'ANCHOR_LOST', 'focus'))
+
+    def test_s2c_an_edit_is_under_events_only_when_the_screen_drew_one_in_it(self):
+        # S2C1-R-103 (Codex's journal): two events are forwarded between an edit's frames, and the TUI, still behind, draws
+        # neither: both frames name the same event. Forwarding is not observing.
+        self.assertIn('event_seq', [f.name for f in tui_path.GRAMMAR['driver']['sight'].fields],
+                      'a sight line does not say which event its frame shows')
+        edits = [k for k, line in enumerate(line for line in self.driver if line['kind'] == 'sight') if line['via'] == 'edit']
+
+        def drawn(before, after):
+            driver = edit(edit(self.driver, 'sight', edits[0], event_seq=before), 'sight', edits[1], event_seq=after)
+            facts = tui_path.anchor_facts(model(self.proxy, driver))
+            self.assertEqual(facts['invalid'], [])
+            got = tui_judge.anchor_clause(facts)
+            return facts['edits'][0]['events_drawn'], got['status'], got.get('reason')
+        self.assertEqual(drawn(7, 7), (0, 'FAIL', 'ANCHOR_UNOBSERVED'))
+        self.assertEqual(drawn(9, 7), (0, 'FAIL', 'ANCHOR_UNOBSERVED'))
+        self.assertEqual(drawn(8, 9), (1, 'PASS', None))
+        # Only what the proxy forwarded counts: the numbers are of 7 to 11.
+        self.assertEqual(drawn(7, 900), (4, 'PASS', None))
+        self.assertEqual(drawn(11, 900), (0, 'FAIL', 'ANCHOR_UNOBSERVED'))
 
     def test_s2c_a_sight_that_contradicts_its_lines_makes_the_run_invalid(self):
         sights = [line for line in self.driver if line['kind'] == 'sight']

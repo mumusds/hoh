@@ -432,7 +432,7 @@ def anchor(row=4, text='12:01 developer: block A', block='blk-1', offset=80):
 
 def anchors():
     return {'round_trips': [{'view': v, 'before': anchor(), 'after': anchor()} for v in VIEWS],
-            'edits': [{'before': anchor(0), 'after': anchor(0), 'committed': 3}]}
+            'edits': [{'before': anchor(0), 'after': anchor(0), 'events_drawn': 3}]}
 
 
 def page(kind, start, end, headers=None, **extra):
@@ -782,18 +782,18 @@ class T10S2TuiJudge(unittest.TestCase):
         # S2A-R-103 for edits while events commit: the same (block, offset, text) on another row is no move; the same
         # block and text at another offset is ANCHOR_MOVED.
         facts = anchors()
-        facts['edits'].append({'before': anchor(0), 'after': anchor(1), 'committed': 2})
+        facts['edits'].append({'before': anchor(0), 'after': anchor(1), 'events_drawn': 2})
         self.assertEqual(tui_judge.anchor_clause(facts)['status'], 'PASS')
         facts = anchors()
-        facts['edits'].append({'before': anchor(0), 'after': anchor(0, offset=160), 'committed': 2})
+        facts['edits'].append({'before': anchor(0), 'after': anchor(0, offset=160), 'events_drawn': 2})
         got = tui_judge.anchor_clause(facts)
         self.assertEqual((self.reason(got), got['edit']), (('FAIL', 'ANCHOR_MOVED'), 1), got)
 
     def test_s2_anchor_moved_by_a_new_commit_fails(self):
         facts = anchors()
-        facts['edits'].append({'before': anchor(0), 'after': anchor(0, text='12:02 reviewer: new'), 'committed': 2})
+        facts['edits'].append({'before': anchor(0), 'after': anchor(0, text='12:02 reviewer: new'), 'events_drawn': 2})
         got = tui_judge.anchor_clause(facts)
-        self.assertEqual((self.reason(got), got['edit'], got['committed']), (('FAIL', 'ANCHOR_MOVED'), 1, 2), got)
+        self.assertEqual((self.reason(got), got['edit'], got['events_drawn']), (('FAIL', 'ANCHOR_MOVED'), 1, 2), got)
 
     def test_s2_anchor_stability_must_be_observed(self):
         facts = anchors()
@@ -801,7 +801,7 @@ class T10S2TuiJudge(unittest.TestCase):
         got = tui_judge.anchor_clause(facts)
         self.assertEqual((self.reason(got), got['view']), (('FAIL', 'ANCHOR_UNOBSERVED'), 'focus'), got)
         facts = anchors()
-        facts['edits'][0]['committed'] = 0
+        facts['edits'][0]['events_drawn'] = 0
         self.assertEqual(self.reason(tui_judge.anchor_clause(facts)), ('FAIL', 'ANCHOR_UNOBSERVED'))
 
     # -- P3 (Q5 (i), Q6)
@@ -1962,7 +1962,7 @@ PINNED_GRAMMAR = {
                'frame': (['end', 'size', 'cursor', 'editor'], ('input', 'phase')),
                'outcome': (['status'], ('frame',)), 'timeout': ([], ('input',)),
                'settle': (['outcome', 'stable_mono_ns'], ('attach', 'input', 'phase')), 'check': (['ok'], ('attach', 'input')),
-               'sight': (['what', 'view', 'via', 'name', 'row', 'text', 'block', 'grapheme_offset'], ('frame',)),
+               'sight': (['what', 'view', 'via', 'name', 'row', 'text', 'block', 'grapheme_offset', 'event_seq'], ('frame',)),
                'enter': ([], ('phase',)), 'restore': ([], ('child',)), 'lock_held': ([], ('begin',)),
                'lock_free': ([], ('lock_held',)), 'hangup': (['master_closed'], ('begin',)),
                'tui_exit': (['exit', 'signal', 'killed'], ('child',)),
