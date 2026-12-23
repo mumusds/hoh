@@ -188,7 +188,7 @@ impl<'a> Content<'a> {
                 }
             }
             space = gap;
-            if used > start && next > width {
+            if any && next > width {
                 line += 1;
                 start = gutter;
                 used = start;
@@ -203,6 +203,10 @@ impl<'a> Content<'a> {
             }
             if n <= width {
                 if !any {
+                    // One grapheme wider than the text columns takes what it needs of the gutter, and fills its row
+                    // alone: a digit is a grapheme of its own, so the row reads as no `#<n>` (PK5A-R-300).
+                    start = start.min(width - n);
+                    used = start;
                     for _ in 0..start {
                         emit(line, at, " ");
                     }
