@@ -428,7 +428,10 @@ class Facility(unittest.TestCase):
                 world = World(self)
                 st = world.image.stat()
                 need = st.st_size - st.st_blocks * 512 + (10 << 30)
-                with mock.patch('os.statvfs', return_value=mock.Mock(f_bavail=need + delta, f_frsize=1)):
+                def space(path):
+                    available = need + delta if Path(path) == world.image else need - 1 - delta
+                    return mock.Mock(f_bavail=available, f_frsize=1)
+                with mock.patch('os.statvfs', side_effect=space):
                     rec = world.round()
                 if delta < 0:
                     self.assertEqual((rec['status'], world.left(), world.calls), ('FAIL', ['lost+found'], []))
@@ -1320,6 +1323,126 @@ class Round(unittest.TestCase):
                 self.assertEqual(len(rec['answers']), at)
                 self.assertNotIn('low_space', rec)
                 self.assertFalse(world.alive)
+
+    def test_s2d_a_hung_client_leaves_the_host_time_to_stop(self):
+        """R-300. The client's alarm is caught by the ledger. The next stop takes 300 ms."""
+        import private
+        world = World(self)
+        world.stopped = lambda: time.sleep(.3)
+        with mock.patch.object(private.BarrierClient, 'stop', lambda client: time.sleep(10)):
+            rec = world.round(seconds=8, CLEANUP_S=5, WORK_MIN_S=.01)
+        self.assertFalse(world.alive)
+        self.assertTrue(self.ends(rec)['host'])
+        self.reason(rec, 'ROUND_DEADLINE')
+        self.assertNotIn('rows', rec['steps'])
+
+    def test_s2d_alarm_at_disarm_does_not_escape_the_bound(self):
+        """R-300. Deliver the alarm before the first disarm takes effect."""
+        from deadline import Deadline
+        before, timer = signal.getsignal(signal.SIGALRM), signal.setitimer
+        hit = False
+
+        def disarm(which, seconds, interval=0):
+            nonlocal hit
+            if not seconds and not hit:
+                hit = True
+                signal.getsignal(signal.SIGALRM)(signal.SIGALRM, None)
+            return timer(which, seconds, interval)
+
+        try:
+            with self.assertRaises(enospc_round.Late), mock.patch.object(signal, 'setitimer', disarm):
+                with enospc_round._ends(Deadline.after(10)):
+                    pass
+            self.assertTrue(hit)
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0, 0))
+            self.assertEqual(signal.getsignal(signal.SIGALRM), before)
+        finally:
+            timer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, before)
+
+    def test_s2d_an_interrupt_at_the_mask_cannot_skip_cleanup(self):
+        """R-301. Interrupt just before blocking in emergency cleanup or just after blocking in ordinary stop."""
+        import proc
+        import release
+        pid = os.getpid()
+        start = proc.start_time(pid)
+        change = signal.pthread_sigmask
+        for ordinary in (False, True):
+            with self.subTest(ordinary=ordinary):
+                world = World(self)
+                if not ordinary:
+                    world.answer = mock.Mock(side_effect=OSError('abort after fill'))
+                mask = change(signal.SIG_BLOCK, [])
+                hit, stops = [], []
+                world.stopped = lambda: stops.append(change(signal.SIG_BLOCK, []))
+
+                def at_block(how, sigs):
+                    if how == signal.SIG_BLOCK and sigs and not hit:
+                        hit.append(True)
+                        if ordinary:
+                            change(how, sigs)
+                            raise release.Interrupted(signal.SIGTERM)
+                        self.assertGreater(pid, 1)
+                        self.assertEqual((os.getpid(), proc.start_time(pid)), (pid, start))
+                        signal.raise_signal(signal.SIGTERM)
+                    return change(how, sigs)
+
+                try:
+                    with mock.patch.object(signal, 'pthread_sigmask', at_block), mock.patch.object(
+                            release, 'run', lambda *args: world.round()):
+                        rc = release.entry('backfill', None, world.ev, world.said.append)
+                    self.assertEqual((rc, hit), (143, [True]))
+                    self.assertEqual(change(signal.SIG_BLOCK, []), mask)
+                    self.assertEqual(stops, [mask | enospc_round.INTERRUPTS])
+                    self.assertFalse(world.alive)
+                    self.assertFalse(list(world.mount.glob('*/filler-*')))
+                    rec = world.saved()
+                    self.reason(rec, 'ROUND_INTERRUPTED')
+                    self.assertTrue(world.field['record'])
+                    self.assertEqual(rec['steps'][-1], 'stop' if ordinary else 'low_space')
+                    self.assertEqual(set(self.ends(rec).values()), {True})
+                    self.assertNotIn('rows', rec['steps'])
+                finally:
+                    change(signal.SIG_SETMASK, mask)
+
+    def test_s2d_sigterm_waits_for_ordinary_stop(self):
+        """R-304. Reach stop without an earlier failure, then deliver SIGTERM to this thread."""
+        import proc
+        import release
+        world = World(self)
+        pid = os.getpid()
+        start = proc.start_time(pid)
+        pending = []
+
+        def interrupt():
+            self.assertGreater(pid, 1)
+            self.assertEqual((os.getpid(), proc.start_time(pid)), (pid, start))
+            signal.raise_signal(signal.SIGTERM)
+            pending.append(signal.sigpending())
+
+        world.stopped = interrupt
+        with mock.patch.object(release, 'run', lambda *args: world.round()):
+            rc = release.entry('backfill', None, world.ev, world.said.append)
+        self.assertEqual(rc, 143)
+        self.assertFalse(world.alive)
+        self.assertEqual(pending, [{signal.SIGTERM}])
+        rec = world.saved()
+        self.assertEqual((rec['steps'][-1], rec['failures']), ('stop', []))
+        self.reason(rec, 'ROUND_INTERRUPTED')
+        self.assertEqual(set(self.ends(rec).values()), {True})
+
+    def test_s2d_no_time_left_reports_budget_without_attempting_a_write(self):
+        """R-307. There is no time even to write a separate record."""
+        for seconds in (0, -1):
+            with self.subTest(seconds=seconds):
+                world = World(self)
+                with mock.patch.object(enospc_round, '_write', wraps=enospc_round._write) as write:
+                    rec = world.round(seconds)
+                self.assertEqual(world.field, dict(name='enospc', status='NOT_EXECUTED', reason='ROUND_BUDGET',
+                                                   record=None))
+                write.assert_not_called()
+                self.assertIsNone(rec)
+                self.assertEqual((world.calls, world.left()), ([], ['lost+found']))
 
     def test_s2d_stop_after_effect_but_past_work_is_late(self):
         import private
