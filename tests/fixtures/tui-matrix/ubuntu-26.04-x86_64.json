@@ -117,6 +117,15 @@
           180
         ]
       },
+      "clauses": [
+        "docs03",
+        "paste_two_crlf",
+        "backspace_wide",
+        "submit_bytes",
+        "move_resize",
+        "panic_exit",
+        "stty_while_alive"
+      ],
       "locale": "C.UTF-8",
       "not_applicable": [],
       "term": "xterm-256color",
@@ -243,6 +252,15 @@
           180
         ]
       },
+      "clauses": [
+        "docs03",
+        "paste_two_crlf",
+        "backspace_wide",
+        "submit_bytes",
+        "move_resize",
+        "panic_exit",
+        "stty_while_alive"
+      ],
       "locale": "C.UTF-8",
       "not_applicable": [],
       "sshd": {
@@ -383,6 +401,15 @@
           180
         ]
       },
+      "clauses": [
+        "docs03",
+        "paste_two_crlf",
+        "backspace_wide",
+        "submit_bytes",
+        "move_resize",
+        "panic_exit",
+        "stty_while_alive"
+      ],
       "locale": "C.UTF-8",
       "mouse_on_delivery": [
         {
@@ -658,6 +685,15 @@
           180
         ]
       },
+      "clauses": [
+        "docs03",
+        "paste_two_crlf",
+        "backspace_wide",
+        "submit_bytes",
+        "move_resize",
+        "panic_exit",
+        "stty_while_alive"
+      ],
       "locale": "C.UTF-8",
       "mouse_on_delivery": [
         {

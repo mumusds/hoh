@@ -12,6 +12,8 @@
 # And the whole terminal-width corpus (DC-T07S4B2-STEP2 Amendment 3): test_015_01_corpus_direct, _ssh, _tmux and _ssh_tmux
 # draw every item of tests/fixtures/terminal-width/corpus.json with hoh's own canvas and judge each by the terminal's
 # report and the cells; the gate requires every item, once, on every path.
+# The same run and gate hold AC-015-01's other then-clauses (S3): test_015_01_<clause>_<path> on the four paths. The
+# gate requires each clause's record; a missing clause, a skipped one or a duplicate fails the check.
 # Then a product tree remeasures the four terminal-width paths side by side and fails on any drift (nonzero, never 78).
 set -Eeuo pipefail
 # shellcheck source=scripts/product/m4shared.sh
