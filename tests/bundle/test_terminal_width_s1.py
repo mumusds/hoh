@@ -406,79 +406,176 @@ except (OSError, ValueError, RuntimeError) as error:
 '''
 
 
-class CheckPhase(unittest.TestCase):
-    def test_t07s4b2c_check_script_contains_the_phase_and_passes_the_options(self):
-        script = (ROOT / 'scripts' / 'product' / 'tui-pty.sh').read_text(encoding='utf-8')
-        self.assertIn('tools/terminal-width/side_by_side.py', script)
-        self.assertIn('--side-by-side', script)
-        self.assertIn('--slot-held', script)
-        self.assertIn('terminal-width', script)
-        self.assertNotIn('exit 78', script)
-        phase = [line for line in script.splitlines() if 'side_by_side.py' in line or '--side-by-side' in line]
-        self.assertTrue(phase, 'the regeneration phase is missing')
-        for line in phase:
-            self.assertNotIn('cargo test', line)
-        cargo_at = [i for i, line in enumerate(script.splitlines()) if 'cargo test' in line]
-        phase_at = min(i for i, line in enumerate(script.splitlines()) if 'side_by_side.py' in line)
-        self.assertTrue(cargo_at)
-        self.assertGreater(phase_at, max(cargo_at), 'the phase overlaps a cargo test')
-        self._runs_in_a_product_tree_and_passes_the_options()
+BUILD = ['-p', 'hoh-terminal-width', '--locked', '--release', '--example', 'terminal-width',
+         '--message-format=json-render-diagnostics']
 
-    def _runs_in_a_product_tree_and_passes_the_options(self):
-        work = Path(tempfile.mkdtemp(prefix='t07s1-'))
-        try:
-            repo = work / 'repo'
-            product = repo / 'scripts' / 'product'
-            product.mkdir(parents=True)
-            for name in ('tui-pty.sh', 'test_results.py', 'tui_matrix_gate.py', 'm4shared.sh'):
-                src = ROOT / 'scripts' / 'product' / name
-                if src.is_file():
-                    (product / name).write_bytes(src.read_bytes())
-                    if name.endswith('.sh'):
-                        (product / name).chmod(0o755)
-            install_m4_stand_in(product)
-            (repo / 'Cargo.toml').write_text('[workspace]\nmembers = []\n', encoding='utf-8')
-            plat = _platform()
-            man = repo / 'tests' / 'fixtures' / 'tui-matrix'
-            man.mkdir(parents=True)
-            row = {'sent': '0d', 'received': '0d'}
-            (man / f'{plat}.json').write_text(json.dumps({'platform': plat, 'paths': {
-                name: {'delivery': [row]} for name in PATHS}}), encoding='utf-8')
-            tool = repo / 'tools' / 'terminal-width'
-            tool.mkdir(parents=True)
-            argv_file = work / 'argv.txt'
-            (tool / 'side_by_side.py').write_text(
-                '#!/usr/bin/env python3\n'
-                'import pathlib, sys\n'
-                f'pathlib.Path({str(argv_file)!r}).write_text("\\n".join(sys.argv))\n',
-                encoding='utf-8')
-            bindir = work / 'bin'
-            bindir.mkdir()
-            cargo = bindir / 'cargo'
-            cargo.write_text(FAKE_CARGO, encoding='utf-8')
-            cargo.chmod(0o755)
-            evidence = work / 'evidence'
-            evidence.mkdir()
-            env = {**os.environ, 'PATH': f'{bindir}:{os.environ["PATH"]}',
-                   'HOH_EVIDENCE_DIR': str(evidence), 'PYTHONDONTWRITEBYTECODE': '1'}
-            env.pop('HOH_M4_LOCKS', None)
-            proc = subprocess.run(['bash', str(product / 'tui-pty.sh')], cwd=repo,
-                                  capture_output=True, text=True, env=env, timeout=60)
-            self.assertEqual(proc.returncode, 0, proc.stdout[-400:] + proc.stderr[-800:])
-            args = argv_file.read_text(encoding='utf-8').splitlines()
-            self.assertIn('--side-by-side', args)
-            self.assertIn('--slot-held', args)
-            self.assertEqual(args[args.index('--binary') + 1], 'target/release/examples/terminal-width')
-            out = args[args.index('--out') + 1]
-            self.assertTrue(out.endswith('/terminal-width'), out)
-            self.assertNotIn('flock', args)
-            self.assertNotIn('m4measure', args)
-            results = (evidence / 'test-results.jsonl').read_text(encoding='utf-8')
-            self.assertIn('TEST-001-01', results)
-            self.assertIn('TEST-015-02', results)
-            self.assertTrue((evidence / 'tui-matrix-variants.jsonl').is_file())
-        finally:
-            subprocess.run(['rm', '-rf', '--', str(work)], check=True)
+
+class CheckPhase(unittest.TestCase):
+    """scripts/product/tui-pty.sh itself, over stand-ins that each append one line to the same order file."""
+
+    def setUp(self):
+        self.work = Path(tempfile.mkdtemp(prefix='t07s1-'))
+        self.addCleanup(shutil.rmtree, self.work)
+        self.repo = self.work / 'repo'
+        product = self.repo / 'scripts' / 'product'
+        product.mkdir(parents=True)
+        for name in ('tui-pty.sh', 'test_results.py'):
+            shutil.copy(ROOT / 'scripts' / 'product' / name, product / name)
+        # The real gate behind a stand-in that records when it ran.
+        shutil.copy(ROOT / 'scripts' / 'product' / 'tui_matrix_gate.py', product / 'real_gate.py')
+        (product / 'tui_matrix_gate.py').write_text(STAND_IN + FAKE_GATE, encoding='utf-8')
+        install_m4_stand_in(product)
+        (self.repo / 'Cargo.toml').write_text('[workspace]\nmembers = []\n', encoding='utf-8')
+        manifests = self.repo / 'tests' / 'fixtures' / 'tui-matrix'
+        manifests.mkdir(parents=True)
+        row = {'sent': '0d', 'received': '0d'}
+        (manifests / f'{_platform()}.json').write_text(json.dumps({'platform': _platform(), 'paths': {
+            name: {'delivery': [row]} for name in PATHS}}), encoding='utf-8')
+        tool = self.repo / 'tools' / 'terminal-width'
+        tool.mkdir(parents=True)
+        for helper in (ROOT / 'tools' / 'terminal-width').glob('built_*.py'):
+            shutil.copy(helper, tool / helper.name)
+        (tool / 'side_by_side.py').write_text(STAND_IN + FAKE_DRIVER, encoding='utf-8')
+        bindir = self.work / 'bin'
+        bindir.mkdir()
+        (bindir / 'cargo').write_text(STAND_IN + FAKE_CARGO, encoding='utf-8')
+        (bindir / 'cargo').chmod(0o755)
+        self.evidence = self.work / 'evidence'
+        self.order_file = self.work / 'order.jsonl'
+
+    def start(self, plan=None, evidence=True, target=None):
+        self.order_file.write_text('', encoding='utf-8')
+        env = {key: value for key, value in os.environ.items() if key not in (
+            'HOH_EVIDENCE_DIR', 'HOH_CHECK_ID', 'HOH_M4_LOCKS', 'CARGO_TARGET_DIR', 'M4_HELD', 'M4_CALLS')}
+        env.update(PATH=f'{self.work / "bin"}:{os.environ["PATH"]}', PYTHONDONTWRITEBYTECODE='1',
+                   FAKE_ORDER=str(self.order_file), FAKE_PLAN=json.dumps(plan or {}))
+        if evidence:
+            shutil.rmtree(self.evidence, ignore_errors=True)
+            self.evidence.mkdir()
+            env['HOH_EVIDENCE_DIR'] = str(self.evidence)
+        if target is not None:
+            env['CARGO_TARGET_DIR'] = str(target)
+        # A shell cannot trap a signal that was ignored when it started, as under nohup or in a background job.
+        proc = subprocess.Popen(
+            [sys.executable, '-c', 'import os, signal, sys\n'
+             'for s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM): signal.signal(s, signal.SIG_DFL)\n'
+             'os.execvp(sys.argv[1], sys.argv[1:])',
+             'bash', str(self.repo / 'scripts' / 'product' / 'tui-pty.sh')],
+            cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
+        self.addCleanup(self._end, proc)
+        return proc
+
+    @staticmethod
+    def _end(proc):
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)  # our own unreaped group leader: the number cannot be reused
+        proc.communicate()
+
+    def finish(self, proc, timeout=60):
+        code = proc.wait(timeout=timeout)
+        order = self.order()  # as it is when the script ends: a stand-in still running has not written its last line
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return code, order, stdout, stderr
+
+    def run_script(self, *args, **kwargs):
+        return self.finish(self.start(*args, **kwargs))
+
+    def order(self):
+        return [json.loads(line) for line in self.order_file.read_text(encoding='utf-8').splitlines()]
+
+    def test_t07s4b2c_phase_runs_last_with_the_binary_of_this_build(self):
+        for name, target in (('unset', None), ('set', self.work / 'elsewhere')):
+            with self.subTest(CARGO_TARGET_DIR=name):
+                binary = (target or self.repo / 'target') / 'release' / 'examples' / 'terminal-width'
+                stale = self.repo / 'target' / 'release' / 'examples' / 'terminal-width'
+                stale.parent.mkdir(parents=True, exist_ok=True)
+                stale.write_text('stale', encoding='utf-8')
+                code, order, _stdout, stderr = self.run_script(target=target)
+                self.assertEqual(code, 0, stderr[-800:])
+                self.assertEqual(order, [
+                    ['cargo test'], ['cargo test matrix'], ['gate'], ['cargo build', *BUILD],
+                    ['driver', '--side-by-side', '--slot-held', '--binary', str(binary),
+                     '--out', str(self.evidence / 'terminal-width')]])
+                self.assertEqual(binary.read_text(encoding='utf-8'), 'fresh')
+                rows = (self.evidence / 'test-results.jsonl').read_text(encoding='utf-8').splitlines()
+                results = [json.loads(row)['test_id'] for row in rows]
+                self.assertEqual(results, ['TEST-001-01', 'TEST-002-01', *['TEST-015-02'] * 4])
+                self.assertTrue((self.evidence / 'tui-matrix-variants.jsonl').is_file())
+                self.assertTrue((self.evidence / 'terminal-width' / 'measured').is_file())
+
+    def test_t07s4b2c_failed_driver_fails_the_check(self):
+        for driver in (1, 78):
+            with self.subTest(driver_exit=driver):
+                code, order, _stdout, stderr = self.run_script({'driver_exit': driver})
+                self.assertEqual((code, order[-1][0]), (1, 'driver'), stderr[-800:])
+                self.assertIn(f'tui-pty: the terminal-width phase failed (exit {driver})', stderr.splitlines())
+
+    def test_t07s4b2c_failed_build_never_starts_the_driver(self):
+        # This cargo names an executable and then fails: the name alone is no build.
+        code, order, _stdout, stderr = self.run_script({'build_exit': 101})
+        self.assertEqual((code, order[-1]), (101, ['cargo build', *BUILD]), stderr[-800:])
+
+    def test_t07s4b2c_build_must_name_exactly_one_existing_binary(self):
+        for artifacts in ('none', 'two', 'relative', 'absent'):
+            with self.subTest(artifacts=artifacts):
+                code, order, _stdout, stderr = self.run_script({'artifacts': artifacts})
+                self.assertEqual((code, order[-1][0]), (1, 'cargo build'), stderr[-800:])
+                self.assertIn('terminal-width: the build must name exactly one existing absolute executable for '
+                              'example terminal-width', stderr.splitlines())
+
+    def test_t07s4b2c_phase_waits_for_every_earlier_gate(self):
+        cases = (({'tests_exit': 101}, 101, 'cargo test', None),
+                 ({'matrix_exit': 101}, 101, 'cargo test matrix', None),
+                 ({'drop_variant': True}, 1, 'gate',
+                  'tui_matrix: ssh-tmux (tmux mouse on): no finished-variant record'),
+                 ({'all_ignored': True}, 3, 'gate',
+                  'NO_TESTS: the tui-pty check passed 0 executed tests; an empty or all-ignored suite is not evidence.'))
+        for plan, expected, last, line in cases:
+            with self.subTest(plan=plan):
+                code, order, _stdout, stderr = self.run_script(plan)
+                self.assertEqual((code, order[-1][0]), (expected, last), stderr[-800:])
+                if line is not None:
+                    self.assertIn(line, stderr.splitlines())
+
+    def output_of(self, order):
+        self.assertEqual(order[4][0], 'driver')
+        out = Path(order[4][order[4].index('--out') + 1])
+        kept = out.parent
+        self.assertEqual((out.name, kept.parent), ('terminal-width', self.repo / '.hoh-dev' / 'self-tests'))
+        return out, kept
+
+    def test_t07s4b2c_output_without_an_evidence_directory(self):
+        """In the checkout's ignored self-test directory; removed only after the phase passed."""
+        code, order, _stdout, stderr = self.run_script(evidence=False)
+        self.assertEqual(code, 0, stderr[-800:])
+        _out, kept = self.output_of(order)
+        self.assertFalse(kept.exists(), 'a passed phase left its output')
+        self.assertNotIn('output kept', stderr)
+        code, order, _stdout, stderr = self.run_script({'driver_exit': 1}, evidence=False)
+        self.assertEqual(code, 1, stderr[-800:])
+        out, kept = self.output_of(order)
+        self.assertTrue((out / 'measured').is_file(), 'a failed phase lost its output')
+        self.assertIn(f'tui-pty: terminal-width output kept: {kept}', stderr.splitlines())
+
+    def test_t07s4b2c_signalled_phase_ends_after_the_driver(self):
+        """T07S1-R-105, -107: the group gets the signal, as from run_check and timeout; the driver cleans up for 1 s."""
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            with self.subTest(signal=signum.name):
+                proc = self.start({'driver_holds': 60}, evidence=False)
+                self.assertTrue(wait_for(lambda: self.order()[-1:] == [['driver ready']]), 'the driver never started')
+                os.killpg(proc.pid, signum)
+                code, order, _stdout, stderr = self.finish(proc)
+                self.assertEqual((code, order[-1]), (128 + signum, ['driver done']), stderr[-800:])
+                out, kept = self.output_of(order)
+                self.assertTrue((out / 'measured').is_file(), 'the interrupted phase lost its output')
+                self.assertIn(f'tui-pty: terminal-width output kept: {kept}', stderr.splitlines())
+
+    def test_t07s4b2c_signal_in_an_earlier_phase_ends_the_script_as_before(self):
+        proc = self.start({'tests_hold': 60})
+        self.assertTrue(wait_for(lambda: self.order() == [['cargo test']]), 'cargo test never started')
+        os.killpg(proc.pid, signal.SIGTERM)
+        code, order, _stdout, _stderr = self.finish(proc)
+        self.assertEqual((code, order), (-signal.SIGTERM, [['cargo test']]))
 
 
 def _platform() -> str:
@@ -492,35 +589,91 @@ def _platform() -> str:
     return f"{vals['ID']}-{vals['VERSION_ID']}-{arch}"
 
 
-FAKE_CARGO = r'''#!/usr/bin/env bash
-if [[ " $* " == *" --test tui_matrix "* ]]; then
-  printf '\nrunning 4 tests\n'
-  printf 'test test_015_02_direct ... ok\n'
-  printf 'test test_015_02_ssh ... ok\n'
-  printf 'test test_015_02_tmux ... ok\n'
-  printf 'test test_015_02_ssh_tmux ... ok\n'
-  python3 - "$HOH_TUI_MATRIX_RECORD" << 'PY'
-import json, sys
-kb = ["multiline", "shift-enter", "escape-timing", "layers", "history", "noops", "rearm", "palette-cancel",
-      "detach-cancel", "ctrl-c", "armed-list", "rejected-paste", "rejected-history", "bounded-paste"]
-sgr = ["sgr-coordinate-300", "sgr-truncated-x10", "sgr-bounded", "sgr-split-after-csi", "sgr-winch-stream"]
-with open(sys.argv[1], "a") as out:
-    for path, mouse in (("direct", False), ("ssh", False), ("tmux", False), ("tmux", True),
-                        ("ssh-tmux", False), ("ssh-tmux", True)):
-        cases = kb + (sgr if path == "direct" else []) + (["mouse-capture-exit-pairing"] if mouse else [])
-        out.write(json.dumps({"path": path, "tmux_mouse": mouse, "cases": cases, "not_applicable": []}) + "\n")
-PY
-  printf '\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
-  exit 0
-fi
-if [[ "$1" == build ]]; then
-  exit 0
-fi
-printf '\nrunning 2 tests\n'
-printf 'test test_001_01_first ... ok\n'
-printf 'test x::test_002_01_second ... ok\n'
-printf '\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
-exit 0
+STAND_IN = r'''#!/usr/bin/env python3
+import json, os, runpy, signal, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+plan = json.loads(os.environ['FAKE_PLAN'])
+
+def note(*line):
+    with open(os.environ['FAKE_ORDER'], 'a') as order:
+        order.write(json.dumps(line) + '\n')
+'''
+
+FAKE_GATE = r'''
+note('gate')
+# An all-ignored suite never passes the real gate, so the NO_TESTS case answers for it.
+if not plan.get('all_ignored'):
+    runpy.run_path(str(Path(__file__).with_name('real_gate.py')), run_name='__main__')
+'''
+
+FAKE_DRIVER = r'''
+note('driver', *args)
+out = Path(args[args.index('--out') + 1])
+out.mkdir()
+(out / 'measured').write_text('')
+if 'driver_holds' in plan:
+    def stop(_signum, _frame):
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(signum, signal.SIG_IGN)
+        time.sleep(1)
+        note('driver done')
+        raise SystemExit(1)
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(signum, stop)
+    note('driver ready')
+    time.sleep(plan['driver_holds'])
+raise SystemExit(plan.get('driver_exit', 0))
+'''
+
+FAKE_CARGO = r'''
+def report(tests):
+    result = 'ignored' if plan.get('all_ignored') else 'ok'
+    passed = 0 if plan.get('all_ignored') else len(tests)
+    print(f'\nrunning {len(tests)} tests')
+    for name in tests:
+        print(f'test {name} ... {result}')
+    print(f'\ntest result: ok. {passed} passed; 0 failed; {len(tests) - passed} ignored; 0 measured; '
+          '0 filtered out; finished in 0.01s\n', flush=True)
+
+def artifact(kind, name, executable):
+    print(json.dumps({'reason': 'compiler-artifact', 'target': {'kind': [kind], 'name': name},
+                      'executable': executable}))
+
+if args[0] == 'build':
+    note('cargo build', *args[1:])
+    built = Path.cwd() / os.environ.get('CARGO_TARGET_DIR', 'target') / 'release' / 'examples' / 'terminal-width'
+    built.parent.mkdir(parents=True, exist_ok=True)
+    built.write_text('fresh')
+    other = built.with_name('other')
+    other.write_text('other')
+    # What the same build also names: the library, another example, another kind of the same name.
+    artifact('lib', 'hoh_terminal_width', None)
+    artifact('example', 'other', str(other))
+    artifact('bin', 'terminal-width', str(other))
+    for executable in {'one': [built], 'none': [], 'two': [built, other], 'relative': [built.relative_to(Path.cwd())]
+                       if built.is_relative_to(Path.cwd()) else [], 'absent': [built.with_name('absent')],
+                       }[plan.get('artifacts', 'one')]:
+        artifact('example', 'terminal-width', str(executable))
+    print(json.dumps({'reason': 'build-finished', 'success': True}))
+    raise SystemExit(plan.get('build_exit', 0))
+if 'tui_matrix' in args:
+    note('cargo test matrix')
+    report([f'test_015_02_{name}' for name in ('direct', 'ssh', 'tmux', 'ssh_tmux')])
+    kb = ['multiline', 'shift-enter', 'escape-timing', 'layers', 'history', 'noops', 'rearm', 'palette-cancel',
+          'detach-cancel', 'ctrl-c', 'armed-list', 'rejected-paste', 'rejected-history', 'bounded-paste']
+    sgr = ['sgr-coordinate-300', 'sgr-truncated-x10', 'sgr-bounded', 'sgr-split-after-csi', 'sgr-winch-stream']
+    variants = [('direct', False), ('ssh', False), ('tmux', False), ('tmux', True), ('ssh-tmux', False),
+                ('ssh-tmux', True)]
+    with open(os.environ['HOH_TUI_MATRIX_RECORD'], 'a') as record:
+        for path, mouse in variants[:-1] if plan.get('drop_variant') else variants:
+            cases = kb + (sgr if path == 'direct' else []) + (['mouse-capture-exit-pairing'] if mouse else [])
+            record.write(json.dumps({'path': path, 'tmux_mouse': mouse, 'cases': cases, 'not_applicable': []}) + '\n')
+    raise SystemExit(plan.get('matrix_exit', 0))
+note('cargo test')
+time.sleep(plan.get('tests_hold', 0))
+report(['test_001_01_first', 'x::test_002_01_second'])
+raise SystemExit(plan.get('tests_exit', 0))
 '''
 
 
