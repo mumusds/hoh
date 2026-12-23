@@ -91,9 +91,15 @@ phase runner 从前者取阶段记录的 reason，即 TEST-064-01 `m4_measure::p
 
 `fixture/` 与 `sqlite-helper/` 是 `fixture_verify` 的身份集（`IDENTITY_DIRS`）：其中每个受跟踪的字节都要与预制的百万事件 fixture 的清单一致，改一处就让每次正式运行以 `FIXTURE_PROVENANCE` 失败。`tests/bundle/test_m4measure_identity.py` 固定这份清单，所以这种改动先在 bundle 里失败。要改它就得重新预制 fixture，由 lead 决定。`on_disk` 因此保持原样，只接受项目盘；轮次对自己的挂载点另作证明，不经过它。
 
-轮次在 `scripts/product/m4measure/enospc_round.py`。它不是第六个阶段。`phases._publish_phase` 在 `scale_probe.finish_backfill` 之后调用 `enospc_round.finish`，并且只在 `before_stop` 为假时调用（超时路径当时 host 可能还在）。`gate` 恒为 false，不改变阶段裁决；异常只打一行 warning。记录 `m4/enospc/record.json` 在每条路径上都写，包括设施缺失。没有 `enospc_clone` 时只写 `FAIL` / `FACILITY_MISSING`，不启动 host，也不动 64 MiB 挂载。
+轮次在 `scripts/product/m4measure/enospc_round.py`，不是第六个阶段（DC-S2D-ROUND）。`backfill.release_phase` 在两个克隆都 PASS、且各自 `resources_ended` 为 true 之后调用它一次，此时阶段摘要尚未发布，所以它在本阶段的 cgroup、时限与信号之内。发布阶段记录（`phases._publish_phase`、`not_executed`、超时、取消后的重写）从不启动它；失败、被拒、未执行或超时的阶段都不会有轮次。时限是阶段剩余时间减去 `ROUND_RESERVE_S`（20 s），其中 `CLEANUP_S`（40 s）归清理专用；剩余不足 100 s 时记 `NOT_EXECUTED` / `ROUND_BUDGET`，什么都不启动。每一步（复制、helper、HTTP、等待、停机）都受这个时限约束，到点记 `ROUND_DEADLINE`。`gate` 恒为 false：轮次失败不改阶段的 status、reason 和退出码。中断（信号）先走完轮次的清理与记录，再照常向上传递。
 
-生产路径只在克隆设施校验通过之后运行。它把 `fixture_verify` 已经造好的 `backfill-normal` 项目（`<clone root>/project`，一份项目，不是整个 fixture 根）复制到挂载点下的 `enospc-clone`，再 `clone_project.rebind`。复制、填充都先拒绝记录挂载点以外的路径。host 经 `private.Backfill` 启动（决定 1：不直接 `__host`），只等首次 ready。日志在 host 第一次启动之前种下：`host.log.1` 到 `host.log.4` 各恰好 8 MiB，`host.log` 为 8 MiB 减 1 字节，各带自己的标记。轮转由候选 host 自己的 `RotatingLog` 完成，不另加 `m4_measure rotate`。低空间与满盘只发 HTTP 命令。停机之后用启动时和停机后的对象树哈希做参照保护；helper 的只读读回本来就逐个比较已登记对象，这里不改 helper。清理在账本上于资源启动之前登记：克隆目录、host、填充文件。每条失败路径也 `close` 账本。清完之后挂载点上还留有名字则记 `MOUNT_NOT_EMPTY`。
+挂载是持有的，不是按名字找的。`enospc.hold` 以 `O_DIRECTORY|O_NOFOLLOW` 打开挂载目录并持有到轮次结束，在这个描述符上证明：mountinfo 中挂载点恰为记录路径的条目，其 root 为 `/`、类型为 ext4、`major:minor` 等于 `st_dev`；属主是当前用户；loop 设备的 backing file 按设备号与 inode 就是记录的镜像；镜像大小等于记录的 `size_mib`；挂载与镜像都不是 64 MiB 设施的那一对。任何一条不成立都是 `FACILITY_MISSING`。每个写入步骤和每次删除之前重新 stat 记录路径，不再是持有的那个就是 `FACILITY_LOST`。轮次的一切文件都在它自己创建的一个目录 `round-<exec id>` 里：目录已存在则拒绝且不删，创建时记下 (dev, ino)，删除只经 `lifecycle.remove_root` 按该身份进行。host 未被证明结束时目录保留，记 `CLONE_KEPT`，轮次失败。填充用无缓冲的 `os.write`，按内核实际接受的字节计数（短写也算），不发出可能越过上限（镜像大小加 1 MiB）的写入；只有 ENOSPC 算满盘，EDQUOT 是 `FILL_QUOTA`；低空间步骤要求实际剩余不多于目标，否则 `LOW_SPACE_NOT_REACHED`；失败的填充关闭并删除自己的文件。
+
+轮次复制 `fixture_verify` 已造好的 `backfill-normal` 项目（一份项目，不是整个 fixture 根），`clone_project.rebind`，在 host 首次启动之前种下日志（`host.log.1` 到 `host.log.4` 各恰好 8 MiB，`host.log` 为 8 MiB 减 1 字节，各带自己的标记），再经第二个 `private.Backfill`（`<exec id>-enospc`，登记在 release 组，由 guardian 的收尾结束；决定 1：不直接 `__host`）启动候选。轮转由候选 host 自己的 `RotatingLog` 完成。账本的 host、client、filler、directory 四项各有真实的结束读回，创建关系为 client → host → directory；最终各行写进记录的 `resources`，不是全部 `ended=true` 就记 `ROUND_STOP`。
+
+记录是 `m4/enospc/record.json`，由一处以 `collect.bound_json` 写成（子例形状，`record.gate=false`、`mode=component`），`m4/backfill/phase.json` 的 `enospc_round` 字段给出 name、status、reason 与记录的 sha256。写记录失败时说一行 warning，字段记 `RECORD_WRITE` 并保留已观察到的事实；不写没有执行身份的替代文件。
+
+被强制结束的轮次可能在镜像上留下它的目录。之后的轮次若在镜像根下看到 `lost+found` 以外的名字，或 `lost+found` 里有东西，就以 `FACILITY_DIRTY` 拒绝、列出名字、什么都不启动。清理由 lead 手工做：先确认没有进程使用该挂载（`findmnt` 与 `fuser -m <挂载点>`），再删除列出的 `round-<exec id>` 目录，或按 `test-infra.json` 里该项的 `cleanup` 命令卸载并删除镜像后用 `--m4-clone` 重建。
 
 本部分不读 inputs，也不读 SSE，所以记录里 `low_space.rows_observed` 为 false，不能把它当成“没有 command/input 行”的证明。命令的 `expected_revision` 写 0；若真实 Run 的修订不同，命令失败记入该记录，不记为接受。
 
