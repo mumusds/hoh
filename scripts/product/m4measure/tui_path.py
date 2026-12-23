@@ -1751,26 +1751,32 @@ def anchor_facts(m: Model) -> dict:
     return {'round_trips': trips, 'edits': edits, 'invalid': []}
 
 
+def load_under(events, first: int, end: int) -> dict:
+    """The load under the inputs from `first` (the first one's start) to `end` (the last one's answer), from the bounds of
+    each event's write, never from the time of its own line: `before_mono_ns`, by when the last event forwarded at or before
+    `first` had been; `after_mono_ns`, since when the first one proved to be at or after `end` was; `max_gap_ns`, an upper
+    bound of the longest time between two consecutive writes from the one to the other: the later's `by` minus the earlier's
+    `since` (E7: a line comes after its write, so a time between two lines can be shorter than between the writes). Null: no
+    such event."""
+    wrote = sorted({(e.by, e.since) for e in events})
+    before, after = [w for w in wrote if w[0] <= first][-1:], [w for w in wrote if w[1] >= end][:1]
+    under = [w for w in wrote if before[0] <= w <= after[0]] if before and after else []
+    return {'before_mono_ns': before[0][0] if before else None, 'after_mono_ns': after[0][1] if after else None,
+            'max_gap_ns': sorted([0] + [by - since for (_, since), (by, _) in zip(under, under[1:])])[-1] if under else None}
+
+
 def pace_facts(m: Model) -> dict:
     """tui_judge.pace_clause's facts, per size: the absolute schedule as it was kept (the paced inputs, how late each was sent
     after its slot, the span of their starts) and the load under it, from the proxy's lines alone: the events logged in that
-    span; `before_mono_ns`, by when the last event forwarded at or before the first start had been; `after_mono_ns`, since
-    when the first one proved to be at or after the last answer (a timed-out input's start) was; `max_gap_ns`, an upper bound
-    of the longest time between two consecutive writes from the one to the other: the later's `by` minus the earlier's `since`
-    (E7: a line comes after its write, so a time between two lines can be shorter than between the writes). Null: no such
-    event. The schedule is no part of a latency: a sample starts at its own input line."""
+    span, and `load_under` from the first start to the last answer (a timed-out input's start). The schedule is no part of a
+    latency: a sample starts at its own input line."""
     why = _why(m)
     at = [e.at for e in m.events] if not why else []
-    wrote = sorted({(e.by, e.since) for e in m.events}) if not why else []
     sizes = []
     for size, paced in m.paced if not why else ():
         (_, first, _), (_, last, answer) = paced[0], paced[-1]
-        end = last if answer is None else answer
-        before, after = [w for w in wrote if w[0] <= first][-1:], [w for w in wrote if w[1] >= end][:1]
-        under = [w for w in wrote if before[0] <= w <= after[0]] if before and after else []
         sizes.append({
             'size': size, 'inputs': len(paced), 'late_ns': [start - slot for slot, start, _ in paced],
             'span_ns': last - first, 'events': len([t for t in at if first <= t <= last]),
-            'before_mono_ns': before[0][0] if before else None, 'after_mono_ns': after[0][1] if after else None,
-            'max_gap_ns': sorted([0] + [by - since for (_, since), (by, _) in zip(under, under[1:])])[-1] if under else None})
+            **load_under(m.events, first, last if answer is None else answer)})
     return {'sizes': sizes, 'invalid': why}
