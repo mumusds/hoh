@@ -89,7 +89,7 @@ phase runner 从前者取阶段记录的 reason，即 TEST-064-01 `m4_measure::p
 
 `ENOSPC_CLONE_MIB=2048` 是上界，不是测量值。加数写在 `scripts/dev/test-infra.sh` 的注释里：state.db 784461824、对象 173365637、其余项目文件 143，合一个项目 957827604；索引增长未测，按另一份 state.db 784461824 封顶；WAL 峰值 `2 * 1000 * 4096 = 8192000`（默认 `wal_autocheckpoint` 1000 页，检查点进行时还可以再积一轮）；预置日志 `4 * 8388608 + 8388607 = 41943039`；`min_free` 33554432；余量 67108864。合计 1893087763 字节，约 1805 MiB，向上取 2048 MiB。创建前要求镜像所在文件系统的剩余字节不少于镜像大小再加 1 GiB。
 
-`fixture/disk.py` 的 `on_disk` 仍先拒绝 `/tmp` 与 tmpfs。之后才允许一条已记录的 ext4 回环：`m4.enospc` 或 `m4.enospc_clone`，镜像是项目盘父目录下的普通文件，路径落在该挂载点上。别的 source 仍然失败。tmpfs 不会因为“被记录”而通过。
+`fixture/` 与 `sqlite-helper/` 是 `fixture_verify` 的身份集（`IDENTITY_DIRS`）：其中每个受跟踪的字节都要与预制的百万事件 fixture 的清单一致，改一处就让每次正式运行以 `FIXTURE_PROVENANCE` 失败。`tests/bundle/test_m4measure_identity.py` 固定这份清单，所以这种改动先在 bundle 里失败。要改它就得重新预制 fixture，由 lead 决定。`on_disk` 因此保持原样，只接受项目盘；轮次对自己的挂载点另作证明，不经过它。
 
 轮次在 `scripts/product/m4measure/enospc_round.py`。它不是第六个阶段。`phases._publish_phase` 在 `scale_probe.finish_backfill` 之后调用 `enospc_round.finish`，并且只在 `before_stop` 为假时调用（超时路径当时 host 可能还在）。`gate` 恒为 false，不改变阶段裁决；异常只打一行 warning。记录 `m4/enospc/record.json` 在每条路径上都写，包括设施缺失。没有 `enospc_clone` 时只写 `FAIL` / `FACILITY_MISSING`，不启动 host，也不动 64 MiB 挂载。
 

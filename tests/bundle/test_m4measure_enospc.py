@@ -311,57 +311,6 @@ class Facility(unittest.TestCase):
         unknown = self._run_infra(['--not-a-flag'])
         self.assertEqual(unknown.returncode, 64)
 
-    def test_s2d_disk_allows_a_recorded_ext4_loop_and_still_rejects_tmpfs(self):
-        from unittest import mock
-        from fixture import disk
-        # on_disk refuses /tmp before the recorded-loop allowance, so this tree cannot live there.
-        scratch = ROOT / '.hoh-dev' / 'self-tests' / 'm4t10' / 's2d1'
-        scratch.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix='t10s2d1-disk-', dir=scratch) as d:
-            d = Path(d)
-            parent = d / 'parent'
-            parent.mkdir()
-            image = parent / 'clone.img'
-            image.write_bytes(b'img')
-            mount = d / 'mnt'
-            mount.mkdir()
-            (mount / 'child').mkdir()
-            other = d / 'other'
-            other.mkdir()
-            infra = d / 'test-infra.json'
-            infra.write_text(json.dumps({'m4': {'enospc_clone': {
-                'image': str(image), 'mount': str(mount), 'fstype': 'ext4'}}}))
-            mount_real = os.path.realpath(mount)
-            parent_real = os.path.realpath(parent)
-            other_real = os.path.realpath(other)
-
-            def mount_of(path):
-                real = os.path.realpath(path)
-                if real == mount_real or real.startswith(mount_real + '/'):
-                    return {'mount_point': mount_real, 'source': '/dev/loop9', 'fstype': 'ext4', 'device': '7:9'}
-                if real == other_real or real.startswith(other_real + '/'):
-                    return {'mount_point': other_real, 'source': '/dev/loop1', 'fstype': 'ext4', 'device': '7:1'}
-                return {'mount_point': parent_real, 'source': '/dev/sda2', 'fstype': 'ext4', 'device': '8:2'}
-
-            with mock.patch.object(disk, 'mount_of', side_effect=mount_of):
-                try:
-                    got = disk.on_disk(mount / 'child', parent, infra=infra)
-                except disk.DiskError as exc:
-                    self.fail(f'recorded ext4 loop was refused: {exc}')
-                self.assertTrue(got.get('recorded_ext4_loop'))
-                with self.assertRaises(disk.DiskError) as cm:
-                    disk.on_disk(other, parent, infra=infra)
-                self.assertIn('project disk', str(cm.exception))
-
-            def as_tmpfs(path):
-                del path
-                return {'mount_point': mount_real, 'source': 'tmpfs', 'fstype': 'tmpfs', 'device': '0:99'}
-
-            with mock.patch.object(disk, 'mount_of', side_effect=as_tmpfs):
-                with self.assertRaises(disk.DiskError) as cm:
-                    disk.on_disk(mount, parent, infra=infra)
-                self.assertIn('tmpfs', str(cm.exception))
-
 
 class Rotation(unittest.TestCase):
     def test_s2d_seed_is_four_full_segments_and_a_short_live_log(self):
