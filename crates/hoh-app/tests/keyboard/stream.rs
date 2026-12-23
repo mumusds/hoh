@@ -36,9 +36,23 @@ pub(crate) fn check(bytes: &[u8]) -> Result<(), Violation> {
     Ok(())
 }
 
-/// The same check as [`check`], as the harness `R`.
+/// The same check as [`check`], as the harness `R`. A client that drew anything wrote bytes: an empty stream says that
+/// the output was not read, so it is refused, not passed (T08AU-L-003).
 pub(crate) fn require(bytes: &[u8]) -> R {
+    if bytes.is_empty() {
+        return Err("stream: the byte stream is empty, nothing was checked".into());
+    }
     check(bytes).map_err(|violation| format!("stream: {violation}").into())
+}
+
+#[test]
+fn t08au_l003_require_refuses_an_empty_stream() -> R {
+    let refused = require(b"").expect_err("an empty stream is refused");
+    assert!(
+        refused.to_string().contains("the byte stream is empty"),
+        "{refused}"
+    );
+    require(b"x")
 }
 
 fn finish_csi(bytes: &[u8], start: usize) -> Result<usize, Violation> {
