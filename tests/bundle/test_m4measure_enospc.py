@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -55,6 +56,8 @@ def _low(send=503, pause=202, cancel=202, full=503, code='STORAGE_LOW_SPACE', **
     facts = {'send': {'status': send, 'body': {'code': code}}, 'full': {'status': full, 'body': {'code': code}},
              'pause': {'status': pause}, 'cancel': {'status': cancel}, 'controls_persisted': True,
              'command_row': False, 'input_row': False, 'input_accepted': False, 'public_message': False}
+    for name in ('send', 'pause', 'cancel', 'full'):
+        facts[name].update(late=False, error=None)
     facts.update(flags)
     return facts
 
@@ -806,7 +809,7 @@ class Complete(unittest.TestCase):
 
     def broken(self, value, name='facts'):
         """(field, the facts with that one field missing or of another kind)"""
-        wrong = {bool: [None, 1, 'x'], int: [None, True, -1, 1.5, float('nan'), 'x'], str: [None, '', 1, True],
+        wrong = {type(None): [False, 1, {}], bool: [None, 1, 'x'], int: [None, True, -1, 1.5, float('nan'), 'x'], str: [None, '', 1, True],
                  float: [None, True, -1.0, float('nan'), float('inf'), 'x'], dict: [None, [], 'x', {}],
                  list: [None, {}, 'x', *([[]] if value and name != 'facts.entries' else [])]}[type(value)]
         yield from ((name, item) for item in wrong)
@@ -941,6 +944,14 @@ class Reference(unittest.TestCase):
 
 
 class LowSpace(unittest.TestCase):
+    def test_s2d_a_late_or_failed_request_is_no_answer(self):
+        for key in ('send', 'full', 'pause', 'cancel'):
+            for change in ({'late': True}, {'error': 'request failed'}):
+                with self.subTest(key=key, change=change):
+                    facts = _low()
+                    facts[key].update(change)
+                    self.assertEqual(enospc.judge_low_space(facts)['status'], 'FAIL')
+
     def test_s2d_low_space_rejects_a_202(self):
         got = enospc.judge_low_space(_low(send=202))
         self.assertEqual((got['status'], got['reason']), ('FAIL', 'LOW_SPACE_ACCEPTED'))
@@ -1234,6 +1245,90 @@ class Round(unittest.TestCase):
         self.assertIn('readback', world.field['seen']['steps'])
         self.assertTrue(any('m4/enospc/record.json' in line and 'read-only' in line for line in world.said))
 
+    def test_s2d_no_late_answer_reaches_a_judge_or_recovery(self):
+        for at, change in ((1, {'late': True, 'error': 'late'}), (4, {'late': True}),
+                           (5, {'late': True}), (6, {'error': 'late'})):
+            with self.subTest(at=at):
+                world = World(self)
+                world.answer = lambda got, body: {**got, **change} if len(world.sent) == at else got
+                rec = world.round()
+                self.assertEqual(rec['status'], 'FAIL')
+                self.assertEqual(len(rec['answers']), at)
+                self.assertNotIn('low_space', rec)
+                self.assertFalse(world.alive)
+
+    def test_s2d_stop_after_effect_but_past_work_is_late(self):
+        import private
+        world = World(self)
+        systemctl = private.Private.systemctl
+
+        def late(*args):
+            result = systemctl(*args)
+            time.sleep(3)
+            return result
+        with mock.patch.object(private.Private, 'systemctl', late):
+            rec = world.round(seconds=1.6, CLEANUP_S=.4, WORK_MIN_S=.01)
+        self.assertFalse(world.alive)
+        self.reason(rec, 'ROUND_DEADLINE')
+        self.assertNotIn('rows', rec['steps'])
+
+    def test_s2d_setup_stop_and_record_share_the_bound(self):
+        import collect
+        for where in ('mount', 'client', 'record'):
+            with self.subTest(where=where):
+                world = World(self)
+                if where == 'mount':
+                    world.patch(mock.patch.object(enospc, '_mountinfo', side_effect=lambda: time.sleep(3)))
+                elif where == 'client':
+                    world.client_state = OSError(errno.EIO, 'unit')
+                else:
+                    world.patch(mock.patch.object(collect, 'bound_json', side_effect=lambda *args: time.sleep(3)))
+                start = time.monotonic()
+                world.round(seconds=.8, CLEANUP_S=.35, WORK_MIN_S=.01)
+                self.assertLess(time.monotonic() - start, 1.5)
+                self.assertEqual(world.field['status'], 'FAIL')
+                if where == 'mount':
+                    self.assertEqual(world.calls, [])
+                if where == 'record':
+                    self.assertIsNone(world.field['record'])
+
+    def test_s2d_signals_wait_until_stop_fillers_and_record_are_done(self):
+        """R-208. Deliver one real signal to this thread during an emergency stop or the bound write."""
+        import proc
+        import release
+        import collect
+        pid = os.getpid()
+        start = proc.start_time(pid)
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        for when in ('stop', 'write'):
+            with self.subTest(when=when):
+                world = World(self)
+                world.answer = mock.Mock(side_effect=OSError('abort after fill'))
+                seen = []
+                write = collect.bound_json
+
+                def interrupt():
+                    self.assertGreater(pid, 1)
+                    self.assertEqual((os.getpid(), proc.start_time(pid)), (pid, start))
+                    signal.raise_signal(signal.SIGTERM)
+                    seen.append(signal.sigpending())
+
+                def save(*args):
+                    if when == 'write':
+                        interrupt()
+                    write(*args)
+                if when == 'stop':
+                    world.stopped = interrupt
+                with mock.patch.object(collect, 'bound_json', save), mock.patch.object(
+                        release, 'run', lambda *args: world.round()):
+                    rc = release.entry('backfill', None, world.ev, world.said.append)
+                self.assertEqual(rc, 143)
+                self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []), mask)
+                self.assertEqual(seen, [{signal.SIGTERM}])
+                self.assertFalse(world.alive)
+                self.assertFalse(list(world.mount.glob('*/filler-*')))
+                self.assertTrue(all(self.ends(world.saved()).values()))
+
     def test_s2d_a_step_ends_with_the_round_s_bound(self):
         """S2D1-R-108: a copy that hangs is ended by the work's bound; the cleanup has its own part."""
         world = World(self)
@@ -1430,6 +1525,28 @@ class Phase(unittest.TestCase):
         self.assertEqual((summary['enospc_round']['status'], summary['enospc_round']['reason']),
                          ('FAIL', 'FACILITY_MISSING'))
         self.assertFalse(world.saved()['gate'])
+
+    def test_s2d_phase_start_not_dispatch_starts_the_budget(self):
+        """R-206. Simulate the phase gate taking 7 s and input reads another 5 s."""
+        import backfill
+        import phases
+        world, got = World(self), {}
+        start = time.monotonic()
+
+        def dispatch(*args, **kwargs):
+            with mock.patch.dict(os.environ, kwargs.get('env', {})), \
+                    mock.patch.object(backfill, 'deadline_now', return_value=start + 12), \
+                    mock.patch.object(enospc_round, 'run', side_effect=lambda *a: got.update(end=a[2].end)):
+                self.phase(world)
+            raise StopIteration
+        with mock.patch.dict(os.environ, {'HOH_M4_LOCKS': 'fixture', 'HOH_M4_FEASIBILITY': '0'}), \
+                mock.patch.object(phases, 'record_dir', return_value=world.ev / 'm4/phases'), \
+                mock.patch.object(phases.locks, 'verify_inherited', return_value={'exec_id': world.exec_id, 'gate': False}), \
+                mock.patch.object(phases.client, 'from_env', return_value={'ok': True}), \
+                mock.patch.object(phases.lifecycle, 'bounded', return_value=560), \
+                mock.patch.object(phases.lifecycle, 'Scoped', dispatch), self.assertRaises(StopIteration):
+            phases._run_phase(mock.Mock(), 'backfill', ['unused'], None, dict.fromkeys(phases.PHASES, 500), world.said.append)
+        self.assertAlmostEqual(got['end'], start + 500 - backfill.ROUND_RESERVE_S, delta=1)
 
     def test_s2d_the_round_gets_the_phase_s_time_less_a_reserve(self):
         import backfill
