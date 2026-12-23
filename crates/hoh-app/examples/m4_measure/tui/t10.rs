@@ -1,0 +1,1520 @@
+//! AC-015-05 and AC-064-02 (M4-T10 S2-C C1): one attach to a Run with one large Tool block, scenario `t10-block`. The plan
+//! holds public expectations only (the producer's rule and its marker rows); this program owns every key, clock and
+//! predicate. The PTY run and the replay execute it over Section's Env, as they do T05's.
+//!
+//! The session: the reaches in Focus, then in Workspace (the block opened in fullscreen; FIRST and LAST by Home and End;
+//! FIRST, MIDDLE and LAST by the block search; one round trip of pages from MIDDLE), then for each size a bounded burst of
+//! events with the plan's inputs on an absolute schedule, one per [`PACE_NS`]. The latency of an input runs from its `input`
+//! line, written just before its bytes: the schedule says when an input is sent, never when it counts. A send later than
+//! its slot is seen in the journal (the slot is computed from the first paced input's line); it is never sent again.
+//!
+//! A step's class is fixed by its key ([`KEYS`]), before the run: `reach` steps move to a place and are never an input
+//! sample, however fast; every other key is an input sample, however slow. A search key is an input: its sample ends at
+//! the first screen that shows that key's own effect (the prompt, the query so far, the status the client draws for the
+//! query); the hit it leads to is a reach, a `sight` line of the frame that shows it (lead ruling Q6).
+use super::{Env, MS, Opts, Predicate, R, SECOND, Section, Size, Stop, holds};
+use crate::screen::{End, Frame, editor_text};
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// RED: the scenario's parts exist, their behaviour does not yet.
+fn burst_file(size: Size, ext: &str) -> String {
+    format!("burst-{}.{ext}", size.name())
+}
+
+pub(super) const NAME: &str = "t10-block";
+pub(super) const SIZES: [Size; 2] = [
+    Size { cols: 80, rows: 24 },
+    Size {
+        cols: 180,
+        rows: 40,
+    },
+];
+/// The input schedule's step (plan 3.4, Q4, Q9).
+const PACE_NS: i64 = 30 * MS;
+/// The event load's rate (events a second).
+const RATE: u64 = 40;
+/// A reach's own facility bound: a hit or a page that takes longer ends the run. Never an input's.
+const REACH_NS: i64 = 60 * SECOND;
+/// After a late input in a burst: how long the state it leads to may still take. Nothing is sent meanwhile.
+const LATE_NS: i64 = 5 * SECOND;
+/// The bytes of a producer row (fixtures/tool20.py `_body`).
+const ROW: u64 = 64;
+/// One unit of the paced inputs: three characters, their three erasures, the list, a page there and back, the editor.
+const UNIT: usize = 10;
+/// One unit in this many has its edit's anchor seen before and after.
+const EDIT_EVERY: usize = 10;
+
+/// Every key of the scenario with its class (tui_rules.T10_KEYS, the same table: tests/bundle/test_m4measure_tui.py).
+pub(super) const KEYS: [(&str, &str); 15] = [
+    ("paced_type", "paced"),
+    ("paced_erase", "paced"),
+    ("paced_scope", "paced"),
+    ("paced_page", "paced"),
+    ("find", "input"),
+    ("query", "input"),
+    ("ask", "input"),
+    ("reach_scope", "reach"),
+    ("reach_select", "reach"),
+    ("reach_open", "reach"),
+    ("reach_edge", "reach"),
+    ("reach_page", "reach"),
+    ("reach_back", "reach"),
+    ("reach_palette", "reach"),
+    ("reach_enter", "reach"),
+];
+
+fn is_reach(key: &str) -> bool {
+    KEYS.iter().any(|(k, class)| *k == key && *class == "reach")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Plan {
+    scenario: String,
+    exec_id: String,
+    project: String,
+    run_id: String,
+    /// The role whose session holds the block: Focus's member.
+    reader_role: String,
+    block_id: String,
+    bytes: u64,
+    nonce: String,
+    /// The paced inputs of each size.
+    inputs: usize,
+    markers: [Marker; 3],
+    classes: BTreeMap<String, String>,
+}
+
+/// A marker with the rows the producer wrote around it: `hit`, what the screen shows from its first byte on.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Marker {
+    name: String,
+    text: String,
+    offset: u64,
+    hit: Vec<String>,
+}
+
+const MARKERS: [&str; 3] = ["first", "middle", "last"];
+
+fn valid_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
+}
+
+/// The producer's row `i` of a body of `bytes`, without its LF (tool20.py `_body`): the driver's own copy of the rule,
+/// never read from the product.
+fn row(bytes: u64, nonce: &str, i: u64) -> String {
+    let letters = |from: u64, n: usize| -> String {
+        (0..n as u64)
+            .map(|k| char::from(b'a' + u8::try_from((from + k) % 26).unwrap_or(0)))
+            .collect()
+    };
+    let last = bytes / ROW - 1;
+    if i == 0 {
+        let marker = format!("M4T10-FIRST-{nonce}");
+        let from = marker.len() - 24;
+        return format!("{marker}{}", letters(from as u64, 39 - from));
+    }
+    let mut text = format!("{i:010} {}", letters(i % 26, 52));
+    if i == last {
+        let marker = format!("M4T10-LAST-{nonce}");
+        text.truncate(64 - marker.len());
+        text.push_str(&marker);
+    } else if i == bytes / 2 / ROW {
+        let marker = format!("M4T10-MIDDLE-{nonce}");
+        text.replace_range(..marker.len(), &marker);
+    }
+    text
+}
+
+impl Plan {
+    pub(super) fn parse(raw: &[u8]) -> R<Self> {
+        // The original bytes, so a duplicate member cannot hide behind a Value.
+        let plan: Self = serde_json::from_slice(raw)?;
+        Ok(plan)
+    }
+
+    fn row(&self, i: u64) -> String {
+        row(self.bytes, &self.nonce, i)
+    }
+
+    /// The events of one burst: enough to cover the inputs' schedule with a tail.
+    fn events(&self) -> u64 {
+        if self.inputs == 1000 { 1300 } else { 120 }
+    }
+
+    pub(super) fn validate_options(&self, opts: &Opts, project: &Path) -> R {
+        if opts.opt("scenario") != Some(NAME)
+            || opts.get("run")? != self.run_id
+            || project != Path::new(&self.project)
+            || !opts
+                .get("tui-unit")?
+                .strip_prefix(&format!("hoh-m4-tui-{}-", self.exec_id))
+                .is_some_and(|n| n.parse::<u64>().is_ok_and(|n| n > 0))
+            || ["inputs", "sizes", "submits", "settle-ms", "bound-ms"]
+                .iter()
+                .any(|k| opts.given(k))
+        {
+            return Err("T10 options do not match the plan".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn types(&self, token: &[u8]) -> bool {
+        self.markers.iter().any(|m| holds(m.text.as_bytes(), token))
+            || holds(TYPED.as_bytes(), token)
+    }
+}
+
+const TYPED: &str = "abc";
+/// The product's texts the predicates read (crates/hoh-client/src/tui/app.rs, app/blocks.rs).
+const EDITOR: &str = "> 焦点 editor";
+const LIST: &str = "> 焦点 list";
+const FULL: &str = "全屏 tool ";
+const PALETTE: &str = "命令面板";
+const MEMBERS: &str = "选择聚焦";
+const PROMPT: &str = "块内搜索 · ";
+
+fn has(f: &Frame, text: &str) -> bool {
+    f.rows.iter().any(|r| r.contains(text))
+}
+
+/// The selected entries' rows: `> ` before an entry, not the scope's own marker and not the editor.
+fn chosen(f: &Frame) -> Vec<&str> {
+    let body = f.rows.len().saturating_sub(4);
+    f.rows[..body]
+        .iter()
+        .filter_map(|r| r.strip_prefix('>'))
+        .map(str::trim_start)
+        .filter(|r| !r.is_empty() && !r.starts_with("焦点"))
+        .collect()
+}
+
+fn tool_chosen(f: &Frame) -> bool {
+    chosen(f).iter().any(|r| {
+        r.strip_prefix('#')
+            .and_then(|r| r.split_once(' '))
+            .is_some_and(|(_, kind)| kind.trim_start().starts_with("public.tool_"))
+    })
+}
+
+/// A member's own message row: `#N public.message`. The Workspace names the role before the number (`助手 <role> · #N`).
+fn focused(f: &Frame) -> bool {
+    f.rows.iter().any(|r| {
+        r.trim_start_matches("> ")
+            .strip_prefix('#')
+            .is_some_and(|r| {
+                r.trim_start_matches(|c: char| c.is_ascii_digit())
+                    .trim_start()
+                    .starts_with("public.message ")
+            })
+    })
+}
+
+/// The row of a boxed list that is selected (`│> label`).
+fn boxed(f: &Frame) -> Option<&str> {
+    f.rows
+        .iter()
+        .find_map(|r| r.strip_prefix('│')?.strip_prefix("> "))
+}
+
+/// What the screen shows of the block's body: the row of the screen it starts on, the producer's row there, how many
+/// follow one another by the producer's rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Body {
+    at: usize,
+    top: u64,
+    count: u64,
+}
+
+impl Plan {
+    /// The block's id as the fullscreen header names it (wrapped at the terminal's width).
+    fn header(&self, f: &Frame) -> Option<String> {
+        let at = f.rows.iter().position(|r| r.starts_with(FULL))?;
+        let joined = f.rows[at..].iter().take(8).cloned().collect::<String>();
+        let id = joined.strip_prefix(FULL)?.split_once('·')?.0.trim_end();
+        Some(id.to_owned())
+    }
+
+    fn open(&self, f: &Frame) -> bool {
+        self.header(f).is_some_and(|id| id == self.block_id)
+    }
+
+    fn body(&self, f: &Frame) -> Option<Body> {
+        if !self.open(f) {
+            return None;
+        }
+        let middle = self.bytes / 2 / ROW;
+        let number = |text: &str| -> Option<u64> {
+            let digits = text
+                .get(..10)
+                .filter(|d| d.bytes().all(|b| b.is_ascii_digit()));
+            match digits {
+                Some(d) => d.parse().ok(),
+                None => [0, middle].into_iter().find(|&i| self.row(i) == text),
+            }
+        };
+        let (at, top) = f
+            .rows
+            .iter()
+            .enumerate()
+            .find_map(|(at, r)| Some((at, number(r.strip_prefix("  ")?)?)))?;
+        let count = (top..self.bytes / ROW)
+            .zip(&f.rows[at..])
+            .take_while(|(i, r)| r.strip_prefix("  ") == Some(self.row(*i).as_str()))
+            .count() as u64;
+        (count > 0).then_some(Body { at, top, count })
+    }
+
+    fn top(&self, f: &Frame) -> Option<u64> {
+        self.body(f).map(|b| b.top)
+    }
+
+    fn ends(&self, f: &Frame) -> bool {
+        self.body(f)
+            .is_some_and(|b| b.count > 1 && b.top + b.count == self.bytes / ROW)
+    }
+
+    /// The hit of a search as the screen shows it: the screen row of the match and the offset the status row names.
+    fn hit(&self, f: &Frame, m: &Marker) -> Option<(usize, u64)> {
+        if !self.open(f) {
+            return None;
+        }
+        let status = format!("  搜索 {} · 字节 ", m.text);
+        let offset = f.rows.iter().find_map(|r| {
+            r.strip_prefix(status.as_str())?
+                .split(' ')
+                .next()?
+                .parse()
+                .ok()
+        })?;
+        let at = f.rows.windows(m.hit.len()).position(|w| {
+            w.iter()
+                .zip(&m.hit)
+                .all(|(r, want)| r.strip_prefix("  ") == Some(want.as_str()))
+        })?;
+        (offset == m.offset).then_some((at, offset))
+    }
+}
+
+/// The marker's text on a screen row: from its prefix, as many characters as a marker has.
+fn marker_on(row: &str, m: &Marker) -> Option<String> {
+    let prefix = &m.text[..m.text.len() - 16];
+    let from = row.find(prefix)?;
+    row.get(from..from + m.text.len()).map(str::to_owned)
+}
+
+struct Confirmation<'a> {
+    input: u64,
+    name: String,
+    holds: Box<dyn Fn(&Frame) -> bool + 'a>,
+    stable: bool,
+}
+
+struct Script<'a, 's, 'e, E: Env> {
+    plan: &'a Plan,
+    section: &'s mut Section<'e, E>,
+    last: Option<Confirmation<'a>>,
+    /// The frames from the last input's hit on, with their lines' seqs: what a sight may be of.
+    seen: Vec<(Frame, u64)>,
+    view: &'static str,
+    draft: &'static str,
+    /// Inside a burst: a late input is recorded, and the script goes on.
+    loaded: bool,
+}
+
+impl<'a, E: Env> Script<'a, '_, '_, E> {
+    fn frame(&self) -> R<&Frame> {
+        self.section
+            .screen
+            .frame()
+            .ok_or_else(|| "no completed frame".into())
+    }
+
+    fn take(&mut self, read: i64, bytes: &[u8]) {
+        for (frame, seq, _) in self.section.feed(read, bytes) {
+            if let Some(c) = &mut self.last {
+                c.stable &= (c.holds)(&frame);
+            }
+            self.seen.push((frame, seq));
+        }
+    }
+
+    /// The previous input's state holds at every completed frame since its hit, and now: its `check` line.
+    fn check(&mut self) -> R {
+        while let Some((read, bytes)) = self.section.next_ready() {
+            self.take(read, &bytes);
+        }
+        if self.section.ended_at.is_some() {
+            return Err(Stop::Invalid("T10 terminal ended".into()).into());
+        }
+        if self.section.env.term() {
+            return Err(Stop::Signal.into());
+        }
+        let Some(c) = &self.last else {
+            return self.section.check_chain("T10 attach");
+        };
+        let ok = c.stable && (c.holds)(self.frame()?);
+        self.section
+            .env
+            .line("check", Some(c.input), json!({"ok": ok}));
+        if ok {
+            return Ok(());
+        }
+        Err(Stop::Invalid(format!("T10 retracted {}", c.name)).into())
+    }
+
+    /// One key: its `input` line just before its bytes, then the first completed frame at which `predicate` holds. The
+    /// line's stamp, the start of its latency.
+    fn act(
+        &mut self,
+        key: &'static str,
+        bytes: &[u8],
+        name: impl Into<String>,
+        predicate: impl Fn(&Frame) -> bool + 'a,
+    ) -> R<i64> {
+        let draft = self.draft;
+        let holds = move |f: &Frame| f.editor_row() == editor_text(draft) && predicate(f);
+        self.send(key, name.into(), Box::new(holds), |s| {
+            s.section.write_input(bytes)
+        })
+    }
+
+    fn send(
+        &mut self,
+        key: &'static str,
+        name: String,
+        holds: Box<dyn Fn(&Frame) -> bool + 'a>,
+        write: impl FnOnce(&mut Self) -> R,
+    ) -> R<i64> {
+        self.check()?;
+        if holds(self.frame()?) {
+            return Err(Stop::Invalid(format!("T10 already satisfied: {name}")).into());
+        }
+        let bound = if is_reach(key) {
+            REACH_NS
+        } else {
+            self.section.start.bound_ns
+        };
+        let (input, start) = self.section.input_line(key, name.clone(), true);
+        write(self)?;
+        self.last = None;
+        self.seen.clear();
+        let deadline = start.saturating_add(bound);
+        let mut hit = None;
+        let mut stable = true;
+        while hit.is_none()
+            && let Some((read, bytes)) = self.section.next(deadline)?
+        {
+            for (frame, seq, at) in self.section.feed(read, &bytes) {
+                if hit.is_some() {
+                    stable &= holds(&frame);
+                } else if holds(&frame) {
+                    hit = Some((read, seq, at));
+                } else {
+                    continue;
+                }
+                self.seen.push((frame, seq));
+            }
+        }
+        self.section.awaiting = None;
+        let status = match hit {
+            Some((read, ..)) if read < start => "premature",
+            Some((.., visible)) if visible > deadline => "late",
+            Some(_) => "seen",
+            None => "timeout",
+        };
+        match hit {
+            Some((_, seq, _)) => {
+                self.section
+                    .env
+                    .line("outcome", Some(seq), json!({"status": status}))
+            }
+            None => self.section.env.line("timeout", Some(input), json!({})),
+        };
+        if status == "premature" {
+            return Err(Stop::Invalid(format!("T10 premature {name}")).into());
+        }
+        let missed = status != "seen";
+        self.last = Some(Confirmation {
+            input,
+            name: name.clone(),
+            holds,
+            stable,
+        });
+        if missed && self.loaded {
+            // Recorded above, never sent again: under the load there is no quiet screen to wait for, so the state itself
+            // is waited for; the chain's check follows as after any input.
+            self.reached(&name)?;
+        } else if missed {
+            self.section.settled(input, &name)?;
+            let _ = self.check();
+            return Err(Stop::Required(name).into());
+        }
+        Ok(start)
+    }
+
+    /// After a late input: its state on the screen within [`LATE_NS`].
+    fn reached(&mut self, name: &str) -> R {
+        let end = self.section.env.clock().saturating_add(LATE_NS);
+        let mut held = self.last.take().ok_or("no input")?;
+        while !(held.holds)(self.frame()?) {
+            let Some((read, bytes)) = self.section.next(end)? else {
+                return Err(Stop::Invalid(format!("T10 never reached {name}")).into());
+            };
+            self.take(read, &bytes);
+        }
+        held.stable = true;
+        self.last = Some(held);
+        Ok(())
+    }
+
+    /// The first frame since the last input's hit at which `find` finds something, within a reach's bound.
+    fn sighted<T>(&mut self, name: &str, find: impl Fn(&Frame) -> Option<T>) -> R<(u64, T)> {
+        let end = self.section.env.clock().saturating_add(REACH_NS);
+        let mut from = 0;
+        loop {
+            if let Some(found) = self.seen[from..]
+                .iter()
+                .find_map(|(f, seq)| Some((*seq, find(f)?)))
+            {
+                return Ok(found);
+            }
+            from = self.seen.len();
+            let Some((read, bytes)) = self.section.next(end)? else {
+                return Err(Stop::Required(name.to_owned()).into());
+            };
+            self.take(read, &bytes);
+        }
+    }
+
+    /// A `sight` line: what the frame `of` shows at `row`, in the block at `offset`.
+    fn sight(&self, of: u64, via: &str, name: Option<&str>, row: usize, text: &str, offset: u64) {
+        let _ = (of, via, name, row, text, offset);
+    }
+
+    /// The body's place on the last completed frame: its first row, by the producer's rule.
+    fn anchor(&mut self, via: &str) -> R {
+        let plan = self.plan;
+        let (of, (at, top)) =
+            self.sighted("T10 anchor", |f| plan.body(f).map(|b| (b.at, b.top)))?;
+        self.sight(of, via, None, at, &plan.row(top), top * ROW);
+        Ok(())
+    }
+
+    // ---- the reaches ----
+
+    fn list(&mut self) -> R {
+        if has(self.frame()?, LIST) {
+            return Ok(());
+        }
+        self.act("reach_scope", b"\t", "list", |f| has(f, LIST))?;
+        Ok(())
+    }
+
+    fn editor(&mut self) -> R {
+        self.act("reach_scope", b"\t", "editor", |f| has(f, EDITOR))?;
+        Ok(())
+    }
+
+    /// The Tool block selected in the list: Up from its newest entry on.
+    fn pick(&mut self) -> R {
+        self.list()?;
+        for _ in 0..200 {
+            let before: Vec<String> = chosen(self.frame()?)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            if tool_chosen(self.frame()?) {
+                return Ok(());
+            }
+            self.act("reach_select", b"\x1b[A", "older entry", move |f| {
+                let now = chosen(f);
+                !now.is_empty() && now != before
+            })?;
+        }
+        Err(Stop::Required("T10 Tool block in the list".into()).into())
+    }
+
+    fn open(&mut self) -> R {
+        let plan = self.plan;
+        self.act("reach_open", b"f", "fullscreen", |f| plan.top(f) == Some(0))?;
+        Ok(())
+    }
+
+    /// Home, or End, where the first or the last marker stands.
+    fn edge(&mut self, last: bool) -> R {
+        let plan = self.plan;
+        let marker = &plan.markers[if last { 2 } else { 0 }];
+        let (bytes, name) = if last {
+            (b"\x1b[F", "end")
+        } else {
+            (b"\x1b[H", "home")
+        };
+        self.act("reach_edge", bytes, name, move |f| {
+            if last {
+                plan.ends(f)
+            } else {
+                plan.top(f) == Some(0)
+            }
+        })?;
+        let (of, (at, text, offset)) = self.sighted(name, |f| {
+            let b = plan.body(f)?;
+            let (at, i) = if last {
+                (
+                    b.at + usize::try_from(b.count - 1).ok()?,
+                    b.top + b.count - 1,
+                )
+            } else {
+                (b.at, b.top)
+            };
+            let shown = f.rows.get(at)?.strip_prefix("  ")?;
+            let text = marker_on(shown, marker)?;
+            Some((at, text, i * ROW + shown.find("M4T10-")? as u64))
+        })?;
+        self.sight(of, "page", Some(&marker.name), at, &text, offset);
+        Ok(())
+    }
+
+    /// One search: its keys are inputs, each seen by its own effect; its hit is a reach.
+    fn search(&mut self, marker: &'a Marker) -> R {
+        let plan = self.plan;
+        self.act("find", b"/", "search prompt", |f| has(f, PROMPT))?;
+        for n in 1..=marker.text.len() {
+            let typed = format!("{PROMPT}{} · Enter", &marker.text[..n]);
+            self.act(
+                "query",
+                &marker.text.as_bytes()[n - 1..n],
+                format!("query {n}"),
+                move |f| has(f, &typed),
+            )?;
+        }
+        let status = format!("  搜索 {} · ", marker.text);
+        self.act("ask", b"\r", format!("search {}", marker.name), move |f| {
+            plan.open(f) && f.rows.iter().any(|r| r.starts_with(&status))
+        })?;
+        let (of, (at, offset, text)) = self.sighted(&format!("hit {}", marker.name), |f| {
+            let (at, offset) = plan.hit(f, marker)?;
+            Some((at, offset, marker_on(&f.rows[at], marker)?))
+        })?;
+        self.sight(of, "search", Some(&marker.name), at, &text, offset);
+        Ok(())
+    }
+
+    /// Pages away from where the body stands, then as many back.
+    fn round_trip(&mut self) -> R {
+        let plan = self.plan;
+        // The search's status can show before its hit: the anchor is of the hit's frame, the last one.
+        self.now()?;
+        self.anchor("round_trip")?;
+        let mut tops = Vec::new();
+        for _ in 0..3 {
+            tops.push(self.page("reach_page")?);
+        }
+        for top in tops.into_iter().rev() {
+            self.act(
+                "reach_page",
+                b"\x1b[5~",
+                format!("page back to row {top}"),
+                move |f| plan.top(f) == Some(top),
+            )?;
+        }
+        self.anchor("round_trip")
+    }
+
+    /// One page on: the producer's row before it, where the page back returns.
+    fn page(&mut self, key: &'static str) -> R<u64> {
+        let plan = self.plan;
+        self.check()?;
+        let b = plan.body(self.frame()?).ok_or("no body to page")?;
+        let next = b.top + b.count;
+        self.act(
+            key,
+            b"\x1b[6~",
+            format!("page on to row {next}"),
+            move |f| plan.top(f) == Some(next),
+        )?;
+        Ok(b.top)
+    }
+
+    /// The command palette's `label`, run.
+    fn palette(&mut self, label: &str, done: impl Fn(&Frame) -> bool + 'a) -> R {
+        self.act("reach_palette", b"\x10", "palette", |f| has(f, PALETTE))?;
+        self.down_to(&format!("{label}  ["))?;
+        self.act("reach_enter", b"\r", format!("run {label}"), done)?;
+        Ok(())
+    }
+
+    /// Down in a boxed list until its selected row starts with `label`.
+    fn down_to(&mut self, label: &str) -> R {
+        for _ in 0..40 {
+            let at = boxed(self.frame()?).ok_or("no selected row")?.to_owned();
+            if at.starts_with(label) {
+                return Ok(());
+            }
+            self.act("reach_select", b"\x1b[B", "next row", move |f| {
+                boxed(f).is_some_and(|r| r != at)
+            })?;
+        }
+        Err(Stop::Required(format!("T10 no row {label}")).into())
+    }
+
+    /// Focus on the block's role, its member's view shown to be that role's.
+    fn focus(&mut self) -> R {
+        self.palette("聚焦", |f| has(f, MEMBERS))?;
+        let role = &self.plan.reader_role;
+        self.down_to(&format!("{role} "))?;
+        self.act("reach_enter", b"\r", "focus the member", |f| {
+            !has(f, MEMBERS) && (has(f, EDITOR) || has(f, LIST))
+        })?;
+        let title = format!("聚焦 {role}");
+        self.older(move |f| f.rows.contains(&title))?;
+        // Until the member's own rows are read, a key of the list scrolls and selects nothing.
+        self.sighted("T10 the member's rows", |f| focused(f).then_some(()))?;
+        self.view = "focus";
+        Ok(())
+    }
+
+    /// Pages toward older entries until the screen says which view this is.
+    fn older(&mut self, names: impl Fn(&Frame) -> bool) -> R {
+        let body = |f: &Frame| f.rows[1..f.rows.len().saturating_sub(4)].to_vec();
+        for _ in 0..200 {
+            if names(self.frame()?) {
+                return Ok(());
+            }
+            let before = body(self.frame()?);
+            self.act("reach_page", b"\x1b[5~", "older entries", move |f| {
+                body(f) != before
+            })?;
+        }
+        Err(Stop::Required("T10 the view's own row".into()).into())
+    }
+
+    /// Back to the Workspace from the focused member's fullscreen block.
+    fn workspace(&mut self) -> R {
+        let plan = self.plan;
+        // One layer per Esc: the search's result, the fullscreen block, the list.
+        self.act("reach_back", b"\x1b", "leave the search", |f| {
+            plan.open(f) && !f.rows.iter().any(|r| r.starts_with("  搜索 "))
+        })?;
+        self.act("reach_back", b"\x1b", "leave fullscreen", |f| {
+            !plan.open(f) && has(f, LIST)
+        })?;
+        self.act("reach_back", b"\x1b", "leave the list", |f| has(f, EDITOR))?;
+        self.palette("工作区", |f| {
+            !has(f, PALETTE) && (has(f, EDITOR) || has(f, LIST))
+        })?;
+        self.older(|f| {
+            !focused(f)
+                && f.rows
+                    .iter()
+                    .any(|r| r.trim_start_matches("> ").starts_with("助手 "))
+        })?;
+        self.view = "workspace";
+        self.pick()
+    }
+
+    fn reaches(&mut self) -> R {
+        let [first, middle, last] = &self.plan.markers;
+        self.open()?;
+        self.edge(true)?;
+        self.edge(false)?;
+        self.search(first)?;
+        self.search(middle)?;
+        self.round_trip()?;
+        self.search(last)
+    }
+
+    // ---- the paced inputs ----
+
+    /// One size's inputs inside one burst (plan 3.4), from the body's first page and the editor.
+    fn burst(&mut self, size: Size) -> R {
+        let _ = size;
+        for k in 0..self.plan.inputs {
+            self.paced(k)?;
+        }
+        self.check()
+    }
+
+    /// The paced input `k`: its start.
+    fn paced(&mut self, k: usize) -> R<i64> {
+        let plan = self.plan;
+        let edit = (k / UNIT).is_multiple_of(EDIT_EVERY);
+        let n = k % UNIT;
+        match n {
+            0..=2 => {
+                if n == 0 && edit {
+                    self.now()?;
+                    self.anchor("edit")?;
+                }
+                self.draft = &TYPED[..=n];
+                self.edit("paced_type", &TYPED.as_bytes()[n..=n], self.draft)
+            }
+            3..=5 => {
+                self.draft = &TYPED[..5 - n];
+                let start = self.edit("paced_erase", b"\x7f", self.draft)?;
+                if n == 5 && edit {
+                    self.anchor("edit")?;
+                }
+                Ok(start)
+            }
+            6 => self.act("paced_scope", b"\t", "list", |f| has(f, LIST)),
+            7 => {
+                let b = plan.body(self.frame()?).ok_or("no body to page")?;
+                let next = b.top + b.count;
+                self.act("paced_page", b"\x1b[6~", "page on", move |f| {
+                    plan.top(f) == Some(next)
+                })
+            }
+            8 => self.act("paced_page", b"\x1b[5~", "page back", |f| {
+                plan.top(f) == Some(0)
+            }),
+            _ => self.act("paced_scope", b"\t", "editor", |f| has(f, EDITOR)),
+        }
+    }
+
+    /// What a sight may be of from here: the last completed frame that is already on the screen.
+    fn now(&mut self) -> R {
+        self.check()?;
+        if let Some(last) = self.seen.pop() {
+            self.seen = vec![last];
+        }
+        Ok(())
+    }
+
+    fn edit(&mut self, key: &'static str, bytes: &[u8], line: &'static str) -> R<i64> {
+        self.act(key, bytes, format!("editor {line}"), move |f| {
+            f.end == End::ShowCup && f.cursor == f.size.cursor_after(line)
+        })
+    }
+
+    /// The size's end: a quiet screen (the 300 ms rule, after the burst), then the chain's check.
+    fn end(&mut self) -> R {
+        let phase = self.section.phase_line.ok_or("missing T10 phase")?;
+        self.check()?;
+        self.section.settled(phase, "T10 end of a size")?;
+        self.check()
+    }
+
+    fn resize(&mut self, size: Size) -> R {
+        let plan = self.plan;
+        self.check()?;
+        let frame = Predicate::Frame {
+            size,
+            line: self.draft.to_owned(),
+            after_clear: Some(self.section.screen.clears()),
+        };
+        self.section.phase(size);
+        let name = frame.text();
+        let holds = move |f: &Frame| frame.holds_at(f) && plan.top(f) == Some(0);
+        self.send("resize", name, Box::new(holds), move |s| {
+            s.section.env.set_winsize(size, s.section.parsed)?;
+            s.section.screen.resize(size)?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+}
+
+impl Plan {
+    pub(super) fn execute<E: Env>(&self, section: &mut Section<'_, E>) -> R {
+        let mut script = Script {
+            plan: self,
+            section,
+            last: None,
+            seen: Vec::new(),
+            view: "workspace",
+            draft: "",
+            loaded: false,
+        };
+        script.check()?;
+        if !script.frame()?.rows[0].contains(&format!("run {} ", self.run_id)) {
+            return Err(Stop::Invalid("T10 attach identity".into()).into());
+        }
+        // The scope's marker shows once the focus has moved: from here on every screen names its scope.
+        script.list()?;
+        script.focus()?;
+        script.pick()?;
+        script.reaches()?;
+        script.workspace()?;
+        script.reaches()?;
+        script.edge(false)?;
+        script.editor()?;
+        script.burst(SIZES[0])?;
+        script.end()?;
+        script.resize(SIZES[1])?;
+        // The search keys and the hit's own time at this size too (Q6: per size).
+        script.list()?;
+        script.search(&self.markers[1])?;
+        script.search(&self.markers[2])?;
+        script.edge(false)?;
+        script.editor()?;
+        script.burst(SIZES[1])?;
+        script.end()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{View, live, run_over, start_of};
+    use super::super::tui_env::Live;
+    use super::super::{Expect, Program, R};
+    use super::*;
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use serde_json::Value;
+    use std::os::fd::OwnedFd;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    const NONCE: &str = "0123456789abcdef";
+    const BLOCK: &str = "r1-tool/attempt-1/tool/exec-1";
+    const LAST: u64 = 81_919;
+
+    /// A plan for the component's 5 MiB block, the marker rows by hand (tests/bundle/test_m4measure_t10.py has the 100 MiB
+    /// ones).
+    fn plan() -> Value {
+        json!({
+            "scenario": "t10-block", "exec_id": "x1", "project": "/p", "run_id": "r1", "reader_role": "t05reader",
+            "block_id": BLOCK, "bytes": 5_242_880, "nonce": NONCE, "inputs": 40,
+            "markers": [
+                {"name": "first", "text": "M4T10-FIRST-0123456789abcdef", "offset": 0, "hit": [
+                    "M4T10-FIRST-0123456789abcdefefghijklmnopqrstuvwxyzabcdefghijklm",
+                    "0000000001 bcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyza"]},
+                {"name": "middle", "text": "M4T10-MIDDLE-0123456789abcdef", "offset": 2_621_440, "hit": [
+                    "M4T10-MIDDLE-0123456789abcdefcdefghijklmnopqrstuvwxyzabcdefghij",
+                    "0000040961 lmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk"]},
+                {"name": "last", "text": "M4T10-LAST-0123456789abcdef", "offset": 5_242_853, "hit": [
+                    "M4T10-LAST-0123456789abcdef"]},
+            ],
+            "classes": {
+                "paced_type": "paced", "paced_erase": "paced", "paced_scope": "paced", "paced_page": "paced",
+                "find": "input", "query": "input", "ask": "input", "reach_scope": "reach", "reach_select": "reach",
+                "reach_open": "reach", "reach_edge": "reach", "reach_page": "reach", "reach_back": "reach",
+                "reach_palette": "reach", "reach_enter": "reach"},
+        })
+    }
+
+    fn parsed(plan: &Value) -> R<Program> {
+        Program::parse(plan.to_string().as_bytes(), plan)
+    }
+
+    /// A plan object is the scenario's that its tag names, and no other's; an unknown tag, or none, is refused.
+    #[test]
+    fn t10s2c_plan_dispatch_is_by_the_scenario_tag() {
+        assert!(matches!(parsed(&plan()), Ok(Program::Block(_))));
+        let refused = |tag: Value| {
+            let mut p = plan();
+            p["scenario"] = tag;
+            parsed(&p).err().expect("refused").to_string()
+        };
+        // T05's parser has it, and does not know these fields.
+        let t05 = refused(json!("t05-blocks"));
+        assert!(t05.contains("unknown field"), "{t05}");
+        for tag in [
+            json!("t10-blocks"),
+            json!("T10-block"),
+            json!(""),
+            json!(null),
+            json!(1),
+        ] {
+            assert_eq!(refused(tag), "no scenario of that name");
+        }
+        let mut untagged = plan();
+        untagged.as_object_mut().unwrap().remove("scenario");
+        assert_eq!(
+            parsed(&untagged).err().unwrap().to_string(),
+            "no scenario of that name"
+        );
+    }
+
+    /// The driver holds the plan to its own table and its own rows: neither the class of a key nor a marker's rows come
+    /// from whoever wrote the plan.
+    #[test]
+    fn t10s2c_a_plan_with_another_class_or_row_is_refused() {
+        let with = |path: &str, to: Value| {
+            let mut p = plan();
+            *p.pointer_mut(path).unwrap() = to;
+            parsed(&p).err().expect("refused").to_string()
+        };
+        for (path, to) in [
+            ("/classes/ask", json!("reach")),
+            ("/classes/reach_edge", json!("input")),
+            ("/classes/paced_page", json!("input")),
+        ] {
+            assert_eq!(with(path, to), "invalid T10 class table", "{path}");
+        }
+        let row = "0000000001 bcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzb";
+        for (path, to, name) in [
+            ("/markers/0/hit/1", json!(row), "first"),
+            ("/markers/1/offset", json!(2_621_504), "middle"),
+            (
+                "/markers/2/text",
+                json!("M4T10-LAST-0123456789abcdee"),
+                "last",
+            ),
+        ] {
+            assert_eq!(with(path, to), format!("invalid T10 {name} expectation"));
+        }
+        for (path, to) in [
+            ("/bytes", json!(5_242_944)),
+            ("/inputs", json!(39)),
+            ("/nonce", json!("0123456789ABCDEF")),
+            ("/run_id", json!("")),
+        ] {
+            assert_eq!(with(path, to), "invalid T10 plan", "{path}");
+        }
+    }
+
+    /// What the fake does beside answering keys.
+    #[derive(Clone, Copy, Default)]
+    struct Way {
+        /// The load goes on after its last event.
+        endless: bool,
+        /// The load has this many events, whatever was asked for.
+        events: Option<u64>,
+        /// The answer to the `n`th key after the load began (from 1) waits so long.
+        slow: Option<(u64, Duration)>,
+    }
+
+    /// What the fake saw: the keys since its start, and those before the first load was asked for.
+    #[derive(Default)]
+    struct Seen {
+        keys: AtomicU64,
+        before: AtomicU64,
+    }
+
+    /// A TUI with one large block, drawn as the product draws what this scenario reads, and the orchestrator that serves
+    /// its bursts. Its body is the producer's rule.
+    struct Fake {
+        slave: OwnedFd,
+        dir: std::path::PathBuf,
+        way: Way,
+        seen: Arc<Seen>,
+        size: Size,
+        draft: String,
+        list: bool,
+        marked: bool,
+        focus: bool,
+        palette: Option<usize>,
+        members: Option<usize>,
+        entry: Option<usize>,
+        full: bool,
+        /// The body's first row, and where in it the screen starts.
+        top: (u64, usize),
+        prompt: Option<String>,
+        found: Option<(String, u64)>,
+        events: u64,
+        /// The size of the load running, its start, its events, and the keys when it was asked for.
+        load: Option<(Size, Instant, u64)>,
+        asked: Option<u64>,
+        served: Vec<String>,
+    }
+
+    const ACTIONS: [&str; 3] = ["工作区", "团队", "聚焦"];
+    const ROLES: [&str; 3] = ["commander", "reviewer", "t05reader"];
+    const ENTRIES: [&str; 2] = ["#204 public.tool_completed", "#250 public.diagnostic"];
+    const EVENT: Duration = Duration::from_millis(25);
+
+    impl Fake {
+        fn start(
+            slave: OwnedFd,
+            dir: &Path,
+            way: Way,
+            full: bool,
+        ) -> (std::thread::JoinHandle<()>, Arc<Seen>) {
+            let seen = Arc::<Seen>::default();
+            let mut fake = Fake {
+                slave,
+                dir: dir.to_owned(),
+                way,
+                seen: Arc::clone(&seen),
+                size: SIZES[0],
+                draft: String::new(),
+                list: full,
+                marked: full,
+                focus: false,
+                palette: None,
+                members: None,
+                entry: None,
+                full,
+                top: (0, 0),
+                prompt: None,
+                found: None,
+                events: 1,
+                load: None,
+                asked: None,
+                served: Vec::new(),
+            };
+            (std::thread::spawn(move || fake.run()), seen)
+        }
+
+        fn run(&mut self) {
+            let mut drawn = self.draw(false);
+            let mut buf = [0u8; 256];
+            while drawn {
+                let tick = Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 2_000_000,
+                };
+                let mut fds = [PollFd::new(&self.slave, PollFlags::IN)];
+                if poll(&mut fds, Some(&tick)).is_err() {
+                    return;
+                }
+                let (mut change, mut clear) = (false, false);
+                if !fds[0].revents().is_empty() {
+                    let Ok(n @ 1..) = rustix::io::read(&self.slave, &mut buf) else {
+                        return;
+                    };
+                    self.keys(&buf[..n]);
+                    change = true;
+                }
+                if let Ok(w) = rustix::termios::tcgetwinsize(&self.slave)
+                    && (w.ws_col, w.ws_row) != (self.size.cols, self.size.rows)
+                {
+                    self.size = Size {
+                        cols: w.ws_col,
+                        rows: w.ws_row,
+                    };
+                    (change, clear) = (true, true);
+                }
+                change |= self.serve();
+                if change {
+                    drawn = self.draw(clear);
+                }
+            }
+        }
+
+        fn write(&self, name: &str, value: &Value) {
+            let tmp = self.dir.join("fake.tmp");
+            std::fs::write(&tmp, value.to_string()).unwrap();
+            std::fs::rename(tmp, self.dir.join(name)).unwrap();
+        }
+
+        /// The load: asked for by the driver's file, one event every 25 ms. Whether an event came.
+        fn serve(&mut self) -> bool {
+            let now = crate::parts::mono_ns();
+            if self.load.is_none()
+                && !self.served.contains(&self.size.name())
+                && let Ok(raw) = std::fs::read(self.dir.join(burst_file(self.size, "json")))
+            {
+                let ask: Value = serde_json::from_slice(&raw).unwrap();
+                assert_eq!(
+                    ask,
+                    json!({"size": self.size.name(), "events": 120, "rate": 40})
+                );
+                if self.served.is_empty() {
+                    let keys = self.seen.keys.load(Ordering::SeqCst);
+                    self.seen.before.store(keys, Ordering::SeqCst);
+                }
+                self.asked = Some(self.seen.keys.load(Ordering::SeqCst));
+                self.served.push(self.size.name());
+                self.load = Some((self.size, Instant::now(), 0));
+                self.write(&burst_file(self.size, "on"), &json!({"first_mono_ns": now}));
+            }
+            let Some((size, began, n)) = self.load else {
+                return false;
+            };
+            let due = u64::try_from(began.elapsed().as_nanos() / EVENT.as_nanos()).unwrap();
+            if due <= n {
+                return false;
+            }
+            self.events += due - n;
+            let events = self.way.events.unwrap_or(120);
+            if n < events && due >= events {
+                self.write(&burst_file(size, "off"), &json!({"last_mono_ns": now}));
+            }
+            self.load = (due < events || self.way.endless).then_some((size, began, due));
+            true
+        }
+
+        fn rows(&self) -> u64 {
+            u64::from(self.size.rows) - 10
+        }
+
+        fn body_row(i: u64) -> String {
+            row(5_242_880, NONCE, i)
+        }
+
+        fn keys(&mut self, bytes: &[u8]) {
+            self.seen.keys.fetch_add(1, Ordering::SeqCst);
+            if let (Some((n, wait)), Some(asked)) = (self.way.slow, self.asked)
+                && self.seen.keys.load(Ordering::SeqCst) == asked + n
+            {
+                std::thread::sleep(wait);
+            }
+            let step = |at: usize, down: bool, n: usize| {
+                if down {
+                    (at + 1).min(n - 1)
+                } else {
+                    at.saturating_sub(1)
+                }
+            };
+            match bytes {
+                b"\t" => (self.list, self.marked) = (!self.list, true),
+                b"\x10" => self.palette = Some(0),
+                b"\x1b[A" | b"\x1b[B" => {
+                    let down = bytes == b"\x1b[B";
+                    if let Some(at) = self.palette {
+                        self.palette = Some(step(at, down, ACTIONS.len()));
+                    } else if let Some(at) = self.members {
+                        self.members = Some(step(at, down, ROLES.len()));
+                    } else if self.list && !self.full {
+                        let at = self.entry.map_or(1, |at| step(at, down, ENTRIES.len()));
+                        self.entry = Some(at);
+                    }
+                }
+                b"\r" => {
+                    if let Some(at) = self.palette.take() {
+                        self.members = (at == 2).then_some(0);
+                        self.focus = false;
+                        self.entry = None;
+                    } else if let Some(at) = self.members.take() {
+                        assert_eq!(ROLES[at], "t05reader");
+                        self.focus = true;
+                    } else if let Some(query) = self.prompt.take() {
+                        let marker = |name: &str| format!("M4T10-{name}-{NONCE}");
+                        let (top, offset) = if query == marker("LAST") {
+                            ((LAST, 37), 5_242_853)
+                        } else if query == marker("MIDDLE") {
+                            ((40_960, 0), 2_621_440)
+                        } else {
+                            assert_eq!(query, marker("FIRST"));
+                            ((0, 0), 0)
+                        };
+                        self.top = top;
+                        self.found = Some((query, offset));
+                    }
+                }
+                b"\x1b" => {
+                    if self.found.take().is_none() {
+                        if self.full {
+                            self.full = false;
+                        } else {
+                            self.list = false;
+                        }
+                    }
+                }
+                b"\x1b[H" => self.top = (0, 0),
+                b"\x1b[F" => self.top = (LAST + 1 - self.rows(), 0),
+                b"\x1b[6~" => self.top = (self.top.0 + self.rows(), 0),
+                b"\x1b[5~" => self.top = (self.top.0.saturating_sub(self.rows()), 0),
+                b"\x7f" => {
+                    self.draft.pop();
+                }
+                [c @ b' '..=b'~'] => {
+                    let c = char::from(*c);
+                    if let Some(prompt) = &mut self.prompt {
+                        prompt.push(c);
+                    } else if !self.list {
+                        self.draft.push(c);
+                    } else if c == '/' && self.full {
+                        self.prompt = Some(String::new());
+                    } else if c == 'f' && self.entry == Some(0) {
+                        (self.full, self.top) = (true, (0, 0));
+                    }
+                }
+                other => panic!("a key the scenario does not have: {other:?}"),
+            }
+        }
+
+        fn screen(&self) -> Vec<String> {
+            let mut out = vec!["布局 单区 │ HoH │ p │ 模式 BUILD │ run r1 RUNNING".to_owned()];
+            let mark = |on: bool| if on { "> " } else { "  " };
+            if let Some(at) = self.palette {
+                out.push("┌ 命令面板 ┐".to_owned());
+                let rows = ACTIONS.iter().enumerate();
+                out.extend(rows.map(|(i, a)| format!("│{}{a}  [global · 未绑定]", mark(i == at))));
+            } else if let Some(at) = self.members {
+                out.push("┌ 选择聚焦 · 未选择 ┐".to_owned());
+                let rows = ROLES.iter().enumerate();
+                out.extend(rows.map(|(i, r)| format!("│{}{r} · codex · epoch 1", mark(i == at))));
+            } else if self.full {
+                out.push(format!("全屏 tool {BLOCK} · Esc 返回"));
+                out.push("  正文 5242880 字节 · PageUp/PageDown 翻页".to_owned());
+                let (top, cut) = self.top;
+                out.extend(
+                    (top..=LAST)
+                        .take(usize::try_from(self.rows()).unwrap())
+                        .map(|i| {
+                            let text = Self::body_row(i);
+                            format!("  {}", &text[if i == top { cut } else { 0 }..])
+                        }),
+                );
+                if let Some(prompt) = &self.prompt {
+                    out.push(format!("块内搜索 · {prompt} · Enter 搜索 · Esc 返回"));
+                } else if let Some((query, offset)) = &self.found {
+                    out.push(format!("  搜索 {query} · 字节 {offset} · n 下一处"));
+                }
+            } else {
+                if self.focus {
+                    out.extend([
+                        "聚焦 t05reader".to_owned(),
+                        "#226 public.message hi".to_owned(),
+                    ]);
+                } else {
+                    out.push("助手 cto · #240 public.message hi".to_owned());
+                }
+                let rows = ENTRIES.iter().enumerate();
+                out.extend(rows.map(|(i, e)| {
+                    let mark = if self.entry == Some(i) { "> " } else { "" };
+                    format!("{mark}{e}")
+                }));
+            }
+            if self.marked {
+                out.push((if self.list { LIST } else { EDITOR }).to_owned());
+            }
+            out.resize(usize::from(self.size.rows) - 2, String::new());
+            out.push(format!("> {}", self.draft));
+            out.push(format!(" BUILD │ 事件 {0} · #{0}", self.events));
+            out
+        }
+
+        /// One frame, its end as ratatui's: the cursor shown, then placed. Whether the terminal took it.
+        fn draw(&self, clear: bool) -> bool {
+            let mut out = String::new();
+            if clear {
+                out.push_str("\x1b[2J");
+            }
+            for (i, text) in self.screen().iter().enumerate() {
+                out.push_str(&format!("\x1b[{};1H\x1b[2K{text}", i + 1));
+            }
+            let (line, column) = self.size.cursor_after(&self.draft);
+            out.push_str(&format!("\x1b[?25h\x1b[{};{}H", line + 1, column + 1));
+            let mut bytes = out.as_bytes();
+            while !bytes.is_empty() {
+                match rustix::io::write(&self.slave, bytes) {
+                    Ok(n) => bytes = &bytes[n..],
+                    Err(_) => return false,
+                }
+            }
+            true
+        }
+    }
+
+    /// One size's burst alone, on a real PTY: the block open, the list focused, the body's first page. What the script
+    /// ended with, the driver's journal and what the fake saw. `end`: the size's end after it, too.
+    fn burst(way: Way, bound_ms: i64, end: bool) -> (R, View, Arc<Seen>) {
+        let dir = tempfile::Builder::new()
+            .prefix("t10s2c-")
+            .tempdir()
+            .unwrap();
+        let (live, slave): (&'static Live, OwnedFd) =
+            live(dir.path(), start_of(b"[]", SIZES[0], bound_ms), None);
+        let (fake, seen) = Fake::start(slave, dir.path(), way, true);
+        live.start_reader().unwrap();
+        let mut section = Section::new(live).unwrap();
+        section.phase(SIZES[0]);
+        section.expect = Some(Expect {
+            line: section.phase_line.unwrap(),
+            id: "first-screen".into(),
+            predicate: Predicate::Frame {
+                size: SIZES[0],
+                line: String::new(),
+                after_clear: None,
+            },
+        });
+        let limit = crate::parts::mono_ns() + 10 * SECOND;
+        while section.screen.frame().is_none() {
+            let (read, bytes) = section.next(limit).unwrap().expect("a first frame");
+            section.feed(read, &bytes);
+        }
+        let plan = Plan::parse(plan().to_string().as_bytes()).unwrap();
+        let mut script = Script {
+            plan: &plan,
+            section: &mut section,
+            last: None,
+            seen: Vec::new(),
+            view: "workspace",
+            draft: "",
+            loaded: false,
+        };
+        let result = script
+            .editor()
+            .and_then(|()| script.burst(SIZES[0]))
+            .and_then(|()| if end { script.end() } else { Ok(()) });
+        drop(section);
+        let view = View::of(&live.store().journal());
+        live.stop_reader();
+        live.join_reader();
+        assert!(live.close(), "the master's last descriptor is open");
+        fake.join().unwrap();
+        (result, view, seen)
+    }
+
+    /// The paced inputs of a view: each its start, relative to its slot; its outcome.
+    fn lateness(view: &View) -> Vec<(i64, Value)> {
+        let paced: Vec<_> = view
+            .inputs()
+            .into_iter()
+            .filter(|i| i.0["key"].as_str().unwrap().starts_with("paced_"))
+            .collect();
+        let at = |i: usize| paced[i].0["mono_ns"].as_i64().unwrap();
+        (0..paced.len())
+            .map(|i| {
+                let slot = at(0) + i64::try_from(i).unwrap() * 30 * MS;
+                (at(i) - slot, paced[i].2.clone())
+            })
+            .collect()
+    }
+
+    /// Plan 3.4's blocker: under a load that does not end, the size's end finds no quiet screen, and the run is invalid. The
+    /// same inputs with a bounded burst end well.
+    #[test]
+    fn t10s2c_a_continuous_load_ends_invalid_and_a_burst_does_not() {
+        let way = Way {
+            endless: true,
+            ..Way::default()
+        };
+        let (result, view, _) = burst(way, 5_000, true);
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error.downcast_ref::<Stop>(), Some(Stop::Invalid(_))),
+            "{error}"
+        );
+        assert_eq!(view.kind("settle").last().unwrap()["outcome"], "cap");
+        let (result, view, _) = burst(Way::default(), 5_000, true);
+        result.unwrap();
+        assert_eq!(view.kind("settle").last().unwrap()["outcome"], "quiet");
+        assert_eq!(view.kind("check").last().unwrap()["ok"], true);
+    }
+
+    /// Q4, Q9: 40 inputs, each at or after its slot (30 ms apart, from the first one's own line), inside the load: it was
+    /// asked for before the first of them, and a load that ends before the last one makes the run invalid.
+    #[test]
+    fn t10s2c_paced_inputs_follow_the_absolute_schedule_and_the_load_covers_them() {
+        let (result, view, seen) = burst(Way::default(), 5_000, false);
+        result.unwrap();
+        let late = lateness(&view);
+        assert_eq!(late.len(), 40);
+        assert!(
+            late.iter()
+                .all(|(ns, status)| *ns >= 0 && *status == "seen"),
+            "{late:?}"
+        );
+        // The Tab to the editor, and no paced input yet.
+        assert_eq!(seen.before.load(Ordering::SeqCst), 1);
+        assert_eq!(seen.keys.load(Ordering::SeqCst), 41);
+        let keys: Vec<Value> = view.inputs()[1..11]
+            .iter()
+            .map(|i| i.0["key"].clone())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "paced_type",
+                "paced_type",
+                "paced_type",
+                "paced_erase",
+                "paced_erase",
+                "paced_erase",
+                "paced_scope",
+                "paced_page",
+                "paced_page",
+                "paced_scope"
+            ]
+        );
+        // The edit's place, seen before its first key and at its last erasure.
+        let sights = view.kind("sight");
+        assert_eq!(sights.len(), 2);
+        for sight in sights {
+            assert_eq!(
+                (&sight["via"], &sight["grapheme_offset"]),
+                (&json!("edit"), &json!(0))
+            );
+        }
+        let short = Way {
+            events: Some(10),
+            ..Way::default()
+        };
+        let error = burst(short, 5_000, false).0.unwrap_err();
+        assert!(
+            error.to_string().contains("does not cover its inputs"),
+            "{error}"
+        );
+    }
+
+    /// Q9: under the load, an input past its bound is a `timeout` line and no more: it is not sent again, the script goes on,
+    /// and the inputs after it catch up with the slots, which did not move.
+    #[test]
+    fn t10s2c_a_late_input_in_a_burst_is_recorded_and_not_resent() {
+        let way = Way {
+            slow: Some((12, Duration::from_millis(500))),
+            ..Way::default()
+        };
+        let (result, view, seen) = burst(way, 300, true);
+        result.unwrap();
+        let late = lateness(&view);
+        let missed: Vec<usize> = (0..late.len()).filter(|&i| late[i].1 != "seen").collect();
+        assert_eq!((late.len(), missed), (40, vec![11]), "{late:?}");
+        assert_eq!(late[11].1, "timeout");
+        assert_eq!(seen.keys.load(Ordering::SeqCst), 41, "one key an input");
+        assert!(late[12].0 > 400 * MS, "{late:?}");
+        assert!(late[39].0 < late[12].0 / 2, "{late:?}");
+    }
+
+    /// The whole session over the fake: every sight is in the journal, and the replay writes the same lines from the
+    /// captured bytes, whatever the journal beside them says.
+    #[test]
+    fn t10s2c_sight_lines_are_recomputed_by_the_replay() {
+        let (view, report, dir) = run_over(&plan(), &[], |slave, dir| {
+            Fake::start(slave, dir, Way::default(), false).0
+        });
+        assert_eq!(report["verdict"]["valid"], true, "{}", report["verdict"]);
+        let live: Vec<Value> = view.kind("sight").into_iter().cloned().collect();
+        let of = |journal: &Value| -> Vec<Value> {
+            let lines = journal.as_array().unwrap().iter();
+            lines.filter(|l| l["kind"] == "sight").cloned().collect()
+        };
+        assert_eq!(of(&report["journal"]), live);
+        let shown: Vec<String> = live
+            .iter()
+            .map(|s| {
+                let name = s["name"].as_str().unwrap_or("-");
+                format!(
+                    "{}/{}/{name}/{}",
+                    s["view"].as_str().unwrap(),
+                    s["via"].as_str().unwrap(),
+                    s["grapheme_offset"]
+                )
+            })
+            .collect();
+        let view_of = |view: &str| -> Vec<String> {
+            [
+                "page/last/5242853",
+                "page/first/0",
+                "search/first/0",
+                "search/middle/2621440",
+                "round_trip/-/2621440",
+                "round_trip/-/2621440",
+                "search/last/5242853",
+            ]
+            .iter()
+            .map(|s| format!("{view}/{s}"))
+            .collect()
+        };
+        let mut want = view_of("focus");
+        want.extend(view_of("workspace"));
+        let edits = ["page/first/0", "edit/-/0", "edit/-/0"];
+        let wide = ["search/middle/2621440", "search/last/5242853"];
+        for s in edits.iter().chain(&wide).chain(&edits) {
+            want.push(format!("workspace/{s}"));
+        }
+        assert_eq!(shown, want);
+        // A sight edited in the journal: the replay finds the difference and keeps its own line.
+        let file = dir.path().join(super::super::tui_env::JOURNAL);
+        let text = std::fs::read_to_string(&file).unwrap();
+        let at = text.find("M4T10-MIDDLE-0123456789abcdef").unwrap();
+        let mut edited = text.into_bytes();
+        edited[at + 28] = b'e';
+        std::fs::write(&file, edited).unwrap();
+        let report = crate::tui_replay::replay(dir.path(), Some(7))
+            .unwrap()
+            .0
+            .half();
+        assert_eq!(report["verdict"]["valid"], false, "{}", report["verdict"]);
+    }
+}

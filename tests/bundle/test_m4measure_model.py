@@ -21,18 +21,19 @@ EXAMPLE = ROOT / 'crates/hoh-app/examples/m4_measure'
 sys.path.insert(0, str(PKG))
 import derive, tui_bind, tui_path, tui_rules  # noqa: E402
 from test_m4measure_bound import CONVERTERS, outputs  # noqa: E402
+from test_m4measure_t10 import block_run  # noqa: E402
 from test_m4measure_rebound import BOUNDS, binding, late  # noqa: E402
 from test_m4measure_tui import (MS, S, DriverLog, ProxyLog, derived, drop, edit, five, insert, model, nth,  # noqa: E402
                                 renumber, valid_run)
 
-RECORDS = ('Model', 'Source', 'Attach', 'Request', 'Event', 'Sample', 'Detach')
+RECORDS = ('Model', 'Source', 'Attach', 'Request', 'Event', 'Sample', 'Sight', 'Detach')
 RESERVED = ('enter', 'restore', 'lock_held', 'lock_free')     # S3-A's (A1.10)
 
 
 def classes():
     """schema.rs LINES' class of each kind, `producer:kind`."""
     text = (EXAMPLE / 'schema.rs').read_text(encoding='utf-8')
-    rows = re.findall(r'line\(Half::(\w+), "(\w+)", "[\w.]+:\d+", ([RDV]),', text)
+    rows = re.findall(r'line\(Half::(\w+), "(\w+)", "[\w./]+:\d+", ([RDV]),', text)
     return {f'{half.lower()}:{kind}': cls for half, kind, cls in rows}
 
 
@@ -46,7 +47,7 @@ def leaves(m):
             value = getattr(record, f.name)
             if dataclasses.is_dataclass(value):
                 walk(value)
-            elif (name, f.name) in (('Model', 'requests'), ('Model', 'events')):
+            elif (name, f.name) in (('Model', 'requests'), ('Model', 'events'), ('Model', 'sights')):
                 for item in value:
                     walk(item)
             elif (name, f.name) == ('Model', 'samples'):
@@ -235,7 +236,7 @@ class T10S2BR6CTrace(unittest.TestCase):
     def test_s2b_r6c_every_model_field_names_its_lines_and_class(self):
         fields = {f'{r}.{f.name}' for r in RECORDS for f in dataclasses.fields(getattr(tui_path, r))}
         fields -= {'Model.invalid', 'Model.source', 'Model.attach', 'Model.requests', 'Model.events', 'Model.samples',
-                   'Model.detach'}
+                   'Model.detach', 'Model.sights'}
         self.assertEqual(set(tui_rules.TRACE), fields)
         table, record = classes(), derive.replay_record('', '', [])
         for name, row in tui_rules.TRACE.items():
@@ -266,8 +267,9 @@ class T10S2BR6CTrace(unittest.TestCase):
         return proxy, driver
 
     def runs(self):
-        """(proxy, driver) logs, each a valid run: an ordinary one; one with each way a request ends."""
+        """(proxy, driver) logs, each a valid run: an ordinary one; a t10-block one; one with each way a request ends."""
         yield self.spread(*valid_run())
+        yield self.spread(*block_run())
         p, d = ProxyLog(), DriverLog()
         d.attach()
         d.key('char', '> a', 2 * S)
@@ -290,6 +292,8 @@ class T10S2BR6CTrace(unittest.TestCase):
 
     def edits(self, raw):
         """Each field of each line edited within its type, `mono_ns` and `of` too: (kind.field, the log)."""
+        named = {(kind, f.name): f.values for kinds in tui_path.GRAMMAR.values() for kind, k in kinds.items()
+                 for f in k.fields if f.kind == 'enum'}
         for i, line in enumerate(raw):
             for field, value in line.items():
                 if field in ('seq', 'kind') or value is None:
@@ -299,7 +303,8 @@ class T10S2BR6CTrace(unittest.TestCase):
                 elif isinstance(value, int):
                     new = [value + 1, value - 1]
                 elif isinstance(value, str):
-                    new = [value + 'x', value[:-1], 'late', *([str(int(value) + 1)] if value.isdigit() else [])]
+                    new = [value + 'x', value[:-1], 'late', *([str(int(value) + 1)] if value.isdigit() else []),
+                           *(v for v in named.get((line['kind'], field), ()) if v != value)]
                 elif isinstance(value, dict):
                     new = [dict(value, limit='201'), dict(value, after='4')]
                 else:
@@ -339,10 +344,16 @@ class T10S2BR6CTrace(unittest.TestCase):
 
     def test_s2b_r6c_every_output_names_its_model_fields(self):
         self.assertEqual(set(tui_rules.OUTPUTS), set(CONVERTERS) | {'detach_verdict'})
-        m = model(*valid_run())
-        self.assertEqual(m.invalid, ())
         facts = [n for n in tui_rules.OUTPUTS if not any(v and v[0].endswith('()') for v in tui_rules.OUTPUTS[n].values())]
-        self.assertEqual(sorted(facts), ['attach_window', 'cache_facts', 'command_facts', 'detach_sample', 'input_samples'])
+        self.assertEqual(sorted(facts), ['anchor_facts', 'attach_window', 'cache_facts', 'command_facts', 'detach_sample',
+                                         'input_samples', 'marker_facts', 'pace_facts'])
+        # The scenario t10-block's own converters on such a run, the others on an ordinary one with its detach.
+        block = ['anchor_facts', 'marker_facts', 'pace_facts']
+        self.outputs_name_their_fields(model(*valid_run()), [n for n in facts if n not in block])
+        self.outputs_name_their_fields(model(*block_run()), block)
+
+    def outputs_name_their_fields(self, m, facts):
+        self.assertEqual(m.invalid, ())
 
         def all_outputs(m):
             return {f'{n}.{k}': v for n in facts for k, v in flat(getattr(tui_path, n)(m), (n.split('_')[0],)).items()}
@@ -392,13 +403,15 @@ class T10S2BR6CTrace(unittest.TestCase):
                     continue                     # a request of another kind made a command: another run, not another value
                 for new in [(0, 1)] if f.name == 'range' and value is None else others(value):
                     yield f'{type(record).__name__}.{f.name}', put(record, f.name, new)
-        for name in ('driver', 'tui', 'proxy', 'boot', 'sent'):
+        for name in ('driver', 'tui', 'proxy', 'boot', 'sent', 'paced'):
             for new in others(getattr(m, name)):
                 yield f'Model.{name}', put(m, name, new)
+        if m.paced:                                        # an input fewer: another value of no input's
+            yield 'Model.paced', put(m, 'paced', ((m.paced[0][0], m.paced[0][1][:-1]),) + m.paced[1:])
         for name in ('attach', 'detach'):
             for field, record in edited(getattr(m, name)):
                 yield field, put(m, name, record)
-        for name in ('requests', 'events'):
+        for name in ('requests', 'events', 'sights'):
             items = getattr(m, name)
             for i, item in enumerate(items):
                 for field, record in edited(item):
@@ -412,7 +425,7 @@ class T10S2BR6CTrace(unittest.TestCase):
 # three identities and the two boots (R4 compares each with another line); the stable time (the last out line's stamp); a
 # size (each frame names it too); what is a line's place in its log (its seq, the order).
 FIXED = {'Source.replay_sha256', 'Source.executable_sha256', 'Source.captures', 'Model.tui', 'Model.proxy', 'Model.boot',
-         'Attach.child_pid', 'Attach.stable', 'Model.sent', 'Sample.size', 'Sample.id', 'Sample.frame_index',
+         'Attach.child_pid', 'Attach.stable', 'Model.sent', 'Sample.size', 'Sample.id', 'Sample.frame_index', 'Sight.size',
          'Request.conn', 'Request.seq', 'Request.ended_by', 'Event.request'}
 
 

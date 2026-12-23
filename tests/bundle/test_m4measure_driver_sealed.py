@@ -90,8 +90,8 @@ class T10S2BR6BFix1ClosedFields(unittest.TestCase):
         self.assertIn('pub const LINES', table, 'schema.rs has no closed list of the fields a line may carry')
         table = table[table.index('pub const LINES'):]
         table = table[:table.index('\n];')]
-        rows = re.findall(r'line\(Half::Driver, "(\w+)", "tui\.rs:(\d+)", [RDV], Of::\w+, &\[(.*)\]\),', table)
-        fields = {kind: set(re.findall(r'\("(\w+)"', names)) for kind, _, names in rows}
+        rows = re.findall(r'line\(Half::Driver, "(\w+)", "(tui(?:/\w+)?\.rs):(\d+)", [RDV], Of::\w+, &\[(.*)\]\),', table)
+        fields = {kind: set(re.findall(r'\("(\w+)"', names)) for kind, _, _, names in rows}
         declared = {kind: {f.name for f in k.fields} for kind, k in tui_path.GRAMMAR['driver'].items()}
         for kind, names in fields.items():
             self.assertEqual(names, declared[kind], kind)
@@ -99,11 +99,11 @@ class T10S2BR6BFix1ClosedFields(unittest.TestCase):
         # The kinds no driver writes yet are the detach's (S3-A).
         self.assertEqual(set(declared) - set(fields), {'enter', 'restore', 'lock_held', 'lock_free'})
         self.assertEqual(fields['registered'], {f.name for f in tui_path.REGISTRATION})
-        # Each row names the line of tui.rs that writes the kind.
-        tui = (EXAMPLE / 'tui.rs').read_text(encoding='utf-8').split('\n')
-        for kind, at, _ in rows:
-            near = '\n'.join(tui[int(at) - 1:int(at) + 3])
-            self.assertIn(f'"{kind}"', near, f'{kind}: tui.rs:{at}')
+        # Each row names the line of tui.rs, or of its scenario's module, that writes the kind.
+        for kind, name, at, _ in rows:
+            source = (EXAMPLE / name).read_text(encoding='utf-8').split('\n')
+            near = '\n'.join(source[int(at) - 1:int(at) + 3])
+            self.assertIn(f'"{kind}"', near, f'{kind}: {name}:{at}')
 
 
 class T10S2BR6BFix1Withheld(unittest.TestCase):

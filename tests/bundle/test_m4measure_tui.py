@@ -1962,6 +1962,7 @@ PINNED_GRAMMAR = {
                'frame': (['end', 'size', 'cursor', 'editor'], ('input', 'phase')),
                'outcome': (['status'], ('frame',)), 'timeout': ([], ('input',)),
                'settle': (['outcome', 'stable_mono_ns'], ('attach', 'input', 'phase')), 'check': (['ok'], ('attach', 'input')),
+               'sight': (['what', 'view', 'via', 'name', 'row', 'text', 'block', 'grapheme_offset'], ('frame',)),
                'enter': ([], ('phase',)), 'restore': ([], ('child',)), 'lock_held': ([], ('begin',)),
                'lock_free': ([], ('lock_held',)), 'hangup': (['master_closed'], ('begin',)),
                'tui_exit': (['exit', 'signal', 'killed'], ('child',)),
