@@ -1742,6 +1742,100 @@ fn t08anc_r303_a_shifted_full_row_loses_no_public_text() {
     assert!(failures.is_empty(), "PK5A-L-1:\n{}", failures.join("\n\n"));
 }
 
+/// PK5A-R-100: only the first row of a block reads as an event row (`> #<n>` or `  #<n>`). A window that lies inside
+/// one block marks its first row; public text there that starts with `#<n>`, or a continuation that starts with
+/// blanks, must not name another event than the one Enter and a double click open.
+#[test]
+fn t08anc_r303_no_continuation_row_names_another_event() {
+    let open = |app: &mut App, row: Option<u16>| {
+        if let Some(row) = row {
+            let now = std::time::Instant::now();
+            for _ in 0..2 {
+                app.click(
+                    ratatui::crossterm::event::MouseEvent {
+                        kind: ratatui::crossterm::event::MouseEventKind::Down(
+                            ratatui::crossterm::event::MouseButton::Left,
+                        ),
+                        column: 3,
+                        row,
+                        modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
+                    },
+                    now,
+                );
+                draw(app, 40, 8);
+            }
+        } else {
+            press(app, KeyCode::Enter);
+        }
+        let opened = detail_id(app);
+        press(app, KeyCode::Esc);
+        draw(app, 40, 8);
+        opened
+    };
+    let mut failures = Vec::new();
+    let mut inside = 0;
+    for lead in [
+        format!(">{}#41 ", "b".repeat(38)),
+        format!("{}> #41 ", "b".repeat(38)),
+        format!("{}   #41 ", "b".repeat(39)),
+        format!("{}    #41 ", "b".repeat(40)),
+    ] {
+        for tail in [120, 159, 200] {
+            let summary = format!("{} {lead}{}", "a".repeat(31), "c".repeat(tail));
+            let (_dir, mut app) = load_page(page_with(41, 42, |seq| {
+                if seq == 42 {
+                    summary.clone()
+                } else {
+                    "earlier".to_owned()
+                }
+            }));
+            for height in [20, 12, 11, 10, 9, 8, 7] {
+                let rows = draw(&app, 40, height);
+                let hits = block_rows(&app, &rows);
+                let starts: Vec<u64> = markers(&rows);
+                // Each row that reads as an event row belongs to that event.
+                for (y, owner) in &hits {
+                    if event_seq(&rows[*y]).is_some_and(|seq| *owner != format!("id-{seq}")) {
+                        failures.push(format!(
+                            "{lead:?} {tail} 40x{height}: row {y} is {owner}\n{}",
+                            rows.join("\n")
+                        ));
+                    }
+                }
+                if starts.is_empty() && !hits.is_empty() {
+                    inside += 1;
+                    if !rows[hits[0].0].starts_with("> … ") {
+                        failures.push(format!(
+                            "{lead:?} {tail} 40x{height}: no continuation mark\n{}",
+                            rows.join("\n")
+                        ));
+                    }
+                }
+                if anchor_id(&app).as_deref() != Some("id-42") {
+                    failures.push(format!(
+                        "{lead:?} {tail} 40x{height}: anchor {:?}",
+                        anchor_id(&app)
+                    ));
+                }
+            }
+            let rows = draw(&app, 40, 8);
+            let row = block_rows(&app, &rows)[0].0;
+            for (how, at) in [("Enter", None), ("double click", u16::try_from(row).ok())] {
+                let opened = open(&mut app, at);
+                if opened.as_deref() != Some("id-42") {
+                    failures.push(format!("{lead:?} {tail} {how}: opened {opened:?}"));
+                }
+            }
+        }
+    }
+    assert!(inside > 0, "no window lay inside the long event");
+    assert!(
+        failures.is_empty(),
+        "PK5A-R-100:\n{}",
+        failures.join("\n\n")
+    );
+}
+
 /// Answer one pending Timeline read through the product reader and a local peer, as [`Desk`] does.
 fn exchange(
     app: &mut App,
