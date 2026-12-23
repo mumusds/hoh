@@ -186,6 +186,16 @@ class World:
                 poll()
                 return {'exit_code': 0, 'stderr': ''}
 
+        import proc
+
+        def read_start(pid):
+            if pid == self.PID:
+                if self.alive:
+                    return self.START
+                raise ProcessLookupError(errno.ESRCH, 'gone')
+            return real_start(pid)
+        real_start = proc.start_time
+        self.patch(mock.patch.object(proc, 'start_time', read_start))
         self.patch(mock.patch.object(private, 'Private', Manager))
         self.patch(mock.patch.object(private, 'alive_as', side_effect=lambda pid, start: self.alive
                                      and (pid, start) == (self.PID, self.START)))
@@ -1022,6 +1032,109 @@ class Round(unittest.TestCase):
         self.assertEqual(world.field['record']['sha256'], collect.sha256_file(world.ev / 'm4/enospc/record.json'))
         self.assertEqual((world.field['name'], world.field['status']), ('enospc', 'PASS'))
 
+    def test_s2d_unknown_pid_is_not_a_proof_or_permission_to_read(self):
+        """R-200. Stop failed and the unit looks inactive. Only the start time can distinguish these outcomes."""
+        import private
+        import proc
+        for answer, ended in ((errno.EIO, None), (errno.EACCES, None), ('bad', None), (World.START, False),
+                              ('88', True), (errno.ENOENT, True), (errno.ESRCH, True)):
+            with self.subTest(answer=answer):
+                world = World(self)
+                world.stop_works = False
+
+                def read(pid):
+                    if len(world.sent) != 6:
+                        return world.START
+                    if type(answer) is int:
+                        raise OSError(answer, 'pid read')
+                    return answer
+
+                def exchange(got, body):
+                    if len(world.sent) == 6:
+                        world.unit_active = False
+                    return got
+                world.answer = exchange
+                with mock.patch.object(proc, 'start_time', read), mock.patch.object(private, 'alive_as', proc.alive_as):
+                    rec = world.round()
+                self.assertIs(self.ends(rec)['host'], ended)
+                if ended is not True:
+                    self.reason(rec, 'HOST_STOP')
+                    self.assertNotIn('rows', rec['steps'])
+                    self.assertFalse(any(alive for table, alive in world.reads))
+
+    def test_s2d_filler_is_registered_before_open_and_unknown_inode_is_kept(self):
+        """R-204. An unreadable first fstat leaves a real file, which must not be unlinked."""
+        world = World(self)
+        world.stop_works = False
+        real = os.fstat
+
+        def broken(fd):
+            if os.readlink(f'/proc/self/fd/{fd}').endswith('/filler-low'):
+                raise OSError(errno.EIO, 'first fstat')
+            return real(fd)
+        with mock.patch('os.fstat', broken):
+            rec = world.round(seconds=5, CLEANUP_S=2, WORK_MIN_S=.1)
+        self.assertTrue(list(world.mount.glob('*/filler-low')))
+        self.assertIsNot(self.ends(rec)['filler'], True)
+        self.assertIn('ROUND_STOP', _codes(rec))
+
+    def test_s2d_open_failure_still_reads_the_planned_name(self):
+        world = World(self)
+        real = os.open
+
+        def refused(name, *args, **kw):
+            if name == 'filler-low':
+                (world.host_project.parent / name).write_text('already there')
+            return real(name, *args, **kw)
+        with mock.patch('os.open', refused):
+            rec = world.round()
+        self.assertIsNot(self.ends(rec)['filler'], True)
+        self.assertEqual((world.host_project.parent / 'filler-low').read_text(), 'already there')
+
+    def test_s2d_close_quota_never_replaces_an_interrupt(self):
+        """R-205. Keep the delayed error even when the write was interrupted first."""
+        from release import Interrupted
+        real = os.close
+
+        def close(fd):
+            filler = os.readlink(f'/proc/self/fd/{fd}').endswith('/filler-low')
+            real(fd)
+            if filler:
+                raise OSError(errno.EDQUOT, 'delayed quota')
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel), mock.patch('os.close', close):
+                world = World(self, free=enospc.MIN_FREE + 8192)
+                if cancel:
+                    with mock.patch('os.write', side_effect=Interrupted(15)), self.assertRaises(Interrupted):
+                        world.round()
+                    rec = world.saved()
+                else:
+                    rec = world.round()
+                    self.reason(rec, 'FILL_QUOTA')
+                self.assertEqual(rec['fills']['low']['errno'], errno.EDQUOT)
+                self.assertIs(self.ends(rec)['filler'], True)
+
+    def test_s2d_interrupt_preserves_registration_and_observations(self):
+        """R-211, R-253. The manager can see a host before ready. Interrupted judges keep their predecessors."""
+        import backfill
+        from release import Interrupted
+        for owner, method, missing in ((backfill, 'wait_ready', list(enospc_round.JUDGED)),
+                                       (enospc_round.Round, 'recover', ['low_space', 'reference']),
+                                       (enospc_round.Round, 'readback', ['reference'])):
+            with self.subTest(method=method):
+                world = World(self)
+
+                def interrupt(*args):
+                    raise Interrupted(15)
+                with mock.patch.object(owner, method, interrupt), self.assertRaises(Interrupted):
+                    world.round()
+                rec = world.saved()
+                self.assertTrue(rec['private']['clones']['enospc']['registered'])
+                self.assertTrue(rec['host_started'])
+                self.assertEqual(rec['not_observed'], missing)
+                self.assertIs(rec['ready'], method != 'wait_ready')
+                self.assertEqual(len(rec['answers']), {'wait_ready': 0, 'recover': 4, 'readback': 6}[method])
+
     def test_s2d_a_host_that_does_not_end_keeps_its_directory(self):
         """S2D1-R-106: no delete under a live host, no PASS, and the ledger's row says so."""
         world = World(self)
@@ -1282,6 +1395,32 @@ class Phase(unittest.TestCase):
                 self.assertNotIn(('manager', f'{world.exec_id}-enospc-backfill'), world.calls)
                 self.assertNotIn('enospc_round', summary)
                 self.assertFalse((world.ev / 'm4/enospc').exists())
+
+    def test_s2d_failed_record_and_warning_preserve_phase_exit_and_facts(self):
+        """R-210. Fail the actual part file fsync, then the warning."""
+        import collect
+        import release
+        sync = os.fsync
+        world = World(self)
+
+        def fsync(fd):
+            if '/m4/enospc/' in os.readlink(f'/proc/self/fd/{fd}'):
+                raise OSError(errno.EDQUOT, 'record')
+            sync(fd)
+
+        def say(line):
+            if line.startswith('warning:'):
+                raise OSError(errno.ENOSPC, 'warning')
+        world.said = mock.Mock(append=say)
+        with mock.patch('os.fsync', fsync), mock.patch.object(release, 'run', lambda *a: self.phase(world)[0]):
+            rc = release.entry('backfill', None, world.ev, say)
+        summary = collect.read_bound(world.ev, world.ev / 'm4/backfill/phase.json')['backfill_phase']
+        self.assertEqual((rc, summary['status'], summary['reason']), (0, 'PASS', None))
+        self.assertEqual(list((world.ev / 'm4/enospc').iterdir()), [])
+        field = summary['enospc_round']
+        self.assertEqual(field['reason'], 'RECORD_WRITE')
+        self.assertEqual(len(field['seen']['answers']), 6)
+        self.assertEqual(Round.ends(field['seen']), {'client': True, 'host': True, 'filler': True})
 
     def test_s2d_the_round_never_changes_its_phase(self):
         world = World(self)
