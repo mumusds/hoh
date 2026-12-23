@@ -830,13 +830,12 @@ pub fn attach(project: &Path, host: HostInfo, run: &Value, state: &State) -> u8 
     };
     let mut app = App::open(project);
     app.list_page(runs, false);
-    let link = conn.bootstrap(run, app.timeline_active());
     app.attach(&run_id, &label);
     app.projection(run);
     app.mark_stale();
     app.tracking(&run["projection"]["degraded_tracking"]);
     app.proof_held(&run["projection"]["proof_held"]);
-    run_with(app, state, &conn, Some(link))
+    run_with(app, state, &conn, Some(run))
 }
 
 /// `hoh attach` with no run named, several not ended and a terminal (docs/adr/ADR-031.md decision 12): the shell with
@@ -932,7 +931,7 @@ fn width_load_failure_reports_once_and_prevents_entry() {
     ));
 }
 
-fn run_with(mut app: App, state: &State, conn: &Conn, mut link: Option<Link>) -> u8 {
+fn run_with(mut app: App, state: &State, conn: &Conn, initial: Option<&Value>) -> u8 {
     // The shell only restores the terminal: nothing else says a signal (the design correction, rule 2).
     state.mark_said();
     // NO_COLOR is read once, here, and passed down as the style set; drawing never reads the environment
@@ -949,6 +948,9 @@ fn run_with(mut app: App, state: &State, conn: &Conn, mut link: Option<Link>) ->
     if let Err(exit) = require_width(canvas::load(), |message| say!("hoh：{message}")) {
         return exit;
     }
+    // Do not let the attach reader run ahead of the first frame while
+    // the embedded measurements are being decoded and checked.
+    let mut link = initial.map(|run| conn.bootstrap(run, app.timeline_active()));
     let (guard, entered) = terminal::enter(mouse);
     let end = entered.and_then(|()| event_loop(&mut app, signal, resized, conn, &mut link));
     drop(link);
@@ -1039,11 +1041,17 @@ fn take_events_until(app: &mut App, link: &Link, yield_now: impl Fn() -> bool) -
             Got::Window(window) => {
                 link.budget.first_paint.store(true, Ordering::Release);
                 link.budget.caught.store(false, Ordering::Release);
-                link.budget.applied.store(
+                let previous = link.budget.applied.swap(
                     window.snapshot["watermark"].as_i64().unwrap_or_default(),
-                    Ordering::Release,
+                    Ordering::AcqRel,
                 );
                 app.install_window(*window);
+                // Events may have accumulated since getRun while the terminal
+                // widths loaded. Paint the pinned attach window once before
+                // consuming its backlog, without discarding any events.
+                if previous == 0 {
+                    break;
+                }
             }
             Got::Expired(h) => {
                 app.mark_stale();

@@ -1,3 +1,304 @@
 # Amendment 9
 # command: HOH_W9_LOCK_PRINT=1 <ui_glyph_inventory-test> --exact test_t07s4b2_w9_print_production_edge_lock --nocapture
-[]
+[
+  {
+    "callee": "hoh_width::Intersection",
+    "caller": "tui::canvas::TABLE",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::TableError",
+    "caller": "tui::canvas::TABLE",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::Intersection",
+    "caller": "tui::canvas::cached",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::TableError",
+    "caller": "tui::canvas::cached",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::Intersection",
+    "caller": "tui::canvas::cached::{closure#0}",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::Intersection::check_fallback",
+    "caller": "tui::canvas::cached::{closure#0}",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::Intersection::embedded",
+    "caller": "tui::canvas::cached::{closure#0}",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::TableError",
+    "caller": "tui::canvas::cached::{closure#0}",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::TableError::InvalidMeasurements",
+    "caller": "tui::canvas::cached::{closure#0}",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::Intersection",
+    "caller": "tui::canvas::columns",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::Intersection::columns",
+    "caller": "tui::canvas::columns",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::Drawn",
+    "caller": "tui::canvas::glyph",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::Drawn::Fallback",
+    "caller": "tui::canvas::glyph",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::Drawn::Itself",
+    "caller": "tui::canvas::glyph",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::Intersection",
+    "caller": "tui::canvas::glyph",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::Intersection::draw",
+    "caller": "tui::canvas::glyph",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::fallback",
+    "caller": "tui::canvas::glyph",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::Intersection",
+    "caller": "tui::canvas::load",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::TableError",
+    "caller": "tui::canvas::load",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::Intersection",
+    "caller": "tui::canvas::load::{closure#0}",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::TableError",
+    "caller": "tui::canvas::load::{closure#1}",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::Drawn",
+    "caller": "tui::canvas::pieces",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::Intersection",
+    "caller": "tui::canvas::table",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::TableError",
+    "caller": "tui::canvas::table",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::Drawn",
+    "caller": "tui::editor::<impl at crates/hoh-client/src/tui/editor.rs:24:1: 24:12>::view",
+    "caller_crate": "hoh-client",
+    "profile": "dev"
+  },
+  {
+    "callee": "hoh_width::Intersection",
+    "caller": "tui::canvas::TABLE",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::TableError",
+    "caller": "tui::canvas::TABLE",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::Intersection",
+    "caller": "tui::canvas::cached",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::TableError",
+    "caller": "tui::canvas::cached",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::Intersection",
+    "caller": "tui::canvas::cached::{closure#0}",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::Intersection::check_fallback",
+    "caller": "tui::canvas::cached::{closure#0}",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::Intersection::embedded",
+    "caller": "tui::canvas::cached::{closure#0}",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::TableError",
+    "caller": "tui::canvas::cached::{closure#0}",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::TableError::InvalidMeasurements",
+    "caller": "tui::canvas::cached::{closure#0}",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::Intersection",
+    "caller": "tui::canvas::columns",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::Intersection::columns",
+    "caller": "tui::canvas::columns",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::Drawn",
+    "caller": "tui::canvas::glyph",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::Drawn::Fallback",
+    "caller": "tui::canvas::glyph",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::Drawn::Itself",
+    "caller": "tui::canvas::glyph",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::Intersection",
+    "caller": "tui::canvas::glyph",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::Intersection::draw",
+    "caller": "tui::canvas::glyph",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::fallback",
+    "caller": "tui::canvas::glyph",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::Intersection",
+    "caller": "tui::canvas::load",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::TableError",
+    "caller": "tui::canvas::load",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::Intersection",
+    "caller": "tui::canvas::load::{closure#0}",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::TableError",
+    "caller": "tui::canvas::load::{closure#1}",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::Drawn",
+    "caller": "tui::canvas::pieces",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::Intersection",
+    "caller": "tui::canvas::table",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::TableError",
+    "caller": "tui::canvas::table",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  },
+  {
+    "callee": "hoh_width::Drawn",
+    "caller": "tui::editor::<impl at crates/hoh-client/src/tui/editor.rs:24:1: 24:12>::view",
+    "caller_crate": "hoh-client",
+    "profile": "release"
+  }
+]
