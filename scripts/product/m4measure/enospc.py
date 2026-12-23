@@ -170,6 +170,34 @@ def _space_error(exc: OSError) -> bool:
     return exc.errno in (28, 122)  # ENOSPC, EDQUOT
 
 
+def _close_filled(fh) -> bool:
+    """Flush, fsync and close. ENOSPC or EDQUOT means the filesystem is full.
+
+    A space error on flush skips fsync. Any other error propagates. The file is always closed.
+    """
+    hit = False
+    try:
+        fh.flush()
+    except OSError as exc:
+        if not _space_error(exc):
+            raise
+        hit = True
+    else:
+        try:
+            os.fsync(fh.fileno())
+        except OSError as exc:
+            if not _space_error(exc):
+                raise
+            hit = True
+    try:
+        fh.close()
+    except OSError as exc:
+        if not _space_error(exc):
+            raise
+        hit = True
+    return hit
+
+
 def fill_leaving(path, leave_bytes, *, recorded_mount, name='t10s2d1-filler-leaving.bin') -> dict:
     """Write under `path` until available bytes are at most `leave_bytes`. Refuses any other mount first."""
     root = refuse_unless_mount(path, recorded_mount)
@@ -188,10 +216,8 @@ def fill_leaving(path, leave_bytes, *, recorded_mount, name='t10s2d1-filler-leav
                 if _space_error(exc):
                     break
                 raise
-        fh.flush()
-        os.fsync(fh.fileno())
     finally:
-        fh.close()
+        _close_filled(fh)
     return {'path': target, 'available': available_bytes(root)}
 
 
@@ -212,15 +238,8 @@ def fill_to_enospc(path, *, recorded_mount, name='t10s2d1-filler-enospc.bin') ->
                         hit = True
                         break
                     raise
-        fh.flush()
-        try:
-            os.fsync(fh.fileno())
-        except OSError as exc:
-            if not _space_error(exc):
-                raise
-            hit = True
     finally:
-        fh.close()
+        hit = _close_filled(fh) or hit
     if not hit:
         raise FacilityMissing('FACILITY_MISSING: fill did not reach ENOSPC')
     return {'path': target, 'enospc': True}
