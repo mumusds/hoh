@@ -1120,7 +1120,7 @@ fn timeline_frame(client: &mut Client, key: &str, minimum: u64) -> R<(u64, Strin
     if body.lines().any(|line| {
         line == "读取中" || line.starts_with("Timeline:") || line.starts_with("Timeline 详情:")
     }) || !body.lines().any(|line| line.starts_with("Timeline "))
-        || timeline_anchor(&body).is_err()
+        || timeline_page(&body).is_err()
     {
         return Err(format!("Timeline {key}: no loaded Timeline body:\n{body}").into());
     }
@@ -1185,7 +1185,9 @@ fn test_016_01_timeline_clock_tick_is_not_a_key_effect() {
 }
 
 /// Input, name, required visible effect. The fixture has one iteration,
-/// a short detail and no new events for Retry. All other keys must act.
+/// a short detail and no new events for Retry. No event of either Run names an
+/// Attempt, so both Agent pages are empty and Enter has no block to open there.
+/// All other keys must act.
 const TIMELINE_KEYS: &[(&[u8], &str, bool)] = &[
     (b"\x1b[F", "End", true),
     (UP, "Up", true),
@@ -1201,6 +1203,7 @@ const TIMELINE_KEYS: &[(&[u8], &str, bool)] = &[
     (b"]", "]", false),
     (b"[", "[", false),
     (b"a", "a", true),
+    (b"\r", "Enter (empty)", false),
     (b"r", "r", true),
     (b"p", "p", true),
     (b"R", "R", false),
@@ -1224,6 +1227,28 @@ fn timeline_anchor(body: &str) -> R<(&str, u64, u64)> {
     Ok((id, seq.parse()?, offset.parse()?))
 }
 
+/// The anchor of a page that lists events; `None` for a loaded page with none: it says so and has no
+/// anchor line and no event row (T08ANC-R-105). A page that shows neither or both is an error.
+fn timeline_page(body: &str) -> R<Option<(&str, u64, u64)>> {
+    if !body.lines().any(|line| line == "无匹配") {
+        return timeline_anchor(body).map(Some);
+    }
+    if body.lines().any(|line| line.starts_with("锚 ")) || !visible_events(body).is_empty() {
+        return Err("an empty Timeline page shows an anchor or an event".into());
+    }
+    Ok(None)
+}
+
+/// Whether the page before and after a key is one of the fixture's two empty Agent pages.
+fn empty_pages(name: &str) -> (bool, bool) {
+    match name {
+        "a" => (false, true),
+        "Enter (empty)" | "r" => (true, true),
+        "p" => (true, false),
+        _ => (false, false),
+    }
+}
+
 /// Wrapped continuation rows do not start with the list's marker and event number.
 fn visible_events(body: &str) -> Vec<u64> {
     body.lines()
@@ -1239,7 +1264,7 @@ fn visible_events(body: &str) -> Vec<u64> {
 const LIST_HINT: &str = "p Project - i Iteration";
 const DETAIL_HINT: &str = "详情 - Esc 返回列表";
 
-/// Only the five keys with no new content in this fixture may return Ok(false).
+/// Only the six keys with no new content in this fixture may return Ok(false).
 /// A refresh/reselection must still have completed its read (timeline_frame).
 fn timeline_effect(
     name: &str,
@@ -1249,6 +1274,13 @@ fn timeline_effect(
     run_a: &str,
     run_b: &str,
 ) -> R<bool> {
+    let (old, new) = (timeline_page(before)?, timeline_page(after)?);
+    if (old.is_none(), new.is_none()) != empty_pages(name) {
+        return Err(format!(
+            "timeline key {name}: an empty page where events are due, or events on an empty page"
+        )
+        .into());
+    }
     if !changes {
         if before != after {
             return Err(
@@ -1260,8 +1292,9 @@ fn timeline_effect(
     if before == after {
         return Err(format!("timeline key {name}: the screen did not change").into());
     }
-    let (old_id, old_seq, old_offset) = timeline_anchor(before)?;
-    let (id, seq, offset) = timeline_anchor(after)?;
+    // Only a, r and p start or end on an empty page; they do not compare anchors.
+    let (old_id, old_seq, old_offset) = old.unwrap_or_default();
+    let (id, seq, offset) = new.unwrap_or_default();
     let old = visible_events(before);
     let new = visible_events(after);
     // Home leaves event #1 on screen, and that row is above the header in the
@@ -1355,6 +1388,37 @@ fn test_016_01_timeline_no_effect_keys_reject_a_changed_body() {
             "{key} accepted a changed body"
         );
     }
+}
+
+/// An empty page passes only for the keys that reach one, and only without an anchor or an event (PK5A-R-101).
+#[test]
+fn test_016_01_timeline_empty_page_is_only_for_the_agent_keys() {
+    let listed = "Timeline Project - #59\n锚 event:project:59:0/0\n> #59 note";
+    let empty = "Timeline Agent - #0\nRun A\nAgent 无\n无匹配";
+    assert!(timeline_page(listed).is_ok_and(|page| page.is_some()));
+    assert!(timeline_page(empty).is_ok_and(|page| page.is_none()));
+    for bad in [
+        "Timeline Agent - #0\nRun A\nAgent 无",
+        "Timeline Agent - #0\n锚 event:project:59:0/0\n无匹配",
+        "Timeline Agent - #0\n无匹配\n  #59 note",
+    ] {
+        assert!(timeline_page(bad).is_err(), "{bad}");
+    }
+    for key in ["]", "[", "R"] {
+        assert!(
+            timeline_effect(key, false, empty, empty, "A", "B").is_err(),
+            "{key}"
+        );
+    }
+    for key in ["i", "PageUp", "End"] {
+        assert!(
+            timeline_effect(key, true, listed, empty, "A", "B").is_err(),
+            "{key}"
+        );
+    }
+    let still = |body| timeline_effect("Enter (empty)", false, body, body, "A", "B");
+    assert!(matches!(still(empty), Ok(false)));
+    assert!(still(listed).is_err());
 }
 
 /// The Timeline entry and its fixed keys (Q3). All comparisons are between
