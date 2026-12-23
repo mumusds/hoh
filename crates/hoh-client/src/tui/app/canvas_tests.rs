@@ -197,3 +197,70 @@ fn compact_editor_shows_the_fallback_tail_before_the_cursor() {
     assert_eq!(shown, "F3FB>");
     assert_eq!(editor.text(), "👍🏻");
 }
+
+/// The body and project label must use the same four-cell head as the page.
+/// Probe the actual buffer passed to the backend, including the diff option.
+#[test]
+fn workspace_project_and_transcript_preserve_the_ruler() {
+    let dir = tempfile::tempdir().expect("history");
+    let mut app = App::new("✊🏻!".to_owned(), History::load(dir.path())).with_global_root(None);
+    app.note_row("✊🏻!".into());
+    for (w, h, expected) in [(120, 24, 2), (40, 8, 1)] {
+        let mut term = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+        term.draw(|f| app.draw_at(f, 1_800_000_000)).expect("draw");
+        let buf = term.backend().buffer();
+        let mut found = 0;
+        for y in 0..h {
+            for x in 0..w {
+                if buf[(x, y)].symbol() == "✊🏻" {
+                    assert_eq!(buf[(x + 4, y)].symbol(), "!", "at {x},{y}");
+                    found += 1;
+                }
+            }
+        }
+        assert_eq!(found, expected);
+    }
+}
+
+#[test]
+fn selected_option_preserves_style_through_a_fallback() {
+    let mut term = Terminal::new(TestBackend::new(32, 5)).expect("terminal");
+    term.draw(|frame| App::draw_options(frame, frame.area(), "✊🏻!", &["👍🏻!"], 0, Look::default()))
+        .expect("options");
+    let buf = term.backend().buffer();
+    for (x, c) in "> <U+1F44D U+1F3FB>!".chars().enumerate() {
+        let cell = &buf[(1 + x as u16, 1)];
+        assert_eq!(cell.symbol(), c.to_string());
+        assert!(cell.modifier.contains(ratatui::style::Modifier::BOLD));
+    }
+    assert_eq!(buf[(5, 0)].symbol(), "!");
+}
+
+#[test]
+fn a_dialog_cannot_split_an_underlying_head() {
+    let mut term = Terminal::new(TestBackend::new(16, 5)).expect("terminal");
+    term.draw(|frame| {
+        canvas::line(frame, Rect::new(0, 1, 16, 1), "a✊🏻b12345✊🏻z");
+        canvas::panel(frame, Rect::new(3, 0, 10, 4), "");
+    })
+    .expect("overlay");
+    let buf = term.backend().buffer();
+    assert_eq!(buf[(0, 1)].symbol(), "a");
+    assert_eq!(buf[(1, 1)].symbol(), " ");
+    assert_eq!(buf[(3, 1)].symbol(), "│");
+    assert_eq!(buf[(12, 1)].symbol(), "│");
+    assert_eq!(buf[(15, 1)].symbol(), "z");
+}
+
+#[test]
+fn multiline_window_splits_only_display_bytes_and_keeps_the_source() {
+    let mut editor = crate::input_model::multiline::MultilineEditor::default();
+    editor.insert("前\n👍🏻!\n后").expect("draft");
+    editor.left();
+    editor.left();
+    editor.left();
+    let view = editor.view(6, 3, grapheme_cells);
+    assert_eq!(view.rows, ["<U+1F4", "4D U+1", "F3FB>!"]);
+    assert_eq!((view.cursor_row, view.cursor_column), (2, 5));
+    assert_eq!(editor.text(), "前\n👍🏻!\n后");
+}
