@@ -1689,8 +1689,6 @@ struct MirBody {
     forbidden_literals: Vec<String>,
     /// The drawing and measuring items this body names (`draw_items`), for the draw-path guard.
     draws: BTreeSet<String>,
-    /// The types a function takes (`taken_types`), for the same guard.
-    takes: BTreeSet<String>,
 }
 
 /// Compile-time environment variables allowed in `hoh-client` `dep-info` (`crates/hoh-client/src/help.rs`).
@@ -2636,7 +2634,6 @@ impl Reader<'_> {
                     trait_calls: body_trait_calls,
                     forbidden_literals: body_forbidden_literals,
                     draws: body_draws,
-                    takes: lines.first().map(|t| taken_types(t)).unwrap_or_default(),
                 });
         }
         // A variant run that is the whole right-hand side of a line `_N = [const] PATH;`.
@@ -4098,9 +4095,9 @@ fn the_ui_glyph_inventory_is_every_non_ascii_glyph_of_the_production_code_and_it
         s.guard
     );
     let inv = &s.inv;
-    // The plain border set the dialogs draw (`Borders::ALL`) is in it.
+    // The plain border set the dialogs draw (`tui::canvas::panel`) is in it.
     for g in ["┌", "┐", "└", "┘", "─", "│"] {
-        assert!(inv.glyphs[g].contains("border:Plain"), "{g}");
+        assert!(inv.glyphs[g].contains("border:PLAIN"), "{g}");
     }
     let root = repository();
     let committed = std::fs::read_to_string(root.join(INVENTORY)).unwrap_or_default();
@@ -7081,7 +7078,6 @@ fn mir_body(package: &str, name: &str, runs: &[&[&str]]) -> MirBody {
         trait_calls: Vec::new(),
         forbidden_literals: Vec::new(),
         draws: BTreeSet::new(),
-        takes: BTreeSet::new(),
     }
 }
 
@@ -8747,33 +8743,6 @@ fn draw_items(t: &[Tok]) -> BTreeSet<String> {
     out
 }
 
-/// Every type the parameters of the function header `t` name, numbers and `bool` left out: a path under the name the
-/// lists use, a generic parameter by its own. Empty for a constant.
-fn taken_types(t: &[Tok]) -> BTreeSet<String> {
-    const PLAIN: &[&str] = &["mut", "bool", "u8", "u16", "u32", "u64", "usize"];
-    let mut depth = 0usize;
-    let open = t.iter().position(|token| {
-        match token {
-            Tok::Lt => depth += 1,
-            Tok::Gt => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        depth == 0 && *token == Tok::P('(')
-    });
-    let Some(open) = open.filter(|_| ident(t.first()) == Some("fn")) else {
-        return BTreeSet::new();
-    };
-    let end = t.iter().position(|token| *token == Tok::Arrow);
-    runs(&t[open..end.unwrap_or(t.len())])
-        .into_iter()
-        .filter(|r| {
-            let first = r.segs[0].as_str();
-            r.segs.len() > 1 || !(first.starts_with('_') || PLAIN.contains(&first))
-        })
-        .map(|r| canonical(&r.segs))
-        .collect()
-}
-
 /// Items a body may name: the items, the bodies that may (every one when empty; a body stands for its closures and
 /// constants, `<impl>` for an impl block wherever it is), and why.
 struct Listed {
@@ -9062,7 +9031,7 @@ const OUTSIDE_CANVAS: &[Listed] = &[
 
 /// What `tui::canvas` itself may reach. It draws cells and clears them; it has no text call and no width call of
 /// ratatui's, so a width can only come from the measured table. A row is as wide as its reason: it names the functions
-/// that need the item, and `sampler_hits` checks the one reason a name cannot (Amendment 6). What no row shows, and what
+/// that need the item. No widget is in it: one writes text by its own widths (Amendment 10). What no row shows, and what
 /// does: that the numbers handed to `put` are the table's columns and the right place in the frame (the corpus test of
 /// `canvas_tests.rs`, `put`'s assertion, and the cells and cursor of the four-path cases of `tui_matrix`).
 const INSIDE_CANVAS: &[Listed] = &[
@@ -9101,8 +9070,8 @@ const INSIDE_CANVAS: &[Listed] = &[
     },
     Listed {
         items: &["ratatui::layout::Rect::new"],
-        bodies: &["tui::canvas::panel", "tui::canvas::border"],
-        why: "one border cell and the title's row inside the panel's cut rectangle; the 3x3 sample. Its numbers are not seen here",
+        bodies: &["tui::canvas::panel"],
+        why: "one border cell, the title's row and the inside of the panel's cut rectangle. Its numbers are not seen here",
     },
     Listed {
         items: &["ratatui::layout::Rect {}"],
@@ -9119,7 +9088,6 @@ const INSIDE_CANVAS: &[Listed] = &[
             "tui::canvas::paint_row",
             "tui::canvas::put",
             "tui::canvas::erase",
-            "tui::canvas::border",
             "tui::canvas::buffer_rows",
         ],
         why: "the buffer handed on, or read and written by the rows below. Its `area` field is a plain number to MIR: an \
@@ -9133,11 +9101,10 @@ const INSIDE_CANVAS: &[Listed] = &[
         bodies: &[
             "tui::canvas::put",
             "tui::canvas::erase",
-            "tui::canvas::border",
             "tui::canvas::buffer_rows",
         ],
         why: "one cell, by its place; indexing outside the buffer panics. Whoever names a cell can move cells too: only \
-              the two writers of the frame's and the two readers",
+              the two writers of the frame's and the reader",
     },
     Listed {
         items: &["ratatui::buffer::CellDiffOption"],
@@ -9174,15 +9141,17 @@ const INSIDE_CANVAS: &[Listed] = &[
         why: "the base style of a row's padding: it changes no symbol",
     },
     Listed {
-        items: SELF_DRAWN,
-        bodies: &["tui::canvas::border"],
-        why: "an empty bordered block in a 3x3 buffer of its own, read for its eight border symbols; the function takes a \
-              rectangle and no buffer or frame (`sampler_hits`)",
+        items: &[
+            "ratatui::symbols::border::PLAIN",
+            "ratatui::symbols::border::Set",
+        ],
+        bodies: &["tui::canvas::panel"],
+        why: "the eight symbols of the default border: text, drawn through `paint_row` like any other",
     },
     Listed {
         items: &["ratatui::buffer::Cell::symbol"],
-        bodies: &["tui::canvas::border", "tui::canvas::buffer_rows"],
-        why: "reads a sample's border symbol; in debug builds the replay's rows",
+        bodies: &["tui::canvas::buffer_rows"],
+        why: "debug builds only (`DEBUG_ONLY`): the replay's rows",
     },
     Listed {
         items: &[
@@ -9244,48 +9213,6 @@ fn listing(list: &'static [Listed], body: &str, item: &str) -> Option<&'static L
     })
 }
 
-/// What puts text into cells by ratatui's own widths. The canvas may use it only to read glyphs back: in a function that
-/// can hold no cells of the frame (`sampler_hits`).
-const SELF_DRAWN: &[&str] = &[
-    "ratatui::buffer::Buffer::empty",
-    "ratatui::widgets::Block",
-    "ratatui::widgets::Block::bordered",
-    "ratatui::widgets::Block::inner",
-    "ratatui::widgets::Widget",
-    "ratatui::widgets::Widget::render",
-];
-
-/// Why each canvas function with a [`SELF_DRAWN`] item could have the frame's cells (T07B1-R-100): it takes, or one of
-/// its closures does, anything but rectangles and numbers, or it names the frame at all. A safe function has nothing
-/// else to get them from but a static, and a static that held a buffer would be a canvas body no row lists.
-fn sampler_hits(bodies: &[MirBody]) -> BTreeSet<(String, String)> {
-    let canvas: Vec<(String, &MirBody)> = bodies
-        .iter()
-        .map(|b| (stable_body(&b.name), b))
-        .filter(|(name, b)| in_canvas(&b.package, name))
-        .collect();
-    let samplers: BTreeSet<&str> = canvas
-        .iter()
-        .filter(|(_, b)| SELF_DRAWN.iter().any(|item| b.draws.contains(*item)))
-        .map(|(name, _)| name.split("::{").next().unwrap_or(name))
-        .collect();
-    let mut hits = BTreeSet::new();
-    for (name, body) in &canvas {
-        if !samplers.iter().any(|s| among(&[s], name)) {
-            continue;
-        }
-        let foreign = body.takes.iter().filter(|t| *t != "ratatui::layout::Rect");
-        let hit = |what: String| (name.clone(), what);
-        hits.extend(foreign.map(|t| hit(format!("{t} taken by a function that draws a widget"))));
-        let frame = body
-            .draws
-            .iter()
-            .filter(|i| i.starts_with("ratatui::Frame"));
-        hits.extend(frame.map(|i| hit(format!("{i} beside a widget"))));
-    }
-    hits
-}
-
 /// Bodies that do nothing in a release build, or are not in it: their rows' reason is that they serve tests. All one may
 /// name there is a rectangle it is given.
 const DEBUG_ONLY: &[&str] = &["tui::write_debug_frame", "tui::canvas::buffer_rows"];
@@ -9295,11 +9222,6 @@ const DEBUG_ONLY: &[&str] = &["tui::write_debug_frame", "tui::canvas::buffer_row
 fn draw_hits(scan: &Scan) -> Vec<String> {
     let mut hits = BTreeSet::new();
     for (profile, bodies) in &scan.mir_bodies {
-        for (body, item) in sampler_hits(bodies) {
-            hits.insert(format!(
-                "rule=DRAW profile={profile} crate=hoh-client body={body} item={item}"
-            ));
-        }
         for body in bodies {
             let name = stable_body(&body.name);
             let list = match body.package.as_str() {
@@ -9332,7 +9254,6 @@ const CANVAS_FUNCTIONS: &[&str] = &[
     "page",
     "clear",
     "panel",
-    "border",
     "paint_row",
     "put",
     "erase",
@@ -9824,31 +9745,54 @@ fn t07s4b2b_bypass_a_widget_on_cells_from_a_helper_of_the_canvas() {
     }
 }
 
-/// The function the list lets sample a widget, `border`, is given the frame's cells: as a parameter, inside a struct, or
-/// as whatever a generic parameter stands for. Its items are all listed; what it takes is not.
+/// No canvas function may draw a widget, whatever it takes or returns (Amendment 10): the frame's cells reach `border` as
+/// a parameter, in a struct, as a generic parameter or as an address in a number (T07B1-R-201), or `border` returns the
+/// buffer it drew and `panel` makes it the frame's (T07B1-R-200).
 #[test]
-fn t07s4b2b_bypass_the_sampler_is_given_the_frames_cells() {
-    for (takes, sampler, call) in [
+fn t07s4b2b_bypass_any_widget_inside_the_canvas() {
+    const RENDER: &str = "ratatui::widgets::Widget::render";
+    const EMPTY: &str = "ratatui::buffer::Buffer::empty";
+    let drawn = "fn border(area: Rect) -> Buffer {
+            let mut own = Buffer::empty(area);
+            Block::bordered().render(area, &mut own);
+            own
+        }";
+    for (items, sampler, call) in [
         (
-            "ratatui::buffer::Buffer",
+            &[RENDER][..],
             "fn border(area: Rect, buf: &mut Buffer) { Block::bordered().render(area, buf); }",
             "border(area, frame.buffer_mut())",
         ),
         (
-            "ratatui::Frame",
+            &[RENDER],
             "fn border(area: Rect, frame: &mut Frame) { Block::bordered().render(area, frame.buffer_mut()); }",
             "border(area, frame)",
         ),
         (
-            "tui::canvas::Cells",
+            &[RENDER],
             "pub struct Cells<'a>(&'a mut Buffer);
         fn border(area: Rect, on: Cells<'_>) { Block::bordered().render(area, on.0); }",
             "border(area, Cells(frame.buffer_mut()))",
         ),
         (
-            "T",
+            &[RENDER],
             "fn border<T: std::borrow::BorrowMut<Buffer>>(area: Rect, mut on: T) { Block::bordered().render(area, on.borrow_mut()); }",
             "border(area, frame.buffer_mut())",
+        ),
+        (
+            &[RENDER],
+            "fn border(area: Rect, at: usize) { Block::bordered().render(area, unsafe { &mut *(at as *mut Buffer) }); }",
+            "border(area, frame.buffer_mut() as *mut Buffer as usize)",
+        ),
+        (
+            &[RENDER, EMPTY],
+            drawn,
+            "std::mem::swap(frame.buffer_mut(), &mut border(area))",
+        ),
+        (
+            &[RENDER, EMPTY],
+            drawn,
+            "*frame.buffer_mut() = border(area)",
         ),
     ] {
         let inside = format!(
@@ -9861,16 +9805,45 @@ fn t07s4b2b_bypass_the_sampler_is_given_the_frames_cells() {
         );
         let scan = draw_plant("", &inside, "", "").unwrap();
         let hits = draw_hits(&scan);
-        for profile in DRAW_PROFILES {
+        for (profile, item) in DRAW_PROFILES
+            .iter()
+            .flat_map(|p| items.iter().map(move |item| (p, item)))
+        {
             let want = format!(
-                "rule=DRAW profile={profile} crate=hoh-client body=tui::canvas::border item={takes} \
-                 taken by a function that draws a widget"
+                "rule=DRAW profile={profile} crate=hoh-client body=tui::canvas::border item={item}"
             );
             assert!(
                 hits.contains(&want),
-                "plant accepted: {want}\nhits: {hits:#?}"
+                "plant accepted: {want}\n{call}\nhits: {hits:#?}"
             );
         }
+    }
+}
+
+/// `assert_draw_plant` asks for every profile: a plant one of them does not compile fails it (T07B1-R-202).
+#[test]
+fn t07s4b2b_a_plant_one_profile_accepts_fails_the_assertion() {
+    for (cfg, missing) in [
+        ("debug_assertions", "release"),
+        ("not(debug_assertions)", "dev"),
+    ] {
+        let plant = format!(
+            "#[cfg({cfg})]
+    pub fn bypass(line: &ratatui::text::Line<'_>) -> usize {{ line.width() }}"
+        );
+        let scan = draw_plant(&plant, "", "", "");
+        let refused = std::panic::catch_unwind(|| {
+            assert_draw_plant(
+                scan,
+                "hoh-client",
+                "tui::bypass",
+                &["ratatui::text::Line::width"],
+            );
+        })
+        .expect_err("a plant only one profile refuses passed");
+        let said = refused.downcast_ref::<String>().expect("a message");
+        let want = format!("plant accepted: rule=DRAW profile={missing} ");
+        assert!(said.starts_with(&want), "{said}");
     }
 }
 
