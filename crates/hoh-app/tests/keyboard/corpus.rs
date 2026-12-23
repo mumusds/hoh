@@ -1447,7 +1447,7 @@ pub(crate) fn run_corpus() -> R {
 fn reds(kind: Kind) -> R {
     transport::enforce();
     let _scope = transport::PathScope::enter();
-    transport::activate(kind);
+    transport::install(kind)?;
     let [wide, four, combining, fallback, joins] = kinds()?;
     let joined = joins.key.clone();
     let narrow = first("letter", |p| p == [0x41], |_| true)?;

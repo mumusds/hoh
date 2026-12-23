@@ -133,12 +133,11 @@ fn t07s4b2b_the_direct_measurement_leaves_no_directory() -> R {
     Ok(())
 }
 
-/// Every item of the corpus on `kind`. The path's identity and delivery are held to the manifest by the tests above, in
-/// the same run.
+/// Every item of the corpus on `kind`, after the path's identity and delivery table (`install`), as the tests above.
 fn run_corpus(kind: Kind) -> R {
     let _scope = transport::PathScope::enter();
     transport::enforce();
-    transport::activate(kind);
+    transport::install(kind)?;
     keyboard::corpus::run_corpus()
 }
 
