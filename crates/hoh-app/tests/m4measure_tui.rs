@@ -1093,6 +1093,63 @@ fn t10s2c_reaches_in_workspace_and_focus_on_a_real_pty() -> R {
     Ok(())
 }
 
+/// S2C1-R1: the product takes a repeated native id once, so every run of the load has its own: `--load-id`'s. Without it a
+/// line is the SSE load's, as before.
+#[test]
+fn t10s2c_a_load_run_has_the_message_ids_of_its_argument() -> R {
+    let dir = tempfile::Builder::new().prefix("m4t10s2c-").tempdir()?;
+    let load = |id: Option<&str>| -> R<Vec<Value>> {
+        let mut run = Command::new(example()?);
+        run.args(["agent", "--mode", "load", "--rate", "200", "--count", "3"])
+            .args(["--bytes", "64", "--session", "s1", "--ident", "{}"])
+            .arg("--record")
+            .arg(dir.path().join("load.jsonl"));
+        if let Some(id) = id {
+            run.args(["--load-id", id]);
+        }
+        let out = run.stdin(Stdio::null()).output()?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
+        }
+        let lines = String::from_utf8(out.stdout)?;
+        Ok(lines
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?)
+    };
+    // The native ids of the three lines of a run: a tool call, its result, a text.
+    let ids = |lines: &[Value]| {
+        json!([
+            lines[0]["uuid"],
+            lines[0]["message"]["id"],
+            lines[0]["message"]["content"][0]["id"],
+            lines[1]["uuid"],
+            lines[1]["message"]["content"][0]["tool_use_id"],
+            lines[2]["uuid"],
+            lines[2]["message"]["id"],
+        ])
+    };
+    let want = |uuid: &str, id: &str| {
+        json!([
+            format!("{uuid}-4000-8000-000000000001"),
+            format!("msg_m4_{id}1"),
+            format!("toolu_m4_{id}1"),
+            format!("{uuid}-4000-8000-000000000002"),
+            format!("toolu_m4_{id}1"),
+            format!("{uuid}-4000-8000-000000000003"),
+            format!("msg_m4_{id}3"),
+        ])
+    };
+    assert_eq!(ids(&load(None)?), want("00000000-0000", ""));
+    assert_eq!(ids(&load(Some("1"))?), want("00000000-0001", "1_"));
+    assert_eq!(ids(&load(Some("2"))?), want("00000000-0002", "2_"));
+    // Not the default's own id, and no other word for one.
+    for refused in ["0", "10000", "-1", "two", ""] {
+        assert!(load(Some(refused)).is_err(), "--load-id {refused:?}");
+    }
+    Ok(())
+}
+
 /// The sweep of tests/bundle/test_m4measure_bound.py over a real run (argv: repo dir): its counts.
 const SWEEP: &str = r##"
 import json, sys, unittest
