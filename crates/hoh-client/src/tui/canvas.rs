@@ -346,19 +346,31 @@ pub(super) fn buffer_rows(buffer: &Buffer, area: Rect) -> Vec<String> {
         .collect()
 }
 
-/// Read the locked default border from an empty 3x3 sample. No widget
-/// places text on the terminal. All eight symbols are single measured
-/// cells (also covered by the UI inventory).
+/// What a bordered panel of `area` has inside, and the locked default border read from an empty 3x3 sample: its eight
+/// symbols by row and column, the middle blank. The widget draws by ratatui's own widths, so it draws only here, where
+/// no frame and no other buffer can be reached; the glyphs leave and [`panel`] draws them (T07B1-R-100).
+fn border(area: Rect) -> (Rect, [[String; 3]; 3]) {
+    let block = Block::bordered();
+    let inner = block.inner(area);
+    let mut sample = Buffer::empty(Rect::new(0, 0, 3, 3));
+    block.render(sample.area, &mut sample);
+    let mut glyphs = <[[String; 3]; 3]>::default();
+    for (y, row) in (0..).zip(&mut glyphs) {
+        for (x, glyph) in (0..).zip(row) {
+            glyph.push_str(sample[(x, y)].symbol());
+        }
+    }
+    (inner, glyphs)
+}
+
+/// All eight border symbols are single measured cells (also covered by the UI inventory).
 pub(super) fn panel(frame: &mut Frame, area: Rect, title: &str) -> Rect {
     let area = area.intersection(frame.area());
     clear(frame, area);
-    let block = Block::bordered();
-    let inner = block.inner(area);
+    let (inner, glyphs) = border(area);
     if area.is_empty() {
         return inner;
     }
-    let mut sample = Buffer::empty(Rect::new(0, 0, 3, 3));
-    block.render(sample.area, &mut sample);
     let index = |v, start, end| {
         if v == start {
             0
@@ -373,9 +385,8 @@ pub(super) fn panel(frame: &mut Frame, area: Rect, title: &str) -> Rect {
         for x in area.x..area.right() {
             let i = index(x, area.x, area.right());
             if (i, j) != (1, 1) {
-                let s = sample[(i, j)].symbol();
                 let cell = Rect::new(x, y, 1, 1);
-                paint_row(frame.buffer_mut(), cell, &Line::from(s));
+                paint_row(frame.buffer_mut(), cell, &Line::from(glyphs[j][i].as_str()));
             }
         }
     }
