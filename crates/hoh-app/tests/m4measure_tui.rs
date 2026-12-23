@@ -1064,7 +1064,17 @@ fn t10s2c_reaches_in_workspace_and_focus_on_a_real_pty() -> R {
         let late = pace["late_ns"].as_array().ok_or("no lateness")?;
         assert!(late.iter().all(|ns| int(ns) >= 0), "{pace}");
         assert!(int(&pace["events"]) >= 20, "{pace}");
+        // The load as the proxy forwarded it: from before the first one until after the last one's answer, its longest hole
+        // measured. How long a hole may be is the clause's to judge in a formal run, not a loaded debug build's.
+        let (before, after) = (int(&pace["before_mono_ns"]), int(&pace["after_mono_ns"]));
+        assert!(
+            0 < before && before + int(&pace["span_ns"]) <= after,
+            "{pace}"
+        );
+        assert!(int(&pace["max_gap_ns"]) > 0, "{pace}");
     }
+    assert_ne!(out["pace_clause"]["reason"], "LOAD_NOT_COVERING", "{out}");
+    assert_ne!(out["pace_clause"]["reason"], "OBSERVATION_INVALID", "{out}");
     assert_eq!(
         out["sampled"],
         json!([

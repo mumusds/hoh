@@ -2,7 +2,7 @@
 the `sight` lines and their converters, the class of a step and the paced schedule. The logs are synthetic; the run on a
 real PTY is crates/hoh-app/tests/m4measure_tui.rs's component row. Nothing here is measurement evidence, and no test name
 carries a TEST id."""
-import copy, re, sys, tempfile, unittest
+import ast, copy, re, sys, tempfile, types, unittest
 from pathlib import Path
 from helpers import ROOT
 
@@ -31,10 +31,10 @@ KEYS = {'paced_type': 'paced', 'paced_erase': 'paced', 'paced_scope': 'paced', '
 class BlockLog(DriverLog):
     """The driver's log of a t10-block run: DriverLog's, with the lines of the scenario."""
 
-    def sight(self, view, via, name=None, row=5, text=None, offset=0, block=BLOCK):
-        """What the last frame shows."""
-        frame = [line for line in self.lines if line['kind'] == 'frame'][-1]
-        return self.add('sight', of=frame['seq'], what='anchor' if name is None else 'marker', view=view, via=via,
+    def sight(self, view, via, name=None, row=5, text=None, offset=0, block=BLOCK, of=None):
+        """What the last frame shows, or the frame `of`."""
+        frame = [line['seq'] for line in self.lines if line['kind'] == 'frame'][-1] if of is None else of
+        return self.add('sight', of=frame, what='anchor' if name is None else 'marker', view=view, via=via,
                         name=name, row=row, text=text if name is None else f'M4T10-{name.upper()}-{NONCE}', block=block,
                         grapheme_offset=offset)
 
@@ -45,11 +45,15 @@ LATE = [0, 0, 1 * MS, 2 * MS, 125 * MS, 98 * MS]
 PACED_AT = 6 * S
 STARTS = [PACED_AT + k * 30 * MS + late for k, late in enumerate(LATE)]
 FAST, SLOW = 2 * MS, 150 * MS
+# The load's events around them: one before the edit's first frame (5.90 s), two in the edit, one at the last start, one
+# after the last answer (6.250 s).
+LOAD = [PACED_AT - 110 * MS, PACED_AT + 5 * MS, PACED_AT + 20 * MS, STARTS[-1], STARTS[-1] + 5 * MS]
 
 
 def block_run():
     """Both logs of a run with every reach of both views, one slow reach (5 s: past an input's bound), one round trip a
-    view, six paced inputs and one edit with two events forwarded inside it."""
+    view, six paced inputs and one edit with two events forwarded inside it; the load is forwarded from before the paced
+    inputs until after the last one's answer."""
     p, d = ProxyLog(), BlockLog()
     d.attach()
     e = p.conn(1400 * MS)
@@ -83,9 +87,8 @@ def block_run():
         d.key(name, '>', start, latency=SLOW if k == 3 else FAST)
         if k == 1:
             d.sight('workspace', 'edit', text=FIRST[0])
-    p.event(stream, '7', PACED_AT + 5 * MS)
-    p.event(stream, '8', PACED_AT + 20 * MS)
-    p.event(stream, '9', STARTS[-1])
+    for ident, at in zip('7 8 9 10 11'.split(), LOAD):
+        p.event(stream, ident, at)
     d.end_phase(8 * S)
     d.exit_at = 9 * S
     p.end(9500 * MS, open_conns=(e,))
@@ -212,6 +215,12 @@ class T10S2CSights(unittest.TestCase):
                 facts = tui_path.anchor_facts(model(self.proxy, moved))
                 self.assertEqual(facts['invalid'], [])
                 self.assertNotEqual(tui_judge.anchor_clause(facts)['status'], 'PASS')
+        # S2C1-R-102: a page back that lands one byte, 27 bytes or a row beside its start, as t10.rs sights it there.
+        for by, text in ((-1, ''), (1, MIDDLE[0][1:]), (-27, BEFORE_MIDDLE[-26:]), (-64, BEFORE_MIDDLE)):
+            with self.subTest(by=by):
+                moved = edit(self.driver, 'sight', trip + 1, grapheme_offset=52_428_800 + by, text=text)
+                got = tui_judge.anchor_clause(tui_path.anchor_facts(model(self.proxy, moved)))
+                self.assertEqual((got['status'], got['reason'], got['view']), ('FAIL', 'ANCHOR_LOST', 'focus'))
 
     def test_s2c_a_sight_that_contradicts_its_lines_makes_the_run_invalid(self):
         sights = [line for line in self.driver if line['kind'] == 'sight']
@@ -225,6 +234,46 @@ class T10S2CSights(unittest.TestCase):
                                ('a row outside the screen', page, dict(row=24))):
             with self.subTest(why=why):
                 self.assertTrue(model(self.proxy, edit(self.driver, 'sight', n, **fields)).invalid)
+
+    def test_s2c_a_sight_of_a_frame_older_than_its_inputs_confirmation_is_refused(self):
+        # S2C1-R-150 (agy's probe P2): an erasure answers past its bound; the load draws a frame meanwhile, on which its
+        # state does not stand yet. A sight after that input is of the frame that confirmed it, or of a later one.
+        def run(late, early_check, of):
+            d = BlockLog()
+            d.attach()
+            d.key('reach_edge', '>', 2 * S)
+            d.sight('workspace', 'edit', text=FIRST[0])
+            erase = d.add('input', 3 * S, of=d.phase_line, key='paced_erase', expected='>', single_line=True)
+            d.chunk(3 * S + 40 * MS)
+            frames = [d.frame(erase, '> a')]
+            if late:
+                d.add('timeout', 5 * S, of=erase)
+            d.chunk(5 * S + 300 * MS if late else 3 * S + 80 * MS)
+            frames.append(d.frame(d.phase_line if late else erase, '>'))
+            if not late:
+                d.add('outcome', of=frames[1], status='seen')
+            if not early_check:
+                d.sight('workspace', 'edit', text=FIRST[0], of=frames[of])
+            d.add('check', of=erase, ok=True)
+            if early_check:
+                d.sight('workspace', 'edit', text=FIRST[0], of=frames[of])
+            d.end_phase(7 * S)
+            p = ProxyLog()
+            p.end(7500 * MS)
+            d.finish(p.t)
+            return model(p.lines, d.lines)
+        self.assertEqual(run(True, True, 1).invalid, ())
+        self.assertEqual(run(False, True, 1).invalid, ())
+        self.assertEqual(run(False, False, 1).invalid, ())
+        for why, case in (('a frame drawn while the late input was awaited', (True, True, 0)),
+                          ('a frame before the outcome\'s', (False, True, 0)),
+                          ('no frame confirmed yet', (True, False, 1))):
+            with self.subTest(why=why):
+                m = run(*case)
+                self.assertTrue(m.invalid, f'accepted: {why}: {m.sights}')
+                self.assertIn('confirm', ' '.join(m.invalid))
+                self.assertEqual(tui_judge.anchor_clause(tui_path.anchor_facts(m))['status'], 'FAIL')
+                self.assertNotEqual(tui_path.marker_facts(m)['invalid'], [])
 
     def test_s2c_every_generated_corruption_of_a_sight_line_is_refused(self):
         total = 0
@@ -298,7 +347,8 @@ class T10S2CClasses(unittest.TestCase):
         self.assertEqual([s['start_mono_ns'] for s in paced], STARTS)
         self.assertEqual([s['latency_ns'] for s in paced], [FAST, FAST, FAST, SLOW, FAST, FAST])
         self.assertEqual(tui_path.pace_facts(m), {'invalid': [], 'sizes': [
-            {'size': '80x24', 'inputs': 6, 'late_ns': LATE, 'span_ns': 248 * MS, 'events': 3}]})
+            {'size': '80x24', 'inputs': 6, 'late_ns': LATE, 'span_ns': 248 * MS, 'events': 3,
+             'before_mono_ns': LOAD[0], 'after_mono_ns': LOAD[-1], 'max_gap_ns': 228 * MS}]})
 
     def test_s2c_a_paced_input_before_its_slot_makes_the_run_invalid(self):
         n = [line['key'] for line in self.driver if line['kind'] == 'input'].index('paced_erase')
@@ -307,6 +357,187 @@ class T10S2CClasses(unittest.TestCase):
         early = copy.deepcopy(self.driver)
         nth(early, 'input', n)['mono_ns'] = before - 1
         self.assertTrue(model(self.proxy, early).invalid)
+
+
+SIZES = ('80x24', '180x40')
+FIRST_AT = {'80x24': 3 * S, '180x40': 9 * S}        # the first paced input of each size
+INPUTS = 40
+
+
+def every_25_ms(size):
+    """The forwarding times of a size's load: 120 events, 25 ms apart, from 10 ms before its first paced input."""
+    return [FIRST_AT[size] - 10 * MS + k * 25 * MS for k in range(120)]
+
+
+def stalled(size):
+    """Codex's shape: the events due 10th to 32nd come at once with the 33rd, after 575 ms and more of nothing."""
+    at = every_25_ms(size)
+    return at[:10] + [at[33]] * 23 + at[33:]
+
+
+def paced_run(loads, last='seen'):
+    """Both logs of a run with 40 paced inputs at each size of `loads`, each answered in 2 ms, and that size's events at
+    these times. `last`: how the last input of the first size ended."""
+    p, d = ProxyLog(), BlockLog()
+    d.attach()
+    e = p.conn(1400 * MS)
+    stream = p.response(p.request(e, '/v1/events?after=5'), 1410 * MS, media='sse', end=False)
+    for k, at in enumerate(sorted(t for load in loads.values() for t in load)):
+        p.event(stream, str(6 + k), at)
+    for size in loads:
+        first = FIRST_AT[size]
+        if size != SIZES[0]:
+            d.phase(size, first - 200 * MS)
+            d.key('resize', '>', first - 190 * MS)
+        for k in range(INPUTS):
+            at = first + k * 30 * MS
+            if (last, size, k) == ('timeout', SIZES[0], INPUTS - 1):
+                i = d.add('input', at, of=d.phase_line, key='paced_scope', expected='>', single_line=True)
+                d.add('timeout', at + 2 * S, of=i)
+                d.chunk(at + 2050 * MS)
+                d.frame(d.phase_line, '>')
+                d.add('check', of=i, ok=True)
+            else:
+                d.key('paced_scope', '>', at, latency=FAST)
+        d.end_phase(d.t + 350 * MS)
+    d.exit_at = max(d.t, p.t) + 100 * MS
+    p.end(d.exit_at + 200 * MS, open_conns=(e,))
+    d.finish(p.t)
+    return p.lines, d.lines
+
+
+class T10S2CPace(unittest.TestCase):
+    """The load covers the paced inputs: judged from the proxy's event lines alone (S2C1-R-100, R-101)."""
+
+    def judged(self, loads, **kw):
+        m = model(*paced_run(loads, **kw))
+        self.assertEqual(m.invalid, ())
+        facts = tui_path.pace_facts(m)
+        clause = getattr(tui_judge, 'pace_clause', None)
+        self.assertIsNotNone(clause, f'nothing judges the load: {[dict(s, late_ns=0) for s in facts["sizes"]]}')
+        return facts, clause(facts)
+
+    def test_s2c_a_load_forwarded_under_every_paced_input_passes(self):
+        facts, got = self.judged({size: every_25_ms(size) for size in SIZES})
+        self.assertEqual([(s['size'], s['before_mono_ns'], s['after_mono_ns'], s['max_gap_ns']) for s in facts['sizes']], [
+            # The last input starts 1,170 ms after the first and is seen 2 ms later: the event 1,190 ms after it is the end.
+            ('80x24', 2990 * MS, 4190 * MS, 25 * MS), ('180x40', 8990 * MS, 10_190 * MS, 25 * MS)])
+        self.assertEqual(got['status'], 'PASS', got)
+
+    def test_s2c_a_load_that_stalls_and_catches_up_is_a_gap(self):
+        for size in SIZES:
+            with self.subTest(stalled=size):
+                loads = {s: stalled(s) if s == size else every_25_ms(s) for s in SIZES}
+                facts, got = self.judged(loads)
+                self.assertEqual((got['status'], got['reason'], got['size'], got['max_gap_ns']),
+                                 ('FAIL', 'LOAD_GAP', size, 600 * MS), got)
+                # The count alone says nothing of it: the 24 late ones are forwarded inside the span too.
+                self.assertGreaterEqual(facts['sizes'][SIZES.index(size)]['events'], 40)
+
+    def test_s2c_a_load_that_misses_an_end_of_the_paced_inputs_does_not_cover(self):
+        whole = {size: every_25_ms(size) for size in SIZES}
+        end = FIRST_AT['80x24'] + 1172 * MS          # the last answer
+        for why, size, load in (
+                ('begins after the first input', '80x24', [t for t in whole['80x24'] if t > FIRST_AT['80x24']]),
+                ('ends before the last answer', '180x40', [t for t in whole['180x40'] if t < FIRST_AT['180x40'] + 1172 * MS])):
+            with self.subTest(why=why):
+                facts, got = self.judged(dict(whole, **{size: load}))
+                self.assertEqual((got['status'], got['reason']), ('FAIL', 'LOAD_NOT_COVERING'), got)
+                self.assertEqual(got['size'], size)
+                self.assertIsNone(facts['sizes'][SIZES.index(size)]['max_gap_ns'])
+        # An event at the very instant of an end covers it.
+        exact = [FIRST_AT['80x24']] + [t for t in whole['80x24'] if FIRST_AT['80x24'] < t < end] + [end]
+        self.assertEqual(self.judged(dict(whole, **{'80x24': exact}))[1]['status'], 'PASS')
+
+    def test_s2c_a_paced_input_that_timed_out_ends_the_span_at_its_start(self):
+        # Its answer has no instant; the load need not last through the 2 s it was waited for.
+        whole = {size: every_25_ms(size) for size in SIZES}
+        # Up to 1,165 ms after the first input, before the last one's start: the next event is the other size's, seconds on.
+        whole['80x24'] = whole['80x24'][:48]
+        self.assertEqual(self.judged(whole, last='timeout')[1]['reason'], 'LOAD_GAP')
+        whole['80x24'] = every_25_ms('80x24')[:49]    # one more, 1,190 ms after it
+        facts, got = self.judged(whole, last='timeout')
+        self.assertEqual(facts['sizes'][0]['after_mono_ns'], FIRST_AT['80x24'] + 1190 * MS)
+        self.assertEqual(got['status'], 'PASS', got)
+
+    def test_s2c_a_size_without_paced_inputs_is_not_covered(self):
+        _, got = self.judged({'80x24': every_25_ms('80x24')})
+        self.assertEqual((got['status'], got['reason'], got['size']), ('FAIL', 'LOAD_NOT_COVERING', '180x40'), got)
+
+    def test_s2c_pace_clause_reads_whole_facts_and_nothing_else(self):
+        self.assertTrue(hasattr(tui_judge, 'pace_clause'), 'nothing judges the load')
+        def facts(*sizes, invalid=()):
+            return {'invalid': list(invalid), 'sizes': list(sizes)}
+        def size(name, before=10, after=20, gap=5):
+            return {'size': name, 'inputs': 40, 'late_ns': [0] * 40, 'span_ns': 5, 'events': 3, 'before_mono_ns': before,
+                    'after_mono_ns': after, 'max_gap_ns': gap}
+        narrow, wide = (size(name) for name in SIZES)
+        judged = lambda *a, **kw: (lambda r: (r['status'], r.get('reason')))(tui_judge.pace_clause(facts(*a, **kw)))
+        self.assertEqual(judged(narrow, wide)[0], 'PASS')
+        limit = size('180x40', 0, S, 250 * MS)
+        self.assertEqual(judged(narrow, limit)[0], 'PASS')
+        self.assertEqual(judged(narrow, dict(limit, max_gap_ns=250 * MS + 1)), ('FAIL', 'LOAD_GAP'))
+        for end in ('before_mono_ns', 'after_mono_ns'):
+            self.assertEqual(judged(dict(narrow, **{end: None, 'max_gap_ns': None}), wide), ('FAIL', 'LOAD_NOT_COVERING'), end)
+        for why, given in (('an invalid run', facts(invalid=['x'])), ('a size twice', facts(narrow, narrow, wide)),
+                           ('another size', facts(narrow, wide, size('100x30'))), ('no table', {}),
+                           ('no gap between two ends', facts(narrow, size('180x40', gap=None))),
+                           ('a time as text', facts(narrow, size('180x40', before='10'))),
+                           ('a gap below zero', facts(narrow, size('180x40', gap=-1))),
+                           ('a missing fact', facts(narrow, {k: v for k, v in wide.items() if k != 'after_mono_ns'}))):
+            with self.subTest(refused=why):
+                got = tui_judge.pace_clause(given)
+                self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBSERVATION_INVALID'), got)
+
+
+class T10S2CComponentBurst(unittest.TestCase):
+    """component.py's `burst` on a clock of its own: it signals, and stamps nothing (S2C1-R-101, R-152)."""
+
+    def served(self, count, jump=0.0):
+        """What `burst` wrote and recorded, its events counted by `count(seconds)`; after each reading of the clock, `jump`
+        seconds pass."""
+        source = (ROOT / 'crates/hoh-app/tests/m4measure_t10/component.py').read_text(encoding='utf-8')
+        [function] = [n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == 'burst']
+        now, files, seen = [0.0], {}, []
+
+        def write_json(path, value):
+            files[Path(path).name] = value
+
+        def monotonic():
+            now[0] += jump
+            return now[0] - jump
+        clock = types.SimpleNamespace(monotonic=monotonic, monotonic_ns=lambda: round(monotonic() * 1e9),
+                                      sleep=lambda s: now.__setitem__(0, now[0] + s))
+        started = [False]
+
+        def loaded(chain):
+            if not started[0]:                       # the count before the load
+                started[0] = True
+                return []
+            return [None] * count(now[0])
+        space = {'json': __import__('json'), 'time': clock, 'proc': types.SimpleNamespace(write_json=write_json),
+                 'loaded': loaded}
+        exec(compile(ast.Module([function], []), 'component.py', 'exec'), space)
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'burst-80x24.json').write_text('{"size": "80x24", "events": 120, "rate": 40}')
+            space['burst'](types.SimpleNamespace(agent=Path(d)), Path(d), '80x24', 1, seen)
+        return files, seen
+
+    def test_s2c_the_bursts_signals_carry_no_time(self):
+        # Codex's probe: the last event reaches this reader 150 ms late, and `.off` claimed the load until then.
+        files, seen = self.served(lambda t: min(int(t * 40) + 1, 119) if t < 119 / 40 + 0.15 else 120)
+        self.assertEqual([name for name in files if name.startswith('burst-')], ['burst-80x24.on', 'burst-80x24.off'])
+        for name in ('burst-80x24.on', 'burst-80x24.off'):
+            self.assertEqual([k for k in files[name] if k.endswith('_ns')], [], name)
+        self.assertEqual([(s['size'], s['events']) for s in seen], [('80x24', 120)])
+
+    def test_s2c_a_burst_that_is_whole_at_the_first_look_ends(self):
+        files, _ = self.served(lambda t: 120)
+        self.assertIn('burst-80x24.off', files)
+
+    def test_s2c_a_burst_whose_time_is_up_before_the_first_look_says_so(self):
+        with self.assertRaisesRegex(AssertionError, 'did not end: 0 of 120 events'):
+            self.served(lambda t: 0, jump=60.0)
 
 
 if __name__ == '__main__':
