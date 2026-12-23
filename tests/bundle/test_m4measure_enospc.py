@@ -96,6 +96,7 @@ class Facility(unittest.TestCase):
             self.assertEqual(got['mount'], canon)
             self.assertEqual(got['image'], os.path.realpath(image))
             self.assertEqual(got['owner'], uid)
+            self.assertEqual(got['image_bytes'], os.path.getsize(image))
             del bad_image
 
     def test_s2d_fill_refuses_any_other_path(self):
@@ -106,15 +107,89 @@ class Facility(unittest.TestCase):
             other = d / 'other'
             other.mkdir()
             before = list(other.iterdir())
-            # A leave larger than any real filesystem: the guard raises before any
-            # create. A disabled guard creates one empty file and returns, so this
-            # assertion fails without filling the disk.
-            with self.assertRaises(enospc.FacilityMissing):
-                enospc.fill_leaving(other, 1 << 62, recorded_mount=recorded)
+            # S2D1-L1: a cap of 4 KiB keeps this harmless when the guard is gone; the message tells the guard's
+            # refusal, which comes before any create, from the cap's.
+            with self.assertRaisesRegex(enospc.FacilityMissing, 'refuse to write'):
+                enospc.fill_leaving(other, 0, recorded_mount=recorded, cap=4096)
             self.assertEqual(list(other.iterdir()), before)
-            with self.assertRaises(enospc.FacilityMissing):
-                enospc.fill_to_enospc(other, recorded_mount=recorded)
+            with self.assertRaisesRegex(enospc.FacilityMissing, 'refuse to write'):
+                enospc.fill_to_enospc(other, recorded_mount=recorded, cap=4096)
             self.assertEqual(list(other.iterdir()), before)
+
+    def test_s2d_fill_never_writes_more_than_its_cap(self):
+        """S2D1-L1: a filesystem that never fills ends the fill at the cap, and no filler is left behind."""
+        from unittest import mock
+        real, wrote = open, []
+
+        def counting(path, mode='r', *a, **kw):
+            fh = real(path, mode, *a, **kw)
+            if 'filler' not in str(path):
+                return fh
+            write = fh.write
+
+            class Count:
+                def __getattr__(self, name):
+                    return getattr(fh, name)
+
+                def write(self, data):
+                    wrote.append(len(data))
+                    return write(data)
+            return Count()
+
+        with tempfile.TemporaryDirectory(prefix='t10s2d1-cap-') as d:
+            recorded = Path(d) / 'mnt'
+            recorded.mkdir()
+            for what, call in (
+                    ('leaving', lambda cap: enospc.fill_leaving(recorded, 0, recorded_mount=recorded, cap=cap)),
+                    ('enospc', lambda cap: enospc.fill_to_enospc(recorded, recorded_mount=recorded, cap=cap))):
+                for cap in (0, 4096, (1 << 20) + 4096):
+                    with self.subTest(what=what, cap=cap):
+                        del wrote[:]
+                        with mock.patch('enospc.open', side_effect=counting, create=True), \
+                                mock.patch.object(enospc, 'available_bytes', return_value=1 << 40), \
+                                self.assertRaisesRegex(enospc.FacilityMissing, 'cap'):
+                            call(cap)
+                        self.assertLessEqual(sum(wrote), cap)
+                        self.assertEqual(list(recorded.iterdir()), [])
+
+    def test_s2d_the_tail_append_is_inside_the_same_cap(self):
+        """The first pass reports a full disk, the 4 KiB tail then never does: the cap ends it."""
+        from unittest import mock
+        with tempfile.TemporaryDirectory(prefix='t10s2d1-tail-') as d:
+            recorded = Path(d) / 'mnt'
+            recorded.mkdir()
+            opened = []
+
+            class Sink:
+                def __init__(self, full):
+                    self.full, self.wrote = full, 0
+
+                def write(self, data):
+                    if self.full:
+                        raise OSError(28, 'No space left on device')
+                    self.wrote += len(data)
+
+                def flush(self):
+                    pass
+
+                def fileno(self):
+                    return devnull.fileno()
+
+                def close(self):
+                    pass
+
+            def opener(path, mode):
+                opened.append(Sink(mode == 'wb'))
+                return opened[-1]
+
+            with open(os.devnull, 'wb') as devnull, mock.patch('enospc.open', side_effect=opener, create=True), \
+                    mock.patch('enospc.os.fsync'), \
+                    self.assertRaisesRegex(enospc.FacilityMissing, 'cap'):
+                enospc.fill_to_enospc(recorded, recorded_mount=recorded, cap=1 << 20)
+            self.assertEqual(sum(s.wrote for s in opened), 1 << 20)
+
+    def test_s2d_the_cap_is_the_recorded_image_and_a_small_margin(self):
+        self.assertEqual(enospc.fill_cap({'image_bytes': 64 << 20}), (64 << 20) + (1 << 20))
 
     def test_s2d_fill_accepts_enospc_on_flush_and_close(self):
         """ENOSPC from flush and close is the filesystem being full, not a failed fill."""
@@ -159,11 +234,11 @@ class Facility(unittest.TestCase):
             recorded = Path(d) / 'mnt'
             recorded.mkdir()
             with mock.patch('enospc.open', return_value=Full()):
-                got = enospc.fill_to_enospc(recorded, recorded_mount=recorded)
+                got = enospc.fill_to_enospc(recorded, recorded_mount=recorded, cap=4 << 20)
             self.assertTrue(got['enospc'])
             self.assertTrue(got['path'].endswith('t10s2d1-filler-enospc.bin'))
             with mock.patch('enospc.open', return_value=CloseFull()):
-                left = enospc.fill_leaving(recorded, 1 << 62, recorded_mount=recorded)
+                left = enospc.fill_leaving(recorded, 1 << 62, recorded_mount=recorded, cap=0)
             self.assertTrue(left['path'].endswith('t10s2d1-filler-leaving.bin'))
 
     def test_s2d_copy_refuses_a_dest_outside_the_mount(self):
@@ -680,10 +755,10 @@ class SlotFill(unittest.TestCase):
         slot = mount / f't10s2d1-{os.getpid()}'
         try:
             slot.mkdir()
-            leaving = enospc.fill_leaving(slot, 8 << 20, recorded_mount=mount)
+            leaving = enospc.fill_leaving(slot, 8 << 20, recorded_mount=mount, cap=enospc.fill_cap(info))
             self.assertLessEqual(enospc.available_bytes(slot), 8 << 20)
             os.remove(leaving['path'])
-            filled = enospc.fill_to_enospc(slot, recorded_mount=mount)
+            filled = enospc.fill_to_enospc(slot, recorded_mount=mount, cap=enospc.fill_cap(info))
             probe = slot / 't10s2d1-probe.bin'
             with self.assertRaises(OSError) as cm:
                 with open(probe, 'wb') as fh:

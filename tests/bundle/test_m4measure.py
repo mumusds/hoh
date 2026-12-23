@@ -2421,7 +2421,7 @@ def fixture_db_opens(source):
 # fixture/ (the name set too). A mismatch: re-review every launch site of that file and every value its argvs receive for
 # M4T03F1-108, then update LAUNCH_CENSUS and FIXTURE_SHA256 in the same commit as the change.
 FIXTURE_SHA256={'build.py':'a623ae8706dbe2020dd5df11e402f697a528ed2fac6f34283bcaad6f3ca43c92',
-                'disk.py':'da7ce59d32cb7dc0405f5cf5bc220a84d495d85a482002f48f757b01028ba08a',
+                'disk.py':'d38dd9a9a097dddc333cbd9ee55daadfc8accc64210100282391cd8ea8019eda',
                 'pin.py':'f2c6e776560a7a510796fdcbc227de307dc05f86057465f5d7135942443068c7',
                 'prepare.py':'abce939fa8ecdef62779edcea605866917a282d20f0edf6fed8de59e85633ca5'}
 # (A2) A process launch is every call whose callee's last name is one of LAUNCHERS or starts with one of

@@ -123,7 +123,8 @@ def validate(record, *, mountinfo=None, owner_uid=None) -> dict:
     backing = _backing_file(source)
     if backing is None or os.path.realpath(backing) != image_real:
         raise FacilityMissing(f'FACILITY_MISSING: {canonical} is not backed by the recorded image {image_real}')
-    return {'mount': canonical, 'image': image_real, 'fstype': fstype, 'source': source, 'owner': st.st_uid}
+    return {'mount': canonical, 'image': image_real, 'image_bytes': os.path.getsize(image_real),
+            'fstype': fstype, 'source': source, 'owner': st.st_uid}
 
 
 def _intended(path) -> str:
@@ -198,85 +199,108 @@ def _close_filled(fh) -> bool:
     return hit
 
 
-def fill_leaving(path, leave_bytes, *, recorded_mount, name='t10s2d1-filler-leaving.bin') -> dict:
-    """Write under `path` until available bytes are at most `leave_bytes`. Refuses any other mount first."""
+def fill_cap(validated) -> int:
+    """The most a fill may write (S2D1-L1): the recorded image's size plus 1 MiB."""
+    return int(validated['image_bytes']) + (1 << 20)
+
+
+def _write_within(fh, data, wrote, cap) -> int:
+    """`data` written, or FacilityMissing before the write that would pass the hard cap. Returns the new total.
+
+    The filesystem's own limit ends a fill; the cap ends it when the target is not the filesystem it should be.
+    """
+    if wrote + len(data) > cap:
+        raise FacilityMissing(f'FACILITY_MISSING: the fill passed its cap of {cap} bytes without a full filesystem')
+    fh.write(data)
+    return wrote + len(data)
+
+
+def _remove(path) -> None:
+    if os.path.lexists(path):
+        os.remove(path)
+
+
+def fill_leaving(path, leave_bytes, *, recorded_mount, cap, name='t10s2d1-filler-leaving.bin') -> dict:
+    """Write under `path` until available bytes are at most `leave_bytes`. Refuses any other mount first.
+
+    A fill that fails leaves no filler behind: its caller has no path to delete.
+    """
     root = refuse_unless_mount(path, recorded_mount)
     target = os.path.join(root, name)
     block = b'\xA5' * (256 << 10)
-    fh = open(target, 'wb')
+    wrote = 0
     try:
-        while True:
-            avail = available_bytes(root)
-            if avail <= int(leave_bytes):
-                break
-            want = min(avail - int(leave_bytes), len(block))
-            try:
-                fh.write(block[:want])
-            except OSError as exc:
-                if _space_error(exc):
+        fh = open(target, 'wb')
+        try:
+            while True:
+                avail = available_bytes(root)
+                if avail <= int(leave_bytes):
                     break
-                raise
-    finally:
-        _close_filled(fh)
+                want = min(avail - int(leave_bytes), len(block))
+                try:
+                    wrote = _write_within(fh, block[:want], wrote, cap)
+                except OSError as exc:
+                    if _space_error(exc):
+                        break
+                    raise
+        finally:
+            _close_filled(fh)
+    except BaseException:
+        _remove(target)
+        raise
     return {'path': target, 'available': available_bytes(root)}
 
 
-def _append_until_enospc(target) -> bool:
-    """After close, a failed buffered write can free a reservation. Append 4 KiB until one write fails.
-
-    Stops after 64 MiB without ENOSPC so a bug cannot fill the host disk. The recorded mount is that size.
-    """
+def _append_until_enospc(target, wrote, cap) -> None:
+    """After close, a failed buffered write can free a reservation. Append 4 KiB until one write fails."""
     chunk = bytes([0x5A]) * (4 << 10)
-    wrote = 0
-    cap = 64 << 20
-    while wrote < cap:
+    while True:
         fh = open(target, 'ab')
         full = False
         try:
-            fh.write(chunk)
+            wrote = _write_within(fh, chunk, wrote, cap)
             full = _close_filled(fh)
-        except OSError as exc:
+        except (OSError, FacilityMissing) as exc:
             try:
                 fh.close()
             except OSError as close_exc:
                 if not _space_error(close_exc):
                     raise
-            if not _space_error(exc):
+            if isinstance(exc, FacilityMissing) or not _space_error(exc):
                 raise
-            return True
+            return
         if full:
-            return True
-        wrote += len(chunk)
-    return False
+            return
 
 
-def fill_to_enospc(path, *, recorded_mount, name='t10s2d1-filler-enospc.bin') -> dict:
+def fill_to_enospc(path, *, recorded_mount, cap, name='t10s2d1-filler-enospc.bin') -> dict:
     """Write 1 MiB, then 64 KiB, then 4 KiB chunks until the kernel returns ENOSPC or EDQUOT.
 
     A large write can fail while a later 4 KiB write still fits, because close releases the failed
-    reservation. The tail appends 4 KiB blocks until one of those fails too.
+    reservation. The tail appends 4 KiB blocks until one of those fails too. Both passes share one cap, and
+    a fill that fails leaves no filler behind.
     """
     root = refuse_unless_mount(path, recorded_mount)
     target = os.path.join(root, name)
-    hit = False
-    fh = open(target, 'wb')
+    wrote = 0
     try:
-        for size in (1 << 20, 64 << 10, 4 << 10):
-            chunk = bytes([0x5A]) * size
-            while True:
-                try:
-                    fh.write(chunk)
-                except OSError as exc:
-                    if _space_error(exc):
-                        hit = True
-                        break
-                    raise
-    finally:
-        hit = _close_filled(fh) or hit
-    if _append_until_enospc(target):
-        hit = True
-    if not hit:
-        raise FacilityMissing('FACILITY_MISSING: fill did not reach ENOSPC')
+        fh = open(target, 'wb')
+        try:
+            for size in (1 << 20, 64 << 10, 4 << 10):
+                chunk = bytes([0x5A]) * size
+                while True:
+                    try:
+                        wrote = _write_within(fh, chunk, wrote, cap)
+                    except OSError as exc:
+                        if _space_error(exc):
+                            break
+                        raise
+        finally:
+            _close_filled(fh)
+        _append_until_enospc(target, wrote, cap)
+    except BaseException:
+        _remove(target)
+        raise
     return {'path': target, 'enospc': True}
 
 
