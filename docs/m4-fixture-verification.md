@@ -266,7 +266,7 @@ cgroup）；子句本身只在 release 规模判定。该组件的 fixture 留�
 
 ## TUI 轮的 RSS 采样与判定函数（M4-T10 S2-A，`rss_poll.py`、`tui_judge.py`）
 
-S2-A 只交付采样进程、纯判定函数与 `m4/tui/record.json` 的形状，不关闭任何 AC，integration 的五个阶段都不增加秒数（`measure`
+S2-A 只交付采样进程、纯判定函数与轮记录 `m4/<轮>/record.json`（S2-C 起为 `m4/tui-block/record.json`）的形状，不关闭任何 AC，integration 的五个阶段都不增加秒数（`measure`
 与 `debug_integration` 各 0 s；只有 bundle 多 84 个测试，单独运行约 3 s）。release TUI 驱动（S2-B）、百万库克隆上的 `tui` 轮与 100 MiB 块（S2-C）、事件与合并
 窗口（S3-A）都未写，下文的事实形状是它们要交来的。`derive.REQUIRED` 中 TEST-015-05 与 TEST-064-02 的 release 仍为 `None`
 （`NOT_DELIVERED`），判定结果只留在子例记录里，由 S4 接成 release 行；脱离（detach）结果是 M4-T10 `done_when` 的事实，
@@ -328,7 +328,7 @@ S2-A 只交付采样进程、纯判定函数与 `m4/tui/record.json` 的形状�
 | `detach_clause(samples, clocks, readers)` | 每个样本 `{id（样本自己的 id）, tui {pid, start_time}（这次样本新启动的 TUI）, enter_mono_ns（在「脱离」上按 Enter）, exit_mono_ns（TUI 退出）, restore_mono_ns（外层屏幕的 ESC[?1049l）, lock {held_from_mono_ns, held_until_mono_ns}（锁轮询看到的 host 写锁连续持有区间）, send_input {command_id, start_mono_ns, response_mono_ns 或 null}（那条逻辑 SendInput：命令 id、第一次请求的开始、第一个应答）, commands [{name, command_id}]（样本期间 TUI 发出的每个命令请求，传输重试也在内）}`。`clocks` 与 `readers`（与 `start_identity` 收到的同一份角色）先经 `clock_check(clocks, readers)`，它的 FAIL 原样返回（见上文「本轮的时钟来源」；S2A-R-106、DC-T10S2A-CLOCKS D3）。缺 id 或 TUI 身份、时刻或命令格式不符为 `SAMPLE_INVALID`。样本必须是不同的观测（S2A-R-107）：id 或 TUI 身份与前面某个样本相同即 `DETACH_SAMPLE_DUPLICATE`，不计数。退出与屏幕恢复都必须晚于 Enter（各自比较，不取较晚者掩盖），否则 `CLOCK_ORDER`；结束时刻取两者中较晚者。忙证明缺一即 `OBSERVATION_INVALID`（FAIL，不跳过、不重试覆盖）：锁从 Enter 之前（含）一直持有到结束之后（含），SendInput 在 Enter 之前（含）发出且到 Enter 时还没有应答。样本的命令按命令 id 归为逻辑命令后恰好是那一条 SendInput（lead 对严格读法 3 的细化：同一 id 的传输重试只算一次；第二个命令 id、PauseRun 或 CancelRun 都不行），否则 `DETACH_COMMAND`。每个样本 结束 − Enter ≤1 s（含 1 s），否则 `DETACH_LATENCY`；样本数恰好 5，否则 `DETACH_SAMPLE_COUNT`。只判 release 参考样本：普通 debug 不按 1 s 判。不判：SendInput 的 acceptance seq 是否在结束之后才提交（P11 的队列事实，S3-A） | M4-T10 `done_when`「参考测量含writer忙时脱离≤1s，普通debug不以1s抖动判失败」；CR-028 §5.1 测量表「writer busy期间脱离」一行的「≤1s」与「记录锁/队列与PTY时钟」；lead 裁定 Q11（5 个样本，每个 ≤1 s 取最大而非 p95）、S2A-R-106、R-107 与严格读法 3 的细化；DC-T10S2A-CLOCKS；计划 P11 |
 | `start_identity(kind, samples, readers, clocks)` | 每个样本的 `start_reader {pid, start_time}` 是读 `start_mono_ns` 的进程。input：就是外层计时器本身（`readers['timer']`，两端在同一时钟上），否则 `START_READER`。event：负载 agent（`readers['agent']`），否则 `START_READER`。renderer（`readers['renderer']`）永远不是起点读者（`RENDERER_CLOCK`）。计时器（驱动）、renderer 与 agent（给出时；event 必须给出）是三个进程，任两个 `(pid, start_time)` 相同即 `ROLE_IDENTITY`（S2A-R-101）。这些角色检查之后，两种 kind 都经 `clock_check(clocks, readers)`，它的 FAIL 原样返回（DC-T10S2A-CLOCKS D3：声明了 agent 就要求 `agent` 的时钟，event 总是声明了 agent；agent 的时钟等于驱动的，同 `derive.evaluate` 的 `CLOCK_IDENTITY`；input 也要有驱动、代理与锁轮询的时钟）。没有样本为 `OBSERVATION_INVALID`。不判：各角色的身份是否就是驱动记录里那几个进程（由调用方从各自的进程记录取来），`start_time` 必须是整数（现有 Rust `identity()` 给出的是文本，S2-B/C 按 `scale_probe.py` 的做法换成整数） | lead 裁定 R-106 的起点读者转交、S2A-R-101；DC-T10S2A-CLOCKS；AC-015-05「非renderer独立计时」；ADR-042 决定 2；计划 P8 |
 | `clock_check(clocks, readers)`、`required_clock_sources(readers)` | 见上文「本轮的时钟来源」。`readers` 声明的角色决定必需来源。每个必需来源都要带与驱动相同的时钟。非必需来源可以带与驱动相同的时钟，也可以缺省或为 null。PASS 的 `sources` 按名称排序，列出所有带时钟的来源。错误名单 `absent`、`null`、`invalid`、`differs` 任一非空即 `CLOCK_IDENTITY`。`readers` 不合格为 `OBSERVATION_INVALID`。不判：各来源的时钟身份是否就是对应进程实际读到的（由调用方从各自的事实文件取来） | lead 裁定 R-106 的来源清单；DC-T10S2A-CLOCKS D1、D2；S2A-R-300 |
-| `record_problems(record)` | `m4/tui/record.json` 中 `record` 的形状，见下；记录中任何位置的 NaN 或无穷都是问题（S2A-R-109）。不判：各子句决定是否与原始样本相符（由 S4 接线时重新判定） | 计划 §8；与 S1 的 `m4/scale/record.json` 同一做法（S1 裁定 Q7） |
+| `record_problems(record)` | `m4/tui-block/record.json` 中 `record` 的形状，见下；记录中任何位置的 NaN 或无穷都是问题（S2A-R-109）。不判：各子句决定是否与原始样本相符（由 S4 接线时重新判定） | 计划 §8；与 S1 的 `m4/scale/record.json` 同一做法（S1 裁定 Q7） |
 
 **Q5：release 与 debug 的分工。** AC-064-02 的「描述≤1000/正文≤4MiB/在途页≤2」在 release 里只有在途页、每页大小与 limit
 能从 TUI 外面观察到：由 TUI 与 host 之间的字节透明计数代理记录（Q5 (i)，`cache_clause`；代理只会让事件延迟偏大，PASS 仍可靠）。
@@ -345,7 +345,7 @@ descriptors 页每页 ≤500 项，合计读取 ≤1000 个描述；body 页每�
 不带正文的帧不算正文回放。本条只判初始附着：水位之后的重连补发（例如 101、102、101）不在这些事实里。附着究竟显示什么（getRun H、有界的描述页与按需正文）由 DC-T10-TRANSCRIPT 决定；今天 main 上的附着从 seq 0 回放，
 在百万库上会被本规则判 FAIL（S2 计划 §5，T10S2-A-01）。
 
-**`m4/tui/record.json`。** 由 `collect.subrecord(evidence, 'tui', record, raw)` 写出（外层是 `{subcase: 'tui', at, run,
+**`m4/tui-block/record.json`。** 由 `collect.subrecord(evidence, 'tui-block', record, raw)` 写出（外层是 `{subcase: 'tui-block', at, run,
 record, files}`，`files` 为原始样本文件的证据目录相对路径与 sha256），`collect.read_subcases` 读回时逐个核对。`record` 恰好有
 这些键（`record_problems` 为空列表即符合）：
 
@@ -1264,7 +1264,7 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
 
 限量负载与时刻表：AC-015-05 的窗口是 50 ms，负载是每秒 40 个事件，即每 25 ms 一个，所以任何 50 ms 窗口里都有事件；每 30 ms 一个
 输入，短于一个窗口，所以窗口里也总有输入，而 30 与 25 不成倍数，输入相对事件的相位会走遍。每个尺寸驱动写
-`burst-<尺寸>.json`（size、events、rate），编排者让负载开始，在自己的事件流上看到第一个事件时写 `.on`，看到最后一个之后写 `.off`。这两个文件只排定
+`burst-<尺寸>.json`（size、events、rate），编排者让负载开始，在自己的事件流上看到第三个事件时写 `.on`（S2C1-R4：只凭第一个事件，agent 启动后的停顿会落在第一个输入之前），看到最后一个之后写 `.off`。这两个文件只排定
 次序，不带时刻，也不证明负载（S2C1-R-101：编排者看到事件的时刻不是代理转发给 TUI 的时刻）。驱动等 `.on` 至多 30 s；等 `.off` 至多 events/40 + 30 s，即
 400 个事件 40 s、1300 个 62 s，从最后一个定时输入的答复起算；过了界限运行即停止。40 个输入（组件行）配 400 个事件，1000 个输入配 1300 个：组件行用 debug 构建，在 CI 机器上 40 个输入用过 3.9 s，10 s 的负载盖得住。负载是否盖住全部输入由
 `pace_clause` 按代理的事件行判定：`pace_facts` 给出第一个定时输入之前（含）最后一次转发的上界、能证明在最后一个的答复之后（含）的第一次转发的下界，以及
@@ -1272,3 +1272,67 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
 迟了就立刻发，记录下来，从不补发；早于时隙的输入使推导无效。时延永远从该输入自己的 `input` 行（写入之前）算起，与时隙无关；
 `pace_facts` 报告每个输入比时隙晚多少。负载之中没有安静的屏幕：300 ms 安静规则只在附着和每个尺寸的末尾（负载之后）使用。
 负载中一个超过上限的输入记为 `late` 或 `timeout`，脚本至多再等 5 s 使状态到达，然后继续；它是 `sent` 而无样本。
+
+最后一个尺寸结束（负载之后）驱动写 `hold-180x40-1.json`（`{"id": "t10-idle", "hold_ms": 0}`），等同名 `.on`（`{"id": "t10-idle"}`）至多 150 s，
+再读一次屏幕（`check`）。这是 idle 窗口的栅栏：其间驱动不发任何输入。它与 `.on`/`.off` 一样只排定次序，不作证据。
+
+### 百万库克隆上的记录轮 `tui-block`（M4-T10 S2-C C2，`tui_round.py`、`tui_setup.py`）
+
+只记录，不判门禁：`gate` 为 false，`mode` 为 `component`，`derive.REQUIRED`、阈值与各阶段时限都不变，不关闭任何 AC；进入判定是 S4 的事。
+
+**位置。** `measure.run` 在 t05 轮之后调用一次，在 measure 阶段自己的进程里，用同一个 private manager 与 slice、自己的 `Owned` 账本。
+记录由外层 `finally` 写出，发布记录的代码不启动任何东西（DC-S2D-ROUND D7）。
+
+**先决条件（`Round.clear`）。** 只读本次执行自己的已核验记录；任一条不满足就什么也不启动，五个子句为 `NOT_RUN` 并带原因：
+
+| 原因 | 何时 | measure 是否因此失败 |
+| --- | --- | --- |
+| `EARLIER_FAILED` | 本阶段已有失败，或 measure 之前的某个阶段、service、scope、t05、正常克隆的 backfill 不是 PASS | 否（失败已由它自己算过；见下） |
+| `EARLIER_NOT_ENDED` | service、scope、t05 的资源列表为空或有一项未读回结束，或 `resources_ended` 不是 true | 否 |
+| `EARLIER_NOT_EXECUTED` | 没有本次执行的记录，或记录读不出 | 否 |
+| `ROUND_INPUT` | 克隆、fixture 清单或阶段时限读不出 | 是 |
+| `ROUND_BUDGET` | 到阶段结束减去 20 s（阶段自己的收尾）与 90 s（本轮的收尾）为止，剩下不足 120 s | 是 |
+
+前三种不另加失败，是因为 `cargo-tests.sh` 在 backfill 失败之后仍然运行 measure，以保住 SSE 的各行。以今天冻结的 `measure` 330 s，本轮可能因
+`ROUND_BUDGET` 不启动；时限由 lead 在 C2 的记录运行之后重分。
+
+**克隆链（`tui_setup.CloneChain`）。** 只用 `backfill-normal`（被杀的那个克隆不用），只用产品命令：`hoh service install --enable`
+（`Private.enable`）、`hoh attach <fixture 的 Run>` 启动 host、`ConfigureTeam`、`hoh -p … --detach`。没有 SQL，没有调试钩子，不打开数据库，不碰 git。
+事件流从克隆自己的水位（`after=<head>`）读起，不请求之前的一百万个事件。Run L 采用 fixture 已批准的规格（REQ-900），它的脚本化 Commander
+（`fixtures/t10_claude.py`）计划两个只读 Task：`t10reader`（`fixtures/t10_codex`，产出 100 MiB 的 Tool 块，400 个 256 KiB 的分片）与 `researcher`
+（按本轮的请求运行事件负载）。每次负载运行有自己的消息编号（`m4_measure load --load-id <1..9999>`，S2C1-R1）：两个尺寸的负载是同一 Attempt 的两次运行，
+编号相同的消息会被产品当作重复。
+
+**会话。** 场景 `t10-block`，每个尺寸 1000 个定时输入、1300 个事件；最后一个负载之后让 appender 结束，等它的 Attempt `SETTLED`，读一次索引状态，静置
+10.5 s，再读一次。驱动退出后 `tui_bind.bind_run` 绑定并重放（`tui-block-1`），判定只读封存的模型。RSS 采样进程从 TUI 登记起到驱动退出为止。
+
+**收尾。** 每个资源在启动之前登记，停止次序为：驱动及其 TUI scope、采样进程、Run L（取消并读到终态）、host（先关事件流）。结束都由读回证明：进程的
+pid 与 start_time、unit 的 cgroup、Run 在快照里的终态（host 已证明结束时用它最后一次回答的状态）。账本关闭之后才写记录；有一项未读回结束，记录里的 `PASS` 一律改为
+`FAIL RESOURCES_NOT_ENDED`。阶段被中断时本轮的收尾只有 3 s（`phases.STOP_GRACE` 是 5 s），其余由 private manager 的拆除完成。
+
+**记录。** 形状见上（`record_problems`）。各子句的附加内容：
+
+| 子句 | 内容 |
+| --- | --- |
+| `input` | `input_verdict` 加 `pace`（`pace_clause`：负载盖住定时输入）与 `paced`（E6：每个尺寸的 p95、迟到的 p95 与最大值、实际速率，只报告）；负载没盖住时不会 PASS |
+| `rss` | `rss_windows` 的两个窗口（下段），再经 `rss_phase_ticks` 与 `judge.rss_bounds`；另记 idle 窗口内转发的事件数 |
+| `markers`、`anchors` | S2-A 的两个判定函数，nonce 由本轮给出 |
+| `cache` | `cache_verdict` 加 `search`：搜索请求数、搜索的在途峰值、搜索与页合计的在途峰值，只报告（Q12；合计峰值大于 2 是交给 lead 的发现） |
+| `event`、`windows`、`detach` | `NOT_RUN`，原因 `S3-A` |
+
+会话开始之后没有走到判定（`TUI_STEP_FAILED`、setup 的原因、`TUI_ROUND_ERROR`、`INTERRUPTED`）、驱动退出非 0（`DRIVER_EXIT`）、绑定无效（`RUN_NOT_BOUND`）、
+资源未证明结束、记录写不出或形状不对，都使 measure 失败；子句自己的 `FAIL` 只记录，S4 之前不影响退出码。`session.json` 是同一目录里的原始事实。
+
+**RSS 窗口（`tui_round.rss_windows`）。** active 从稳定附着之后第一次走到大块的按键起，到最后一个尺寸最后一个定时输入发出为止，两端都取自驱动日志。idle
+只有在下列都成立时才算：appender 的 Attempt 在第一次索引读之前已结束；窗口开始之后没有输入；两次读在窗口两侧、都是 `ready`、同一 `generation`、`indexed_through`
+不小于同一回答的 `watermark`。事实齐全而不成立是 `NOT_RUN`（`ACTIVE_UNOBSERVED`、`LOAD_ALIVE`、`INDEX_NOT_READY`、`INDEX_REBUILT`、
+`IDLE_NOT_BRACKETED`、`INPUT_IN_IDLE`）；缺少或类型不对的事实是 `FAIL OBSERVATION_INVALID`，并指出字段。
+
+**带负载的 B7（`tui_perturb.loaded_facts`、`loaded_verdict`）。** 一臂是一个小项目上的两次驱动运行：先是场景 `t10-block`（它在最新的条目里找大块，之前不能有别的负载），再是不限速的输入，各在一段负载里。
+每对、每个尺寸判定：定时输入的 p95 差、不限速输入的 p95 差与速率下降；每对判定一次附着加翻页的 p95 差。界限仍是 A1.8 的 10 ms 与 5%；定时输入的速率由时刻表决定，
+只报告；事件 p95 与合并窗口在 S3-A 之前为 `NOT_RUN`。输入没有被负载盖住的一臂不可用，不出判定。正式的一次由 lead 在安静的机器上以 release 运行
+（`t10s2c_b7_the_capture_is_within_its_perturbation_bounds_under_the_event_load`，`#[ignore]`），记录为 `perturbation-loaded-1000.json`。
+
+**正式尺寸的探测（S2C1-R2，`t10s2c_the_rounds_sizes_on_a_small_project_are_recorded`，`#[ignore]`）。** 组件会话换成本轮自己的尺寸（100 MiB、每个尺寸 1000 个输入、
+10.5 s 静置），在小项目上以 release 运行一次，只记录 `t10-block-1000.json`：正式运行之前看定时输入迟到多少、负载是否仍盖住它们。盖不住时增加事件数；每秒 40 个、
+30 ms、输入数与各界限不变。它不含百万事件的历史，不能代替本轮。
