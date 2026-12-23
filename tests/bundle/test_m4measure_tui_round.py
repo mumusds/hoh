@@ -758,7 +758,7 @@ class T10S2CRound(unittest.TestCase):
         # No measured binary is there to replay the run: bound as invalid, and no clause passes on it.
         self.assertEqual(record['failures'], ['RUN_NOT_BOUND'])
         self.assertTrue(this.blocked)
-        self.assertEqual({c: record['clauses'][c]['status'] for c in JUDGED}, dict(dict.fromkeys(JUDGED, 'FAIL'), rss='NOT_RUN'))
+        self.assertEqual({c: record['clauses'][c]['status'] for c in JUDGED}, dict.fromkeys(JUDGED, 'FAIL'))
         text = (ev / 'm4/tui-block/session.json').read_text()
         self.assertNotIn('t' * 8, text, "the host's token is in the record")
         said = json.loads(text)
@@ -848,7 +848,8 @@ class T10S2CRound(unittest.TestCase):
 
 
 class T10S2CBarriers(unittest.TestCase):
-    """The driver's question for a burst, answered from the event stream."""
+    """The driver's two kinds of question, answered from the event stream and the API: its bursts and its idle hold. The two
+    burst tests that C1 had of the component's own copy are here: the component runs this one."""
 
     def setUp(self):
         import tui_round
@@ -857,6 +858,7 @@ class T10S2CBarriers(unittest.TestCase):
         self.addCleanup(subprocess.run, ['rm', '-rf', '--', str(self.d)], check=True, timeout=60)
         self.done = self.d / 'driver.exit'
         (self.d / 'burst-80x24.json').write_text('{"size": "80x24", "events": 120, "rate": 40}')
+        (self.d / 'hold-180x40-1.json').write_text('{"id": "t10-idle", "hold_ms": 0}')
 
     def burst(self, counts, end=60):
         """`burst` over a chain whose stream shows these counts, one a look (the last one from then on): what it asked, what
@@ -912,6 +914,195 @@ class T10S2CBarriers(unittest.TestCase):
             with self.subTest(load=load), self.assertRaises(setup.StepFailed):
                 (self.d / 'burst-80x24.json').write_text(json.dumps(load))
                 self.burst([120])
+
+    def test_s2c_the_idle_window_lies_between_a_ready_index_read_and_a_second_one(self):
+        order, row = self.idle_of([])
+        self.assertEqual(order, ['end', 'index', 'index'])
+        times = [row['load']['ended_mono_ns'], row['before']['start_mono_ns'], row['before']['end_mono_ns'],
+                 row['start_mono_ns'], row['end_mono_ns'], row['after']['start_mono_ns'], row['after']['end_mono_ns']]
+        self.assertEqual(times, sorted(times))
+        self.assertGreaterEqual(row['end_mono_ns'] - row['start_mono_ns'], 50_000_000)
+
+    def test_s2c_the_idle_window_is_not_begun_before_the_index_is_ready(self):
+        order, row = self.idle_of([dict(state='rebuilding', generation=None, indexed_through=None),
+                                   dict(indexed_through=8), {}])
+        self.assertEqual(order, ['end', 'index', 'index', 'index', 'index'])
+        self.assertEqual((row['before']['state'], row['before']['indexed_through']), ('ready', 9))
+        # An index that does not become ready in time is recorded as it was read, and the driver goes on.
+        order, row = self.idle_of([dict(indexed_through=8)] * 99, end=0.3)
+        self.assertEqual((row['before']['indexed_through'], row['after']['indexed_through']), (8, 8))
+
+    def idle_of(self, changes, end=60):
+        """`idle` with these reads: each differs from a ready one by its own change."""
+        order, changes = [], iter(changes)
+
+        def index():
+            order.append('index')
+            at = time.monotonic_ns()
+            read = dict(state='ready', generation=1, indexed_through=9, watermark=9)
+            return dict(read, start_mono_ns=at, end_mono_ns=time.monotonic_ns()) | next(changes, {})
+        chain = types.SimpleNamespace(end=Deadline.after(end), index=index, end_load=lambda: order.append('end') or dict(
+            attempt_id='a', state='SETTLED', ended_mono_ns=time.monotonic_ns()))
+        seen = dict(idle=None)
+        self.round.idle(chain, self.d, self.done, seen, 0.05)
+        self.assertEqual(json.loads((self.d / 'hold-180x40-1.on').read_text()), dict(id='t10-idle'))
+        return order, seen['idle']
+
+
+class T10S2CWindows(unittest.TestCase):
+    """The clauses of the round on a derived model: its RSS windows, the search requests beside the pages, the paced
+    inputs' own figures. The logs are test_m4measure_t10.py's: the first reach at 2 s, the paced inputs from 3 s and 9 s."""
+
+    @classmethod
+    def setUpClass(cls):
+        import test_m4measure_t10 as t10
+        import tui_judge, tui_path, tui_round
+        cls.t10, cls.path, cls.judges, cls.round = t10, tui_path, tui_judge, tui_round
+        MS = t10.MS
+
+        def before(p, d):
+            # The attach's getRun; two body pages and, over the second's end, a search; all long before the inputs.
+            c, e = p.conn(1250 * MS), p.conn()
+            p.response(p.request(c, '/v1/runs/r1', 1252 * MS), 1254 * MS, body=40, watermark=5)
+            p.response(p.request(c, '/v1/artifacts/a', 1310 * MS, rng=[0, 9]), 1320 * MS, status=206, body=10)
+            r = p.request(c, '/v1/artifacts/a', 1330 * MS, rng=[10, 19])
+            q = p.request(e, '/v1/artifacts/a/search?q=x', 1340 * MS)
+            p.response(r, 1350 * MS, status=206, body=10)
+            p.response(q, 1360 * MS, body=10)
+            p.response(p.request(e, '/v1/artifacts/a/search?q=y', 1370 * MS), 1380 * MS, body=10)
+            p.close(c, 1390 * MS)
+            p.close(e)
+            d.key('reach_edge', '>', 2000 * MS)
+            d.sight('workspace', 'page', 'first')
+        loads = {size: t10.every_25_ms(size) for size in t10.SIZES}
+        cls.model = t10.model(*t10.paced_run(loads, before=before))
+        cls.last = 9000 * MS + 39 * 30 * MS           # the last paced input at the second size, answered 2 ms later
+
+    def idle(self, **change):
+        """The round's facts of a proven idle window, one second after the last answer."""
+        at, second = self.last, 1_000_000_000
+        read = dict(state='ready', generation=4, indexed_through=900, watermark=900)
+        idle = dict(load=dict(attempt_id='a', state='SETTLED', ended_mono_ns=at + second),
+                    before=dict(read, start_mono_ns=at + 2 * second, end_mono_ns=at + 2 * second + 5),
+                    start_mono_ns=at + 2 * second + 6, end_mono_ns=at + 13 * second,
+                    after=dict(read, start_mono_ns=at + 13 * second + 1, end_mono_ns=at + 13 * second + 7))
+        for path, value in change.items():
+            *parents, name = path.split('__')
+            place = idle
+            for parent in parents:
+                place = place[parent]
+            if value is KeyError:
+                del place[name]
+            else:
+                place[name] = value
+        return idle
+
+    def test_s2c_idle_window_is_bracketed_by_two_ready_index_reads(self):
+        self.assertEqual(self.model.invalid, ())
+        got = self.round.rss_windows(self.model, self.idle())
+        self.assertEqual(got['status'], 'PASS', got)
+        # Active: from the key that led to the first reach to the last paced input's start at the second size.
+        self.assertEqual(got['windows'], [
+            dict(phase='active', start_mono_ns=2_000_000_000, end_mono_ns=self.last),
+            dict(phase='idle', start_mono_ns=self.last + 2_000_000_006, end_mono_ns=self.last + 13_000_000_000)])
+        at, second = self.last, 1_000_000_000
+        for why, change, reason in (
+                ('a stale generation', dict(after__generation=5), 'INDEX_REBUILT'),
+                ('indexed below its watermark', dict(before__indexed_through=899), 'INDEX_NOT_READY'),
+                ('events not indexed at the end', dict(after__watermark=901), 'INDEX_NOT_READY'),
+                ('rebuilding, with nulls', dict(before__state='rebuilding', before__generation=None,
+                                                before__indexed_through=None), 'INDEX_NOT_READY'),
+                ('the first read inside the window', dict(before__end_mono_ns=at + 2 * second + 7), 'IDLE_NOT_BRACKETED'),
+                ('the second read inside the window', dict(after__start_mono_ns=at + 13 * second - 1), 'IDLE_NOT_BRACKETED'),
+                ('the load ended after the first read', dict(load__ended_mono_ns=at + 2 * second + 1), 'IDLE_NOT_BRACKETED'),
+                ('the load alive', dict(load__state=None, load__ended_mono_ns=None), 'LOAD_ALIVE'),
+                ('the load running', dict(load__state='RUNNING'), 'LOAD_ALIVE'),
+                ('an input at its start', dict(load__ended_mono_ns=at - 9, before__start_mono_ns=at - 8,
+                                               before__end_mono_ns=at - 7, start_mono_ns=at + 2_000_000), 'INPUT_IN_IDLE')):
+            with self.subTest(why):
+                got = self.round.rss_windows(self.model, self.idle(**change))
+                self.assertEqual((got['status'], got.get('reason')), ('NOT_RUN', reason), got)
+                clause = self.round.rss_clause(self.model, dict(idle=self.idle(**change)), [], {})
+                self.assertEqual((clause['status'], clause['reason']), ('NOT_RUN', reason))
+
+    def test_s2c_a_missing_or_mistyped_window_fact_fails_and_is_named(self):
+        for path in ('load', 'load__state', 'load__ended_mono_ns', 'start_mono_ns', 'end_mono_ns', 'before', 'after',
+                     *(f'{read}__{k}' for read in ('before', 'after') for k in (
+                         'start_mono_ns', 'end_mono_ns', 'state', 'generation', 'indexed_through', 'watermark'))):
+            for value in (KeyError, True, 1.5, [7]):
+                with self.subTest(path=path, value=value):
+                    got = self.round.rss_windows(self.model, self.idle(**{path: value}))
+                    self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBSERVATION_INVALID'), got)
+                    self.assertTrue(('idle.' + path.replace('__', '.')).startswith(got['error'].removesuffix('.state'))
+                                    or got['error'].startswith('idle.' + path.replace('__', '.')), got)
+        for idle in (None, [], 'idle'):
+            self.assertEqual(self.round.rss_windows(self.model, idle)['reason'], 'OBSERVATION_INVALID')
+        refused = self.path.Model(self.path._SEAL, invalid=('x',))
+        self.assertEqual(self.round.rss_windows(refused, self.idle())['reason'], 'OBSERVATION_INVALID')
+
+    def test_s2c_rss_is_judged_on_the_drivers_clock_over_both_windows_or_not_at_all(self):
+        boot = dict(zip(('boot_id', 'time_ns'), self.model.boot))
+        host = dict(pid=9, start_time=11)
+        seen = dict(idle=self.idle(), host=host)
+        facts = dict(clock=boot, errors=[], ended_by='stop')
+        # Nine seconds of inputs are no active minute, and the clause says so.
+        got = self.round.rss_clause(self.model, seen, [], facts)
+        self.assertEqual((got['status'], got['reason'], got['phase']), ('FAIL', 'RSS_WINDOW', 'active'), got)
+        self.assertEqual(len(got['windows']), 2)
+        tui = dict(pid=self.model.tui[0], start_time=self.model.tui[1])
+        minute = dict(self.round.rss_windows(self.model, seen['idle']))
+        minute['windows'] = [dict(minute['windows'][0], start_mono_ns=self.last - 60_000_000_000), minute['windows'][1]]
+        first, last = minute['windows'][0]['start_mono_ns'], minute['windows'][1]['end_mono_ns']
+
+        def ticks(tui_kib=60_000):
+            return [dict(t_mono_ns=t, slot=k, source='proc_status_vmrss', host=dict(host, vm_rss_kib=80_000),
+                         tui=dict(tui, vm_rss_kib=tui_kib)) for k, t in enumerate(range(first, last + 1, 100_000_000))]
+        with mock.patch.object(self.round, 'rss_windows', lambda *_a: minute):
+            judged = lambda **kw: self.round.rss_clause(self.model, dict(seen, **kw.pop('seen', {})), kw.pop(  # noqa: E731
+                'ticks', ticks()), dict(facts, **kw))
+            self.assertEqual(judged()['status'], 'PASS', judged())
+            self.assertEqual(judged(ticks=ticks(80_000))['status'], 'FAIL', '156 MiB idle')
+            for why, change, reason in (
+                    ('another clock', dict(clock=dict(boot, boot_id='b')), 'CLOCK_IDENTITY'),
+                    ('an error', dict(errors=['x']), 'OBSERVATION_INVALID'), ('no facts', dict(errors=None),
+                                                                            'OBSERVATION_INVALID'),
+                    ('not stopped', dict(ended_by='starter ended'), 'OBSERVATION_INVALID'),
+                    ('no ticks', dict(ticks=None), 'OBSERVATION_INVALID'), ('no tick', dict(ticks=[]), 'RSS_COVERAGE'),
+                    ('no host', dict(seen=dict(host=None)), 'OBSERVATION_INVALID'),
+                    ('another host', dict(seen=dict(host=dict(host, start_time=12))), 'RSS_IDENTITY')):
+                with self.subTest(why):
+                    got = judged(**change)
+                    self.assertEqual((got['status'], got['reason']), ('FAIL', reason), got)
+
+    def test_s2c_the_record_has_the_search_requests_and_the_paced_inputs_own_figures(self):
+        search = self.round.search_facts(self.path.cache_facts(self.model))
+        self.assertEqual(search, dict(requests=2, in_flight_peak=1, with_pages_in_flight_peak=2, invalid=[]))
+        figures = self.judges.paced_figures((
+            ('80x24', ((0, 0, 2), (30, 30, 35), (60, 61, None), (90, 90_000_000, 90_000_009))),
+            ('180x40', ((5, 5, None),))))
+        self.assertEqual(figures['80x24'], dict(
+            inputs=4, timeouts=1, p95_ns=9, late_ns=dict(p50=0, p95=89_999_910, max=89_999_910, over_one_slot=1),
+            span_ns=90_000_000, rate_hz=33.333))
+        self.assertEqual(figures['180x40'], dict(
+            inputs=1, timeouts=1, p95_ns=None, late_ns=dict(p50=0, p95=0, max=0, over_one_slot=0), span_ns=0,
+            rate_hz=None))
+        clauses = self.round.judged(self.model, dict(driver_exit=0, idle=None), None, None, self.t10.NONCE)
+        self.assertEqual(sorted(clauses), sorted(JUDGED))
+        self.assertEqual(clauses['cache']['search'], search)
+        self.assertEqual(clauses['input']['pace']['status'], 'PASS')
+        self.assertEqual(clauses['input']['paced']['80x24']['inputs'], 40)
+
+    def test_s2c_the_input_clause_does_not_pass_without_its_load_nor_any_clause_after_a_failed_driver(self):
+        good, bad = dict(status='PASS'), dict(status='FAIL', reason='LOAD_GAP', size='80x24')
+        for pace, code, want in ((good, 0, ('PASS', None)), (bad, 0, ('FAIL', 'LOAD_GAP')),
+                                 (good, 1, ('FAIL', 'DRIVER_EXIT')), (good, None, ('FAIL', 'DRIVER_EXIT')),
+                                 (bad, 1, ('FAIL', 'LOAD_GAP'))):
+            with self.subTest(pace=pace['status'], code=code), \
+                    mock.patch.object(self.path, 'input_verdict', lambda _m: dict(good, sizes={})), \
+                    mock.patch.object(self.judges, 'pace_clause', lambda _f: dict(pace)):
+                got = self.round.judged(self.model, dict(driver_exit=code, idle=None), None, None, self.t10.NONCE)
+                self.assertEqual((got['input']['status'], got['input'].get('reason')), want)
+                self.assertTrue(code == 0 or all(c['status'] != 'PASS' for c in got.values()), got)
 
 
 if __name__ == '__main__':

@@ -86,10 +86,11 @@ class T10S2BR6BFix2Protocol(unittest.TestCase):
         called = re.findall(r'\.(?:write_file|wait_file)\(\s*&?(?:tui_env::)?(hold_file\([^)]*\)|[^,]+?),', self.tui)
         self.assertEqual(sorted(set(called)), ['REGISTERED', 'file', 'hold_file(k, "json")', 'hold_file(k, "off")',
                                                'hold_file(k, "on")'])
-        # A scenario's own calls (tui/t10.rs): its size's burst files alone, by their one constructor.
+        # A scenario's own calls (tui/t10.rs): its size's burst files and its idle hold's alone, by their constructors.
         block = uncommented(shipped('tui/t10.rs'), 'burst_file(size, "off")')
         called = re.findall(r'\.(?:write_file|wait_file)\( ?&?([^,]+, "\w+"\)|[^,]+?),', re.sub(r'\s+', ' ', block))
-        self.assertEqual(called, [f'burst_file(size, "{ext}")' for ext in ('json', 'on', 'off')])
+        self.assertEqual(called, [f'burst_file(size, "{ext}")' for ext in ('json', 'on', 'off')]
+                         + [f'hold_file(&k, "{ext}")' for ext in ('json', 'on')])
         # No file name is spelled in the driver's code beside the constants.
         env = re.sub(r'(?m)^pub const \w+: &str = .*$', '', self.env)
         tui, env = uncommented(self.tui, '.write_file('), uncommented(env, 'pub trait Env')

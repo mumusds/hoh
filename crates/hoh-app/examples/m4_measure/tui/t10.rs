@@ -1034,7 +1034,7 @@ impl Plan {
 mod tests {
     use super::super::tests::{View, live, run_over, start_of};
     use super::super::tui_env::Live;
-    use super::super::{Expect, Program, R};
+    use super::super::{Expect, Program, R, hold_file};
     use super::*;
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use serde_json::Value;
@@ -1216,6 +1216,8 @@ mod tests {
         load: Option<(Size, Instant, u64)>,
         asked: Option<u64>,
         served: Vec<String>,
+        /// The idle hold was answered.
+        held: bool,
         /// The key whose answer waits ([`Way::moved`]), until when; whether the body stands where it moved.
         waiting: Option<(Instant, Vec<u8>)>,
         away: bool,
@@ -1255,6 +1257,7 @@ mod tests {
                 load: None,
                 asked: None,
                 served: Vec::new(),
+                held: false,
                 waiting: None,
                 away: false,
             };
@@ -1347,6 +1350,15 @@ mod tests {
                 self.load = Some((self.size, Instant::now(), 0));
                 let size = json!({"size": self.size.name()});
                 self.write(&burst_file(self.size, "on"), &size);
+            }
+            let hold = |ext| hold_file("180x40-1", ext);
+            if !self.held && self.dir.join(hold("json")).exists() {
+                let ask = std::fs::read(self.dir.join(hold("json"))).unwrap();
+                let ask: Value = serde_json::from_slice(&ask).unwrap();
+                assert_eq!(ask, json!({"id": "t10-idle", "hold_ms": 0}));
+                assert!(self.load.is_none(), "idle under the load");
+                self.held = true;
+                self.write(&hold("on"), &json!({"id": "t10-idle"}));
             }
             let Some((size, began, n)) = self.load else {
                 return false;
@@ -1879,6 +1891,12 @@ mod tests {
             Fake::start(slave, dir, Way::default(), false).0
         });
         assert_eq!(report["verdict"]["valid"], true, "{}", report["verdict"]);
+        // The idle hold came after the last input and before the TUI's end, and the last state was checked after it.
+        let last = view.inputs().last().unwrap().0["seq"].as_i64().unwrap();
+        let after: Vec<&Value> = view.kind("check");
+        let after = after.iter().filter(|c| c["of"] == last).count();
+        assert_eq!(after, 4, "the burst's, the size's end's two, the idle's");
+        assert!(dir.path().join(hold_file("180x40-1", "json")).exists());
         let live: Vec<Value> = view.kind("sight").into_iter().cloned().collect();
         let of = |journal: &Value| -> Vec<Value> {
             let lines = journal.as_array().unwrap().iter();
