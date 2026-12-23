@@ -25,6 +25,10 @@ pub(crate) mod corpus;
 #[cfg(feature = "tui-acceptance")]
 #[allow(dead_code)] // as above
 pub(crate) mod pane_report;
+// M4-T07 S4b-2 2b-2 S3: the rest of AC-015-01, same feature gate, its own module.
+#[cfg(feature = "tui-acceptance")]
+#[allow(dead_code)]
+pub(crate) mod clauses;
 
 use super::pty::{self, Hoh, Pty, R};
 use super::world::{self, Team, World};
@@ -323,6 +327,22 @@ impl Client {
         cols: u16,
         extra: &[(&str, &str)],
     ) -> R<Self> {
+        let mut client = Self::launch_client(world, run, label, tap, rows, cols, extra)?;
+        client.wait_ready(run, rows, cols)?;
+        Ok(client)
+    }
+
+    /// Launch without waiting for a frame. S3's panic path exits inside the first draw, so a frame
+    /// barrier after it would wait on a process that has already ended.
+    pub(super) fn launch_client(
+        world: &World,
+        run: &str,
+        label: &str,
+        tap: Option<&std::path::Path>,
+        rows: u16,
+        cols: u16,
+        extra: &[(&str, &str)],
+    ) -> R<Self> {
         let pty = Pty::new(rows, cols)?;
         let baseline = pty.stty()?;
         let draft = world.root().join(format!("{label}.draft.json"));
@@ -345,7 +365,7 @@ impl Client {
         )?;
         let child_start =
             hoh_agents::identity::start_id(launched.child.0.id())?.ok_or("outer start time")?;
-        let mut client = Client {
+        Ok(Client {
             child: launched.child,
             child_start,
             app_pid: launched.app_pid,
@@ -361,18 +381,21 @@ impl Client {
             supervision: launched.supervision,
             steps: Vec::new(),
             barriers: 0,
-        };
+        })
+    }
+
+    /// The run id is on the screen and one frame barrier has completed.
+    fn wait_ready(&mut self, run: &str, rows: u16, cols: u16) -> R {
         let needle = if cols >= 100 {
             format!("run {run}")
         } else {
             format!("run {}", &run[..run.len().min(8)])
         };
-        client.pty.wait_for(&needle, 0, WAIT).map_err(|error| {
-            let screen = pty::snapshot(&client.pty.output(), rows, cols).unwrap_or_default();
+        self.pty.wait_for(&needle, 0, WAIT).map_err(|error| {
+            let screen = pty::snapshot(&self.pty.output(), rows, cols).unwrap_or_default();
             format!("{error}\n{screen}")
         })?;
-        client.fence()?;
-        Ok(client)
+        self.fence()
     }
 
     #[allow(dead_code)]
