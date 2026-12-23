@@ -13,6 +13,8 @@ mod block_queue;
 pub(crate) mod canvas;
 #[cfg(test)]
 mod connection_tests;
+#[cfg(debug_assertions)]
+mod corpus;
 mod decisions;
 mod editor;
 mod feed;
@@ -856,6 +858,12 @@ pub fn pick(project: &Path, host: HostInfo, runs: &[Value], state: &State) -> u8
 /// Its signal state is registered before anything else and its exit consults it (the design correction, rules 1 and
 /// 2); being the shell from the start, it ends on a signal without a word, as the shell does.
 pub fn run(project: &Path) -> u8 {
+    // Debug builds only: `HOH_DEBUG_TUI_CORPUS=<dir>` draws the list of slots in that directory and leaves, before
+    // anything of a client starts (AC-015-01, [`corpus`]). A release build has neither the switch nor the module.
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("HOH_DEBUG_TUI_CORPUS") {
+        return corpus::run(Path::new(&dir));
+    }
     let state = match crate::signals::register() {
         Ok(state) => state,
         Err(code) => return code,
@@ -3169,6 +3177,7 @@ mod debug_hooks_guard {
             ("client.rs", include_str!("client.rs")),
             ("debug_hold.rs", include_str!("debug_hold.rs")),
             ("tui/app.rs", include_str!("tui/app.rs")),
+            ("tui/corpus.rs", include_str!("tui/corpus.rs")),
             ("tui/fold.rs", include_str!("tui/fold.rs")),
             ("tui/terminal.rs", include_str!("tui/terminal.rs")),
             ("tui/worker.rs", include_str!("tui/worker.rs")),
@@ -3238,6 +3247,7 @@ mod debug_hooks_guard {
         let expected: std::collections::BTreeSet<String> = [
             "HOH_DEBUG_TUI_COMMANDS",
             "HOH_DEBUG_TUI_COMMAND_LOG",
+            "HOH_DEBUG_TUI_CORPUS",
             "HOH_DEBUG_TUI_DRAFT",
             "HOH_DEBUG_TUI_DROP_AFTER_SEQ",
             "HOH_DEBUG_TUI_FRAME",
