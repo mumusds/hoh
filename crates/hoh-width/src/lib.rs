@@ -217,8 +217,8 @@ pub const FALLBACK_ASCII: &str = "<>U+ 0123456789ABCDEF";
 
 /// Whether the renderer adopts the CR-048 decision-2 last-column exception.
 ///
-/// Set to `false` in S4b-1 (option A behaviour: CR-028 §4 rule 3 unchanged) until S4b-2 delivers
-/// the draw-path guard and the four-path last-column PTY proofs (CR-048 decision 3). This is a
+/// `true` since S4b-2 2b-1 has the draw-path guard and the four-path last-column PTY proofs (CR-048
+/// decision 3); `false` was option A's behaviour, CR-028 §4 rule 3 unchanged. This is a
 /// compile-time property of the source, never a runtime path detection, environment variable, or
 /// switch.
 pub const ADOPTS_LAST_COLUMN_EXCEPTION: bool = true;

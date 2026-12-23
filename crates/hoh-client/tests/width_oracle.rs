@@ -1723,7 +1723,7 @@ mod tests {
             .as_object()
             .map(|m| m.keys().collect())
             .unwrap_or_default();
-        if measured.is_empty() {
+        if measured != [READ] {
             return Err(format!(
                 "the manifest measures {measured:?}, the clusters are chosen from {READ} alone"
             ));
