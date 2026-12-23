@@ -83,6 +83,22 @@ unit 的 cgroup 中，或 `NRestarts` 在首次 ready 时不为 0、kill 之后�
 release 组。阶段总是写 `m4/backfill/phase.json`（status、reason、各克隆记录的路径与 sha256）与 `m4/backfill/private.json`，
 phase runner 从前者取阶段记录的 reason，即 TEST-064-01 `m4_measure::phase_backfill` 行的 `cause`。
 
+## ENOSPC 克隆与轮次（S2-D 第 1 部分，S2D-R1、R2、R3、R4、R9）
+
+第二份回环镜像由 `scripts/dev/test-infra.sh --m4-clone` 创建，不属于 `--m4-only`，因此 CI 的 `--m4-only` 不会造它。镜像为稀疏 ext4，挂载选项 `loop,nosuid,nodev`，属主是运行脚本的用户，记在 `.hoh-dev/test-infra.json` 的 `m4.enospc_clone`。这一项写在原有的 `m4` 赋值之后，不删掉已有的 `m4.enospc`（64 MiB，恢复测试继续用它）。检查本身不挂载。设施缺失或不符合（不是 ext4、不在 mountinfo、属主不是当前用户、镜像不是记录的那个普通文件）是 `FACILITY_MISSING`，失败，从不记为跳过。
+
+`ENOSPC_CLONE_MIB=2048` 是上界，不是测量值。加数写在 `scripts/dev/test-infra.sh` 的注释里：state.db 784461824、对象 173365637、其余项目文件 143，合一个项目 957827604；索引增长未测，按另一份 state.db 784461824 封顶；WAL 峰值 `2 * 1000 * 4096 = 8192000`（默认 `wal_autocheckpoint` 1000 页，检查点进行时还可以再积一轮）；预置日志 `4 * 8388608 + 8388607 = 41943039`；`min_free` 33554432；余量 67108864。合计 1893087763 字节，约 1805 MiB，向上取 2048 MiB。创建前要求镜像所在文件系统的剩余字节不少于镜像大小再加 1 GiB。
+
+`fixture/disk.py` 的 `on_disk` 仍先拒绝 `/tmp` 与 tmpfs。之后才允许一条已记录的 ext4 回环：`m4.enospc` 或 `m4.enospc_clone`，镜像是项目盘父目录下的普通文件，路径落在该挂载点上。别的 source 仍然失败。tmpfs 不会因为“被记录”而通过。
+
+轮次在 `scripts/product/m4measure/enospc_round.py`。它不是第六个阶段。`phases._publish_phase` 在 `scale_probe.finish_backfill` 之后调用 `enospc_round.finish`，并且只在 `before_stop` 为假时调用（超时路径当时 host 可能还在）。`gate` 恒为 false，不改变阶段裁决；异常只打一行 warning。记录 `m4/enospc/record.json` 在每条路径上都写，包括设施缺失。没有 `enospc_clone` 时只写 `FAIL` / `FACILITY_MISSING`，不启动 host，也不动 64 MiB 挂载。
+
+生产路径只在克隆设施校验通过之后运行。它把 `fixture_verify` 已经造好的 `backfill-normal` 项目（`<clone root>/project`，一份项目，不是整个 fixture 根）复制到挂载点下的 `enospc-clone`，再 `clone_project.rebind`。复制、填充都先拒绝记录挂载点以外的路径。host 经 `private.Backfill` 启动（决定 1：不直接 `__host`），只等首次 ready。日志在 host 第一次启动之前种下：`host.log.1` 到 `host.log.4` 各恰好 8 MiB，`host.log` 为 8 MiB 减 1 字节，各带自己的标记。轮转由候选 host 自己的 `RotatingLog` 完成，不另加 `m4_measure rotate`。低空间与满盘只发 HTTP 命令。停机之后用启动时和停机后的对象树哈希做参照保护；helper 的只读读回本来就逐个比较已登记对象，这里不改 helper。清理在账本上于资源启动之前登记：克隆目录、host、填充文件。每条失败路径也 `close` 账本。清完之后挂载点上还留有名字则记 `MOUNT_NOT_EMPTY`。
+
+本部分不读 inputs，也不读 SSE，所以记录里 `low_space.rows_observed` 为 false，不能把它当成“没有 command/input 行”的证明。命令的 `expected_revision` 写 0；若真实 Run 的修订不同，命令失败记入该记录，不记为接受。
+
+backfill 记录增加 `steps_s`，不改变各步在做什么。克隆记录列出实际会跑的步：`rebind`、`integrity`（沿用 `project_row.integrity_s`，不改 span）、`outbox`、`first_ready`、`index`、`client`、`stop`、`readback`。没跑的步在场且为 null。阶段记录列出 `install`（`private.Backfill.start`）、`integrity` 与 `readback`（各克隆里的数字之和）。没有 `copy` 键：复制属于 `fixture_verify`。`derive.REQUIRED`、判定阈值、`PHASES` 与阶段时限都不改。
+
 ## 判定函数（M4-T10 S0，`judge.py`）
 
 `scripts/product/m4measure/judge.py` 为 T05/T07/T10 之后的 release 子例提供纯判定函数：只读调用方已核验

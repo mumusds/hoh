@@ -105,8 +105,11 @@ class Facility(unittest.TestCase):
             other = d / 'other'
             other.mkdir()
             before = list(other.iterdir())
+            # A leave larger than any real filesystem: the guard raises before any
+            # create. A disabled guard creates one empty file and returns, so this
+            # assertion fails without filling the disk.
             with self.assertRaises(enospc.FacilityMissing):
-                enospc.fill_leaving(other, 0, recorded_mount=recorded)
+                enospc.fill_leaving(other, 1 << 62, recorded_mount=recorded)
             self.assertEqual(list(other.iterdir()), before)
             with self.assertRaises(enospc.FacilityMissing):
                 enospc.fill_to_enospc(other, recorded_mount=recorded)

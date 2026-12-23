@@ -141,6 +141,14 @@ def _publish_phase(out: Path, rec: dict, say, *, before_stop: bool = False) -> N
         except Exception as exc:
             target = 'backfill-timeout-clause.json' if before_stop else 'backfill-clause.json'
             say(f'warning: m4/scale/{target}: {type(exc).__name__}: {exc}')
+        # S2D-R4: record-only, after the clause. The timeout publish still has hosts, so it does not run the round.
+        # gate is false inside finish; a failure here does not change the phase record already written above.
+        if not before_stop:
+            try:
+                import enospc_round
+                enospc_round.finish(evidence, gate=False)
+            except Exception as exc:
+                say(f'warning: m4/enospc/record.json: {type(exc).__name__}: {exc}')
 
 
 def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limits: dict | None, say) -> int:

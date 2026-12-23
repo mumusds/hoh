@@ -6,6 +6,7 @@ and never under /tmp. Mounts are read from /proc/self/mountinfo: the mount of a 
 whose mount point is the longest prefix of the path's real path. Standard library only.
 """
 from __future__ import annotations
+import json
 import os
 from pathlib import Path
 
@@ -55,11 +56,40 @@ def mount_of(path: Path) -> dict:
 
 
 def recorded_ext4_loop(real: str, mine: dict, parent: Path, infra: Path) -> bool:
-    """S2D-R1: an ext4 mount recorded as m4.enospc or m4.enospc_clone, whose image file lies on the project disk.
+    """True when `real` is on an ext4 mount recorded as m4.enospc or m4.enospc_clone.
 
-    The no-tmpfs rule stays in `on_disk` and is not relaxed here. This returns false until that allowance is in force.
+    The image must be a regular file whose real path is under `parent` (the project disk). tmpfs is not accepted
+    here; `on_disk` also rejects tmpfs and /tmp before this is called.
     """
-    del real, mine, parent, infra
+    if mine.get('fstype') != 'ext4':
+        return False
+    try:
+        data = json.loads(Path(infra).read_text())
+    except (OSError, ValueError):
+        return False
+    m4 = data.get('m4') if isinstance(data, dict) else None
+    if not isinstance(m4, dict):
+        return False
+    parent_real = os.path.realpath(parent)
+    for key in ('enospc', 'enospc_clone'):
+        rec = m4.get(key)
+        if not isinstance(rec, dict):
+            continue
+        if rec.get('fstype', 'ext4') != 'ext4':
+            continue
+        image, mount = rec.get('image'), rec.get('mount')
+        if not isinstance(image, str) or not isinstance(mount, str):
+            continue
+        if not os.path.isfile(image):
+            continue
+        image_real = os.path.realpath(image)
+        if not (image_real == parent_real or image_real.startswith(parent_real.rstrip('/') + '/')):
+            continue
+        if not os.path.isdir(mount):
+            continue
+        mount_real = os.path.realpath(mount)
+        if real == mount_real or real.startswith(mount_real.rstrip('/') + '/'):
+            return True
     return False
 
 

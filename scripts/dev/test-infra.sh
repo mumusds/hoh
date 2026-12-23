@@ -47,11 +47,27 @@ done
 ENOSPC_IMAGE="${HOH_ENOSPC_IMAGE:-$DEV_DIR/.hoh-enospc.img}"
 ENOSPC_MOUNT="${HOH_ENOSPC_MOUNT:-$DEV_DIR/.hoh-enospc}"
 ENOSPC_MIB=64
+# ENOSPC_CLONE_MIB is a derived upper bound for the second loop image (S2D-R1), not a measurement.
+# Formal backfill exec 20261222T013305-fe7080:
+#   state.db file_bytes 784461824 (page_count 191519 * page_size 4096)
+#   objects bytes 173365637; other project files 143; one project 957827604
+# Index growth after the rebuild was not measured. Bound it by another state.db
+# (784461824): the events the new indexes point at, not a page per row.
+# WAL peak: wal_autocheckpoint stays at the SQLite default of 1000 pages, and one
+# batch can be in flight, so 2 * 1000 * 4096 = 8192000.
+# Seeded logs: 4 * 8388608 + 8388607 = 41943039.
+# min_free 33554432 (32 MiB). margin 67108864 (64 MiB).
+# Sum 1893087763 bytes, about 1805 MiB. Round up to 2048 MiB.
+ENOSPC_CLONE_MIB=2048
+M4_CLONE=0
+ENOSPC_CLONE_IMAGE="${HOH_ENOSPC_CLONE_IMAGE:-$(dirname -- "$ENOSPC_IMAGE")/.hoh-enospc-clone.img}"
+ENOSPC_CLONE_MOUNT="${HOH_ENOSPC_CLONE_MOUNT:-$(dirname -- "$ENOSPC_MOUNT")/.hoh-enospc-clone}"
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY=1;;
     --m4-only) M4_ONLY=1;;
-    -h|--help) echo 'test-infra.sh [--dry-run] [--m4-only]'; exit 0;;
+    --m4-clone) M4_CLONE=1;;
+    -h|--help) echo 'test-infra.sh [--dry-run] [--m4-only] [--m4-clone]'; exit 0;;
     *) echo "Unknown option: $arg" >&2; exit 64;;
   esac
 done
@@ -96,12 +112,57 @@ if data['m4']['enospc']['fstype']!='ext4':sys.exit(f'ENOSPC mount {mnt} is not e
 p.write_text(json.dumps(data,indent=2)+'\n');print(json.dumps(data['m4'],indent=2))
 PY
   rm -f "$ROOT/.hoh-dev/m4-facility.json"
+  if [[ "$M4_CLONE" == 1 ]]; then
+    m4_clone_facility
+  fi
+}
+# The second image is opt-in (--m4-clone). --m4-only and a full run without the flag do not create it.
+m4_clone_facility() {
+  local parent need avail
+  if ! mountpoint -q "$ENOSPC_CLONE_MOUNT"; then
+    if [[ ! -f "$ENOSPC_CLONE_IMAGE" ]]; then
+      parent="$(dirname -- "$ENOSPC_CLONE_IMAGE")"
+      # The image plus a named 1 GiB reserve, so this create does not fill the project disk to the edge.
+      need=$(( ENOSPC_CLONE_MIB * 1024 * 1024 + 1024 * 1024 * 1024 ))
+      avail="$(df -B1 --output=avail "$parent" | awk 'NR==2 {print $1}')"
+      if [[ -z "$avail" || "$avail" -lt "$need" ]]; then
+        echo "test-infra: $parent has ${avail:-0} bytes, need $need before creating the clone image" >&2
+        exit 69
+      fi
+      truncate -s "${ENOSPC_CLONE_MIB}M" "$ENOSPC_CLONE_IMAGE"
+      mkfs.ext4 -q -F -m 0 -L hoh-enospc-clone "$ENOSPC_CLONE_IMAGE"
+    fi
+    mkdir -p "$ENOSPC_CLONE_MOUNT"
+    sudo -n mount -o loop,nosuid,nodev "$ENOSPC_CLONE_IMAGE" "$ENOSPC_CLONE_MOUNT"
+    sudo -n chown "$(id -un):$(id -gn)" "$ENOSPC_CLONE_MOUNT"
+  fi
+  python3 - "$ROOT/.hoh-dev/test-infra.json" "$ENOSPC_CLONE_IMAGE" "$ENOSPC_CLONE_MOUNT" "$ENOSPC_CLONE_MIB" <<'PY'
+import json, subprocess, sys, pathlib
+out, img, mnt, mib = sys.argv[1:]
+p = pathlib.Path(out)
+data = json.loads(p.read_text()) if p.exists() else {'schema_version': '1.1'}
+data.setdefault('m4', {})
+run = lambda *a: subprocess.run(a, capture_output=True, text=True).stdout.strip()
+src, fstype, size = (run('findmnt', '-n', '-o', 'SOURCE,FSTYPE,SIZE', mnt).split() + ['', '', ''])[:3]
+data['m4']['enospc_clone'] = {
+    'image': img, 'mount': mnt, 'size_mib': int(mib), 'source': src, 'fstype': fstype, 'size': size,
+    'loop': run('losetup', '-j', img), 'owner': run('stat', '-c', '%U:%G', mnt),
+    'cleanup': f'sudo -n umount {mnt} && rm -f {img}'}
+if data['m4']['enospc_clone']['fstype'] != 'ext4':
+    sys.exit(f'ENOSPC clone mount {mnt} is not ext4: {data["m4"]["enospc_clone"]}')
+p.write_text(json.dumps(data, indent=2) + '\n')
+print(json.dumps(data['m4']['enospc_clone'], indent=2))
+PY
 }
 if [[ "$DRY" == 1 ]]; then
   printf 'DRY RUN: would install apt packages: %s\n' "${APT[*]}"
   printf 'DRY RUN: write %s (f %s 0664 %s), create the lock, register it for this boot; loop-mount a %s MiB ext4 %s at %s\n' \
     "$M4_CONF" "$M4_LOCK" "$(id -un)" "$ENOSPC_MIB" "$ENOSPC_IMAGE" "$ENOSPC_MOUNT"
   printf 'DRY RUN: extract openssh-server into .hoh-dev/tools (not installed; only a marked legacy hoh drop-in is removed, no ssh unit is touched); add %s to kvm, enable linger, playwright@%s install-deps chromium, cargo-deny@%s\n' "$USER" "$PLAYWRIGHT_VERSION" "$CARGO_DENY_VERSION"
+  if [[ "$M4_CLONE" == 1 ]]; then
+    printf 'DRY RUN: loop-mount a %s MiB ext4 %s at %s (enospc-clone, separate from the %s MiB facility)\n' \
+      "$ENOSPC_CLONE_MIB" "$ENOSPC_CLONE_IMAGE" "$ENOSPC_CLONE_MOUNT" "$ENOSPC_MIB"
+  fi
   exit 0
 fi
 [[ "$(id -u)" != 0 ]] || { echo 'Run as the non-root development user.' >&2; exit 78; }
