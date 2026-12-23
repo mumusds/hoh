@@ -1,0 +1,258 @@
+//! Debug builds only: the acceptance surface of AC-015-01 (DC-T07S4B2-STEP2 Amendment 3). It draws the slots a test
+//! listed, frame by frame, with the product's own canvas, ratatui terminal, crossterm backend, [`terminal::Output`] and
+//! way into and out of the terminal. There is no host, no run and no layout: a slot is a rectangle and a text.
+//!
+//! hoh's bytes go out unchanged. Between them, directly before every `MoveTo` and at the end of a draw, the terminal is
+//! asked where its cursor is (`CSI 6n`), which moves nothing and changes no cell. The answers are read together after
+//! the frame. Each frame is drawn over a blanked one, or the diff would leave out what two frames have in common.
+//!
+//! In the directory: `slots`, a line each, `frame row column width key ruler`, where `key` is the text's code points in
+//! hex joined by `-` and `ruler` is 1 when `|` follows the text; and `frames`, written here: a JSON line when hoh is
+//! ready, then one a frame: what was sent for the blank frame and for the frame, and what was read. Every frame waits
+//! for a line feed on the terminal; whatever is read before it, after the answers asked for, is in the next line's `late`.
+
+use super::{ClientEvent, Wait, canvas, code, hangup, require_width, terminal, wait};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::text::Line;
+use ratatui::{Frame, Terminal};
+use serde_json::json;
+use std::cell::RefCell;
+use std::io::{self, Stdin, Write};
+use std::path::Path;
+use std::time::Duration;
+
+const ASK: &[u8] = b"\x1b[6n";
+
+/// How long the terminal may be silent while it still owes an answer. The test counts what came.
+const SILENCE: Duration = Duration::from_secs(2);
+
+struct Slot {
+    frame: usize,
+    area: Rect,
+    text: String,
+}
+
+pub(super) fn run(dir: &Path) -> u8 {
+    if let Err(exit) = require_width(canvas::load(), |message| say!("hoh：{message}")) {
+        return exit;
+    }
+    let (guard, entered) = terminal::enter(false);
+    let drawn = entered.and_then(|()| draw(dir));
+    let restored = guard.finish();
+    match drawn.and(restored) {
+        Ok(()) => 0,
+        Err(e) => {
+            terminal::settle();
+            say!("hoh：{e}");
+            code(ClientEvent::TerminalIo)
+        }
+    }
+}
+
+fn draw(dir: &Path) -> io::Result<()> {
+    let slots = slots(&std::fs::read_to_string(dir.join("slots"))?)?;
+    let mut frames = std::fs::File::create(dir.join("frames"))?;
+    let sent = RefCell::new(Vec::new());
+    let mut terminal = Terminal::new(CrosstermBackend::new(Kept(&sent)))?;
+    let mut out = terminal::Output::new()?;
+    let stdin = io::stdin();
+    frames.write_all(b"{\"ready\":true}\n")?;
+    let mut late = until_step(&stdin)?;
+    for frame in slots.chunk_by(|a, b| a.frame == b.frame) {
+        let mut parts = Vec::new();
+        let mut size = (0, 0);
+        for slots in [&[], frame] {
+            let area = terminal.draw(|frame| paint(frame, slots))?.area;
+            size = (area.width, area.height);
+            let bytes = asking(&sent.take());
+            out.write_all(&bytes)?;
+            out.flush()?;
+            parts.push(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        let asked = parts.iter().map(|p| p.matches("\x1b[6n").count()).sum();
+        let reports = answers(&stdin, asked)?;
+        let line = json!({
+            "frame": frame[0].frame, "size": size, "clear": parts[0], "items": parts[1],
+            "reports": reports, "late": late,
+        });
+        frames.write_all(format!("{line}\n").as_bytes())?;
+        late = until_step(&stdin)?;
+    }
+    frames.write_all(format!("{}\n", json!({"end": true, "late": late})).as_bytes())
+}
+
+fn paint(frame: &mut Frame, slots: &[Slot]) {
+    for slot in slots {
+        let line = Line::from(slot.text.as_str());
+        canvas::lines(frame, slot.area, &[line], Style::default());
+    }
+}
+
+/// The backend's output, kept until the draw is complete: ratatui also flushes before its end.
+struct Kept<'a>(&'a RefCell<Vec<u8>>);
+
+impl Write for Kept<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `bytes` with a question directly before every `MoveTo` (`ESC [ row ; column H`) and at the end. No text the canvas
+/// draws holds an ESC, so a `MoveTo` is found by its form.
+fn asking(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for (at, byte) in bytes.iter().enumerate() {
+        if *byte == 0x1b && moves(&bytes[at..]) {
+            out.extend_from_slice(ASK);
+        }
+        out.push(*byte);
+    }
+    out.extend_from_slice(ASK);
+    out
+}
+
+fn moves(bytes: &[u8]) -> bool {
+    let Some(rest) = bytes.strip_prefix(b"\x1b[") else {
+        return false;
+    };
+    rest.iter()
+        .find(|b| !b.is_ascii_digit() && **b != b';')
+        .is_some_and(|b| *b == b'H')
+}
+
+/// What came until `asked` answers did, or until the terminal was silent for [`SILENCE`].
+fn answers(stdin: &Stdin, asked: usize) -> io::Result<String> {
+    let mut got = Vec::new();
+    while got.iter().filter(|b| **b == b'R').count() < asked {
+        if !more(stdin, SILENCE, &mut got)? {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&got).into_owned())
+}
+
+/// What came before the line feed that asks for the next frame.
+fn until_step(stdin: &Stdin) -> io::Result<String> {
+    let mut got = Vec::new();
+    while got.last() != Some(&b'\n') {
+        more(stdin, SILENCE, &mut got)?;
+    }
+    got.pop();
+    Ok(String::from_utf8_lossy(&got).into_owned())
+}
+
+/// Read once what the terminal has for us; false when nothing came within `limit`.
+fn more(stdin: &Stdin, limit: Duration, got: &mut Vec<u8>) -> io::Result<bool> {
+    match wait(stdin, limit, None)? {
+        Wait::Input => {
+            let mut buf = [0u8; 4096];
+            let n = rustix::io::retry_on_intr(|| rustix::io::read(stdin, &mut buf))?;
+            if n == 0 {
+                return Err(hangup());
+            }
+            got.extend_from_slice(&buf[..n]);
+            Ok(true)
+        }
+        Wait::Idle => Ok(false),
+        Wait::Blocks | Wait::Interrupted => Ok(true),
+    }
+}
+
+fn slots(list: &str) -> io::Result<Vec<Slot>> {
+    list.lines()
+        .map(|line| {
+            slot(line).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("not a slot: {line}"))
+            })
+        })
+        .collect()
+}
+
+fn slot(line: &str) -> Option<Slot> {
+    let words: Vec<&str> = line.split(' ').collect();
+    let [frame, row, column, width, key, ruler] = words[..] else {
+        return None;
+    };
+    let mut text = key
+        .split('-')
+        .map(|hex| u32::from_str_radix(hex, 16).ok().and_then(char::from_u32))
+        .collect::<Option<String>>()?;
+    match ruler {
+        "0" => {}
+        "1" => text.push('|'),
+        _ => return None,
+    }
+    Some(Slot {
+        frame: frame.parse().ok()?,
+        area: Rect {
+            x: column.parse().ok()?,
+            y: row.parse().ok()?,
+            width: width.parse().ok()?,
+            height: 1,
+        },
+        text,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// hoh's bytes for two draws, as the backend got them and as they are sent.
+    fn sent(list: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let slots = slots(list).expect("slots");
+        let kept = RefCell::new(Vec::new());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 40, 3)),
+        };
+        let backend = CrosstermBackend::new(Kept(&kept));
+        let mut terminal = Terminal::with_options(backend, options).expect("terminal");
+        [&slots[..], &[]]
+            .into_iter()
+            .map(|slots| {
+                terminal.draw(|frame| paint(frame, slots)).expect("draw");
+                let bytes = kept.take();
+                let asking = asking(&bytes);
+                (bytes, asking)
+            })
+            .collect()
+    }
+
+    /// The questions are all that is added, one directly before each `MoveTo` and one at the end; the text is the
+    /// canvas's: an item, or its ASCII fallback, and the ruler where it was asked for.
+    #[test]
+    fn t07s4b2c_only_the_questions_are_added_to_hohs_bytes() {
+        let draws = sent("0 0 4 10 4E2D 1\n0 1 4 10 41 1\n0 2 4 20 300 1\n");
+        for (bytes, asking) in &draws {
+            let text = String::from_utf8(asking.clone()).expect("UTF-8");
+            assert_eq!(text.replace("\x1b[6n", "").as_bytes(), bytes);
+            let moves = text.matches('H').count();
+            assert_eq!(text.matches("\x1b[6n").count(), moves + 1, "{text:?}");
+            assert_eq!(text.matches("\x1b[6n\x1b[").count(), moves, "{text:?}");
+            assert!(text.ends_with("\x1b[6n"), "{text:?}");
+        }
+        let items = String::from_utf8(draws[0].1.clone()).expect("UTF-8");
+        let want = "\x1b[6n\x1b[1;5H中\x1b[6n\x1b[1;7H|\x1b[6n\x1b[2;5HA|\x1b[6n\x1b[3;5H<U+0300>|";
+        assert!(items.starts_with(want), "{items:?}");
+    }
+
+    #[test]
+    fn t07s4b2c_a_line_that_is_no_slot_is_refused() {
+        for line in [
+            "",
+            "0 0 4 80 41",
+            "0 0 4 80 41 2",
+            "0 0 4 80 D800 1",
+            "0 0 4 80 41 1 ",
+        ] {
+            assert!(slots(&format!("{line}\n")).is_err(), "{line:?}");
+        }
+    }
+}

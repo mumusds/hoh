@@ -738,6 +738,12 @@ const COMPUTED_CHARS: &[(&str, &str, &str)] = &[
     ),
     (
         "hoh-client",
+        "tui::corpus::slot::{closure#0}",
+        "debug builds only (corpus.rs slot): the code points of a corpus item in a test's file; every one is drawn from the \
+         measured table and judged by that test",
+    ),
+    (
+        "hoh-client",
         "client::encode::{closure#0}",
         "the unreserved ASCII bytes of a percent-encoded path segment or query value (client.rs encode): ASCII only",
     ),
@@ -8989,6 +8995,24 @@ const OUTSIDE_CANVAS: &[Listed] = &[
         bodies: &["tui::write_debug_frame"],
         why: "debug builds only (`DEBUG_ONLY`): the same state drawn in memory and read back as rows for a test's file, \
               never sent to a terminal",
+    },
+    Listed {
+        items: &[
+            "ratatui::Terminal",
+            "ratatui::Terminal::new",
+            "ratatui::Terminal::draw",
+            "ratatui::CompletedFrame",
+            "ratatui::backend::CrosstermBackend",
+            "ratatui::backend::CrosstermBackend::new",
+        ],
+        bodies: &["tui::corpus::draw"],
+        why: "debug builds only: the acceptance surface of AC-015-01 draws listed slots with the product's own terminal and \
+              backend, through the canvas, and keeps the bytes to ask for the cursor between them",
+    },
+    Listed {
+        items: &["ratatui::layout::Rect {}"],
+        bodies: &["tui::corpus::slot"],
+        why: "debug builds only: a slot a test listed; the canvas cuts it to the frame's",
     },
     Listed {
         items: &["ratatui::crossterm::Command"],

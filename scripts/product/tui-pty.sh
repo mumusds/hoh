@@ -9,6 +9,9 @@
 # gate hold the last column and the exact fit (CR-048): test_015_01_direct, _ssh, _tmux and _ssh_tmux, each at 80, 120 and
 # 180 columns with every case of the platform manifest recorded. The draw-path guard runs first (CR-048 decisions 2 and 3
 # want both proofs in this check of one candidate; the cheapest failure): the t07s4b2b_ tests of ui_glyph_inventory.
+# And the whole terminal-width corpus (DC-T07S4B2-STEP2 Amendment 3): test_015_01_corpus_direct, _ssh, _tmux and _ssh_tmux
+# draw every item of tests/fixtures/terminal-width/corpus.json with hoh's own canvas and judge each by the terminal's
+# report and the cells; the gate requires every item, once, on every path.
 # Then a product tree remeasures the four terminal-width paths side by side and fails on any drift (nonzero, never 78).
 set -Eeuo pipefail
 # shellcheck source=scripts/product/m4shared.sh
