@@ -5,7 +5,7 @@ mod tests {
     use std::prelude::rust_2024::*;
 
     use crate::classify::classify;
-    use crate::classify::{Observation, RULER};
+    use crate::classify::{CANONICAL_CASES, Observation, RULER};
     use crate::observed::*;
     use crate::*;
     use crate::{CaseResult, CaseResults, Measure, TerminalPath, expand};
@@ -984,5 +984,156 @@ mod tests {
             ],
             "positive literal pane.rows token 'B' must split range 0x41..=0x43"
         );
+    }
+
+    /// A synthetic tmux table with one item, 'A', whose snapshots all agree, after `edit` changed its four cases.
+    fn live_table(path: &str, reasons: &[&str], edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+        let mut cases = synthetic_span1_cases(-1, i64::from(b'L'), Some(-1));
+        edit(&mut cases);
+        let cells = if reasons.is_empty() {
+            json!(1)
+        } else {
+            Value::Null
+        };
+        let table = json!({
+            "schema_version": "1.0",
+            "platform": "synthetic-live",
+            "path": path,
+            "repetitions": 2,
+            "raw_file": format!("raw/{path}.jsonl.gz"),
+            "raw_key": "hex code points",
+            "observations": [{"cells": cells, "unsafe_reasons": reasons, "cases": cases}],
+            "ranges": [{"first": 0x41, "last": 0x41, "observation": 0}],
+            "sequences": [],
+        });
+        serde_json::to_vec(&table).unwrap()
+    }
+
+    /// The outer screen of a stage as it was before tmux drew it again, changed as `drift` says.
+    fn live_of(stage: &Value, drift: &str) -> Value {
+        let mut live = stage["outer"].clone();
+        if drift != "cell" {
+            let column = live["cursor"][1].as_u64().unwrap();
+            live["cursor"][1] = json!(column - 1);
+        }
+        if drift != "cursor" {
+            let last = live["cells"].as_array().unwrap().len() - 1;
+            live["cells"][last][2] = json!([88]);
+        }
+        live
+    }
+
+    /// DC-T07S4B2-STEP2 Amendment 7, L2 and L3: a stage that has another screen before tmux's redraw makes its case,
+    /// and no other, unsafe for that reason; whatever differs, and in both stages.
+    #[test]
+    fn t07s4_a_live_screen_gives_its_case_the_reason_live_outer_drift() {
+        for stage in ["before_ruler", "after_ruler"] {
+            for drift in ["cursor", "cell", "both"] {
+                for (at, _) in CANONICAL_CASES.iter().enumerate() {
+                    let bytes = live_table("tmux", &["live-outer-drift"], |cases| {
+                        cases[at][stage]["live"] = live_of(&cases[at][stage], drift);
+                    });
+                    let table = PathTable::from_measurements_json(&bytes)
+                        .unwrap_or_else(|e| panic!("{stage} {drift} {at}: {e:?}"));
+                    let of = |case: usize| {
+                        if case == at {
+                            CaseResult::Unsafe(vec!["live-outer-drift".to_owned()])
+                        } else {
+                            CaseResult::Safe(1)
+                        }
+                    };
+                    let want = CaseResults {
+                        start: of(0),
+                        non_zero: of(1),
+                        concatenation: of(2),
+                        last_column: of(3),
+                    };
+                    assert_eq!(table.case_results("A"), Some(want), "{stage} {drift} {at}");
+                }
+            }
+        }
+        // A table that says this item is safe is not believed.
+        let bytes = live_table("tmux", &[], |cases| {
+            cases[1]["before_ruler"]["live"] = live_of(&cases[1]["before_ruler"], "cell");
+        });
+        let table = PathTable::from_measurements_json(&bytes).unwrap();
+        assert_eq!(table.case_results("A"), None);
+    }
+
+    fn live_refusal(bytes: &[u8]) -> String {
+        match PathTable::from_measurements_json(bytes) {
+            Err(TableError::InvalidMeasurements(reason)) => reason,
+            other => panic!("accepted: {other:?}"),
+        }
+    }
+
+    /// L2: one spelling. `live` is there only where the screen was another one, and only where there is a pane.
+    #[test]
+    fn t07s4_a_live_screen_that_says_nothing_or_has_no_pane_is_refused() {
+        let same = "live outer screen is the same as the outer one";
+        let equal = live_table("tmux", &["live-outer-drift"], |cases| {
+            cases[1]["after_ruler"]["live"] = cases[1]["after_ruler"]["outer"].clone();
+        });
+        assert_eq!(live_refusal(&equal), same);
+        let reordered = live_table("tmux", &["live-outer-drift"], |cases| {
+            let mut live = cases[1]["after_ruler"]["outer"].clone();
+            live["cells"].as_array_mut().unwrap().reverse();
+            cases[1]["after_ruler"]["live"] = live;
+        });
+        assert_eq!(live_refusal(&reordered), same, "the order of the cells");
+        // After a glyph in the last column the pane's cursor and the live one wait there for the wrap (column 128); the
+        // redraw puts the outer one back on the column a user sees it in either way (127).
+        let waiting = |pane: u16, live: u16| {
+            live_table("ssh-tmux", &["live-outer-drift"], |cases| {
+                let stage = &mut cases[3]["before_ruler"];
+                stage["pane"]["cursor"] = json!([1, pane]);
+                stage["dsr"] = json!([1, pane]);
+                stage["live"] = stage["outer"].clone();
+                stage["live"]["cursor"] = json!([1, live]);
+                stage["outer"]["cursor"] = json!([1, 127]);
+            })
+        };
+        assert_eq!(live_refusal(&waiting(128, 128)), same, "the pending wrap");
+        // The same cursor where the pane does not wait for a wrap is a drift, and so is one column before it.
+        for (pane, live) in [(127, 128), (128, 126)] {
+            let loaded = PathTable::from_measurements_json(&waiting(pane, live));
+            assert!(loaded.is_ok(), "pane {pane}, live {live}: {loaded:?}");
+        }
+
+        let no_pane = "live outer screen on a path without a pane";
+        for path in ["direct", "ssh"] {
+            let bytes = live_table(path, &["live-outer-drift"], |cases| {
+                cases[1]["before_ruler"]["live"] = live_of(&cases[1]["before_ruler"], "both");
+            });
+            assert_eq!(live_refusal(&bytes), no_pane, "{path}");
+        }
+        let lost = live_table("tmux", &["live-outer-drift"], |cases| {
+            cases[1]["before_ruler"]["live"] = live_of(&cases[1]["before_ruler"], "both");
+            cases[1]["before_ruler"]["pane"] = Value::Null;
+        });
+        assert_eq!(
+            live_refusal(&lost),
+            no_pane,
+            "a stage whose pane is missing"
+        );
+        let null = live_table("tmux", &[], |cases| {
+            cases[1]["before_ruler"]["live"] = Value::Null;
+        });
+        assert_eq!(live_refusal(&null), "malformed measurement json");
+    }
+
+    /// The measurer writes `live` as it was seen and only where there is one, and reads the same back.
+    #[test]
+    fn t07s4_a_live_screen_is_written_where_there_is_one_and_only_there() {
+        let mut cases = synthetic_span1_cases(-1, i64::from(b'L'), Some(-1));
+        cases[1]["before_ruler"]["live"] = live_of(&cases[1]["before_ruler"], "both");
+        let value = json!({"cells": null, "unsafe_reasons": ["live-outer-drift"], "cases": cases});
+        let read: Observation = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), value);
+        let judged = classify(read.cases.clone(), &[0x41]).unwrap();
+        assert_eq!(judged, read);
+        let mut null = value;
+        null["cases"][0]["before_ruler"]["live"] = Value::Null;
+        assert!(serde_json::from_value::<Observation>(null).is_err());
     }
 }

@@ -844,6 +844,105 @@ mod tests {
         );
     }
 
+    /// The committed tmux table with a `live` screen in one stage of what it holds for U+0041, changed by `edit`.
+    fn tmux_with_live(path: &str, edit: impl FnOnce(&mut Value)) -> (Value, usize) {
+        let file = repo_root()
+            .join("tests/fixtures/terminal-width/ubuntu-26.04-x86_64")
+            .join(format!("{path}.json"));
+        let mut table: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let ranges = table["ranges"].as_array().unwrap();
+        let of_a = ranges
+            .iter()
+            .find(|r| r["first"].as_u64().unwrap() <= 0x41 && 0x41 <= r["last"].as_u64().unwrap());
+        let at = usize::try_from(of_a.unwrap()["observation"].as_u64().unwrap()).unwrap();
+        edit(&mut table["observations"][at]["cases"]);
+        (table, at)
+    }
+
+    fn drifted(stage: &Value, cursor: bool, cell: bool) -> Value {
+        let mut live = stage["outer"].clone();
+        if cursor {
+            live["cursor"][1] = Value::from(live["cursor"][1].as_u64().unwrap() - 1);
+        }
+        if cell {
+            live["cells"][0][2] = serde_json::json!([88]);
+        }
+        live
+    }
+
+    /// DC-T07S4B2-STEP2 Amendment 7, L3, by the independent classifier: the case whose stage has another screen before
+    /// tmux's redraw is unsafe for that reason, and the other three are what they were.
+    #[test]
+    fn t07s4_the_independent_classifier_gives_live_outer_drift() {
+        for (cursor, cell) in [(true, false), (false, true), (true, true)] {
+            for stage in ["before_ruler", "after_ruler"] {
+                let (table, at) = tmux_with_live("tmux", |cases| {
+                    cases[1][stage]["live"] = drifted(&cases[1][stage], cursor, cell);
+                });
+                let raw = RawCommittedTable::from_json_bytes(&serde_json::to_vec(&table).unwrap());
+                let (cells, results) = hoh_width_oracle::classify_four_cases(
+                    raw.path,
+                    &raw.observations[at].cases,
+                    &[0x41],
+                )
+                .unwrap();
+                assert_eq!(cells, None, "{stage} cursor {cursor} cell {cell}");
+                let safe = IndepCaseResult::Safe(1);
+                let want = IndepCaseResults {
+                    start: safe.clone(),
+                    non_zero: IndepCaseResult::Unsafe(vec!["live-outer-drift".to_owned()]),
+                    concatenation: safe.clone(),
+                    last_column: safe,
+                };
+                assert_eq!(results, want, "{stage} cursor {cursor} cell {cell}");
+            }
+        }
+    }
+
+    /// L2 by the independent reader: its reasons for refusing a table with a `live` that says nothing, or without a pane.
+    #[test]
+    fn t07s4_the_independent_reader_refuses_a_live_that_is_none() {
+        let refusal = |table: &Value| -> String {
+            let bytes = serde_json::to_vec(table).unwrap();
+            let read = std::panic::catch_unwind(|| RawCommittedTable::from_json_bytes(&bytes));
+            let error = read.expect_err("the table was accepted");
+            let text = error.downcast_ref::<String>().cloned();
+            text.unwrap_or_else(|| format!("{:?}", error.downcast_ref::<&str>()))
+        };
+        let same = "live shows what outer shows";
+        let (equal, _) = tmux_with_live("tmux", |cases| {
+            cases[1]["before_ruler"]["live"] = cases[1]["before_ruler"]["outer"].clone();
+        });
+        assert!(refusal(&equal).contains(same), "{}", refusal(&equal));
+        // In the committed snapshot of the last column the pane waits for the wrap in column 128 and the redrawn outer
+        // cursor is in 127: a live cursor that waits with the pane is the same place.
+        let waiting = |live: u16| {
+            let edit = |cases: &mut Value| {
+                let stage = &mut cases[3]["before_ruler"];
+                assert_eq!(stage["pane"]["cursor"], serde_json::json!([1, 128]));
+                assert_eq!(stage["outer"]["cursor"], serde_json::json!([1, 127]));
+                stage["live"] = stage["outer"].clone();
+                stage["live"]["cursor"] = serde_json::json!([1, live]);
+            };
+            tmux_with_live("ssh-tmux", edit).0
+        };
+        assert!(refusal(&waiting(128)).contains(same));
+        let kept = serde_json::to_vec(&waiting(126)).unwrap();
+        assert!(!RawCommittedTable::from_json_bytes(&kept).ranges.is_empty());
+
+        for path in ["direct", "ssh"] {
+            let (table, _) = tmux_with_live(path, |cases| {
+                cases[1]["before_ruler"]["live"] = drifted(&cases[1]["before_ruler"], true, true);
+            });
+            let said = refusal(&table);
+            assert!(said.contains("live without a pane"), "{path}: {said}");
+        }
+        let (null, _) = tmux_with_live("tmux", |cases| {
+            cases[1]["before_ruler"]["live"] = Value::Null;
+        });
+        assert!(refusal(&null).contains("invalid type: null"));
+    }
+
     fn direct_zhong_cases_with_extra(
         extra: Option<Value>,
     ) -> (Option<u16>, hoh_width_oracle::IndepCaseResults) {
