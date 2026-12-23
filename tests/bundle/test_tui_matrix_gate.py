@@ -246,6 +246,29 @@ class CorpusGateTests(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()) as said:
                     self.assertEqual(GATE.main(argv), code, said.getvalue())
                 self.assertEqual(said.getvalue().count("0 corpus records"), 4 * code)
+            files["log"].write_text(files["log"].read_text().replace("0 ignored", "1 ignored"), encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                self.assertEqual(GATE.main(argv), 1)
+            self.assertIn("1 ignored", said.getvalue())
+
+    def test_t07s2_r151_a_test_that_was_not_run_or_did_not_pass_is_refused(self) -> None:
+        # T07S2-R-151: 36 of the matrix's tests have no line of their own in the gate; the summary counts them all.
+        whole = log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS)
+        good = "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+        self.assertIn(good, whole)
+        self.assertEqual(GATE.incomplete(whole), [])
+        self.assertEqual(GATE.incomplete(whole.replace(good, good + "; finished in 9.00s")), [])
+        for bad in (
+            good.replace("0 ignored", "1 ignored"),
+            good.replace("0 filtered", "3 filtered"),
+            good.replace("0 failed", "1 failed"),
+            good.replace("ok.", "FAILED."),
+            good.replace("4 passed", "0 passed"),
+            good + "\n" + good,
+            "",
+        ):
+            with self.subTest(summary=bad):
+                self.assertEqual(len(GATE.incomplete(whole.replace(good, bad))), 1)
 
 
 class LastColumnGateTests(unittest.TestCase):

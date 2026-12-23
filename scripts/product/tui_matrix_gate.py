@@ -14,7 +14,8 @@ the same file: the manifest names the widths and cases of every path, this gate
 lists them again, and both must agree with what was recorded. The corpus tests
 (`test_015_01_corpus_<path>`, DC-T07S4B2-STEP2 Amendment 3) append one record a
 path: every item of the terminal-width corpus drawn and judged, once, and none
-found wrong. A missing path, test, variant, width or case, a smaller count or an
+found wrong. The log's one summary has every test of the matrix passed, none ignored
+and none filtered out. A missing path, test, variant, width or case, a smaller count or an
 item judged twice is a non-zero exit. This is a diagnostic for the tui-pty check, not an acceptance seal.
 """
 
@@ -219,6 +220,15 @@ def missing_corpus(log: str, manifest: dict, records: list[dict] | None = None) 
     return problems
 
 
+def incomplete(log: str) -> list[str]:
+    """Why the run is not whole: most of the matrix's tests have no line of their own above, the summary counts them all."""
+    summaries = re.findall(r"^test result: .*$", log, re.MULTILINE)
+    whole = r"test result: ok\. [1-9]\d* passed; 0 failed; 0 ignored; \d+ measured; 0 filtered out(; finished in .*)?"
+    if len(summaries) == 1 and re.fullmatch(whole, summaries[0]):
+        return []
+    return [f"one summary with every test passed, none ignored or filtered out is required: {summaries!r}"]
+
+
 def not_applicable_lines(records: list[dict]) -> list[str]:
     lines = []
     for record in records:
@@ -249,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
     records = read_records(args.record)
     for line in not_applicable_lines(records):
         print(f"tui_matrix: {line}", file=sys.stderr)
-    problems = [
+    problems = incomplete(log) + [
         problem for part in (missing, missing_widths, missing_corpus) for problem in part(log, manifest, records)
     ]
     if problems:
