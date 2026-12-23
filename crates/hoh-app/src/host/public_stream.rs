@@ -2089,14 +2089,20 @@ mod tests {
 
         #[derive(Debug, Default)]
         struct WriterGate {
-            handed: AtomicUsize,
+            hold_group: bool,
+            visits: AtomicUsize,
             gate: Mutex<(bool, bool)>,
             cv: Condvar,
         }
 
         impl FaultHooks for WriterGate {
             fn before_job(&self, job: &'static str) {
-                if job == "PublicHanded" && self.handed.fetch_add(1, Ordering::SeqCst) == 0 {
+                let target = if self.hold_group {
+                    "PublicGroup"
+                } else {
+                    "PublicHanded"
+                };
+                if job == target && self.visits.fetch_add(1, Ordering::SeqCst) == 0 {
                     let mut gate = self.gate.lock().expect("gate");
                     gate.0 = true;
                     self.cv.notify_all();
@@ -2363,14 +2369,17 @@ mod tests {
         }
 
         /// C5SSE-R-451: `finish()` with its own shares (the drain's 800 ms, then the reconciliation until the same
-        /// 1 s ends). The writer is held past the drain's share and freed before the budget ends, at 850 ms: the
-        /// group queued at the writer when the drain was aborted commits, and the reconciliation answers in time, so
+        /// 1 s ends). The writer is held past the drain's share and freed before the budget ends, by 850 ms: the
+        /// group held at the writer when the drain was aborted commits, and the reconciliation answers in time, so
         /// the count is exact. Mutant n1 (a drain share that eats the budget) leaves the drain running instead.
         #[tokio::test]
         async fn test_011_05_finish_reconciles_within_its_own_budget() {
             super::super::take_upper_bound_lines();
             let dir = tempfile::tempdir().expect("dir");
-            let hooks = Arc::new(WriterGate::default());
+            let hooks = Arc::new(WriterGate {
+                hold_group: true,
+                ..WriterGate::default()
+            });
             let (store, path) = open_store(&dir, hooks.clone()).await;
             let store = Arc::new(store);
             let (publisher, mut receiver) = open_channel();
@@ -2381,37 +2390,34 @@ mod tests {
                     .expect("queued");
             }
             let loss = receiver.loss.clone();
-            let blocker_store = store.clone();
-            let blocker = tokio::spawn(async move {
-                blocker_store
-                    .committed_public_parts("a", Vec::new())
-                    .await
-                    .map(|_| ())
-            });
-            hooks.entered().await;
+            let (running, stopped) = tokio::sync::oneshot::channel::<()>();
             let in_task = store.clone();
             let task = tokio::spawn(async move {
-                // FLAKE-109: a slow first poll, before anything reaches the writer.
-                tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
+                let _running = running;
                 drain_received(&in_task, &mut receiver, "a", 1, "p", "r").await
             });
-            let drain = drain_of(task, loss.clone());
-            let for_finish = store.clone();
+            // FLAKE-109: start finish's clock only once the writer has the first eight.
+            hooks.entered().await;
+            let drain = drain_of(task, loss);
             let started = std::time::Instant::now();
-            let finish = tokio::spawn(async move { drain.finish(Some(&for_finish)).await });
-            tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
-            hooks.open();
-            let gap = finish.await.expect("finish");
+            let (gap, ()) = tokio::join!(
+                biased;
+                drain.finish(Some(&store)),
+                async {
+                    // Release on abort. Still open at 850 ms if a broken drain eats the whole budget (n1).
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(850), stopped).await;
+                    hooks.open();
+                }
+            );
             let elapsed = started.elapsed();
-            let _ = blocker.await;
             let stored =
                 hoh_core::persistence::debug_count_native_parts(&path, "a").expect("count");
             std::mem::drop(publisher);
             let gap = gap.expect("end gap");
-            eprintln!("stored={stored}, gap={gap:?}");
+            assert_eq!(gap.reason, "public_storage_interrupted_at_process_end");
             assert_eq!(
                 stored, 8,
-                "the group queued at the writer when the drain's share ended commits once the writer is free"
+                "the group held at the writer when the drain's share ended commits once the writer is free"
             );
             assert_eq!(
                 (gap.unrecorded_parts, gap.unrecorded_upper_bound.clone()),
