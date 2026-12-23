@@ -164,6 +164,39 @@ fn t10tx_project_timeline_link_starts_after_h() -> R {
     Ok(())
 }
 
+/// A round that stops with events queued says so ([`Budget::waiting`]), which is what the loop skips its idle wait for;
+/// the round that takes the last one does not.
+#[test]
+fn t10tx_a_round_that_leaves_events_queued_says_so() -> R {
+    let peer = Peer::new()?;
+    let link = peer.conn.resume("R", false, 10);
+    let (mut s, _) = peer.accept()?;
+    start(&mut s)?;
+    for seq in 11..14 {
+        chunk(&mut s, &event(seq, 1))?;
+    }
+    let begin = Instant::now();
+    while link.budget.observed().0 < 4 {
+        assert!(begin.elapsed() < WAIT, "the reader queued no three events");
+        std::thread::yield_now();
+    }
+    let mut app =
+        App::new("project".into(), history::History::load(peer.root.path())).with_global_root(None);
+    app.attach("R", "RUNNING");
+    // The first look is before any message; each later one follows a message.
+    let looks = std::cell::Cell::new(0);
+    let second = || looks.replace(looks.get() + 1) == 2;
+    assert!(super::take_events_until(&mut app, &link, second));
+    assert_eq!(link.budget.observed().0, 2);
+    assert!(link.budget.waiting());
+    while link.budget.waiting() {
+        assert!(begin.elapsed() < WAIT, "the queue was not taken");
+        take_events(&mut app, &link);
+    }
+    assert_eq!(link.budget.observed().0, 0);
+    Ok(())
+}
+
 #[test]
 fn t10tx_slow_consumer_bounds_queue_and_detach_wakes_it() -> R {
     for n in [1, 32768] {

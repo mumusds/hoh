@@ -50,6 +50,14 @@ impl Budget {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+    /// Messages are queued that the loop has not taken.
+    pub(super) fn waiting(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+            > 0
+    }
     pub(super) fn release(&self, got: &Got) {
         let mut state = self
             .state
