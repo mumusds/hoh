@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import importlib.util
+import io
+import json
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -150,6 +155,83 @@ class TuiMatrixGateTests(unittest.TestCase):
         lines = GATE.not_applicable_lines(records())
         self.assertEqual(len(lines), 4, lines)
         self.assertTrue(all("identifiable Shift+Enter" in line and "-> 0d" in line for line in lines), lines)
+
+
+WIDTH_TESTS = ("test_015_01_direct", "test_015_01_ssh", "test_015_01_tmux", "test_015_01_ssh_tmux")
+COMMITTED = json.loads((ROOT / "tests/fixtures/tui-matrix/ubuntu-26.04-x86_64.json").read_text(encoding="utf-8"))
+
+
+def width_records() -> list[dict]:
+    """One record per path and width, with the cases the committed manifest names."""
+    return [
+        {"path": path_id, "width_columns": columns, "cases": list(entry["last_column"]["cases"])}
+        for path_id, entry in COMMITTED["paths"].items()
+        for columns in entry["last_column"]["columns"]
+    ]
+
+
+class LastColumnGateTests(unittest.TestCase):
+    """M4-T07 S4b-2 2b-1 (CR-048 decision 2 proof 2): the last column runs on every path at every width."""
+
+    def problems(self, log=None, doc=None, recs=None) -> list[str]:
+        return GATE.missing_widths(log or log_for(*WIDTH_TESTS), doc or COMMITTED, width_records() if recs is None else recs)
+
+    def test_t07s4b2b_the_committed_manifest_and_a_complete_run_pass(self) -> None:
+        self.assertEqual(self.problems(), [])
+        self.assertEqual(sorted(COMMITTED["paths"]), ["direct", "ssh", "ssh-tmux", "tmux"])
+        self.assertEqual(len(width_records()), 12)
+
+    def test_t07s4b2b_a_missing_path_test_fails(self) -> None:
+        for name in WIDTH_TESTS:
+            log = log_for(*[n for n in WIDTH_TESTS if n != name])
+            self.assertEqual(self.problems(log=log), [f"{name} did not pass"])
+            failed = log_for(*WIDTH_TESTS).replace(f"test {name} ... ok", f"test {name} ... FAILED")
+            self.assertEqual(self.problems(log=failed), [f"{name} did not pass"])
+
+    def test_t07s4b2b_a_missing_width_record_fails(self) -> None:
+        for gone in width_records():
+            recs = [r for r in width_records() if r != gone]
+            self.assertEqual(
+                self.problems(recs=recs),
+                [f"{gone['path']} at {gone['width_columns']} columns: no last-column record"],
+            )
+
+    def test_t07s4b2b_a_missing_case_fails(self) -> None:
+        for case in GATE.WIDTH_CASES:
+            recs = width_records()
+            recs[4]["cases"].remove(case)
+            problems = self.problems(recs=recs)
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn(repr([case]), problems[0])
+
+    def test_t07s4b2b_a_manifest_that_names_less_fails(self) -> None:
+        for path_id in COMMITTED["paths"]:
+            for key in ("columns", "cases", None):
+                doc = copy.deepcopy(COMMITTED)
+                if key is None:
+                    del doc["paths"][path_id]["last_column"]
+                else:
+                    doc["paths"][path_id]["last_column"][key].pop()
+                problems = self.problems(doc=doc)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(f"path {path_id}: manifest last_column", problems[0])
+
+    def test_t07s4b2b_a_complete_keyboard_matrix_alone_is_refused(self) -> None:
+        # main() joins both halves; the log passes both, the record file has only the keyboard variants.
+        doc = copy.deepcopy(COMMITTED)
+        for entry in doc["paths"].values():
+            entry["not_applicable"] = entry["mouse_on_not_applicable"] = []
+        plain = [dict(r, not_applicable=[]) for r in records()]
+        with tempfile.TemporaryDirectory(prefix="t07b1-gate-") as at:
+            files = {name: Path(at) / name for name in ("log", "manifest", "record")}
+            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS), encoding="utf-8")
+            files["manifest"].write_text(json.dumps(doc), encoding="utf-8")
+            argv = [word for name, path in files.items() for word in (f"--{name}", str(path))]
+            for recs, code in ((plain, 1), (plain + width_records(), 0)):
+                files["record"].write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+                with contextlib.redirect_stderr(io.StringIO()) as said:
+                    self.assertEqual(GATE.main(argv), code, said.getvalue())
+                self.assertEqual(said.getvalue().count("no last-column record"), 12 * code)
 
 
 if __name__ == "__main__":

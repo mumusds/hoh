@@ -87,6 +87,32 @@
           "sent": "1b5b337e"
         }
       ],
+      "last_column": {
+        "cases": [
+          "last-column",
+          "last-column-end",
+          "exact-fit-eligible-2",
+          "exact-fit-safe-2",
+          "exact-fit-safe-4",
+          "one-over-safe-2",
+          "one-over-safe-4",
+          "last-column-ruler",
+          "last-column-end-ruler",
+          "exact-fit-eligible-2-ruler",
+          "exact-fit-safe-2-ruler",
+          "exact-fit-safe-4-ruler",
+          "one-over-safe-2-ruler",
+          "one-over-safe-4-ruler",
+          "cursor-eligible-2",
+          "cursor-safe-2",
+          "cursor-safe-4"
+        ],
+        "columns": [
+          80,
+          120,
+          180
+        ]
+      },
       "locale": "C.UTF-8",
       "not_applicable": [],
       "term": "xterm-256color",
@@ -183,6 +209,32 @@
           "sent": "1b5b337e"
         }
       ],
+      "last_column": {
+        "cases": [
+          "last-column",
+          "last-column-end",
+          "exact-fit-eligible-2",
+          "exact-fit-safe-2",
+          "exact-fit-safe-4",
+          "one-over-safe-2",
+          "one-over-safe-4",
+          "last-column-ruler",
+          "last-column-end-ruler",
+          "exact-fit-eligible-2-ruler",
+          "exact-fit-safe-2-ruler",
+          "exact-fit-safe-4-ruler",
+          "one-over-safe-2-ruler",
+          "one-over-safe-4-ruler",
+          "cursor-eligible-2",
+          "cursor-safe-2",
+          "cursor-safe-4"
+        ],
+        "columns": [
+          80,
+          120,
+          180
+        ]
+      },
       "locale": "C.UTF-8",
       "not_applicable": [],
       "sshd": {
@@ -293,6 +345,32 @@
           "sent": "1b5b337e"
         }
       ],
+      "last_column": {
+        "cases": [
+          "last-column",
+          "last-column-end",
+          "exact-fit-eligible-2",
+          "exact-fit-safe-2",
+          "exact-fit-safe-4",
+          "one-over-safe-2",
+          "one-over-safe-4",
+          "last-column-ruler",
+          "last-column-end-ruler",
+          "exact-fit-eligible-2-ruler",
+          "exact-fit-safe-2-ruler",
+          "exact-fit-safe-4-ruler",
+          "one-over-safe-2-ruler",
+          "one-over-safe-4-ruler",
+          "cursor-eligible-2",
+          "cursor-safe-2",
+          "cursor-safe-4"
+        ],
+        "columns": [
+          80,
+          120,
+          180
+        ]
+      },
       "locale": "C.UTF-8",
       "mouse_on_delivery": [
         {
@@ -515,6 +593,32 @@
           "sent": "1b5b337e"
         }
       ],
+      "last_column": {
+        "cases": [
+          "last-column",
+          "last-column-end",
+          "exact-fit-eligible-2",
+          "exact-fit-safe-2",
+          "exact-fit-safe-4",
+          "one-over-safe-2",
+          "one-over-safe-4",
+          "last-column-ruler",
+          "last-column-end-ruler",
+          "exact-fit-eligible-2-ruler",
+          "exact-fit-safe-2-ruler",
+          "exact-fit-safe-4-ruler",
+          "one-over-safe-2-ruler",
+          "one-over-safe-4-ruler",
+          "cursor-eligible-2",
+          "cursor-safe-2",
+          "cursor-safe-4"
+        ],
+        "columns": [
+          80,
+          120,
+          180
+        ]
+      },
       "locale": "C.UTF-8",
       "mouse_on_delivery": [
         {

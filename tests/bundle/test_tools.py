@@ -810,8 +810,13 @@ fi
 # tui-pty.sh's second cargo is the four-path matrix. Same stream split as the first stand-in.
 if [[ " $* " == *" --test tui_matrix "* ]]; then
   printf '     Running tests/tui_matrix.rs (target/debug/deps/tui_matrix-0)\n' >&2
-  printf '\nrunning 4 tests\n'
+  printf '\nrunning 8 tests\n'
   printf 'hoh host: origin lookup returned none: tcp_match missing' >&2
+  # The last column on each path (M4-T07 S4b-2 2b-1), before the keyboard set as libtest sorts them.
+  printf 'test test_015_01_direct ... '; printf 'ok'; printf '\n'
+  printf 'test test_015_01_ssh ... '; printf 'ok'; printf '\n'
+  printf 'test test_015_01_ssh_tmux ... '; printf 'ok'; printf '\n'
+  printf 'test test_015_01_tmux ... '; printf 'ok'; printf '\n'
   printf 'test test_015_02_direct ... '; printf 'ok'; printf '\n'
   printf 'test test_015_02_ssh ... '; printf 'ok'; printf '\n'
   printf 'test test_015_02_tmux ... '; printf 'ok'; printf '\n'
@@ -827,15 +832,22 @@ with open(sys.argv[1], "a") as out:
                         ("ssh-tmux", False), ("ssh-tmux", True)):
         cases = kb + (sgr if path == "direct" else []) + (["mouse-capture-exit-pairing"] if mouse else [])
         out.write(json.dumps({"path": path, "tmux_mouse": mouse, "cases": cases, "not_applicable": []}) + "\n")
+    fits = [f"{kind}{tail}" for tail in ("", "-ruler") for kind in (
+        "last-column", "last-column-end", "exact-fit-eligible-2", "exact-fit-safe-2", "exact-fit-safe-4",
+        "one-over-safe-2", "one-over-safe-4")]
+    for path in ("direct", "ssh", "tmux", "ssh-tmux"):
+        for columns in (80, 120, 180):
+            out.write(json.dumps({"path": path, "width_columns": columns, "cases": fits + [
+                "cursor-eligible-2", "cursor-safe-2", "cursor-safe-4"]}) + "\n")
 PY
   printf '\n' >&2
   printf 'hoh host: verification reconciled host_epoch=3' >&2; printf '\n' >&2
   if [[ -n "${HOH_FAKE_MATRIX_FAIL:-}" ]]; then
     # A failed matrix: the variants that finished have still appended their records.
-    printf '\ntest result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
+    printf '\ntest result: FAILED. 7 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
     exit 101
   fi
-  printf '\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
+  printf '\ntest result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
   exit 0
 fi
 printf '     Running tests/a.rs (target/debug/deps/a-0)\n' >&2
@@ -863,8 +875,10 @@ class TestLogStreams(unittest.TestCase):
                 man=d/'repo'/'tests'/'fixtures'/'tui-matrix'
                 man.mkdir(parents=True)
                 row={'sent':'0d','received':'0d'}
+                committed=json.loads((ROOT/'tests/fixtures/tui-matrix/ubuntu-26.04-x86_64.json').read_text())
                 (man/f'{plat}.json').write_text(json.dumps({'platform':plat,'paths':{
-                    name:{'delivery':[row]} for name in ('direct','ssh','tmux','ssh-tmux')}}))
+                    name:{'delivery':[row],'last_column':committed['paths'][name]['last_column']}
+                    for name in ('direct','ssh','tmux','ssh-tmux')}}))
             calls=install_m4_stand_in(product)
             bin_=d/'bin';bin_.mkdir();cargo=bin_/'cargo';cargo.write_text(INTERLEAVING_CARGO);cargo.chmod(0o755)
             # recovery.sh's second run: a stand-in systemd-run that runs the command after `--` as it is.
@@ -888,8 +902,9 @@ class TestLogStreams(unittest.TestCase):
                 if script=='recovery.sh':
                     expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]*2
                 elif script=='tui-pty.sh':
-                    # The matrix cargo appends one TEST-015-02 row per path. The stderr split is unchanged.
-                    expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]+[('TEST-015-02','PASS')]*4
+                    # The matrix cargo appends one TEST-015-01 (last column) and one TEST-015-02 row per path. The stderr
+                    # split is unchanged.
+                    expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]+[('TEST-015-01','PASS')]*4+[('TEST-015-02','PASS')]*4
                 else:
                     expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]
                 self.assertEqual(results,expect)
@@ -907,9 +922,11 @@ class TestLogStreams(unittest.TestCase):
                 self.assertEqual(r.returncode,101 if fails else 0,r.stdout+r.stderr)
                 self.assertIsNotNone(kept,'no tui-matrix-variants.jsonl in the evidence')
                 records=[json.loads(line) for line in kept.splitlines()]
-                self.assertEqual([(x['path'],x['tmux_mouse']) for x in records],
+                self.assertEqual([(x['path'],x['tmux_mouse']) for x in records if 'tmux_mouse' in x],
                                  [('direct',False),('ssh',False),('tmux',False),('tmux',True),
                                   ('ssh-tmux',False),('ssh-tmux',True)])
+                self.assertEqual([(x['path'],x['width_columns']) for x in records if 'width_columns' in x],
+                                 [(p,c) for p in ('direct','ssh','tmux','ssh-tmux') for c in (80,120,180)])
     def test_qa018_a_build_error_fails_the_check_and_stays_visible(self):
         for script in self.SCRIPTS:
             with self.subTest(script=script):

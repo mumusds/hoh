@@ -106,7 +106,7 @@ impl Kind {
         matches!(self, Kind::Ssh | Kind::SshTmux { .. })
     }
 
-    fn tmux(self) -> bool {
+    pub(super) fn tmux(self) -> bool {
         matches!(self, Kind::Tmux { .. } | Kind::SshTmux { .. })
     }
 
@@ -282,6 +282,21 @@ pub(crate) fn record_variant(kind: Kind) -> R {
     Ok(())
 }
 
+/// One finished width of the last-column cases (`keyboard/width.rs`), appended to the same file for the gate.
+#[allow(dead_code)]
+// only the matrix records widths
+pub(super) fn record_width(record: &Value) -> R {
+    eprintln!("S4B2B_WIDTH {record}");
+    if let Some(path) = std::env::var_os("HOH_TUI_MATRIX_RECORD") {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)?;
+        file.write_all(format!("{record}\n").as_bytes())?;
+    }
+    Ok(())
+}
+
 /// The not-applicable entries for clauses `na`, each with its reason and the measured delivery row.
 fn na_entries(kind: Kind, na: &[&str]) -> R<Value> {
     let mut out = Vec::new();
@@ -352,6 +367,29 @@ pub(crate) struct Supervision {
     sshd_start: Option<String>,
     tmux_socket: Option<PathBuf>,
     tmux_server: Option<(u32, String)>,
+}
+
+impl Supervision {
+    /// What this path's own tmux server prints for `args`; `None` when the path has no tmux.
+    #[allow(dead_code)]
+    // only the matrix asks
+    pub(super) fn tmux(&self, args: &[&str]) -> R<Option<String>> {
+        let Some(sock) = &self.tmux_socket else {
+            return Ok(None);
+        };
+        let out = Command::new(tmux_bin()?)
+            .arg("-S")
+            .arg(sock)
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C.UTF-8")
+            .output()?;
+        if !out.status.success() {
+            return Err(format!("tmux {args:?}: {}", String::from_utf8_lossy(&out.stderr)).into());
+        }
+        Ok(Some(String::from_utf8(out.stdout)?))
+    }
 }
 
 struct OwnedTemp {

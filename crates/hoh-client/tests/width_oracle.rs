@@ -1688,6 +1688,67 @@ mod tests {
         assert_eq!(opt_b.last_column_eligible_count(), oracle_count);
     }
 
+    /// The clusters the last-column cases of `tui_matrix` draw on the four paths (M4-T07 S4b-2 2b-1): this crate's test
+    /// has the independent classifier, hoh-app does not, so its choice from the committed tables is committed with the
+    /// tables' digests. A hand edit fails here; a table that changed fails here and in `tui_matrix`. Taken in order
+    /// (sequences, then the first code point of each range) and only if one grapheme between two ASCII characters.
+    #[test]
+    fn t07s4b2b_the_matrix_clusters_are_the_classifiers_choice() {
+        let root = repo_root().join("tests/fixtures");
+        let platform = "ubuntu-26.04-x86_64";
+        let (mut tables, mut digests) = (Vec::new(), serde_json::Map::new());
+        for path in ["direct", "ssh", "tmux", "ssh-tmux"] {
+            let name = format!("{path}.json");
+            let at = root.join("terminal-width").join(platform).join(&name);
+            let bytes = std::fs::read(at).unwrap();
+            let digest: String = Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            digests.insert(name, digest.into());
+            tables.push(RawCommittedTable::from_json_bytes(&bytes));
+        }
+        let singles = tables[0].ranges.iter().map(|(first, _, _)| vec![*first]);
+        let items: Vec<(String, IndependentVerdict)> = tables[0]
+            .sequences
+            .keys()
+            .cloned()
+            .chain(singles)
+            .filter_map(|item| {
+                let verdict = hoh_width_oracle::verdict(&item, &tables);
+                let text: String = item
+                    .iter()
+                    .map(|c| char::from_u32(*c))
+                    .collect::<Option<_>>()?;
+                let framed = format!("x{text}0");
+                let whole = framed.graphemes(true).eq(["x", text.as_str(), "0"]);
+                whole.then_some((text, verdict))
+            })
+            .collect();
+        let of = |want: IndependentVerdict| items.iter().filter(move |(_, v)| *v == want);
+        let cluster = |found: Option<&(String, IndependentVerdict)>, span: u16| serde_json::json!({"text": found.unwrap().0, "span": span});
+        let eligible = IndependentVerdict::Decision2Eligible(2);
+        let want = serde_json::json!({
+            "chosen_by": "crates/hoh-client/tests/width_oracle.rs, t07s4b2b_the_matrix_clusters_are_the_classifiers_choice",
+            "platform": platform,
+            "tables_sha256": digests,
+            "clusters": {
+                "eligible": cluster(of(eligible).next(), 2),
+                "eligible_end": cluster(of(eligible).next_back(), 2),
+                "safe2": cluster(of(IndependentVerdict::Rule3Safe(2)).next(), 2),
+                "safe4": cluster(of(IndependentVerdict::Rule3Safe(4)).next(), 4),
+            },
+        });
+        let file = root.join(format!("tui-matrix/{platform}.clusters.json"));
+        let committed: Value =
+            serde_json::from_slice(&std::fs::read(file).unwrap_or_default()).unwrap_or_default();
+        assert!(
+            committed == want,
+            "the committed clusters are not the classifier's choice; it chooses:\n{}",
+            serde_json::to_string_pretty(&want).unwrap()
+        );
+    }
+
     /// `build_intersection_adopting` is the public test seam. W9 locks production edges
     /// so a non-test body outside `hoh-width` cannot call it. Named clusters still match
     /// the oracle when the last-column exception is adopted. Expected cells come from the oracle.

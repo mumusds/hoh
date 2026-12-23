@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail unless every AC-015-02 path test passed and every variant finished against the platform manifest.
+"""Fail unless every AC-015-02 and last-column path test passed and every variant finished against the platform manifest.
 
 The four path ids are the manifest's. The libtest name for `ssh-tmux` is
 `test_015_02_ssh_tmux`. Each path test appends one record per finished variant
@@ -8,8 +8,11 @@ on, the cases that reached their end, and the clauses that were not applicable
 there with the reason and the delivery row. This gate requires a record for
 every variant (tmux and SSH in tmux twice: tmux mouse off and on), every case
 that variant requires, and not-applicable clauses that equal the manifest's for
-that path; it prints those clauses. A missing path, test, variant or case is a
-non-zero exit. This is a diagnostic for the tui-pty check, not an acceptance seal.
+that path; it prints those clauses. The last-column tests (`test_015_01_<path>`,
+CR-048 decision 2 proof 2 and CR048-001) append one record per terminal width to
+the same file: the manifest names the widths and cases of every path, this gate
+lists them again, and both must agree with what was recorded. A missing path,
+test, variant, width or case is a non-zero exit. This is a diagnostic for the tui-pty check, not an acceptance seal.
 """
 
 from __future__ import annotations
@@ -26,6 +29,34 @@ REQUIRED = (
     ("ssh", "test_015_02_ssh"),
     ("tmux", "test_015_02_tmux"),
     ("ssh-tmux", "test_015_02_ssh_tmux"),
+)
+
+# The last column and the exact fit, on the same four paths (crates/hoh-app/tests/keyboard/width.rs).
+WIDTH_REQUIRED = (
+    ("direct", "test_015_01_direct"),
+    ("ssh", "test_015_01_ssh"),
+    ("tmux", "test_015_01_tmux"),
+    ("ssh-tmux", "test_015_01_ssh_tmux"),
+)
+WIDTH_COLUMNS = (80, 120, 180)
+WIDTH_CASES = (
+    "last-column",
+    "last-column-end",
+    "exact-fit-eligible-2",
+    "exact-fit-safe-2",
+    "exact-fit-safe-4",
+    "one-over-safe-2",
+    "one-over-safe-4",
+    "last-column-ruler",
+    "last-column-end-ruler",
+    "exact-fit-eligible-2-ruler",
+    "exact-fit-safe-2-ruler",
+    "exact-fit-safe-4-ruler",
+    "one-over-safe-2-ruler",
+    "one-over-safe-4-ruler",
+    "cursor-eligible-2",
+    "cursor-safe-2",
+    "cursor-safe-4",
 )
 
 # (path, tmux mouse on) for every variant the matrix must finish.
@@ -120,6 +151,32 @@ def missing(log: str, manifest: dict, records: list[dict] | None = None) -> list
     return problems
 
 
+def missing_widths(log: str, manifest: dict, records: list[dict] | None = None) -> list[str]:
+    """Paths, widths or last-column cases that were not shown to run."""
+    problems: list[str] = []
+    paths = manifest.get("paths")
+    if not isinstance(paths, dict):
+        return ["platform manifest has no paths object"]
+    want = {"columns": list(WIDTH_COLUMNS), "cases": list(WIDTH_CASES)}
+    for path_id, test_name in WIDTH_REQUIRED:
+        entry = paths.get(path_id) if isinstance(paths.get(path_id), dict) else {}
+        if entry.get("last_column") != want:
+            problems.append(f"path {path_id}: manifest last_column {entry.get('last_column')!r}, required {want!r}")
+        if re.search(rf"^test {re.escape(test_name)} \.\.\. ok\b", log, re.MULTILINE) is None:
+            problems.append(f"{test_name} did not pass")
+        for columns in WIDTH_COLUMNS:
+            label = f"{path_id} at {columns} columns"
+            found = [r for r in records or [] if r.get("path") == path_id and r.get("width_columns") == columns]
+            if not found:
+                problems.append(f"{label}: no last-column record")
+                continue
+            cases = found[-1].get("cases")
+            absent = [c for c in WIDTH_CASES if not isinstance(cases, list) or c not in cases]
+            if absent:
+                problems.append(f"{label}: cases not finished {absent}")
+    return problems
+
+
 def not_applicable_lines(records: list[dict]) -> list[str]:
     lines = []
     for record in records:
@@ -150,13 +207,14 @@ def main(argv: list[str] | None = None) -> int:
     records = read_records(args.record)
     for line in not_applicable_lines(records):
         print(f"tui_matrix: {line}", file=sys.stderr)
-    problems = missing(log, manifest, records)
+    problems = missing(log, manifest, records) + missing_widths(log, manifest, records)
     if problems:
         for problem in problems:
             print(f"tui_matrix: {problem}", file=sys.stderr)
         return 1
     print(
-        f"tui_matrix: {len(REQUIRED)} path tests passed, {len(VARIANTS)} variants finished",
+        f"tui_matrix: {len(REQUIRED) + len(WIDTH_REQUIRED)} path tests passed, {len(VARIANTS)} variants finished, "
+        f"the last column at {len(WIDTH_COLUMNS)} widths on {len(WIDTH_REQUIRED)} paths",
         file=sys.stderr,
     )
     return 0

@@ -13,6 +13,10 @@ pub(crate) mod sgr;
 pub(crate) mod stream;
 pub(crate) mod tmux;
 pub(crate) mod transport;
+// M4-T07 S4b-2 2b-1: run by tui_matrix alone, whose feature this is (tui_pty compiles the tree without it).
+#[cfg(feature = "tui-acceptance")]
+#[allow(dead_code)]
+pub(crate) mod width;
 
 use super::pty::{self, Hoh, Pty, R};
 use super::world::{self, Team, World};
