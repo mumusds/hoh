@@ -91,7 +91,12 @@ phase runner 从前者取阶段记录的 reason，即 TEST-064-01 `m4_measure::p
 
 `fixture/` 与 `sqlite-helper/` 是 `fixture_verify` 的身份集（`IDENTITY_DIRS`）：其中每个受跟踪的字节都要与预制的百万事件 fixture 的清单一致，改一处就让每次正式运行以 `FIXTURE_PROVENANCE` 失败。`tests/bundle/test_m4measure_identity.py` 固定这份清单，所以这种改动先在 bundle 里失败。要改它就得重新预制 fixture，由 lead 决定。`on_disk` 因此保持原样，只接受项目盘；轮次对自己的挂载点另作证明，不经过它。
 
-**每次运行前由 lead 重置专用镜像。** 首次用 `bash scripts/dev/test-infra.sh --m4-only --m4-clone` 准备并登记。留存上一轮所需的证据后，每次运行前执行 `bash scripts/dev/test-infra.sh --m4-clone-reset`。此操作会清空已登记的 2048 MiB 镜像。没有有效的 `m4.enospc_clone` 登记、挂载不符或卸载失败时退出 69，不更改设施或登记。遇到 EBUSY 先等使用者退出。卸载成功才依次格式化登记的镜像、重新挂载、交给当前用户、更新登记。重置不准备或修改 64 MiB 设施。挂载成功后若在交接属主或写登记时失败，保留现场，重跑同一命令。准备命令会复用已核对的挂载。
+**每次运行前由 lead 重置专用镜像。** 首次用 `bash scripts/dev/test-infra.sh --m4-only --m4-clone` 准备并登记。留存上一轮所需的证据后，每次运行前执行 `bash scripts/dev/test-infra.sh --m4-clone-reset`。此操作会清空已登记的 2048 MiB 镜像。重置只使用 `m4.enospc_clone` 登记的路径，同时对照环境和登记中的 64 MiB 设施，保留该设施不变。登记无效、镜像缺失或大小不符、已有挂载与登记不符或卸载失败都退出 69，不更改设施或登记。
+
+- 仍挂载时，核对通过后先卸载。遇到 EBUSY，等使用者退出后再重试。
+- 格式化或重新挂载失败，或虚拟机重启后挂载丢失，保留镜像和登记，重跑同一条 `--m4-clone-reset` 命令。预检通过且已无挂载时跳过卸载，从格式化继续。
+- 每次格式化前都再次核对挂载点和镜像。只有 `mountpoint` 返回 32 且 `losetup -j` 成功并返回空结果时才继续。仍有挂载、loop 占用或查询失败都退出 69，不格式化也不更新登记。若刚卸载的 loop 尚未释放，等释放后重跑。
+- 格式化后依次重新挂载、交给当前用户、更新登记。若在交接属主或写登记时失败，重跑重置命令会重新核验、卸载并格式化。准备命令 `--m4-clone` 则复用已核对的挂载。
 
 `backfill.release_phase` 在发布摘要前只调用一次 `enospc_round.run`。输入与结果都须恰好按 `backfill-normal`、`backfill-kill` 的顺序各出现一次，二者均 PASS 且各自 `resources_ended=true`。发布记录、取消后的重写、未执行、拒绝和超时路径均不触发轮次。阶段从启动时计时，派发和读入也占用预算。轮次的绝对截止时间比阶段早 20 s，轮次内预留 40 s 收尾，至少需要 60 s 工作时间。预算不足记 `NOT_EXECUTED/ROUND_BUDGET`。进入轮次时已无剩余时间就只更新阶段摘要，不尝试写轮次记录。挂载验证、复制、helper、HTTP、停机、读回与记录都受截止时间约束。达到时限后每秒重发一次告警，让客户端停机超时后 host 仍有机会停止。退出时解除两次定时器，防止告警打断第一次解除。超过时限才完成的停机也失败。轮次开始前保存原信号掩码。正常停止和异常收尾期间都阻塞 INT、TERM、HUP。设置屏蔽时收到中断，先记下中断并重新屏蔽，继续收尾。写记录后恢复原掩码，先到的中断优先传播。
 

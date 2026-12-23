@@ -63,6 +63,7 @@ ENOSPC_MIB=64
 ENOSPC_CLONE_MIB=2048
 M4_CLONE=0
 RESET=0
+RESET_MOUNTED=0
 ENOSPC_CLONE_IMAGE="${HOH_ENOSPC_CLONE_IMAGE:-$(dirname -- "$ENOSPC_IMAGE")/.hoh-enospc-clone.img}"
 ENOSPC_CLONE_MOUNT="${HOH_ENOSPC_CLONE_MOUNT:-$(dirname -- "$ENOSPC_MOUNT")/.hoh-enospc-clone}"
 for arg in "$@"; do
@@ -130,7 +131,7 @@ m4_clone_preflight() {
     echo 'test-infra: invalid clone path or symbolic link' >&2
     exit 69
   fi
-  if [[ -e "$ENOSPC_CLONE_IMAGE" ]]; then
+  if (( RESET )) || [[ -e "$ENOSPC_CLONE_IMAGE" ]]; then
     if [[ ! -f "$ENOSPC_CLONE_IMAGE" || "$(stat -c %s -- "$ENOSPC_CLONE_IMAGE")" != "$want" ]]; then
       echo "test-infra: $ENOSPC_CLONE_IMAGE is not a file of $want bytes" >&2
       exit 69
@@ -144,8 +145,9 @@ m4_clone_preflight() {
       echo "test-infra: $ENOSPC_CLONE_MOUNT is $src ($fstype $options), not $ENOSPC_CLONE_IMAGE as ext4 nosuid,nodev" >&2
       exit 69
     fi
-  elif (( RESET )); then
-    echo 'test-infra: the recorded clone is not mounted' >&2
+    RESET_MOUNTED=1
+  elif (( RESET && $? != 32 )); then
+    echo 'test-infra: cannot verify the recorded clone mount point' >&2
     exit 69
   fi
   parent="$(dirname -- "$ENOSPC_CLONE_IMAGE")"
@@ -157,11 +159,23 @@ m4_clone_preflight() {
     exit 69
   fi
 }
+# A successful umount can leave a stacked mount or another loop mapping. Only mountpoint's 32 proves absence.
+m4_clone_require_idle() {
+  local status=0 loops
+  mountpoint -q "$ENOSPC_CLONE_MOUNT" || status=$?
+  if (( status != 32 )) || ! loops="$(losetup -j "$ENOSPC_CLONE_IMAGE")" || [[ -n "$loops" ]]; then
+    echo 'test-infra: recorded clone mount point or loop device is still in use or cannot be verified' >&2
+    exit 69
+  fi
+}
 m4_clone_facility() {
   if (( RESET )) || ! mountpoint -q "$ENOSPC_CLONE_MOUNT"; then
     if (( RESET )) || [[ ! -f "$ENOSPC_CLONE_IMAGE" ]]; then
       if (( RESET )); then
-        sudo -n umount "$ENOSPC_CLONE_MOUNT" || exit 69
+        if (( RESET_MOUNTED )); then
+          sudo -n umount "$ENOSPC_CLONE_MOUNT" || exit 69
+        fi
+        m4_clone_require_idle
       else
         truncate -s "${ENOSPC_CLONE_MIB}M" "$ENOSPC_CLONE_IMAGE"
       fi
@@ -241,7 +255,7 @@ PY
   ENOSPC_CLONE_MOUNT="${clone[1]}"
 fi
 if (( RESET && DRY )); then
-  echo 'DRY RUN: would umount, format, mount, chown and record only the registered clone'
+  echo 'DRY RUN: would umount if mounted, check for mounts and loops, format, mount, chown and record only the registered clone'
   exit 0
 fi
 if [[ "$DRY" == 1 ]]; then
