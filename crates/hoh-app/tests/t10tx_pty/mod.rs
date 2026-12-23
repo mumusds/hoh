@@ -568,7 +568,7 @@ fn t10tx_focus_active_attempt_known_when_its_creation_is_outside_the_window_pty(
             host: &host,
             project_id: world.query("SELECT project_id FROM projects")?,
         };
-        case.append(
+        let padded = case.append(
             &run,
             "focus-padding",
             1101,
@@ -583,8 +583,14 @@ fn t10tx_focus_active_attempt_known_when_its_creation_is_outside_the_window_pty(
         let (rows, cols) = (40, 180);
         let mut pty = Pty::new(rows, cols)?;
         let mut child = world.hoh_pty(&pty, &["attach", &run])?;
+        // The view follows the Run past the padding. Its last line itself may never be drawn: a commander turn of the
+        // host's own can put a whole screen of events behind it before this TUI attaches (FLAKE-114).
         pty::screen_until(&pty, rows, cols, WAIT, |s| {
-            s.contains("tx-focus-padding-1100")
+            s.split("已跟到 ")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|seq| seq.parse::<i64>().ok())
+                .is_some_and(|seq| seq >= padded)
         })?;
         t010_palette(&mut pty, rows, cols, "团队")?;
         pty::screen_until(&pty, rows, cols, WAIT, |s| {
