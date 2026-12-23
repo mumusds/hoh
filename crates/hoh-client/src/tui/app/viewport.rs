@@ -23,10 +23,10 @@ pub(super) enum Caption {
 }
 
 impl Descriptor {
-    /// A Timeline or Focus row's text: both lists mark the selected row with `> #`.
+    /// A Timeline or Focus row's text: in both lists an event's number stands in its first row's first columns.
     fn content(self, line: &str) -> Content<'_> {
         Content {
-            marker_column: true,
+            gutter: GUTTER,
             ..Content::plain(line)
         }
     }
@@ -125,21 +125,24 @@ pub(super) struct Breaks {
     starts: Vec<usize>,
 }
 
+/// The blank cells before the text of a continuation row in a list of events (DC-PK5A-ROWS): an event's `#<n>` starts in
+/// one of these columns, so no public text is drawn where an event's number stands, whatever it is (PK5A-R-200).
+const GUTTER: usize = 4;
+
 #[derive(Clone, Copy)]
 struct Content<'a> {
     head: &'a str,
     text: &'a str,
-    /// The first two columns say whether a row starts an event: `> #<n>` or `  #<n>`. No continuation row reads so:
-    /// one whose text starts with '>' leaves the first cell free (T08ANC-R-303), and none starts with a blank of the
-    /// text (PK5A-R-100). Walked from the start of the text only.
-    marker_column: bool,
+    /// Blank cells before the text of each row after the first, fewer when that leaves less than two cells for the text.
+    /// Walked from the start of the text only.
+    gutter: usize,
 }
 impl<'a> Content<'a> {
     fn plain(text: &'a str) -> Self {
         Content {
             head: "",
             text,
-            marker_column: false,
+            gutter: 0,
         }
     }
 
@@ -161,7 +164,9 @@ impl<'a> Content<'a> {
                     .grapheme_indices(true)
                     .map(|(i, g)| (i + right + split, g)),
             );
+        let gutter = self.gutter.min(width.saturating_sub(2));
         let mut line = 0;
+        let mut start = 0;
         let mut used = 0;
         let mut space = true;
         let mut any = false;
@@ -171,7 +176,7 @@ impl<'a> Content<'a> {
             // Break before a word that would not fit, including one wider
             // than the entire line. Look ahead at most the remaining cells.
             let mut next = used + if n <= width { n } else { 0 };
-            if !gap && space && used > 0 {
+            if !gap && space && used > start {
                 for (_, after) in glyphs.clone() {
                     if next > width || after.chars().all(char::is_whitespace) {
                         break;
@@ -183,9 +188,10 @@ impl<'a> Content<'a> {
                 }
             }
             space = gap;
-            if used > 0 && next > width {
+            if used > start && next > width {
                 line += 1;
-                used = 0;
+                start = gutter;
+                used = start;
                 any = false;
                 if line >= limit {
                     return line;
@@ -195,14 +201,11 @@ impl<'a> Content<'a> {
                     continue;
                 }
             }
-            // The rest of a run of blanks that crossed the boundary goes with its first one.
-            if self.marker_column && line > 0 && used == 0 && gap {
-                continue;
-            }
             if n <= width {
-                if self.marker_column && line > 0 && used == 0 && n < width && g.starts_with('>') {
-                    emit(line, at, " ");
-                    used = 1;
+                if !any {
+                    for _ in 0..start {
+                        emit(line, at, " ");
+                    }
                 }
                 emit(line, at, g);
                 any = true;
@@ -439,7 +442,7 @@ impl App {
             Content {
                 head: &row.text,
                 text: &summary.text,
-                marker_column: false,
+                gutter: 0,
             }
         } else {
             let marked = row.block.as_ref().is_some_and(|id| {
@@ -448,7 +451,7 @@ impl App {
             Content {
                 head: if marked { "> " } else { "" },
                 text: &row.text,
-                marker_column: false,
+                gutter: 0,
             }
         }
     }
@@ -643,7 +646,7 @@ impl Index {
                     Content {
                         head: "  ",
                         text: line,
-                        marker_column: false,
+                        gutter: 0,
                     }
                     .walk(width, 0, usize::MAX, |_, _, _| {}),
                 );

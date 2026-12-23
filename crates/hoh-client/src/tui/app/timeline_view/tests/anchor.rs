@@ -948,15 +948,25 @@ fn t08anc_r203_an_older_page_with_a_tall_newest_event_is_marked() {
     assert_inside_marker(&app, &rows, "id-8", "T08ANC-R-203: the older page");
 }
 
-/// The marker never widens its row: a continuation row that filled the width is cut for it.
+/// The marker never widens its row. `> … ` takes the gutter of a continuation row that fills the width, so the row keeps
+/// all of its text (DC-PK5A-ROWS W3); the ASCII mark is two cells wider than the gutter, and the text is cut for it.
 #[test]
 fn t08anc_r203_the_marker_row_of_a_full_row_is_cut_not_widened() {
-    let (_dir, app) = load_page(page(1, 8, &[8]));
-    let rows = drawn(&app, 40, 8, "40x8");
-    let (at, _) = block_rows(&app, &rows).remove(0);
-    let line = app.frame_body.borrow().lines[at - 1].to_string();
-    assert_eq!(UnicodeWidthStr::width(line.as_str()), 40, "{line:?}");
-    assert!(line.starts_with("> ") && line.ends_with('…'), "{line:?}");
+    let (_dir, mut app) = load_page(page(1, 8, &[8]));
+    for (icons, mark, end) in [
+        (IconSet::Auto, "> … ", "e"),
+        (IconSet::Ascii, "> ... ", "..."),
+    ] {
+        app.look.icons = icons;
+        let rows = drawn(&app, 40, 8, "40x8");
+        let (at, _) = block_rows(&app, &rows).remove(0);
+        let line = app.frame_body.borrow().lines[at - 1].to_string();
+        assert_eq!(UnicodeWidthStr::width(line.as_str()), 40, "{line:?}");
+        assert!(line.starts_with(mark) && line.ends_with(end), "{line:?}");
+        let text = line.trim_start_matches(mark).trim_end_matches("...");
+        assert!("abcde".repeat(9).contains(text), "{line:?}");
+        assert!(text.len() >= 31, "{line:?}");
+    }
 }
 
 /// A list window shorter than the rows above the list: PageUp to the top would show no event at
