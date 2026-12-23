@@ -46,8 +46,8 @@ PACED_AT = 6 * S
 STARTS = [PACED_AT + k * 30 * MS + late for k, late in enumerate(LATE)]
 FAST, SLOW = 2 * MS, 150 * MS
 # The load's events around them: one before the edit's first frame (5.90 s), two in the edit, one at the last start, one
-# after the last answer (6.250 s).
-LOAD = [PACED_AT - 110 * MS, PACED_AT + 5 * MS, PACED_AT + 20 * MS, STARTS[-1], STARTS[-1] + 5 * MS]
+# after the last answer (6.250 s) and one more, whose own forwarding is then proved to be after it (E7).
+LOAD = [PACED_AT - 110 * MS, PACED_AT + 5 * MS, PACED_AT + 20 * MS, STARTS[-1], STARTS[-1] + 5 * MS, STARTS[-1] + 8 * MS]
 
 
 def block_run():
@@ -368,7 +368,7 @@ class T10S2CClasses(unittest.TestCase):
         self.assertEqual([s['latency_ns'] for s in paced], [FAST, FAST, FAST, SLOW, FAST, FAST])
         self.assertEqual(tui_path.pace_facts(m), {'invalid': [], 'sizes': [
             {'size': '80x24', 'inputs': 6, 'late_ns': LATE, 'span_ns': 248 * MS, 'events': 3,
-             'before_mono_ns': LOAD[0], 'after_mono_ns': LOAD[-1], 'max_gap_ns': 228 * MS}]})
+             'before_mono_ns': LOAD[0], 'after_mono_ns': LOAD[-2], 'max_gap_ns': 228 * MS}]})
 
     def test_s2c_a_paced_input_before_its_slot_makes_the_run_invalid(self):
         n = [line['key'] for line in self.driver if line['kind'] == 'input'].index('paced_erase')
@@ -385,8 +385,8 @@ INPUTS = 40
 
 
 def every_25_ms(size):
-    """The forwarding times of a size's load: 120 events, 25 ms apart, from 10 ms before its first paced input."""
-    return [FIRST_AT[size] - 10 * MS + k * 25 * MS for k in range(120)]
+    """The forwarding times of a size's load: 120 events, 25 ms apart, two of them before its first paced input."""
+    return [FIRST_AT[size] - 35 * MS + k * 25 * MS for k in range(120)]
 
 
 def stalled(size):
@@ -395,15 +395,16 @@ def stalled(size):
     return at[:10] + [at[33]] * 23 + at[33:]
 
 
-def paced_run(loads, last='seen'):
+def paced_run(loads, last='seen', logged=lambda at: at):
     """Both logs of a run with 40 paced inputs at each size of `loads`, each answered in 2 ms, and that size's events at
-    these times. `last`: how the last input of the first size ended."""
+    these times. `last`: how the last input of the first size ended. `logged(at)`: when the proxy logged the bytes it had
+    written at `at`, and the event they completed (proxy.rs: the write, then the `body` line, then the `event` line)."""
     p, d = ProxyLog(), BlockLog()
     d.attach()
     e = p.conn(1400 * MS)
     stream = p.response(p.request(e, '/v1/events?after=5'), 1410 * MS, media='sse', end=False)
     for k, at in enumerate(sorted(t for load in loads.values() for t in load)):
-        p.event(stream, str(6 + k), at)
+        p.event(stream, str(6 + k), logged(at))
     for size in loads:
         first = FIRST_AT[size]
         if size != SIZES[0]:
@@ -441,7 +442,9 @@ class T10S2CPace(unittest.TestCase):
         facts, got = self.judged({size: every_25_ms(size) for size in SIZES})
         self.assertEqual([(s['size'], s['before_mono_ns'], s['after_mono_ns'], s['max_gap_ns']) for s in facts['sizes']], [
             # The last input starts 1,170 ms after the first and is seen 2 ms later: the event 1,190 ms after it is the end.
-            ('80x24', 2990 * MS, 4190 * MS, 25 * MS), ('180x40', 8990 * MS, 10_190 * MS, 25 * MS)])
+            # Its write is after the `body` line before its own (E7): the event 25 ms later is the proof, and a gap is judged
+            # from there too, one period longer than it was.
+            ('80x24', 2990 * MS, 4190 * MS, 50 * MS), ('180x40', 8990 * MS, 10_190 * MS, 50 * MS)])
         self.assertEqual(got['status'], 'PASS', got)
 
     def test_s2c_a_load_that_stalls_and_catches_up_is_a_gap(self):
@@ -450,7 +453,7 @@ class T10S2CPace(unittest.TestCase):
                 loads = {s: stalled(s) if s == size else every_25_ms(s) for s in SIZES}
                 facts, got = self.judged(loads)
                 self.assertEqual((got['status'], got.get('reason'), got.get('size'), got.get('max_gap_ns')),
-                                 ('FAIL', 'LOAD_GAP', size, 600 * MS), got)
+                                 ('FAIL', 'LOAD_GAP', size, 625 * MS), got)
                 # The count alone says nothing of it: the 24 late ones are forwarded inside the span too.
                 self.assertGreaterEqual(facts['sizes'][SIZES.index(size)]['events'], 40)
 
@@ -459,23 +462,71 @@ class T10S2CPace(unittest.TestCase):
         end = FIRST_AT['80x24'] + 1172 * MS          # the last answer
         for why, size, load in (
                 ('begins after the first input', '80x24', [t for t in whole['80x24'] if t > FIRST_AT['80x24']]),
-                ('ends before the last answer', '180x40', [t for t in whole['180x40'] if t < FIRST_AT['180x40'] + 1172 * MS])):
+                ('ends before the last answer', '180x40', [t for t in whole['180x40'] if t < FIRST_AT['180x40'] + 1172 * MS]),
+                # S2C1-R-203: after the last input's start (1,170 ms) and before its answer.
+                ('ends between the last input and its answer', '180x40',
+                 [t for t in whole['180x40'] if t < FIRST_AT['180x40'] + 1160 * MS]
+                 + [FIRST_AT['180x40'] + 1171 * MS, FIRST_AT['180x40'] + 1171 * MS + MS // 2])):
             with self.subTest(why=why):
                 facts, got = self.judged(dict(whole, **{size: load}))
                 self.assertEqual((got['status'], got.get('reason')), ('FAIL', 'LOAD_NOT_COVERING'), got)
                 self.assertEqual(got.get('size'), size)
                 self.assertIsNone(facts['sizes'][SIZES.index(size)]['max_gap_ns'])
-        # An event at the very instant of an end covers it.
-        exact = [FIRST_AT['80x24']] + [t for t in whole['80x24'] if FIRST_AT['80x24'] < t < end] + [end]
-        self.assertEqual(self.judged(dict(whole, **{'80x24': exact}))[1]['status'], 'PASS')
+        # An event at the very instant of an end covers it, when the one after it proves that instant.
+        exact = [FIRST_AT['80x24'] - 25 * MS, FIRST_AT['80x24']] + [t for t in whole['80x24'] if FIRST_AT['80x24'] < t < end] + [end]
+        self.assertEqual(self.judged(dict(whole, **{'80x24': exact + [end + MS]}))[1]['status'], 'PASS')
+        alone = {'80x24': exact, '180x40': []}
+        self.assertEqual(self.judged(alone)[1].get('size'), '80x24')
+
+    def test_s2c_an_event_written_before_the_last_answer_and_logged_after_it_does_not_cover(self):
+        # S2C1-R-200: the proxy writes first and logs after. The last event left 64 us before the last answer; its lines
+        # come 1 us after it (reviewer's recorded run: event 442).
+        answer = FIRST_AT['180x40'] + 1172 * MS
+        whole = {size: every_25_ms(size) for size in SIZES}
+        whole['180x40'] = [t for t in whole['180x40'] if t < answer - MS] + [answer - 64_385]
+        facts, got = self.judged(whole, logged=lambda at: at + 65_508)
+        self.assertEqual((got['status'], got.get('reason'), got.get('size')), ('FAIL', 'LOAD_NOT_COVERING', '180x40'), got)
+        self.assertIsNone(facts['sizes'][1]['after_mono_ns'])
+
+    def test_s2c_a_hole_that_the_log_shows_shorter_than_it_was_is_still_a_gap(self):
+        # S2C1-R-201: 250.010 ms between two writes, the first logged 80 us late and the second 20 us: 249.950 ms of lines.
+        for size in SIZES:
+            with self.subTest(size=size):
+                whole = {s: every_25_ms(s) for s in SIZES}
+                at = whole[size]
+                hole = at[20] + 250 * MS + 10_000
+                whole[size] = at[:21] + [hole] + [t for t in at if t > hole]
+                facts, got = self.judged(whole, logged=lambda t: t + (20_000 if t == hole else 80_000))
+                self.assertEqual((got['status'], got.get('reason'), got.get('size')), ('FAIL', 'LOAD_GAP', size), got)
+                self.assertGreaterEqual(facts['sizes'][SIZES.index(size)]['max_gap_ns'], 250 * MS + 10_000)
+
+    def test_s2c_a_forwarding_lies_between_two_body_lines_of_its_response(self):
+        # E7: the events of one write share its two ends; a response's first bytes are later than its request alone.
+        p = ProxyLog()
+        c = p.conn(1400 * MS)
+        r = p.request(c, '/v1/events?after=5', 1405 * MS)
+        stream = p.response(r, 1410 * MS, media='sse', end=False)
+        p.event(stream, '6', 2 * S)
+        p.event(stream, '7', 3 * S)
+        p.add('event', 3 * S + MS, of=stream, id='8', data_bytes=1, json=True, text_bytes=0)
+        d = BlockLog()
+        d.attach()
+        d.end_phase(4 * S)
+        p.end(4500 * MS, open_conns=(c,))
+        d.finish(p.t)
+        m = model(p.lines, d.lines)
+        self.assertEqual(m.invalid, ())
+        self.assertEqual([(e.seq, e.since, e.by, e.at) for e in m.events], [
+            (6, 1405 * MS, 2 * S, 2 * S), (7, 2 * S, 3 * S, 3 * S), (8, 2 * S, 3 * S, 3 * S + MS)])
 
     def test_s2c_a_paced_input_that_timed_out_ends_the_span_at_its_start(self):
         # Its answer has no instant; the load need not last through the 2 s it was waited for.
         whole = {size: every_25_ms(size) for size in SIZES}
-        # Up to 1,165 ms after the first input, before the last one's start: the next event is the other size's, seconds on.
-        whole['80x24'] = whole['80x24'][:48]
+        # Up to 1,190 ms after the first input, 20 ms after the last one's start, which the line before it does not prove: the
+        # next event is the other size's, seconds on.
+        whole['80x24'] = whole['80x24'][:50]
         self.assertEqual(self.judged(whole, last='timeout')[1]['reason'], 'LOAD_GAP')
-        whole['80x24'] = every_25_ms('80x24')[:49]    # one more, 1,190 ms after it
+        whole['80x24'] = every_25_ms('80x24')[:51]    # one more, 1,215 ms after it
         facts, got = self.judged(whole, last='timeout')
         self.assertEqual(facts['sizes'][0]['after_mono_ns'], FIRST_AT['80x24'] + 1190 * MS)
         self.assertEqual(got['status'], 'PASS', got)
