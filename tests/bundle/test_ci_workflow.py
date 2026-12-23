@@ -40,7 +40,7 @@ from helpers import ROOT
 
 WORKFLOW = ROOT / '.github/workflows/bundle-ci.yml'
 # Pinned digest of WORKFLOW (test_workflow_is_pinned_by_digest): any edit updates it in the same commit.
-WORKFLOW_SHA256 = '29920a276cb6be8149e4e5d2aa7c3fcdce375c934649209b6be045ee79028b20'
+WORKFLOW_SHA256 = '97dc052340df2705c4f84fbe055dea71ff685a4626e87506f800d21c728dace4'
 OLD_VERIFIER = ROOT / 'scripts/dev/verify_ci_jobs.py'
 RERUN_DOCS_URL = 'https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs'
 EXPECTED_SHARDS = frozenset({'product-static', 'product-app', 'product-client', 'product-core-agents'})
@@ -1444,6 +1444,15 @@ def check_timeouts_and_rerun_doc_comment(workflow: dict[str, Any], raw_text: str
     if type(bundle_timeout) is not int or not (45 <= bundle_timeout <= 90):
         raise ContractViolation(f'`bundle` job timeout-minutes must be 45..90 (FLAKE-90), got {bundle_timeout!r}')
 
+    # FLAKE-111: the same rule for the hoh-client test step. Passing steps took 31.8-44.9 min in the last seven runs
+    # (2026-12-23), and one was cancelled at 45 with every finished test green.
+    client_steps = [step for step in jobs['product-client'].get('steps') or []
+                    if re.match(r'^cargo\s+test\b', str(step.get('run') or ''))]
+    client_timeouts = [step.get('timeout-minutes') for step in client_steps]
+    if len(client_timeouts) != 1 or type(client_timeouts[0]) is not int or not (70 <= client_timeouts[0] <= 135):
+        raise ContractViolation(
+            f'`product-client` test step timeout-minutes must be 70..135 (FLAKE-111), got {client_timeouts!r}')
+
     app_timeout = jobs['product-app'].get('timeout-minutes')
     if not isinstance(app_timeout, int) or app_timeout < 100:
         raise ContractViolation(
@@ -2021,6 +2030,23 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
             doc['jobs']['bundle']['timeout-minutes'] = timeout
             with self.subTest(timeout=timeout):
                 check_timeouts_and_rerun_doc_comment(doc, self.raw_text)
+
+    def test_mutant_flake111_client_test_step_timeout_outside_70_to_135(self):
+        def with_timeout(timeout):
+            doc = self._clone()
+            job = doc['jobs']['product-client']
+            job['timeout-minutes'] = 150
+            step = next(s for s in job['steps'] if str(s.get('run') or '').startswith('cargo test'))
+            step.pop('timeout-minutes', None)
+            if timeout is not None:
+                step['timeout-minutes'] = timeout
+            return doc
+        for timeout in (None, 45, 69, 136, '90', True, 90.0):  # 45, the old value, is refused
+            with self.subTest(timeout=timeout), self.assertRaises(ContractViolation):
+                check_timeouts_and_rerun_doc_comment(with_timeout(timeout), self.raw_text)
+        for timeout in (70, 90, 135):
+            with self.subTest(timeout=timeout):
+                check_timeouts_and_rerun_doc_comment(with_timeout(timeout), self.raw_text)
 
     def test_mutant_ci_apt_hang_installation_step_without_or_with_a_long_timeout(self):
         for timeout in (None, 0, 16, 100, True, '10'):

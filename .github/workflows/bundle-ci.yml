@@ -172,9 +172,11 @@ jobs:
     # ui_glyph_inventory (rustc MIR/HIR of every shipped target in dev and release).
     # Measured on PR #180 before `-Zno-codegen`: ~26 min cargo test (2.5-3 min build + 6.24 min non-inventory +
     # 16.91 min ui_glyph_inventory), ~28 min job; expected ~21 min step / ~23 min job after `-Zno-codegen` (-30.9%
-    # locally). Timeouts: 55 min job (2.0x pre / 2.4x post), 45 min step (1.7x pre / 2.1x post).
+    # locally). Since the hoh-width crate and its call-graph checks (M4-T07) a passing step takes 31.8-44.9 min (seven
+    # runs, 2026-12-23) and one was cancelled at 45 min (FLAKE-111; ui_glyph_inventory alone 33 min). The timeouts guard
+    # against a hung job and are no acceptance limit: 90 min step (2x the longest pass), 100 min job.
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -190,7 +192,7 @@ jobs:
       - name: fetch every package of Cargo.lock for all targets
         run: cargo fetch --locked
       - name: hoh-client tests (including ui_glyph_inventory)
-        timeout-minutes: 45
+        timeout-minutes: 90
         run: cargo test -p hoh-client --locked --no-fail-fast
   product-core-agents:
     # Parallel shard of the required `product` check (CI-SPLIT, REQ-062): hoh-core, hoh-agents, hoh-terminal-width
