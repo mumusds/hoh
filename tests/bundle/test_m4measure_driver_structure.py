@@ -39,7 +39,7 @@ ALLOWED_SECTION = {
     'tui.rs:Draft::text:join': 'the draft\'s lines joined into one string (slice::join), not a thread\'s join',
 }
 # The scenarios' programs: every module under tui/.
-SCENARIOS = ()
+SCENARIOS = ('tui/t05.rs', 'tui/t10.rs')
 # Each planted in a method of each program, with the token its hit names.
 SCENARIO_MUTANTS = {
     'a file looked for past the Env': ('if std::path::Path::new("unlisted.json").exists() { return Ok(()); }', 'exists'),
