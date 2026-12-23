@@ -44,7 +44,7 @@ def _pass_rotation():
         'host.log.4': {'sha256': 'c', 'bytes': full},
     }
     return {'seeded': seeded, 'after': after, 'attempts_same': True, 'objects_same': True,
-            'disk_full': False, 'healthz': 200}
+            'disk_full': True, 'healthz': 200}
 
 
 def _reference(**change):
@@ -853,6 +853,23 @@ class Complete(unittest.TestCase):
                 copy[key] = item
                 yield inner, copy
 
+    def test_s2d_every_fixed_mapping_refuses_extra_keys_before_values(self):
+        for judge, good in self.GOOD:
+            with self.subTest(judge=judge.__doc__.splitlines()[0]):
+                self.assertEqual(judge(dict(good, extra=None))['reason'], 'OBSERVATION_INVALID')
+        for field in ('seeded', 'after'):
+            for value in (None, {}, 'x', {'sha256': 'extra', 'bytes': 1}):
+                with self.subTest(field=field, value=value):
+                    facts = _pass_rotation()
+                    facts[field]['extra'] = value
+                    self.assertEqual(enospc.judge_log_rotation(facts)['reason'], 'OBSERVATION_INVALID')
+        facts = _low()
+        facts['pause']['extra'] = None
+        self.assertEqual(enospc.judge_low_space(facts)['reason'], 'OBSERVATION_INVALID')
+        facts = _reference()
+        facts['objects'][0]['extra'] = None
+        self.assertEqual(enospc.judge_reference(facts)['reason'], 'OBSERVATION_INVALID')
+
     def test_s2d_no_judge_passes_incomplete_facts(self):
         for judge, good in self.GOOD:
             with self.subTest(judge=judge.__doc__.splitlines()[0], field=None):
@@ -879,6 +896,23 @@ class Rotation(unittest.TestCase):
             import inspect
             self.assertEqual(inspect.signature(enospc.seed_logs).parameters['segment'].default, 8388608)
 
+    def test_s2d_rotation_only_at_the_limit_on_a_full_disk(self):
+        for case in ('early', 'empty seed', 'empty current', 'shift bytes', 'not full'):
+            with self.subTest(case=case):
+                facts = _pass_rotation()
+                if case == 'early':
+                    facts['seeded']['host.log']['bytes'] = 100
+                    facts['after']['host.log.1']['bytes'] = 101
+                elif case == 'empty seed':
+                    facts['seeded']['host.log']['bytes'] = 0
+                elif case == 'empty current':
+                    facts['after']['host.log']['bytes'] = 0
+                elif case == 'shift bytes':
+                    facts['after']['host.log.2']['bytes'] -= 1
+                else:
+                    facts['disk_full'] = False
+                self.assertEqual(enospc.judge_log_rotation(facts)['status'], 'FAIL')
+
     def test_s2d_rotation_accepts_one_shift(self):
         got = enospc.judge_log_rotation(_pass_rotation())
         self.assertEqual(got['status'], 'PASS', got)
@@ -896,7 +930,7 @@ class Rotation(unittest.TestCase):
                 facts = _pass_rotation()
                 facts['after'][name] = {'sha256': 'e', 'bytes': 10}
                 got = enospc.judge_log_rotation(facts)
-                self.assertEqual((got['status'], _codes(got)), ('FAIL', ['SEGMENT_COUNT']))
+                self.assertEqual((got['status'], _codes(got)), ('FAIL', ['OBSERVATION_INVALID']))
 
     def test_s2d_rotation_rejects_no_rotation(self):
         facts = _pass_rotation()
@@ -1428,6 +1462,29 @@ class Round(unittest.TestCase):
         self.assertGreaterEqual(len(owned_client), 1)
 
 
+    def test_s2d_event_search_quotes_the_same_ids_as_the_row_search(self):
+        world = World(self)
+        select = world.select
+        observed = []
+
+        def read(helper, path, sql, mode):
+            if 'instr(payload_json' in sql:
+                observed.append(sql)
+                return [('input.accepted',)] if "instr(payload_json, 's2d-it''s-0')" in sql else []
+            return select(helper, path, sql, mode)
+        original = enospc_round.Round.rows
+
+        def quoted_rows(round_):
+            round_.sent['send']['command_id'] = "s2d-it's-0"
+            original(round_)
+
+        import candidate_readback
+        with mock.patch.object(candidate_readback, 'select', read), mock.patch.object(
+                enospc_round.Round, 'rows', autospec=True, side_effect=quoted_rows):
+            rec = world.round()
+        self.assertIn("instr(payload_json, 's2d-it''s-0')", observed[0])
+        self.assertIn('INPUT_ACCEPTED', _codes(rec))
+
     def test_s2d_the_refused_commands_are_looked_for_in_the_stopped_store(self):
         """S2D1-R-152: a row or an event of a refused command is seen, and only after the host's proven end."""
         for leak, want in (('command', 'COMMAND_ROW'), ('input', 'INPUT_ROW'), ('input.accepted', 'INPUT_ACCEPTED'),
@@ -1617,7 +1674,7 @@ class StepTimes(unittest.TestCase):
         self.assertEqual(enospc.judge_step_times({'steps_s': steps})['status'], 'PASS')
         del steps['readback']
         got = enospc.judge_step_times({'steps_s': steps})
-        self.assertEqual((got['status'], got['reason']), ('FAIL', 'STEP_MISSING'))
+        self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBSERVATION_INVALID'))
 
     def test_s2d_step_times_are_real_numbers(self):
         """S2D1-R-151: a step that is there but is no time is not a missing one."""
