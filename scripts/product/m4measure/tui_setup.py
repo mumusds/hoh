@@ -89,11 +89,8 @@ class CloneChain(setup.Chain):
 
     # -- the resources: registered before their starts, stopped by the ledger ------------------------------------------
     def own_host(self):
-        def stop():
-            self.close()                # the event stream first: its end is no failure once the host stops
-            return self.stop_host()
-        self.host_duty = self.ledger.register('host', private.host_unit(self.project), stop=stop, ended=self.host_ended,
-                                              stop_s=setup.HOST_STOP_S)
+        self.host_duty = self.ledger.register('host', private.host_unit(self.project), stop=self.stop_host,
+                                              ended=self.host_ended, stop_s=setup.HOST_STOP_S)
 
     def host_ended(self):
         return super().host_ended() and (self.host is None or gone(self.host))
@@ -188,7 +185,10 @@ class CloneChain(setup.Chain):
         self.host_started('host')
 
     def start_events(self):
-        """The event stream from the clone's head on."""
+        """The event stream from the clone's head on. Its reader is a duty of its own: ended after Run L's cancellation, which
+        it shows, and before the host's stop, where its end is no failure."""
+        self.ledger.register('events', 'the event stream', stop=self.close,
+                             ended=lambda: self.thread is None or not self.thread.is_alive())
         self.head = self.snapshot(self.fixture_run)['watermark']
         check('head', type(self.head) is int and self.head > 0, 'the clone has no events')
         self.stream = http.client.HTTPConnection('127.0.0.1', self.info['port'], timeout=self.end.remaining(setup.SSE_S))

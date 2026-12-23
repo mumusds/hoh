@@ -129,8 +129,10 @@ class Owned:
         return kid
 
     def popen(self, argv, *, kind: str = 'process', stop_s: float = STOP_S, **popen) -> subprocess.Popen:
-        """A child process owned from before its start: on close it is terminated, killed after `stop_s`, and waited."""
+        """A child process owned from before its start: on close it is terminated, killed after `stop_s`, and waited. Its end
+        is unknown when the start was interrupted before its handle was here."""
         held: list = []
+        asked: list = []     # the start was asked for, and may have left a child whose handle never came back
 
         def stop():
             if not held or held[0].poll() is not None:
@@ -143,9 +145,14 @@ class Owned:
             return {'exit': child.returncode}
 
         def ended():
-            return True if not held else held[0].poll() is not None
+            return held[0].poll() is not None if held else None if asked else True
         duty = self.register(kind, {'argv': [str(a) for a in argv]}, stop=stop, ended=ended, stop_s=stop_s)
-        held.append(subprocess.Popen(argv, **popen))
+        asked.append(True)
+        try:
+            held.append(subprocess.Popen(argv, **popen))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            asked.clear()    # it says itself that it left no child
+            raise
         duty.identity['pid'] = held[0].pid
         duty.value, duty.started = held[0], True
         return held[0]

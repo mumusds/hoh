@@ -215,7 +215,9 @@ class Round:
         left = [str(r['identity'])[:120] for r in rows if r.get('ended') is not True]
         if not rows or left or after != 'empty':
             self.fail('RESOURCES_NOT_ENDED', f'the slice is {after}', left)
-        if any((r.get('stop') or {}).get('ok') is not True for r in rows if r['kind'] == 'run'):
+        # Every answer of its stops, and there was one.
+        if any('stop' not in r or {'stop_error', 'restop_error'} & r.keys() or not all(
+                r[k]['ok'] is True for k in ('stop', 'restop') if k in r) for r in rows if r['kind'] == 'run'):
             self.fail('CANCEL_ERRORS')
         if bound.expired():
             self.fail('CLEANUP_LATE')
@@ -401,9 +403,10 @@ def _sample(chain, tui, ledger, seen, files, d):
     files.update({ticks.name: ticks, facts.name: facts})
     seen['host'] = _process(chain.host['pid'], chain.host['start_time'])
     sampler = ledger.child(f'{ROUND}-rss')
-    sampler.popen([sys.executable, '-I', str(setup.PKG / 'rss_poll.py'), str(chain.host['pid']), str(tui['pid']), str(ticks),
-                   str(facts), str(ready), str(os.getpid())], kind='rss-sampler', stdin=subprocess.DEVNULL,
-                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with deadline.held():       # no slice proves its end, its wait does: nothing raises until the ledger has its handle
+        sampler.popen([sys.executable, '-I', str(setup.PKG / 'rss_poll.py'), str(chain.host['pid']), str(tui['pid']),
+                       str(ticks), str(facts), str(ready), str(os.getpid())], kind='rss-sampler',
+                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     tui_setup.check('rss', Deadline.after(tui_setup.READY_S).earliest(chain.end).wait(ready.exists, 0.01).ok,
                     'the RSS sampler took no tick')
     return sampler
