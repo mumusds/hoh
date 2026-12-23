@@ -11,6 +11,8 @@ marker_clause: AC-064-02 "首/中/尾唯一标记 ... 末页/搜索/往返 ... �
 anchor_clause: AC-064-02 "锚点稳定": every round trip returns to the same anchor (block id, grapheme offset and the text
     there; CR-028 §1, docs/07 §8; the screen row is a diagnostic, S2A-R-103), in both views; an edit made while events
     commit leaves the anchor where it was.
+pace_clause: AC-015-05 "并发提交事件": at each size the proxy forwarded events to the TUI from before its first paced input
+    until after the last one's answer, never more than 250 ms apart (S2C1-R-100, R-101).
 cache_clause: AC-064-02 "在途页≤2" and "初始不回放百万正文" as a counting proxy on the TUI's host socket observes them
     (lead ruling Q5 (i); the retained "描述≤1000/正文≤4MiB" are the debug half's at S4, Q5 (ii)): at most 2 page
     requests in flight from request start to body end, every body page <= 256 KiB, every descriptor page limit 1-500,
@@ -338,6 +340,39 @@ def _anchor_clause(facts):
     if not any(e['committed'] >= 1 for e in edits):
         return result('FAIL', 'ANCHOR_UNOBSERVED', what='edit while events commit')
     return result('PASS', round_trips=len(trips), edits=len(edits))
+
+
+# AC-015-05 "并发提交事件": the load of a size is some 25 ms between two events (plan 3.4); a hole ten times as long under the
+# paced inputs is no load (lead ruling E1: fixed, never raised).
+MAX_LOAD_GAP_NS = 250_000_000
+
+
+def pace_clause(facts: dict) -> dict:
+    """The load covered the paced inputs of both terminal sizes, from tui_path.pace_facts: {sizes: [{size, before_mono_ns,
+    after_mono_ns, max_gap_ns, ..}], invalid}. The proxy's event lines are the only proof. A size without paced inputs, or
+    without an event forwarded at or before its first one or at or after its last one's answer, is LOAD_NOT_COVERING; two
+    consecutive events more than 250 ms apart from the one to the other are LOAD_GAP, however many came after the hole."""
+    return _guarded(_pace_clause, facts)
+
+
+def _pace_clause(facts):
+    if facts['invalid']:
+        raise ValueError(f'pace: {facts["invalid"]}')
+    sizes = {}
+    for s in facts['sizes']:
+        ends = (s['before_mono_ns'], s['after_mono_ns'])
+        whole = None not in ends
+        if s['size'] not in judge.TERMINAL_SIZES or s['size'] in sizes or not all(e is None or _int(e) for e in ends) \
+                or (whole and (not _int(s['max_gap_ns']) or not 0 <= s['max_gap_ns'] <= ends[1] - ends[0])):
+            raise ValueError(f'pace: size {s["size"]} unknown, repeated or malformed')
+        sizes[s['size']] = s['max_gap_ns'] if whole else None
+    for size in judge.TERMINAL_SIZES:
+        if sizes.get(size) is None:
+            return result('FAIL', 'LOAD_NOT_COVERING', size=size)
+    for size in judge.TERMINAL_SIZES:
+        if sizes[size] > MAX_LOAD_GAP_NS:
+            return result('FAIL', 'LOAD_GAP', size=size, max_gap_ns=sizes[size], limit_ns=MAX_LOAD_GAP_NS)
+    return result('PASS', max_gap_ns=sizes)
 
 
 # -- P3: the cache bounds and the attach rule, as the counting proxy observes them -----------------------------------

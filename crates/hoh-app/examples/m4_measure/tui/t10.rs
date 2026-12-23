@@ -215,6 +215,7 @@ const TYPED: &str = "abc";
 const EDITOR: &str = "> 焦点 editor";
 const LIST: &str = "> 焦点 list";
 const FULL: &str = "全屏 tool ";
+const WINDOW_END: &str = "首尾";
 const PALETTE: &str = "命令面板";
 const MEMBERS: &str = "选择聚焦";
 const PROMPT: &str = "块内搜索 · ";
@@ -262,13 +263,31 @@ fn boxed(f: &Frame) -> Option<&str> {
         .find_map(|r| r.strip_prefix('│')?.strip_prefix("> "))
 }
 
-/// What the screen shows of the block's body: the row of the screen it starts on, the producer's row there, how many
-/// follow one another by the producer's rule.
+/// What the screen shows of the block's body: the row of the screen it starts on, the offset in the block of the first
+/// character there, how many rows follow one another by the producer's rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Body {
     at: usize,
-    top: u64,
+    offset: u64,
     count: u64,
+}
+
+impl Body {
+    /// The producer's row it starts on, or inside of.
+    fn first(&self) -> u64 {
+        self.offset / ROW
+    }
+
+    /// The producer's row after the last one shown.
+    fn next(&self) -> u64 {
+        self.first() + self.count
+    }
+}
+
+/// The text of a row of the body, after its margin.
+fn body_text(row: &str) -> Option<&str> {
+    row.strip_prefix("  ")
+        .or_else(|| row.trim_end().is_empty().then_some(""))
 }
 
 impl Plan {
@@ -284,39 +303,71 @@ impl Plan {
         self.header(f).is_some_and(|id| id == self.block_id)
     }
 
+    /// The body as it stands on the screen: from the row after the window line, which wraps at the terminal's width. Its
+    /// first row is one of the producer's, or the tail of one with the next below it, to the byte; anything else there
+    /// (the reading of a page) is no body.
     fn body(&self, f: &Frame) -> Option<Body> {
         if !self.open(f) {
             return None;
         }
-        let middle = self.bytes / 2 / ROW;
-        let number = |text: &str| -> Option<u64> {
-            let digits = text
-                .get(..10)
-                .filter(|d| d.bytes().all(|b| b.is_ascii_digit()));
-            match digits {
-                Some(d) => d.parse().ok(),
-                None => [0, middle].into_iter().find(|&i| self.row(i) == text),
-            }
-        };
-        let (at, top) = f
-            .rows
-            .iter()
-            .enumerate()
-            .find_map(|(at, r)| Some((at, number(r.strip_prefix("  ")?)?)))?;
-        let count = (top..self.bytes / ROW)
-            .zip(&f.rows[at..])
-            .take_while(|(i, r)| r.strip_prefix("  ") == Some(self.row(*i).as_str()))
+        let window = format!("  正文 {} 字节", self.bytes);
+        let from = f.rows.iter().position(|r| r.starts_with(&window))?;
+        let mut line = String::new();
+        let end = f.rows[from..].iter().take(4).position(|r| {
+            line.push_str(r);
+            line.ends_with(WINDOW_END)
+        })?;
+        let at = from + end + 1;
+        let first = body_text(f.rows.get(at)?)?;
+        let (i, whole) = self
+            .number(first)
+            .map(|i| Some((i, first.len())))
+            .unwrap_or_else(|| {
+                let i = self
+                    .number(body_text(f.rows.get(at + 1)?)?)?
+                    .checked_sub(1)?;
+                let row = self.row(i);
+                row.ends_with(first).then_some((i, row.len()))
+            })?;
+        let rest = (i + 1..self.bytes / ROW)
+            .zip(&f.rows[at + 1..])
+            .take_while(|(i, r)| body_text(r) == Some(self.row(*i).as_str()))
             .count() as u64;
-        (count > 0).then_some(Body { at, top, count })
+        Some(Body {
+            at,
+            offset: i * ROW + (whole - first.len()) as u64,
+            count: 1 + rest,
+        })
     }
 
+    /// Which row of the producer's `text` is, whole.
+    fn number(&self, text: &str) -> Option<u64> {
+        let digits = text
+            .get(..10)
+            .filter(|d| d.bytes().all(|b| b.is_ascii_digit()));
+        let i = match digits {
+            Some(d) => d.parse().ok()?,
+            None if text == self.row(0) => 0,
+            None => self.bytes / 2 / ROW,
+        };
+        (i < self.bytes / ROW && self.row(i) == text).then_some(i)
+    }
+
+    /// The producer's row the body starts on, when it starts on a whole one.
     fn top(&self, f: &Frame) -> Option<u64> {
-        self.body(f).map(|b| b.top)
+        self.body(f)
+            .filter(|b| b.offset.is_multiple_of(ROW))
+            .map(|b| b.first())
+    }
+
+    /// The producer's rows a whole page starts on and ends before.
+    fn page(&self, f: &Frame) -> Option<(u64, u64)> {
+        Some((self.top(f)?, self.body(f)?.next()))
     }
 
     fn ends(&self, f: &Frame) -> bool {
         self.body(f)
-            .is_some_and(|b| b.count > 1 && b.top + b.count == self.bytes / ROW)
+            .is_some_and(|b| b.count > 1 && b.next() == self.bytes / ROW)
     }
 
     /// The hit of a search as the screen shows it: the screen row of the match and the offset the status row names.
@@ -498,17 +549,23 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         Ok(start)
     }
 
-    /// After a late input: its state on the screen within [`LATE_NS`].
+    /// After an input that timed out: its state on the screen within [`LATE_NS`]. The frames drawn before it are none of its
+    /// (S2C1-R-150): a sight may be of the first one that shows it, or of a later one. A late input has them already.
     fn reached(&mut self, name: &str) -> R {
         let end = self.section.env.clock().saturating_add(LATE_NS);
         let mut held = self.last.take().ok_or("no input")?;
-        while !(held.holds)(self.frame()?) {
+        while self.seen.is_empty() {
             let Some((read, bytes)) = self.section.next(end)? else {
                 return Err(Stop::Invalid(format!("T10 never reached {name}")).into());
             };
-            self.take(read, &bytes);
+            for (frame, seq, _) in self.section.feed(read, &bytes) {
+                let holds = (held.holds)(&frame);
+                if holds || !self.seen.is_empty() {
+                    held.stable &= holds;
+                    self.seen.push((frame, seq));
+                }
+            }
         }
-        held.stable = true;
         self.last = Some(held);
         Ok(())
     }
@@ -543,12 +600,18 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         );
     }
 
-    /// The body's place on the last completed frame: its first row, by the producer's rule.
+    /// The body's place on the last completed frame, on which the last input's state holds: its first row as it stands there.
     fn anchor(&mut self, via: &str) -> R {
         let plan = self.plan;
-        let (of, (at, top)) =
-            self.sighted("T10 anchor", |f| plan.body(f).map(|b| (b.at, b.top)))?;
-        self.sight(of, via, None, at, &plan.row(top), top * ROW);
+        self.now()?;
+        let found = self.seen.last().and_then(|(f, seq)| {
+            let b = plan.body(f)?;
+            Some((*seq, b, body_text(&f.rows[b.at])?.to_owned()))
+        });
+        let Some((of, b, text)) = found else {
+            return Err(Stop::Required("T10 anchor".into()).into());
+        };
+        self.sight(of, via, None, b.at, &text, b.offset);
         Ok(())
     }
 
@@ -611,12 +674,9 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         let (of, (at, text, offset)) = self.sighted(name, |f| {
             let b = plan.body(f)?;
             let (at, i) = if last {
-                (
-                    b.at + usize::try_from(b.count - 1).ok()?,
-                    b.top + b.count - 1,
-                )
+                (b.at + usize::try_from(b.count - 1).ok()?, b.next() - 1)
             } else {
-                (b.at, b.top)
+                (b.at, b.first())
             };
             let shown = f.rows.get(at)?.strip_prefix("  ")?;
             let text = marker_on(shown, marker)?;
@@ -654,14 +714,12 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
     /// Pages away from where the body stands, then as many back.
     fn round_trip(&mut self) -> R {
         let plan = self.plan;
-        // The search's status can show before its hit: the anchor is of the hit's frame, the last one.
-        self.now()?;
         self.anchor("round_trip")?;
         let mut tops = Vec::new();
         for _ in 0..3 {
             tops.push(self.page("reach_page")?);
         }
-        for top in tops.into_iter().rev() {
+        for top in tops.drain(1..).rev() {
             self.act(
                 "reach_page",
                 b"\x1b[5~",
@@ -669,6 +727,14 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
                 move |f| plan.top(f) == Some(top),
             )?;
         }
+        // The last one need only move the body back: where it lands is the anchor's to say, not a condition here.
+        let here = plan.body(self.frame()?).ok_or("no body to page")?.offset;
+        self.act(
+            "reach_page",
+            b"\x1b[5~",
+            "page back to the start",
+            move |f| plan.body(f).is_some_and(|b| b.offset < here),
+        )?;
         self.anchor("round_trip")
     }
 
@@ -676,15 +742,14 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
     fn page(&mut self, key: &'static str) -> R<u64> {
         let plan = self.plan;
         self.check()?;
-        let b = plan.body(self.frame()?).ok_or("no body to page")?;
-        let next = b.top + b.count;
+        let (top, next) = plan.page(self.frame()?).ok_or("no body to page")?;
         self.act(
             key,
             b"\x1b[6~",
             format!("page on to row {next}"),
             move |f| plan.top(f) == Some(next),
         )?;
-        Ok(b.top)
+        Ok(top)
     }
 
     /// The command palette's `label`, run.
@@ -784,15 +849,10 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
             &burst_file(size, "json"),
             &json!({"size": size.name(), "events": self.plan.events(), "rate": RATE}),
         )?;
-        let stamp = |v: &serde_json::Value, key: &str| -> R<i64> {
-            v[key]
-                .as_i64()
-                .ok_or_else(|| format!("burst: no {key}").into())
-        };
-        let on = self
-            .section
+        // The two signals order the run, no more: that the load covered the inputs is the proxy's event lines' to say
+        // (tui_judge.pace_clause; S2C1-R-100, R-101).
+        self.section
             .wait_file(&burst_file(size, "on"), 30 * SECOND)?;
-        let from = stamp(&on, "first_mono_ns")?;
         self.loaded = true;
         let mut origin = None;
         for k in 0..self.plan.inputs {
@@ -809,19 +869,10 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         }
         self.check()?;
         self.loaded = false;
-        let (first, last) = (origin.ok_or("no paced input")?, self.section.env.clock());
-        let off = self.section.wait_file(
+        self.section.wait_file(
             &burst_file(size, "off"),
             i64::try_from(self.plan.events() / RATE)?.saturating_mul(SECOND) + 30 * SECOND,
         )?;
-        let until = stamp(&off, "last_mono_ns")?;
-        if from > first || until < last {
-            return Err(Stop::Invalid(format!(
-                "T10 the load of {} does not cover its inputs",
-                size.name()
-            ))
-            .into());
-        }
         Ok(())
     }
 
@@ -833,7 +884,6 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         match n {
             0..=2 => {
                 if n == 0 && edit {
-                    self.now()?;
                     self.anchor("edit")?;
                 }
                 self.draft = &TYPED[..=n];
@@ -849,8 +899,7 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
             }
             6 => self.act("paced_scope", b"\t", "list", |f| has(f, LIST)),
             7 => {
-                let b = plan.body(self.frame()?).ok_or("no body to page")?;
-                let next = b.top + b.count;
+                let (_, next) = plan.page(self.frame()?).ok_or("no body to page")?;
                 self.act("paced_page", b"\x1b[6~", "page on", move |f| {
                     plan.top(f) == Some(next)
                 })
@@ -862,7 +911,7 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         }
     }
 
-    /// What a sight may be of from here: the last completed frame that is already on the screen.
+    /// What a sight may be of from here: the last completed frame, on which the last input's state holds.
     fn now(&mut self) -> R {
         self.check()?;
         if let Some(last) = self.seen.pop() {
@@ -1224,7 +1273,6 @@ mod tests {
 
         /// The load: asked for by the driver's file, one event every 25 ms. Whether an event came.
         fn serve(&mut self) -> bool {
-            let now = crate::parts::mono_ns();
             if self.load.is_none()
                 && !self.served.contains(&self.size.name())
                 && let Ok(raw) = std::fs::read(self.dir.join(burst_file(self.size, "json")))
@@ -1241,7 +1289,8 @@ mod tests {
                 self.asked = Some(self.seen.keys.load(Ordering::SeqCst));
                 self.served.push(self.size.name());
                 self.load = Some((self.size, Instant::now(), 0));
-                self.write(&burst_file(self.size, "on"), &json!({"first_mono_ns": now}));
+                let size = json!({"size": self.size.name()});
+                self.write(&burst_file(self.size, "on"), &size);
             }
             let Some((size, began, n)) = self.load else {
                 return false;
@@ -1253,7 +1302,7 @@ mod tests {
             self.events += due - n;
             let events = self.way.events.unwrap_or(120);
             if n < events && due >= events {
-                self.write(&burst_file(size, "off"), &json!({"last_mono_ns": now}));
+                self.write(&burst_file(size, "off"), &json!({"size": size.name()}));
             }
             self.load = (due < events || self.way.endless).then_some((size, began, due));
             true

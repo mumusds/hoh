@@ -725,7 +725,7 @@ class Model:
     samples: tuple = ()                # ((size, (Sample, ...)), ...)
     detach: Detach | None = None
     sights: tuple = ()                 # (Sight, ...) in log order (t10-block)
-    paced: tuple = ()                  # ((size, ((slot, start), ...)), ...): the inputs on the schedule, seen or not
+    paced: tuple = ()                  # ((size, ((slot, start, answer), ...)), ...): the inputs on the schedule, seen or not
 
     def __post_init__(self, seal):
         if seal is not _SEAL:
@@ -1057,6 +1057,8 @@ class _Driver:
         self.last_out = None
         self.awaiting = None         # the input line whose outcome is pending
         self.expect = None           # the expectation checked next: the attach or the last input with an outcome
+        self.last_frame = None       # the seq of the last frame line
+        self.confirming = None       # the seq of the frame that confirmed the latest input: from it on a sight may be
         self.outcomes = {}           # input seq -> (status, frame line)
         self.pending = []            # seen, not yet confirmed
         self.confirmed = []
@@ -1135,11 +1137,12 @@ class _Driver:
         if kind is None and line['key'].startswith(('reach_', 'paced_')):
             self.bad(line, 'a reach or a paced input the closed table does not name')
         if kind == 'paced':
-            slot, start = _paced(inputs + [line])[-1]
-            if start < slot:
+            slot, _ = _paced(inputs + [line])[-1]
+            if line.mono_ns < slot:
                 self.bad(line, 'a paced input before its slot')
         inputs.append(line)
         self.awaiting = line
+        self.confirming = None
 
     def on_out(self, line):
         if line['read_ns'] > line.mono_ns or (self.last_out is not None and line['offset'] <= self.last_out['offset']):
@@ -1156,6 +1159,7 @@ class _Driver:
         if line['size'] != self.phases[-1][0]['size'] and (self.awaiting is None or self.awaiting['key'] != 'resize'):
             self.bad(line, 'a frame of another size')
         self.frames[line.seq] = (len(self.frames) + 1, self.last_out)
+        self.last_frame = line.seq
 
     def on_outcome(self, line):
         frame = self.lines[line.of]
@@ -1178,6 +1182,7 @@ class _Driver:
             self.bad(line, 'its chunk\'s read time contradicts its status')
         if status != 'premature' and (frame.mono_ns > start + bound) != (status == 'late'):
             self.bad(line, 'its visible time contradicts its status and the bound')
+        self.confirming = frame.seq
         self.settle_outcome(line, status, frame)
 
     def on_timeout(self, line):
@@ -1223,6 +1228,9 @@ class _Driver:
         if target.kind == 'attach' or target['single_line']:
             self.confirmed.extend(self.pending)
             self.pending = []
+        # A timeout has no frame of its own: its input's state stands at the first check after it, on the frame shown then.
+        if target.kind == 'input' and self.confirming is None:
+            self.confirming = self.last_frame
 
     def on_sight(self, line):
         phase, inputs = self.phases[-1] if self.phases else (None, [])
@@ -1231,6 +1239,8 @@ class _Driver:
         action, frame = inputs[-1], self.lines[line.of]
         if frame.seq < action.seq:
             self.bad(line, 'a sight of a frame before the input that led there')
+        if self.confirming is None or frame.seq < self.confirming:
+            self.bad(line, 'a sight of a frame older than the one that confirmed the input before it')
         keys = tui_rules.SIGHTS[line['via']]
         if keys is not None and action['key'] not in keys:
             self.bad(line, 'a marker come to by another key than its via says')
@@ -1310,7 +1320,13 @@ class _Driver:
                                        action=action.mono_ns, frame=self.lines[s.of].mono_ns, row=s['row'],
                                        text=s['text'], block=s['block'], offset=s['grapheme_offset'])
                                  for phase, action, s in self.sights),
-                    paced=tuple((phase['size'], _paced(inputs)) for phase, inputs in self.phases if _paced(inputs)))
+                    paced=tuple((phase['size'], tuple((slot, i.mono_ns, self.answered(i)) for slot, i in _paced(inputs)))
+                                for phase, inputs in self.phases if _paced(inputs)))
+
+    def answered(self, line):
+        """The stamp of the frame of an input's outcome; None: it timed out."""
+        frame = self.outcomes.get(line.seq, (None, None))[1]
+        return None if frame is None else frame.mono_ns
 
 
 def _is_reach(line: Line) -> bool:
@@ -1319,10 +1335,10 @@ def _is_reach(line: Line) -> bool:
 
 
 def _paced(inputs: list) -> tuple:
-    """A phase's inputs on the absolute schedule, in order: (its slot, its start), one slot per tui_rules.PACE_NS from the
+    """A phase's inputs on the absolute schedule, in order: (its slot, its line), one slot per tui_rules.PACE_NS from the
     first one's own start."""
-    starts = [i.mono_ns for i in inputs if tui_rules.T10_KEYS.get(i['key']) == 'paced']
-    return tuple((starts[0] + k * tui_rules.PACE_NS, start) for k, start in enumerate(starts))
+    mine = [i for i in inputs if tui_rules.T10_KEYS.get(i['key']) == 'paced']
+    return tuple((mine[0].mono_ns + k * tui_rules.PACE_NS, i) for k, i in enumerate(mine))
 
 
 def _at_detach(requests: tuple, dt: Detach) -> Detach:
@@ -1728,14 +1744,23 @@ def anchor_facts(m: Model) -> dict:
 
 
 def pace_facts(m: Model) -> dict:
-    """The absolute schedule as it was kept, per size: the paced inputs, how late each was sent after its slot, the span of
-    their starts, the events forwarded to the TUI in it. The schedule is no part of a latency: a sample starts at its own
-    input line."""
+    """tui_judge.pace_clause's facts, per size: the absolute schedule as it was kept (the paced inputs, how late each was sent
+    after its slot, the span of their starts) and the load under it, from the proxy's event lines alone: the events
+    forwarded to the TUI in that span; `before_mono_ns`, when the last event at or before the first start was forwarded;
+    `after_mono_ns`, the first one at or after the last answer (a timed-out input's start); `max_gap_ns`, the longest time
+    between two consecutive ones from the one to the other. Null: no such event. The schedule is no part of a latency: a
+    sample starts at its own input line."""
     why = _why(m)
-    if why:
-        return {'sizes': [], 'invalid': why}
-    return {'sizes': [
-        {'size': size, 'inputs': len(paced), 'late_ns': [start - slot for slot, start in paced],
-         'span_ns': paced[-1][1] - paced[0][1],
-         'events': len([e for e in m.events if paced[0][1] <= e.at <= paced[-1][1]])} for size, paced in m.paced],
-        'invalid': []}
+    at = sorted(e.at for e in m.events) if not why else []
+    sizes = []
+    for size, paced in m.paced if not why else ():
+        (_, first, _), (_, last, answer) = paced[0], paced[-1]
+        end = last if answer is None else answer
+        before, after = [t for t in at if t <= first][-1:], [t for t in at if t >= end][:1]
+        under = [t for t in at if before[0] <= t <= after[0]] if before and after else []
+        sizes.append({
+            'size': size, 'inputs': len(paced), 'late_ns': [start - slot for slot, start, _ in paced],
+            'span_ns': last - first, 'events': len([t for t in at if first <= t <= last]),
+            'before_mono_ns': before[0] if before else None, 'after_mono_ns': after[0] if after else None,
+            'max_gap_ns': sorted([0] + [b - a for a, b in zip(under, under[1:])])[-1] if under else None})
+    return {'sizes': sizes, 'invalid': why}
