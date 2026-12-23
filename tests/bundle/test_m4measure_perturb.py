@@ -204,17 +204,18 @@ class T10S2CPerturb(unittest.TestCase):
                           ('a size less', without(good * 3, 'paced', '180x40')),
                           ('no rate', without(good * 3, 'unpaced', '80x24', 'rate_per_s')),
                           ('no load', without(good * 3, 'load')), ('no load of a run', without(good * 3, 'load', 'session')),
-                          ('no load of a size', without(good * 3, 'load', 'unpaced', '180x40')), ('no arms', [None] * 6)):
+                          *((f'no load of {size}', without(good * 3, 'load', run, size))
+                            for run in ('unpaced', 'session') for size in ('80x24', '180x40')), ('no arms', [None] * 6)):
             with self.subTest(why), self.assertRaises(tui_perturb.Unusable):
                 tui_perturb.loaded_verdict(arms)
         # Its load is the arm's own fact, held to the clause's bound; no pair is no comparison (S2C2-R-152).
         from tui_judge import MAX_LOAD_GAP_NS
         for gap, ok in ((MAX_LOAD_GAP_NS, True), (0, True), (MAX_LOAD_GAP_NS + 1, False), (-1, False), (None, False),
                         (True, False), (1.0, False)):
-            for run in ('unpaced', 'session'):
-                with self.subTest(gap=gap, run=run):
+            for run, size in ((r, s) for r in ('unpaced', 'session') for s in ('80x24', '180x40')):
+                with self.subTest(gap=gap, run=run, size=size):
                     arms = [deepcopy(a) for a in good * 3]
-                    arms[3]['load'][run]['180x40'] = gap
+                    arms[3]['load'][run][size] = gap
                     if ok:
                         self.assertEqual(tui_perturb.loaded_verdict(arms)['status'], 'WITHIN')
                     else:

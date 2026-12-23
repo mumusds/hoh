@@ -952,13 +952,14 @@ class T10S2CRound(unittest.TestCase):
                     self.assertEqual(self.refused(ev, reason), code)
         ev = self.evidence()
         code, record = self.measured(ev, broken=True)
-        self.assertEqual((code, self.reasons(record)), (1, ('NOT_RUN', 'NOT_REACHED')))
+        early = ['NOT_REACHED: the phase ended before the round']      # no clause of it is worth a row (S2C2-R-251)
+        self.assertEqual((code, self.reasons(record), record['failures']), (1, ('NOT_RUN', 'NOT_REACHED'), early))
         # A phase that fails before it has anything leaves the round's record too (S2C2-R-112).
         ev = self.evidence()
         (ev / 'm4/builds.json').unlink()
         with self.assertRaises(self.collect.CollectError):
             self.measured(ev)
-        self.assertEqual(self.reasons(self.record(ev)), ('NOT_RUN', 'NOT_REACHED'))
+        self.assertEqual((self.reasons(self.record(ev)), self.record(ev)['failures']), (('NOT_RUN', 'NOT_REACHED'), early))
         self.assertEqual([(ev / 'm4' / n).exists() for n in ('private.json', 'units/record.json')], [False, False])
 
     def test_s2c_round_refuses_a_clone_whose_backfill_did_not_pass(self):
@@ -1824,7 +1825,8 @@ class T10S2CWindows(unittest.TestCase):
         start, end = self.idle()['start_mono_ns'], self.idle()['end_mono_ns']
         for since, by, at, want in (
                 (start, start + 1, start + 2, (1, 1)), (end - 1, end, end + 9, (1, 1)), (start - 1, start + 1, start + 2, (0, 1)),
-                (end - 1, end + 1, end + 1, (0, 1)), (start - 9, end + 9, end + 9, (0, 1)), (start - 9, start - 1, start + 5, (0, 0)),
+                (end - 1, end + 1, end + 1, (0, 1)),
+                (start - 1, start, start + 1, (0, 1)), (start - 9, end + 9, end + 9, (0, 1)), (start - 9, start - 1, start + 5, (0, 0)),
                 (end, end + 1, end + 1, (0, 0))):
             with self.subTest(since=since - start, by=by - start):
                 event = types.SimpleNamespace(since=since, by=by, at=at)
