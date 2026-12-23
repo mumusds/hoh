@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import stat
 from pathlib import Path
 
@@ -84,15 +85,7 @@ def _judge(shape):
 
 
 def unescape(field: str) -> str:
-    out, i = [], 0
-    while i < len(field):
-        if field[i] == '\\' and len(field[i + 1:i + 4]) == 3 and field[i + 1:i + 4].isdigit():
-            out.append(chr(int(field[i + 1:i + 4], 8)))
-            i += 4
-        else:
-            out.append(field[i])
-            i += 1
-    return ''.join(out)
+    return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), field)
 
 
 def load_record(infra_path, key='enospc_clone') -> tuple:
@@ -313,12 +306,8 @@ def _refusal(seen):
 
 def _sha256(path: Path, head: int | None = None) -> str:
     """The digest of a file, or of its first `head` bytes."""
-    digest = hashlib.sha256()
     with open(path, 'rb') as fh:
-        if head is not None:
-            return hashlib.sha256(fh.read(head)).hexdigest()
-        for chunk in iter(lambda: fh.read(1 << 20), b''):
-            digest.update(chunk)
+        digest = hashlib.file_digest(fh, 'sha256') if head is None else hashlib.sha256(fh.read(head))
     return digest.hexdigest()
 
 
@@ -412,16 +401,27 @@ def judge_reference(facts) -> list:
     return failures
 
 
-_ANSWER = {'status': int, 'body': dict}
+_CONTROL = {'status': int, 'late': bool, 'error': {str, None}}
+_ANSWER = {**_CONTROL, 'body': dict}
+
+
+def answered(reply):
+    return reply.get('late') is False and reply.get('error') is None
+
+
+
 _ROWS = (('command_row', 'COMMAND_ROW'), ('input_row', 'INPUT_ROW'), ('input_accepted', 'INPUT_ACCEPTED'),
          ('public_message', 'PUBLIC_MESSAGE'))
 
 
-@_judge({'send': _ANSWER, 'full': _ANSWER, 'pause': {'status': int}, 'cancel': {'status': int},
+@_judge({'send': _ANSWER, 'full': _ANSWER, 'pause': _CONTROL, 'cancel': _CONTROL,
          'controls_persisted': bool, **{key: bool for key, _code in _ROWS}})
 def judge_low_space(facts) -> list:
     """Under low space and on a full disk SendInput is the product's own 503 STORAGE_LOW_SPACE (http.rs; CR-028 section
     5) and leaves no row or event. PauseRun and CancelRun are 202 under low space and persisted."""
+    for key in ('send', 'full', 'pause', 'cancel'):
+        if not answered(facts[key]):
+            return [{'code': 'HTTP_FAILED', 'detail': key}]
     failures = []
     for key, where, code in (('send', 'under low space', 'LOW_SPACE_STATUS'),
                              ('full', 'on a full disk', 'FULL_DISK_STATUS')):

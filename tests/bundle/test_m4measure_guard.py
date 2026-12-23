@@ -191,7 +191,7 @@ ALLOWLIST = {
         "the TUI round's ledger: made before the round's first start and closed by a step of its end, which proves every row",
     'scripts/product/m4measure/backfill.py:_subcase:owned-entry:Owned':
         "the clone ledger: made before the clone's first start; release_phase starts the next clone only when every row is True",
-    'scripts/product/m4measure/enospc_round.py:execute:owned-entry:Owned':
+    'scripts/product/m4measure/enospc_round.py:run:owned-entry:Owned':
         "the ENOSPC round's ledger: made before the clone copy, the round's first step; closed in finally on every end",
     'scripts/dev/m4_lifecycle_experiment.py:case:owned-entry:Owned':
         "the experiment cell's ledger: its wrapper is owned from before its start and stopped on every early end",
