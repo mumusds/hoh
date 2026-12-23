@@ -182,12 +182,10 @@ mod tests {
         }
 
         let prod = Intersection::embedded().unwrap();
-        // `ADOPTS_LAST_COLUMN_EXCEPTION` is false, so production `embedded()` is the
-        // `<false>` intersection. The `<true>` builder is
-        // `embedded::build_intersection_adopting` and is checked by
-        // `exception_builder_matches_oracle_for_named_clusters`.
-        const { assert!(!ADOPTS_LAST_COLUMN_EXCEPTION) };
-        let opt_a = &prod;
+        // `ADOPTS_LAST_COLUMN_EXCEPTION` is true (M4-T07 S4b-2 2b-1), so production `embedded()` is the
+        // `<true>` intersection. The `<false>` builder is `embedded::build_intersection_adopting`.
+        const { assert!(ADOPTS_LAST_COLUMN_EXCEPTION) };
+        let opt_a = &embedded::build_intersection_adopting(false).unwrap();
 
         let mut failures = Vec::new();
         let mut saw_rule3_safe = 0usize;
@@ -1686,6 +1684,36 @@ mod tests {
         let oracle_count = hoh_width_oracle::last_column_eligible_count(&raw_tables);
         assert_eq!(opt_a.last_column_eligible_count(), oracle_count);
         assert_eq!(opt_b.last_column_eligible_count(), oracle_count);
+
+        // Production is the adopting build: it draws as themselves exactly the sequences the classifier finds eligible
+        // in the tables, 216 of them (the count includes the ranges), and no other sequence is drawn differently from
+        // the build that adopts nothing.
+        let prod = Intersection::embedded().unwrap();
+        assert_eq!(prod, opt_b);
+        assert_eq!(oracle_count, 216, "eligible in the committed tables");
+        let items: std::collections::BTreeSet<&Vec<u32>> =
+            raw_tables.iter().flat_map(|t| t.sequences.keys()).collect();
+        let mut adopted = 0;
+        for item in items {
+            let cluster: String = item.iter().filter_map(|&c| char::from_u32(c)).collect();
+            let want = match hoh_width_oracle::verdict(item, &raw_tables) {
+                IndependentVerdict::Decision2Eligible(n) => {
+                    adopted += 1;
+                    (None, Some(n))
+                }
+                IndependentVerdict::Rule3Safe(n) => (Some(n), Some(n)),
+                IndependentVerdict::Fallback => (None, None),
+            };
+            assert_eq!(
+                (opt_a.cells(&cluster), prod.cells(&cluster)),
+                want,
+                "{cluster:?}"
+            );
+        }
+        assert_eq!(
+            adopted, 216,
+            "sequences production draws only by the exception"
+        );
     }
 
     /// The clusters the last-column cases of `tui_matrix` draw on the four paths (M4-T07 S4b-2 2b-1): this crate's test

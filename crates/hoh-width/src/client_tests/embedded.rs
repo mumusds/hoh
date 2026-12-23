@@ -75,7 +75,8 @@ mod tests {
         let x = &owned;
         let opt_a = build_intersection::<false>().unwrap();
         let opt_b = build_intersection::<true>().unwrap();
-        assert_eq!(x, &opt_a);
+        assert_eq!(x, &opt_b);
+        assert_ne!(x, &opt_a);
         assert_eq!(x.cells("a"), Some(1));
         assert_eq!(x.cells("中"), Some(2));
         assert_eq!(opt_a.cells("✈\u{fe0f}"), None);
