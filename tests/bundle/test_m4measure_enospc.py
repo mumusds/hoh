@@ -221,7 +221,7 @@ class World:
         m4 = {'enospc_clone': self.record, **({'enospc': other} if other else {})}
         self.infra.write_text(json.dumps({'m4': m4}))
 
-    def evidence(self):
+    def evidence(self, names=('backfill-normal', 'backfill-kill')):
         """What the fixture_verify and build phases left: the round's and the phase's inputs."""
         import collect
 
@@ -230,7 +230,7 @@ class World:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(data))
             return {'path': rel, 'sha256': collect.sha256_file(path)}
-        clones = [{'name': n, 'root': str(self.dir / 'clones' / n)} for n in ('backfill-normal', 'backfill-kill')]
+        clones = [{'name': n, 'root': str(self.dir / 'clones' / n)} for n in names]
         record = put('m4/fixture/record.json', {'record': {'status': 'PASS', 'clones': clones}})
         manifest = put('m4/fixture/manifest.json', {'readback': {
             'iterations': [['run-1', 1, 'c', 'repair', 1, 2, 'i']], 'max_seq': 2}})
@@ -324,6 +324,7 @@ class World:
         self.patch(mock.patch.object(enospc, '_backing_file', side_effect=lambda device: self.backing))
         self.patch(mock.patch.object(enospc.os, 'write', side_effect=self.disk.write))
         self.patch(mock.patch.object(enospc.Held, 'available', side_effect=self.disk.available))
+        self.patch(mock.patch('os.statvfs', return_value=mock.Mock(f_bavail=1 << 32, f_frsize=4096)))
 
     def round(self, seconds=300.0, **constants):
         """One round as the phase calls it, with other time `constants`: its record. `self.field` is the phase's."""
@@ -404,6 +405,36 @@ class Facility(unittest.TestCase):
                 world.mountinfo, world.record = mountinfo, {**record, **change}
                 world.write_infra(other)
                 self.refused(world, 'FACILITY_MISSING')
+
+    def test_s2d_unreadable_other_facility_is_not_absent(self):
+        world = World(self)
+        alias = world.dir / 'alias'
+        os.link(world.image, alias)
+        other = {'mount': str(world.dir), 'image': str(alias)}
+        real = os.stat
+
+        def read(path, *args, **kw):
+            if path == str(alias):
+                raise OSError(errno.EIO, 'cannot read identity')
+            return real(path, *args, **kw)
+        for entry in (other, {'mount': str(world.dir)}, None, 0):
+            with self.subTest(entry=type(entry).__name__), mock.patch('os.stat', read):
+                world.infra.write_text(json.dumps({'m4': {'enospc_clone': world.record, 'enospc': entry}}))
+                self.refused(world, 'FACILITY_MISSING')
+
+    def test_s2d_host_space_counts_sparse_bytes_plus_ten_gib_before_create(self):
+        for delta in (-1, 0):
+            with self.subTest(delta=delta):
+                world = World(self)
+                st = world.image.stat()
+                need = st.st_size - st.st_blocks * 512 + (10 << 30)
+                with mock.patch('os.statvfs', return_value=mock.Mock(f_bavail=need + delta, f_frsize=1)):
+                    rec = world.round()
+                if delta < 0:
+                    self.assertEqual((rec['status'], world.left(), world.calls), ('FAIL', ['lost+found'], []))
+                    self.assertEqual(rec['reason'], 'FACILITY_MISSING')
+                else:
+                    self.assertEqual(rec['status'], 'PASS', rec['failures'])
 
     def test_s2d_a_mount_replaced_after_the_check_gets_no_write_and_no_delete(self):
         """S2D1-R-100: the recorded path names another directory now, with the same names in it."""
@@ -1481,6 +1512,17 @@ class Phase(unittest.TestCase):
         self.assertEqual(len(managers), 1, world.calls)
         self.assertGreater(managers[0], world.calls.index(('clone', 'backfill-kill')))
         self.assertEqual(summary['enospc_round']['status'], 'PASS', world.saved())
+
+    def test_s2d_only_two_distinct_ordered_clones_admit_the_round(self):
+        normal, kill = 'backfill-normal', 'backfill-kill'
+        for names in ((), (normal,), (normal, normal), (kill, normal), (normal, kill, kill)):
+            with self.subTest(names=names):
+                world = World(self)
+                world.evidence(names)
+                with mock.patch.object(enospc_round, 'run') as run:
+                    self.phase(world)
+                self.assertEqual(run.call_count, 0)
+                self.assertEqual(world.left(), ['lost+found'])
 
     def test_s2d_a_clone_that_failed_or_did_not_end_starts_no_round(self):
         for bad in ({'status': 'FAIL', 'reason': 'BACKFILL_READY_BOUND'}, {'resources_ended': False}):
