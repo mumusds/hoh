@@ -48,7 +48,7 @@ WORKFLOW_SHA256 = '0c32f59616fc0eb5c6b4689ee9af7f68296808fb2cd28f62c90ad2eb1231b
 OLD_VERIFIER = ROOT / 'scripts/dev/verify_ci_jobs.py'
 RERUN_DOCS_URL = 'https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs'
 EXPECTED_SHARDS = frozenset({
-    'product-static', 'product-app', 'product-app-listed', 'product-client', 'product-core-agents',
+    'product-static', 'product-app', 'product-app-listed', 'product-client', 'product-core', 'product-agents',
 })
 SELFTEST_EXACT = 'persistence::selftest::tests::a_file_system_that_fills_before_the_probes_commit_is_db_full'
 # CI-APP-SHARD: the cargo line stays a top-level `cargo test`. Selectors come from one of these two
@@ -64,6 +64,11 @@ _APP_SHARD_PREREQS = (
     ('M4 measurement facility (TEST-064-04)', 'bash scripts/dev/test-infra.sh --m4-only'),
     ('unpacked test sshd (AC-015-02)', 'scripts/dev/extract-test-sshd.sh'),
     ('UTF-8 locale for the TUI smoke', 'LC_ALL=C.UTF-8'),
+)
+_CORE_AGENTS_SHARD_PREREQS = (
+    ('rustup toolchain install', 'rustup toolchain install'),
+    ('Python requirements-dev.txt', 'pip install -r requirements-dev.txt'),
+    ('user systemd manager (linger)', 'loginctl enable-linger'),
 )
 
 
@@ -1217,6 +1222,10 @@ def check_product_aggregator_structure(workflow: dict[str, Any]) -> None:
     if not EXPECTED_SHARDS.issubset(set(shards)):
         missing = sorted(EXPECTED_SHARDS - set(shards))
         raise ContractViolation(f'Missing expected product shard job(s): {missing}')
+    if 'product-core-agents' in jobs:
+        raise ContractViolation(
+            'Retired shard `product-core-agents` must be removed (split into `product-core` and `product-agents`)'
+        )
 
     for shard in shards:
         sjob = jobs[shard]
@@ -1306,7 +1315,8 @@ def check_shard_steps_unconditional_and_runnable(workflow: dict[str, Any]) -> No
     found_db_faults = 0
     found_selftest = 0
     found_client_tests = 0
-    found_core_agents_tests = 0
+    found_core_tests = 0
+    found_agents_tests = 0
     found_listed = 0
     found_rest = 0
     found_doc = 0
@@ -1382,9 +1392,9 @@ def check_shard_steps_unconditional_and_runnable(workflow: dict[str, Any]) -> No
                             and parsed['exact']
                             and parsed['harness_filters'] == [SELFTEST_EXACT]
                         ):
-                            if shard != 'product-core-agents':
+                            if shard != 'product-core':
                                 raise ContractViolation(
-                                    f'{label}: hoh-core selftest --ignored must run in `product-core-agents`'
+                                    f'{label}: hoh-core selftest --ignored must run in `product-core`'
                                 )
                             found_selftest += 1
                         else:
@@ -1432,8 +1442,22 @@ def check_shard_steps_unconditional_and_runnable(workflow: dict[str, Any]) -> No
                                 found_rest += 1
                         elif shard == 'product-client':
                             found_client_tests += 1
-                        elif shard == 'product-core-agents':
-                            found_core_agents_tests += 1
+                        elif shard == 'product-core':
+                            if parsed['packages'] != ['hoh-core']:
+                                raise ContractViolation(
+                                    f'{label}: `product-core` must test only `-p hoh-core`, got {parsed["packages"]!r}'
+                                )
+                            found_core_tests += 1
+                        elif shard == 'product-agents':
+                            if (
+                                set(parsed['packages']) != {'hoh-agents', 'hoh-terminal-width'}
+                                or len(parsed['packages']) != 2
+                            ):
+                                raise ContractViolation(
+                                    f'{label}: `product-agents` must test `-p hoh-agents -p hoh-terminal-width`, '
+                                    f'got {parsed["packages"]!r}'
+                                )
+                            found_agents_tests += 1
                         else:
                             raise ContractViolation(f'{label}: unexpected cargo test in shard {shard!r}: {line!r}')
 
@@ -1444,7 +1468,8 @@ def check_shard_steps_unconditional_and_runnable(workflow: dict[str, Any]) -> No
         'product-app complement tests': found_rest,
         'product-app doctests': found_doc,
         'product-client tests (incl. ui_glyph_inventory)': found_client_tests,
-        'product-core-agents tests': found_core_agents_tests,
+        'product-core tests': found_core_tests,
+        'product-agents tests': found_agents_tests,
         'fault matrix db_faults --ignored': found_db_faults,
         'fault matrix hoh-core selftest --ignored': found_selftest,
     }
@@ -1462,6 +1487,34 @@ def check_shard_steps_unconditional_and_runnable(workflow: dict[str, Any]) -> No
         )
         for prereq_name, marker in _APP_SHARD_PREREQS:
             if marker not in app_runs:
+                raise ContractViolation(f'`{shard}` is missing prerequisite {prereq_name!r} ({marker!r})')
+
+    # CI-CORE-SHARD: both new jobs keep the setup of the old product-core-agents job (checkout with fetch-depth 0,
+    # toolchain, Python with requirements-dev, and user systemd manager).
+    for shard in ('product-core', 'product-agents'):
+        if shard not in jobs:
+            raise ContractViolation(f'`{shard}` shard is missing')
+        steps = jobs[shard].get('steps') or []
+        has_full_checkout = any(
+            isinstance(step.get('uses'), str)
+            and step['uses'].startswith('actions/checkout@')
+            and isinstance(step.get('with'), dict)
+            and step['with'].get('fetch-depth') == 0
+            for step in steps
+        )
+        if not has_full_checkout:
+            raise ContractViolation(f'`{shard}` is missing actions/checkout with fetch-depth: 0')
+        has_setup_python = any(
+            isinstance(step.get('uses'), str) and step['uses'].startswith('actions/setup-python@')
+            for step in steps
+        )
+        if not has_setup_python:
+            raise ContractViolation(f'`{shard}` is missing actions/setup-python')
+        shard_runs = '\n'.join(
+            step.get('run', '') for step in steps if isinstance(step.get('run'), str)
+        )
+        for prereq_name, marker in _CORE_AGENTS_SHARD_PREREQS:
+            if marker not in shard_runs:
                 raise ContractViolation(f'`{shard}` is missing prerequisite {prereq_name!r} ({marker!r})')
 
 
@@ -1719,6 +1772,46 @@ def check_timeouts_and_rerun_doc_comment(workflow: dict[str, Any], raw_text: str
                 f'`{shard}` workspace test step timeout-minutes must stay 80 '
                 f'(hang guard; do not raise it), got {sto!r}'
             )
+
+    # CI-CORE-SHARD: both split jobs keep the old product-core-agents timeouts (55 min job, 40 min test step,
+    # and 10 min fault-matrix selftest on product-core).
+    for shard in ('product-core', 'product-agents'):
+        if shard not in jobs:
+            raise ContractViolation(f'`{shard}` shard is missing')
+        exact = jobs[shard].get('timeout-minutes')
+        if type(exact) is not int or exact != 55:
+            raise ContractViolation(
+                f'`{shard}` job timeout-minutes must stay 55 (hang guard; do not change it), got {exact!r}'
+            )
+        test_steps = [
+            step for step in (jobs[shard].get('steps') or [])
+            if isinstance(step.get('run'), str)
+            and any(
+                re.match(r'^cargo\s+test\b', line) and '--ignored' not in line
+                for line in _logical_shell_lines(step['run'])
+            )
+        ]
+        if len(test_steps) != 1:
+            raise ContractViolation(f'`{shard}` must have exactly one test step, found {len(test_steps)}')
+        sto = test_steps[0].get('timeout-minutes')
+        if type(sto) is not int or sto != 40:
+            raise ContractViolation(
+                f'`{shard}` test step timeout-minutes must stay 40 (hang guard; do not change it), got {sto!r}'
+            )
+    selftest_steps = [
+        step for step in (jobs['product-core'].get('steps') or [])
+        if isinstance(step.get('run'), str)
+        and any(
+            re.match(r'^cargo\s+test\b', line) and '--ignored' in line
+            for line in _logical_shell_lines(step['run'])
+        )
+    ]
+    if (
+        len(selftest_steps) != 1
+        or type(selftest_steps[0].get('timeout-minutes')) is not int
+        or selftest_steps[0].get('timeout-minutes') != 10
+    ):
+        raise ContractViolation('`product-core` fault-matrix selftest step timeout-minutes must stay 10')
 
     for shard in _product_shards(jobs):
         job = jobs[shard]
@@ -2057,7 +2150,7 @@ class BundleCiWorkflowContractTest(unittest.TestCase):
         )
         self.assertEqual(
             [shard for shard, _ in flagged],
-            ['product-app', 'product-app', 'product-app-listed', 'product-client', 'product-core-agents'],
+            ['product-agents', 'product-app', 'product-app', 'product-app-listed', 'product-client', 'product-core'],
         )
 
 
@@ -2273,8 +2366,9 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
             check_package_and_test_target_partition(doc, root=ROOT)
 
     def test_mutant_14_partition_missing_package_in_shard(self):
+        self.assertIn('product-agents', self.base_doc['jobs'], 'product-agents shard is missing')
         doc = self._clone()
-        for step in doc['jobs']['product-core-agents']['steps']:
+        for step in doc['jobs']['product-agents']['steps']:
             if '-p hoh-terminal-width' in str(step.get('run', '')):
                 step['run'] = step['run'].replace('-p hoh-terminal-width', '')
         with self.assertRaises(ContractViolation):
@@ -2397,10 +2491,11 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
     def test_mutant_preprnff_r_100_a_multi_target_run_that_stops_at_the_first_failing_binary(self):
         # product-app's complement and its doctests are two cargo lines; the fault-matrix step is not one of them.
         expected = {
+            'product-agents': 1,
             'product-app': 2,
             'product-app-listed': 1,
             'product-client': 1,
-            'product-core-agents': 1,
+            'product-core': 1,
         }
         for shard, want in expected.items():
             with self.subTest(shard=shard):
@@ -2523,25 +2618,29 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
         # differently for bash than for the parser (500); a required command inside a here-document or an unused
         # function counted as run (501); a step shell `bash -n {0}` only checked syntax (502). The contract refuses
         # these constructs outright, and the workflow is pinned by digest (test_workflow_is_pinned_by_digest).
-        core = 'run: cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked --no-fail-fast\n'
-        self.assertIn(core, self.raw_text)
-        indent = self.raw_text.split(core)[0].rsplit('\n', 1)[1]
-        body = indent + '  '
-        cases = {
-            'whitespace-only line in a block scalar': 'run: |\n' + body + ": <<''\n" + body + ' \n' + body + 'cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked --no-fail-fast\n',
-            'here-document': 'run: |\n' + body + ": <<'SKIP'\n" + body + 'cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked --no-fail-fast\n' + body + 'SKIP\n',
-            'unused function': 'run: |\n' + body + 'unused() {\n' + body + '  cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked --no-fail-fast\n' + body + '}\n',
-        }
-        for label, replacement in cases.items():
-            with self.subTest(label):
-                mutated = self.raw_text.replace(core, replacement, 1)
-                error, reason = {
-                    'whitespace-only line in a block scalar': (YamlParseError, 'Whitespace-only line'),
-                    'here-document': (ContractViolation, 'product-core-agents .*here-document'),
-                    'unused function': (ContractViolation, 'product-core-agents .*function definition'),
-                }[label]
-                with self.assertRaisesRegex(error, reason):
-                    validate_workflow_text(mutated, root=ROOT)
+        for shard, cmd in (
+            ('product-core', 'cargo test -p hoh-core --locked --no-fail-fast'),
+            ('product-agents', 'cargo test -p hoh-agents -p hoh-terminal-width --locked --no-fail-fast'),
+        ):
+            anchor = f'run: {cmd}\n'
+            self.assertIn(anchor, self.raw_text)
+            indent = self.raw_text.split(anchor)[0].rsplit('\n', 1)[1]
+            body = indent + '  '
+            cases = {
+                'whitespace-only line in a block scalar': 'run: |\n' + body + ": <<''\n" + body + ' \n' + body + cmd + '\n',
+                'here-document': 'run: |\n' + body + ": <<'SKIP'\n" + body + cmd + '\n' + body + 'SKIP\n',
+                'unused function': 'run: |\n' + body + 'unused() {\n' + body + '  ' + cmd + '\n' + body + '}\n',
+            }
+            for label, replacement in cases.items():
+                with self.subTest(shard=shard, label=label):
+                    mutated = self.raw_text.replace(anchor, replacement, 1)
+                    error, reason = {
+                        'whitespace-only line in a block scalar': (YamlParseError, 'Whitespace-only line'),
+                        'here-document': (ContractViolation, f'{shard} .*here-document'),
+                        'unused function': (ContractViolation, f'{shard} .*function definition'),
+                    }[label]
+                    with self.assertRaisesRegex(error, reason):
+                        validate_workflow_text(mutated, root=ROOT)
         verify = '      - name: verify all product shards succeeded\n'
         self.assertIn(verify, self.raw_text)
         for shell in ('bash --noprofile --norc -n {0}', 'bash {0}'):
@@ -2582,6 +2681,11 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
                     validate_workflow_text(mutated, root=ROOT)
 
     def test_mutant_20_cisplit200_raw_yaml_out_of_subset_constructs(self):
+        needs_line = (
+            '    needs: [product-static, product-app, product-app-listed, '
+            'product-client, product-core, product-agents]\n'
+        )
+        self.assertIn(needs_line, self.raw_text)
         cases = {
             'anchor_on_value': self.raw_text.replace(
                 'name: development-kit-checks\n',
@@ -2595,7 +2699,7 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
                 1,
             ),
             'alias_in_needs': self.raw_text.replace(
-                '    needs: [product-static, product-app, product-app-listed, product-client, product-core-agents]\n',
+                needs_line,
                 '    needs: [*shards]\n',
                 1,
             ),
@@ -2723,6 +2827,159 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
             s for s in doc['jobs']['product']['needs'] if s != 'product-app-listed'
         ]
         with self.assertRaises(ContractViolation):
+            check_product_aggregator_structure(doc)
+
+    def test_mutant_ci_core_shard_package_dropped_from_job(self):
+        for shard in ('product-core', 'product-agents'):
+            self.assertIn(shard, self.base_doc['jobs'], f'{shard} shard is missing')
+        # Drop -p hoh-terminal-width or -p hoh-agents from product-agents.
+        for pkg in ('hoh-terminal-width', 'hoh-agents'):
+            with self.subTest(dropped=pkg):
+                doc = self._clone()
+                for step in doc['jobs']['product-agents']['steps']:
+                    if f'-p {pkg}' in str(step.get('run', '')):
+                        step['run'] = step['run'].replace(f'-p {pkg}', '')
+                with self.assertRaises(ContractViolation):
+                    check_package_and_test_target_partition(doc, root=ROOT)
+                with self.assertRaises(ContractViolation):
+                    check_shard_steps_unconditional_and_runnable(doc)
+        # Drop product-core's cargo test step (losing hoh-core).
+        with self.subTest(dropped='hoh-core'):
+            doc = self._clone()
+            doc['jobs']['product-core']['steps'] = [
+                s for s in doc['jobs']['product-core']['steps']
+                if not ('cargo test -p hoh-core' in str(s.get('run', '')) and '--ignored' not in str(s.get('run', '')))
+            ]
+            with self.assertRaises(ContractViolation):
+                check_package_and_test_target_partition(doc, root=ROOT)
+            with self.assertRaises(ContractViolation):
+                check_shard_steps_unconditional_and_runnable(doc)
+
+    def test_mutant_ci_core_shard_terminal_width_in_both_jobs(self):
+        for shard in ('product-core', 'product-agents'):
+            self.assertIn(shard, self.base_doc['jobs'], f'{shard} shard is missing')
+        doc = self._clone()
+        for step in doc['jobs']['product-core']['steps']:
+            run = step.get('run')
+            if isinstance(run, str) and run.startswith('cargo test -p hoh-core '):
+                step['run'] = run.replace('-p hoh-core ', '-p hoh-core -p hoh-terminal-width ', 1)
+        with self.assertRaisesRegex(ContractViolation, 'multiple.*-p.*shards|hoh-terminal-width'):
+            check_package_and_test_target_partition(doc, root=ROOT)
+        with self.assertRaisesRegex(ContractViolation, 'product-core'):
+            check_shard_steps_unconditional_and_runnable(doc)
+
+    def test_mutant_ci_core_shard_job_missing_from_product_needs(self):
+        for shard in ('product-core', 'product-agents'):
+            with self.subTest(shard=shard):
+                self.assertIn(shard, self.base_doc['jobs'], f'{shard} shard is missing')
+                doc = self._clone()
+                doc['jobs']['product']['needs'] = [
+                    s for s in doc['jobs']['product']['needs'] if s != shard
+                ]
+                with self.assertRaises(ContractViolation):
+                    check_product_aggregator_structure(doc)
+
+    def test_mutant_ci_core_shard_job_missing_from_aggregator_checks(self):
+        for shard in ('product-core', 'product-agents'):
+            self.assertIn(shard, self.base_doc['jobs'], f'{shard} shard is missing')
+            with self.subTest(shard=shard, kind='env_omitted'):
+                doc = self._clone()
+                env = doc['jobs']['product']['steps'][0]['env']
+                key = next(k for k, v in env.items() if f'needs.{shard}.result' in v)
+                del env[key]
+                with self.assertRaises(ContractViolation):
+                    check_product_aggregator_structure(doc)
+            with self.subTest(shard=shard, kind='check_commented'):
+                doc = self._clone()
+                run = doc['jobs']['product']['steps'][0]['run']
+                self.assertIn(f'check "{shard}"', run)
+                doc['jobs']['product']['steps'][0]['run'] = run.replace(
+                    f'check "{shard}"', f'# check "{shard}"', 1
+                )
+                with self.assertRaises(ContractViolation):
+                    check_product_aggregator_behavior(doc)
+
+    def test_mutant_ci_core_shard_selftest_step_gone_or_moved(self):
+        for shard in ('product-core', 'product-agents'):
+            self.assertIn(shard, self.base_doc['jobs'], f'{shard} shard is missing')
+        with self.subTest(kind='gone'):
+            doc = self._clone()
+            doc['jobs']['product-core']['steps'] = [
+                s for s in doc['jobs']['product-core']['steps']
+                if SELFTEST_EXACT not in str(s.get('run', ''))
+            ]
+            with self.assertRaisesRegex(ContractViolation, 'selftest'):
+                check_shard_steps_unconditional_and_runnable(doc)
+        with self.subTest(kind='moved_to_agents'):
+            doc = self._clone()
+            selftest = next(
+                s for s in doc['jobs']['product-core']['steps']
+                if SELFTEST_EXACT in str(s.get('run', ''))
+            )
+            doc['jobs']['product-core']['steps'].remove(selftest)
+            doc['jobs']['product-agents']['steps'].append(selftest)
+            with self.assertRaisesRegex(ContractViolation, 'must run in `product-core`'):
+                check_shard_steps_unconditional_and_runnable(doc)
+
+    def test_mutant_ci_core_shard_continue_on_error_or_if_on_job_or_step(self):
+        for shard in ('product-core', 'product-agents'):
+            self.assertIn(shard, self.base_doc['jobs'], f'{shard} shard is missing')
+            with self.subTest(shard=shard, kind='job_continue_on_error'):
+                doc = self._clone()
+                doc['jobs'][shard]['continue-on-error'] = True
+                with self.assertRaisesRegex(ContractViolation, 'continue-on-error'):
+                    check_shard_steps_unconditional_and_runnable(doc)
+            with self.subTest(shard=shard, kind='step_continue_on_error'):
+                doc = self._clone()
+                step = next(
+                    s for s in doc['jobs'][shard]['steps']
+                    if isinstance(s.get('run'), str)
+                    and 'cargo test' in s['run']
+                    and '--ignored' not in s['run']
+                )
+                step['continue-on-error'] = True
+                with self.assertRaisesRegex(ContractViolation, 'continue-on-error'):
+                    check_shard_steps_unconditional_and_runnable(doc)
+            with self.subTest(shard=shard, kind='job_if'):
+                doc = self._clone()
+                doc['jobs'][shard]['if'] = 'false'
+                with self.assertRaisesRegex(ContractViolation, '`if:`'):
+                    check_shard_steps_unconditional_and_runnable(doc)
+
+    def test_mutant_ci_core_shard_timeouts_stay_unchanged(self):
+        for shard in ('product-core', 'product-agents'):
+            self.assertIn(shard, self.base_doc['jobs'], f'{shard} shard is missing')
+            for job_to, step_to in ((54, 40), (60, 40), (55, 39), (55, 45)):
+                with self.subTest(shard=shard, job_to=job_to, step_to=step_to):
+                    doc = self._clone()
+                    doc['jobs'][shard]['timeout-minutes'] = job_to
+                    step = next(
+                        s for s in doc['jobs'][shard]['steps']
+                        if isinstance(s.get('run'), str)
+                        and 'cargo test' in s['run']
+                        and '--ignored' not in s['run']
+                    )
+                    step['timeout-minutes'] = step_to
+                    with self.assertRaisesRegex(ContractViolation, 'must stay'):
+                        check_timeouts_and_rerun_doc_comment(doc, self.raw_text)
+        for st_to in (9, 15, None):
+            with self.subTest(selftest_timeout=st_to):
+                doc = self._clone()
+                step = next(
+                    s for s in doc['jobs']['product-core']['steps']
+                    if SELFTEST_EXACT in str(s.get('run', ''))
+                )
+                if st_to is None:
+                    step.pop('timeout-minutes', None)
+                else:
+                    step['timeout-minutes'] = st_to
+                with self.assertRaisesRegex(ContractViolation, 'selftest step timeout-minutes must stay 10'):
+                    check_timeouts_and_rerun_doc_comment(doc, self.raw_text)
+
+    def test_mutant_ci_core_shard_retired_combined_job_rejected(self):
+        doc = self._clone()
+        doc['jobs']['product-core-agents'] = {'runs-on': 'ubuntu-24.04', 'timeout-minutes': 55, 'steps': [{'run': 'true'}]}
+        with self.assertRaisesRegex(ContractViolation, 'Retired shard `product-core-agents`'):
             check_product_aggregator_structure(doc)
 
 
