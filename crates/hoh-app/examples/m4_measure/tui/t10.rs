@@ -1064,6 +1064,19 @@ mod tests {
         events: Option<u64>,
         /// The answer to the `n`th key after the load began (from 1) waits so long.
         slow: Option<(u64, Duration)>,
+        /// The answer to the `n`th key after the load began waits so long, the load's frames drawn meanwhile; with it the
+        /// body moves to this row, until the next page back.
+        moved: Option<(u64, Duration, u64)>,
+        /// The page back to MIDDLE lands so many bytes before it.
+        short: i64,
+        /// From the `n`th key after the load began on, this part of the screen says nothing.
+        mute: Option<(u64, Mute)>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mute {
+        /// The body's first row is no row of the producer's, nor the tail of one.
+        Row,
     }
 
     /// What the fake saw: the keys since its start, and those before the first load was asked for.
@@ -1098,6 +1111,9 @@ mod tests {
         load: Option<(Size, Instant, u64)>,
         asked: Option<u64>,
         served: Vec<String>,
+        /// The key whose answer waits ([`Way::moved`]), until when; whether the body stands where it moved.
+        waiting: Option<(Instant, Vec<u8>)>,
+        away: bool,
     }
 
     const ACTIONS: [&str; 3] = ["工作区", "团队", "聚焦"];
@@ -1134,6 +1150,8 @@ mod tests {
                 load: None,
                 asked: None,
                 served: Vec::new(),
+                waiting: None,
+                away: false,
             };
             (std::thread::spawn(move || fake.run()), seen)
         }
@@ -1155,8 +1173,20 @@ mod tests {
                     let Ok(n @ 1..) = rustix::io::read(&self.slave, &mut buf) else {
                         return;
                     };
-                    self.keys(&buf[..n]);
-                    change = true;
+                    match self.way.moved {
+                        Some((at, wait, _)) if self.loaded_keys() + 1 == at => {
+                            self.waiting = Some((Instant::now() + wait, buf[..n].to_vec()));
+                        }
+                        _ => {
+                            self.keys(&buf[..n]);
+                            change = true;
+                        }
+                    }
+                }
+                if let Some((_, key)) = self.waiting.take_if(|(at, _)| Instant::now() >= *at) {
+                    self.keys(&key);
+                    self.top = (self.way.moved.unwrap().2, 0);
+                    (self.away, change) = (true, true);
                 }
                 if let Ok(w) = rustix::termios::tcgetwinsize(&self.slave)
                     && (w.ws_col, w.ws_row) != (self.size.cols, self.size.rows)
@@ -1172,6 +1202,18 @@ mod tests {
                     drawn = self.draw(clear);
                 }
             }
+        }
+
+        /// The keys since the load was asked for.
+        fn loaded_keys(&self) -> u64 {
+            self.asked
+                .map_or(0, |asked| self.seen.keys.load(Ordering::SeqCst) - asked)
+        }
+
+        fn mute(&self, what: Mute) -> bool {
+            self.way
+                .mute
+                .is_some_and(|(n, part)| part == what && self.loaded_keys() >= n)
         }
 
         fn write(&self, name: &str, value: &Value) {
@@ -1287,6 +1329,11 @@ mod tests {
                 b"\x1b[H" => self.top = (0, 0),
                 b"\x1b[F" => self.top = (LAST + 1 - self.rows(), 0),
                 b"\x1b[6~" => self.top = (self.top.0 + self.rows(), 0),
+                b"\x1b[5~" if std::mem::take(&mut self.away) => self.top = (0, 0),
+                b"\x1b[5~" if self.way.short != 0 && self.top == (40_960 + self.rows(), 0) => {
+                    let at = u64::try_from(2_621_440 - self.way.short).unwrap();
+                    self.top = (at / 64, usize::try_from(at % 64).unwrap());
+                }
                 b"\x1b[5~" => self.top = (self.top.0.saturating_sub(self.rows()), 0),
                 b"\x7f" => {
                     self.draft.pop();
@@ -1320,7 +1367,15 @@ mod tests {
                 out.extend(rows.map(|(i, r)| format!("│{}{r} · codex · epoch 1", mark(i == at))));
             } else if self.full {
                 out.push(format!("全屏 tool {BLOCK} · Esc 返回"));
-                out.push("  正文 5242880 字节 · PageUp/PageDown 翻页".to_owned());
+                // The product's window line, wrapped where 80 columns wrap it (app/blocks.rs `content`).
+                let line = "  正文 5242880 字节，超过 4 MiB 缓存上限，按窗口读取（每页至多 256 KiB）：窗口";
+                let rest = "字节 0..262144 · PageUp/PageDown 翻页 · Home/End 首尾";
+                if self.size.cols > 80 {
+                    out.push(format!("{line} {rest}"));
+                } else {
+                    out.extend([line.to_owned(), rest.to_owned()]);
+                }
+                let body = out.len();
                 let (top, cut) = self.top;
                 out.extend(
                     (top..=LAST)
@@ -1330,6 +1385,9 @@ mod tests {
                             format!("  {}", &text[if i == top { cut } else { 0 }..])
                         }),
                 );
+                if self.mute(Mute::Row) {
+                    out[body] = "  读取中 0/262144 字节".to_owned();
+                }
                 if let Some(prompt) = &self.prompt {
                     out.push(format!("块内搜索 · {prompt} · Enter 搜索 · Esc 返回"));
                 } else if let Some((query, offset)) = &self.found {
@@ -1355,7 +1413,12 @@ mod tests {
             }
             out.resize(usize::from(self.size.rows) - 2, String::new());
             out.push(format!("> {}", self.draft));
-            out.push(format!(" BUILD │ 事件 {0} · #{0}", self.events));
+            // The count and the latest event's number are two numbers (app.rs paint_standard).
+            out.push(format!(
+                " BUILD │ 已载入事件 {} · #{1} · 已跟到 {1} │ Enter 发送",
+                self.events,
+                self.events + 150
+            ));
             out
         }
 
@@ -1381,9 +1444,22 @@ mod tests {
         }
     }
 
-    /// One size's burst alone, on a real PTY: the block open, the list focused, the body's first page. What the script
-    /// ended with, the driver's journal and what the fake saw. `end`: the size's end after it, too.
+    /// One size's burst alone ([`played`]). `end`: the size's end after it, too.
     fn burst(way: Way, bound_ms: i64, end: bool) -> (R, View, Arc<Seen>) {
+        played(way, bound_ms, |script| {
+            script.editor()?;
+            script.burst(SIZES[0])?;
+            if end { script.end() } else { Ok(()) }
+        })
+    }
+
+    /// A part of the script alone, on a real PTY: the block open, the list focused, the body's first page. What it ended
+    /// with, the driver's journal and what the fake saw.
+    fn played(
+        way: Way,
+        bound_ms: i64,
+        part: impl FnOnce(&mut Script<'_, '_, '_, Live>) -> R,
+    ) -> (R, View, Arc<Seen>) {
         let dir = tempfile::Builder::new()
             .prefix("t10s2c-")
             .tempdir()
@@ -1418,10 +1494,7 @@ mod tests {
             draft: "",
             loaded: false,
         };
-        let result = script
-            .editor()
-            .and_then(|()| script.burst(SIZES[0]))
-            .and_then(|()| if end { script.end() } else { Ok(()) });
+        let result = part(&mut script);
         drop(section);
         let view = View::of(&live.store().journal());
         live.stop_reader();
@@ -1468,8 +1541,9 @@ mod tests {
         assert_eq!(view.kind("check").last().unwrap()["ok"], true);
     }
 
-    /// Q4, Q9: 40 inputs, each at or after its slot (30 ms apart, from the first one's own line), inside the load: it was
-    /// asked for before the first of them, and a load that ends before the last one makes the run invalid.
+    /// Q4, Q9: 40 inputs, each at or after its slot (30 ms apart, from the first one's own line), the load asked for before
+    /// the first of them. The driver says nothing of whether the load covered them (S2C1-R-100, R-101): the proxy's event
+    /// lines do, and tui_judge.pace_clause reads them.
     #[test]
     fn t10s2c_paced_inputs_follow_the_absolute_schedule_and_the_load_covers_them() {
         let (result, view, seen) = burst(Way::default(), 5_000, false);
@@ -1516,9 +1590,94 @@ mod tests {
             events: Some(10),
             ..Way::default()
         };
-        let error = burst(short, 5_000, false).0.unwrap_err();
+        let (result, view, _) = burst(short, 5_000, false);
+        result.unwrap();
+        assert_eq!(lateness(&view).len(), 40);
+    }
+
+    /// The anchors' sights: the editor at each one's frame, its offset, its text.
+    fn anchors(view: &View) -> Vec<(Value, Value, Value)> {
+        let frames = view.kind("frame");
+        let sights = view.kind("sight").into_iter();
+        sights
+            .filter(|s| s["what"] == "anchor")
+            .map(|s| {
+                let frame = frames.iter().find(|f| f["seq"] == s["of"]).unwrap();
+                (
+                    frame["editor"].clone(),
+                    s["grapheme_offset"].clone(),
+                    s["text"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// S2C1-R-102: an anchor is the body's own first row, a whole one or the tail of one, to the byte. A return that lands
+    /// 27 bytes, one byte or a row before MIDDLE, or a byte after it, is seen there (tui_judge.anchor_clause: ANCHOR_LOST).
+    #[test]
+    fn t10s2c_a_round_trip_that_lands_beside_its_start_is_seen_where_it_landed() {
+        let middle = "M4T10-MIDDLE-0123456789abcdefcdefghijklmnopqrstuvwxyzabcdefghij";
+        for (short, offset, text) in [
+            (27, 2_621_413, "jklmnopqrstuvwxyzabcdefghi"),
+            (1, 2_621_439, ""),
+            (
+                -1,
+                2_621_441,
+                "4T10-MIDDLE-0123456789abcdefcdefghijklmnopqrstuvwxyzabcdefghij",
+            ),
+            (
+                64,
+                2_621_376,
+                "0000040959 jklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghi",
+            ),
+            (0, 2_621_440, middle),
+        ] {
+            let way = Way {
+                short,
+                ..Way::default()
+            };
+            let (result, view, _) = played(way, 5_000, |script| {
+                let plan = script.plan;
+                script.search(&plan.markers[1])?;
+                script.round_trip()
+            });
+            let places: Vec<_> = anchors(&view).into_iter().map(|a| (a.1, a.2)).collect();
+            let want = [
+                (json!(2_621_440), json!(middle)),
+                (json!(offset), json!(text)),
+            ];
+            assert_eq!(places, want, "{short} bytes short");
+            result.unwrap();
+        }
+    }
+
+    /// S2C1-R-150 (agy's probe P2): the edit's last erasure answers past its bound, and with it the body moves. The anchor
+    /// after the edit is of the frame that shows the erasure, never of one the load drew while it was awaited.
+    #[test]
+    fn t10s2c_the_anchor_after_a_late_edit_is_of_a_frame_that_shows_it() {
+        let way = Way {
+            moved: Some((6, Duration::from_millis(600), 5)),
+            ..Way::default()
+        };
+        let (result, view, _) = burst(way, 300, false);
+        result.unwrap();
+        assert_eq!(lateness(&view)[5].1, "timeout");
+        let places: Vec<_> = anchors(&view).into_iter().map(|a| (a.0, a.1)).collect();
+        assert_eq!(places, [(json!(">"), json!(0)), (json!(">"), json!(320))]);
+    }
+
+    /// S2C1-R-102: a frame whose body does not start with the producer's bytes gives no sight: the run stops there.
+    #[test]
+    fn t10s2c_a_frame_without_its_place_gives_no_sight() {
+        let way = Way {
+            mute: Some((6, Mute::Row)),
+            ..Way::default()
+        };
+        let (result, view, _) = burst(way, 5_000, false);
+        assert_eq!(anchors(&view).len(), 1, "the one before the edit");
+        let error = result.unwrap_err();
         assert!(
-            error.to_string().contains("does not cover its inputs"),
+            matches!(error.downcast_ref::<Stop>(), Some(Stop::Required(why)) if why == "T10 anchor"),
             "{error}"
         );
     }
