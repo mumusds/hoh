@@ -6559,14 +6559,14 @@ fn width_module_mir_has_no_env_or_path_hint_access() {
     );
     assert_eq!(
         s.width_adopts_values.get("dev"),
-        Some(&false),
-        "expected ADOPTS_LAST_COLUMN_EXCEPTION == false in dev MIR: {:?}",
+        Some(&true),
+        "expected ADOPTS_LAST_COLUMN_EXCEPTION == true in dev MIR: {:?}",
         s.width_adopts_values
     );
     assert_eq!(
         s.width_adopts_values.get("release"),
-        Some(&false),
-        "expected ADOPTS_LAST_COLUMN_EXCEPTION == false in release MIR: {:?}",
+        Some(&true),
+        "expected ADOPTS_LAST_COLUMN_EXCEPTION == true in release MIR: {:?}",
         s.width_adopts_values
     );
     assert!(
@@ -6956,6 +6956,18 @@ fn split_const_args<'a>(tokens: &[&'a str]) -> (Vec<Vec<&'a str>>, usize) {
     (args, consumed)
 }
 
+/// Where production instantiates a builder with the adopted constant, and the builder it names there: rustc prints
+/// the constant as the literal `true` in these two bodies.
+fn is_production_instantiation(body: &str, callee: &str) -> bool {
+    match callee {
+        "build_intersection" => body == "embedded::build_production_intersection",
+        "Intersection::build" => {
+            body.starts_with("<impl at crates/hoh-width/src/lib.rs:") && body.ends_with(">::of")
+        }
+        _ => false,
+    }
+}
+
 fn classify_const_call(out: &mut ConstGenericCalls, body: &str, callee: &str, args: &[Vec<&str>]) {
     let records_bool = callee == "build_intersection" || callee == "Intersection::build";
     if args.len() != 1 {
@@ -6965,7 +6977,9 @@ fn classify_const_call(out: &mut ConstGenericCalls, body: &str, callee: &str, ar
     }
     let arg = args[0].as_slice();
     if arg == ["true"] {
-        if callee == "build_intersection" {
+        if is_production_instantiation(body, callee) {
+            // The constant is adopted (CR-048 decision 2).
+        } else if callee == "build_intersection" {
             out.hits
                 .push("rule=C3+ item=build_intersection::<true>".to_owned());
             out.hits.push(format!("rule=D2 item={body}"));
@@ -6979,6 +6993,9 @@ fn classify_const_call(out: &mut ConstGenericCalls, body: &str, callee: &str, ar
         return;
     }
     if arg == ["false"] {
+        // Not what production adopts: only the seam, which never reaches this function, builds that intersection.
+        out.hits.push(format!("rule=C3+ item={callee}::<false>"));
+        out.hits.push(format!("rule=G4 item={callee}::<false>"));
         if records_bool {
             out.record.push(false);
         }
@@ -6991,9 +7008,9 @@ fn classify_const_call(out: &mut ConstGenericCalls, body: &str, callee: &str, ar
     out.hits.push(format!("rule=G4 item={body} non-literal"));
 }
 
-/// G2c/G2d. The four builders are callees. Literal `true` outside the seam fails
-/// by name. Literal `false` is recorded only for `build_intersection` and
-/// `Intersection::build`. A further argument fails by name and records nothing.
+/// G2c/G2d. The four builders are callees. Literal `true` fails by name outside the
+/// seam and the two production entries; literal `false` fails by name outside the
+/// seam. Both are recorded only for `build_intersection` and `Intersection::build`. A further argument fails by name and records nothing.
 /// One non-literal argument inside a builder body stays allowed.
 fn const_generic_calls(body: &str, tokens: &[&str]) -> ConstGenericCalls {
     let mut out = ConstGenericCalls {
@@ -7205,7 +7222,7 @@ fn test_t07s4b2_c3_production_adopting_caller_fails() {
     );
     let turbofish = c3_adopting_hits(
         "hoh-width",
-        "embedded::build_production_intersection",
+        "embedded::probe_literal_true",
         &["build_intersection", "::", "<", "true"],
     );
     assert!(
@@ -7214,6 +7231,40 @@ fn test_t07s4b2_c3_production_adopting_caller_fails() {
             .any(|hit| hit == "rule=C3+ item=build_intersection::<true>"),
         "plant accepted: rule=C3+ item=build_intersection::<true> did not fire ({turbofish:?})"
     );
+}
+
+/// The constant is adopted (M4-T07 S4b-2 2b-1): its literal is accepted in the two production entries and nowhere
+/// else, and the literal of the other value is named everywhere, the entries included.
+#[test]
+fn t07s4b2b_only_the_production_entries_instantiate_the_adopted_constant() {
+    let entry = "embedded::build_production_intersection";
+    let of = "<impl at crates/hoh-width/src/lib.rs:266:1: 266:18>::of";
+    let hits = |callee: &str, value: &str, body: &str| {
+        r700_hits(&format!("_0 = {callee}::<{value}>() -> bb1;"), body).expect("lex")
+    };
+    let (embedded, built) = ("embedded::build_intersection", "Intersection::build");
+    assert_eq!(hits(embedded, "true", entry), Vec::<String>::new());
+    assert_eq!(hits(built, "true", of), Vec::<String>::new());
+    for (callee, value, body) in [
+        (embedded, "true", of),
+        (built, "true", entry),
+        (embedded, "true", "embedded::probe"),
+        (built, "true", "embedded::probe"),
+        (embedded, "false", entry),
+        (built, "false", of),
+        ("intersect_ranges", "false", entry),
+        ("intersect_sequences", "false", of),
+    ] {
+        let want = format!(
+            "rule=C3+ item={}::<{value}>",
+            callee.trim_start_matches("embedded::")
+        );
+        let got = hits(callee, value, body);
+        assert!(
+            got.contains(&want),
+            "plant accepted: {want} in {body} did not fire ({got:?})"
+        );
+    }
 }
 
 fn r700_hits(line: &str, body: &str) -> Result<Vec<String>, String> {

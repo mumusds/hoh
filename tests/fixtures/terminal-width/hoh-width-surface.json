@@ -4,9 +4,9 @@
   {
     "inner": {
       "const": {
-        "expr": "false",
+        "expr": "true",
         "is_literal": true,
-        "value": "false"
+        "value": "true"
       },
       "type": {
         "primitive": "bool"
@@ -17674,9 +17674,9 @@
         {
           "inner": {
             "const": {
-              "expr": "false",
+              "expr": "true",
               "is_literal": true,
-              "value": "false"
+              "value": "true"
             },
             "type": {
               "primitive": "bool"

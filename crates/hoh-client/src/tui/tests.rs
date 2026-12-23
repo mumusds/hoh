@@ -1147,8 +1147,9 @@ pub(super) fn expected_span(g: &str) -> Option<u16> {
         }
         let item: Vec<_> = g.chars().map(u32::from).collect();
         let span = match verdict(&item, tables) {
-            IndependentVerdict::Rule3Safe(n) => Some(n),
-            _ => None,
+            // The exception of CR-048 decision 2 is adopted: an eligible sequence is drawn as itself.
+            IndependentVerdict::Rule3Safe(n) | IndependentVerdict::Decision2Eligible(n) => Some(n),
+            IndependentVerdict::Fallback => None,
         };
         cache.insert(g.to_owned(), span);
         span

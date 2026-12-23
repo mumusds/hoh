@@ -850,9 +850,10 @@ mod tests {
         let prod = Intersection::of(&[A, B], &tables).unwrap();
 
         const {
-            assert!(!ADOPTS_LAST_COLUMN_EXCEPTION);
+            assert!(ADOPTS_LAST_COLUMN_EXCEPTION);
         }
-        assert_eq!(prod, opt_a);
+        assert_eq!(prod, opt_b);
+        assert_ne!(prod, opt_a);
 
         // Eligible items: eligibility is computed under BOTH values; cells() depends on ADOPT.
         for (cluster, span) in [(seq_ok2, 2), (seq_ok3, 3), ("\u{3400}", 2)] {

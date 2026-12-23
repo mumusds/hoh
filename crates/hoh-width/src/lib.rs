@@ -221,7 +221,7 @@ pub const FALLBACK_ASCII: &str = "<>U+ 0123456789ABCDEF";
 /// the draw-path guard and the four-path last-column PTY proofs (CR-048 decision 3). This is a
 /// compile-time property of the source, never a runtime path detection, environment variable, or
 /// switch.
-pub const ADOPTS_LAST_COLUMN_EXCEPTION: bool = false;
+pub const ADOPTS_LAST_COLUMN_EXCEPTION: bool = true;
 
 pub(crate) type SpanRanges = Vec<(u32, u32, u16)>;
 
