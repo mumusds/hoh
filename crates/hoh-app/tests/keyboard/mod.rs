@@ -21,6 +21,10 @@ pub(crate) mod width;
 #[cfg(feature = "tui-acceptance")]
 #[allow(dead_code)] // as above: tui_pty compiled with the feature runs none of it
 pub(crate) mod corpus;
+// M4-T07 S4b-2 2b-2 S4: tmux's own reports for the cases of `width`, by tui_matrix alone.
+#[cfg(feature = "tui-acceptance")]
+#[allow(dead_code)] // as above
+pub(crate) mod pane_report;
 
 use super::pty::{self, Hoh, Pty, R};
 use super::world::{self, Team, World};
