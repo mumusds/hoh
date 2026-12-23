@@ -129,8 +129,9 @@ pub(super) struct Breaks {
 struct Content<'a> {
     head: &'a str,
     text: &'a str,
-    /// The first column holds the list's selection marker: a continuation row whose text starts with '>' leaves
-    /// that cell free, so it never reads as `> #` (T08ANC-R-303). Walked from the start of the text only.
+    /// The first two columns say whether a row starts an event: `> #<n>` or `  #<n>`. No continuation row reads so:
+    /// one whose text starts with '>' leaves the first cell free (T08ANC-R-303), and none starts with a blank of the
+    /// text (PK5A-R-100). Walked from the start of the text only.
     marker_column: bool,
 }
 impl<'a> Content<'a> {
@@ -193,6 +194,10 @@ impl<'a> Content<'a> {
                 if gap {
                     continue;
                 }
+            }
+            // The rest of a run of blanks that crossed the boundary goes with its first one.
+            if self.marker_column && line > 0 && used == 0 && gap {
+                continue;
             }
             if n <= width {
                 if self.marker_column && line > 0 && used == 0 && n < width && g.starts_with('>') {
