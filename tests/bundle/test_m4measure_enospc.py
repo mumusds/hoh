@@ -116,6 +116,56 @@ class Facility(unittest.TestCase):
                 enospc.fill_to_enospc(other, recorded_mount=recorded)
             self.assertEqual(list(other.iterdir()), before)
 
+    def test_s2d_fill_accepts_enospc_on_flush_and_close(self):
+        """ENOSPC from flush and close is the filesystem being full, not a failed fill."""
+        from unittest import mock
+
+        def space_error():
+            return OSError(28, 'No space left on device')
+
+        class Full:
+            def __init__(self):
+                self.writes = 0
+
+            def write(self, data):
+                self.writes += 1
+                if self.writes > 1:
+                    raise space_error()
+                return len(data)
+
+            def flush(self):
+                raise space_error()
+
+            def fileno(self):
+                raise AssertionError('fsync after a full flush')
+
+            def close(self):
+                raise space_error()
+
+        class CloseFull:
+            def write(self, data):
+                raise AssertionError('leave already satisfied')
+
+            def flush(self):
+                raise space_error()
+
+            def fileno(self):
+                raise AssertionError('fsync after a full flush')
+
+            def close(self):
+                raise space_error()
+
+        with tempfile.TemporaryDirectory(prefix='t10s2d1-flush-') as d:
+            recorded = Path(d) / 'mnt'
+            recorded.mkdir()
+            with mock.patch('enospc.open', return_value=Full()):
+                got = enospc.fill_to_enospc(recorded, recorded_mount=recorded)
+            self.assertTrue(got['enospc'])
+            self.assertTrue(got['path'].endswith('t10s2d1-filler-enospc.bin'))
+            with mock.patch('enospc.open', return_value=CloseFull()):
+                left = enospc.fill_leaving(recorded, 1 << 62, recorded_mount=recorded)
+            self.assertTrue(left['path'].endswith('t10s2d1-filler-leaving.bin'))
+
     def test_s2d_copy_refuses_a_dest_outside_the_mount(self):
         with tempfile.TemporaryDirectory(prefix='t10s2d1-copy-') as d:
             d = Path(d)
