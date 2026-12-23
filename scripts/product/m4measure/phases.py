@@ -243,8 +243,9 @@ def _run_phase(ex, name: str, argv: list[str], environment: Path | None, dry_run
     # whole phase, however its processes fork, setsid or daemonize, is that cgroup (DC-M4T03B). The leader is signalled
     # through its pidfd, the rest through the registered cgroup's cgroup.kill: never by pid or PGID.
     unit = f'hoh-m4-phase-{ctx["exec_id"]}-{name}.scope'
-    gate = ex.hold(lifecycle.Scoped(argv, unit, runtime_max), lambda g: g.abort(), 'the phase gate not aborted',
-                   'gate abort')
+    # The command knows the phase's end as this runner does: the t0 its limit is judged from, not its own start.
+    gate = ex.hold(lifecycle.Scoped(argv, unit, runtime_max, env=dict(os.environ, HOH_M4_PHASE_END_MONO=repr(t0 + limit))),
+                   lambda g: g.abort(), 'the phase gate not aborted', 'gate abort')
     child = gate.child
     # Lead ruling Q-N1 (DC-PK1-LIFE N1): the leader is held only as Verified, by its pid, its start and its scope;
     # one that is not (gone, moved, unreadable) is never signalled (send refuses None) and has no pidfd to close.
