@@ -7,16 +7,20 @@ a separate `cargo test --doc` because `--doc` cannot share a command with other 
 The sets are disjoint and their union is exactly what
 `cargo test --workspace --exclude hoh-core --exclude hoh-agents --exclude hoh-client
 --exclude hoh-terminal-width` executes today. A new test file, a new crate, and a renamed
-listed target are planted in this tree and removed before the test returns.
+listed target are planted in a skeleton of the workspace in a temporary directory.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 
 from helpers import ROOT
@@ -87,6 +91,27 @@ def _metadata_targets(root: Path) -> dict[str, set[str]]:
     return found
 
 
+@contextlib.contextmanager
+def _skeleton() -> Iterator[Path]:
+    """What `cargo metadata --no-deps` reads of the workspace, in a directory of its own: the manifests, and every source file
+    by name, empty. A test plants here and never in the tree it runs from."""
+    with tempfile.TemporaryDirectory(prefix='hoh-ciapp-') as parent:
+        root = Path(parent) / 'tree'
+        root.mkdir()
+        for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'):
+            shutil.copyfile(ROOT / name, root / name)
+        for top in ('crates', 'tools'):
+            for where, dirs, files in os.walk(ROOT / top):
+                dirs[:] = [d for d in dirs if d != 'target']
+                for name in files:
+                    source = Path(where) / name
+                    if name == 'Cargo.toml' or name.endswith('.rs'):
+                        copy = root / source.relative_to(ROOT)
+                        copy.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(source, copy) if name == 'Cargo.toml' else copy.touch()
+        yield root
+
+
 def _executed(targets: dict[str, set[str]]) -> set[tuple[str, str]]:
     return {(pkg, tid) for pkg, tids in targets.items() if pkg not in EXCLUDES for tid in tids}
 
@@ -155,61 +180,42 @@ class CiAppShardPartitionTest(unittest.TestCase):
         self.assertEqual(_pairs(report['doc']), doc)
 
     def test_planted_test_file_lands_only_in_the_complement(self):
-        path = ROOT / 'crates/hoh-app/tests/ciapp_plant_new.rs'
-        self.assertFalse(path.exists())
-        try:
-            path.write_text('#[test]\nfn ciapp_plant_new() {}\n', encoding='utf-8')
-            report = json.loads(_run('report').stdout)
+        with _skeleton() as root:
+            (root / 'crates/hoh-app/tests/ciapp_plant_new.rs').touch()
+            report = json.loads(_run('report', root).stdout)
             self.assertEqual(report['missing'], [])
             self.assertIn(['hoh-app', 'test:ciapp_plant_new'], report['rest'])
             self.assertNotIn(['hoh-app', 'test:ciapp_plant_new'], report['listed'])
             self.assertTrue(report['disjoint'])
             self.assertTrue(report['union_matches'])
-            listed = _run('listed')
+            listed = _run('listed', root)
             self.assertEqual(listed.returncode, 0, listed.stderr)
             self.assertEqual(listed.stdout.strip(), LISTED_LINE)
-            rest = _run('rest')
+            rest = _run('rest', root)
             self.assertEqual(rest.returncode, 0, rest.stderr)
             self.assertIn('ciapp_plant_new', rest.stdout.split())
-        finally:
-            if path.is_file():
-                path.unlink()
-        self.assertFalse(path.exists())
 
     def test_planted_crate_lands_only_in_the_complement(self):
-        member = ROOT / 'crates/ciapp_plant_member'
-        toml_path = ROOT / 'Cargo.toml'
-        lock_path = ROOT / 'Cargo.lock'
-        original_toml = toml_path.read_bytes()
-        original_lock = lock_path.read_bytes()
-        planted = [
-            member / 'Cargo.toml',
-            member / 'src/lib.rs',
-            member / 'tests/planted_it.rs',
-        ]
-        self.assertFalse(member.exists())
-        try:
+        with _skeleton() as root:
+            member = root / 'crates/ciapp_plant_member'
             (member / 'src').mkdir(parents=True)
             (member / 'tests').mkdir()
-            planted[0].write_text(
+            (member / 'Cargo.toml').write_text(
                 '[package]\nname = "ciapp_plant_member"\nversion = "0.0.0"\nedition = "2024"\n'
                 'publish = false\n\n[lib]\npath = "src/lib.rs"\n',
                 encoding='utf-8',
             )
-            planted[1].write_text(
-                'pub fn planted() -> u8 { 1 }\n\n#[cfg(test)]\nmod tests {\n'
-                '    #[test]\n    fn planted_unit() {}\n}\n',
-                encoding='utf-8',
-            )
-            planted[2].write_text('#[test]\nfn planted_it() {}\n', encoding='utf-8')
-            text = original_toml.decode('utf-8')
+            (member / 'src/lib.rs').touch()
+            (member / 'tests/planted_it.rs').touch()
+            toml_path = root / 'Cargo.toml'
+            text = toml_path.read_text(encoding='utf-8')
             needle = '"tools/width-oracle"]'
             self.assertIn(needle, text)
             toml_path.write_text(
                 text.replace(needle, '"tools/width-oracle", "crates/ciapp_plant_member"]', 1),
                 encoding='utf-8',
             )
-            report = json.loads(_run('report').stdout)
+            report = json.loads(_run('report', root).stdout)
             self.assertEqual(report['missing'], [])
             self.assertTrue(report['disjoint'])
             self.assertTrue(report['union_matches'])
@@ -225,54 +231,48 @@ class CiAppShardPartitionTest(unittest.TestCase):
             self.assertIn(('ciapp_plant_member', 'doc'), doc)
             self.assertNotIn(('ciapp_plant_member', 'doc'), rest)
             self.assertNotIn(('ciapp_plant_member', 'doc'), listed)
-        finally:
-            toml_path.write_bytes(original_toml)
-            toml_path.touch()
-            if lock_path.read_bytes() != original_lock:
-                lock_path.write_bytes(original_lock)
-                lock_path.touch()
-            for path in planted:
-                if path.is_file():
-                    path.unlink()
-            for directory in (member / 'tests', member / 'src', member):
-                if directory.is_dir():
-                    directory.rmdir()
-        self.assertFalse(member.exists())
-        self.assertEqual(toml_path.read_bytes(), original_toml)
 
     def test_renamed_listed_target_fails_the_list_and_lands_in_the_complement(self):
-        src = ROOT / 'crates/hoh-app/tests/tui_pty.rs'
-        dst = ROOT / 'crates/hoh-app/tests/tui_pty_ciapp_renamed.rs'
-        self.assertTrue(src.is_file())
-        self.assertFalse(dst.exists())
-        moved = False
-        try:
-            os.rename(src, dst)
-            moved = True
-            os.utime(dst, None)
-            report = json.loads(_run('report').stdout)
+        with _skeleton() as root:
+            tests = root / 'crates/hoh-app/tests'
+            (tests / 'tui_pty.rs').rename(tests / 'tui_pty_ciapp_renamed.rs')
+            report = json.loads(_run('report', root).stdout)
             self.assertEqual(report['missing'], ['tui_pty'])
             self.assertIn(['hoh-app', 'test:tui_pty_ciapp_renamed'], report['rest'])
             self.assertNotIn(['hoh-app', 'test:tui_pty'], report['listed'])
             self.assertTrue(report['disjoint'])
             self.assertTrue(report['union_matches'])
-            listed = _run('listed')
+            listed = _run('listed', root)
             self.assertEqual(listed.returncode, 2, listed.stderr)
             self.assertEqual(listed.stdout, '')
-            check = _run('check')
+            check = _run('check', root)
             self.assertEqual(check.returncode, 2, check.stderr)
-            rest = _run('rest')
+            rest = _run('rest', root)
             self.assertEqual(rest.returncode, 0, rest.stderr)
             tokens = rest.stdout.split()
             self.assertIn('tui_pty_ciapp_renamed', tokens)
             self.assertNotIn('tui_pty', tokens)
-        finally:
-            if moved and dst.exists() and not src.exists():
-                os.rename(dst, src)
-            if moved and src.is_file():
-                src.touch()
-        self.assertTrue(src.is_file())
-        self.assertFalse(dst.exists())
+
+    def test_a_target_with_required_features_is_refused_by_name(self):
+        # CIAPP-R-102: `cargo test --test NAME` fails on unmet required-features where today's command skips the target
+        # without a word. Neither is decided silently: every mode refuses until somebody says where it runs.
+        with _skeleton() as root:
+            (root / 'crates/hoh-app/tests/ciapp_plant_gated.rs').touch()
+            manifest = root / 'crates/hoh-app/Cargo.toml'
+            manifest.write_text(
+                manifest.read_text(encoding='utf-8')
+                + '\n[[test]]\nname = "ciapp_plant_gated"\nrequired-features = ["tui-acceptance"]\n',
+                encoding='utf-8',
+            )
+            for mode in ('listed', 'rest', 'check', 'report'):
+                with self.subTest(mode=mode):
+                    got = _run(mode, root)
+                    self.assertEqual((got.returncode, got.stdout), (2, ''), got.stderr)
+                    self.assertIn('hoh-app test:ciapp_plant_gated', got.stderr)
+
+    def test_the_skeleton_has_the_targets_of_the_real_tree(self):
+        with _skeleton() as root:
+            self.assertEqual(_metadata_targets(root), _metadata_targets(ROOT))
 
 
 if __name__ == '__main__':
