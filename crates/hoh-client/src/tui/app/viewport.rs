@@ -1053,34 +1053,49 @@ mod tests {
         Ok(())
     }
 
-    /// T08ANC-R-303. Timeline and Focus both mark the selected row with `> #`: in either list a continuation that
-    /// starts with '>' leaves the first cell free, the row count includes that cell, and no grapheme is lost. Other
-    /// text starts in the first column as before.
+    /// DC-PK5A-ROWS W2, W4: a Timeline or Focus continuation row starts with a gutter of plain blanks, whatever the text
+    /// is; the row count includes it and no grapheme is lost. Below six columns the gutter leaves two cells for the text.
     #[test]
-    fn t08anc_r303_a_descriptor_continuation_keeps_the_marker_column_free() {
-        let text = "  #1 note > #88 abcdZ > end";
-        let rows = |content: Content<'_>| {
+    fn t08anc_r303_a_descriptor_continuation_keeps_a_gutter_free_of_text() {
+        let rows = |content: Content<'_>, width: usize| {
             let mut rows = vec![String::new()];
-            let lines = content.walk(10, 0, usize::MAX, |n, _, g| {
+            let lines = content.walk(width, 0, usize::MAX, |n, _, g| {
                 rows.resize(rows.len().max(n + 1), String::new());
                 rows[n].push_str(g);
             });
             assert_eq!(lines, rows.len(), "{rows:?}");
             rows
         };
-        let plain = ["  #1 note ", "> #88 ", "abcdZ > ", "end"];
-        let kept = ["  #1 note ", " > #88 ", "abcdZ > ", "end"];
         for source in [Descriptor::Timeline(1), Descriptor::Focus(0, 0)] {
-            assert_eq!(rows(source.content(text)), kept);
-            let full = rows(source.content("  #1 note >bcdefghiZ"));
-            assert_eq!(full, ["  #1 note ", " >bcdefghi", "Z"]);
-            // Blanks that crossed the boundary never start a row, so none reads as `  #88` (PK5A-R-100).
+            let drawn = |text: &str, width| rows(source.content(text), width);
             assert_eq!(
-                rows(source.content("  #1 note    #88 x")),
-                ["  #1 note ", "#88 x"]
+                drawn("  #1 note > #88 abcdZ > end", 10),
+                ["  #1 note ", "    > #88 ", "    abcdZ ", "    > end"]
             );
-            assert_eq!(rows(source.content("  #1 note    ")), ["  #1 note "]);
+            assert_eq!(
+                drawn("  #1 note >bcdefghiZ", 10),
+                ["  #1 note ", "    >bcdef", "    ghiZ"]
+            );
+            assert_eq!(
+                drawn("  #1 note  \u{200d} #88 x", 10),
+                ["  #1 note ", "     \u{200d} #88 ", "    x"]
+            );
+            for (width, gutter) in [(1, 0), (2, 0), (3, 1), (4, 2), (5, 3), (6, 4), (7, 4)] {
+                let text = "中a".repeat(9);
+                let drawn = drawn(&text, width);
+                let mut kept = String::new();
+                for (n, row) in drawn.iter().enumerate() {
+                    let gutter = if n > 0 { gutter } else { 0 };
+                    assert!(row.starts_with(&" ".repeat(gutter)), "{width}: {drawn:?}");
+                    assert!(text_width(row) <= width, "{width}: {drawn:?}");
+                    kept.push_str(&row[gutter..]);
+                }
+                let want = if width == 1 { "a".repeat(9) } else { text };
+                assert_eq!(kept, want, "{width}: {drawn:?}");
+            }
         }
-        assert_eq!(rows(Content::plain(text)), plain);
+        let text = "  #1 note > #88 abcdZ > end";
+        let plain = ["  #1 note ", "> #88 ", "abcdZ > ", "end"];
+        assert_eq!(rows(Content::plain(text), 10), plain);
     }
 }

@@ -1793,14 +1793,8 @@ fn t08anc_r303_no_continuation_row_names_another_event() {
                 let rows = draw(&app, 40, height);
                 let hits = block_rows(&app, &rows);
                 let starts: Vec<u64> = markers(&rows);
-                // Each row that reads as an event row belongs to that event.
-                for (y, owner) in &hits {
-                    if event_seq(&rows[*y]).is_some_and(|seq| *owner != format!("id-{seq}")) {
-                        failures.push(format!(
-                            "{lead:?} {tail} 40x{height}: row {y} is {owner}\n{}",
-                            rows.join("\n")
-                        ));
-                    }
+                if let Err(why) = rows_by_structure(&hits, &rows, IconSet::Auto) {
+                    failures.push(format!("{lead:?} {tail} 40x{height}: {why}"));
                 }
                 if starts.is_empty() && !hits.is_empty() {
                     inside += 1;
@@ -1832,6 +1826,114 @@ fn t08anc_r303_no_continuation_row_names_another_event() {
     assert!(
         failures.is_empty(),
         "PK5A-R-100:\n{}",
+        failures.join("\n\n")
+    );
+}
+
+/// DC-PK5A-ROWS W1 to W3, judged by place, never by reading public text: a row of a block is its first row (its own
+/// number, right after the marker's two cells), or the marked first row of a window inside the block, or starts with the
+/// gutter's four plain blanks.
+fn rows_by_structure(
+    hits: &[(usize, String)],
+    rows: &[String],
+    icons: IconSet,
+) -> Result<(), String> {
+    let inside = format!("> {} ", Icon::Ellipsis.glyph(icons));
+    let mut seen = std::collections::HashSet::new();
+    for (n, (y, owner)) in hits.iter().enumerate() {
+        let row = &rows[*y];
+        let number = owner.trim_start_matches("id-");
+        let first = seen.insert(owner)
+            && [" ", ">"]
+                .iter()
+                .any(|mark| row.starts_with(&format!("{mark} #{number} ")));
+        if !(first || row.starts_with("    ") || n == 0 && row.starts_with(&inside)) {
+            return Err(format!("row {y} is {owner}: {row:?}\n{}", rows.join("\n")));
+        }
+    }
+    Ok(())
+}
+
+/// PK5A-R-200: a blank joined with a format character of no width is not whitespace, so a continuation that starts
+/// with one drew `#41` in the event column of another event's row. No public text reaches that column, in either icon
+/// set and at every size, and a double click opens the block of the row it hits.
+#[test]
+fn t08anc_r303_joined_blanks_do_not_draw_a_continuation_as_an_event_row() {
+    let mut failures = Vec::new();
+    let mut continued = 0;
+    for icons in [IconSet::Auto, IconSet::Ascii] {
+        for (width, height) in [(40_u16, 20_u16), (80, 32), (120, 32)] {
+            for joined in ['\u{200d}', '\u{200c}', '\u{34f}', '\u{fe0f}'] {
+                for fill in usize::from(width) - 16..=usize::from(width) - 8 {
+                    let summary = format!("{}   {joined} #41 note earlier", "a".repeat(fill));
+                    let (_dir, mut app) = load_page(page_with(41, 42, |seq| {
+                        if seq == 42 {
+                            summary.clone()
+                        } else {
+                            "earlier".to_owned()
+                        }
+                    }));
+                    app.look.icons = icons;
+                    let what = format!("{icons:?} {width}x{height} {joined:?} {fill}");
+                    let rows = draw(&app, width, height);
+                    let hits = block_rows(&app, &rows);
+                    if let Err(why) = rows_by_structure(&hits, &rows, icons) {
+                        failures.push(format!("{what}: {why}"));
+                    }
+                    for (y, owner) in &hits {
+                        continued += usize::from(owner == "id-42" && !rows[*y].contains("#42"));
+                        let now = std::time::Instant::now();
+                        for _ in 0..2 {
+                            app.click(
+                                ratatui::crossterm::event::MouseEvent {
+                                    kind: ratatui::crossterm::event::MouseEventKind::Down(
+                                        ratatui::crossterm::event::MouseButton::Left,
+                                    ),
+                                    column: 3,
+                                    row: u16::try_from(*y).expect("a row of the frame"),
+                                    modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
+                                },
+                                now,
+                            );
+                            draw(&app, width, height);
+                        }
+                        if detail_id(&app).as_deref() != Some(owner) {
+                            failures.push(format!("{what}: row {y} opened {:?}", detail_id(&app)));
+                        }
+                        press(&mut app, KeyCode::Esc);
+                        draw(&app, width, height);
+                    }
+                }
+            }
+        }
+    }
+    assert!(continued > 0, "no continuation row was drawn");
+    assert!(
+        failures.is_empty(),
+        "PK5A-R-200: {} failures, first:\n{}",
+        failures.len(),
+        failures[0]
+    );
+}
+
+/// PK5A-R-201: the marker of a window inside one block is there at every width; only what follows it is cut.
+#[test]
+fn t08anc_r303_the_inside_mark_outlives_the_narrowest_list() {
+    let mut failures = Vec::new();
+    for icons in [IconSet::Auto, IconSet::Ascii] {
+        for width in 2..=8 {
+            let (_dir, mut app) = load_page(page_with(42, 42, |_| "c".repeat(600)));
+            app.look.icons = icons;
+            let rows = draw(&app, width, 8);
+            let hits = block_rows(&app, &rows);
+            if !hits.first().is_some_and(|(y, _)| rows[*y].starts_with('>')) {
+                failures.push(format!("{icons:?} {width}: {hits:?}\n{}", rows.join("\n")));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "PK5A-R-201:\n{}",
         failures.join("\n\n")
     );
 }
