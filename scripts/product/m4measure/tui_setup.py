@@ -1,0 +1,330 @@
+"""The t10-block round's project: one Tool block of 100 MiB on the million-event clone (M4-T10 S2-C, plan section 2).
+
+Product commands only, on the clone the backfill phase left (`backfill-normal`, rebound there once): the installed host is
+started by a product client, the team is configured over the API and Run L is started by `hoh -p`. Nothing here opens the
+database, writes SQL, uses a debug hook or a git repository. Everything is read over the host's API and event stream, the
+stream from the clone's head on, so the million events before it are never asked for.
+
+`CloneChain` keeps setup.Chain's clients, HTTP, waits and host stop, and none of its preparation: that one needs an empty
+project. The caller owns the ledger; `end` is the round's bound, which its cleanup replaces by its own.
+"""
+import hashlib
+import http.client
+import json
+import shutil
+import socket
+import threading
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+import candidate_readback
+import lifecycle
+import private
+import setup
+from deadline import Deadline
+from proc import write_json
+
+HERE = Path(__file__).resolve().parent / 'fixtures'
+CODEX = setup.REPO / 'tests/fixtures/protocol/codex/0.174.0'
+ROUND = 'tui-block'
+REQUIREMENT = 'REQ-900'             # the million-event fixture's one requirement (fixture/m4_fixture.rs)
+READER = 't10reader'                # a read-only role of its own: Focus's member, the block's author
+APPENDER = 'researcher'             # its Attempt runs the event bursts
+BYTES, PART = 100 << 20, 256 << 10  # the block, and one part of it as the product stores it
+CLIENTS = 300                       # client numbers: service 0+, scope 100+, t05 200+
+STEP_S = 0.02
+SUITES_S, RUNNING_S, BLOCK_S, READY_S, END_S, INDEX_S = 120, 120, 180, 60, 60, 60
+
+
+def check(step, cond, detail: str):
+    """A step's fact; `detail` is this module's own text, so the record may carry it."""
+    if not cond:
+        error = setup.StepFailed(step, detail)
+        error.public_detail = detail
+        raise error
+
+
+class CloneChain(setup.Chain):
+    def __init__(self, priv, hoh, m4_measure, helper, *, ledger, project, fixture_run, end, requirement=REQUIREMENT):
+        super().__init__(priv, 'service', hoh, m4_measure, helper, ledger=ledger)
+        self.base = priv.root / ROUND
+        self.project, self.fixture_run, self.end = Path(project), fixture_run, end
+        self.agent, self.bin, self.fwd = self.base / 'agent', self.base / 'bin', self.base / 'fwd'
+        self.requirement, self.size = requirement, BYTES
+        self.seed = hashlib.sha256(priv.exec_id.encode('ascii')).hexdigest()
+        self.nonce = hashlib.sha256(self.seed.encode('ascii')).hexdigest()[:16]
+        self.head = self.run_id = self.appender = self.stream_socket = None
+        self.parts, self.read_to, self.appended = [], 0, 0
+        self.run_state = None
+        self.facts = {}                 # what each step saw, for the record: public values only
+        self.record.update(path=ROUND, mode='component', gate=False)
+
+    # -- the resources: registered before their starts, stopped by the ledger ------------------------------------------
+    def own_host(self):
+        def stop():
+            self.close()                # the event stream first: its end is no failure once the host stops
+            return self.stop_host()
+        self.host_duty = self.ledger.register('host', private.host_unit(self.project), stop=stop, ended=self.host_ended,
+                                              stop_s=setup.HOST_STOP_S)
+
+    def own_run(self):
+        """Run L, cancelled before its host stops (a later duty is stopped first)."""
+        self.run_duty = self.ledger.register('run', 'Run L', stop=self.end_runs, ended=self.runs_ended)
+
+    def end_runs(self):
+        errors = self.cancel_runs()
+        self.run_state = {run: self.snapshot(run)['state'] for run in self.runs} if self.info else {}
+        return {'ok': not errors, 'errors': len(errors), 'states': self.run_state}
+
+    def runs_ended(self):
+        """Every Run this round started reads terminal: over the API while its host lives; after the host's own proven end,
+        as the host last said (nothing can move a Run then). Without a Run's id, its host's end is what ends it."""
+        alive = self.host is not None and not self.host_ended()
+        if not self.runs:
+            return not alive
+        if alive:
+            self.run_state = {run: self.snapshot(run)['state'] for run in self.runs}
+        return all((self.run_state or {}).get(run) in ('CANCELLED', 'COMPLETED', 'FAILED') for run in self.runs)
+
+    # -- setup.Chain's parts that differ on a clone ----------------------------------------------------------------------
+    def p_client_number(self):
+        return CLIENTS + self.clients
+
+    def wait(self, step, what, predicate, seconds=60):
+        def observed():
+            if self.event_error:
+                raise setup.StepFailed(step, {'events': self.event_error})
+            return predicate()
+        got = Deadline.after(seconds).earliest(self.end).wait(observed)
+        check(step, got.ok, f'{what}: not observed in time')
+        return got.value
+
+    def _launcher(self, name, *args):
+        path = self.bin / name
+        path.write_text('#!/bin/sh\nexec python3 -B ' + ' '.join(setup.shell_quote(str(a)) for a in args) + ' "$@"\n')
+        path.chmod(0o755)
+
+    def prepare(self):
+        check('project', (self.project / '.hoh/state.db').is_file(), 'the clone has no database')
+        for d in (self.agent, self.bin):
+            d.mkdir(parents=True)
+        for name in [*setup.TOOLS, 'systemd-run']:
+            found = shutil.which(name, path='/usr/bin:/bin')
+            check('tools', found is not None, 'a tool of the agents is not installed')
+            (self.bin / name).symlink_to(found)
+        self._launcher('claude', HERE / 't10_claude.py', HERE / 'claude', self.requirement, self.agent, setup.RECORDINGS,
+                       self.m4_measure, 'hold')
+        self._launcher('codex', HERE / 't10_codex', self.agent, CODEX)
+        self.install()
+
+    def install(self):
+        """The clone as one more project of the installation the service path made."""
+        self.p.dropin(self.project)
+        self.record['install'] = self.p.enable(self.project)
+        self.hoh = Path(self.record['install']['installed'])
+
+    def produce(self):
+        """The block's native frame, before the host starts, so that its time is in no step of the product's."""
+        said = json.loads(self.command(['python3', '-B', HERE / 'tool20.py', '--out', self.agent / 'tool.jsonl', '--seed',
+                                        self.seed, '--bytes', str(self.size)]))
+        text = {m['name']: m['text'] for m in said['markers']}
+        check('producer', said['bytes'] == self.size and text.get('first') == f'M4T10-FIRST-{self.nonce}',
+              'the producer made another block')
+        self.producer = said
+
+    def _client(self, step, argv, creates):
+        self.clients += 1
+        done = self.p.client(self.p_client_number(), [self.hoh, *argv, '--output', 'json', '--project', self.project],
+                             cwd=self.project, ledger=self.ledger, path_env=self.search_path(),
+                             poll=self.register_host_early, creates=creates)
+        done['step'] = step
+        self.record['clients'].append(done)
+        check(step, done['exit_code'] == 0, 'a product client failed')
+        return done
+
+    def start_host(self):
+        self.own_host()
+        self._client('host', ['attach', self.fixture_run], (self.host_duty,))
+        self.host_started('host')
+
+    def start_events(self):
+        """The event stream from the clone's head on."""
+        self.head = self.snapshot(self.fixture_run)['watermark']
+        check('head', type(self.head) is int and self.head > 0, 'the clone has no events')
+        self.stream = http.client.HTTPConnection('127.0.0.1', self.info['port'], timeout=self.end.remaining(setup.SSE_S))
+        self.stream.connect()
+        self.stream_socket = self.stream.sock        # the connection gives it to its answer and forgets it
+        self.stream.request('GET', f'/v1/events?after={self.head}', headers=dict(
+            self._headers(), Accept='text/event-stream'))
+        response = self.stream.getresponse()
+        check('events', response.status == 200, 'the event stream was refused')
+
+        def collect():
+            try:
+                while line := response.readline():
+                    if line.startswith(b'data:'):
+                        self.events.append(json.loads(line[5:]))
+                if not self.stopping:
+                    self.event_error = 'the event stream ended'
+            except Exception as error:  # noqa: BLE001 -- reported by wait(), unless this chain is stopping
+                if not self.stopping:
+                    self.event_error = type(error).__name__
+            finally:
+                response.close()
+        self.thread = threading.Thread(target=collect, daemon=True, name='m4-tui-block-sse')
+        self.thread.start()
+
+    def close(self):
+        """The stream's end: its reader is woken by the socket's end, not by the next event or the join's bound."""
+        self.stopping = True
+        if self.stream_socket is not None:
+            try:
+                self.stream_socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass                                 # the host closed it first
+        super().close()
+
+    def _headers(self):
+        return {'X-HoH-Token': self.info['token'], 'Host': f'127.0.0.1:{self.info["port"]}'}
+
+    # -- Run L -----------------------------------------------------------------------------------------------------------
+    def configure(self):
+        """The team of new Runs. The clone's own defaults differ; no config file is written."""
+        bindings = {'commander': dict(agent='claude'), APPENDER: dict(agent='claude'),
+                    READER: dict(agent='codex', prompt='builtin:reviewer')}
+
+        def sent():
+            revision = self.snapshot(self.fixture_run)['projection']['team_revision']
+            key = f'{ROUND}-team-{revision}'
+            command = dict(schema_version='1.0', command_id=key, idempotency_key=key, run_id=None,
+                           expected_revision=revision, kind='ConfigureTeam',
+                           payload=dict(bindings=bindings, apply_at='checkpoint'))
+            status, answer = self.http('POST', '/v1/commands', command)
+            self.http_log.append(dict(request=command, status=status, response=answer))
+            check('team', status in (202, 409), 'ConfigureTeam was refused')
+            return status == 202
+        self.wait('team', 'ConfigureTeam', sent)
+
+        def suites():
+            try:
+                agents = json.loads((self.project / '.hoh/compat-manifest.json').read_text())['agents']
+                got = {a: agents[a]['suite']['status'] for a in ('claude', 'codex')}
+            except (OSError, ValueError, KeyError, TypeError):
+                return None
+            return got if None not in got.values() else None
+        self.facts['suites'] = got = self.wait('suites', 'the compatibility suites', suites, SUITES_S)
+        check('suites', set(got.values()) == {'PASS'}, 'a compatibility suite did not pass')
+
+    def start_run(self):
+        """Run L on the fixture's own approved specification, to RUNNING: its Commander plans two reader Tasks."""
+        self.own_run()
+        done = self._client('run', ['-p', 'm4 load ' + ROUND, '--detach'], (self.host_duty, self.run_duty))
+        run = self.run_id = json.loads(done['stdout'])['run_id']
+        self.runs.append(run)
+        adopted = self.wait('specification', 'the adopted specification', lambda: self.matching('spec.changed', run))
+        check('specification', adopted[0]['payload']['cause'] == 'adopted', "not the fixture's specification")
+        team = {m['role']: m['agent'] for m in self.get(f'/v1/runs/{run}/team')['items']}
+        check('team', team.get(READER) == 'codex' and team.get('commander') == team.get(APPENDER) == 'claude',
+              'unexpected bindings')
+        self.wait('running', 'Run L RUNNING', lambda: self.snapshot(run)['state'] == 'RUNNING', RUNNING_S)
+        tasks = {t['task_id'] for t in self.tasks(run)}
+        check('plan', {f'{run}-tool', f'{run}-append'} <= tasks, 'the two reader Tasks are not there')
+        self.facts['run'] = dict(run_id=run, head=self.head, specification=adopted[0]['payload'].get('spec_id'), team=team,
+                                 tasks=sorted(tasks))
+
+    def block(self):
+        """The Tool block whole and its author settled, the appender waiting: what the plan names of them."""
+        run = self.run_id
+        done = self.wait('block', 'the Tool block', lambda: [
+            e for e in self.matching('public.tool_completed', run) if e['payload']['complete']], BLOCK_S)[0]
+        self.parts = self.matching('public.tool_completed', run)
+        block, attempt = done['payload']['block_id'], done['payload']['attempt_id']
+        check('parts', len(self.parts) == self.size // PART and all(
+            e['payload']['block_id'] == block and e['payload']['first_offset'] == i * PART
+            for i, e in enumerate(self.parts)), 'the block is not whole')
+        self.wait('reader', 'the reader settled', lambda: self.settled(attempt))
+        [ready] = self.wait('appender', 'the appender', lambda: self.fixture_rows('t10-append.jsonl'), READY_S)
+        self.appender = ready['attempt_id']
+        self.wait('appender', "the appender's message", lambda: self.loaded() >= 1, READY_S)
+        self.facts['block'] = dict(block_id=block, seq=done['seq'], bytes=self.size, parts=len(self.parts),
+                                   project_id=done['project_id'], run_id=run)
+        return self.facts['block']
+
+    def settled(self, attempt):
+        return [e for e in self.matching('attempt.moved', self.run_id)
+                if e['payload']['attempt_id'] == attempt and e['payload']['to'] == 'SETTLED']
+
+    def identity(self):
+        """Every Attempt registered since the head runs below the live host; the clone's older ones are history. The slice's
+        limits and affinities as the other paths read them."""
+        host = str(lifecycle.cgroup_dir(self.host['cgroup']))
+        rows = [dict(attempt_id=e['payload'].get('attempt_id'), run_id=e.get('run_id'), under_host=(
+            e['payload'].get('tracking') == 'cgroup' and candidate_readback.under(str(e['payload'].get('cgroup')), host)))
+            for e in self.matching('attempt.tracking')]
+        self.facts['attempts'] = rows
+        check('identity', {self.appender, self.parts[0]['payload']['attempt_id']} <= {r['attempt_id'] for r in rows}
+              and all(r['under_host'] and r['run_id'] == self.run_id for r in rows), 'an Attempt is not below the host')
+        problems = setup.envelope(self.p.records['slice']['ControlGroup'])['problems']
+        check('envelope', not problems, 'the slice is not within the envelope')
+
+    def build(self):
+        self.start_host()
+        self.configure()
+        self.start_run()
+        block = self.block()
+        self.identity()
+        return block
+
+    def served(self, offset, length):
+        """The block's bytes as the host serves them (its parts' artifacts)."""
+        out = b''
+        while length:
+            i, at = divmod(offset, PART)
+            [ref] = self.parts[i]['payload']['refs']
+            raw = self.artifact(ref['artifact_id'])[at:at + length]
+            check('artifact', raw, 'a part ends early')
+            out, offset, length = out + raw, offset + len(raw), length - len(raw)
+        return out
+
+    def artifact(self, artifact_id):
+        conn = http.client.HTTPConnection('127.0.0.1', self.info['port'], timeout=self.end.remaining(setup.HTTP_S))
+        try:
+            conn.request('GET', '/v1/artifacts/' + quote(artifact_id, safe=''), headers=self._headers())
+            answer = conn.getresponse()
+            raw = answer.read()
+            check('artifact', answer.status == 200, 'an artifact was refused')
+            return raw
+        finally:
+            conn.close()
+
+    # -- the load, as the event stream shows it ----------------------------------------------------------------------------
+    def loaded(self):
+        """How many public events of the appender's Attempt the stream has shown: one a line of its load."""
+        while self.read_to < len(self.events):
+            event = self.events[self.read_to]
+            self.appended += event['kind'].startswith('public.') and event.get('attempt_id') == self.appender
+            self.read_to += 1
+        return self.appended
+
+    def ask_burst(self, n, load):
+        write_json(self.agent / f't10-burst-{n}', load)
+
+    def end_load(self):
+        """The appender told to finish; its Attempt's end, or null when none was seen within the bound."""
+        write_json(self.agent / 't10-append-end', {})
+        got = Deadline.after(END_S).earliest(self.end).wait(lambda: self.settled(self.appender), STEP_S)
+        return dict(attempt_id=self.appender, state='SETTLED' if got.ok else None,
+                    ended_mono_ns=time.monotonic_ns() if got.ok else None)
+
+    def index(self):
+        """One read of Run L's index state over TCP, between two stamps."""
+        start = time.monotonic_ns()
+        snapshot = self.snapshot(self.run_id)
+        status = snapshot['projection']['ui']['index_status']
+        return dict(start_mono_ns=start, end_mono_ns=time.monotonic_ns(), watermark=snapshot.get('watermark'),
+                    **{k: status.get(k) for k in ('state', 'generation', 'indexed_through')})
+
+    def load_runs(self):
+        """Each run of the load, as its own process recorded itself: which burst, its process, its clock."""
+        return self.fixture_rows('t10-load.jsonl')

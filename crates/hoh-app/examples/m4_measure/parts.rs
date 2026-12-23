@@ -57,27 +57,38 @@ pub fn line_shape(k: u64) -> &'static str {
 }
 
 /// Native line `k` of the load, in Claude 2.1.318 stream-json, whose public text is exactly `bytes` bytes with the
-/// marker of `(k, emit_ns)` at its start.
-pub fn agent_line(k: u64, emit_ns: i64, bytes: usize, session: &str) -> String {
-    let uuid = format!("00000000-0000-4000-8000-{k:012}");
+/// marker of `(k, emit_ns)` at its start. `load`: the run of the load whose native ids the line has ([`load_id`]); none:
+/// the one run of the SSE load.
+pub fn agent_line(k: u64, emit_ns: i64, bytes: usize, session: &str, load: Option<u16>) -> String {
+    let uuid = format!("00000000-{:04}-4000-8000-{k:012}", load.unwrap_or(0));
+    let run = load.map_or_else(String::new, |n| format!("{n}_"));
     let frame = match line_shape(k) {
         "tool_use" => {
-            json!({"type": "assistant", "message": {"model": "claude-opus-5-5", "id": format!("msg_m4_{k}"),
-            "type": "message", "role": "assistant", "content": [{"type": "tool_use", "id": format!("toolu_m4_{k}"),
+            json!({"type": "assistant", "message": {"model": "claude-opus-5-5", "id": format!("msg_m4_{run}{k}"),
+            "type": "message", "role": "assistant", "content": [{"type": "tool_use", "id": format!("toolu_m4_{run}{k}"),
             "name": "Bash", "input": {"command": marked_text(k, emit_ns, bytes.saturating_sub(COMMAND_PREFIX.len()))}}],
             "stop_reason": null}, "parent_tool_use_id": null, "session_id": session, "uuid": uuid})
         }
         "tool_result" => json!({"type": "user", "message": {"role": "user", "content": [{
-            "tool_use_id": format!("toolu_m4_{}", k - 1), "type": "tool_result",
+            "tool_use_id": format!("toolu_m4_{run}{}", k - 1), "type": "tool_result",
             "content": marked_text(k, emit_ns, bytes), "is_error": false}]},
             "parent_tool_use_id": null, "session_id": session, "uuid": uuid}),
         _ => {
-            json!({"type": "assistant", "message": {"model": "claude-opus-5-5", "id": format!("msg_m4_{k}"),
+            json!({"type": "assistant", "message": {"model": "claude-opus-5-5", "id": format!("msg_m4_{run}{k}"),
             "type": "message", "role": "assistant", "content": [{"type": "text", "text": marked_text(k, emit_ns, bytes)}],
             "stop_reason": null}, "parent_tool_use_id": null, "session_id": session, "uuid": uuid})
         }
     };
     frame.to_string()
+}
+
+/// `--load-id`: 1 to 9999, one a run of the load in a session. The product takes a repeated native id once, so a second run
+/// under the first one's ids would show nothing.
+pub fn load_id(text: &str) -> Result<u16, String> {
+    text.parse()
+        .ok()
+        .filter(|n| (1..=9999).contains(n))
+        .ok_or_else(|| format!("--load-id {text:?}: a number from 1 to 9999"))
 }
 
 /// The marker `(k, emit_ns)` within the first [`MARKER_WINDOW`] bytes of `text`, if any.
@@ -115,6 +126,7 @@ pub fn emit_load(
     count: u64,
     bytes: usize,
     session: &str,
+    load: Option<u16>,
 ) -> io::Result<Vec<Emitted>> {
     if rate == 0 {
         return Err(io::Error::other("rate must be positive"));
@@ -126,7 +138,7 @@ pub fn emit_load(
         let deadline = start + i64::try_from(k).map_err(io::Error::other)? * period;
         sleep_until(deadline)?;
         let emit_ns = mono_ns();
-        let mut line = agent_line(k, emit_ns, bytes, session);
+        let mut line = agent_line(k, emit_ns, bytes, session, load);
         line.push('\n');
         out.write_all(line.as_bytes())?;
         out.flush()?;
@@ -419,7 +431,8 @@ mod tests {
         let mut calls = Vec::new();
         for k in 1..=6u64 {
             let emit = 1_000_000_000_000 + i64::try_from(k)? * 10_000_000;
-            let line: Value = serde_json::from_str(&super::agent_line(k, emit, 8192, "sess-1"))?;
+            let line: Value =
+                serde_json::from_str(&super::agent_line(k, emit, 8192, "sess-1", None))?;
             assert_eq!(line["session_id"], "sess-1");
             let text = super::public_text(&line).ok_or("no public text")?;
             assert_eq!(text.len(), 8192, "line {k}");
@@ -461,7 +474,7 @@ mod tests {
     fn m4_agent_paces_on_absolute_monotonic_deadlines() -> R {
         let mut out = Vec::new();
         let before = super::mono_ns();
-        let emitted = super::emit_load(&mut out, 100, 30, 256, "sess-2")?;
+        let emitted = super::emit_load(&mut out, 100, 30, 256, "sess-2", None)?;
         let after = super::mono_ns();
         let lines: Vec<&str> = std::str::from_utf8(&out)?.lines().collect();
         assert_eq!(lines.len(), 30);
