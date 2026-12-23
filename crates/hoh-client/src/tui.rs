@@ -916,6 +916,16 @@ fn require_width<T, E>(loaded: Result<T, E>, report: impl FnOnce(&str)) -> Resul
     })
 }
 
+/// Debug builds only: `HOH_DEBUG_TUI_WIDTH_FAIL` (any value) is a measured-width table that does not load, so the PTY
+/// test can see every way into the TUI end before the terminal changes (T07S4B2-R-1350). A release build has no switch.
+fn debug_width_fail() -> Result<(), ()> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("HOH_DEBUG_TUI_WIDTH_FAIL").is_some() {
+        return Err(());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 fn width_load_failure_reports_once_and_prevents_entry() {
@@ -945,7 +955,8 @@ fn run_with(mut app: App, state: &State, conn: &Conn, initial: Option<&Value>) -
         Ok(mouse) => mouse,
         Err(code) => return code,
     };
-    if let Err(exit) = require_width(canvas::load(), |message| say!("hoh：{message}")) {
+    let loaded = debug_width_fail().and_then(|()| canvas::load());
+    if let Err(exit) = require_width(loaded, |message| say!("hoh：{message}")) {
         return exit;
     }
     // Do not let the attach reader run ahead of the first frame while
@@ -3244,6 +3255,7 @@ mod debug_hooks_guard {
             "HOH_DEBUG_TUI_TRANSPORT",
             "HOH_DEBUG_TUI_SETMODE_REVISION",
             "HOH_DEBUG_TUI_SSE_LAST_EVENT_ID",
+            "HOH_DEBUG_TUI_WIDTH_FAIL",
             "HOH_DEBUG_TUI_WORKER_PANIC",
             "HOH_DEBUG_WRITER_WAIT",
             "HOH_DEBUG_HOLD_DIR",

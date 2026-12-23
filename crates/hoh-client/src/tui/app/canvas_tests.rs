@@ -473,3 +473,27 @@ fn every_ui_glyph_draws_as_itself_except_the_documented_bom() {
         assert_eq!(Some(observed_span(head)), expected_span(&g), "{g:?}");
     }
 }
+
+/// CR-048 decision 2, proof 1: an area larger than the frame, or beside it, is cut to it by every entry point.
+#[test]
+fn t07s4b2b_every_canvas_entry_point_cuts_its_area_to_the_frame() {
+    let mut term = Terminal::new(TestBackend::new(7, 3)).expect("terminal");
+    let text = [Line::from("中中中中中"), Line::from("one 中中 two")];
+    for area in [
+        Rect::new(0, 0, 40, 9),
+        Rect::new(5, 1, 40, 9),
+        Rect::new(6, 2, 1, 1),
+        Rect::new(9, 0, 4, 4),
+        Rect::new(0, 7, 4, 4),
+    ] {
+        term.draw(|f| {
+            canvas::lines(f, area, &text, Default::default());
+            canvas::line(f, area, "中中中中中");
+            canvas::page(f, area, &text);
+            let inner = canvas::panel(f, area, "中中中中中");
+            canvas::page(f, inner, &text);
+            canvas::clear(f, area);
+        })
+        .expect("draw");
+    }
+}
