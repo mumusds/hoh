@@ -807,9 +807,15 @@ class T10S2CRound(unittest.TestCase):
             return dict(path='m4/' + path, sha256=hashlib.sha256((ev / 'm4' / path).read_bytes()).hexdigest())
         self.bound(ev, 'fixture.json', dict(fixture=dict(record=ref('fixture/record.json'),
                                                          manifest=ref('fixture/manifest.json'))))
-        self.bound(ev, 'backfill/phase.json', dict(backfill_phase=dict(dict(status='PASS', clones=[
-            dict(clone=n, status='PASS', record=ref(f'backfill/{n}.json')) for n in ('backfill-normal', 'backfill-kill')
-            if (ev / f'm4/backfill/{n}.json').exists()]), **phase)))
+        summary = dict(dict(status='PASS', clones=[
+            dict(clone=n, status='PASS', reason=None, record=ref(f'backfill/{n}.json'))
+            for n in ('backfill-normal', 'backfill-kill') if (ev / f'm4/backfill/{n}.json').exists()]), **phase)
+        self.bound(ev, 'backfill/phase.json', dict(backfill_phase=summary))
+        # And the two phases that name these by theirs (phases.run_phase).
+        self.bound(ev, 'phases/fixture_verify.json', dict(phase='fixture_verify', status='PASS', mismatches=[],
+                                                          fixture_record=ref('fixture/record.json')))
+        self.bound(ev, 'phases/backfill.json', dict(phase='backfill', status='PASS', backfill_record=dict(
+            ref('backfill/phase.json'), clones=summary['clones'])))
 
     def clone_of(self, ev):
         return self.root / ('work' + ev.name[2:]) / 'backfill-normal'
@@ -988,6 +994,32 @@ class T10S2CRound(unittest.TestCase):
             ev = self.evidence()
             self.refer(ev, **change)
             self.assertEqual(self.refused(ev, 'EARLIER_NOT_PROVEN'), 1)
+
+    def test_s2c_records_that_contradict_each_other_start_nothing(self):
+        # S2C2-R-207: each of these is whole and named by its digest; what another one says of it is something else.
+        def entry(change):
+            def edit(ev):
+                clones = json.loads((ev / 'm4/backfill/phase.json').read_text())['backfill_phase']['clones']
+                clones[0].update(change)
+                self.refer(ev, clones=[{k: v for k, v in c.items() if v is not KeyError} for c in clones])
+            return edit
+
+        def phase(name, key, change):
+            def edit(ev):
+                data = json.loads((ev / f'm4/phases/{name}.json').read_text())
+                data[key] = None if change is None else dict(data[key], **change)
+                self.bound(ev, f'phases/{name}.json', data)
+            return edit
+        for why, change in (
+                ('the entry failed', entry(dict(status='FAIL'))), ('the entry says nothing', entry(dict(status=KeyError))),
+                *((f'{key}: {what}', phase(name, key, changed))
+                  for name, key in (('fixture_verify', 'fixture_record'), ('backfill', 'backfill_record'))
+                  for what, changed in (('another digest', dict(sha256='0' * 64)), ('another file', dict(path='m4/builds.json')),
+                                        ('none', None)))):
+            with self.subTest(why):
+                ev = self.evidence()
+                change(ev)
+                self.assertEqual(self.refused(ev, 'EARLIER_NOT_PROVEN'), 1)
 
     def test_s2c_round_takes_the_fixtures_own_two_clones_and_no_other(self):
         def clones(change):
@@ -1819,16 +1851,17 @@ class T10S2CWindows(unittest.TestCase):
         self.assertEqual(self.round.rss_windows(refused, self.idle())['reason'], 'OBSERVATION_INVALID')
 
     @staticmethod
-    def files(rows, clock, **change):
+    def files(rows, clock, host=9, tui=7, **change):
         """The two files a sampler that took these rows leaves, its facts changed so."""
         import rss_poll
-        made = rss_poll.Sampler(9, 7)
+        made = rss_poll.Sampler(host, tui)
         made.ended_by = 'stop'
         for row in rows or ():
-            made.t0 = row['t_mono_ns'] if made.t0 is None else made.t0
+            made.t0 = row['t_mono_ns'] - row['slot'] * 100_000_000 if made.t0 is None else made.t0
             made.take(row)
-        return {'rss-ticks.jsonl': None if rows is None else b''.join(json.dumps(r).encode() + b'\n' for r in rows),
-                'rss-facts.json': (json.dumps(made.facts(clock) | change, sort_keys=True) + '\n').encode()}
+            made.wrote(rss_poll.line(row))
+        return {'rss-ticks.jsonl': None if rows is None else b''.join(map(rss_poll.line, rows)),
+                'rss-facts.json': rss_poll.line(made.facts(clock) | change)}
 
     def test_s2c_the_samplers_files_count_only_whole_and_as_its_own_accounting_has_them(self):
         import rss_poll
@@ -1843,13 +1876,14 @@ class T10S2CWindows(unittest.TestCase):
             return dict(pid=pid, start_time=pid + 1, vm_rss_kib=60_000) if pid == 9 or made.ticks < 8 \
                 else dict(pid=pid, start_time=None, vm_rss_kib=None, gone='absent')
         with mock.patch.object(rss_poll, 'read', read):
-            made.run(emitted.append, lambda: made.ticks == 10)
+            made.run(lambda row: emitted.append(row) or made.wrote(rss_poll.line(row)), lambda: made.ticks == 10)
         made.ended_by = 'stop'
         facts = made.facts(clock)
         self.assertGreater(facts['skipped_slots'], 0)
         good = {'rss-ticks.jsonl': b''.join(json.dumps(r, sort_keys=True).encode() + b'\n' for r in emitted),
                 'rss-facts.json': (json.dumps(facts, sort_keys=True) + '\n').encode()}
-        self.assertEqual(self.round._sampled(good), (emitted, json.loads(json.dumps(facts))))
+        ours = dict(pid=9, start_time=10), dict(pid=7, start_time=8)
+        self.assertEqual(self.round._sampled(good, *ours), (emitted, json.loads(json.dumps(facts))))
         lines = good['rss-ticks.jsonl'].splitlines(keepends=True)
 
         def ticks(*rows):
@@ -1858,6 +1892,17 @@ class T10S2CWindows(unittest.TestCase):
         def said(**change):
             return {'rss-facts.json': (json.dumps(facts | change, sort_keys=True) + '\n').encode()}
         again = json.loads(lines[3]) | dict(slot=json.loads(lines[2])['slot'])
+
+        def rewritten(change, *skip):
+            """Rows changed so, and the facts that a sampler that wrote these very bytes would have."""
+            rows = [json.loads(line) for line in lines[len(skip):]]
+            change(rows)
+            return self.files(rows, clock)
+
+        def bound_to(ticks):
+            return {'rss-ticks.jsonl': ticks, 'rss-facts.json': rss_poll.line(facts | dict(
+                ticks_bytes=len(ticks), ticks_sha256=hashlib.sha256(ticks).hexdigest()))}
+        self.assertIsNotNone(self.round._sampled(rewritten(lambda _rows: None), *ours))
         for why, change in (
                 ('a tick removed', ticks(*lines[:3], *lines[4:])), ('the first one removed', ticks(*lines[1:])),
                 ('the last one removed', ticks(*lines[:-1])), ('a half line', ticks(*lines[:-1], lines[-1][:-9])),
@@ -1870,10 +1915,45 @@ class T10S2CWindows(unittest.TestCase):
                 ('another last tick', said(last_ns=1)), ('an error', said(error_count=1)), ('true for one', said(ticks=True)),
                 ('nobody gone', said(roles={r: dict(v, gone=dict(ticks=0, first_ns=None, last_ns=None))
                                             for r, v in facts['roles'].items()})),
-                ('its starter ended', said(ended_by='starter ended')), ('not its own', {'rss-facts.json': b'[]\n'})):
+                ('its starter ended', said(ended_by='starter ended')), ('not its own', {'rss-facts.json': b'[]\n'}),
+                # One digit less in one value, and nothing else (S2C2-R-200).
+                ('a digit less', ticks(*lines[:5], lines[5].replace(b'60000', b'6000', 1), *lines[6:])),
+                ('another digest', said(ticks_sha256='0' * 64)), ('another length', said(ticks_bytes=1)),
+                ('no digest', {'rss-facts.json': rss_poll.line({k: v for k, v in facts.items() if k != 'ticks_sha256'})}),
+                # Bytes that are the facts' own, and not as the sampler writes them.
+                ('a key twice', bound_to(good['rss-ticks.jsonl'].replace(b'{"host"', b'{"slot": 0, "host"', 1))),
+                ('reformatted', bound_to(good['rss-ticks.jsonl'].replace(b': ', b':'))),
+                ('two lines in one', bound_to(good['rss-ticks.jsonl'].replace(b'\n', b'\r\n'))),
+                # Whole and in agreement, but from the second slot on (S2C2-R-210, M2).
+                ('no slot 0', rewritten(lambda _rows: None, 'the first')),
+                # Of another process: one of the rows' pids, one of the facts'.
+                *((f'a row of another {role}', rewritten(lambda rows, role=role: rows[-1][role].update(pid=5)))
+                  for role in rss_poll.ROLES)):
             with self.subTest(why):
-                self.assertIsNone(self.round._sampled(good | change))
-        self.assertIsNone(self.round._sampled({}))
+                self.assertIsNone(self.round._sampled(good | change, *ours))
+        self.assertIsNone(self.round._sampled({}, *ours))
+        for why, host, tui in (('another host', dict(pid=5), ours[1]), ('another TUI', ours[0], dict(pid=5)),
+                               ('no host', None, ours[1]), ('the two exchanged', *ours[::-1])):
+            with self.subTest(why):
+                self.assertIsNone(self.round._sampled(good, host, tui))
+
+    def sampled(self, rows, clock):
+        """The two files of rss_poll.main when its ticks read these rows."""
+        import rss_poll
+
+        def run(made, emit, _stopped, _ready):
+            made.t0 = rows[0]['t_mono_ns']
+            for row in rows:
+                made.take(row)
+                emit(row)
+        root = Path(tempfile.mkdtemp(prefix='m4t10c2-'))
+        self.addCleanup(subprocess.run, ['rm', '-rf', '--', str(root)], check=True, timeout=60)
+        names = ('rss-ticks.jsonl', 'rss-facts.json', 'rss-ready.json')
+        with mock.patch.object(rss_poll.signal, 'signal'), mock.patch.object(rss_poll, 'die_with_starter', return_value=True), \
+                mock.patch.object(rss_poll, 'clock_identity', return_value=clock), mock.patch.object(rss_poll.Sampler, 'run', run):
+            self.assertEqual(rss_poll.main([str(rows[0][role]['pid']) for role in rss_poll.ROLES]
+                                           + [str(root / name) for name in names] + [str(os.getppid())]), 0)
+        return {name: (root / name).read_bytes() for name in names[:2]}
 
     def test_s2c_rss_is_judged_on_the_drivers_clock_over_both_windows_or_not_at_all(self):
         boot = dict(zip(('boot_id', 'time_ns'), self.model.boot))
@@ -1892,18 +1972,33 @@ class T10S2CWindows(unittest.TestCase):
             return [dict(t_mono_ns=t, slot=k, source='proc_status_vmrss', host=dict(host, vm_rss_kib=80_000),
                          tui=dict(tui, vm_rss_kib=tui_kib)) for k, t in enumerate(range(first, last + 1, 100_000_000))]
         with mock.patch.object(self.round, 'rss_windows', lambda *_a: minute):
-            judged = lambda **kw: self.round.rss_clause(self.model, dict(seen, **kw.pop('seen', {})),  # noqa: E731
-                                                        self.round._sampled(self.files(kw.pop('ticks', ticks()), kw.pop('clock', boot), **kw)))
+            # From the sampler's own files to the clause: one digit less in one value is never a number (S2C2-R-200).
+            rows = ticks()
+            rows[-1]['tui']['vm_rss_kib'] = 80_001
+            files = self.sampled(rows, boot)
+            for why, cut, reason in (('156 MiB', b'80001', 'RSS_IDLE'), ('a digit less', b'8001', 'OBSERVATION_INVALID')):
+                with self.subTest(why):
+                    one = self.round.Round(Path('/nowhere'), print)
+                    ticked = files['rss-ticks.jsonl'].replace(b'80001', cut)
+                    one.seen, one.files = dict(seen, driver_exit=0), dict(files, **{'rss-ticks.jsonl': ticked})
+                    one.judge(self.model, 'n')
+                    got = one.clauses['rss']
+                    self.assertEqual((got['status'], got.get('reason'), got.get('max_total_kib')),
+                                     ('FAIL', reason, 160_001 if reason == 'RSS_IDLE' else None), got)
+
+            def judged(ticks=ticks(), clock=boot, seen=seen, **kw):
+                files = self.files(ticks, clock, host['pid'], tui['pid'], **kw)
+                return self.round.rss_clause(self.model, seen, self.round._sampled(files, seen['host'], tui))
             self.assertEqual(judged()['status'], 'PASS', judged())
-            self.assertEqual(judged(ticks=ticks(80_000))['status'], 'FAIL', '156 MiB idle')
+            self.assertEqual(judged(ticks=ticks(80_000))['reason'], 'RSS_IDLE', '156 MiB idle')
             for why, change, reason in (
                     ('another clock', dict(clock=dict(boot, boot_id='b')), 'CLOCK_IDENTITY'),
                     ('an error', dict(errors=['x']), 'OBSERVATION_INVALID'), ('no facts', dict(errors=None),
                                                                             'OBSERVATION_INVALID'),
                     ('not stopped', dict(ended_by='starter ended'), 'OBSERVATION_INVALID'),
                     ('no ticks', dict(ticks=None), 'OBSERVATION_INVALID'), ('no tick', dict(ticks=[]), 'OBSERVATION_INVALID'),
-                    ('no host', dict(seen=dict(host=None)), 'OBSERVATION_INVALID'),
-                    ('another host', dict(seen=dict(host=dict(host, start_time=12))), 'RSS_IDENTITY')):
+                    ('no host', dict(seen=dict(seen, host=None)), 'OBSERVATION_INVALID'),
+                    ('another host', dict(seen=dict(seen, host=dict(host, start_time=12))), 'RSS_IDENTITY')):
                 with self.subTest(why):
                     got = judged(**change)
                     self.assertEqual((got['status'], got['reason']), ('FAIL', reason), got)

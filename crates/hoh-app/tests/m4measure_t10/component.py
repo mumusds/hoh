@@ -49,7 +49,7 @@ def view(d, exe, seen, files, nonce, out, sweep):
     markers, anchors = dict(tui_path.marker_facts(model), nonce=nonce), tui_path.anchor_facts(model)
     pace = tui_path.pace_facts(model)
     facts = tui_path.input_samples(model)
-    sampled = tui_round._sampled(files)
+    sampled = tui_round._sampled(files, seen['host'], tui_round._process(*model.tui))
     ticks, facts_of = sampled
     windows = tui_round.rss_windows(model, seen['idle'])
     keys = {r['key'] for r in rows if r['kind'] == 'input'}
