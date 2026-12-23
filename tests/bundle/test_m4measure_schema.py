@@ -45,7 +45,7 @@ def written(text):
 def lines():
     """schema.rs LINES: {(half, kind): (file:line, the fields' names)}."""
     table = part(source('schema.rs'), 'pub const LINES', '\n];')
-    rows = re.findall(r'line\(Half::(\w+), "(\w+)", "([\w.]+:\d+)", [RDV], Of::\w+, &\[(.*)\]\),', table)
+    rows = re.findall(r'line\(Half::(\w+), "(\w+)", "([\w./]+:\d+)", [RDV], Of::\w+, &\[(.*)\]\),', table)
     return {(half.lower(), kind): (at, set(re.findall(r'\("(\w+)"', fields))) for half, kind, at, fields in rows}
 
 
@@ -95,7 +95,7 @@ class T10S2BR6BFix2Schema(unittest.TestCase):
         self.assertEqual(sealed, names(ends))
 
     def test_s2b_r6b_fix2_each_cited_line_is_the_one_quoted(self):
-        cited = re.findall(r'\[([\w.]+):(\d+) `([^`]+)`\]', re.sub(r'\\\n\s*', '', source('schema.rs')).replace('\\"', '"'))
+        cited = re.findall(r'\[([\w./]+):(\d+) `([^`]+)`\]', re.sub(r'\\\n\s*', '', source('schema.rs')).replace('\\"', '"'))
         self.assertGreater(len(cited), 12)
         for name, line, quoted in cited:
             with self.subTest(cite=f'{name}:{line}'):

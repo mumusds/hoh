@@ -993,6 +993,96 @@ fn t10s2_driver_a_doubled_key_is_seen_as_a_mismatch_not_a_pass() -> R {
     Ok(())
 }
 
+/// The t10-block scenario over a real chain (after [`BOUND`]; argv: repo root hoh exe; m4measure_t10): a debug host with one
+/// 5 MiB Tool block, the driver's reaches in Focus and Workspace and a burst of events with 40 paced inputs at each size.
+const BLOCK: &str = include_str!("m4measure_t10/component.py");
+
+/// S2-C C1 (plan 5.2): over one attach to a real host on a real PTY, every marker is reached in both views by search, the
+/// first and the last by Home and End too; a round trip of pages and an edit under committed events keep the place; the
+/// inputs of a size run inside its bounded burst on their schedule, and the run's bound replay gives the same lines. The
+/// time of the 5 MiB block says nothing of the 100 MiB one.
+#[test]
+fn t10s2c_reaches_in_workspace_and_focus_on_a_real_pty() -> R {
+    let _one = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::Builder::new().prefix("m4t10s2c-").tempdir()?;
+    let output = Command::new("python3")
+        .arg("-c")
+        .arg(format!("{BOUND}{BLOCK}"))
+        .arg(repository())
+        .arg(root.path())
+        .arg(env!("CARGO_BIN_EXE_hoh"))
+        .arg(example()?)
+        .env(
+            "PYTHONPATH",
+            repository().join("crates/hoh-app/tests/m4measure_t10"),
+        )
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::null())
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    println!("{stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", without_env_values(&stderr));
+    let out: Value = serde_json::from_str(stdout.lines().last().ok_or("no record")?)?;
+    // The run: complete, bound, and nothing of it left.
+    for (key, want) in [
+        ("said", json!([])),
+        ("errors", json!([])),
+        ("stops", json!([])),
+        ("cancel", json!([])),
+        ("problems", json!([])),
+        ("ended", json!(true)),
+    ] {
+        assert_eq!(out[key], want, "{key}: {out}");
+    }
+    assert_eq!(out["driver"]["exit"], 0, "{out}");
+    // Both clauses on the converters' facts, every view and way named.
+    assert_eq!(
+        out["marker_clause"],
+        json!({"status": "PASS", "early": 0, "foreign": 0, "reached": [
+            "first/focus/page", "first/focus/search", "first/workspace/page", "first/workspace/search",
+            "last/focus/page", "last/focus/search", "last/workspace/page", "last/workspace/search",
+            "middle/focus/search", "middle/workspace/search"]}),
+    );
+    assert_eq!(out["anchor_clause"]["status"], "PASS", "{out}");
+    // The searches at the second size have their own hits (Q6: per size).
+    let wide: Vec<&Value> = out["markers"]["reaches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["size"] == "180x40" && r["via"] == "search")
+        .map(|r| &r["marker"])
+        .collect();
+    assert_eq!(wide, ["middle", "last"]);
+    // The paced inputs: all sent, each at or after its slot, inside the load; a reach is no sample.
+    for (k, size) in ["80x24", "180x40"].into_iter().enumerate() {
+        let pace = &out["pace"]["sizes"][k];
+        assert_eq!(pace["size"], size, "{pace}");
+        assert_eq!(pace["inputs"], 40, "{pace}");
+        let late = pace["late_ns"].as_array().ok_or("no lateness")?;
+        assert!(late.iter().all(|ns| int(ns) >= 0), "{pace}");
+        assert!(int(&pace["events"]) >= 20, "{pace}");
+    }
+    assert_eq!(
+        out["sampled"],
+        json!([
+            "ask",
+            "find",
+            "paced_erase",
+            "paced_page",
+            "paced_scope",
+            "paced_type",
+            "query",
+            "resize"
+        ])
+    );
+    assert_eq!(out["corruptions"]["survived"], json!([]), "{out}");
+    assert!(int(&out["corruptions"]["total"]) > 0, "{out}");
+    Ok(())
+}
+
 /// The sweep of tests/bundle/test_m4measure_bound.py over a real run (argv: repo dir): its counts.
 const SWEEP: &str = r##"
 import json, sys, unittest

@@ -2565,7 +2565,7 @@ fn t10s2b_r6b_fix2_the_drivers_records_are_the_schemas() -> R {
         .filter(|r| !reached.contains(r) && !UNREACHED.contains(&r.as_str()))
         .collect();
     assert!(missed.is_empty(), "rows no run reaches: {missed:?}");
-    assert_eq!(line_kinds(&table, Half::Driver), 21);
+    assert_eq!(line_kinds(&table, Half::Driver), 22);
     Ok(())
 }
 

@@ -1363,7 +1363,7 @@ const NS_OF_MS: u64 = 1_000_000;
 const NS_OF_S: u64 = 1_000_000_000;
 
 /// `tui --dir D --project P --run RUN --hoh HOH --tui-unit U --slice S [--no-expansion] [--sizes 80x24,180x40]
-/// [--inputs N] [--submits] [--plan F] [--scenario t05-blocks] [--bound-ms B] [--settle-ms Q] [--first-screen-s T] [--no-capture]
+/// [--inputs N] [--submits] [--plan F] [--scenario NAME] [--bound-ms B] [--settle-ms Q] [--first-screen-s T] [--no-capture]
 /// [--capture-cap BYTES] [--pause-write-out MARKER]` (the last two for tests only; the cap is recorded in every output).
 /// `--no-capture`: the perturbation arm (B7), its proxy's too: the live journals alone, `capture: off` in every output, no
 /// observation.
@@ -1725,12 +1725,15 @@ fn end_child(child: &mut Child, seconds: i64) -> Value {
 }
 
 mod t05;
+mod t10;
 
 /// The same tagged plan is parsed at admission and from the digest-bound bytes on replay.
-/// The original editor plan remains an array. Only the named scenario takes an object.
+/// The original editor plan remains an array. An object is the plan of the scenario its `scenario` tag names, each with a
+/// closed parser of its own; any other name is refused.
 enum Program {
     Editor(Vec<Phase>),
     Blocks(Box<t05::Plan>),
+    Block(Box<t10::Plan>),
 }
 
 impl Program {
@@ -1747,6 +1750,7 @@ impl Program {
         match self {
             Self::Editor(p) => Ok(p.first().ok_or("an empty plan")?.size),
             Self::Blocks(_) => Ok(t05::SIZE),
+            Self::Block(_) => Ok(t10::SIZES[0]),
         }
     }
 
@@ -1755,6 +1759,7 @@ impl Program {
             Self::Editor(_) if !opts.given("scenario") => Ok(()),
             Self::Editor(_) => Err("scenario requires a matching plan".into()),
             Self::Blocks(plan) => plan.validate_options(opts, project),
+            Self::Block(plan) => plan.validate_options(opts, project),
         }
     }
 
@@ -1762,6 +1767,7 @@ impl Program {
         match self {
             Self::Editor(p) => plan_types(token, p),
             Self::Blocks(plan) => plan.types(token),
+            Self::Block(plan) => plan.types(token),
         }
     }
 
@@ -1769,6 +1775,7 @@ impl Program {
         match self {
             Self::Editor(p) => section.plan(&p),
             Self::Blocks(plan) => plan.execute(section),
+            Self::Block(plan) => plan.execute(section),
         }
     }
 }
@@ -1858,7 +1865,11 @@ mod tests {
 
     /// The section's start on a real PTY (the slave raw, as the TUI sets it), its store holding the driver's `begin`
     /// line: the live Env (leaked: a test's process ends with it) and the slave.
-    fn live(dir: &Path, start: Start, command: Option<Command>) -> (&'static Live, OwnedFd) {
+    pub(super) fn live(
+        dir: &Path,
+        start: Start,
+        command: Option<Command>,
+    ) -> (&'static Live, OwnedFd) {
         let (master, slave) = open_pty(start.size).unwrap();
         raw(&slave);
         let store = Arc::new(Store::new(tui_env::CAP, false, &[]));
@@ -1880,7 +1891,7 @@ mod tests {
         (Box::leak(Box::new(live)), slave)
     }
 
-    fn start_of(plan: &[u8], first: Size, bound_ms: i64) -> Start {
+    pub(super) fn start_of(plan: &[u8], first: Size, bound_ms: i64) -> Start {
         Start {
             plan_len: plan.len() as u64,
             plan_sha256: digest(plan),
@@ -1988,12 +1999,12 @@ mod tests {
     /// tests' own reading of it, the measurement's is tui_path.derive): per input its id `<size>/<k>`, its outcome
     /// and frame; a seen input confirmed by a later passing check of a one-line draft is a sample, retracted by a
     /// failing one.
-    struct View {
+    pub(super) struct View {
         lines: Vec<Value>,
     }
 
     impl View {
-        fn of(journal: &[u8]) -> View {
+        pub(super) fn of(journal: &[u8]) -> View {
             View {
                 lines: std::str::from_utf8(journal)
                     .unwrap()
@@ -2007,12 +2018,12 @@ mod tests {
             &self.lines[usize::try_from(int(seq)).unwrap()]
         }
 
-        fn kind(&self, kind: &str) -> Vec<&Value> {
+        pub(super) fn kind(&self, kind: &str) -> Vec<&Value> {
             self.lines.iter().filter(|l| l["kind"] == kind).collect()
         }
 
         /// Every input: (its line, its id, its outcome status or "timeout" or null, its frame line or null).
-        fn inputs(&self) -> Vec<(Value, String, Value, Value)> {
+        pub(super) fn inputs(&self) -> Vec<(Value, String, Value, Value)> {
             let mut out = Vec::new();
             let mut k: BTreeMap<i64, usize> = BTreeMap::new();
             for i in self.kind("input") {
@@ -2913,9 +2924,23 @@ mod tests {
         h.close(std::thread::spawn(|| {}));
     }
 
-    /// A whole section over a scripted TUI on the slave (its child only holds the terminal: `setsid --ctty sleep`), then
-    /// the driver's write-out and its file replay: (the journal, the driver's part of the replay).
+    /// [`run_over`] the editor's echo.
     fn whole_run(plan: &Value, delays: &[(&'static str, u64)]) -> (View, Value) {
+        let small = size("80x24");
+        let (view, report, _) = run_over(plan, delays, |slave, _| {
+            echo_on(slave, small, Some(ratatui_frame(small, "")))
+        });
+        (view, report)
+    }
+
+    /// A whole section over a scripted TUI on the slave (`fake`, given the run's directory; its child only holds the
+    /// terminal: `setsid --ctty sleep`), then the driver's write-out and its file replay: (the journal, the driver's part
+    /// of the replay, the run's directory).
+    pub(super) fn run_over(
+        plan: &Value,
+        delays: &[(&'static str, u64)],
+        fake: impl FnOnce(OwnedFd, &Path) -> std::thread::JoinHandle<()>,
+    ) -> (View, Value, tempfile::TempDir) {
         let small = size("80x24");
         let dir = tempfile::Builder::new()
             .prefix("t10s2bw-")
@@ -2938,7 +2963,7 @@ mod tests {
             let delay = Duration::from_millis(*ms);
             live.line_delay.borrow_mut().insert(kind, delay);
         }
-        let fake = echo_on(slave, small, Some(ratatui_frame(small, "")));
+        let fake = fake(slave, dir.path());
         let ended = Section::new(live).unwrap().run();
         let mut child = live.take_child().unwrap();
         child.kill().unwrap();
@@ -2969,7 +2994,7 @@ mod tests {
         assert_eq!(sources.len(), 4, "{sources:?}");
         assert_eq!(ended.code, 0, "{}", report["journal"]);
         assert!(out.errors.is_empty() && matches!(exit, Ok(true)), "{out:?}");
-        (View::of(&std::fs::read(journal).unwrap()), report)
+        (View::of(&std::fs::read(journal).unwrap()), report, dir)
     }
 
     /// B1: an input's visible time is the stamp of its first satisfying `frame` line, not the `out` line's and not the

@@ -26,7 +26,7 @@ from test_m4measure_tui import valid_run  # noqa: E402
 SEALED = {'proxy': ('proxy-calls.jsonl', 'proxy-c2h.bin', 'proxy-h2c.bin', 'proxy.jsonl'),
           'driver': ('driver-calls.jsonl', 'driver-pty.bin', 'driver-plan.json', 'driver.jsonl')}
 CONVERTERS = ('attach_window', 'cache_facts', 'cache_verdict', 'command_facts', 'detach_sample', 'input_samples',
-              'input_verdict')
+              'input_verdict', 'marker_facts', 'anchor_facts', 'pace_facts')
 NAME = 'tui-service-1'
 
 

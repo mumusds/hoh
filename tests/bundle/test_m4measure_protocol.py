@@ -45,10 +45,12 @@ class T10S2BR6BFix2Protocol(unittest.TestCase):
     def test_s2b_r6b_fix2_the_list_holds_every_file_constant(self):
         exact, proxys = self.entries('Exact'), self.entries('Proxy')
         holds = set(re.findall(r'Name::Hold\("(\w+)"\)', self.table))
+        bursts = set(re.findall(r'Name::Burst\("(\w+)"\)', self.table))
         files = {f'tui_env::{n}' for n, v in self.own.items()
                  if re.search(r'^[a-z][\w.-]*$', v) and n not in ('PTY_NAME',)}
         self.assertEqual(exact | proxys, files | proxys | {'proxy_env::DRIVER_INVALID', 'proxy_env::TOKEN_VERDICT'})
         self.assertEqual(holds, {'json', 'on', 'off'})
+        self.assertEqual(bursts, holds)
         # The proxy's own three are no mark of a driver's run: a proxy started without a driver leaves them too.
         self.assertEqual(proxys, {'tui_env::PROXY_READY', 'tui_env::PROXY_STDERR', 'proxy_env::JOURNAL'})
         # One entry a file: a constant of each module with the same name is two files, never one for both (R-1751).
@@ -70,9 +72,13 @@ class T10S2BR6BFix2Protocol(unittest.TestCase):
         called = re.findall(r'\.(?:write_file|wait_file)\(\s*&?(?:tui_env::)?(hold_file\([^)]*\)|[^,]+?),', self.tui)
         self.assertEqual(sorted(set(called)), ['REGISTERED', 'file', 'hold_file(k, "json")', 'hold_file(k, "off")',
                                                'hold_file(k, "on")'])
+        # A scenario's own calls (tui/t10.rs): its size's burst files alone, by their one constructor.
+        block = re.sub(r'\s+', ' ', shipped('tui/t10.rs'))
+        called = re.findall(r'\.(?:write_file|wait_file)\( ?&?([^,]+, "\w+"\)|[^,]+?),', block)
+        self.assertEqual(called, [f'burst_file(size, "{ext}")' for ext in ('json', 'on', 'off')])
         # No file name is spelled in the driver's code beside the constants.
         env = re.sub(r'(?m)^pub const \w+: &str = .*$', '', self.env)
-        for text, spelled in ((self.tui, ['"release"']), (env, [])):   # tui.rs: the `release` line's kind
+        for text, spelled in ((self.tui, ['"release"']), (env, []), (block, [])):   # tui.rs: the `release` line's kind
             code = re.sub(r'(?m)//.*$', '', text)
             names = re.findall(r'"(?:[\w-]+\.(?:jsonl?|bin|tmp|stdout|stderr|on|off)|release)"', code)
             self.assertEqual(names, spelled)
