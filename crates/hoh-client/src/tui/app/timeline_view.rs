@@ -446,11 +446,15 @@ impl App {
         }
     }
 
-    /// D4: the marker on a row that starts no block; a row as wide as the list is cut for it, never widened.
+    /// D4: the marker on a row that starts no block; a row as wide as the list is cut for it, never widened. The
+    /// ellipsis says the row continues the marked block, so text starting with `#<n>` there does not read as the
+    /// number of the selected event (PK5A-R-100).
     pub(super) fn mark_inside(&self, laid: &mut Laid, at: usize, width: usize) {
         if let Some(line) = laid.lines.get_mut(at) {
-            let text = cut(&line.to_string(), width.saturating_sub(2), self.look.icons);
-            *line = Line::from(format!("> {text}"));
+            let icons = self.look.icons;
+            let mark = format!("> {} ", Icon::Ellipsis.glyph(icons));
+            let row = format!("{mark}{}", line.to_string().trim_start());
+            *line = Line::from(cut(&row, width, icons));
         }
     }
 
