@@ -87,7 +87,7 @@ def block_run():
         d.key(name, '>', start, latency=SLOW if k == 3 else FAST)
         if k == 1:
             d.sight('workspace', 'edit', text=FIRST[0], event=9)
-    for ident, at in zip('7 8 9 10 11'.split(), LOAD):
+    for ident, at in zip('7 8 9 10 11 12'.split(), LOAD):
         p.event(stream, ident, at)
     d.end_phase(8 * S)
     d.exit_at = 9 * S
@@ -238,9 +238,9 @@ class T10S2CSights(unittest.TestCase):
         self.assertEqual(drawn(7, 7), (0, 'FAIL', 'ANCHOR_UNOBSERVED'))
         self.assertEqual(drawn(9, 7), (0, 'FAIL', 'ANCHOR_UNOBSERVED'))
         self.assertEqual(drawn(8, 9), (1, 'PASS', None))
-        # Only what the proxy forwarded counts: the numbers are of 7 to 11.
-        self.assertEqual(drawn(7, 900), (4, 'PASS', None))
-        self.assertEqual(drawn(11, 900), (0, 'FAIL', 'ANCHOR_UNOBSERVED'))
+        # Only what the proxy forwarded counts: the numbers are of 7 to 12.
+        self.assertEqual(drawn(7, 900), (5, 'PASS', None))
+        self.assertEqual(drawn(12, 900), (0, 'FAIL', 'ANCHOR_UNOBSERVED'))
 
     def test_s2c_a_sight_that_contradicts_its_lines_makes_the_run_invalid(self):
         sights = [line for line in self.driver if line['kind'] == 'sight']
@@ -366,9 +366,11 @@ class T10S2CClasses(unittest.TestCase):
         paced = tui_path.input_samples(m)['samples'][-6:]
         self.assertEqual([s['start_mono_ns'] for s in paced], STARTS)
         self.assertEqual([s['latency_ns'] for s in paced], [FAST, FAST, FAST, SLOW, FAST, FAST])
+        # The gap: the event after LOAD[0] minus the `body` line before LOAD[0]'s, that of event 6 (1.45 s): a load of one event
+        # before the inputs is not proved to have been under way (E7).
         self.assertEqual(tui_path.pace_facts(m), {'invalid': [], 'sizes': [
             {'size': '80x24', 'inputs': 6, 'late_ns': LATE, 'span_ns': 248 * MS, 'events': 3,
-             'before_mono_ns': LOAD[0], 'after_mono_ns': LOAD[-2], 'max_gap_ns': 228 * MS}]})
+             'before_mono_ns': LOAD[0], 'after_mono_ns': LOAD[-2], 'max_gap_ns': LOAD[1] - 1450 * MS}]})
 
     def test_s2c_a_paced_input_before_its_slot_makes_the_run_invalid(self):
         n = [line['key'] for line in self.driver if line['kind'] == 'input'].index('paced_erase')
