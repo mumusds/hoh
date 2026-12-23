@@ -57,6 +57,7 @@ WIDTH_CASES = (
     "cursor-eligible-2",
     "cursor-safe-2",
     "cursor-safe-4",
+    "narrow-safe-4",
 )
 
 # (path, tmux mouse on) for every variant the matrix must finish.

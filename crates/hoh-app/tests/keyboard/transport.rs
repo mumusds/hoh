@@ -1587,7 +1587,8 @@ pub(crate) fn measure(kind: Kind) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
     let foreman = dir.join("foreman.py");
     fs::write(&foreman, FOREMAN_PY)?;
     // From here a pane running the foreman may start: the owned dir then waits for it (`foreman_settled`).
-    sup.temp.foreman = true;
+    // The direct launch starts the recorder itself.
+    sup.temp.foreman = !matches!(kind, Kind::Direct);
     let script = dir.join("pane.sh");
     // The recorder is the foreman's child, as hoh is in the keyboard phase: a STOPped recorder is
     // CONTed and ended when the test dies (T07S3B-R-101).

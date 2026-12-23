@@ -115,7 +115,14 @@ fn cases(width: u16, picked: &Clusters) -> Vec<Case> {
     let mut cases = Vec::new();
     for ruler in [false, true] {
         let tail = if ruler { "-ruler" } else { "" };
-        let mut add = |name: &str, before: u16, cluster: &Cluster, at| {
+        // `left`: the columns left on the row for the cluster; it stays if they are enough.
+        let mut add = |name: &str, left: u16, cluster: &Cluster| {
+            let before = width - left;
+            let at = if cluster.span <= left {
+                (0, before)
+            } else {
+                (1, 0)
+            };
             cases.push(Case {
                 name: format!("{name}{tail}"),
                 before,
@@ -124,18 +131,18 @@ fn cases(width: u16, picked: &Clusters) -> Vec<Case> {
                 at,
             });
         };
-        add("last-column", width - 1, &picked.eligible, (1, 0));
-        add("last-column-end", width - 1, &picked.eligible_end, (1, 0));
+        let (safe2, safe4) = (&picked.safe2, &picked.safe4);
+        add("last-column", 1, &picked.eligible);
+        add("last-column-end", 1, &picked.eligible_end);
         add(
             "exact-fit-eligible-2",
-            width - 2,
+            picked.eligible.span,
             &picked.eligible,
-            (0, width - 2),
         );
-        add("exact-fit-safe-2", width - 2, &picked.safe2, (0, width - 2));
-        add("exact-fit-safe-4", width - 4, &picked.safe4, (0, width - 4));
-        add("one-over-safe-2", width - 1, &picked.safe2, (1, 0));
-        add("one-over-safe-4", width - 3, &picked.safe4, (1, 0));
+        add("exact-fit-safe-2", safe2.span, safe2);
+        add("exact-fit-safe-4", safe4.span, safe4);
+        add("one-over-safe-2", safe2.span - 1, safe2);
+        add("one-over-safe-4", safe4.span - 1, safe4);
     }
     cases
 }
@@ -246,6 +253,13 @@ impl Stream {
         let mut parser = vt100::Parser::new(size(self.was.0)?, size(self.was.1)?, 0);
         parser.process(&self.before);
         parser.screen_mut().set_size(size(rows)?, size(cols)?);
+        // Saved and restored: the cursor and the attributes are the program's.
+        parser.process(b"\x1b7\x1b[m");
+        for row in 1..=rows {
+            let full = LEFT.repeat(cols.into());
+            parser.process(format!("\x1b[{row};1H{full}").as_bytes());
+        }
+        parser.process(b"\x1b8");
         let mut written = Vec::new();
         let mut rest = self.frame.as_slice();
         while let Some((start, text)) = clusters
@@ -306,50 +320,85 @@ impl Screen {
         self.parser.screen().cursor_position()
     }
 
-    fn cell(&self, y: u16, x: u16) -> String {
-        match self.held(y, x) {
-            Held::Text(text, _) => text,
-            _ => String::new(),
+    /// The columns the terminal itself holds `text` in, from `(y, at)` on: a wide cell with its continuation is two.
+    fn columns_of(&self, y: u16, at: u16, text: &str) -> Result<u16, String> {
+        let (mut x, mut got) = (at, String::new());
+        while got != text {
+            let held = self.held(y, x);
+            let Held::Text(more, wide) = &held else {
+                return Err(format!(
+                    "row {y} column {x}: {held:?} behind {got:?}, expected {text:?} from column {at}"
+                ));
+            };
+            got.push_str(more);
+            if !text.starts_with(&got) {
+                return Err(format!(
+                    "row {y} column {x}: {got:?}, expected {text:?} from column {at}"
+                ));
+            }
+            x += 1;
+            if *wide {
+                let next = self.held(y, x);
+                if next != Held::Tail {
+                    return Err(format!(
+                        "row {y} column {x}: {next:?} behind the wide {got:?}"
+                    ));
+                }
+                x += 1;
+            }
         }
+        Ok(x - at)
     }
 
-    /// Every head at its columns, and nothing in any other column of the row.
+    /// Every head in exactly its columns of row `y`, inside the terminal, and nothing in any other column.
     fn holds(&self, y: u16, heads: &[Head]) -> Result<(), String> {
         let width = self.size.1;
+        let empty = |mut columns: std::ops::Range<u16>| {
+            let text = columns.find_map(|x| match self.held(y, x) {
+                Held::Unwritten | Held::Blank => None,
+                held => Some((x, held)),
+            });
+            text.map_or(Ok(()), |(x, held)| {
+                Err(format!("row {y} column {x}: {held:?}, expected it empty"))
+            })
+        };
         let mut x = 0;
         for (at, text, span) in heads {
-            for gap in x..*at {
-                let got = self.cell(y, gap);
-                if !got.trim().is_empty() {
-                    return Err(format!("row {y} column {gap}: {got:?}, expected it empty"));
-                }
-            }
-            let got: String = (*at..at + span).map(|x| self.cell(y, x)).collect();
-            if got != *text || self.cell(y, *at).is_empty() {
+            empty(x..*at)?;
+            let columns = self.columns_of(y, *at, text)?;
+            if columns != *span {
                 return Err(format!(
-                    "row {y} columns {at}..{}: {got:?}, expected {text:?}",
-                    at + span
+                    "row {y} column {at}: the terminal holds {text:?} in {columns} columns, expected {span}"
                 ));
             }
             x = at + span;
-        }
-        for rest in x..width {
-            let got = self.cell(y, rest);
-            if !got.trim().is_empty() {
-                return Err(format!("row {y} column {rest}: {got:?}, expected it empty"));
+            if x > width {
+                return Err(format!("row {y}: {text:?} ends at {x} of {width}"));
             }
         }
-        Ok(())
+        empty(x..width)
     }
 
-    /// Nothing reads the cursor at the cluster yet: only where hoh put it after the frame.
+    /// Wherever the frame wrote `cluster` at `(y, at)`, the terminal's cursor was `span` columns on directly after the
+    /// cluster's bytes. A cursor that wrote the last column waits behind it: column `width`.
     fn cursor_after(&self, y: u16, at: u16, cluster: &Cluster) -> Result<(), String> {
         let (text, want) = (&cluster.text, (y, at + cluster.span));
-        let here = self.written.iter().find(|w| w.at == (y, at));
-        if here.is_some_and(|w| w.after != want && w.text != *text) {
-            return Err(format!("{text:?}, expected {want:?}"));
+        let mut here = self
+            .written
+            .iter()
+            .filter(|w| w.at == (y, at) && w.text == *text)
+            .peekable();
+        if here.peek().is_none() {
+            return Err(format!(
+                "the frame never wrote {text:?} at row {y} column {at}"
+            ));
         }
-        Ok(())
+        here.find(|w| w.after != want).map_or(Ok(()), |w| {
+            Err(format!(
+                "directly after the bytes of {text:?} at row {y} column {at} the cursor is at {:?}, expected {want:?}",
+                w.after
+            ))
+        })
     }
 }
 
@@ -387,14 +436,14 @@ fn judge(
 fn accepted(case: &Case, y: u16, screen: &Screen, pane: Option<&Pane>) -> Result<Value, String> {
     let named = |by: i16, layer: &str, what: &str| {
         format!(
-            "{} ({:?}, {} columns{}, {} cells before it), {layer}: {what}",
+            "{} ({}, {} columns{}, {} cells before it), {layer}: {what}",
             case.name,
-            case.cluster.text.escape_unicode().to_string(),
+            case.cluster.text.escape_unicode(),
             case.cluster.span,
             if by == 0 {
                 String::new()
             } else {
-                format!(" expected as {by:+}")
+                format!(" judged with a span {by:+}")
             },
             case.before
         )
@@ -474,20 +523,41 @@ impl Pane {
         }))
     }
 
+    /// Every head at its columns of row `y` and blanks everywhere else, counted in tmux's own cells: `-N` prints one
+    /// blank for each cell of the line that nobody wrote and nothing for the second half of a wide one, and tmux keeps
+    /// a line a quarter, half or all of the pane wide (tmux 3.6 grid.c, `grid_expand_line`). So a head tmux holds in
+    /// another number of columns leaves a row of a length it never has.
     fn holds(&self, y: u16, width: u16, heads: &[Head]) -> Result<(), String> {
         let got = self.rows.get(usize::from(y)).map_or("", String::as_str);
-        let want = text_of(heads);
-        let used: u16 = heads.iter().map(|(_, _, n)| n).sum();
-        let rest = got.strip_prefix(want.as_str());
-        match rest {
-            Some(rest)
-                if rest.chars().all(|c| c == ' ')
-                    && usize::from(used) + rest.len() <= usize::from(width) =>
-            {
-                Ok(())
-            }
-            _ => Err(format!("pane row {y}: {got:?}, expected {want:?}")),
+        let (mut rest, mut x) = (got, 0);
+        for (at, text, span) in heads {
+            let gap = " ".repeat(usize::from(at.saturating_sub(x)));
+            rest = rest
+                .strip_prefix(gap.as_str())
+                .and_then(|rest| rest.strip_prefix(text.as_str()))
+                .ok_or_else(|| {
+                    format!("pane row {y}: {got:?}, expected {text:?} at column {at}")
+                })?;
+            x = at + span;
         }
+        if rest.chars().any(|c| c != ' ') {
+            return Err(format!(
+                "pane row {y}: {rest:?} from column {x}, expected blanks"
+            ));
+        }
+        let columns = usize::from(x) + rest.len();
+        if ![width / 4, width / 2, width]
+            .map(usize::from)
+            .contains(&columns)
+        {
+            return Err(format!(
+                "pane row {y}: {} blanks behind column {x} make {columns} columns; tmux keeps a line {}, {} or {width}",
+                rest.len(),
+                width / 4,
+                width / 2
+            ));
+        }
+        Ok(())
     }
 }
 
