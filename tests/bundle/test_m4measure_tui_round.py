@@ -2,7 +2,7 @@
 its place, preconditions, cleanup and record (tui_round.py, measure.py) with every start faked. The product side of the same
 code runs in crates/hoh-app/tests/m4measure_tui.rs's component row; the million-event round itself is the lead's. Nothing
 here is measurement evidence, and no test name carries a TEST id."""
-import ast, hashlib, http.server, json, os, re, subprocess, sys, tempfile, threading, time, types, unittest
+import ast, contextlib, hashlib, http.server, json, os, re, signal, subprocess, sys, tempfile, threading, time, types, unittest
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
@@ -315,6 +315,11 @@ class T10S2CCloneChain(unittest.TestCase):
         self.assertEqual({r['attempt_id'] for r in chain.facts['attempts']}, {READER_ATTEMPT, APPENDER_ATTEMPT})
         self.assertEqual((block['block_id'], block['parts'], block['bytes']), (BLOCK, 400, 104_857_600))
         self.assertEqual(chain.served(PART - 2, 4), b'AABB')
+        # The reader's thread takes none of the signals the round holds back.
+        status = Path(f'/proc/self/task/{chain.thread.native_id}/status').read_text()
+        held = int(re.search(r'^SigBlk:\s*([0-9a-f]+)$', status, re.M)[1], 16)
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            self.assertTrue(held >> (sig - 1) & 1, sig)
         # Its clients: the attach that starts the host, then Run L; numbered after every other path's.
         clients = [c[1:] for c in priv.calls if c[0] == 'client']
         self.assertEqual([c[:3] for c in clients], [(301, 'attach', FIXTURE_RUN), (302, '-p', 'm4 load tui-block')])
@@ -367,8 +372,8 @@ class T10S2CCloneChain(unittest.TestCase):
         # hook.
         known = {'hashlib', 'http.client', 'importlib.machinery', 'importlib.util', 'json', 'os', 'pathlib', 're', 'shutil',
                  'subprocess', 'sys', 'threading', 'time', 'urllib.parse', 'uuid',
-                 'candidate_readback', 'collect', 'deadline', 'judge', 'lifecycle', 'owned', 'phases', 'private', 'proc',
-                 'setup', 'socket', 'tui_bind', 'tui_judge', 'tui_path', 'tui_setup'}
+                 'candidate_readback', 'collect', 'contextlib', 'deadline', 'judge', 'lifecycle', 'owned', 'phases', 'private',
+                 'proc', 'setup', 'signal', 'socket', 'tui_bind', 'tui_judge', 'tui_path', 'tui_setup'}
         for name in ('tui_setup.py', 'tui_round.py', 'fixtures/t10_claude.py', 'fixtures/t10_codex'):
             source = PKG / name
             if name == 'tui_round.py' and not source.exists():
@@ -414,6 +419,23 @@ class T10S2CCloneChain(unittest.TestCase):
             rows = ledger.close()
         self.assertEqual([(r['kind'], r['ended']) for r in rows], [('host', True), ('run', False)])
         self.assertEqual(rows[1]['stop']['ok'], False)
+
+    def test_s2c_no_exchange_outlives_the_rounds_bound(self):
+        import http.client
+        ledger = owned.Owned('test-tui-block')
+        chain, host, priv = chain_of(self, ledger)
+        chain.prepare()
+        chain.start_host()
+        asked, original = [], http.client.HTTPConnection
+        with mock.patch.object(http.client, 'HTTPConnection', lambda *a, **kw: asked.append(kw['timeout']) or original(*a, **kw)):
+            for left, most in ((60, setup.HTTP_S), (2, 2)):
+                chain.end = Deadline.after(left)
+                chain.snapshot(FIXTURE_RUN)
+                chain.artifact('part-0')
+                self.assertEqual(len(asked), 2)
+                self.assertTrue(all(most - 1 < t <= most for t in asked), asked)
+                asked.clear()
+        ledger.close()
 
     def test_s2c_an_attempt_outside_the_host_refuses_the_round(self):
         for change in (dict(tracking='proc'), dict(cgroup='/sys/fs/cgroup/elsewhere/a')):
@@ -473,9 +495,48 @@ class T10S2CAgents(unittest.TestCase):
                     self.assertEqual(json.loads((Path(d) / 'out.jsonl').read_text())['role'], 't10reader')
 
 
-LIMITS = dict(debug_integration=500, release_build=100, fixture_verify=20, backfill=100, measure=2000)
 JUDGED = ('input', 'rss', 'markers', 'anchors', 'cache')
 DEFERRED = ('event', 'windows', 'start_identity')
+
+
+def signalled(root, at):
+    """The body of the child that test_s2c_a_signal_waits_for_the_clean_up_and_the_record signals: one measure phase whose
+    handler raises; it says where it is and goes on when told."""
+    import collect, release
+    test = T10S2CRound()
+    test.setUp()
+    test.root = Path(root)
+
+    def interrupted(sig, _frame):
+        raise release.Interrupted(sig)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupted)
+
+    def here(place, told=True):
+        print(place, flush=True)
+        if told:
+            sys.stdin.readline()
+
+    def session(_this, ledger):
+        ledger.register('host', 'h', stop=lambda: at == 'publish' or here('stop') or dict(ok=True), ended=lambda: True)
+        if at == 'session':
+            here('session')
+    original = collect.subrecord
+
+    def subrecord(evidence, name, record, raw):
+        if at == 'publish' and name == 'tui-block':
+            here('publish')
+        return original(evidence, name, record, raw)
+    ev, raised = test.evidence(), None
+    with mock.patch.object(collect, 'subrecord', subrecord):
+        try:
+            test.measured(ev, session)
+        except release.Interrupted as exc:
+            raised = int(exc.sig)
+    said = json.loads((ev / 'm4/tui-block/session.json').read_text())
+    print(json.dumps(dict(raised=raised, failures=test.record(ev)['failures'], ended=[r['ended'] for r in said['resources']],
+                          later=[int(s) for s in signal.sigpending()])), flush=True)
+    test.doCleanups()
 
 
 class T10S2CRound(unittest.TestCase):
@@ -488,9 +549,7 @@ class T10S2CRound(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp(prefix='m4t10c2-'))
         self.addCleanup(subprocess.run, ['rm', '-rf', '--', str(self.root)], check=True, timeout=60)
         self.said, self.order, self.count = [], [], 0
-        environment = self.root / 'environment.json'
-        environment.write_text(json.dumps(dict(m4_reference=dict(phase_limits=LIMITS))))
-        clean = mock.patch.dict(os.environ, HOH_M4_ENVIRONMENT=str(environment), HOH_M4_FEASIBILITY='0')
+        clean = mock.patch.dict(os.environ, HOH_M4_PHASE_END_MONO=repr(time.monotonic() + 2000), HOH_M4_FEASIBILITY='0')
         clean.start()
         self.addCleanup(clean.stop)
         os.environ.pop('HOH_M4_EXEC_ID', None)      # restored with the rest
@@ -502,6 +561,14 @@ class T10S2CRound(unittest.TestCase):
         self.slice = self.root / 'cgroup/s.slice'
         self.slice.mkdir(parents=True)
         self.populated(False)
+
+    @contextlib.contextmanager
+    def budget(self, work, cleanup):
+        """A phase with these seconds left for the session and for the clean-up."""
+        end = time.monotonic() + work + cleanup + self.round.PHASE_RESERVE_S
+        with mock.patch.object(self.round, 'LEAST_S', 0), mock.patch.object(self.round, 'CLEANUP_S', cleanup), \
+                mock.patch.dict(os.environ, HOH_M4_PHASE_END_MONO=repr(end)):
+            yield
 
     def populated(self, value):
         (self.slice / 'cgroup.events').write_text(f'populated {int(value)}\nfrozen 0\n')
@@ -629,7 +696,7 @@ class T10S2CRound(unittest.TestCase):
                             ('unreadable', lambda: ((self.slice / 'cgroup.events').unlink(),
                                                     (self.slice / 'cgroup.events').mkdir())),
                             ('no slice', lambda: ((self.slice / 'cgroup.events').rmdir(), self.slice.rmdir()))):
-            with self.subTest(why):
+            with self.subTest(why), self.budget(5, 1):
                 change()
                 ev = self.evidence()
                 self.assertEqual(self.refused(ev, 'EARLIER_NOT_ENDED'), 1)
@@ -685,22 +752,123 @@ class T10S2CRound(unittest.TestCase):
         self.bound(ev, 'fixture.json', dict(fixture=fixture['fixture']))
         self.assertEqual(self.refused(ev, 'ROUND_INPUT'), 1)
         # The phase's end less its own reserve and the round's cleanup leaves less than the round needs at least.
-        need = self.round.LEAST_S + self.round.PHASE_RESERVE_S + self.round.CLEANUP_S + self.round.STARTUP_S
-        for measure, starts in ((need - 1, False), (need + 30, True)):
-            with self.subTest(measure=measure):
-                Path(os.environ['HOH_M4_ENVIRONMENT']).write_text(json.dumps(dict(m4_reference=dict(
-                    phase_limits=dict(LIMITS, measure=measure)))))
-                if starts:
-                    before = time.monotonic()
-                    self.measured(self.evidence())
-                    self.assertEqual(self.order[-1], 'tui-block')
-                    self.assertLessEqual(self.given_end - before, measure - 20 - 90)
-                else:
-                    self.assertEqual(self.refused(self.evidence(), 'ROUND_BUDGET'), 1)
+        need = self.round.LEAST_S + self.round.PHASE_RESERVE_S + self.round.CLEANUP_S
+        for left, starts in ((need - 1, False), (need + 30, True)):
+            for feasibility in '01':
+                with self.subTest(left=left, feasibility=feasibility):
+                    end = time.monotonic() + left
+                    with mock.patch.dict(os.environ, HOH_M4_PHASE_END_MONO=repr(end), HOH_M4_FEASIBILITY=feasibility):
+                        if starts:
+                            self.measured(self.evidence())
+                            self.assertEqual(self.order[-1], 'tui-block')
+                            self.assertAlmostEqual(self.given_end, end - 20 - 90, places=3)
+                        else:
+                            self.assertEqual(self.refused(self.evidence(), 'ROUND_BUDGET'), 1)
+        for value in (None, 'soon', 'nan'):         # nobody said when the phase ends: the round guesses nothing
+            with self.subTest(value=value), mock.patch.dict(os.environ, HOH_M4_PHASE_END_MONO=str(value)):
+                if value is None:
+                    del os.environ['HOH_M4_PHASE_END_MONO']
+                self.assertEqual(self.refused(self.evidence(), 'ROUND_BUDGET' if value == 'nan' else 'ROUND_INPUT'), 1)
 
-    def test_s2c_a_feasibility_run_ends_with_its_work_time(self):
-        with mock.patch.dict(os.environ, HOH_M4_FEASIBILITY='1', HOH_M4_WORK_MONO=str(time.monotonic() + 100)):
-            self.assertEqual(self.refused(self.evidence(), 'ROUND_BUDGET'), 1)
+    def test_s2c_the_phase_runner_hands_its_own_end_to_the_command(self):
+        import phases
+
+        class Started(Exception):
+            pass
+        environment = self.root / 'environment.json'
+        environment.write_text(json.dumps(dict(m4_reference=dict(phase_limits=dict(fixture_verify=20)))))
+        for feasibility, limit in (('0', 100), ('1', None)):
+            given = {}
+
+            def scoped(_argv, _unit, _bound, **popen):
+                given.update(popen['env'])
+                raise Started
+            with self.subTest(feasibility=feasibility):
+                self.count += 1
+                ev = self.root / f'phase{self.count}'
+                ev.mkdir()
+                with mock.patch.dict(os.environ, HOH_EVIDENCE_DIR=str(ev), HOH_M4_LOCKS='x', HOH_M4_FEASIBILITY=feasibility,
+                                     HOH_M4_WORK_MONO=repr(time.monotonic() + 700)), \
+                        mock.patch.object(phases.locks, 'verify_inherited', lambda _e: dict(exec_id='x', gate=False)), \
+                        mock.patch.object(phases.client, 'from_env', lambda _r: dict(ok=True)), \
+                        mock.patch.object(phases.lifecycle, 'bounded', lambda limit: limit), \
+                        mock.patch.object(phases.lifecycle, 'Scoped', scoped):
+                    with self.assertRaises(Started):
+                        phases.run_phase('measure', ['stub'], environment, limit and dict.fromkeys(phases.PHASES, limit),
+                                         self.said.append)
+                said = json.loads((ev / 'm4/phases/measure.json').read_text())
+                self.assertEqual(float(given['HOH_M4_PHASE_END_MONO']), said['started']['mono'] + said['limit_seconds'])
+                self.assertEqual(given['HOH_M4_LOCKS'], 'x', 'the rest of the environment is not the runner\'s own')
+
+    def test_s2c_the_work_and_the_clean_up_end_when_their_bounds_do(self):
+        # A step whose own wait is longer than what is left: a private manager's constant, a copy, an fsync.
+        turns = []
+
+        def host(ledger, stop=lambda: dict(ok=True)):
+            ledger.register('host', 'h', stop=lambda: turns.append('host') or dict(ok=True), ended=lambda: True)
+            ledger.register('unit', 'u', stop=stop, ended=lambda: True)
+
+        def work(this, ledger):
+            this.clauses['input'] = dict(status='PASS')
+            host(ledger)
+            time.sleep(20)
+
+        def clean_up(this, ledger):
+            this.clauses['input'] = dict(status='PASS')
+            host(ledger, lambda: time.sleep(20))
+        for session, reason, others in ((work, 'ROUND_LATE', ('NOT_RUN', 'ROUND_LATE')),
+                                        (clean_up, 'CLEANUP_LATE', ('NOT_RUN', 'CLEANUP_LATE'))):
+            with self.subTest(reason), self.budget(0.5, 0.5):
+                began = time.monotonic()
+                code, record = self.measured(self.evidence(), session)
+                self.assertLess(time.monotonic() - began, 8)
+                self.assertEqual((code, record['failures']), (1, [reason]))
+                self.assertEqual(record['clauses']['input'], dict(status='FAIL', reason=reason))
+                self.assertEqual((record['clauses']['rss']['status'], record['clauses']['rss']['reason']), others)
+                self.assertEqual(turns.pop(), 'host', 'a later stop had no turn')
+                self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+
+    def test_s2c_a_step_that_swallows_its_end_is_ended_again(self):
+        import deadline
+        with self.assertRaises(deadline.Late):
+            with deadline.ends(deadline.Deadline.after(0.1)):
+                try:
+                    time.sleep(8)
+                except deadline.Late:
+                    pass
+                time.sleep(8)
+                self.fail('the second step had no end')
+
+    def test_s2c_a_signal_on_the_way_out_of_the_work_leaves_the_clean_up_blocked(self):
+        # It hits before the work's own unblocking is taken back: the clean-up blocks the signals itself.
+        original, hits, blocked = signal.pthread_sigmask, [], []
+
+        def pthread_sigmask(how, mask):
+            if how == signal.SIG_SETMASK and not hits:
+                hits.append(how)
+                raise KeyboardInterrupt
+            return original(how, mask)
+
+        def session(_this, ledger):
+            ledger.register('host', 'h', stop=lambda: blocked.append(original(signal.SIG_BLOCK, ())) or dict(ok=True),
+                            ended=lambda: True)
+        with mock.patch.object(signal, 'pthread_sigmask', pthread_sigmask), self.assertRaises(KeyboardInterrupt):
+            self.measured(self.evidence(), session)
+        self.assertTrue(blocked and {signal.SIGTERM, signal.SIGINT, signal.SIGHUP} <= set(blocked[0]), blocked)
+
+    def test_s2c_what_ends_after_its_bound_is_late_though_no_timer_said_so(self):
+        import deadline
+
+        def judged(this, ledger, stop=0.0, session=0.0):
+            this.clauses.update({c: dict(status='PASS') for c in JUDGED})
+            ledger.register('host', 'h', stop=lambda: time.sleep(stop) or dict(ok=True), ended=lambda: True)
+            time.sleep(session)
+        for late, reason in ((dict(session=0.4), 'ROUND_LATE'), (dict(stop=0.8), 'CLEANUP_LATE'), ({}, None)):
+            with self.subTest(late), self.budget(0.3, 0.3), \
+                    mock.patch.object(deadline, 'ends', lambda _bound: contextlib.nullcontext(), create=True):
+                code, record = self.measured(self.evidence(), lambda this, ledger: judged(this, ledger, **late))
+                self.assertEqual((code, self.reasons(record)), (0, ('PASS', None)) if reason is None
+                                 else (1, ('FAIL', reason)))
 
     def test_s2c_record_is_written_when_the_session_fails(self):
         def seen(this, ledger):
@@ -764,17 +932,15 @@ class T10S2CRound(unittest.TestCase):
             asked['host'] = chain.host
             seen.update(driver_exit=0, bursts=[], idle=None)
         this = self.round.Round(ev, self.said.append)
-        this.project, this.fixture_run, this.end = clone(self), FIXTURE_RUN, Deadline.after(60)
-        this.slice, this.seen['slice'] = ('/s.slice', None), {}
+        project = clone(self)
         with mock.patch.object(setup, 'envelope', return_value=dict(problems=[])), \
                 mock.patch.object(tui_setup.lifecycle, 'CGROUP_ROOT', Path('/sys/fs/cgroup')), \
-                mock.patch.object(tui_setup, 'slice_state', lambda *_a: 'empty' if priv.child.poll() is not None
-                                  else 'populated'), \
+                mock.patch.object(tui_setup, 'slice_state', lambda *_a: 'empty' if priv.child is None
+                                  or priv.child.poll() is not None else 'populated'), \
+                mock.patch.object(self.round, '_clone', lambda _ev: (project, FIXTURE_RUN)), \
                 mock.patch.object(tui_setup.CloneChain, 'command', lambda _self, argv, **_k: said_by_tool20(argv)), \
                 mock.patch.object(tui_path, 'block_expectations', plan), mock.patch.object(self.round, 'drive', drive):
-            with owned.Owned('test-tui-block') as ledger:
-                self.round.run(this, priv, '/b/hoh', '/b/m4', '/b/helper', ledger)
-            this.publish()
+            this.run([], priv, '/b/hoh', '/b/m4', '/b/helper', owned.Owned('test-tui-block'))
         record = self.record(ev)
         self.assertEqual((asked['block_id'], asked['run'], asked['reader_role'], asked['inputs'], asked['first']),
                          (BLOCK, RUN, 't10reader', 1000, b'AABB'))
@@ -811,6 +977,73 @@ class T10S2CRound(unittest.TestCase):
         self.assertEqual((self.reasons(record), record['failures']), (('NOT_RUN', 'INTERRUPTED'), ['INTERRUPTED']))
         self.assertTrue((ev / 'm4/private.json').exists())
 
+    def test_s2c_a_judged_clause_keeps_its_decision_when_the_phase_is_stopped(self):
+        class Stopped(BaseException):
+            pass
+
+        def session(this, ledger):
+            ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True)
+            this.clauses['input'] = dict(status='PASS')
+            raise Stopped
+        ev = self.evidence()
+        with self.assertRaises(Stopped):
+            self.measured(ev, session)
+        record = self.record(ev)
+        # `failures` is what makes it worthless (no row of a record that has one).
+        self.assertEqual((record['clauses']['input'], record['clauses']['rss'], record['failures']),
+                         (dict(status='PASS'), dict(status='NOT_RUN', reason='INTERRUPTED'), ['INTERRUPTED']))
+
+    def test_s2c_the_first_interrupt_is_the_one_raised_whatever_the_clean_up_adds(self):
+        class Stopped(BaseException):
+            pass
+        for why in ('a torn diagnostic', 'an interrupt of a stop'):
+            def session(this, ledger):
+                def stop():
+                    if why == 'an interrupt of a stop':
+                        raise Stopped('second')
+                    return dict(ok=True)
+                ledger.register('host', 'h', stop=stop, ended=lambda: True)
+                self.chain.agent.mkdir(parents=True)
+                (self.chain.agent / 't10-load.jsonl').write_text('{"ident":')
+                raise Stopped('first')
+            with self.subTest(why):
+                ev = self.evidence()
+                (self.root / 'priv').exists() and subprocess.run(['rm', '-rf', '--', str(self.root / 'priv')], check=True,
+                                                                 timeout=60)
+                with self.assertRaises(Stopped) as raised:
+                    self.measured(ev, session)
+                self.assertEqual(str(raised.exception), 'first')
+                self.assertEqual(self.record(ev)['failures'][0], 'INTERRUPTED')
+                said = json.loads((ev / 'm4/tui-block/session.json').read_text())
+                self.assertEqual(said['load_runs'], dict(unreadable='JSONDecodeError'))
+                self.assertEqual([r['ended'] for r in said['resources']], [True])
+
+    def test_s2c_a_signal_waits_for_the_clean_up_and_the_record(self):
+        # A child of this test runs the round and is sent the signals, as the phase's leader is.
+        for at, second, failures in (('session', True, ['INTERRUPTED']), ('stop', False, []), ('publish', False, [])):
+            with self.subTest(at=at):
+                root = self.root / f'child-{at}'
+                root.mkdir()
+                child = subprocess.Popen([sys.executable, '-B', '-c', 'import sys; sys.path.insert(0, sys.argv[1]); '
+                                          'import test_m4measure_tui_round as t; t.signalled(*sys.argv[2:])',
+                                          str(Path(__file__).parent), str(root), at], stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, text=True)
+                self.addCleanup(child.stdout.close)
+                self.addCleanup(child.stdin.close)
+                self.addCleanup(child.wait, 30)
+                self.addCleanup(child.kill)
+                self.assertEqual(child.stdout.readline(), at + '\n')
+                child.send_signal(signal.SIGTERM)
+                if second:
+                    self.assertEqual(child.stdout.readline(), 'stop\n')
+                    child.send_signal(signal.SIGHUP)
+                child.stdin.write('go\n')
+                child.stdin.flush()
+                # The signal is what the phase ends with, once the one record is there.
+                self.assertEqual(json.loads(child.stdout.readline()), dict(raised=int(signal.SIGTERM), failures=failures,
+                                                                            ended=[True], later=[]))
+                self.assertEqual(child.wait(30), 0)
+
     def test_s2c_no_clause_passes_when_a_resource_of_the_round_is_not_read_back_ended(self):
         for why, ended in (('alive', lambda: False), ('unknown', lambda: None), ('unreadable', lambda: 1 / 0)):
             with self.subTest(why):
@@ -840,7 +1073,7 @@ class T10S2CRound(unittest.TestCase):
             self.slice.rmdir()
         for why, change, after in (('a process', lambda: self.populated(True), 'populated'),
                                    ('another slice', replaced, 'unknown'), ('removed', removed, 'empty')):
-            with self.subTest(why), mock.patch.object(self.round, 'CLEANUP_S', 0.4):
+            with self.subTest(why), self.budget(0.2, 0.4):
                 def session(this, ledger):
                     this.clauses.update({c: dict(status='PASS') for c in JUDGED})
                     ledger.register('host', 'h', stop=change, ended=lambda: True)
@@ -898,10 +1131,10 @@ class T10S2CRound(unittest.TestCase):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
                         and isinstance(node.func.value, ast.Name) and node.func.value.id == 'tui_round':
                     callers.setdefault(source.name, []).append(node.func.attr)
-        self.assertEqual(callers, {'measure.py': ['Round', 'run']})
+        self.assertEqual(callers, {'measure.py': ['Round']})
         # The real publications of a phase, refused, failed or passed, and of one never executed: no session begins.
         import phases
-        with mock.patch.object(self.round, 'run', side_effect=AssertionError('a round began')) as began, \
+        with mock.patch.object(self.round.Round, 'run', side_effect=AssertionError('a round began')) as began, \
                 mock.patch.object(self.round, '_session', side_effect=AssertionError('a session began')) as session:
             for status in ('PASS', 'FAIL', 'SKIPPED'):
                 ev = self.evidence()
