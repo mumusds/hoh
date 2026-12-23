@@ -2,9 +2,10 @@
 the `sight` lines and their converters, the class of a step and the paced schedule. The logs are synthetic; the run on a
 real PTY is crates/hoh-app/tests/m4measure_tui.rs's component row. Nothing here is measurement evidence, and no test name
 carries a TEST id."""
-import ast, copy, re, sys, tempfile, types, unittest
+import ast, copy, dataclasses, re, sys, tempfile, types, unittest
 from pathlib import Path
 from helpers import ROOT
+from unittest import mock
 
 PKG = ROOT / 'scripts/product/m4measure'
 sys.path[:0] = [str(PKG), str(PKG / 'fixtures')]
@@ -397,15 +398,19 @@ def stalled(size):
     return at[:10] + [at[33]] * 23 + at[33:]
 
 
-def paced_run(loads, last='seen', logged=lambda at: at):
+def paced_run(loads, last='seen', logged=lambda at: at, split=()):
     """Both logs of a run with 40 paced inputs at each size of `loads`, each answered in 2 ms, and that size's events at
     these times. `last`: how the last input of the first size ended. `logged(at)`: when the proxy logged the bytes it had
-    written at `at`, and the event they completed (proxy.rs: the write, then the `body` line, then the `event` line)."""
+    written at `at`, and the event they completed (proxy.rs: the write, then the `body` line, then the `event` line).
+    `split`: the events of which a first part, without their last LF, was written 5 ms before."""
     p, d = ProxyLog(), BlockLog()
     d.attach()
     e = p.conn(1400 * MS)
     stream = p.response(p.request(e, '/v1/events?after=5'), 1410 * MS, media='sse', end=False)
     for k, at in enumerate(sorted(t for load in loads.values() for t in load)):
+        if at in split:
+            p.bytes += 20
+            p.add('body', at - 5 * MS, of=stream, offset=p.bytes)
         p.event(stream, str(6 + k), logged(at))
     for size in loads:
         first = FIRST_AT[size]
@@ -502,6 +507,42 @@ class T10S2CPace(unittest.TestCase):
                 self.assertEqual((got['status'], got.get('reason'), got.get('size')), ('FAIL', 'LOAD_GAP', size), got)
                 self.assertGreaterEqual(facts['sizes'][SIZES.index(size)]['max_gap_ns'], 250 * MS + 10_000)
 
+    def test_s2c_the_first_event_after_an_idle_time_counts_from_when_its_response_last_wrote(self):
+        # S2C1-R-300: what is judged is how far apart two completed events can have been, not how many precede the first
+        # input. One event 10 ms before it, whole: nothing in the log says when after the idle time it was written. The same
+        # event in two parts, at the same time: the first part's line says it. 25 ms lie between any two events in both runs.
+        for size in SIZES:
+            with self.subTest(size=size):
+                first = FIRST_AT[size]
+                loads = {s: every_25_ms(s) for s in SIZES}
+                loads[size] = [t for t in loads[size] if t >= first - 10 * MS]
+                self.assertEqual(loads[size][0], first - 10 * MS)
+                whole, got = self.judged(loads)
+                self.assertEqual((got['status'], got.get('reason'), got.get('size')), ('FAIL', 'LOAD_GAP', size), got)
+                split, got = self.judged(loads, split=(first - 10 * MS,))
+                self.assertEqual(got['status'], 'PASS', got)
+                row = SIZES.index(size)
+                self.assertEqual(split['sizes'][row]['max_gap_ns'], 50 * MS)
+                same = [{k: v for k, v in f['sizes'][row].items() if k != 'max_gap_ns'} for f in (whole, split)]
+                self.assertEqual(same[0], same[1])
+
+    def test_s2c_the_end_of_the_load_is_chosen_by_both_ends_of_a_forwarding(self):
+        # S2C1-R-302: two connections. Which forwarding is the first after the answer hangs on `by`, its time on `since`.
+        m = model(*paced_run({size: every_25_ms(size) for size in SIZES}))
+        answer = m.paced[1][1][-1][2]
+        keep = [e for e in m.events if e.by < answer]
+        ends = []
+        for by in (30, 50):
+            late = [dataclasses.replace(m.events[-1], since=answer + s * MS, by=answer + b * MS) for s, b in ((2, by), (10, 40))]
+            changed = copy.copy(m)                        # no seal: asked to say yes, as test_m4measure_model.py does
+            object.__setattr__(changed, 'events', (*keep, *late))
+            self.assertFalse(tui_path.sealed(changed))
+            with mock.patch.object(tui_path, 'sealed', return_value=True):
+                facts = tui_path.pace_facts(changed)
+            ends.append(facts['sizes'][1]['after_mono_ns'] - answer)
+        self.assertEqual(ends, [2 * MS, 10 * MS])
+        self.assertEqual(set(tui_rules.OUTPUTS['pace_facts']['sizes.after_mono_ns']), {'Model.paced', 'Event.since', 'Event.by'})
+
     def test_s2c_a_forwarding_lies_between_two_body_lines_of_its_response(self):
         # E7: the events of one write share its two ends; a response's first bytes are later than its request alone.
         p = ProxyLog()
@@ -547,6 +588,8 @@ class T10S2CPace(unittest.TestCase):
         narrow, wide = (size(name) for name in SIZES)
         judged = lambda *a, **kw: (lambda r: (r['status'], r.get('reason')))(tui_judge.pace_clause(facts(*a, **kw)))
         self.assertEqual(judged(narrow, wide)[0], 'PASS')
+        self.assertEqual(judged(narrow, size('180x40', gap=50))[0], 'PASS', 'an upper bound longer than the two ends')
+        self.assertEqual(judged(narrow, dict(wide, span_ns=10))[0], 'PASS')
         limit = size('180x40', 0, S, 250 * MS)
         self.assertEqual(judged(narrow, limit)[0], 'PASS')
         self.assertEqual(judged(narrow, dict(limit, max_gap_ns=250 * MS + 1)), ('FAIL', 'LOAD_GAP'))
@@ -557,6 +600,13 @@ class T10S2CPace(unittest.TestCase):
                            ('no gap between two ends', facts(narrow, size('180x40', gap=None))),
                            ('a time as text', facts(narrow, size('180x40', before='10'))),
                            ('a gap below zero', facts(narrow, size('180x40', gap=-1))),
+                           # S2C1-R-301: the bound may exceed the time between the two ends, so it refuses none of these.
+                           ('a time below zero', facts(narrow, size('180x40', before=-1))),
+                           ('a time past the clock', facts(narrow, size('180x40', 2 ** 63, 2 ** 63 + 10))),
+                           ('two ends of no input', facts(narrow, dict(wide, inputs=0))),
+                           ('inputs as text', facts(narrow, dict(wide, inputs='40'))),
+                           ('a span longer than its two ends', facts(narrow, dict(wide, span_ns=11))),
+                           ('a span below zero', facts(narrow, dict(wide, span_ns=-1))),
                            ('a missing fact', facts(narrow, {k: v for k, v in wide.items() if k != 'after_mono_ns'}))):
             with self.subTest(refused=why):
                 got = tui_judge.pace_clause(given)
