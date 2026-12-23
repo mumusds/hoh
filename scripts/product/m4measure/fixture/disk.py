@@ -54,9 +54,23 @@ def mount_of(path: Path) -> dict:
     return best
 
 
-def on_disk(path: Path, parent: Path = DISK_PARENT) -> dict:
+def recorded_ext4_loop(real: str, mine: dict, parent: Path, infra: Path) -> bool:
+    """S2D-R1: an ext4 mount recorded as m4.enospc or m4.enospc_clone, whose image file lies on the project disk.
+
+    The no-tmpfs rule stays in `on_disk` and is not relaxed here. This returns false until that allowance is in force.
+    """
+    del real, mine, parent, infra
+    return False
+
+
+def on_disk(path: Path, parent: Path = DISK_PARENT, *, infra: Path | None = None) -> dict:
     """The mount of `path`, checked against the project disk's parent directory: the same mount source and file system
-    type, not a tmpfs, not under /tmp. A DiskError names what differs."""
+    type, not a tmpfs, not under /tmp. A DiskError names what differs.
+
+    One allowance (S2D-R1): after the tmpfs and /tmp checks, an ext4 mount recorded in test-infra.json whose image is
+    a regular file under `parent`. A different source that is not that record still fails. `infra` selects the record
+    file; the default is this checkout's `.hoh-dev/test-infra.json`.
+    """
     real = os.path.realpath(path)
     if real == '/tmp' or real.startswith('/tmp/'):
         raise DiskError(f'{real}: under /tmp, not on the project disk')
@@ -65,6 +79,9 @@ def on_disk(path: Path, parent: Path = DISK_PARENT) -> dict:
         if m['fstype'] == 'tmpfs':
             raise DiskError(f'{m["mount_point"]}: a tmpfs, not the project disk')
     if (mine['source'], mine['fstype']) != (disk['source'], disk['fstype']):
+        infra_path = Path(infra) if infra is not None else REPO / '.hoh-dev' / 'test-infra.json'
+        if recorded_ext4_loop(real, mine, parent, infra_path):
+            return {'path': real, 'mount': mine, 'disk_parent': str(parent), 'disk': disk, 'recorded_ext4_loop': True}
         raise DiskError(f'{real}: on {mine["source"]} ({mine["fstype"]}), the project disk parent {parent} on '
                         f'{disk["source"]} ({disk["fstype"]})')
     return {'path': real, 'mount': mine, 'disk_parent': str(parent), 'disk': disk}
