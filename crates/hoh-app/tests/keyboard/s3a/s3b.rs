@@ -884,13 +884,67 @@ fn wait_block_job(client: &mut Client, id: &str, start: u64) -> R {
     }
 }
 
+/// `path` with no permission bits until this value is dropped, which gives it its own mode back, also when the code in
+/// between panics or returns early (T08S3B-R-101). A drop cannot fail the test: the caller reads the mode back.
+struct NoAccess<'a> {
+    path: &'a Path,
+    mode: u32,
+}
+
+impl<'a> NoAccess<'a> {
+    fn to(path: &'a Path) -> R<Self> {
+        let closed = Self {
+            path,
+            mode: mode_of(path)?,
+        };
+        set_mode(path, 0o000)?;
+        Ok(closed)
+    }
+}
+
+impl Drop for NoAccess<'_> {
+    fn drop(&mut self) {
+        let _ = set_mode(self.path, self.mode);
+    }
+}
+
+fn mode_of(path: &Path) -> std::io::Result<u32> {
+    use std::os::unix::fs::PermissionsExt as _;
+    Ok(std::fs::metadata(path)?.permissions().mode() & 0o7777)
+}
+
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+/// T08S3B-R-101: the mode comes back when the block that holds the guard panics.
+#[test]
+fn t08s3b_r101_a_closed_path_gets_its_mode_back_after_a_panic() -> R {
+    let file = tempfile::NamedTempFile::new()?;
+    set_mode(file.path(), 0o640)?;
+    let mut inside = None;
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _closed = NoAccess::to(file.path()).expect("the file is closed");
+        inside = mode_of(file.path()).ok();
+        std::panic::panic_any("forced inside the block");
+    }));
+    let payload = panicked.expect_err("the block panics");
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"forced inside the block")
+    );
+    assert_eq!(inside, Some(0o000), "the path was not closed in the block");
+    assert_eq!(mode_of(file.path())?, 0o640, "the mode did not come back");
+    Ok(())
+}
+
 /// The block actions (every [`Part::Blocks`] action) on Run A's task block, each from a state in which it has an
 /// effect (lead rulings Q2, A1): a failed resolution for `list.retry` (the host's socket is closed to the client
 /// while the block opens), a folded block for `list.expand`, an expanded one for `list.fold`, a block search at its
 /// first match for `list.next`, and a selected block whose state a renewed connection starts again for
 /// `connection.reconnect` (DC-T05S5A-FIX1 rule 2).
 pub(crate) fn test_016_01_keyboard_traversal_blocks_no_colour_sgr_and_mouse_off() -> R {
-    use std::os::unix::fs::PermissionsExt as _;
     let fixture = Fixture::start(UI_C, true)?;
     let exports = fixture.world.project().join(".hoh/exports");
     let socket = fixture.world.project().join(".hoh/host.sock");
@@ -907,8 +961,8 @@ pub(crate) fn test_016_01_keyboard_traversal_blocks_no_colour_sgr_and_mouse_off(
         ))
     };
     // The resolution fails: the client cannot connect while it opens the block.
-    let mode = std::fs::metadata(&socket)?.permissions().mode();
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000))?;
+    let mode = mode_of(&socket)?;
+    let closed = NoAccess::to(&socket)?;
     let opened = walk.key(b"\r").and_then(|()| {
         let end = Instant::now() + WAIT;
         while debug_record(&walk.client)?["block_load"] != "failed" {
@@ -919,7 +973,11 @@ pub(crate) fn test_016_01_keyboard_traversal_blocks_no_colour_sgr_and_mouse_off(
         }
         Ok(())
     });
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(mode))?;
+    drop(closed);
+    let restored = mode_of(&socket)?;
+    if restored != mode {
+        return Err(format!("host.sock is left at mode {restored:o}, it had {mode:o}").into());
+    }
     opened?;
     walk.key(b" ")?;
     walk.screen("failed-folded")?;
@@ -1669,6 +1727,13 @@ fn export_files(exports: &Path) -> R<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// Every name directly in `dir`.
+fn names_in(dir: &Path) -> R<std::collections::BTreeSet<String>> {
+    std::fs::read_dir(dir)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect()
+}
+
 fn settled(client: &Client) -> R<u64> {
     debug_record(client)?["block_settled"]
         .as_u64()
@@ -1704,10 +1769,13 @@ fn copy_with(client: &mut Client, key: &[u8]) -> R<u64> {
 /// `.hoh/exports/<sha256>.txt`; binding another list action to `c` in the key dialog is refused as a whole (both
 /// actions, the scope and the key named; the file byte-identical; nothing posted; Run A and B unchanged) and `c` still
 /// copies; restoring the defaults removes only the override (comment, mode_cycle, team and the Prompt file kept, no
-/// ConfigureTeam), after which `c` is unbound and `y` copies.
+/// ConfigureTeam), after which `c` is unbound and `y` copies. Last, the host stops: the status line says so with its
+/// status word and ASCII mark (AC-016-01, T08AU-M-001).
 pub(crate) fn test_016_01_copy_conflict_refused_then_restore_defaults_y_copies() -> R {
-    let fixture = Fixture::start(UI_C, true)?;
+    let mut fixture = Fixture::start(UI_C, true)?;
     let project = fixture.world.project();
+    // Opened before the client, so dropped after it: see where it is locked.
+    let start_lock = std::fs::File::open(&project)?;
     let config = project.join(hoh_core::config::FILE);
     let exports = project.join(".hoh/exports");
     let original = std::fs::read_to_string(&config)?;
@@ -1775,6 +1843,10 @@ pub(crate) fn test_016_01_copy_conflict_refused_then_restore_defaults_y_copies()
     }
 
     // A conflicting save: list.fold on c beside list.copy on c, both in the list scope.
+    // The refused save leaves no file of its own in .hoh/ (T08S3B-R-100). No name is excepted: the host made its files
+    // (the database's, its lock, its socket) before the client opened, and the copy above made exports/.
+    let hoh_dir = project.join(".hoh");
+    let names = names_in(&hoh_dir)?;
     let (row_edit, label_edit) = registry_row("keybindings.edit")?;
     palette_run(&mut client, S3A_COLS, row_edit, label_edit)?;
     client.send(b"list.fold list c")?;
@@ -1789,6 +1861,14 @@ pub(crate) fn test_016_01_copy_conflict_refused_then_restore_defaults_y_copies()
         problems.push(format!(
             "the refused save changed the file:\n{}",
             std::fs::read_to_string(&config)?
+        ));
+    }
+    let names_after = names_in(&hoh_dir)?;
+    if names_after != names {
+        problems.push(format!(
+            "the refused save changed the names in .hoh/: added {:?}, removed {:?}",
+            names_after.difference(&names).collect::<Vec<_>>(),
+            names.difference(&names_after).collect::<Vec<_>>()
         ));
     }
     if !client.posts()?.is_empty() || fixture.command_rows()? != commands {
@@ -1859,6 +1939,44 @@ pub(crate) fn test_016_01_copy_conflict_refused_then_restore_defaults_y_copies()
     }
     if fixture.world.rows(&runs_sql)? != runs {
         problems.push("Run A or B changed".to_owned());
+    }
+
+    // The status line of a client whose stream ended (T08AU-M-001). With the stream up it does not say stale; then the
+    // host stops, and the row says `stale [~]`: the link's own word and the ASCII mark of STALE, side by side (ADR-041
+    // decision 80: the status bar's own link fact, `stale [~]`). The lock a client starts a host under is this test's
+    // from before the stop until the client is gone, so the client starts none.
+    let marked = |row: &str| row.contains("stale") || row.contains("[~]");
+    pty::screen_until(&client.pty, S3A_ROWS, S3A_COLS, WAIT, |screen| {
+        screen
+            .lines()
+            .last()
+            .is_some_and(|row| row.contains("事件 ") && !marked(row))
+    })?;
+    rustix::fs::flock(
+        &start_lock,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )?;
+    let host = fixture.host.take().ok_or("host")?;
+    if !fixture.runtime.block_on(host.shutdown()) {
+        return Err("the host's stop is incomplete".into());
+    }
+    // The first frame with either part may still be on its way: judge the one after it.
+    let stale = pty::screen_until(&client.pty, S3A_ROWS, S3A_COLS, WAIT, |screen| {
+        screen.lines().last().is_some_and(marked)
+    })
+    .and_then(|_| client.fence())
+    .and_then(|()| shown(&client));
+    match stale {
+        Ok(screen) => {
+            keep_screen("s3b-copy", 1, "stale", &screen);
+            let row = screen.lines().last().unwrap_or_default();
+            if !row.contains("事件 ") || !row.contains("stale [~]") {
+                problems.push(format!(
+                    "the status line does not say `stale [~]` once the host stopped: {row:?}\n{screen}"
+                ));
+            }
+        }
+        Err(error) => problems.push(format!("the host stopped, no stale status line: {error}")),
     }
     client.close()?;
     if let Err(error) = stream_ok(&client) {
