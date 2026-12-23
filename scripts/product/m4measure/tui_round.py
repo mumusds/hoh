@@ -93,11 +93,8 @@ class Round:
             if before != 'empty':
                 raise Refused('EARLIER_NOT_ENDED', f'the slice of the phase is {before}')
         except Refused as exc:
-            reason, what = exc.args
-            self.blocked = reason != 'EARLIER_FAILED'
-            self.clauses.update({c: result('NOT_RUN', reason) for c in JUDGED})
-            self.failures.append(f'{reason}: {what}')
-            self.say(f'{ROUND}: not started: {reason}: {what}')
+            self.fail(*exc.args)
+            self.blocked = exc.args[0] != 'EARLIER_FAILED'
             return False
         return True
 
@@ -118,6 +115,7 @@ class Round:
             elif self.clauses[c]['status'] == 'PASS' and not keep:
                 self.clauses[c] = dict(self.clauses[c], status='FAIL', reason=reason)
         self.failures.append(': '.join(str(x) for x in (reason, step, detail) if x is not None)[:500])
+        self.say(f'{ROUND}: {self.failures[-1]}')
 
     def judge(self, model, nonce):
         """The clauses on the bound run, the round's identities and clocks as the run's logs give them."""
@@ -146,7 +144,7 @@ class Round:
                     if self.end.expired():
                         raise deadline.Late
                 except BaseException as exc:  # noqa: BLE001 -- the session's end, whatever it was: said, never a verdict
-                    signal.pthread_sigmask(signal.SIG_BLOCK, tui_setup.HELD)    # again: one may have hit the line that blocks
+                    signal.pthread_sigmask(signal.SIG_BLOCK, tui_setup.HELD)    # again: one may have hit that line
                     interrupt = None if isinstance(exc, Exception) else exc
                     self.ended_by(exc)
                 self.mark('other')          # of a step that did not end; next to nothing after the last one
@@ -163,8 +161,7 @@ class Round:
         elif isinstance(exc, setup.StepFailed):
             self.fail('TUI_STEP_FAILED', exc.step, getattr(exc, 'public_detail', 'not observed in time'))
         elif isinstance(exc, private.SetupError):
-            self.say(f'{ROUND}: {exc.reason}: {exc.detail}'[:2000])     # the phase's log alone: not this module's own text
-            self.fail(exc.reason, 'setup')
+            self.fail(exc.reason, 'setup')      # its detail may have the host's token: nowhere (R-114)
         elif isinstance(exc, Exception):
             self.say(f'{ROUND}: {type(exc).__name__}: {exc}'[:2000])
             self.fail('TUI_ROUND_ERROR', None, type(exc).__name__)
@@ -179,9 +176,11 @@ class Round:
             with deadline.ends(bound):
                 ledger.close()
         except BaseException as exc:  # noqa: BLE001 -- the rows say what it left; the bound is judged below
-            self.say(f'{ROUND}: clean-up: {type(exc).__name__}: {exc}'[:2000])
+            self.say(f'{ROUND}: clean-up: {type(exc).__name__}')
         _take(self.files)
-        rows, slices = ledger.rows(), self.seen['slice']
+        # Of an error its type alone, as above.
+        rows = [{k: v.partition(':')[0] if k.endswith('_error') else v for k, v in r.items()} for r in ledger.rows()]
+        slices = self.seen['slice']
         bound.wait(lambda: slices.update(after=tui_setup.slice_state(*self.slice)) or slices['after'] != 'populated')
         late = bound.expired()
         left = [str(r['identity'])[:120] for r in rows if r.get('ended') is not True]
@@ -315,10 +314,9 @@ def _session(this, chain, ledger):
 
 def drive(chain, d, plan, ledger, seen, files, idle_s=IDLE_S, **kw):
     """The scenario t10-block on one attach: its bursts, then its idle window, served as the driver asks for them."""
-    first = kw.pop('first', 1)
     done = d / 'driver.exit'
     todo = [(f'burst-{size}.json', lambda n=n, size=size: burst(chain, d, size, n, done, seen))
-            for n, size in enumerate(judge.TERMINAL_SIZES, first)]
+            for n, size in enumerate(judge.TERMINAL_SIZES, 1)]
     todo.append((f'hold-{judge.TERMINAL_SIZES[-1]}-1.json', lambda: idle(chain, d, done, seen, idle_s)))
     attach(chain, d, todo, ledger, seen, files, scenario='t10-block', expectations=plan, **kw)
 
@@ -426,38 +424,47 @@ def idle(chain, d, done, seen, seconds):
     come is left out: the window then proves nothing (rss_windows), and the driver goes on."""
     hold = d / f'hold-{judge.TERMINAL_SIZES[-1]}-1.json'
     tui_setup.check('idle', json.loads(hold.read_bytes()) == {'id': 't10-idle', 'hold_ms': 0}, 'not the idle hold')
-    row = seen['idle'] = dict(load=chain.end_load(), before=None, start_mono_ns=None, end_mono_ns=None, after=None)
+    row = seen['idle'] = dict(bursts_ended_mono_ns=seen['bursts'][-1]['last_mono_ns'], load=chain.end_load(), before=None,
+                              start_mono_ns=None, end_mono_ns=None, after=None)
 
     def ready():
         row['before'] = read = chain.index()
         return read['state'] == 'ready' and None not in (read['indexed_through'], read['watermark']) \
             and read['indexed_through'] >= read['watermark']
-    Deadline.after(tui_setup.INDEX_S).earliest(chain.end).wait(ready, 0.2, until=done.exists)
-    row['start_mono_ns'] = time.monotonic_ns()
-    pause = Deadline.after(seconds)
-    while not pause.reached() and not done.exists():
-        pause.sleep(0.1)
-    row['end_mono_ns'] = time.monotonic_ns()
+    if Deadline.after(tui_setup.INDEX_S).earliest(chain.end).wait(ready, 0.2, until=done.exists).ok:
+        row['start_mono_ns'] = time.monotonic_ns()
+        Deadline.after(seconds).wait(done.exists, 0.1)
+        row['end_mono_ns'] = time.monotonic_ns()
     row['after'] = chain.index()
     proc.write_json(hold.with_suffix('.on'), {'id': 't10-idle'})
 
 
 # -- the RSS windows (plan 3.6) -------------------------------------------------------------------------------------------
-_INDEX_READ = {'start_mono_ns': int, 'end_mono_ns': int, 'state': str, 'watermark': int}
-_READY = {'generation': int, 'indexed_through': int}      # null while the index is rebuilding (ui_projection.rs)
+def _whole(value):
+    return type(value) is int and value >= 0
+
+
+def _named(value):
+    return isinstance(value, str) and value != ''
+
+
+_INDEX_READ = {'start_mono_ns': _whole, 'end_mono_ns': _whole, 'state': _named, 'watermark': _whole}
+_READY = {'generation': _whole, 'indexed_through': _whole}      # null while the index is rebuilding (ui_projection.rs)
 
 
 def rss_windows(m, idle) -> dict:
-    """The active and the idle window on the sealed model `m`, or why there is none. PASS carries `windows`, as tui_judge.rss_phase_ticks takes them,
-    and `events_in_idle`, the events forwarded to the TUI in the idle one.
+    """The active and the idle window on the sealed model `m`, or why there is none. PASS carries `windows`, as
+    tui_judge.rss_phase_ticks takes them, and `events_in_idle`: how many events were forwarded to the TUI surely and
+    possibly inside the idle one, by when each can have been written (E7). Reported, never judged.
 
     Active: from the first key of the large block's reaches after the stable attach to the last paced input at the last
-    size, both from the driver's log. Idle: `idle`, the round's own facts: {load: {state, ended_mono_ns}, before,
-    start_mono_ns, end_mono_ns, after}, `before` and `after` one read each of the load's Run over TCP between two stamps. It
-    counts only when the load's Attempt had ended before the first read, no input started after the last one was answered
-    (none at or after the window's start), and the two reads bracket it, both ready, of one generation, each indexed up to
-    its own answer's watermark. Facts that are whole and do not prove that are NOT_RUN with the reason; a missing or
-    mistyped one is FAIL OBSERVATION_INVALID and names the field."""
+    size, both from the driver's log. Idle: `idle`, the round's own facts: {load: {attempt_id, state, ended_mono_ns},
+    bursts_ended_mono_ns, before, start_mono_ns, end_mono_ns, after}, `before` and `after` one read each of the load's Run
+    over TCP between two stamps. It counts only when the load's Attempt ended after the last burst and before the first
+    read, no input started after the last one was answered (none at or after the window's start), and the two reads bracket
+    it, both ready, of one generation, each indexed up to its own answer's watermark, neither number lower in the second.
+    Facts that are whole and do not prove that are NOT_RUN with the reason; a missing or mistyped one is FAIL
+    OBSERVATION_INVALID and names the field."""
     def refused(field):
         return result('FAIL', 'OBSERVATION_INVALID', error=field)
 
@@ -473,43 +480,47 @@ def rss_windows(m, idle) -> dict:
     if not isinstance(idle, dict):
         return refused('idle')
     load = idle.get('load')
-    if not isinstance(load, dict) or 'state' not in load or not (load['state'] is None or isinstance(load['state'], str)):
+    if not isinstance(load, dict) or not _named(load.get('attempt_id')):
+        return refused('idle.load.attempt_id')
+    if 'state' not in load or not (load['state'] is None or _named(load['state'])):
         return refused('idle.load.state')
     if load['state'] != 'SETTLED':
         return unproven('LOAD_ALIVE', state=load['state'])
-    if type(load.get('ended_mono_ns')) is not int:
-        return refused('idle.load.ended_mono_ns')
-    for name in ('start_mono_ns', 'end_mono_ns'):
-        if type(idle.get(name)) is not int:
-            return refused(f'idle.{name}')
-    reads = []
-    for name in ('before', 'after'):
-        read = idle.get(name)
+    reads = {name: idle.get(name) for name in ('before', 'after')}
+    for name, read in reads.items():
         if not isinstance(read, dict):
             return refused(f'idle.{name}')
-        for key, kind in {**_INDEX_READ, **(_READY if read.get('state') == 'ready' else {})}.items():
-            if type(read.get(key)) is not kind:
+        for key, holds in {**_INDEX_READ, **(_READY if read.get('state') == 'ready' else {})}.items():
+            if not holds(read.get(key)):
                 return refused(f'idle.{name}.{key}')
-        reads.append(read)
-    before, after = reads
-    for name, read in (('before', before), ('after', after)):
+    for name, read in reads.items():
         if read['state'] != 'ready' or read['indexed_through'] < read['watermark']:
             return unproven('INDEX_NOT_READY', read=name, **{k: read.get(k) for k in ('state', 'indexed_through',
                                                                                       'watermark')})
+    before, after = reads.values()
     if before['generation'] != after['generation']:
         return unproven('INDEX_REBUILT', generations=[before['generation'], after['generation']])
-    order = [load['ended_mono_ns'], before['start_mono_ns'], before['end_mono_ns'], idle['start_mono_ns'],
-             idle['end_mono_ns'], after['start_mono_ns'], after['end_mono_ns']]
+    if any(after[k] < before[k] for k in ('watermark', 'indexed_through')):
+        return unproven('INDEX_REGRESSED', before=before, after=after)
+    if 'start_mono_ns' in idle and idle['start_mono_ns'] is None:
+        return unproven('IDLE_NOT_OPENED')      # the first ready read came after its bound
+    order = [idle.get('bursts_ended_mono_ns'), load.get('ended_mono_ns'), before['start_mono_ns'], before['end_mono_ns'],
+             idle.get('start_mono_ns'), idle.get('end_mono_ns'), after['start_mono_ns'], after['end_mono_ns']]
+    for field, at in zip(('bursts_ended_mono_ns', 'load.ended_mono_ns', '', '', 'start_mono_ns', 'end_mono_ns'), order):
+        if not _whole(at):
+            return refused(f'idle.{field}')
     if order != sorted(order):
         return unproven('IDLE_NOT_BRACKETED', order_mono_ns=order)
+    start, end = idle['start_mono_ns'], idle['end_mono_ns']
     last = max([s.action for s in m.sights] + [s.visible for _, mine in m.samples for s in mine]
-               + [t for _, mine in m.paced for _, start, answer in mine for t in (start, answer) if t is not None])
-    if deadline.ordered(idle['start_mono_ns'], last):
-        return unproven('INPUT_IN_IDLE', last_input_mono_ns=last, start_mono_ns=idle['start_mono_ns'])
+               + [t for _, mine in m.paced for _, sent, answer in mine for t in (sent, answer) if t is not None])
+    if deadline.ordered(start, last):
+        return unproven('INPUT_IN_IDLE', last_input_mono_ns=last, start_mono_ns=start)
     windows = [{'phase': 'active', 'start_mono_ns': min(sights), 'end_mono_ns': paced[-1][1]},
-               {'phase': 'idle', 'start_mono_ns': idle['start_mono_ns'], 'end_mono_ns': idle['end_mono_ns']}]
-    return result('PASS', windows=windows, events_in_idle=len(
-        [e for e in m.events if deadline.ordered(idle['start_mono_ns'], e.at) and deadline.ordered(e.at, idle['end_mono_ns'])]))
+               {'phase': 'idle', 'start_mono_ns': start, 'end_mono_ns': end}]
+    return result('PASS', windows=windows, events_in_idle=dict(
+        surely=sum(deadline.ordered(start, e.since) and deadline.ordered(e.by, end) for e in m.events),
+        possibly=sum(deadline.ordered(start, e.by) and deadline.before(e.since, end) for e in m.events)))
 
 
 # -- the judges ----------------------------------------------------------------------------------------------------------------

@@ -101,8 +101,8 @@ def loaded_facts(unpaced: Path, session: Path, arm: str, watches: dict, inputs: 
     - `unpaced`: the default plan's inputs, `inputs` a size, each sent once the one before it was seen, inside one burst a
       size: p95 and rate, as `facts` gives them;
     - `paced`: the scenario t10-block's inputs on their schedule under its bursts: p95, lateness and real rate;
-    - `paging`: the same run's attach to its first screen, its Home, End and page keys before the load, its page keys under
-      it: one p95 over all of them.
+    - `paging`: the same run's attach to its first screen, its Home and End before the load, its page keys under it: one p95
+      over all of them.
 
     Both runs' inputs of a size lie inside their load by the proxy's event lines (tui_judge.pace_clause's own rule). What
     needs an event's marker on the screen is not run before S3-A."""
@@ -144,11 +144,17 @@ def _covered(both, spans: dict) -> dict:
 
 def loaded_verdict(arms: list, pairs: int = PAIRS) -> dict:
     """A1.8's bounds over the loaded arms in the order they ran: per pair the paced inputs' p95 of each size (their rate is
-    the schedule's: reported), the unpaced ones' p95 and rate, and the paging p95. No scenario stands in for another."""
+    the schedule's: reported), the unpaced ones' p95 and rate, and the paging p95. No scenario stands in for another. An arm
+    counts only with its load's largest gap under both runs' inputs of both sizes, within the clause's own bound."""
+    if type(pairs) is not int or pairs < 1 or not isinstance(arms, list) or not all(isinstance(a, dict) for a in arms):
+        raise Unusable(f'{pairs!r} pairs of arms, each its facts, needed')
     if [a.get('capture') for a in arms] != list(ARMS) * pairs:
         raise Unusable(f'the arms ran as {[a.get("capture") for a in arms]}, not {pairs} pair(s) of {ARMS}')
     rows = []
     try:
+        for gap in [arm['load'][run][size] for arm in arms for run in ('unpaced', 'session') for size in judge.TERMINAL_SIZES]:
+            if type(gap) is not int or not 0 <= gap <= tui_judge.MAX_LOAD_GAP_NS:
+                raise ValueError(f'load: {gap!r}')
         for k in range(pairs):
             on, off = arms[2 * k:2 * k + 2]
             for scenario, size in [(s, z) for s in ('paced', 'unpaced') for z in judge.TERMINAL_SIZES] + [('paging', None)]:

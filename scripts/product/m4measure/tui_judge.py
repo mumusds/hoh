@@ -647,8 +647,9 @@ def record_problems(record) -> list[str]:
     [] when it has the shape: exactly RECORD_KEYS; gate (bool) and the matching mode (collect.check_mode); clauses: exactly
     TUI_CLAUSES, each a decision (derive.result: status PASS with no reason, or FAIL/NOT_RUN with a reason; a clause
     not yet delivered is NOT_RUN with its reason); detach: a decision (done_when, never a test row); identities: timer,
-    renderer, host and agent (DC-T10S2A-CLOCKS D3: the record declares the round's roles; agent null: no load agent in
-    this round), each {pid, start_time} or null; clocks: name -> {boot_id, time_ns} or null, 'driver' included, with a
+    renderer, host and agent (DC-T10S2A-CLOCKS D3: the record declares the round's roles; agent null: no single load
+    agent is named: none ran, or, in tui-block, two did, which its session.json's load_runs name with their clocks), each
+    {pid, start_time} or null; clocks: name -> {boot_id, time_ns} or null, 'driver' included, with a
     key for every source in required_clock_sources of the identities (the timer as the driver: identities['agent']
     decides 'agent'): a missing key is a problem ('clocks: missing key <name>'), an explicit null is no shape problem
     (the evaluators fail it); seconds: step -> non-negative number, a float finite (an integer of any size is finite:

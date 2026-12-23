@@ -354,10 +354,10 @@ record, files}`，`files` 为原始样本文件的证据目录相对路径与 sh
 | `gate`、`mode` | 布尔与匹配的 `gate`/`component`（`collect.check_mode`） |
 | `clauses` | 恰好 `input`、`event`、`windows`、`start_identity`、`rss`、`markers`、`anchors`、`cache`，各为一个决定：`PASS` 不带 reason，`FAIL` 或 `NOT_RUN` 带非空 reason；尚未交付的子句为 `NOT_RUN`（如 S3 之前的 `event`、`windows`） |
 | `detach` | 一个决定（`done_when`，不成为 TEST 行） |
-| `identities` | 恰好 `timer`、`renderer`、`host`、`agent`，各为 `{pid, start_time}` 或 null（会话没走到那一步时；`agent` 为 null 表示本轮没有负载 agent）：记录也声明本轮的角色（DC-T10S2A-CLOCKS D3） |
+| `identities` | 恰好 `timer`、`renderer`、`host`、`agent`，各为 `{pid, start_time}` 或 null（会话没走到那一步时；`agent` 为 null 表示没有指名单独一个负载 agent：或者没有，或者像 `tui-block` 那样有两个进程，它们各自的身份与时钟在 `session.json` 的 `load_runs` 里）：记录也声明本轮的角色（DC-T10S2A-CLOCKS D3） |
 | `clocks` | 名称到 `{boot_id, time_ns}` 或 null，必须有 `driver`；对记录的 identities 求 `required_clock_sources`（计时器即驱动，`identities.agent` 决定是否要 `agent`），每个必需来源都要有键：缺键是形状问题（`clocks: missing key <名称>`），显式 null 在形状上允许（由判定函数判 FAIL） |
 | `seconds` | 步骤名到非负秒数：浮点数须有限；任意大小的整数都是有限的，只查非负（S2A-R-302：`10**309` 给出问题列表或空列表，从不抛异常） |
-| `failures` | 字符串列表（记录下来的异常） |
+| `failures` | 字符串列表（本轮自己的失败）。**非空的记录对任何子句都不给出一行**，不论该子句记的是什么（S4 照此接线） |
 
 **限度与未做。** 采样进程每 100 ms 只读一次，两次之间的 RSS 峰值看不到（judge 的 gap 规则把缺口限在两个间隔内，峰值观测
 仍以 100 ms 为粒度，CR-028 的采样率本身如此）。`rss_phase_ticks` 不判「后台索引完成后的稳态」：S2-C 的 idle 窗口须在克隆的
@@ -1281,56 +1281,74 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
 只记录，不判门禁：`gate` 为 false，`mode` 为 `component`，`derive.REQUIRED`、阈值与各阶段时限都不变，不关闭任何 AC；进入判定是 S4 的事。
 
 **位置。** `measure.run` 在 t05 轮之后调用一次，在 measure 阶段自己的进程里，用同一个 private manager 与 slice、自己的 `Owned` 账本。
-记录由外层 `finally` 写出，发布记录的代码不启动任何东西（DC-S2D-ROUND D7）。
+本轮从 `measure.run` 的第一行起就存在，所以更早失败的阶段也留下一份 `NOT_REACHED` 记录；写记录的代码不启动任何东西（DC-S2D-ROUND D2、D6）。
 
-**先决条件（`Round.clear`）。** 只读本次执行自己的已核验记录；任一条不满足就什么也不启动，五个子句为 `NOT_RUN` 并带原因：
+**先决条件（`Round.clear`）。** 依据有两个来源。本进程自己跑过的 service、scope、t05 以 `measure.run` 手里的结果为准，不再读它们的文件；更早的四个阶段、fixture 的
+两个克隆与正常克隆的 backfill 以本次执行的已核验记录为准：每份阶段记录写的是它自己的阶段；fixture 记录的克隆恰好是 `backfill-normal` 与 `backfill-kill` 各一个；正常克隆是
+本次执行的 release root（设备号与 inode）下同名的真实目录；它的 backfill 记录由 `backfill/phase.json` 以摘要指名，且 `kill` 为 false、`resources_ended` 为 true、项目路径相同。
+最后在启动任何东西之前读一次阶段的 slice：它必须是空的。任一条不满足就什么也不启动，五个子句为 `NOT_RUN` 并带原因：
 
 | 原因 | 何时 | measure 是否因此失败 |
 | --- | --- | --- |
-| `EARLIER_FAILED` | 本阶段已有失败，或 measure 之前的某个阶段、service、scope、t05、正常克隆的 backfill 不是 PASS | 否（失败已由它自己算过；见下） |
-| `EARLIER_NOT_ENDED` | service、scope、t05 的资源列表为空或有一项未读回结束，或 `resources_ended` 不是 true | 否 |
-| `EARLIER_NOT_EXECUTED` | 没有本次执行的记录，或记录读不出 | 否 |
-| `ROUND_INPUT` | 克隆、fixture 清单或阶段时限读不出 | 是 |
-| `ROUND_BUDGET` | 到阶段结束减去 20 s（阶段自己的收尾）与 90 s（本轮的收尾）为止，剩下不足 120 s | 是 |
+| `EARLIER_FAILED` | 本阶段已有失败，或更早某个阶段自己的记录写着 `FAIL` | 否（失败已由它自己算过；见下） |
+| `EARLIER_NOT_PROVEN` | 更早阶段、克隆或 backfill 的记录缺失、读不出、自相矛盾、是 `SKIPPED`，或没有写明资源已结束 | 是 |
+| `EARLIER_NOT_ENDED` | 阶段的 slice 里还有进程，或读不出它的状态 | 是 |
+| `ROUND_INPUT` | 没有 `HOH_M4_PHASE_END_MONO`，或 slice 的记录与身份读不出 | 是 |
+| `ROUND_BUDGET` | 离阶段结束不足 230 s：20 s（阶段自己的收尾）、90 s（本轮的收尾）、120 s（本轮至少需要的） | 是 |
 
-前三种不另加失败，是因为 `cargo-tests.sh` 在 backfill 失败之后仍然运行 measure，以保住 SSE 的各行。以今天冻结的 `measure` 330 s，本轮可能因
-`ROUND_BUDGET` 不启动；时限由 lead 在 C2 的记录运行之后重分。
+只有「自己的记录已写明的失败」不再加一次，是因为 `cargo-tests.sh` 在 backfill 失败之后仍然运行 measure，以保住 SSE 的各行；其余的拒绝没有别人算，由本轮算。以今天冻结的
+`measure` 330 s，本轮可能因 `ROUND_BUDGET` 不启动；时限由 lead 在 C2 的记录运行之后重分。
 
-**克隆链（`tui_setup.CloneChain`）。** 只用 `backfill-normal`（被杀的那个克隆不用），只用产品命令：`hoh service install --enable`
-（`Private.enable`）、`hoh attach <fixture 的 Run>` 启动 host、`ConfigureTeam`、`hoh -p … --detach`。没有 SQL，没有调试钩子，不打开数据库，不碰 git。
+**一个截止时刻。** 阶段运行器（`phases.py`）把它自己判超时用的那个时刻（t0 加时限，CLOCK_MONOTONIC 的绝对秒数）放进命令的环境变量 `HOH_M4_PHASE_END_MONO`，正式运行与可行性运行一样；本轮不再估计
+自己晚启动了多久，也不再读一次时限。会话在它之前 110 s 结束，收尾在它之前 20 s 结束；两者都是绝对时刻，由间隔定时器（`deadline.ends`，SIGALRM）在主线程里强制执行，之后每秒再来一次，
+使后面的每个停止都轮得到。定时器没赶上也一样：判定之后、slice 的答案之后各比较一次，迟了就是 `ROUND_LATE` 或 `CLEANUP_LATE`，没有一个子句能通过。
+
+**克隆链（`tui_setup.CloneChain`）。** 只用 `backfill-normal`（被杀的那个克隆不用），只用产品命令：安装包自己的
+`bash <root>/bundle/hoh/install.sh --project <克隆>`（`Private.enable`）、`hoh attach <fixture 的 Run>` 启动 host、`ConfigureTeam`、`hoh -p … --detach`。没有 SQL，没有调试钩子，不打开数据库，不碰 git。
 事件流从克隆自己的水位（`after=<head>`）读起，不请求之前的一百万个事件。Run L 采用 fixture 已批准的规格（REQ-900），它的脚本化 Commander
 （`fixtures/t10_claude.py`）计划两个只读 Task：`t10reader`（`fixtures/t10_codex`，产出 100 MiB 的 Tool 块，400 个 256 KiB 的分片）与 `researcher`
-（按本轮的请求运行事件负载）。每次负载运行有自己的消息编号（`m4_measure load --load-id <1..9999>`，S2C1-R1）：两个尺寸的负载是同一 Attempt 的两次运行，
+（按本轮的请求运行事件负载）。每次负载运行有自己的消息编号（`m4_measure agent --mode load --load-id <1..9999>`，S2C1-R1）：两个尺寸的负载是同一 Attempt 的两次运行，
 编号相同的消息会被产品当作重复。
 
 **会话。** 场景 `t10-block`，每个尺寸 1000 个定时输入、1300 个事件；最后一个负载之后让 appender 结束，等它的 Attempt `SETTLED`，读一次索引状态，静置
 10.5 s，再读一次。驱动退出后 `tui_bind.bind_run` 绑定并重放（`tui-block-1`），判定只读封存的模型。RSS 采样进程从 TUI 登记起到驱动退出为止。
 
-**收尾。** 每个资源在启动之前登记，停止次序为：驱动及其 TUI scope、采样进程、Run L（取消并读到终态）、host（先关事件流）。结束都由读回证明：进程的
-pid 与 start_time、unit 的 cgroup、Run 在快照里的终态（host 已证明结束时用它最后一次回答的状态）。账本关闭之后才写记录；有一项未读回结束，记录里的 `PASS` 一律改为
-`FAIL RESOURCES_NOT_ENDED`。阶段被中断时本轮的收尾只有 3 s（`phases.STOP_GRACE` 是 5 s），其余由 private manager 的拆除完成。
+**收尾。** 每个资源在启动之前登记，由账本停止。正常路径上驱动（连同它的 TUI scope）先自己退出，采样进程随即停止；其余按登记的逆序。会话中途失败时先停采样进程，再停驱动与 TUI scope、各客户端、
+Run L（取消并读到终态），最后是 host（先关事件流）。**结束由空的 slice 证明**：measure 阶段的每个 unit（host 与它的 agent、客户端、launcher、driver scope、TUI scope）都在 private manager 的同一个
+slice 之下，账本关闭之后它必须在收尾的截止时刻之前变空（内核只删除没有进程的 cgroup，所以已被删除也算空；换了 inode 或读取出错是未知）。`session.json` 的 `slice` 记下启动前后的两个答案。账本的
+每一行是细节：进程只有在内核说「没有这个进程」或 start_time 不同时才算结束，其他错误是未知。采样进程是本进程在 slice 之外的子进程，由自己的 `wait` 证明。不为空、未知或有一行未读回结束，都是
+`RESOURCES_NOT_ENDED`。Run L 只有在 host 给出终态时才算结束；要求过启动却没有拿到 Run 的 id，这一行就是未知，不去找它。取消过程中出过错（`CANCEL_ERRORS`）不会被后来的终态掩盖。
+
+驱动自己退出之后，host 的 socket 的两个名字都要对：`host.sock` 是原来的 inode，`m4px.sock` 不存在。其他结局下本轮已经失败，只把两个名字当时的内容记为 `socket_left`，不清理：这个克隆不再有人用。
+
+**信号。** 从收尾的第一行到记录写完，SIGTERM、SIGINT、SIGHUP 被阻塞，之后才送达；结束会话的第一个中断在记录写完之后再抛出，不论收尾又遇到什么。被中断的收尾只有 3 s（`phases.STOP_GRACE` 是 5 s），
+其余由 private manager 的拆除完成。中断之前已判定的子句保留它的决定，使它作废的是 `failures`。如果阶段本身超时，运行器在宽限之后杀掉整个 cgroup：那时没有本轮的记录，阶段自己的记录写着 `PHASE_TIMEOUT`，失败由它负责。
 
 **记录。** 形状见上（`record_problems`）。各子句的附加内容：
 
 | 子句 | 内容 |
 | --- | --- |
 | `input` | `input_verdict` 加 `pace`（`pace_clause`：负载盖住定时输入）与 `paced`（E6：每个尺寸的 p95、迟到的 p95 与最大值、实际速率，只报告）；负载没盖住时不会 PASS |
-| `rss` | `rss_windows` 的两个窗口（下段），再经 `rss_phase_ticks` 与 `judge.rss_bounds`；另记 idle 窗口内转发的事件数 |
+| `rss` | `rss_windows` 的两个窗口（下段），再经 `rss_phase_ticks` 与 `judge.rss_bounds`；另记 `events_in_idle`：转发时刻一定在 idle 窗口内（`surely`）与可能在其内（`possibly`）的事件数，按 E7 的 (`since`, `by`] 计，只报告 |
 | `markers`、`anchors` | S2-A 的两个判定函数，nonce 由本轮给出 |
 | `cache` | `cache_verdict` 加 `search`：搜索请求数、搜索的在途峰值、搜索与页合计的在途峰值，只报告（Q12；合计峰值大于 2 是交给 lead 的发现） |
-| `event`、`windows`、`detach` | `NOT_RUN`，原因 `S3-A` |
+| `event`、`windows`、`start_identity`、`detach` | `NOT_RUN`，原因 `S3-A` |
 
-会话开始之后没有走到判定（`TUI_STEP_FAILED`、setup 的原因、`TUI_ROUND_ERROR`、`INTERRUPTED`）、驱动退出非 0（`DRIVER_EXIT`）、绑定无效（`RUN_NOT_BOUND`）、
-资源未证明结束、记录写不出或形状不对，都使 measure 失败；子句自己的 `FAIL` 只记录，S4 之前不影响退出码。`session.json` 是同一目录里的原始事实。
+采样进程的两个文件在它结束之后只读一次：同一份字节被核对、判定、计算摘要（`session.json` 的 `rss_files`）并写进记录目录。核对是用 `rss_poll.Sampler` 自己的记账把各行重算一遍，所得的事实须与它的事实文件逐字节
+相同，slot 从 0 起严格递增，没有错误，由停止信号结束；任何差别或缺少文件都是 `OBSERVATION_INVALID`。
+
+会话开始之后没有走到判定（`TUI_STEP_FAILED`、setup 的原因、`TUI_ROUND_ERROR`、`ROUND_LATE`、`INTERRUPTED`）、驱动退出非 0（`DRIVER_EXIT`）、绑定无效（`RUN_NOT_BOUND`）、
+资源未证明结束、取消出错、收尾迟了、记录写不出或形状不对，都使 measure 失败，并写进 `failures`：这样的记录对任何子句都不给出一行；子句自己的 `FAIL` 只记录，S4 之前不影响退出码。`session.json` 是同一目录里的原始事实。
+setup 错误的详情（可能带有 `host.json` 的 token）既不进阶段日志，也不进记录，只写原因。
 
 **RSS 窗口（`tui_round.rss_windows`）。** active 从稳定附着之后第一次走到大块的按键起，到最后一个尺寸最后一个定时输入发出为止，两端都取自驱动日志。idle
-只有在下列都成立时才算：appender 的 Attempt 在第一次索引读之前已结束；窗口开始之后没有输入；两次读在窗口两侧、都是 `ready`、同一 `generation`、`indexed_through`
-不小于同一回答的 `watermark`。事实齐全而不成立是 `NOT_RUN`（`ACTIVE_UNOBSERVED`、`LOAD_ALIVE`、`INDEX_NOT_READY`、`INDEX_REBUILT`、
-`IDLE_NOT_BRACKETED`、`INPUT_IN_IDLE`）；缺少或类型不对的事实是 `FAIL OBSERVATION_INVALID`，并指出字段。
+只有在下列都成立时才算：appender 的 Attempt 有名字，在最后一个负载之后、第一次索引读之前结束；第一次就绪的读在它的时限之内完成（否则窗口不打开）；窗口开始之后没有输入；两次读在窗口两侧、都是 `ready`、同一 `generation`、`indexed_through`
+不小于同一回答的 `watermark`，第二次的两个数都不小于第一次的。事实齐全而不成立是 `NOT_RUN`（`ACTIVE_UNOBSERVED`、`LOAD_ALIVE`、`INDEX_NOT_READY`、`INDEX_REBUILT`、`INDEX_REGRESSED`、
+`IDLE_NOT_OPENED`、`IDLE_NOT_BRACKETED`、`INPUT_IN_IDLE`）；缺少、为负或类型不对的事实是 `FAIL OBSERVATION_INVALID`，并指出字段。
 
 **带负载的 B7（`tui_perturb.loaded_facts`、`loaded_verdict`）。** 一臂是一个小项目上的两次驱动运行：先是场景 `t10-block`（它在最新的条目里找大块，之前不能有别的负载），再是不限速的输入，各在一段负载里。
 每对、每个尺寸判定：定时输入的 p95 差、不限速输入的 p95 差与速率下降；每对判定一次附着加翻页的 p95 差。界限仍是 A1.8 的 10 ms 与 5%；定时输入的速率由时刻表决定，
-只报告；事件 p95 与合并窗口在 S3-A 之前为 `NOT_RUN`。输入没有被负载盖住的一臂不可用，不出判定。正式的一次由 lead 在安静的机器上以 release 运行
+只报告；事件 p95 与合并窗口在 S3-A 之前为 `NOT_RUN`。输入没有被负载盖住的一臂不可用，不出判定；`loaded_verdict` 自己也核对每一臂、每次运行、每个尺寸的最长间隔。正式的一次由 lead 在安静的机器上以 release 运行
 （`t10s2c_b7_the_capture_is_within_its_perturbation_bounds_under_the_event_load`，`#[ignore]`），记录为 `perturbation-loaded-1000.json`。
 
 **正式尺寸的探测（S2C1-R2，`t10s2c_the_rounds_sizes_on_a_small_project_are_recorded`，`#[ignore]`）。** 组件会话换成本轮自己的尺寸（100 MiB、每个尺寸 1000 个输入、
