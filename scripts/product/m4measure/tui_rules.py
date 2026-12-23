@@ -73,6 +73,21 @@ BOUNDS = {
 }
 
 
+# The keys of the scenario t10-block with their class, the driver's own table (tui/t10.rs KEYS). It is closed and part of
+# the plan the driver admits, so a step's class stands before the run: a `reach` is never an input sample and every other
+# key always is one, whatever its time. `paced`: an input on the absolute schedule, one per PACE_NS from the first one's
+# own line on. A reach has a facility bound of its own. The two classes with a rule have their name in the key: no key of
+# another scenario or of the editor plan is one of them.
+T10_KEYS = {'paced_type': 'paced', 'paced_erase': 'paced', 'paced_scope': 'paced', 'paced_page': 'paced',
+            'find': 'input', 'query': 'input', 'ask': 'input',
+            'reach_scope': 'reach', 'reach_select': 'reach', 'reach_open': 'reach', 'reach_edge': 'reach',
+            'reach_page': 'reach', 'reach_back': 'reach', 'reach_palette': 'reach', 'reach_enter': 'reach'}
+PACE_NS = 30_000_000
+# A `sight` line's `via` with the keys that lead to a marker by it; None: an anchor's, which no one key leads to.
+SIGHTS = {'search': ('ask',), 'page': ('reach_edge',), 'round_trip': None, 'edit': None}
+REACH_NS = 60 * SECOND
+
+
 @dataclass(frozen=True)
 class Step:
     """A step of the stop: its line (`producer:kind`), and where that producer writes it."""
@@ -330,7 +345,9 @@ class From:
 
 
 _INPUT = ('driver:input.seq', 'driver:phase.seq')
-_CONFIRMED = ('driver:outcome.status', 'driver:check.ok', 'driver:input.single_line', 'driver:plan.bound_ns')
+# An input that is no reach, seen and confirmed.
+_CONFIRMED = ('driver:outcome.status', 'driver:check.ok', 'driver:input.single_line', 'driver:plan.bound_ns',
+              'driver:input.key')
 _COMMANDS = ('proxy:request.method', 'proxy:request.path', 'proxy:request.mono_ns', 'proxy:response.mono_ns',
              'proxy:body_end.mono_ns', 'proxy:client_close.mono_ns', 'proxy:client_shut.mono_ns',
              'proxy:relay_end.mono_ns', 'driver:enter.mono_ns', 'driver:tui_exit.mono_ns', 'driver:restore.mono_ns')
@@ -373,7 +390,8 @@ TRACE = {
     'Event.request': From('R', ('proxy:request.seq',), ('proxy:event.of',)),
     'Event.seq': From('R', ('proxy:event.id',)),
     'Event.text_bytes': From('R', ('proxy:event.text_bytes',)),
-    'Model.sent': From('R', ('driver:phase.size',), _INPUT),
+    'Event.at': From('R', ('proxy:event.mono_ns',)),
+    'Model.sent': From('R', ('driver:phase.size',), _INPUT + ('driver:input.key',)),
     'Sample.size': From('R', ('driver:phase.size',), _INPUT + _CONFIRMED),
     'Sample.id': From('R', ('driver:phase.size',), _INPUT + _CONFIRMED),
     'Sample.start': From('R', ('driver:input.mono_ns',), _CONFIRMED),
@@ -382,6 +400,17 @@ TRACE = {
     'Sample.frame_index': From('R', ('driver:frame.seq',), ('driver:outcome.of',) + _CONFIRMED),
     'Sample.input': From('R', ('driver:input.key',), _CONFIRMED),
     'Sample.expected': From('R', ('driver:input.expected',), _CONFIRMED),
+    'Sight.size': From('R', ('driver:phase.size',)),
+    'Sight.view': From('R', ('driver:sight.view',)),
+    'Sight.via': From('R', ('driver:sight.via',)),
+    'Sight.name': From('R', ('driver:sight.name',), ('driver:sight.what',)),
+    'Sight.action': From('R', ('driver:input.mono_ns',), ('driver:input.key',)),
+    'Sight.frame': From('R', ('driver:frame.mono_ns',), ('driver:sight.of',)),
+    'Sight.row': From('R', ('driver:sight.row',)),
+    'Sight.text': From('R', ('driver:sight.text',)),
+    'Sight.block': From('R', ('driver:sight.block',)),
+    'Sight.offset': From('R', ('driver:sight.grapheme_offset',)),
+    'Model.paced': From('R', ('driver:phase.size', 'driver:input.mono_ns'), ('driver:input.key',)),
     'Detach.exit': From('D', ('driver:tui_exit.mono_ns',)),
     # S3-A's kinds: no S2-B run writes them, so each is None (A1.10); their class is theirs to declare with the line.
     'Detach.enter': From('S3-A', ('driver:enter.mono_ns',)),
@@ -399,6 +428,7 @@ _WHEN = ('Request.command', 'Request.start', 'Request.seq')      # which request
 _ATTEMPT = {'name': ('Request.command',), 'command_id': ('Request.command',), 'start_mono_ns': ('Request.start',),
             'response_mono_ns': ('Request.head',), 'end_mono_ns': ('Request.end',), 'status': ('Request.status',),
             'ended_by': ('Request.ended_by',), 'upload_done_mono_ns': ('Request.upload_done',)}
+_PAIRED = ('Sight.via', 'Sight.view', 'Sight.size')      # which sights are a pair's, and that it is of one view and size
 OUTPUTS = {
     'attach_window': {'start_mono_ns': ('Attach.start',), 'first_screen_mono_ns': ('Attach.first_screen',),
                       'stable_mono_ns': ('Attach.stable',), 'head_seq': ('Attach.head_seq',)},
@@ -432,4 +462,15 @@ OUTPUTS = {
         'samples.expected': ('Sample.expected',), 'sent': ('Model.sent',), 'timer': ('Model.driver',),
         'renderer': ('Model.tui',)},
     'input_verdict': {'terminal_p95': ('input_samples()',)},
+    'marker_facts': {f'reaches.{k}': (f'Sight.{field}', 'Sight.name') for k, field in (
+        ('marker', 'name'), ('view', 'view'), ('via', 'via'), ('size', 'size'), ('action_mono_ns', 'action'),
+        ('frame_mono_ns', 'frame'), ('row', 'row'), ('text', 'text'))},
+    'anchor_facts': {
+        'round_trips.view': _PAIRED, 'edits.committed': ('Event.at', 'Sight.frame') + _PAIRED,
+        **{f'{group}.{end}.{k}': (f'Sight.{field}',) + _PAIRED for group in ('round_trips', 'edits')
+           for end in ('before', 'after')
+           for k, field in (('block', 'block'), ('grapheme_offset', 'offset'), ('text', 'text'), ('row', 'row'))}},
+    'pace_facts': {
+        'sizes.size': ('Model.paced',), 'sizes.inputs': ('Model.paced',), 'sizes.late_ns': ('Model.paced',),
+        'sizes.span_ns': ('Model.paced',), 'sizes.events': ('Model.paced', 'Event.at')},
 }

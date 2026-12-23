@@ -160,7 +160,7 @@ const E: Field = f(
     Errno,
     V,
     "1 <= e <= 4095, the kernel's range; of a read or a write never EAGAIN or EINTR (their own results) \
-     [tui_env.rs:343 `fn count(r: &rustix::io::Result<usize>) -> String {`]",
+     [tui_env.rs:358 `fn count(r: &rustix::io::Result<usize>) -> String {`]",
 );
 const OS_E: Field = f(
     "e",
@@ -180,7 +180,7 @@ const COUNT: Field = f(
     V,
     "the descriptors with an event, at most the polled ones \
      [proxy_env.rs:703 `let r = rustix::event::poll(&mut fds, Some(&TICK));`], \
-     [tui_env.rs:734 `let r = rustix::event::poll(&mut fds, Some(&TICK));`]",
+     [tui_env.rs:749 `let r = rustix::event::poll(&mut fds, Some(&TICK));`]",
 );
 /// A relay poll's returned events of one side.
 /// The proxy's two sides are connected Unix streams: the kernel gives both bits from the one state of the peer's close.
@@ -193,7 +193,7 @@ const ACCEPTED: Field = f(
     U64,
     V,
     "at most the bytes offered [proxy_env.rs:770 `let r = self.with(side, |mut s| s.write(bytes));`], \
-     [tui_env.rs:671 `let r = self.with_master(|fd| rustix::io::write(fd, bytes));`]",
+     [tui_env.rs:686 `let r = self.with_master(|fd| rustix::io::write(fd, bytes));`]",
 );
 const READ: Field = f(
     "n",
@@ -355,7 +355,7 @@ pub const RECORDS: &[Record] = &[
                     "pid",
                     U64,
                     V,
-                    "1 <= pid < 2^31 [tui_env.rs:592 `let pid = child.id();`]",
+                    "1 <= pid < 2^31 [tui_env.rs:607 `let pid = child.id();`]",
                 ),
             ],
             &[ERR, WHY],
@@ -437,7 +437,7 @@ pub const RECORDS: &[Record] = &[
                 U64,
                 V,
                 "events of the asked ones, POLLERR, POLLHUP and POLLNVAL, in 16 bits, none exactly when no descriptor \
-                 is ready [tui_env.rs:735 `revents = fds[0].revents().bits();`]",
+                 is ready [tui_env.rs:750 `revents = fds[0].revents().bits();`]",
             ),
         ],
         &[&[COUNT], &[ERR, E]],
@@ -685,6 +685,7 @@ pub const LINES: &[Line] = &[
     line(Half::Driver, "timeout", "tui.rs:1227", R, Of::Yes, &[]),
     line(Half::Driver, "settle", "tui.rs:1138", R, Of::Yes, &[("outcome", Str), ("stable_mono_ns", OrNull(&U64))]),
     line(Half::Driver, "check", "tui.rs:1164", R, Of::Yes, &[("ok", Bool)]),
+    line(Half::Driver, "sight", "tui/t10.rs:539", R, Of::Yes, &[("what", Str), ("view", Str), ("via", Str), ("name", OrNull(&Str)), ("row", U64), ("text", Str), ("block", Str), ("grapheme_offset", U64)]),
     line(Half::Driver, "stop", "tui.rs:849", R, Of::No, &[("why", Str)]),
     line(Half::Driver, "hangup", "tui.rs:1325", R, Of::Yes, &[("master_closed", Bool)]),
 ];
@@ -1046,12 +1047,22 @@ fn table_words() -> &'static (BTreeSet<String>, BTreeSet<&'static str>) {
     })
 }
 
-/// `name` is a hold file's as the driver names them (tui_env.rs `hold_file`), rebuilt from its numbers (each of at most
-/// six digits).
+/// `name` is a hold file's or a burst's as the driver names them (tui_env.rs `hold_file`, `burst_file`), rebuilt from its
+/// numbers (each of at most six digits).
 fn hold_name(name: &str) -> Option<String> {
     let number = |s: &str| s.parse::<u32>().ok().filter(|n| *n < 1_000_000);
+    let known = |ext: &str| ["json", "on", "off"].into_iter().find(|e| *e == ext);
+    if let Some((size, ext)) = name.strip_prefix("burst-").and_then(|r| r.split_once('.')) {
+        let (cols, rows) = size.split_once('x')?;
+        return Some(format!(
+            "burst-{}x{}.{}",
+            number(cols)?,
+            number(rows)?,
+            known(ext)?
+        ));
+    }
     let (stem, ext) = name.strip_prefix("hold-")?.split_once('.')?;
-    let ext = ["json", "on", "off"].into_iter().find(|e| *e == ext)?;
+    let ext = known(ext)?;
     let (size, n) = stem.split_once('-')?;
     let (cols, rows) = size.split_once('x')?;
     let k = format!("{}x{}-{}", number(cols)?, number(rows)?, number(n)?);

@@ -58,6 +58,7 @@ import hashlib
 import json
 import os
 import re
+import string
 from dataclasses import InitVar, dataclass, fields, replace
 from pathlib import Path
 
@@ -101,13 +102,17 @@ def scope_duty(p, ledger, unit: str):
     return ledger.register('scope', scope, stop=lambda: p.stop_unit(scope), ended=lambda: p.unit_ended(scope))
 
 
+# The driver's scenarios (tui.rs `Program::parse`): a plan's `scenario` tag names its closed parser there.
+SCENARIOS = ('t05-blocks', 't10-block')
+
+
 def driver_argv(*, exe, d: Path, project: Path, run: str, hoh, unit: str, slice_name: str, no_expansion: bool,
                 extra: tuple = (), scenario=None, expectations=None) -> list[str]:
     if scenario is not None or expectations is not None:
-        if (scenario != 't05-blocks' or not isinstance(expectations, dict)
+        if (scenario not in SCENARIOS or not isinstance(expectations, dict)
                 or expectations.get('scenario') != scenario or expectations.get('run_id') != run
                 or expectations.get('project') != str(project) or tuple(extra) not in ((), ('--no-capture',))):
-            raise ValueError('invalid T05 scenario binding')
+            raise ValueError('invalid scenario binding')
         plan = d / 'expectations.json'
         with plan.open('x', encoding='utf-8') as f:
             json.dump(expectations, f, sort_keys=True)
@@ -116,6 +121,45 @@ def driver_argv(*, exe, d: Path, project: Path, run: str, hoh, unit: str, slice_
         raise ValueError('a scenario requires bound expectations')
     return [str(exe), 'tui', '--dir', str(d), '--project', str(project), '--run', run, '--hoh', str(hoh),
             '--tui-unit', unit, '--slice', slice_name, *(['--no-expansion'] if no_expansion else []), *map(str, extra)]
+
+
+def producer_row(size: int, nonce: str, i: int) -> str:
+    """Row `i` of the producer's body of `size` bytes, without its LF, by the 64-byte rule of fixtures/tool20.py: its
+    ten-digit number, a blank and the alphabet from `i % 26` on; the first row starts with FIRST, the middle one with
+    MIDDLE, the last ends with LAST."""
+    alphabet = string.ascii_lowercase * 3
+    if i == 0:
+        first = f'M4T10-FIRST-{nonce}'
+        return first + alphabet[len(first) - 24:39]
+    row = f'{i:010d} ' + alphabet[i % 26:i % 26 + 52]
+    if i == size // 64 - 1:
+        last = f'M4T10-LAST-{nonce}'
+        return row[:64 - len(last)] + last
+    if i == size // 2 // 64:
+        middle = f'M4T10-MIDDLE-{nonce}'
+        return middle + row[len(middle):]
+    return row
+
+
+def block_expectations(*, exec_id: str, project: Path, run: str, reader_role: str, block_id: str, size: int,
+                       nonce: str, inputs: int, served) -> dict:
+    """The t10-block plan (tui/t10.rs `Plan`): public expectations only, the marker rows by the producer's rule. They are
+    held against `served(offset, length)`, the block's bytes as the host answers them, and never taken from it: a host
+    that serves other bytes there is refused (plan 3.5; ValueError)."""
+    middle, last = size // 2 // 64, size // 64 - 1
+    text = {name: f'M4T10-{name.upper()}-{nonce}' for name in tui_judge.MARKERS}
+    tail = size - len(text['last'])
+    markers = [dict(name='first', offset=0, hit=[producer_row(size, nonce, i) for i in (0, 1)]),
+               dict(name='middle', offset=middle * 64, hit=[producer_row(size, nonce, i) for i in (middle, middle + 1)]),
+               dict(name='last', offset=tail, hit=[producer_row(size, nonce, last)[tail % 64:]])]
+    for m in markers:
+        want = '\n'.join(m['hit']).encode('ascii')
+        if served(m['offset'], len(want)) != want:
+            raise ValueError(f'the host serves other bytes at the {m["name"]} marker')
+        m['text'] = text[m['name']]
+    return dict(scenario='t10-block', exec_id=exec_id, project=str(project), run_id=run, reader_role=reader_role,
+                block_id=block_id, bytes=size, nonce=nonce, inputs=inputs, markers=markers,
+                classes=dict(tui_rules.T10_KEYS))
 
 
 def read_json(path: Path):
@@ -354,6 +398,12 @@ GRAMMAR = {
         'settle': Kind((F('outcome', 'enum', values=('quiet', 'cap', 'eof')),   # quiet: the last out line's stamp
                         F('stable_mono_ns', 'int', nullable=True, hi=I63)), ('attach', 'input', 'phase')),
         'check': Kind((F('ok', 'bool'),), ('attach', 'input')),   # the screen against that expectation
+        # What the frame shows of the large block (t10-block): a marker found by search or at the end of a page, or the body's
+        # place (its first row) before and after a round trip of pages or an edit.
+        'sight': Kind((F('what', 'enum', values=('marker', 'anchor')), F('view', 'enum', values=tui_judge.VIEWS),
+                       F('via', 'enum', values=tuple(tui_rules.SIGHTS)),
+                       F('name', 'enum', nullable=True, values=tui_judge.MARKERS), F('row', 'int', hi=65535),
+                       F('text', 'str'), F('block', 'str'), F('grapheme_offset', 'int', hi=I63)), ('frame',)),
         'enter': Kind((), ('phase',)),                       # the detach's Enter (S3-A)
         'restore': Kind((), ('child',)),                     # the TUI's leave of the alternate screen parsed (S3-A)
         'lock_held': Kind((), ('begin',)),                   # the host's write lock seen held (S3-A's poller)
@@ -570,10 +620,12 @@ class Request:
 
 @dataclass(frozen=True)
 class Event:
-    """One SSE event inside its response's body bytes: its request, its seq (its id), the public text it carried."""
+    """One SSE event inside its response's body bytes: its request, its seq (its id), the public text it carried, when the
+    proxy had forwarded its last byte."""
     request: int
     seq: int
     text_bytes: int
+    at: int
 
 
 @dataclass(frozen=True)
@@ -588,6 +640,23 @@ class Sample:
     frame_index: int
     input: str
     expected: str
+
+
+@dataclass(frozen=True)
+class Sight:
+    """What one frame showed of the large block (t10-block): its size, the view, how it was come to, the marker's name
+    (None: an anchor), the start of the input that led there, the frame's stamp, the screen row, its text, the block's id
+    and the text's offset in it."""
+    size: str
+    view: str
+    via: str
+    name: str | None
+    action: int
+    frame: int
+    row: int
+    text: str
+    block: str
+    offset: int
 
 
 @dataclass(frozen=True)
@@ -655,6 +724,8 @@ class Model:
     sent: tuple = ()                   # ((size, (id, ...)), ...) in phase order
     samples: tuple = ()                # ((size, (Sample, ...)), ...)
     detach: Detach | None = None
+    sights: tuple = ()                 # (Sight, ...) in log order (t10-block)
+    paced: tuple = ()                  # ((size, ((slot, start), ...)), ...): the inputs on the schedule, seen or not
 
     def __post_init__(self, seal):
         if seal is not _SEAL:
@@ -664,7 +735,7 @@ class Model:
         raise TypeError('a Model has no subclass (C20)')
 
 
-_RECORDS = (Model, Source, Attach, Request, Event, Sample, Detach)      # what a model is made of, with the types below
+_RECORDS = (Model, Source, Attach, Request, Event, Sample, Detach, Sight)      # what a model is made of, with the types below
 
 
 def _canonical(value) -> bytes:
@@ -864,7 +935,7 @@ class _Proxy:
         if line['json'] is not True or line['text_bytes'] > line['data_bytes']:
             self.bad(line, 'an event whose data is not JSON or holds more text than data')
         p['last_event'] = seq
-        self.events.append(Event(request=p['request'], seq=seq, text_bytes=line['text_bytes']))
+        self.events.append(Event(request=p['request'], seq=seq, text_bytes=line['text_bytes'], at=line.mono_ns))
 
     def on_body_end(self, line):
         p = self.response_of(line)
@@ -990,6 +1061,7 @@ class _Driver:
         self.pending = []            # seen, not yet confirmed
         self.confirmed = []
         self.settles = {}            # settled line seq -> settle line
+        self.sights = []             # [(phase line, the input before it, sight line)]
         self.lock = []
 
     def bad(self, line: Line, why: str):
@@ -1059,6 +1131,13 @@ class _Driver:
             self.bad(line, 'a resize that is not the first input of a later phase, or a later phase without it')
         if phase.seq in self.settles:
             self.bad(line, 'an input after its phase settled')
+        kind = tui_rules.T10_KEYS.get(line['key'])
+        if kind is None and line['key'].startswith(('reach_', 'paced_')):
+            self.bad(line, 'a reach or a paced input the closed table does not name')
+        if kind == 'paced':
+            slot, start = _paced(inputs + [line])[-1]
+            if start < slot:
+                self.bad(line, 'a paced input before its slot')
         inputs.append(line)
         self.awaiting = line
 
@@ -1092,7 +1171,8 @@ class _Driver:
             return
         if frame.of != self.awaiting.seq:
             self.bad(line, 'an outcome at a frame of another input')
-        start, bound = self.awaiting.mono_ns, self.one['plan']['bound_ns']
+        start = self.awaiting.mono_ns
+        bound = tui_rules.REACH_NS if _is_reach(self.awaiting) else self.one['plan']['bound_ns']
         status = line['status']
         if (status == 'premature') != (out['read_ns'] < start):
             self.bad(line, 'its chunk\'s read time contradicts its status')
@@ -1144,6 +1224,22 @@ class _Driver:
             self.confirmed.extend(self.pending)
             self.pending = []
 
+    def on_sight(self, line):
+        phase, inputs = self.phases[-1] if self.phases else (None, [])
+        if not inputs or self.awaiting is not None:
+            self.bad(line, 'a sight after no input, or while an input waits for its outcome')
+        action, frame = inputs[-1], self.lines[line.of]
+        if frame.seq < action.seq:
+            self.bad(line, 'a sight of a frame before the input that led there')
+        keys = tui_rules.SIGHTS[line['via']]
+        if keys is not None and action['key'] not in keys:
+            self.bad(line, 'a marker come to by another key than its via says')
+        if (line['what'] == 'marker') != (keys is not None) or (line['name'] is None) != (keys is None):
+            self.bad(line, 'a marker without its name or its key, or an anchor with one')
+        if line['row'] >= int(frame['size'].split('x')[1]):
+            self.bad(line, 'a row outside the screen')
+        self.sights.append((phase, action, line))
+
     def on_enter(self, line):
         self.need(line, 'registered')
         self.once(line)
@@ -1185,6 +1281,8 @@ class _Driver:
             size = phase['size']
             ids, mine = [], []
             for k, i in enumerate(inputs, 1):
+                if _is_reach(i):
+                    continue
                 ids.append(f'{size}/{k}')
                 if i.seq in confirmed:
                     seen = self.outcomes[i.seq][1]
@@ -1207,7 +1305,24 @@ class _Driver:
                     proxy=(o['proxy']['pid'], o['proxy']['start_time']),
                     attach=(attach.mono_ns, frame.mono_ns, self.frames[frame.seq][1]['read_ns'], stable,
                             o['child']['pid']),
-                    sent=tuple(sent), samples=tuple(samples), detach=detach)
+                    sent=tuple(sent), samples=tuple(samples), detach=detach,
+                    sights=tuple(Sight(size=phase['size'], view=s['view'], via=s['via'], name=s['name'],
+                                       action=action.mono_ns, frame=self.lines[s.of].mono_ns, row=s['row'],
+                                       text=s['text'], block=s['block'], offset=s['grapheme_offset'])
+                                 for phase, action, s in self.sights),
+                    paced=tuple((phase['size'], _paced(inputs)) for phase, inputs in self.phases if _paced(inputs)))
+
+
+def _is_reach(line: Line) -> bool:
+    """Whether an input line's step is a reach: by its key alone, the closed table (tui_rules.T10_KEYS), whatever its time."""
+    return tui_rules.T10_KEYS.get(line['key']) == 'reach'
+
+
+def _paced(inputs: list) -> tuple:
+    """A phase's inputs on the absolute schedule, in order: (its slot, its start), one slot per tui_rules.PACE_NS from the
+    first one's own start."""
+    starts = [i.mono_ns for i in inputs if tui_rules.T10_KEYS.get(i['key']) == 'paced']
+    return tuple((starts[0] + k * tui_rules.PACE_NS, start) for k, start in enumerate(starts))
 
 
 def _at_detach(requests: tuple, dt: Detach) -> Detach:
@@ -1259,7 +1374,7 @@ def derive(proxy_raw: list, driver_raw: list) -> dict:
                         head_seq=head_seq)
         return dict(driver=run['driver'], tui=run['tui'], proxy=run['proxy'], boot=run['boot'], attach=attach,
                     requests=requests, events=events, sent=run['sent'], samples=run['samples'],
-                    detach=_at_detach(requests, run['detach']))
+                    detach=_at_detach(requests, run['detach']), sights=run['sights'], paced=run['paced'])
     except Unplaced as exc:
         return _invalid(*found, str(exc))
     except (TypeError, ValueError, KeyError, AttributeError, IndexError, RecursionError) as exc:
@@ -1576,3 +1691,51 @@ def input_verdict(m: Model) -> dict:
     if facts['invalid']:
         return result('FAIL', 'OBSERVATION_INVALID', error=facts['invalid'])
     return judge.terminal_p95('input', facts['samples'], facts['renderer'], facts['sent'], facts['timer'])
+
+
+def marker_facts(m: Model) -> dict:
+    """tui_judge.marker_clause's facts but the producer's nonce, which is the plan's and no line's (the caller adds it): every
+    marker's sight in log order, each with the size it was seen at and the start of the key that led there (a search's
+    Enter, Home or End): `frame_mono_ns - action_mono_ns` is the hit's own time (Q6), in no input sample. A marker without
+    a sight has no entry: the clause names it. Invalid: one malformed reach, and why."""
+    why = _why(m)
+    if why:
+        return {'reaches': [{'marker': None, 'invalid': why}], 'invalid': why}
+    return {'reaches': [
+        {'marker': s.name, 'view': s.view, 'via': s.via, 'size': s.size, 'action_mono_ns': s.action,
+         'frame_mono_ns': s.frame, 'row': s.row, 'text': s.text} for s in m.sights if s.name is not None], 'invalid': []}
+
+
+def anchor_facts(m: Model) -> dict:
+    """tui_judge.anchor_clause's facts: the anchors' sights in pairs, before and after, of one view and size. An edit's
+    `committed`: the events the proxy forwarded to the TUI between its two frames (each was committed before that)."""
+    why = _why(m)
+    trips, edits = [], []
+    for via, out in (('round_trip', trips), ('edit', edits)) if not why else ():
+        mine = [s for s in m.sights if s.via == via]
+        for before, after in zip(mine[::2], mine[1::2]):
+            if (before.view, before.size) != (after.view, after.size):
+                why = [f'anchor: a {via} pair of two views or sizes']
+            pair = {k: {'block': s.block, 'grapheme_offset': s.offset, 'text': s.text, 'row': s.row}
+                    for k, s in (('before', before), ('after', after))}
+            out.append(dict(pair, view=before.view) if via == 'round_trip' else dict(pair, committed=len(
+                [e for e in m.events if before.frame < e.at <= after.frame])))
+        if len(mine) % 2:
+            why = [f'anchor: a {via} without its second sight']
+    if why:
+        return {'round_trips': None, 'edits': None, 'invalid': why}
+    return {'round_trips': trips, 'edits': edits, 'invalid': []}
+
+
+def pace_facts(m: Model) -> dict:
+    """The absolute schedule as it was kept, per size: the paced inputs, how late each was sent after its slot, the span of
+    their starts, the events forwarded to the TUI in it. The schedule is no part of a latency: a sample starts at its own
+    input line."""
+    why = _why(m)
+    if why:
+        return {'sizes': [], 'invalid': why}
+    return {'sizes': [
+        {'size': size, 'inputs': len(paced), 'late_ns': [start - slot for slot, start in paced],
+         'span_ns': paced[-1][1] - paced[0][1],
+         'events': len([e for e in m.events if paced[0][1] <= e.at <= paced[-1][1]])} for size, paced in m.paced],
+        'invalid': []}

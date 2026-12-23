@@ -12,17 +12,12 @@
 //! sample, however fast; every other key is an input sample, however slow. A search key is an input: its sample ends at
 //! the first screen that shows that key's own effect (the prompt, the query so far, the status the client draws for the
 //! query); the hit it leads to is a reach, a `sight` line of the frame that shows it (lead ruling Q6).
-use super::{Env, MS, Opts, Predicate, R, SECOND, Section, Size, Stop, holds};
+use super::{Env, MS, Opts, Predicate, R, SECOND, Section, Size, Stop, burst_file, holds};
 use crate::screen::{End, Frame, editor_text};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::Path;
-
-/// RED: the scenario's parts exist, their behaviour does not yet.
-fn burst_file(size: Size, ext: &str) -> String {
-    format!("burst-{}.{ext}", size.name())
-}
 
 pub(super) const NAME: &str = "t10-block";
 pub(super) const SIZES: [Size; 2] = [
@@ -134,6 +129,52 @@ impl Plan {
     pub(super) fn parse(raw: &[u8]) -> R<Self> {
         // The original bytes, so a duplicate member cannot hide behind a Value.
         let plan: Self = serde_json::from_slice(raw)?;
+        let hex = |s: &str| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if plan.scenario != NAME
+            || ![&plan.exec_id, &plan.project, &plan.run_id, &plan.reader_role]
+                .iter()
+                .all(|s| valid_id(s))
+            || !valid_id(&plan.block_id)
+            || plan.block_id.contains('·')
+            || plan.nonce.len() != 16
+            || !hex(&plan.nonce)
+            // The component's block and the release one.
+            || !matches!(plan.bytes, 0x0050_0000 | 0x0640_0000)
+            || !matches!(plan.inputs, 40 | 1000)
+        {
+            return Err("invalid T10 plan".into());
+        }
+        // The class of every key is the driver's: a plan that says another one is refused before the run.
+        if plan.classes.len() != KEYS.len()
+            || !KEYS
+                .iter()
+                .all(|(key, class)| plan.classes.get(*key).map(String::as_str) == Some(*class))
+        {
+            return Err("invalid T10 class table".into());
+        }
+        let last = plan.bytes / ROW - 1;
+        for (marker, name) in plan.markers.iter().zip(MARKERS) {
+            let text = format!("M4T10-{}-{}", name.to_uppercase(), plan.nonce);
+            let end = plan.bytes - text.len() as u64;
+            let (offset, hit) = match name {
+                "first" => (0, vec![plan.row(0), plan.row(1)]),
+                "middle" => {
+                    let at = plan.bytes / 2 / ROW;
+                    (at * ROW, vec![plan.row(at), plan.row(at + 1)])
+                }
+                _ => (
+                    end,
+                    vec![plan.row(last).split_off(usize::try_from(end % ROW)?)],
+                ),
+            };
+            if marker.name != name
+                || marker.text != text
+                || marker.offset != offset
+                || marker.hit != hit
+            {
+                return Err(format!("invalid T10 {name} expectation").into());
+            }
+        }
         Ok(plan)
     }
 
@@ -493,7 +534,13 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
 
     /// A `sight` line: what the frame `of` shows at `row`, in the block at `offset`.
     fn sight(&self, of: u64, via: &str, name: Option<&str>, row: usize, text: &str, offset: u64) {
-        let _ = (of, via, name, row, text, offset);
+        let what = if name.is_some() { "marker" } else { "anchor" };
+        self.section.env.line(
+            "sight",
+            Some(of),
+            json!({"what": what, "view": self.view, "via": via, "name": name, "row": row, "text": text,
+                   "block": self.plan.block_id, "grapheme_offset": offset}),
+        );
     }
 
     /// The body's place on the last completed frame: its first row, by the producer's rule.
@@ -732,11 +779,50 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
 
     /// One size's inputs inside one burst (plan 3.4), from the body's first page and the editor.
     fn burst(&mut self, size: Size) -> R {
-        let _ = size;
+        let env = self.section.env;
+        env.write_file(
+            &burst_file(size, "json"),
+            &json!({"size": size.name(), "events": self.plan.events(), "rate": RATE}),
+        )?;
+        let stamp = |v: &serde_json::Value, key: &str| -> R<i64> {
+            v[key]
+                .as_i64()
+                .ok_or_else(|| format!("burst: no {key}").into())
+        };
+        let on = self
+            .section
+            .wait_file(&burst_file(size, "on"), 30 * SECOND)?;
+        let from = stamp(&on, "first_mono_ns")?;
+        self.loaded = true;
+        let mut origin = None;
         for k in 0..self.plan.inputs {
-            self.paced(k)?;
+            if let Some(origin) = origin {
+                let slot = i64::try_from(k)?
+                    .saturating_mul(PACE_NS)
+                    .saturating_add(origin);
+                while let Some((read, bytes)) = self.section.next(slot)? {
+                    self.take(read, &bytes);
+                }
+            }
+            let start = self.paced(k)?;
+            origin.get_or_insert(start);
         }
-        self.check()
+        self.check()?;
+        self.loaded = false;
+        let (first, last) = (origin.ok_or("no paced input")?, self.section.env.clock());
+        let off = self.section.wait_file(
+            &burst_file(size, "off"),
+            i64::try_from(self.plan.events() / RATE)?.saturating_mul(SECOND) + 30 * SECOND,
+        )?;
+        let until = stamp(&off, "last_mono_ns")?;
+        if from > first || until < last {
+            return Err(Stop::Invalid(format!(
+                "T10 the load of {} does not cover its inputs",
+                size.name()
+            ))
+            .into());
+        }
+        Ok(())
     }
 
     /// The paced input `k`: its start.
