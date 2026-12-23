@@ -1,12 +1,5 @@
-"""S2D-R4, DC-S2D-ROUND: the ENOSPC round of the backfill phase, record-only (gate false until S4).
-
-`run` is called once, by backfill.release_phase, after both clones passed and every resource of theirs ended. It works
-inside the phase's cgroup and time: `bound` is what the phase gives it, CLEANUP_S of that is the cleanup's own. It writes
-m4/enospc/record.json (bound, once) and fills the phase's `enospc_round` field; its failure never changes the phase.
-
-One project of the prepared fixture is copied into the round's own directory on the held mount (enospc.Held). Its host
-is the second private manager's of this phase (decision 1: no direct __host), registered with the release group, whose
-teardown ends that manager. What a step observed stays in the record whatever ends the round.
+"""Record the ENOSPC round inside backfill. The release group owns its private manager.
+Keep the clone, stop the client and host, and publish observations even on interruption.
 """
 from __future__ import annotations
 import contextlib
@@ -62,13 +55,8 @@ def _fail(rec, code, detail) -> None:
 
 
 def _tree_shas(root: Path) -> dict:
-    out = {}
-    for dirpath, _dirs, names in os.walk(root):
-        for name in names:
-            path = Path(dirpath) / name
-            if path.is_file() and not path.is_symlink():
-                out[str(path.relative_to(root))] = enospc._sha256(path)
-    return out
+    return {str(path.relative_to(root)): enospc._sha256(path)
+            for path in root.rglob('*') if not path.is_symlink() and path.is_file()}
 
 
 class Round:
@@ -79,12 +67,8 @@ class Round:
         self.project = held.path / 'project'
         self.service = self.handle = self.host = self.host_duty = self.client_duty = None
         self.identity = None     # (pid, start time, boot id) of the round's host
-        self.steps = (self.clean, self.create, self.copy, self.rebind, self.seed, self.start, self.low_space,
+        self.steps = (self.clean, held.create, self.copy, self.rebind, self.seed, self.start, self.low_space,
                       self.full_disk, self.recover, self.stop, self.rows, self.readback)
-
-    # -- duties --------------------------------------------------------------------------------------------------
-    def _stop_host(self):
-        return None if self.handle is None else self.handle.stop()
 
     def _host_ended(self):
         """Fresh: the unit is inactive and the recorded process is gone. Not launched: only the client starts a host."""
@@ -110,12 +94,8 @@ class Round:
     def _fillers_gone(self):
         return all(self.held.absent(name) for name in self.held.files)
 
-    # -- steps ---------------------------------------------------------------------------------------------------
     def clean(self):
         self.held.entries()
-
-    def create(self):
-        self.held.create()
 
     def copy(self):
         shutil.copytree(self.inputs['source'], self.project)
@@ -143,7 +123,8 @@ class Round:
     def start(self):
         import private
         from fixture import disk
-        self.host_duty = self.ledger.register('host', str(self.project), stop=self._stop_host, ended=self._host_ended)
+        self.host_duty = self.ledger.register('host', str(self.project), stop=lambda: self.handle and self.handle.stop(),
+                                              ended=self._host_ended)
         self.service = private.Backfill(disk.DISK_PARENT, f'{self.inputs["exec_id"]}-enospc', self.inputs['hoh'],
                                         [self.project])
         self.rec['private'] = self.service.records
@@ -231,7 +212,7 @@ class Round:
             return self._select(f'SELECT {column} FROM {table} WHERE {column} IN ({listed})')
         refused = [self.sent[key]['command_id'] for key in ('send', 'full')]
         controls = [self.sent[key]['command_id'] for key in ('pause', 'cancel')]
-        about = ' OR '.join(f"instr(payload_json, '{command}') > 0" for command in refused)
+        about = ' OR '.join(f'instr(payload_json, {candidate_readback.sql_ids([cmd])}) > 0' for cmd in refused)
         kinds = {kind for kind, in self._select(f'SELECT DISTINCT kind FROM events WHERE seq > {self.watermark} '
                                                 f'AND ({about})')}
         self.rec['rows'] = rows = {
@@ -239,7 +220,8 @@ class Round:
             'inputs': named('input_queue', 'input_id', [f'{command}/input' for command in refused]),
             'event_kinds': sorted(kinds), 'controls': named('commands', 'command_id', controls)}
         self._judge('low_space', enospc.judge_low_space, {
-            **self.sent, 'command_row': bool(rows['commands']), 'input_row': bool(rows['inputs']),
+            **{k: {field: self.sent[k][field] for field in shape} for k, shape in enospc.ANSWERS.items()},
+            'command_row': bool(rows['commands']), 'input_row': bool(rows['inputs']),
             'input_accepted': 'input.accepted' in kinds, 'public_message': 'public.message' in kinds,
             'controls_persisted': len(rows['controls']) == len(controls)})
 
@@ -299,7 +281,7 @@ def run(evidence, inputs, bound, field, say) -> None:
         try:
             cleanup = bound.earliest(Deadline.after(CLEANUP_S))
             try:
-                with _ends(Deadline(cleanup.end - min(1, cleanup.remaining() / 10))), stack:
+                with stack, _ends(Deadline(cleanup.end - min(1, cleanup.remaining() / 10))):
                     ledger.close()
             except BaseException as exc:
                 if not isinstance(exc, Exception):

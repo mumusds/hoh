@@ -835,14 +835,13 @@ class Complete(unittest.TestCase):
     # Facts that are typed and all there, and that fail for what they say.
     SAID = {'facts.objects[0].actual': 'OBJECT_MISSING', 'facts.send.body': 'LOW_SPACE_CODE',
             'facts.full.body': 'LOW_SPACE_CODE', 'facts.send.body.code': 'LOW_SPACE_CODE',
-            'facts.full.body.code': 'LOW_SPACE_CODE', 'facts': 'STEP_MISSING', 'facts.steps_s': 'STEP_MISSING',
-            **{f'facts.steps_s.{name}': 'STEP_MISSING' for name in enospc.PHASE_STEPS}}
+            'facts.full.body.code': 'LOW_SPACE_CODE'}
 
     def broken(self, value, name='facts'):
         """(field, the facts with that one field missing or of another kind)"""
         wrong = {type(None): [False, 1, {}], bool: [None, 1, 'x'], int: [None, True, -1, 1.5, float('nan'), 'x'], str: [None, '', 1, True],
                  float: [None, True, -1.0, float('nan'), float('inf'), 'x'], dict: [None, [], 'x', {}],
-                 list: [None, {}, 'x', *([[]] if value and name != 'facts.entries' else [])]}[type(value)]
+                 list: [None, {}, 'x', *([[]] if value else [])]}[type(value)]
         yield from ((name, item) for item in wrong)
         for key in value if type(value) is dict else range(len(value)) if type(value) is list else ():
             field = f'{name}.{key}' if type(value) is dict else f'{name}[{key}]'
@@ -1763,7 +1762,7 @@ class StepTimes(unittest.TestCase):
             del project, launch, kw
             apart = 'kill_restart' if name == 'backfill-normal' else 'probe_ready'
             steps = {step: None if step == apart else 0.5 for step in enospc.CLONE_STEPS}
-            steps.update({'integrity': 1.5, 'readback': 2.25, **(kill if name == 'backfill-kill' else {})})
+            steps.update({'other': 0.0, 'integrity': 1.5, 'readback': 2.25, **(kill if name == 'backfill-kill' else {})})
             return {'clone': name, 'status': 'PASS', 'reason': None, 'failures': [], 'index': {'digest': 'd'},
                     'host_down': True, 'resources_ended': True, 'steps_s': steps}
         with mock.patch.object(backfill, 'subcase', side_effect=sub):

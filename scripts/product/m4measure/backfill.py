@@ -732,9 +732,12 @@ def release_phase(evidence, limit_s, say):
         # R-109: phase.json is written whatever the scale record's two writes do.
         # S2D-R9: install is this phase's service.start; integrity and readback are sums over the clones that have every
         # step (D8), which are named: a sum over a clone that ended early would look like a fast one.
-        whole = [r for r in results if enospc.judge_step_times(r, tuple(
-            step for step in enospc.CLONE_STEPS if step != ('probe_ready' if r['clone'] == 'backfill-kill' else
-                                                            'kill_restart')))['status'] == 'PASS']
+        whole = []
+        for result in results:
+            spans = dict.fromkeys((*enospc.CLONE_STEPS, 'other'), float)
+            spans['probe_ready' if result['clone'] == 'backfill-kill' else 'kill_restart'] = {float, None}
+            if enospc.judge_step_times({'steps_s': result.get('steps_s')}, spans)['status'] == 'PASS':
+                whole.append(result)
         summary['steps_s'] = {'install': install_s, **{
             key: sum(r['steps_s'][key] for r in whole) if whole else None for key in ('integrity', 'readback')}}
         summary['steps_clones'] = [r['clone'] for r in whole]
