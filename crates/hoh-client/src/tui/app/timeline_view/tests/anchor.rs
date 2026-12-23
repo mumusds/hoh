@@ -1871,27 +1871,33 @@ fn rows_by_structure(
     Ok(())
 }
 
-/// PK5A-R-300: one grapheme can be wider than the text columns of a continuation row. It gives up as much of the gutter as
-/// it needs and stands alone in its row, so it is drawn; nothing it holds reads as `#<n>`, a digit is its own grapheme.
+/// PK5A-R-300: one head can be wider than the text columns of a continuation row. It gives up as much of the gutter as it
+/// needs and stands alone in its row, so it is drawn. A cluster the four paths do not agree on is drawn as its code points
+/// (CR-048), behind the gutter like any text. The shown texts are written by hand, not read from the table.
 #[test]
 fn t08anc_r303_a_grapheme_wider_than_the_text_columns_is_drawn() {
     let mut failures = Vec::new();
     for width in [5_u16, 6, 7, 40, 80, 120] {
-        let hangul = "\u{1100}".repeat(usize::from(width) / 2 - 1);
-        for wide in ["ｶﾞ", "क्ष्म", "\u{1100}\u{1100}", &hangul] {
-            // After a word, as the first text, and behind a grapheme of no width that starts the row.
-            for lead in [
-                "",
-                "word ",
-                &"b".repeat(usize::from(width)),
-                "word \u{200b}",
-            ] {
-                let summary = format!("{lead}{wide}Z");
+        for (cluster, shown) in [
+            // Four columns on all four paths.
+            ("\u{270a}\u{1f3fb}", "\u{270a}\u{1f3fb}"),
+            ("\u{ff76}\u{ff9e}", "<U+FF76U+FF9E>"),
+            (
+                "\u{915}\u{94d}\u{937}\u{94d}\u{92e}",
+                "<U+0915U+094DU+0937U+094DU+092E>",
+            ),
+        ] {
+            // After a word, as the first text, and after a word that fills a row.
+            for lead in ["", "word ", &"b".repeat(usize::from(width))] {
+                let summary = format!("{lead}{cluster}Z");
                 let (_dir, app) = load_page(page_with(42, 42, |_| summary.clone()));
-                let rows = draw(&app, width, 40);
+                let rows = draw(&app, width, 60);
                 let hits = block_rows(&app, &rows);
-                let drawn: String = hits.iter().map(|(y, _)| rows[*y].as_str()).collect();
-                if !drawn.contains(wide) || !drawn.contains('Z') {
+                let drawn: String = hits
+                    .iter()
+                    .flat_map(|(y, _)| rows[*y].split_whitespace())
+                    .collect();
+                if !drawn.contains(&format!("{shown}Z")) {
                     failures.push(format!("{width} {summary:?}\n{}", rows.join("\n")));
                 }
             }

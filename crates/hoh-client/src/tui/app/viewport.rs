@@ -1055,7 +1055,13 @@ mod tests {
             );
             assert_eq!(
                 drawn("  #1 note  \u{200d} #88 x", 10),
-                ["  #1 note ", "     \u{200d} #88 ", "    x"]
+                [
+                    "  #1 note ",
+                    "    <U+002",
+                    "    0 U+20",
+                    "    0D> ",
+                    "    #88 x"
+                ]
             );
             for (width, gutter) in [(1, 0), (2, 0), (3, 1), (4, 2), (5, 3), (6, 4), (7, 4)] {
                 let text = "中a".repeat(9);
@@ -1067,24 +1073,32 @@ mod tests {
                     assert!(text_width(row) <= width, "{width}: {drawn:?}");
                     kept.push_str(&row[gutter..]);
                 }
-                let want = if width == 1 { "a".repeat(9) } else { text };
+                // One column cannot hold the wide head: its code points are drawn (CR-048).
+                let want = if width == 1 {
+                    "<U+4E2D>a".repeat(9)
+                } else {
+                    text
+                };
                 assert_eq!(kept, want, "{width}: {drawn:?}");
             }
         }
-        // One grapheme wider than the text columns takes what it needs of the gutter and stands alone (PK5A-R-300).
+        // One head wider than the text columns takes what it needs of the gutter and stands alone (PK5A-R-300): this fist
+        // takes four columns on all four paths (terminal-width table, U+270A U+1F3FB). A control takes none.
         for source in [Descriptor::Timeline(1), Descriptor::Focus(0, 0)] {
-            let wide = "\u{1100}".repeat(4);
-            let text = format!("  #1 note {wide}Z \u{200b}{wide}Z");
-            assert_eq!(cells(&wide), 8);
-            let want = [
-                "  #1 note ".to_owned(),
-                format!("  {wide}"),
-                "    Z ".to_owned(),
-                "    \u{200b}".to_owned(),
-                format!("  {wide}"),
-                "    Z".to_owned(),
-            ];
-            assert_eq!(rows(source.content(&text), 10), want);
+            assert_eq!(
+                rows(
+                    source.content("  #1 \u{270a}\u{1f3fb}Z \u{7}\u{270a}\u{1f3fb}Z"),
+                    7
+                ),
+                [
+                    "  #1 ",
+                    "   \u{270a}\u{1f3fb}",
+                    "    Z ",
+                    "    \u{7}",
+                    "   \u{270a}\u{1f3fb}",
+                    "    Z"
+                ]
+            );
         }
         let text = "  #1 note > #88 abcdZ > end";
         let plain = ["  #1 note ", "> #88 ", "abcdZ > ", "end"];
