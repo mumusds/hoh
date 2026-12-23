@@ -38,7 +38,7 @@ else
   echo 'test-infra: no git checkout to place the machine-wide test files beside; set HOH_TEST_SLOT, HOH_ENOSPC_IMAGE and HOH_ENOSPC_MOUNT' >&2
   exit 64
 fi
-for given in HOH_TEST_SLOT HOH_ENOSPC_IMAGE HOH_ENOSPC_MOUNT; do
+for given in HOH_TEST_SLOT HOH_ENOSPC_IMAGE HOH_ENOSPC_MOUNT HOH_ENOSPC_CLONE_IMAGE HOH_ENOSPC_CLONE_MOUNT; do
   if [[ -n "${!given:-}" && "${!given}" != /* ]]; then
     echo "test-infra: $given must be an absolute path, not ${!given}" >&2
     exit 64
@@ -58,6 +58,8 @@ ENOSPC_MIB=64
 # Seeded logs: 4 * 8388608 + 8388607 = 41943039.
 # min_free 33554432 (32 MiB). margin 67108864 (64 MiB).
 # Sum 1893087763 bytes, about 1805 MiB. Round up to 2048 MiB.
+# Not in the sum, and covered by the rounding up: the 21,006 objects end on 4 KiB blocks (+34 MiB), and ext4's own share
+# of the image (131072 inodes of 256 bytes are 32 MiB, and its journal).
 ENOSPC_CLONE_MIB=2048
 M4_CLONE=0
 ENOSPC_CLONE_IMAGE="${HOH_ENOSPC_CLONE_IMAGE:-$(dirname -- "$ENOSPC_IMAGE")/.hoh-enospc-clone.img}"
@@ -102,12 +104,13 @@ out,fac,conf,img,mnt,mib=sys.argv[1:]
 p=pathlib.Path(out);data=json.loads(p.read_text()) if p.exists() else {'schema_version':'1.1'}
 run=lambda *a:subprocess.run(a,capture_output=True,text=True).stdout.strip()
 src,fstype,size=(run('findmnt','-n','-o','SOURCE,FSTYPE,SIZE',mnt).split()+['','',''])[:3]
+kept={k:v for k,v in (data.get('m4') or {}).items() if k=='enospc_clone'}
 data['m4']={'at':datetime.datetime.now(datetime.timezone.utc).isoformat(),
   'measurement_lock':{**json.loads(pathlib.Path(fac).read_text()),'tmpfiles_conf':conf,
                       'cleanup':f'sudo -n rm -f {conf} (the lock file goes with the next boot)'},
   'enospc':{'image':img,'mount':mnt,'size_mib':int(mib),'source':src,'fstype':fstype,'size':size,
             'loop':run('losetup','-j',img),'owner':run('stat','-c','%U:%G',mnt),
-            'cleanup':f'sudo -n umount {mnt} && rm -f {img}'}}
+            'cleanup':f'sudo -n umount {mnt} && rm -f {img}'},**kept}
 if data['m4']['enospc']['fstype']!='ext4':sys.exit(f'ENOSPC mount {mnt} is not ext4: {data["m4"]["enospc"]}')
 p.write_text(json.dumps(data,indent=2)+'\n');print(json.dumps(data['m4'],indent=2))
 PY
@@ -116,28 +119,47 @@ PY
     m4_clone_facility
   fi
 }
-# The second image is opt-in (--m4-clone). --m4-only and a full run without the flag do not create it.
+# The second image is opt-in (--m4-clone). --m4-only and a full run without the flag do not create it, and keep its entry.
+# What is already there is judged before anything is changed: exit 69 with one line.
+m4_clone_preflight() {
+  local want=$(( ENOSPC_CLONE_MIB * 1024 * 1024 )) held=0 parent need avail src fstype options
+  if [[ -e "$ENOSPC_CLONE_IMAGE" ]]; then
+    if [[ ! -f "$ENOSPC_CLONE_IMAGE" || "$(stat -c %s -- "$ENOSPC_CLONE_IMAGE")" != "$want" ]]; then
+      echo "test-infra: $ENOSPC_CLONE_IMAGE is not a file of $want bytes" >&2
+      exit 69
+    fi
+    held=$(( $(stat -c '%b * %B' -- "$ENOSPC_CLONE_IMAGE") ))
+  fi
+  if mountpoint -q "$ENOSPC_CLONE_MOUNT"; then
+    read -r src fstype options < <(findmnt -n -o SOURCE,FSTYPE,OPTIONS --mountpoint "$ENOSPC_CLONE_MOUNT" | tail -n 1) || true
+    if [[ "$fstype" != ext4 || ",$options," != *,nosuid,* || ",$options," != *,nodev,* ||
+          ! "$(losetup -n -O BACK-FILE "$src")" -ef "$ENOSPC_CLONE_IMAGE" ]]; then
+      echo "test-infra: $ENOSPC_CLONE_MOUNT is $src ($fstype $options), not $ENOSPC_CLONE_IMAGE as ext4 nosuid,nodev" >&2
+      exit 69
+    fi
+  fi
+  parent="$(dirname -- "$ENOSPC_CLONE_IMAGE")"
+  # What the sparse image does not hold yet plus a named 1 GiB reserve, so a round never fills the project disk.
+  need=$(( want - held + 1024 * 1024 * 1024 ))
+  avail="$(df -B1 --output=avail "$parent" | awk 'NR==2 {print $1}')"
+  if [[ -z "$avail" || "$avail" -lt "$need" ]]; then
+    echo "test-infra: $parent has ${avail:-0} bytes, the clone image needs $need" >&2
+    exit 69
+  fi
+}
 m4_clone_facility() {
-  local parent need avail
   if ! mountpoint -q "$ENOSPC_CLONE_MOUNT"; then
     if [[ ! -f "$ENOSPC_CLONE_IMAGE" ]]; then
-      parent="$(dirname -- "$ENOSPC_CLONE_IMAGE")"
-      # The image plus a named 1 GiB reserve, so this create does not fill the project disk to the edge.
-      need=$(( ENOSPC_CLONE_MIB * 1024 * 1024 + 1024 * 1024 * 1024 ))
-      avail="$(df -B1 --output=avail "$parent" | awk 'NR==2 {print $1}')"
-      if [[ -z "$avail" || "$avail" -lt "$need" ]]; then
-        echo "test-infra: $parent has ${avail:-0} bytes, need $need before creating the clone image" >&2
-        exit 69
-      fi
       truncate -s "${ENOSPC_CLONE_MIB}M" "$ENOSPC_CLONE_IMAGE"
       mkfs.ext4 -q -F -m 0 -L hoh-enospc-clone "$ENOSPC_CLONE_IMAGE"
     fi
     mkdir -p "$ENOSPC_CLONE_MOUNT"
     sudo -n mount -o loop,nosuid,nodev "$ENOSPC_CLONE_IMAGE" "$ENOSPC_CLONE_MOUNT"
-    sudo -n chown "$(id -un):$(id -gn)" "$ENOSPC_CLONE_MOUNT"
   fi
+  # lost+found too: mkfs gives it to root alone, and the round has to read that it is empty.
+  sudo -n chown "$(id -un):$(id -gn)" "$ENOSPC_CLONE_MOUNT" "$ENOSPC_CLONE_MOUNT/lost+found"
   python3 - "$ROOT/.hoh-dev/test-infra.json" "$ENOSPC_CLONE_IMAGE" "$ENOSPC_CLONE_MOUNT" "$ENOSPC_CLONE_MIB" <<'PY'
-import json, subprocess, sys, pathlib
+import json, shlex, subprocess, sys, pathlib
 out, img, mnt, mib = sys.argv[1:]
 p = pathlib.Path(out)
 data = json.loads(p.read_text()) if p.exists() else {'schema_version': '1.1'}
@@ -147,13 +169,21 @@ src, fstype, size = (run('findmnt', '-n', '-o', 'SOURCE,FSTYPE,SIZE', mnt).split
 data['m4']['enospc_clone'] = {
     'image': img, 'mount': mnt, 'size_mib': int(mib), 'source': src, 'fstype': fstype, 'size': size,
     'loop': run('losetup', '-j', img), 'owner': run('stat', '-c', '%U:%G', mnt),
-    'cleanup': f'sudo -n umount {mnt} && rm -f {img}'}
+    'cleanup': f'sudo -n umount {shlex.quote(mnt)} && rm -f {shlex.quote(img)}'}
 if data['m4']['enospc_clone']['fstype'] != 'ext4':
     sys.exit(f'ENOSPC clone mount {mnt} is not ext4: {data["m4"]["enospc_clone"]}')
 p.write_text(json.dumps(data, indent=2) + '\n')
 print(json.dumps(data['m4']['enospc_clone'], indent=2))
 PY
 }
+if [[ "$M4_CLONE" == 1 ]]; then
+  for pair in "$ENOSPC_CLONE_IMAGE:$ENOSPC_IMAGE" "$ENOSPC_CLONE_MOUNT:$ENOSPC_MOUNT"; do
+    if [[ "$(realpath -m -- "${pair%%:*}")" == "$(realpath -m -- "${pair#*:}")" ]]; then
+      echo "test-infra: the clone facility needs its own path, not the ${ENOSPC_MIB} MiB facility's ${pair#*:}" >&2
+      exit 64
+    fi
+  done
+fi
 if [[ "$DRY" == 1 ]]; then
   printf 'DRY RUN: would install apt packages: %s\n' "${APT[*]}"
   printf 'DRY RUN: write %s (f %s 0664 %s), create the lock, register it for this boot; loop-mount a %s MiB ext4 %s at %s\n' \
@@ -168,6 +198,9 @@ fi
 [[ "$(id -u)" != 0 ]] || { echo 'Run as the non-root development user.' >&2; exit 78; }
 sudo -n true 2>/dev/null || { echo 'Needs working sudo -n in the dedicated VM.' >&2; exit 78; }
 [[ -f "$ROOT/.hoh-dev/env.sh" ]] && source "$ROOT/.hoh-dev/env.sh"
+if [[ "$M4_CLONE" == 1 ]]; then
+  m4_clone_preflight
+fi
 mkdir -p "$ROOT/.hoh-dev"
 if [[ "$M4_ONLY" == 1 ]]; then
   m4_facility
@@ -212,11 +245,14 @@ entry=lambda f:{'path':str(f),'sha256':hashlib.sha256(f.read_bytes()).hexdigest(
 test_sshd={'package':'openssh-server','version':sys.argv[3],'installed_as_system_package':False,'dir':str(ssh),
            **{k:entry(ssh/v) for k,v in bins.items()}}
 if test_sshd['sshd'] is None:sys.exit(f'test sshd missing under {ssh}')
+try:old=json.load(open(sys.argv[1]))['m4']['enospc_clone']
+except (OSError,ValueError,KeyError,TypeError):old=None
 data={'schema_version':'1.1','at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'apt':pkgs,'test_sshd':test_sshd,
       'cargo_deny':out(['cargo','deny','--version']),'playwright_install_deps':sys.argv[2],
       'kvm_group_configured':'kvm' in out(['id','-nG',subprocess.run(['id','-un'],capture_output=True,text=True).stdout.strip()]).split(),
       'linger':out(['loginctl','show-user',subprocess.run(['id','-un'],capture_output=True,text=True).stdout.strip(),'-p','Linger','--value']),
-      'note':'kvm group membership applies to new login sessions; until then qemu uses sg kvm or falls back to TCG.'}
+      'note':'kvm group membership applies to new login sessions; until then qemu uses sg kvm or falls back to TCG.',
+      **({'m4':{'enospc_clone':old}} if old else {})}
 json.dump(data,open(sys.argv[1],'w'),indent=2);print(json.dumps(data,indent=2))
 PY
 m4_facility
