@@ -87,9 +87,8 @@ class T10S2BR6BFix2Protocol(unittest.TestCase):
         self.assertEqual(sorted(set(called)), ['REGISTERED', 'file', 'hold_file(k, "json")', 'hold_file(k, "off")',
                                                'hold_file(k, "on")'])
         # A scenario's own calls (tui/t10.rs): its size's burst files alone, by their one constructor.
-        block = re.sub(r'\s+', ' ', shipped('tui/t10.rs'))
-        called = re.findall(r'\.(?:write_file|wait_file)\( ?&?([^,]+, "\w+"\)|[^,]+?),', block)
-        block = uncommented(block, 'burst_file(size, "off")')
+        block = uncommented(shipped('tui/t10.rs'), 'burst_file(size, "off")')
+        called = re.findall(r'\.(?:write_file|wait_file)\( ?&?([^,]+, "\w+"\)|[^,]+?),', re.sub(r'\s+', ' ', block))
         self.assertEqual(called, [f'burst_file(size, "{ext}")' for ext in ('json', 'on', 'off')])
         # No file name is spelled in the driver's code beside the constants.
         env = re.sub(r'(?m)^pub const \w+: &str = .*$', '', self.env)

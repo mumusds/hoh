@@ -220,7 +220,7 @@ class T10S2CSights(unittest.TestCase):
             with self.subTest(by=by):
                 moved = edit(self.driver, 'sight', trip + 1, grapheme_offset=52_428_800 + by, text=text)
                 got = tui_judge.anchor_clause(tui_path.anchor_facts(model(self.proxy, moved)))
-                self.assertEqual((got['status'], got['reason'], got['view']), ('FAIL', 'ANCHOR_LOST', 'focus'))
+                self.assertEqual((got['status'], got.get('reason'), got.get('view')), ('FAIL', 'ANCHOR_LOST', 'focus'))
 
     def test_s2c_an_edit_is_under_events_only_when_the_screen_drew_one_in_it(self):
         # S2C1-R-103 (Codex's journal): two events are forwarded between an edit's frames, and the TUI, still behind, draws
@@ -449,7 +449,7 @@ class T10S2CPace(unittest.TestCase):
             with self.subTest(stalled=size):
                 loads = {s: stalled(s) if s == size else every_25_ms(s) for s in SIZES}
                 facts, got = self.judged(loads)
-                self.assertEqual((got['status'], got['reason'], got['size'], got['max_gap_ns']),
+                self.assertEqual((got['status'], got.get('reason'), got.get('size'), got.get('max_gap_ns')),
                                  ('FAIL', 'LOAD_GAP', size, 600 * MS), got)
                 # The count alone says nothing of it: the 24 late ones are forwarded inside the span too.
                 self.assertGreaterEqual(facts['sizes'][SIZES.index(size)]['events'], 40)
@@ -462,8 +462,8 @@ class T10S2CPace(unittest.TestCase):
                 ('ends before the last answer', '180x40', [t for t in whole['180x40'] if t < FIRST_AT['180x40'] + 1172 * MS])):
             with self.subTest(why=why):
                 facts, got = self.judged(dict(whole, **{size: load}))
-                self.assertEqual((got['status'], got['reason']), ('FAIL', 'LOAD_NOT_COVERING'), got)
-                self.assertEqual(got['size'], size)
+                self.assertEqual((got['status'], got.get('reason')), ('FAIL', 'LOAD_NOT_COVERING'), got)
+                self.assertEqual(got.get('size'), size)
                 self.assertIsNone(facts['sizes'][SIZES.index(size)]['max_gap_ns'])
         # An event at the very instant of an end covers it.
         exact = [FIRST_AT['80x24']] + [t for t in whole['80x24'] if FIRST_AT['80x24'] < t < end] + [end]
@@ -482,7 +482,7 @@ class T10S2CPace(unittest.TestCase):
 
     def test_s2c_a_size_without_paced_inputs_is_not_covered(self):
         _, got = self.judged({'80x24': every_25_ms('80x24')})
-        self.assertEqual((got['status'], got['reason'], got['size']), ('FAIL', 'LOAD_NOT_COVERING', '180x40'), got)
+        self.assertEqual((got['status'], got.get('reason'), got.get('size')), ('FAIL', 'LOAD_NOT_COVERING', '180x40'), got)
 
     def test_s2c_pace_clause_reads_whole_facts_and_nothing_else(self):
         self.assertTrue(hasattr(tui_judge, 'pace_clause'), 'nothing judges the load')
@@ -507,7 +507,7 @@ class T10S2CPace(unittest.TestCase):
                            ('a missing fact', facts(narrow, {k: v for k, v in wide.items() if k != 'after_mono_ns'}))):
             with self.subTest(refused=why):
                 got = tui_judge.pace_clause(given)
-                self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBSERVATION_INVALID'), got)
+                self.assertEqual((got['status'], got.get('reason')), ('FAIL', 'OBSERVATION_INVALID'), got)
 
 
 class T10S2CComponentBurst(unittest.TestCase):

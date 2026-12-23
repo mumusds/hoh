@@ -498,7 +498,7 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         key: &'static str,
         name: String,
         holds: Box<dyn Fn(&Frame) -> bool + 'a>,
-        write: impl FnOnce(&mut Self) -> R,
+        deliver: impl FnOnce(&mut Self) -> R,
     ) -> R<i64> {
         self.check()?;
         if holds(self.frame()?) {
@@ -510,7 +510,7 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
             self.section.start.bound_ns
         };
         let (input, start) = self.section.input_line(key, name.clone(), true);
-        write(self)?;
+        deliver(self)?;
         self.last = None;
         self.seen.clear();
         let deadline = start.saturating_add(bound);
@@ -877,8 +877,7 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
 
     /// One size's inputs inside one burst (plan 3.4), from the body's first page and the editor.
     fn burst(&mut self, size: Size) -> R {
-        let env = self.section.env;
-        env.write_file(
+        self.section.env.write_file(
             &burst_file(size, "json"),
             &json!({"size": size.name(), "events": self.plan.events(), "rate": RATE}),
         )?;
