@@ -478,6 +478,6 @@ OUTPUTS = {
         'sizes.size': ('Model.paced',), 'sizes.inputs': ('Model.paced',), 'sizes.late_ns': ('Model.paced',),
         'sizes.span_ns': ('Model.paced',), 'sizes.events': ('Model.paced', 'Event.at'),
         **{f'sizes.{k}': v for k, v in (
-            ('before_mono_ns', ('Model.paced', 'Event.by')), ('after_mono_ns', ('Model.paced', 'Event.since')),
+            ('before_mono_ns', ('Model.paced', 'Event.by')), ('after_mono_ns', ('Model.paced', 'Event.since', 'Event.by')),
             ('max_gap_ns', ('Model.paced', 'Event.since', 'Event.by')))}},
 }

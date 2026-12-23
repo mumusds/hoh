@@ -353,7 +353,8 @@ def pace_clause(facts: dict) -> dict:
     after_mono_ns, max_gap_ns, ..}], invalid}. The proxy's lines are the only proof. A size without paced inputs, or without
     an event proved to be forwarded at or before its first one or at or after its last one's answer, is LOAD_NOT_COVERING;
     consecutive events not proved to be at most 250 ms apart from the one to the other are LOAD_GAP, however many came after
-    the hole. `max_gap_ns` is an upper bound (E7), so it may exceed the time between the two ends."""
+    the hole. `max_gap_ns` is an upper bound (E7), so it may exceed the time between the two ends; what the ends must hold is
+    the span of the inputs' starts."""
     return _guarded(_pace_clause, facts)
 
 
@@ -364,8 +365,10 @@ def _pace_clause(facts):
     for s in facts['sizes']:
         ends = (s['before_mono_ns'], s['after_mono_ns'])
         whole = None not in ends
-        if s['size'] not in judge.TERMINAL_SIZES or s['size'] in sizes or not all(e is None or _int(e) for e in ends) \
-                or (whole and (not _int(s['max_gap_ns']) or s['max_gap_ns'] < 0 or ends[1] < ends[0])):
+        if s['size'] not in judge.TERMINAL_SIZES or s['size'] in sizes \
+                or not all(e is None or (_int(e) and 0 <= e < 1 << 63) for e in ends) \
+                or (whole and not (_int(s['max_gap_ns']) and s['max_gap_ns'] >= 0 and _int(s['inputs']) and s['inputs'] > 0
+                                   and _int(s['span_ns']) and 0 <= s['span_ns'] <= ends[1] - ends[0])):
             raise ValueError(f'pace: size {s["size"]} unknown, repeated or malformed')
         sizes[s['size']] = s['max_gap_ns'] if whole else None
     for size in judge.TERMINAL_SIZES:
