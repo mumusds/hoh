@@ -264,17 +264,74 @@ fn list<'a>(frames: impl Iterator<Item = &'a [Slot]>) -> R<String> {
     Ok(out)
 }
 
-/// A fault of the terminal itself, for the negative cases: its answer while the cursor is at `at`; the cell at `at` left
-/// empty on the outer screen, or the last one of a row in the pane, with every answer right; or a tmux that draws its
-/// whole screen during the frame.
+/// A fault of the terminal itself, for the negative cases.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Fault {
-    Silent { at: (u16, u16) },
-    OneMore { at: (u16, u16) },
-    Twice { at: (u16, u16) },
-    Cell { at: (u16, u16) },
-    Pane { row: u16 },
+    /// Its answer while the cursor is at `at`: none, one column further, or given twice.
+    Silent {
+        at: (u16, u16),
+    },
+    OneMore {
+        at: (u16, u16),
+    },
+    Twice {
+        at: (u16, u16),
+    },
+    /// The frame's question `missing` is not answered and `doubled` twice: as many answers as questions.
+    Swapped {
+        missing: usize,
+        doubled: usize,
+    },
+    /// Answers nobody can read, and one nobody asked for after the frame's own.
+    Garbled,
+    Late,
+    /// In hoh's record of its bytes: another item of as many columns, a letter among the blanks. In the terminal's: a byte.
+    Sent,
+    Blanked,
+    Received,
+    /// With every answer right: the cell at `at` empty on the outer screen; `cell` there in the judge's copy, as vt100
+    /// never lets one half of a wide cell stand; its cursor one further.
+    Cell {
+        at: (u16, u16),
+    },
+    Copy {
+        at: (u16, u16),
+        cell: Cell<'static>,
+    },
+    Cursor,
+    /// With every answer right: the last cell of a row in the pane lost; the row's second slot one column to the side;
+    /// a letter instead of a blank.
+    Pane {
+        row: u16,
+    },
+    Beside {
+        row: u16,
+        right: bool,
+    },
+    Stray {
+        at: (u16, u16),
+    },
+    /// A tmux that draws its whole screen during the frame.
     Redrawn,
+}
+
+impl Fault {
+    /// What a finding says that comes from the one comparison this fault is for.
+    fn said(self) -> &'static str {
+        match self {
+            Fault::Silent { .. } | Fault::Twice { .. } => "the first that does not fit",
+            Fault::OneMore { .. } | Fault::Swapped { .. } => "the terminal reports",
+            Fault::Garbled => "not a report",
+            Fault::Late => "more than the reports asked for",
+            Fault::Sent => "hoh sent",
+            Fault::Blanked => "hoh blanked the frame with",
+            Fault::Received => "the terminal received other bytes",
+            Fault::Cell { .. } | Fault::Copy { .. } => "the outer terminal's cells",
+            Fault::Cursor => "the outer cursor",
+            Fault::Pane { .. } | Fault::Beside { .. } | Fault::Stray { .. } => "the pane's row",
+            Fault::Redrawn => "drew its whole screen",
+        }
+    }
 }
 
 /// The outer terminal's answers to `CSI 6n`, waiting to be sent.
@@ -282,6 +339,8 @@ enum Fault {
 struct Answers {
     replies: Vec<u8>,
     fault: Option<Fault>,
+    /// The questions of this frame so far.
+    asked: usize,
 }
 
 impl vt100::Callbacks for Answers {
@@ -303,9 +362,13 @@ impl vt100::Callbacks for Answers {
             Some(Fault::Silent { at }) if Some(at) == here => times = 0,
             Some(Fault::Twice { at }) if Some(at) == here => times = 2,
             Some(Fault::OneMore { at }) if Some(at) == here => said += 1,
+            Some(Fault::Swapped { missing, .. }) if missing == self.asked => times = 0,
+            Some(Fault::Swapped { doubled, .. }) if doubled == self.asked => times = 2,
             _ => {}
         }
-        if times != 1 || said != column + 1 {
+        self.asked += 1;
+        let swapped = matches!(self.fault, Some(Fault::Swapped { .. }));
+        if !swapped && (times != 1 || said != column + 1) {
             self.fault = None;
         }
         for _ in 0..times {
@@ -674,9 +737,46 @@ impl Finding {
     }
 }
 
+/// What one column of the outer terminal holds. A written blank and a cell nothing was written to look the same and are
+/// not, and neither is the second half of a wide cell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cell<'a> {
+    Never,
+    /// Text of one column, a written blank too.
+    One(&'a str),
+    /// Text of two columns, and the second of them.
+    Wide(&'a str),
+    Rest,
+}
+
+/// The outer terminal after a frame, its cells row by row.
+struct Outer<'a> {
+    screen: &'a vt100::Screen,
+    cells: Vec<Cell<'a>>,
+}
+
+impl<'a> Outer<'a> {
+    fn of(screen: &'a vt100::Screen) -> Self {
+        let at = (0..ROWS).flat_map(|row| (0..COLUMNS).map(move |column| (row, column)));
+        let cells = at
+            .map(|(row, column)| match screen.cell(row, column) {
+                Some(cell) if cell.is_wide_continuation() => Cell::Rest,
+                Some(cell) if cell.is_wide() => Cell::Wide(cell.contents()),
+                Some(cell) if cell.has_contents() => Cell::One(cell.contents()),
+                _ => Cell::Never,
+            })
+            .collect();
+        Outer { screen, cells }
+    }
+
+    fn row(&self, row: u16) -> &[Cell<'a>] {
+        &self.cells[usize::from(row) * usize::from(COLUMNS)..][..usize::from(COLUMNS)]
+    }
+}
+
 struct Seen<'a> {
     record: &'a Record,
-    outer: &'a vt100::Screen,
+    outer: &'a Outer<'a>,
     pane: Option<&'a [String]>,
 }
 
@@ -685,9 +785,13 @@ fn blank(cell: &str) -> bool {
 }
 
 /// The slot's cells on the outer terminal: blank before it, the item whole in its span, the ruler, blank after it.
-fn outer_problem(screen: &vt100::Screen, placed: &Placed) -> Option<String> {
+fn outer_problem(outer: &Outer, placed: &Placed) -> Option<String> {
     let Placed { row, column, item } = placed;
-    let cell = |x: u16| screen.cell(*row, x).map_or("", vt100::Cell::contents);
+    let cells = outer.row(*row);
+    let cell = |x: u16| match cells[usize::from(x)] {
+        Cell::One(text) | Cell::Wide(text) => text,
+        Cell::Never | Cell::Rest => "",
+    };
     let (left, right) = if *column == STARTS[0] {
         (0, STARTS[1])
     } else {
@@ -876,7 +980,7 @@ fn sample(placed: &Placed, seen: &Seen) -> Value {
         "key": placed.item.key, "shown": placed.item.shown, "span": placed.item.span,
         "ruler": placed.item.ruler, "slot": [placed.row, placed.column],
         "hoh": sent, "reports_in_slot": answers,
-        "outer_row": seen.outer.rows(0, COLUMNS).nth(row),
+        "outer_row": seen.outer.screen.rows(0, COLUMNS).nth(row),
         "pane_row": seen.pane.and_then(|p| p.get(row)),
     })
 }
@@ -913,10 +1017,14 @@ fn run(
         }
     };
     for (n, frame) in expected.iter().enumerate() {
-        session.wire.parser.callbacks_mut().fault = fault(n);
+        let answers = session.wire.parser.callbacks_mut();
+        (answers.fault, answers.asked) = (fault(n), 0);
         let (mut record, before) = session.frame(n)?;
         if n > 0 {
             late(n - 1, &before, &mut out);
+        }
+        if fault(n) == Some(Fault::Received) {
+            session.wire.received.push(b' ');
         }
         let own = format!("{}{}", record.clear, record.items);
         if !session.kind.tmux() {
@@ -936,6 +1044,10 @@ fn run(
                 let blank = format!("\x1b7\x1b[{};{}H \x1b8", row + 1, column + 1);
                 session.wire.parser.process(blank.as_bytes());
             }
+            Some(Fault::Cursor) => {
+                while session.wire.pump(Duration::from_millis(100))? {}
+                session.wire.parser.process(b"\x1b[C");
+            }
             _ => {}
         }
         out.asked += own.matches(ASK).count();
@@ -943,13 +1055,38 @@ fn run(
         let mut quiet = Instant::now();
         let mut findings = loop {
             let mut pane = session.pane()?;
-            if let (Some(pane), Some(Fault::Pane { row })) = (&mut pane, fault(n)) {
-                let row = &mut pane[usize::from(row)];
-                row.truncate(row.trim_end().len().saturating_sub(1));
+            match (&mut pane, fault(n)) {
+                (Some(pane), Some(Fault::Pane { row })) => {
+                    let row = &mut pane[usize::from(row)];
+                    row.truncate(row.trim_end().len().saturating_sub(1));
+                }
+                (Some(pane), Some(Fault::Beside { row, right })) => {
+                    let row = &mut pane[usize::from(row)];
+                    let second = row.trim_end().rfind(' ').ok_or("a second slot")? + 1;
+                    if right {
+                        row.insert(second, ' ');
+                        row.truncate(row.len() - usize::from(row.ends_with(' ')));
+                    } else {
+                        row.remove(second - 1);
+                        row.push(' ');
+                    }
+                }
+                (Some(pane), Some(Fault::Stray { at: (row, x) })) => {
+                    let row = &mut pane[usize::from(row)];
+                    let mut text: Vec<char> = row.chars().collect();
+                    text.resize(text.len().max(usize::from(x) + 1), ' ');
+                    text[usize::from(x)] = 'x';
+                    *row = text.into_iter().collect();
+                }
+                _ => {}
+            }
+            let mut outer = Outer::of(session.wire.screen());
+            if let Some(Fault::Copy { at, cell }) = fault(n) {
+                outer.cells[usize::from(at.0 * COLUMNS + at.1)] = cell;
             }
             let seen = Seen {
                 record: &record,
-                outer: session.wire.screen(),
+                outer: &outer,
                 pane: pane.as_deref(),
             };
             let findings = judge(frame, &seen);
@@ -960,7 +1097,7 @@ fn run(
                     out.wrong.push(json!({
                         "frame": n, "hoh": own, "reports": record.reports,
                         "terminal_received": String::from_utf8_lossy(&session.wire.received),
-                        "outer": seen.outer.rows(0, COLUMNS).collect::<Vec<_>>(), "pane": seen.pane,
+                        "outer": outer.screen.rows(0, COLUMNS).collect::<Vec<_>>(), "pane": seen.pane,
                     }));
                 }
                 let wanted = frame
@@ -973,6 +1110,9 @@ fn run(
                 quiet = Instant::now();
             }
         };
+        if fault(n) == Some(Fault::Cursor) {
+            session.wire.parser.process(b"\x1b[D");
+        }
         if session.kind.tmux() && session.redrawn() > 0 {
             let what = "tmux drew its whole screen over the frame, which hides how it drew the frame itself";
             findings.push(Finding {
@@ -985,6 +1125,9 @@ fn run(
             session.repair()?;
         }
         out.findings.extend(findings.drain(..).map(|f| (n, f)));
+        if fault(n) == Some(Fault::Late) {
+            session.wire.master.write_all(b"\x1b[1;1R")?;
+        }
         session.step()?;
     }
     out.peak_kib = session.peak_kib;
@@ -1148,7 +1291,44 @@ fn reds(kind: Kind) -> R {
     type Change<'a> = Box<dyn Fn(&mut Vec<Placed>, &mut Vec<Slot>) + 'a>;
     let same = || -> Change { Box::new(|_, _| {}) };
     let mut cases: Vec<(&str, Option<&str>, Change, Option<Fault>)> = vec![
+        // The first frame of all: nothing was drawn before it, and its first two questions have no text between them.
+        (
+            "in the first frame one report missing and the next one twice",
+            Some(FRAME),
+            same(),
+            Some(Fault::Swapped {
+                missing: 1,
+                doubled: 2,
+            }),
+        ),
         ("nothing wrong", None, same(), None),
+        (
+            "in a later frame one report missing and the next one twice",
+            Some(FRAME),
+            same(),
+            Some(Fault::Swapped {
+                missing: 0,
+                doubled: 1,
+            }),
+        ),
+        (
+            "reports nobody can read",
+            Some(FRAME),
+            same(),
+            Some(Fault::Garbled),
+        ),
+        (
+            "other bytes in hoh's own record",
+            Some(&wide.key),
+            same(),
+            Some(Fault::Sent),
+        ),
+        (
+            "a letter where hoh blanks the frame before",
+            Some(FRAME),
+            same(),
+            Some(Fault::Blanked),
+        ),
         (
             "an expected span one too large",
             Some(&wide.key),
@@ -1217,7 +1397,81 @@ fn reds(kind: Kind) -> R {
         same(),
         Some(Fault::Cell { at }),
     ));
+    // The cells `wide` holds, the blanks behind it and a row without a slot.
+    let copy = |at, cell| Some(Fault::Copy { at, cell });
+    cases.extend([
+        (
+            "a blank for the second half of a wide cell",
+            Some(wide.key.as_str()),
+            same(),
+            copy((row, column + 1), Cell::One(" ")),
+        ),
+        (
+            "nothing for the second half of a wide cell",
+            Some(&wide.key),
+            same(),
+            copy((row, column + 1), Cell::Never),
+        ),
+        (
+            "a blank hoh never wrote",
+            Some(&wide.key),
+            same(),
+            copy((row, column + 40), Cell::One(" ")),
+        ),
+        (
+            "a letter where no slot is",
+            Some(FRAME),
+            same(),
+            copy((ROWS - 1, 7), Cell::One("x")),
+        ),
+    ]);
+    cases.push((
+        "the outer cursor one column further, every cell and report right",
+        Some(FRAME),
+        same(),
+        Some(Fault::Cursor),
+    ));
+    if direct {
+        cases.push((
+            "a byte the terminal received and hoh did not write down",
+            Some(FRAME),
+            same(),
+            Some(Fault::Received),
+        ));
+        cases.push((
+            "a report after the last one asked for",
+            Some(FRAME),
+            same(),
+            Some(Fault::Late),
+        ));
+    }
     if !direct {
+        cases.push((
+            "a letter in a row of the pane without a slot",
+            Some(FRAME),
+            same(),
+            Some(Fault::Stray { at: (ROWS - 1, 0) }),
+        ));
+        cases.push((
+            "a letter in the pane behind an item",
+            Some(&wide.key),
+            same(),
+            Some(Fault::Stray {
+                at: (row, column + 40),
+            }),
+        ));
+        for right in [true, false] {
+            cases.push((
+                if right {
+                    "the pane's second slot one column to the right"
+                } else {
+                    "the pane's second slot one column to the left"
+                },
+                Some(&wide.key),
+                same(),
+                Some(Fault::Beside { row, right }),
+            ));
+        }
         cases.push((
             "a row of the pane without its last cell, every report right",
             Some(&wide.key),
@@ -1247,11 +1501,32 @@ fn reds(kind: Kind) -> R {
         &drawn,
         &[],
         |n| {
-            let own =
-                |f: &Fault| matches!(f, Fault::Cell { .. } | Fault::Pane { .. } | Fault::Redrawn);
-            faults[n].filter(|fault| direct || own(fault))
+            let answer = |f: &Fault| {
+                matches!(
+                    f,
+                    Fault::Silent { .. }
+                        | Fault::OneMore { .. }
+                        | Fault::Twice { .. }
+                        | Fault::Swapped { .. }
+                )
+            };
+            faults[n].filter(|fault| direct || !answer(fault))
         },
         |n, record| {
+            if faults[n] == Some(Fault::Garbled) {
+                record.reports = "?".into();
+            }
+            if faults[n] == Some(Fault::Sent) {
+                record.items = record.items.replacen(&wide.shown, "\u{4e2d}", 1);
+            }
+            if faults[n] == Some(Fault::Blanked) {
+                record.clear = record.clear.replacen("H ", "Hx", 1);
+            }
+            if !direct && let Some(Fault::Swapped { missing, doubled }) = faults[n] {
+                let mut answers: Vec<&str> = record.reports.split_inclusive('R').collect();
+                answers[missing] = answers[doubled];
+                record.reports = answers.concat();
+            }
             if !direct && let Some(fault) = faults[n] {
                 let with = match fault {
                     Fault::Silent { .. } => String::new(),
@@ -1262,29 +1537,42 @@ fn reds(kind: Kind) -> R {
                 record.reports = record.reports.replacen(&said(at), &with, 1);
             }
         },
-        // What is said of the whole frame is added after the last look at it.
+        // These are said before or after the judge's look at the frame, not by it.
         |n, found| {
-            let want = cases[n].1.filter(|k| *k != FRAME);
+            let elsewhere = [Fault::Redrawn, Fault::Received, Fault::Late];
+            let want = cases[n]
+                .1
+                .filter(|_| !faults[n].is_some_and(|f| elsewhere.contains(&f)));
             found.iter().map(Finding::of).eq(want)
         },
     )?;
     println!("{}", say(kind.id(), &out.findings));
+    let mut wrong = Vec::new();
     for (n, (name, key, ..)) in cases.iter().enumerate() {
-        let named: Vec<&str> = out
-            .findings
-            .iter()
-            .filter(|(at, _)| *at == n)
-            .map(|(_, f)| f.of())
-            .collect();
+        let found = || out.findings.iter().filter(|(at, _)| *at == n);
+        let named: Vec<&str> = found().map(|(_, f)| f.of()).collect();
         let want: Vec<&str> = key.iter().copied().collect();
-        assert_eq!(
-            named,
-            want,
-            "{}, {name}: {}",
-            kind.id(),
-            say(kind.id(), &out.findings)
-        );
+        if named != want {
+            wrong.push(format!("frame {n}, {name}: {named:?}, expected {want:?}"));
+        }
+        let said = faults[n].map_or("", Fault::said);
+        if let Some((_, other)) = found().find(|(_, f)| !f.what.contains(said)) {
+            wrong.push(format!("frame {n}, {name}: not by {said:?}: {other:?}"));
+        }
     }
+    // A frame whose answers could not be read, or were not as many as the questions, was planned and not judged.
+    let unread = |f: &&Option<Fault>| {
+        matches!(
+            f,
+            Some(Fault::Garbled | Fault::Silent { .. } | Fault::Twice { .. })
+        )
+    };
+    let judged = (cases.len() - faults.iter().filter(unread).count()) * base.len();
+    if out.judged.len() != judged {
+        let (path, got) = (kind.id(), out.judged.len());
+        wrong.push(format!("{path}: {got} items judged, expected {judged}"));
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", kind.id(), wrong.join("\n"));
     Ok(())
 }
 
