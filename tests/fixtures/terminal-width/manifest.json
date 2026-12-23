@@ -49,7 +49,7 @@
           "columns": 128,
           "dsr": "Application sends CSI 6n. For SSH, vt100 Callbacks::unhandled_csi reads current screen.cursor_position() and returns CSI row+1;col+1 R. tmux answers pane DSR itself; capture-pane and display-message are independent pane observations. Remote probe calls no width function.",
           "locale": "C.UTF-8",
-          "outer_barrier": "tmux refresh-client completion then a DCS tmux passthrough CSI 999n marker; snapshot when vt100 unhandled_csi observes it; never wait for cursor equality",
+          "outer_barrier": "two looks at the outer screen a stage, each at a DCS tmux passthrough marker as vt100 unhandled_csi observes it; never wait for cursor equality. live: CSI 998n, written by the probe after its DSR reply, before anything asks tmux to redraw; recorded where a cell or the cursor differs from outer (a cursor waiting for the wrap in column 128 with the pane's own is the place 127 the redraw gives it). outer: CSI 999n after tmux refresh-client completed. The first item starts 6 s after the client attached, when tmux's own redraw is over; a stage with a whole redraw (EL) before 998 fails the measurement",
           "outer_term": "xterm-256color",
           "pane_term": "tmux-256color",
           "paths": {
@@ -88,15 +88,15 @@
         "machine": "x86_64",
         "measurer": {
           "sources_sha256": {
-            "crates/hoh-width/src/classify.rs": "780490d980ad962ffc9e68a1c5b3eaf684e08ba5bb4c5bb724f778020bda5deb",
-            "crates/hoh-width/src/width_serde.rs": "bdc19fa3f297eaf1d21e6c15ab54f455b86b1227d2ad59fd0e200a95aedc3422",
+            "crates/hoh-width/src/classify.rs": "e459e899281c1212d2e2b32d6e1f56e6637417c5fac73e802f0e342345323f2c",
+            "crates/hoh-width/src/width_serde.rs": "77ede0e4197185183b498a44798ac3c1f3ba33b48bbbb1f091d3fe4c243953bc",
             "tools/terminal-width/Cargo.toml": "6c710dfaf5393cea18a8a6484ed93070c22c4d55d0a3a345e00eeda41a2d8f1b",
             "tools/terminal-width/examples/measure/isolation.rs": "bbbaaf437ebe256caa4785575e593860d5943d7837f330c164e030fb80f66121",
-            "tools/terminal-width/examples/measure/main.rs": "cea1acfd0566a2046d90c326b860f267ceeef2335f09fe3c0d74bf5024eabbda",
+            "tools/terminal-width/examples/measure/main.rs": "e812f77a26c2348019868d7aa574d144e609d00b1a3bcbd1210a04af17ff9074",
             "tools/terminal-width/examples/measure/model.rs": "289fdf474cc3b3cd026185605a67ffef0b3a7b00c997c3e1b52517c67dcb1e73",
             "tools/terminal-width/examples/measure/table.rs": "3cc4110318c5be975aa332b3c45bcf4ab91a4c8c0dbe40a5a89685f532913962",
-            "tools/terminal-width/examples/measure/terminal.rs": "c076e5189d86e0922a24d0321d31e2c44ad71e42c3732d78a006576e4a1cac0b",
-            "tools/terminal-width/examples/measure/transport.rs": "bcd3cb41a6fdee15dab6d9990b24521b086f44798fae184258eef141d54c65a6",
+            "tools/terminal-width/examples/measure/terminal.rs": "6a0b863d7fad2f5a31e71d47749bf96627a5a78e1b2481179776def17cdbfeea",
+            "tools/terminal-width/examples/measure/transport.rs": "e2e98c09290159315196736dcaf49d68bd6f672b58daac8f5cc7cafb74784856",
             "tools/terminal-width/src/lib.rs": "70ef2b5d164639f2a3435df95e40b3a400db6b0563943d9fa2cfb8d8e7488050"
           }
         },
@@ -177,7 +177,7 @@
           "items": 158821,
           "repetitions": 2,
           "raw_report": {
-            "path": ".hoh-dev/self-tests/m4t07/s4a-ci1-full/raw/direct.jsonl.gz",
+            "path": ".hoh-dev/self-tests/m4t07/s4b2-2b2-s4/regen1/raw/direct.jsonl.gz",
             "sha256": "24c7be4dac8e37faae47e956258008ddc07010a58d7632a3c3b14943fd623c29",
             "committed": false,
             "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
@@ -189,7 +189,7 @@
           "items": 158821,
           "repetitions": 2,
           "raw_report": {
-            "path": ".hoh-dev/self-tests/m4t07/s4a-ci1-full/raw/ssh.jsonl.gz",
+            "path": ".hoh-dev/self-tests/m4t07/s4b2-2b2-s4/regen1/raw/ssh.jsonl.gz",
             "sha256": "aa2e216049a0f79710c1c6a3e0991330460a64c7454fb765d967bdfbcc4c0f49",
             "committed": false,
             "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
@@ -197,30 +197,30 @@
         },
         "tmux": {
           "path": "tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json",
-          "sha256": "2f2c8ef01a50bf25ea73fbeaa0a51df68ce51c135d05aac4b02cbe34e9fe4c30",
+          "sha256": "1b5a54f953e7888da2cd09c3fb4cf7c7c83f95dd3ec1da896d1485d0a615840e",
           "items": 158821,
           "repetitions": 2,
           "raw_report": {
-            "path": ".hoh-dev/self-tests/m4t07/s4a-ci1-full/raw/tmux.jsonl.gz",
-            "sha256": "780e2eb9f0db77dfbe7f34a7643c8ccf30b39e9e732388869767f34164114bc6",
+            "path": ".hoh-dev/self-tests/m4t07/s4b2-2b2-s4/regen1/raw/tmux.jsonl.gz",
+            "sha256": "6048f8ece32bb0d5f6a87a6365577f2d90484315e5559d9ac2fbb1e4f8fad5ab",
             "committed": false,
             "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
           }
         },
         "ssh-tmux": {
           "path": "tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh-tmux.json",
-          "sha256": "db89b35db3944c30f4e2c13ff6d0413c422dbf85bbdb461e513ac1ad9f7fb5f4",
+          "sha256": "6212f31993b424a5e5bcd3125dfeb40642d353cce3f820fd4b22b6d91ec835c3",
           "items": 158821,
           "repetitions": 2,
           "raw_report": {
-            "path": ".hoh-dev/self-tests/m4t07/s4a-ci1-full/raw/ssh-tmux.jsonl.gz",
-            "sha256": "1b6a5a154d8e603e64ebb2806d5f6306bdde06d5c01cd030df1206c10094e3b2",
+            "path": ".hoh-dev/self-tests/m4t07/s4b2-2b2-s4/regen1/raw/ssh-tmux.jsonl.gz",
+            "sha256": "6048f8ece32bb0d5f6a87a6365577f2d90484315e5559d9ac2fbb1e4f8fad5ab",
             "committed": false,
             "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
           }
         }
       },
-      "raw_reports": "Separate local diagnostic evidence, not committed because of size; regeneration produces new raw reports in its fresh output directory. Canonical tables refer to raw/<path>.jsonl.gz and the item key."
+      "raw_reports": "Separate local diagnostic evidence, not committed because of size; regeneration produces new raw reports in its fresh output directory. Canonical tables refer to raw/<path>.jsonl.gz and the item key. On the tmux paths they hold the outer bytes of both looks a stage takes, up to CSI 998n (tmux's own drawing) and from there to CSI 999n (its redraw); a table's stage has `live`, the screen at the first, only where it is another one than `outer`, the screen at the second (DC-T07S4B2-STEP2 Amendment 7). schema_version stays 1.0: tables and readers are one source tree, and an older reader refuses the unknown field."
     }
   }
 }
