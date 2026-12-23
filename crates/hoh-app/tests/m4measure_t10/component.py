@@ -38,7 +38,7 @@ def corruptions_at(log, at):
     return (c for c in tui_path.corruptions(log, 'driver') if c[0].startswith(wanted))
 
 
-def view(d, exe, seen, nonce, out, sweep):
+def view(d, exe, seen, files, nonce, out, sweep):
     """What the assertions read: the bound model's converters and the clauses on them."""
     model, said = bound(d, str(exe))
     rows, errors = tui_path.read_driver(d)
@@ -49,7 +49,8 @@ def view(d, exe, seen, nonce, out, sweep):
     markers, anchors = dict(tui_path.marker_facts(model), nonce=nonce), tui_path.anchor_facts(model)
     pace = tui_path.pace_facts(model)
     facts = tui_path.input_samples(model)
-    ticks, sampled = tui_round._sampled(seen['rss_files'])
+    sampled = tui_round._sampled(files)
+    ticks, facts_of = sampled
     windows = tui_round.rss_windows(model, seen['idle'])
     keys = {r['key'] for r in rows if r['kind'] == 'input'}
     reaches = {k for k in keys if tui_rules.T10_KEYS.get(k) == 'reach'}
@@ -59,8 +60,8 @@ def view(d, exe, seen, nonce, out, sweep):
         sent={size: len(ids) for size, ids in facts['sent'].items()},
         sampled=sorted({s['input'] for s in facts['samples']}), reached=sorted(reaches),
         slowest_ms=sorted(round(s['latency_ns'] / 1e6, 1) for s in facts['samples'])[-5:],
-        corruptions=swept(d) if sweep else None, windows=windows, ticks=len(ticks), sampled_by=sampled,
-        judged=tui_round.judged(model, seen, ticks, sampled, nonce))
+        corruptions=swept(d) if sweep else None, windows=windows, ticks=len(ticks), sampled_by=facts_of,
+        judged=tui_round.judged(model, seen, sampled, nonce))
 
 
 def component(root, hoh, exe, inputs, size, idle_s):
@@ -75,7 +76,7 @@ def component(root, hoh, exe, inputs, size, idle_s):
         cgroup = p.records['slice']['ControlGroup']
         measured = cgroup, lifecycle.cgroup_id(cgroup)
         out['slice'] = [tui_setup.slice_state(*measured)]
-        seen, files = {}, []
+        seen, files = {}, {}
         with owned.Owned('t10') as ledger:
             chain = t10_chain.SmallChain(p, hoh, exe, root / 'no-helper', ledger=ledger, project=project, fixture_run=run,
                                          end=Deadline.after(600), requirement='REQ-901', size=size)
@@ -107,7 +108,7 @@ def component(root, hoh, exe, inputs, size, idle_s):
                             ignore=lambda _, names: [n for n in names if not n.endswith(
                                 ('.jsonl', '.bin', '.json', '.stderr', '.out'))])
         began = time.monotonic()
-        view(d, exe, seen, chain.nonce, out, sweep=size == t10_chain.BYTES)
+        view(d, exe, seen, files, chain.nonce, out, sweep=size == t10_chain.BYTES)
         out['view_s'] = round(time.monotonic() - began, 1)
     finally:
         out['problems'] = p.close()['problems']

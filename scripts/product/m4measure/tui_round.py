@@ -5,19 +5,20 @@ nothing. `Round` holds what was seen and writes m4/tui-block/record.json on ever
 closed: gate false, mode component, each clause a decision. A clause nothing was seen for is NOT_RUN with its reason.
 
 - `clear`: nothing starts unless every earlier phase and round of this execution passed, the clone is the one whose
-  backfill passed, the phase has the time and its slice, which holds every unit of it, is empty.
+  backfill passed, the phase has the time and its slice, which holds every unit of it, is empty. Only a failure that its
+  own record states is counted there (cargo-tests.sh: a failed backfill does not take the SSE rows with it); every
+  other refusal makes the phase fail.
 - `run`: the round's whole life. Its session is the clone's project (tui_setup.py), the block, the driver with its bursts
   and its idle window, the bound replay, the judges. The session ends PHASE_RESERVE_S + CLEANUP_S before the phase does, the
   clean-up CLEANUP_S later (deadline.ends). A signal ends the session and waits for the clean-up and the record.
 - the exit: a round that was started and did not come to its judges, or has a resource not read back ended, or found no
   time, makes the phase fail (`blocked`) and its record names it in `failures`: no clause of it is then worth a row. A
-  clause that fails is recorded and does not, until S4. A round not started for an earlier failure adds nothing to it: a
-  failed backfill does not take the SSE rows with it (cargo-tests.sh).
+  clause that fails is recorded and does not, until S4.
 """
 import contextlib
+import hashlib
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -32,6 +33,8 @@ import owned
 import phases
 import private
 import proc
+import release
+import rss_poll
 import setup
 import tui_bind
 import tui_judge
@@ -53,6 +56,10 @@ LEAST_S = 120                        # plan section 7's lower estimate: with les
 JUDGED = ('input', 'rss', 'markers', 'anchors', 'cache')
 
 
+class Refused(Exception):
+    """(reason, what): why the round does not start."""
+
+
 class Round:
     """What the round saw, and its one record."""
 
@@ -62,41 +69,35 @@ class Round:
         self.failures, self.seconds, self.marked = [], {}, None
         self.identities = dict.fromkeys(tui_judge.RECORD_IDENTITIES)
         self.clocks = {'driver': None, 'proxy': None, 'lock_poller': None}
-        self.seen, self.files = {}, []
+        self.seen, self.files = {}, {}
         self.blocked = self.started = self.published = False
         self.end = self.over = self.slice = self.project = self.fixture_run = None
 
     # -- before anything starts ---------------------------------------------------------------------------------------
-    def refuse(self, reason, what):
-        self.clauses.update({c: result('NOT_RUN', reason) for c in JUDGED})
-        self.failures.append(f'{reason}: {what}')
-        self.say(f'{ROUND}: not started: {reason}: {what}')
-
     def clear(self, failed, priv) -> bool:
         """Whether the round may start; if not, the record says why."""
-        why = _earlier(self.evidence, failed)
-        if why is not None:
-            self.refuse(*why)
-            return False
         try:
-            self.project, self.fixture_run = _clone(self.evidence)
-            self.over = Deadline(float(os.environ['HOH_M4_PHASE_END_MONO']) - PHASE_RESERVE_S)     # phases._run_phase
+            self.project, self.fixture_run = _given(self.evidence, failed)
+            try:
+                self.over = Deadline(float(os.environ['HOH_M4_PHASE_END_MONO']) - PHASE_RESERVE_S)     # phases._run_phase
+                cgroup = priv.records['slice']['ControlGroup']
+                self.slice = cgroup, lifecycle.cgroup_id(cgroup)
+            except (OSError, ValueError, KeyError) as exc:
+                raise Refused('ROUND_INPUT', type(exc).__name__) from None
             self.end = Deadline(self.over.end - CLEANUP_S)
-        except (OSError, ValueError, KeyError, TypeError, IndexError, collect.CollectError) as exc:
-            self.blocked = True
-            self.refuse('ROUND_INPUT', type(exc).__name__)
-            return False
-        if not Deadline(self.end.end - LEAST_S).remaining():
-            self.blocked = True
-            self.refuse('ROUND_BUDGET', f'{self.end.remaining():.0f} s left of the {LEAST_S} s it needs at least')
-            return False
-        # The last look before the first start: the end of every service, scope and T05 unit, whatever their rows say.
-        self.slice = _slice(priv)
-        before = tui_setup.slice_state(*self.slice)
-        self.seen['slice'] = dict(before=before, after=None)
-        if before != 'empty':
-            self.blocked = True
-            self.refuse('EARLIER_NOT_ENDED', f'the slice of the phase is {before}')
+            if not Deadline(self.end.end - LEAST_S).remaining():
+                raise Refused('ROUND_BUDGET', f'{self.end.remaining():.0f} s left of the {LEAST_S} s it needs at least')
+            # The last look before the first start: the end of every service, scope and T05 unit, whatever their rows say.
+            before = tui_setup.slice_state(*self.slice)
+            self.seen['slice'] = dict(before=before, after=None)
+            if before != 'empty':
+                raise Refused('EARLIER_NOT_ENDED', f'the slice of the phase is {before}')
+        except Refused as exc:
+            reason, what = exc.args
+            self.blocked = reason != 'EARLIER_FAILED'
+            self.clauses.update({c: result('NOT_RUN', reason) for c in JUDGED})
+            self.failures.append(f'{reason}: {what}')
+            self.say(f'{ROUND}: not started: {reason}: {what}')
             return False
         return True
 
@@ -120,11 +121,11 @@ class Round:
 
     def judge(self, model, nonce):
         """The clauses on the bound run, the round's identities and clocks as the run's logs give them."""
-        ticks, sampled = _sampled(self.seen.get('rss_files'))
-        self.clauses.update(judged(model, self.seen, ticks, sampled, nonce))
+        sampled = _sampled(self.files)
+        self.clauses.update(judged(model, self.seen, sampled, nonce))
         if not model.invalid:
             clock = dict(zip(('boot_id', 'time_ns'), model.boot))
-            self.clocks.update(driver=clock, proxy=clock, sampler=(sampled or {}).get('clock'))
+            self.clocks.update(driver=clock, proxy=clock, sampler=sampled and sampled[1]['clock'])
             self.identities.update(timer=_process(*model.driver), renderer=_process(*model.tui))
 
     # -- its life -------------------------------------------------------------------------------------------------------------
@@ -179,6 +180,7 @@ class Round:
                 ledger.close()
         except BaseException as exc:  # noqa: BLE001 -- the rows say what it left; the bound is judged below
             self.say(f'{ROUND}: clean-up: {type(exc).__name__}: {exc}'[:2000])
+        _take(self.files)
         rows, slices = ledger.rows(), self.seen['slice']
         bound.wait(lambda: slices.update(after=tui_setup.slice_state(*self.slice)) or slices['after'] != 'populated')
         late = bound.expired()
@@ -211,14 +213,13 @@ class Round:
                               identities=dict.fromkeys(tui_judge.RECORD_IDENTITIES), seconds={},
                               clocks={'driver': None, 'proxy': None, 'lock_poller': None}, failures=problems)
             out = self.evidence / 'm4' / ROUND
-            raw = []
+            files = {name: held for name, held in self.files.items() if held is not None}
             if self.started:
+                self.seen['rss_files'] = {name: hashlib.sha256(held).hexdigest() for name, held in files.items()}
                 proc.write_json(out / 'session.json', json.loads(json.dumps(self.seen, default=str)))
-                raw.append(out / 'session.json')
-            for source in filter(Path.exists, self.files):
-                shutil.copyfile(source, out / source.name)
-                raw.append(out / source.name)
-            collect.subrecord(self.evidence, ROUND, record, raw)
+            for name, held in files.items():
+                (out / name).write_bytes(held)
+            collect.subrecord(self.evidence, ROUND, record, [out / n for n in (*(['session.json'] * self.started), *files)])
         except Exception as exc:  # noqa: BLE001 -- no second file, no other writer: the phase says it and fails
             self.blocked = True
             self.say(f'{ROUND}: RECORD_NOT_WRITTEN: {type(exc).__name__}: {exc}'[:2000])
@@ -239,50 +240,43 @@ def _process(pid, start_time):
     return dict(pid=int(pid), start_time=int(start_time))
 
 
-# -- the preconditions, read from this execution's own records ------------------------------------------------------------
-def _earlier(evidence, failed):
-    """(reason, what) when an earlier phase or round failed, was not executed or is not proven ended; else None."""
+def _given(evidence, failed):
+    """(the normal clone's project, a Run of the fixture), or Refused. The rounds before this one are what this process knows
+    of them (`failed`); the earlier phases and the clone are what this execution's bound records say of themselves."""
     if failed:
-        return 'EARLIER_FAILED', f'{", ".join(failed)} of this phase'
-    m4 = evidence / 'm4'
+        raise Refused('EARLIER_FAILED', f'{", ".join(failed)} of this phase')
+    m4, what = evidence / 'm4', None
 
-    def passed(path, key=None):
-        data = collect.read_bound(evidence, path)
-        data = data if key is None else data[key]
-        return data, data.get('status') == 'PASS'
-    what = None
+    def proven(whether):
+        if not whether:
+            raise Refused('EARLIER_NOT_PROVEN', what)
     try:
         for name in phases.PHASES[:phases.PHASES.index('measure')]:
             what = f'phase {name}'
-            if not passed(m4 / 'phases' / f'{name}.json')[1]:
-                return 'EARLIER_FAILED', what
-        what = CLONE
-        data, ok = passed(m4 / 'backfill' / f'{CLONE}.json', 'backfill')
-        if not ok:
-            return 'EARLIER_FAILED', what
-        if data.get('resources_ended') is not True:
-            return 'EARLIER_NOT_ENDED', what
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, collect.CollectError):
-        return 'EARLIER_NOT_EXECUTED', f'{what}: no record of this execution'
-    return None
-
-
-def _slice(priv):
-    """(the phase's one slice, its (device, inode) now: null when it has none or cannot be read)."""
-    cgroup = priv.records['slice']['ControlGroup']
-    try:
-        return cgroup, lifecycle.cgroup_id(cgroup)
-    except OSError:
-        return cgroup, None
-
-
-def _clone(evidence):
-    """(the normal clone's project, a Run of the fixture), as backfill.release_phase takes them."""
-    fixture = collect.read_bound(evidence, evidence / 'm4/fixture.json')['fixture']
-    record = json.loads(collect.checked_file(evidence, fixture['record']).read_text())['record']
-    manifest = json.loads(collect.checked_file(evidence, fixture['manifest']).read_text())
-    [root] = [c['root'] for c in record['clones'] if c['name'] == CLONE]
-    return Path(root) / 'project', manifest['readback']['iterations'][0][0]
+            said = collect.read_bound(evidence, m4 / 'phases' / f'{name}.json')
+            proven(said['phase'] == name)
+            if said['status'] == 'FAIL':
+                raise Refused('EARLIER_FAILED', what)
+            proven(said['status'] == 'PASS')
+        what = 'the clones of the fixture'
+        fixture = collect.read_bound(evidence, m4 / 'fixture.json')['fixture']
+        record = collect.read_bound(evidence, collect.checked_file(evidence, fixture['record']))['record']
+        roots = [(c['name'], c['root']) for c in record['clones']]
+        collect.relative(evidence, m4 / 'release-root.json')        # release.root makes one that is not there
+        clone = release.root(evidence) / CLONE
+        proven(record['status'] == 'PASS' and sorted(n for n, _ in roots) == ['backfill-kill', CLONE]
+               and dict(roots)[CLONE] == str(clone) and clone.is_dir() and not clone.is_symlink())
+        what = f'the backfill of {CLONE}'
+        phase = collect.read_bound(evidence, m4 / 'backfill/phase.json')['backfill_phase']
+        [ref] = [c['record'] for c in phase['clones'] if c['clone'] == CLONE]
+        done = collect.read_bound(evidence, collect.checked_file(evidence, ref))['backfill']
+        proven(ref['path'] == f'm4/backfill/{CLONE}.json' and phase['status'] == done['status'] == 'PASS'
+               and done['clone'] == CLONE and done['project'] == str(clone / 'project') and done['kill'] is False
+               and done['resources_ended'] is True)
+        manifest = json.loads(collect.checked_file(evidence, fixture['manifest']).read_text())
+        return clone / 'project', manifest['readback']['iterations'][0][0]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, collect.CollectError) as exc:
+        raise Refused('EARLIER_NOT_PROVEN', f'{what}: {type(exc).__name__}') from None
 
 
 # -- the session --------------------------------------------------------------------------------------------------------------
@@ -368,6 +362,7 @@ def attach(chain, d, todo, ledger, seen, files, n=TUI_N, watch=None, **options):
     tui_setup.check('driver', Deadline(chain.end.end).wait(served, tui_setup.STEP_S).ok, 'the driver did not end in time')
     seen['driver_exit'] = int(done.read_text())
     sampler.close()
+    _take(files)
     tui_setup.check('exit', all([tui_setup.gone(r) for r in seen['processes']]), 'a process of the driver outlived its exit')
     seen['socket'] = tui_setup.socket_names(chain.project)
     tui_setup.check('socket', seen['socket'] == {**original, 'm4px.sock': None}, 'the socket was not restored')
@@ -378,8 +373,7 @@ def _sample(chain, tui, ledger, seen, files, d):
     at = d.with_name(d.name + '-rss')
     at.mkdir()
     ticks, facts, ready = (at / n for n in ('rss-ticks.jsonl', 'rss-facts.json', 'rss-ready.json'))
-    files += [ticks, facts]
-    seen['rss_files'] = [str(ticks), str(facts)]
+    files.update({ticks.name: ticks, facts.name: facts})
     seen['host'] = _process(chain.host['pid'], chain.host['start_time'])
     sampler = ledger.child(f'{ROUND}-rss')
     sampler.popen([sys.executable, '-I', str(setup.PKG / 'rss_poll.py'), str(chain.host['pid']), str(tui['pid']), str(ticks),
@@ -388,6 +382,16 @@ def _sample(chain, tui, ledger, seen, files, d):
     tui_setup.check('rss', Deadline.after(tui_setup.READY_S).earliest(chain.end).wait(ready.exists, 0.01).ok,
                     'the RSS sampler took no tick')
     return sampler
+
+
+def _take(files):
+    """The sampler's two files, read once, after its end: these bytes are judged, digested and published. Null for none."""
+    for name, held in files.items():
+        if isinstance(held, Path):
+            try:
+                files[name] = held.read_bytes()
+            except OSError:
+                files[name] = None
 
 
 def burst(chain, d, size, n, done, seen):
@@ -510,13 +514,22 @@ def rss_windows(m, idle) -> dict:
 
 # -- the judges ----------------------------------------------------------------------------------------------------------------
 def _sampled(files):
-    """(the sampler's ticks, its facts); (None, None) when it left none that can be read."""
+    """(the sampler's ticks, its facts) from its files' bytes; None unless the ticks are whole, from slot 0 on, and its facts
+    are, byte for byte, what its own accounting makes of them: ended by its stop, without an error."""
     try:
-        ticks, facts = map(Path, files)
-        rows, sampled = [json.loads(line) for line in ticks.read_bytes().splitlines()], json.loads(facts.read_bytes())
-    except (OSError, ValueError, TypeError):
-        return None, None
-    return rows, sampled if isinstance(sampled, dict) else None
+        ticks, said = files['rss-ticks.jsonl'], files['rss-facts.json']
+        rows, facts = [json.loads(line) for line in ticks.splitlines()], json.loads(said)
+        slots = [row['slot'] for row in rows]
+        again = rss_poll.Sampler(*(facts['pids'][role] for role in rss_poll.ROLES))
+        again.t0, again.ended_by = facts['t0_mono_ns'], 'stop'
+        for row in rows:
+            again.take(row)
+        whole = ticks.endswith(b'\n') and slots[:1] == [0] and all(type(k) is int for k in slots) \
+            and all(a < b for a, b in zip(slots, slots[1:])) and not again.errors \
+            and said == (json.dumps(again.facts(facts['clock']), sort_keys=True) + '\n').encode()
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return (rows, facts) if whole else None
 
 
 def search_facts(cache) -> dict:
@@ -538,7 +551,7 @@ def search_facts(cache) -> dict:
     return dict(requests=len(search), in_flight_peak=peak(search), with_pages_in_flight_peak=peak(search + pages), invalid=[])
 
 
-def judged(model, seen, ticks, sampled, nonce) -> dict:
+def judged(model, seen, sampled, nonce) -> dict:
     """The five clauses of this round on the sealed model. A run the driver did not end well passes none."""
     pace = tui_judge.pace_clause(tui_path.pace_facts(model))
     given = tui_path.input_verdict(model)
@@ -546,7 +559,7 @@ def judged(model, seen, ticks, sampled, nonce) -> dict:
         given = dict(given, status='FAIL', reason=pace['reason'])
     out = dict(
         input=dict(given, pace=pace, paced=tui_judge.paced_figures(model.paced if not model.invalid else ())),
-        rss=rss_clause(model, seen, ticks, sampled),
+        rss=rss_clause(model, seen, sampled),
         markers=tui_judge.marker_clause(dict(tui_path.marker_facts(model), nonce=nonce)),
         anchors=tui_judge.anchor_clause(tui_path.anchor_facts(model)),
         cache=dict(tui_path.cache_verdict(model), search=search_facts(tui_path.cache_facts(model))))
@@ -555,18 +568,18 @@ def judged(model, seen, ticks, sampled, nonce) -> dict:
     return out
 
 
-def rss_clause(model, seen, ticks, sampled) -> dict:
+def rss_clause(model, seen, sampled) -> dict:
     """AC-064-02's RSS over the windows the run and the two index reads prove (rss_windows)."""
     found = rss_windows(model, seen.get('idle'))
     if found['status'] != 'PASS':
         return found
     windows = found['windows']
-    if ticks is None or sampled is None or sampled.get('errors') != [] \
-            or sampled.get('ended_by') != 'stop':
-        return result('FAIL', 'OBSERVATION_INVALID', error='the sampler: no ticks, an error, or not ended by its stop',
+    if sampled is None:
+        return result('FAIL', 'OBSERVATION_INVALID', error="the sampler: its ticks are not whole or not what its facts say",
                       windows=windows)
+    ticks, facts = sampled
     clock = dict(zip(('boot_id', 'time_ns'), model.boot))
-    labelled = tui_judge.rss_phase_ticks(ticks, windows, {'sampler': sampled.get('clock'), 'driver': clock},
+    labelled = tui_judge.rss_phase_ticks(ticks, windows, {'sampler': facts['clock'], 'driver': clock},
                                          {'host': seen.get('host'), 'tui': _process(*model.tui)})
     if labelled['status'] != 'PASS':
         return dict(labelled, windows=windows)
