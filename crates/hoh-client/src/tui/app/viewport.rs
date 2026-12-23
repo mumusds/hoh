@@ -1097,6 +1097,21 @@ mod tests {
                 assert_eq!(kept, want, "{width}: {drawn:?}");
             }
         }
+        // One grapheme wider than the text columns takes what it needs of the gutter and stands alone (PK5A-R-300).
+        for source in [Descriptor::Timeline(1), Descriptor::Focus(0, 0)] {
+            let wide = "\u{1100}".repeat(4);
+            let text = format!("  #1 note {wide}Z \u{200b}{wide}Z");
+            assert_eq!(cells(&wide), 8);
+            let want = [
+                "  #1 note ".to_owned(),
+                format!("  {wide}"),
+                "    Z ".to_owned(),
+                "    \u{200b}".to_owned(),
+                format!("  {wide}"),
+                "    Z".to_owned(),
+            ];
+            assert_eq!(rows(source.content(&text), 10), want);
+        }
         let text = "  #1 note > #88 abcdZ > end";
         let plain = ["  #1 note ", "> #88 ", "abcdZ > ", "end"];
         assert_eq!(rows(Content::plain(text), 10), plain);

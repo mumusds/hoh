@@ -1840,28 +1840,69 @@ fn t08anc_r303_no_continuation_row_names_another_event() {
     );
 }
 
-/// DC-PK5A-ROWS W1 to W3, judged by place, never by reading public text: a row of a block is its first row (its own
-/// number, right after the marker's two cells), or the marked first row of a window inside the block, or starts with the
-/// gutter's four plain blanks.
+/// DC-PK5A-ROWS W1 to W3, judged by place, never by reading public text: where the rows of another block begin stands
+/// that block's first row (its own number, right after the marker's two cells); every other row starts with the gutter's
+/// four plain blanks. The window's first row may be either, or the marked row of a window that lies inside one block.
 fn rows_by_structure(
     hits: &[(usize, String)],
     rows: &[String],
     icons: IconSet,
 ) -> Result<(), String> {
     let inside = format!("> {} ", Icon::Ellipsis.glyph(icons));
-    let mut seen = std::collections::HashSet::new();
     for (n, (y, owner)) in hits.iter().enumerate() {
         let row = &rows[*y];
         let number = owner.trim_start_matches("id-");
-        let first = seen.insert(owner)
-            && [" ", ">"]
-                .iter()
-                .any(|mark| row.starts_with(&format!("{mark} #{number} ")));
-        if !(first || row.starts_with("    ") || n == 0 && row.starts_with(&inside)) {
+        let first = [" ", ">"]
+            .iter()
+            .any(|mark| row.starts_with(&format!("{mark} #{number} ")));
+        let continued = row.starts_with("    ");
+        let right = match n.checked_sub(1).map(|before| &hits[before].1) {
+            None => {
+                let alone = hits.iter().all(|(_, other)| other == owner);
+                first || continued || alone && row.starts_with(&inside)
+            }
+            Some(before) if before == owner => continued,
+            Some(_) => first,
+        };
+        if !right {
             return Err(format!("row {y} is {owner}: {row:?}\n{}", rows.join("\n")));
         }
     }
     Ok(())
+}
+
+/// PK5A-R-300: one grapheme can be wider than the text columns of a continuation row. It gives up as much of the gutter as
+/// it needs and stands alone in its row, so it is drawn; nothing it holds reads as `#<n>`, a digit is its own grapheme.
+#[test]
+fn t08anc_r303_a_grapheme_wider_than_the_text_columns_is_drawn() {
+    let mut failures = Vec::new();
+    for width in [5_u16, 6, 7, 40, 80, 120] {
+        let hangul = "\u{1100}".repeat(usize::from(width) / 2 - 1);
+        for wide in ["ｶﾞ", "क्ष्म", "\u{1100}\u{1100}", &hangul] {
+            // After a word, as the first text, and behind a grapheme of no width that starts the row.
+            for lead in [
+                "",
+                "word ",
+                &"b".repeat(usize::from(width)),
+                "word \u{200b}",
+            ] {
+                let summary = format!("{lead}{wide}Z");
+                let (_dir, app) = load_page(page_with(42, 42, |_| summary.clone()));
+                let rows = draw(&app, width, 40);
+                let hits = block_rows(&app, &rows);
+                let drawn: String = hits.iter().map(|(y, _)| rows[*y].as_str()).collect();
+                if !drawn.contains(wide) || !drawn.contains('Z') {
+                    failures.push(format!("{width} {summary:?}\n{}", rows.join("\n")));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "PK5A-R-300: {} failures, first:\n{}",
+        failures.len(),
+        failures[0]
+    );
 }
 
 /// PK5A-R-200: a blank joined with a format character of no width is not whitespace, so a continuation that starts
