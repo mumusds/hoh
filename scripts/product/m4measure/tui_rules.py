@@ -391,6 +391,8 @@ TRACE = {
     'Event.seq': From('R', ('proxy:event.id',)),
     'Event.text_bytes': From('R', ('proxy:event.text_bytes',)),
     'Event.at': From('R', ('proxy:event.mono_ns',)),
+    'Event.since': From('R', ('proxy:body.mono_ns', 'proxy:request.mono_ns')),
+    'Event.by': From('R', ('proxy:body.mono_ns',)),
     'Model.sent': From('R', ('driver:phase.size',), _INPUT + ('driver:input.key',)),
     'Sample.size': From('R', ('driver:phase.size',), _INPUT + _CONFIRMED),
     'Sample.id': From('R', ('driver:phase.size',), _INPUT + _CONFIRMED),
@@ -475,5 +477,7 @@ OUTPUTS = {
     'pace_facts': {
         'sizes.size': ('Model.paced',), 'sizes.inputs': ('Model.paced',), 'sizes.late_ns': ('Model.paced',),
         'sizes.span_ns': ('Model.paced',), 'sizes.events': ('Model.paced', 'Event.at'),
-        **{f'sizes.{k}': ('Model.paced', 'Event.at') for k in ('before_mono_ns', 'after_mono_ns', 'max_gap_ns')}},
+        **{f'sizes.{k}': v for k, v in (
+            ('before_mono_ns', ('Model.paced', 'Event.by')), ('after_mono_ns', ('Model.paced', 'Event.since')),
+            ('max_gap_ns', ('Model.paced', 'Event.since', 'Event.by')))}},
 }

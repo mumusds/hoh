@@ -622,11 +622,15 @@ class Request:
 @dataclass(frozen=True)
 class Event:
     """One SSE event inside its response's body bytes: its request, its seq (its id), the public text it carried, when the
-    proxy had forwarded its last byte."""
+    proxy logged it (after forwarding its last byte). The write that forwarded that byte lies in (since, by]: a relay thread
+    writes, then logs the `body` line, then the events that body completed, so `by` is that `body` line and `since` the one
+    before it in the response, or the request's line for the first (E7)."""
     request: int
     seq: int
     text_bytes: int
     at: int
+    since: int
+    by: int
 
 
 @dataclass(frozen=True)
@@ -904,7 +908,7 @@ class _Proxy:
         r['response'] = line.seq
         self.responses[line.seq] = {'request': line.of, 'head': line.mono_ns, 'status': line['status'],
                                     'media': line['media'], 'bytes': 0, 'end': None, 'items': None,
-                                    'watermark': None, 'data': 0, 'last_event': 0}
+                                    'watermark': None, 'data': 0, 'last_event': 0, 'wrote': (None, r['start'])}
 
     def response_of(self, line) -> dict:
         p = self.responses[line.of]
@@ -917,7 +921,7 @@ class _Proxy:
         p = self.response_of(line)
         if line['offset'] <= p['bytes']:
             self.bad(line, 'not after the body bytes before')
-        p['bytes'] = line['offset']
+        p['bytes'], p['wrote'] = line['offset'], (p['wrote'][1], line.mono_ns)
 
     def on_event(self, line):
         p = self.response_of(line)
@@ -937,7 +941,8 @@ class _Proxy:
         if line['json'] is not True or line['text_bytes'] > line['data_bytes']:
             self.bad(line, 'an event whose data is not JSON or holds more text than data')
         p['last_event'] = seq
-        self.events.append(Event(request=p['request'], seq=seq, text_bytes=line['text_bytes'], at=line.mono_ns))
+        self.events.append(Event(request=p['request'], seq=seq, text_bytes=line['text_bytes'], at=line.mono_ns,
+                                 since=p['wrote'][0], by=p['wrote'][1]))
 
     def on_body_end(self, line):
         p = self.response_of(line)
@@ -1748,22 +1753,24 @@ def anchor_facts(m: Model) -> dict:
 
 def pace_facts(m: Model) -> dict:
     """tui_judge.pace_clause's facts, per size: the absolute schedule as it was kept (the paced inputs, how late each was sent
-    after its slot, the span of their starts) and the load under it, from the proxy's event lines alone: the events
-    forwarded to the TUI in that span; `before_mono_ns`, when the last event at or before the first start was forwarded;
-    `after_mono_ns`, the first one at or after the last answer (a timed-out input's start); `max_gap_ns`, the longest time
-    between two consecutive ones from the one to the other. Null: no such event. The schedule is no part of a latency: a
-    sample starts at its own input line."""
+    after its slot, the span of their starts) and the load under it, from the proxy's lines alone: the events logged in that
+    span; `before_mono_ns`, by when the last event forwarded at or before the first start had been; `after_mono_ns`, since
+    when the first one proved to be at or after the last answer (a timed-out input's start) was; `max_gap_ns`, an upper bound
+    of the longest time between two consecutive writes from the one to the other: the later's `by` minus the earlier's `since`
+    (E7: a line comes after its write, so a time between two lines can be shorter than between the writes). Null: no such
+    event. The schedule is no part of a latency: a sample starts at its own input line."""
     why = _why(m)
-    at = sorted(e.at for e in m.events) if not why else []
+    at = [e.at for e in m.events] if not why else []
+    wrote = sorted({(e.by, e.since) for e in m.events}) if not why else []
     sizes = []
     for size, paced in m.paced if not why else ():
         (_, first, _), (_, last, answer) = paced[0], paced[-1]
         end = last if answer is None else answer
-        before, after = [t for t in at if t <= first][-1:], [t for t in at if t >= end][:1]
-        under = [t for t in at if before[0] <= t <= after[0]] if before and after else []
+        before, after = [w for w in wrote if w[0] <= first][-1:], [w for w in wrote if w[1] >= end][:1]
+        under = [w for w in wrote if before[0] <= w <= after[0]] if before and after else []
         sizes.append({
             'size': size, 'inputs': len(paced), 'late_ns': [start - slot for slot, start, _ in paced],
             'span_ns': last - first, 'events': len([t for t in at if first <= t <= last]),
-            'before_mono_ns': before[0] if before else None, 'after_mono_ns': after[0] if after else None,
-            'max_gap_ns': sorted([0] + [b - a for a, b in zip(under, under[1:])])[-1] if under else None})
+            'before_mono_ns': before[0][0] if before else None, 'after_mono_ns': after[0][1] if after else None,
+            'max_gap_ns': sorted([0] + [by - since for (_, since), (by, _) in zip(under, under[1:])])[-1] if under else None})
     return {'sizes': sizes, 'invalid': why}
