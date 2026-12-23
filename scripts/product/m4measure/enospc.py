@@ -221,8 +221,41 @@ def fill_leaving(path, leave_bytes, *, recorded_mount, name='t10s2d1-filler-leav
     return {'path': target, 'available': available_bytes(root)}
 
 
+def _append_until_enospc(target) -> bool:
+    """After close, a failed buffered write can free a reservation. Append 4 KiB until one write fails.
+
+    Stops after 64 MiB without ENOSPC so a bug cannot fill the host disk. The recorded mount is that size.
+    """
+    chunk = bytes([0x5A]) * (4 << 10)
+    wrote = 0
+    cap = 64 << 20
+    while wrote < cap:
+        fh = open(target, 'ab')
+        full = False
+        try:
+            fh.write(chunk)
+            full = _close_filled(fh)
+        except OSError as exc:
+            try:
+                fh.close()
+            except OSError as close_exc:
+                if not _space_error(close_exc):
+                    raise
+            if not _space_error(exc):
+                raise
+            return True
+        if full:
+            return True
+        wrote += len(chunk)
+    return False
+
+
 def fill_to_enospc(path, *, recorded_mount, name='t10s2d1-filler-enospc.bin') -> dict:
-    """Write 1 MiB, then 64 KiB, then 4 KiB chunks until the kernel returns ENOSPC or EDQUOT."""
+    """Write 1 MiB, then 64 KiB, then 4 KiB chunks until the kernel returns ENOSPC or EDQUOT.
+
+    A large write can fail while a later 4 KiB write still fits, because close releases the failed
+    reservation. The tail appends 4 KiB blocks until one of those fails too.
+    """
     root = refuse_unless_mount(path, recorded_mount)
     target = os.path.join(root, name)
     hit = False
@@ -240,6 +273,8 @@ def fill_to_enospc(path, *, recorded_mount, name='t10s2d1-filler-enospc.bin') ->
                     raise
     finally:
         hit = _close_filled(fh) or hit
+    if _append_until_enospc(target):
+        hit = True
     if not hit:
         raise FacilityMissing('FACILITY_MISSING: fill did not reach ENOSPC')
     return {'path': target, 'enospc': True}
