@@ -6,8 +6,8 @@
 //! - `m4_measure spec-index`: in the scripted CTO's turn (the working directory is the project), the product's own
 //!   index generator over exactly `docs/spec/m4.md` and `docs/spec/spec.md`, written to `docs/spec/index.json`
 //!   (`hoh_core::specindex`, as the debug setup proof's test binary does).
-//! - `m4_measure agent --rate R --count N --bytes B [--setsid-descendant] --session S --record F --ident J`: the load
-//!   of the Developer turn (decision 1 负载生产者). It first leaves a `setsid sleep` descendant for the cleanup proof,
+//! - `m4_measure agent --rate R --count N --bytes B [--setsid-descendant] [--load-id I] --session S --record F --ident J`:
+//!   the load of the Developer turn (decision 1 负载生产者). It first leaves a `setsid sleep` descendant for the cleanup proof,
 //!   appends its identity, the descendant's and its clock's (boot_id, time namespace) to F, then writes N native
 //!   Claude stream-json lines at R/s on absolute CLOCK_MONOTONIC deadlines, each with B bytes of public text that start
 //!   with `m4s:<k>:<emit_mono_ns>`. It never reads stdin (the adapter has closed it).
@@ -185,6 +185,11 @@ fn agent(args: &Args) -> R {
         None | Some("load") => {}
         Some(other) => return Err(format!("unknown --mode {other:?}").into()),
     }
+    let load = if args.flag("load-id") {
+        Some(parts::load_id(args.get("load-id")?)?)
+    } else {
+        None
+    };
     let descendant = if args.flag("setsid-descendant") {
         // setsid(1) calls setsid() itself when it is no group leader (a spawned child is not): one pid, its own session.
         let child = std::process::Command::new("setsid")
@@ -213,6 +218,7 @@ fn agent(args: &Args) -> R {
         args.num("count")?,
         args.num("bytes")?,
         args.get("session")?,
+        load,
     )?;
     Ok(())
 }

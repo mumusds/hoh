@@ -367,6 +367,28 @@ class Private:
         self.records['install'] = rec
         return rec
 
+    def enable(self, project: Path) -> dict:
+        """One more project of the installation `install` made: the staged bundle's installer again with this project
+        alone (it changes nothing else of an installation of the same bundle), after its drop-in. Its unit is then
+        loaded by the manager, in the slice and not started: its first client starts it."""
+        bundle, done = self.root / 'bundle/hoh', self.records.get('install')
+        if done is None:
+            raise SetupError('ENVELOPE_SETUP', {'enable': 'nothing is installed', 'project': str(project)})
+        argv = ['bash', str(bundle / 'install.sh'), '--project', str(project)]
+        r = owned.run(argv, env=self.env(), cwd=self.root, capture_output=True, text=True, timeout=INSTALL_S)
+        rec = {'argv': argv, 'exit': r.returncode, 'stdout': r.stdout[-4000:], 'stderr': r.stderr[-4000:]}
+        if r.returncode != 0:
+            raise SetupError('ENVELOPE_SETUP', {'enable': rec})
+        rec.update(installed=done['installed'], installed_sha256=sha256_file(Path(done['installed'])),
+                   unit=self.show(f'hoh-host@{instance(project)}.service', 'Id,LoadState,ActiveState,Slice'))
+        self.check_affinity('enable')
+        self.records.setdefault('enabled', []).append(rec)
+        unit = rec['unit']
+        if (rec['installed_sha256'] != done['installed_sha256'] or unit.get('LoadState') != 'loaded'
+                or unit.get('ActiveState') != 'inactive' or unit.get('Slice') != self.slice):
+            raise SetupError('ENVELOPE_SETUP', {'enable': rec, 'installed_before': done['installed_sha256']})
+        return rec
+
     # -- clients behind a start barrier ------------------------------------------------------------------------
     def no_expansion(self) -> list[str]:
         return ['--expand-environment=no'] if lifecycle.systemd_run_version() >= 254 else []
