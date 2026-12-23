@@ -30,6 +30,7 @@ INFRA = Path(__file__).resolve().parents[3] / '.hoh-dev/test-infra.json'
 CLEANUP_S = 40.0     # the cleanup's own part of the bound: the client's and the host's stops, the fillers and the record
 WORK_MIN_S = 60.0    # less could not even reach the bound of the host's first ready: nothing is started
 REQUEST_S = 30.0
+INTERRUPTS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 JUDGED = ('low_space', 'rotation', 'reference')   # one that was not reached is `not_observed`
 
 
@@ -40,18 +41,18 @@ class Late(Exception):
 
 @contextlib.contextmanager
 def _ends(bound):
-    """Every step inside ends with `bound`, also one whose own waits are longer (the private manager's constants, a
-    copy, an fsync): SIGALRM raises Late there, and again each second, so each later stop still gets its turn."""
-    def late(_sig, _frame):
-        raise Late(f'the bound ended ({bound!r})')
+    """Externally bounded even inside blocking I/O. A stop may catch the alarm; check on return too."""
+    def late(*_):
+        raise Late('round deadline expired')
     before = signal.signal(signal.SIGALRM, late)
     try:
-        try:
-            signal.setitimer(signal.ITIMER_REAL, bound.remaining(floor=0.001), 1.0)
-            yield
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-    finally:   # again: an alarm that hit the line above left it armed, and the next one is a second away
+        if bound.expired():
+            late()
+        signal.setitimer(signal.ITIMER_REAL, bound.remaining(floor=.001), .025)
+        yield
+        if bound.expired():
+            late()
+    finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, before)
 
@@ -175,7 +176,9 @@ class Round:
             'schema_version': '1.0', 'command_id': command, 'idempotency_key': f'{command}-key', 'kind': kind,
             'run_id': self.inputs['run_id'], 'expected_revision': 0, 'payload': payload})
         answers.append({'step': step, 'kind': kind, 'command_id': command, 'status': got['status'],
-                        'body': got['body'], 'late': got.get('late', False), 'error': got.get('error')})
+                        'body': got['body'], 'late': got.get('late'), 'error': got.get('error')})
+        if not enospc.answered(answers[-1]):
+            raise enospc.FacilityError('HTTP_FAILED', command)
         return answers[-1]
 
     def _fill(self, name, leave=None):
@@ -260,73 +263,89 @@ class Round:
         self.rec['failures'] += got['failures']
 
 
-def execute(inputs, held, bound, rec) -> None:
-    """Every step in order, then the cleanup, which runs whatever ended the steps, then the final readbacks."""
-    ledger = Owned('enospc-round')
+def run(evidence, inputs, bound, field, say) -> None:
+    """One absolute end, with stop time reserved before even inspecting the mount."""
+    rec = {'gate': False, 'mode': 'component', 'status': 'FAIL', 'reason': None, 'host_started': False,
+           'failures': [], 'steps': [], 'answers': [], 'ready': False}
+    ledger, stack = Owned('enospc-round'), contextlib.ExitStack()
     work = Deadline(bound.end - CLEANUP_S)
+    mask = interrupted = None
     try:
-        with _ends(work), candidate_readback.budget(work):
-            for step in Round(inputs, held, ledger, work, rec).steps:
-                rec['steps'].append(step.__name__)
-                held.check()
-                step()
+        if Deadline(work.end - WORK_MIN_S).expired():
+            rec.update(status='NOT_EXECUTED', reason='ROUND_BUDGET', left_s=bound.remaining())
+        else:
+            with _ends(work):
+                held = stack.enter_context(enospc.hold(INFRA, f'round-{inputs["exec_id"]}'))
+                task = Round(inputs, held, ledger, work, rec)
+            for step in task.steps:
+                if step == task.stop:
+                    mask = signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS)
+                    bound = bound.earliest(Deadline.after(CLEANUP_S))
+                    work = work.earliest(Deadline(bound.end - min(1, CLEANUP_S / 10)))
+                with _ends(work), candidate_readback.budget(work):
+                    rec['steps'].append(step.__name__)
+                    held.check()
+                    step()
+                if mask is not None and signal.sigpending() & INTERRUPTS:
+                    break
     except Exception as exc:
-        _fail(rec, getattr(exc, 'code', 'ENOSPC_STEP'), f'{rec["steps"][-1]}: {type(exc).__name__}: {exc}')
+        where = rec['steps'][-1] if rec['steps'] else None
+        _fail(rec, getattr(exc, 'code', 'ENOSPC_STEP' if where else 'ENOSPC_ROUND'), f'{where}: {type(exc).__name__}: {exc}')
+    except BaseException as exc:
+        interrupted = exc
     finally:
+        if mask is None:
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS)
         try:
-            with _ends(bound):
-                ledger.close()
-        except Exception as exc:
-            _fail(rec, 'CLEANUP', f'{type(exc).__name__}: {exc}')
-        finally:
+            cleanup = bound.earliest(Deadline.after(CLEANUP_S))
+            try:
+                with _ends(Deadline(cleanup.end - min(1, cleanup.remaining() / 10))), stack:
+                    ledger.close()
+            except BaseException as exc:
+                if not isinstance(exc, Exception):
+                    interrupted = interrupted or exc
+                _fail(rec, getattr(exc, 'code', 'CLEANUP'), f'{type(exc).__name__}: {exc}')
             rec['resources'] = ledger.rows()
             if not all_ended(rec['resources']):
                 _fail(rec, 'ROUND_STOP', [r['kind'] for r in rec['resources'] if r.get('ended') is not True])
+            rec['not_observed'] = [name for name in JUDGED if name not in rec]
+            if rec.get('private', {}).get('clones', {}).get('enospc', {}).get('registered'):
+                rec['host_started'] = True
+            if interrupted or signal.sigpending() & INTERRUPTS:
+                rec.update(status='FAIL', reason='ROUND_INTERRUPTED')
+            elif rec['failures']:
+                rec.update(status='FAIL', reason=rec['failures'][0]['code'])
+            elif rec['reason'] is None:
+                if rec['not_observed']:
+                    rec.update(status='INCOMPLETE', reason='NOT_OBSERVED')
+                else:
+                    rec['status'] = 'PASS'
+            _write(Path(evidence), rec, field, say, cleanup)
+        finally:
+            try:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            finally:
+                if interrupted:
+                    raise interrupted
 
 
-def run(evidence, inputs, bound, field, say) -> None:
-    """The round, its record and the phase's `field`. Only an interrupt leaves it, after the cleanup and the record."""
-    rec = {'gate': False, 'mode': 'component', 'status': 'FAIL', 'reason': 'ROUND_INTERRUPTED', 'host_started': False,
-           'failures': [], 'steps': [], 'answers': [], 'ready': False}
-    try:
-        if Deadline(bound.end - CLEANUP_S - WORK_MIN_S).expired():
-            rec.update(status='NOT_EXECUTED', reason='ROUND_BUDGET', left_s=bound.remaining())
-            return
-        try:
-            with enospc.hold(INFRA, f'round-{inputs["exec_id"]}') as held:
-                execute(inputs, held, bound, rec)
-        except Exception as exc:
-            _fail(rec, getattr(exc, 'code', 'ENOSPC_ROUND'), f'{type(exc).__name__}: {exc}')
-        rec['reason'] = None
-    finally:
-        rec['not_observed'] = [name for name in JUDGED if name not in rec]
-        if rec.get('private', {}).get('clones', {}).get('enospc', {}).get('registered'):
-            rec['host_started'] = True
-        if rec['reason'] is None:
-            if rec['failures']:
-                rec['reason'] = rec['failures'][0]['code']
-            elif rec['not_observed']:
-                rec.update(status='INCOMPLETE', reason='NOT_OBSERVED')
-            else:
-                rec['status'] = 'PASS'
-        _write(Path(evidence), rec, field, say)
-
-
-def _write(evidence, rec, field, say) -> None:
+def _write(evidence, rec, field, say, bound) -> None:
     """The one writer (D6). A record that cannot be written is said and named in the field, with what was seen."""
     path = evidence / 'm4/enospc/record.json'
     field.update(name='enospc', status=rec['status'], reason=rec['reason'], record=None)
     try:
-        collect.bound_json(evidence, path, {'subcase': 'enospc', 'record': rec, 'files': []})
-        field['record'] = {'path': collect.relative(evidence, path), 'sha256': collect.sha256_file(path)}
+        with _ends(bound):
+            collect.bound_json(evidence, path, {'subcase': 'enospc', 'record': rec, 'files': []})
+            field['record'] = {'path': collect.relative(evidence, path), 'sha256': collect.sha256_file(path)}
     except Exception as exc:
-        field.update(status='FAIL', reason='RECORD_WRITE', error=f'{type(exc).__name__}: {exc}', seen=rec)
+        field.update(status='FAIL', reason='RECORD_WRITE', record=None, error=f'{type(exc).__name__}: {exc}', seen=rec)
         # Only this thread's part (proc.write_json); no directory scan and no fallback record.
         try:
             path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}.part').unlink(missing_ok=True)
         except OSError as error:
             field['part_error'] = str(error)
         try:
-            say(f'warning: m4/enospc/record.json: {type(exc).__name__}: {exc}')
+            with _ends(bound):
+                say(f'warning: m4/enospc/record.json: {type(exc).__name__}: {exc}')
         except Exception as error:
             field['warning_error'] = str(error)

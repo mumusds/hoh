@@ -651,6 +651,7 @@ def release_phase(evidence, limit_s, say):
     probe = None
     install_s = None
     results = []
+    end = min(deadline_now() + min(limit_s, BACKFILL_S), float(os.environ.get('HOH_M4_PHASE_END_MONO', 'inf')))
     try:
         fixture = collect.read_bound(evidence, evidence / 'm4/fixture.json')['fixture']
         record = json.loads(collect.checked_file(evidence, fixture['record']).read_text())['record']
@@ -664,7 +665,6 @@ def release_phase(evidence, limit_s, say):
         from fixture import disk
         run_id = manifest['readback']['iterations'][0][0]
         clones = [(c['name'], Path(c['root']) / 'project') for c in record['clones']]
-        end = deadline_now() + min(limit_s, BACKFILL_S)
         import scale_probe
         probe = scale_probe.Probe(end, manifest['readback'])
         # DC-T10S1-CHILDREN rule 1a: git's trace2 target for the normal clone's instance only (a declared observation
