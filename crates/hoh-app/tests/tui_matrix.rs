@@ -180,3 +180,127 @@ fn test_015_01_reports_tmux() -> R {
 fn test_015_01_reports_ssh_tmux() -> R {
     run_reports(Kind::SshTmux { mouse: false })
 }
+
+/// AC-015-01 clauses that the last column does not cover (M4-T07 S4b-2 2b-2 S3). One test per clause
+/// and path. The committed delivery table is loaded, not measured again.
+fn run_clause(kind: Kind, clause: &str) -> R {
+    let _scope = transport::PathScope::enter();
+    transport::enforce();
+    transport::activate_committed(kind)?;
+    keyboard::clauses::run(clause)?;
+    transport::record_clause(kind.id(), clause)
+}
+
+macro_rules! clause_test {
+    ($name:ident, $kind:expr, $clause:literal) => {
+        #[test]
+        fn $name() -> R {
+            run_clause($kind, $clause)
+        }
+    };
+}
+
+clause_test!(test_015_01_docs03_direct, Kind::Direct, "docs03");
+clause_test!(test_015_01_docs03_ssh, Kind::Ssh, "docs03");
+clause_test!(
+    test_015_01_docs03_tmux,
+    Kind::Tmux { mouse: false },
+    "docs03"
+);
+clause_test!(
+    test_015_01_docs03_ssh_tmux,
+    Kind::SshTmux { mouse: false },
+    "docs03"
+);
+clause_test!(
+    test_015_01_paste_two_crlf_direct,
+    Kind::Direct,
+    "paste_two_crlf"
+);
+clause_test!(test_015_01_paste_two_crlf_ssh, Kind::Ssh, "paste_two_crlf");
+clause_test!(
+    test_015_01_paste_two_crlf_tmux,
+    Kind::Tmux { mouse: false },
+    "paste_two_crlf"
+);
+clause_test!(
+    test_015_01_paste_two_crlf_ssh_tmux,
+    Kind::SshTmux { mouse: false },
+    "paste_two_crlf"
+);
+clause_test!(
+    test_015_01_backspace_wide_direct,
+    Kind::Direct,
+    "backspace_wide"
+);
+clause_test!(test_015_01_backspace_wide_ssh, Kind::Ssh, "backspace_wide");
+clause_test!(
+    test_015_01_backspace_wide_tmux,
+    Kind::Tmux { mouse: false },
+    "backspace_wide"
+);
+clause_test!(
+    test_015_01_backspace_wide_ssh_tmux,
+    Kind::SshTmux { mouse: false },
+    "backspace_wide"
+);
+clause_test!(
+    test_015_01_submit_bytes_direct,
+    Kind::Direct,
+    "submit_bytes"
+);
+clause_test!(test_015_01_submit_bytes_ssh, Kind::Ssh, "submit_bytes");
+clause_test!(
+    test_015_01_submit_bytes_tmux,
+    Kind::Tmux { mouse: false },
+    "submit_bytes"
+);
+clause_test!(
+    test_015_01_submit_bytes_ssh_tmux,
+    Kind::SshTmux { mouse: false },
+    "submit_bytes"
+);
+clause_test!(test_015_01_move_resize_direct, Kind::Direct, "move_resize");
+clause_test!(test_015_01_move_resize_ssh, Kind::Ssh, "move_resize");
+clause_test!(
+    test_015_01_move_resize_tmux,
+    Kind::Tmux { mouse: false },
+    "move_resize"
+);
+clause_test!(
+    test_015_01_move_resize_ssh_tmux,
+    Kind::SshTmux { mouse: false },
+    "move_resize"
+);
+clause_test!(test_015_01_panic_exit_direct, Kind::Direct, "panic_exit");
+clause_test!(test_015_01_panic_exit_ssh, Kind::Ssh, "panic_exit");
+clause_test!(
+    test_015_01_panic_exit_tmux,
+    Kind::Tmux { mouse: false },
+    "panic_exit"
+);
+clause_test!(
+    test_015_01_panic_exit_ssh_tmux,
+    Kind::SshTmux { mouse: false },
+    "panic_exit"
+);
+clause_test!(
+    test_015_01_stty_while_alive_direct,
+    Kind::Direct,
+    "stty_while_alive"
+);
+clause_test!(
+    test_015_01_stty_while_alive_ssh,
+    Kind::Ssh,
+    "stty_while_alive"
+);
+clause_test!(
+    test_015_01_stty_while_alive_tmux,
+    Kind::Tmux { mouse: false },
+    "stty_while_alive"
+);
+clause_test!(
+    test_015_01_stty_while_alive_ssh_tmux,
+    Kind::SshTmux { mouse: false },
+    "stty_while_alive"
+);

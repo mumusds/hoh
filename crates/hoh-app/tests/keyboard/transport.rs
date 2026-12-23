@@ -133,6 +133,66 @@ thread_local! {
     static TABLE: RefCell<Table> = const { RefCell::new(Table { rows: Vec::new() }) };
     static RAN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static NA: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    /// S3 restore: the shell that started hoh stays up until `release` appears in this directory.
+    static RETAIN: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// Load the committed delivery table and select `kind`, without measuring. S3 sends only bytes the
+/// manifest already lists, or blobs the table does not rewrite as a whole; measuring every clause
+/// again would spend the budget on the recorder.
+#[cfg(feature = "tui-acceptance")]
+pub(crate) fn activate_committed(kind: Kind) -> R {
+    let path = manifest_path(&platform_id()?);
+    let doc: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let listed = doc["paths"][kind.id()]["delivery"]
+        .as_array()
+        .ok_or_else(|| format!("{}: manifest has no delivery table", kind.id()))?;
+    let mut rows = Vec::with_capacity(listed.len());
+    for row in listed {
+        let sent = unhex(row["sent"].as_str().ok_or("delivery sent")?)?;
+        let received = unhex(row["received"].as_str().ok_or("delivery received")?)?;
+        rows.push((sent, received));
+    }
+    if rows.is_empty() {
+        return Err(format!("{}: empty committed delivery table", kind.id()).into());
+    }
+    TABLE.with(|t| t.borrow_mut().rows = rows);
+    ACTIVE.with(|k| k.set(kind));
+    Ok(())
+}
+
+#[cfg(feature = "tui-acceptance")]
+fn unhex(text: &str) -> R<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return Err(format!("odd hex {text}").into());
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(|e| e.to_string().into()))
+        .collect()
+}
+
+/// While this guard is alive, [`launch`] keeps the shell that started hoh until `dir/release` exists.
+#[cfg(feature = "tui-acceptance")]
+pub(crate) struct RetainGuard;
+
+#[cfg(feature = "tui-acceptance")]
+impl RetainGuard {
+    pub(crate) fn enter(dir: &Path) -> Self {
+        RETAIN.with(|slot| *slot.borrow_mut() = Some(dir.to_path_buf()));
+        Self
+    }
+}
+
+#[cfg(feature = "tui-acceptance")]
+impl Drop for RetainGuard {
+    fn drop(&mut self) {
+        RETAIN.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn retain_dir() -> Option<PathBuf> {
+    RETAIN.with(|slot| slot.borrow().clone())
 }
 
 pub(crate) fn active_kind() -> Kind {
@@ -144,6 +204,7 @@ pub(crate) fn clear_active() {
     TABLE.with(|t| t.borrow_mut().rows.clear());
     RAN.with(|r| r.borrow_mut().clear());
     NA.with(|n| n.borrow_mut().clear());
+    RETAIN.with(|slot| *slot.borrow_mut() = None);
 }
 
 /// Drop clears the thread-local path so a later test on the same thread starts from direct/identity.
@@ -292,6 +353,26 @@ pub(super) fn record_width(record: &Value) -> R {
     let mut said = record.clone();
     said.as_object_mut().map(|r| r.remove("judged_from"));
     eprintln!("S4B2B_WIDTH {said}");
+    if let Some(path) = std::env::var_os("HOH_TUI_MATRIX_RECORD") {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)?;
+        file.write_all(format!("{record}\n").as_bytes())?;
+    }
+    Ok(())
+}
+
+/// One finished S3 clause on one path (`keyboard/clauses.rs`). No `width_columns` and no `tmux_mouse`,
+/// so the width and keyboard gates do not read it as one of theirs.
+#[allow(dead_code)]
+pub(crate) fn record_clause(path_id: &str, clause: &str) -> R {
+    let record = json!({
+        "path": path_id,
+        "clause": clause,
+        "cases": [clause],
+    });
+    eprintln!("S4B2S3_CLAUSE {record}");
     if let Some(path) = std::env::var_os("HOH_TUI_MATRIX_RECORD") {
         let mut file = fs::OpenOptions::new()
             .append(true)
@@ -1139,6 +1220,30 @@ fn foreman_exports(sup: &Supervision, argv: &[&str], pidfile: &Path, status: &Pa
 
 const DIRECT_PY: &str = "import os,pathlib\npid=os.getpid()\nstat=pathlib.Path(f'/proc/{pid}/stat').read_bytes()\ni=stat.rfind(b')')\nfields=stat[i+1:].split()\npathlib.Path(os.environ['HOH_PIDFILE']).write_text(f'{pid}\\n{fields[19].decode()}\\n')\nos.execv(os.environ['HOH_BIN'],[os.environ['HOH_BIN'],'attach',os.environ['HOH_RUN']])\n";
 
+/// The shell that starts hoh stays in the session after hoh ends, until `$HOH_RETAIN/release` exists.
+/// `$?` is hoh's status (the python child execs hoh). Sentinels and `stty -g` are this shell's own.
+const RETAIN_BODY: &str = r#"if [ -n "${HOH_GO:-}" ]; then
+  while [ ! -f "$HOH_GO" ]; do
+    sleep 0.01
+  done
+fi
+printf 'S3SENTINEL-BEFORE\n'
+stty -g > "$HOH_RETAIN/stty-before"
+/usr/bin/python3 -c "$HOH_DIRECT_PY"
+status=$?
+printf '%s\n' "$status" > "$HOH_RETAIN/shell-status"
+if [ -n "${HOH_STATUS:-}" ]; then
+  printf '%s\n' "$status" > "$HOH_STATUS"
+fi
+stty -g > "$HOH_RETAIN/stty-after"
+printf 'S3SENTINEL-AFTER\n'
+: > "$HOH_RETAIN/shell-ready"
+while [ ! -f "$HOH_RETAIN/release" ]; do
+  sleep 0.05
+done
+exit "$status"
+"#;
+
 /// The delivery recorder. It first writes what hoh writes at start (terminal.rs): the private-mode
 /// reset, then the alternate screen and bracketed paste (no mouse modes: the keyboard set runs with
 /// `[ui] mouse = false`). tmux forwards paste markers only to a pane that enabled 2004
@@ -1198,6 +1303,7 @@ fn launch_direct(
     extra: &[(&str, &str)],
 ) -> R<Launched> {
     let pidfile = world.root().join(format!("{}.pid", paths.label));
+    let retain = retain_dir();
     let mut more: Vec<(String, std::ffi::OsString)> = vec![
         ("HOH_PIDFILE".into(), pidfile.as_os_str().to_owned()),
         ("HOH_BIN".into(), std::ffi::OsString::from(world::HOH)),
@@ -1210,23 +1316,43 @@ fn launch_direct(
     for (k, v) in extra {
         more.push(((*k).to_owned(), std::ffi::OsString::from(*v)));
     }
+    let (program, args, status_file): (String, Vec<String>, Option<PathBuf>) =
+        if let Some(dir) = &retain {
+            fs::create_dir_all(dir)?;
+            let status = dir.join("app.status");
+            let script = dir.join("retain.sh");
+            fs::write(&script, format!("#!/bin/sh\n{RETAIN_BODY}"))?;
+            more.push(("HOH_DIRECT_PY".into(), std::ffi::OsString::from(DIRECT_PY)));
+            more.push((
+                "HOH_RETAIN".into(),
+                std::ffi::OsString::from(dir.as_os_str()),
+            ));
+            more.push(("HOH_STATUS".into(), status.as_os_str().to_owned()));
+            (
+                "/bin/sh".into(),
+                vec![script.display().to_string()],
+                Some(status),
+            )
+        } else {
+            (
+                "/usr/bin/python3".into(),
+                vec!["-c".into(), DIRECT_PY.into()],
+                None,
+            )
+        };
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let refs: Vec<(&str, &std::ffi::OsStr)> = more
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_os_str()))
         .collect();
-    let mut child = world.spawn_pty_with(
-        pty,
-        std::ffi::OsStr::new("/usr/bin/python3"),
-        &["-c", DIRECT_PY],
-        true,
-        &refs,
-    )?;
+    let mut child =
+        world.spawn_pty_with(pty, std::ffi::OsStr::new(&program), &arg_refs, true, &refs)?;
     match wait_app(&pidfile, "hoh") {
         Ok((app_pid, start)) => Ok(Launched {
             child,
             app_pid,
             start,
-            status_file: None,
+            status_file,
             supervision: None,
         }),
         Err(e) => {
@@ -1275,22 +1401,50 @@ fn launch_wrapped(
     }
     let script = dir.join("pane.sh");
     let foreman = dir.join("foreman.py");
-    fs::write(&foreman, FOREMAN_PY)?;
-    // From here a pane running the foreman may start: the owned dir then waits for it (`foreman_settled`).
-    sup.temp.foreman = true;
-    let mut foreman_env = foreman_exports(&sup, &[world::HOH, "attach", run], &pidfile, &status)?;
-    // With a tap the foreman starts hoh only once the tap is in place.
+    let retain = retain_dir();
+    let mut foreman_env = String::new();
+    // With a tap, hoh starts only once the tap is in place.
     let go = dir.join("go");
+    if retain.is_some() {
+        // The shell is the pane's direct child and waits on hoh itself, so its `$?` is hoh's status.
+        // No foreman: the shell stays after hoh until the test writes `release`.
+        sup.temp.foreman = false;
+    } else {
+        fs::write(&foreman, FOREMAN_PY)?;
+        // From here a pane running the foreman may start: the owned dir then waits for it (`foreman_settled`).
+        sup.temp.foreman = true;
+        foreman_env = foreman_exports(&sup, &[world::HOH, "attach", run], &pidfile, &status)?;
+    }
     if tap.is_some() {
         foreman_env.push_str(&format!(
             "export HOH_GO={}\n",
             sh_quote(&go.display().to_string())
         ));
     }
-    fs::write(
-        &script,
-        pane_script(&hoh_body(&world.project(), &foreman, &foreman_env, &env)),
-    )?;
+    let body = if let Some(retain_at) = &retain {
+        let mut retained = env.clone();
+        retained.push(("HOH_DIRECT_PY".into(), DIRECT_PY.to_owned()));
+        retained.push(("HOH_RETAIN".into(), retain_at.display().to_string()));
+        retained.push(("HOH_BIN".into(), world::HOH.to_owned()));
+        retained.push(("HOH_RUN".into(), run.to_owned()));
+        retained.push(("HOH_PIDFILE".into(), pidfile.display().to_string()));
+        retained.push(("HOH_STATUS".into(), status.display().to_string()));
+        if tap.is_some() {
+            retained.push(("HOH_GO".into(), go.display().to_string()));
+        }
+        let exports = retained
+            .iter()
+            .map(|(k, v)| format!("export {k}={}", sh_quote(v)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "{exports}\ncd {}\n{RETAIN_BODY}\n",
+            sh_quote(&world.project().display().to_string())
+        )
+    } else {
+        hoh_body(&world.project(), &foreman, &foreman_env, &env)
+    };
+    fs::write(&script, pane_script(&body))?;
     let mut child = spawn_kind(kind, pty, world, &mut sup, &script)?;
     if let Some(tap) = tap {
         let sock = sup.tmux_socket.clone().ok_or("tmux socket")?;
