@@ -259,8 +259,214 @@ fn multiline_window_splits_only_display_bytes_and_keeps_the_source() {
     editor.left();
     editor.left();
     editor.left();
-    let view = editor.view(6, 3, grapheme_cells);
+    let view = editor.view(6, 3);
     assert_eq!(view.rows, ["<U+1F4", "4D U+1", "F3FB>!"]);
     assert_eq!((view.cursor_row, view.cursor_column), (2, 5));
     assert_eq!(editor.text(), "前\n👍🏻!\n后");
+}
+
+/// A second layout for the test only. Group *source* words, then expand
+/// each word with the independent oracle. A fallback's spaces are data.
+fn expected_page(source: &str, width: usize) -> Vec<String> {
+    use crate::tui::tests::expected_units;
+    use unicode_segmentation::UnicodeSegmentation;
+    let gs: Vec<_> = source.graphemes(true).collect();
+    let gap = |g: &str| g.chars().all(char::is_whitespace);
+    let mut rows = vec![String::new()];
+    let mut x = 0;
+    for part in gs.chunk_by(|a, b| gap(a) == gap(b)) {
+        let space = gap(part[0]);
+        let units = expected_units(&part.concat(), width);
+        if !space && x > 0 && x + units.iter().map(|(_, n)| n).sum::<usize>() > width {
+            rows.push(String::new());
+            x = 0;
+        }
+        for (s, n) in units {
+            if x + n > width {
+                rows.push(String::new());
+                x = 0;
+                if space {
+                    continue;
+                }
+            }
+            rows.last_mut().expect("row").push_str(&s);
+            x += n;
+        }
+    }
+    rows
+}
+
+#[test]
+fn random_corpus_pages_and_editor_match_the_cells_drawn_at_every_width() {
+    use crate::tui::tests::expected_units;
+    use proptest::strategy::{Strategy, ValueTree};
+    use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+    use ratatui::buffer::CellDiffOption;
+    let corpus: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tests/fixtures/terminal-width/corpus.json"
+    ))
+    .expect("corpus");
+    let sequences = corpus["sequences"].as_array().expect("sequences");
+    let cluster = |i: usize| -> String {
+        sequences[i]["code_points"]
+            .as_array()
+            .expect("points")
+            .iter()
+            .map(|c| {
+                let n = u32::from_str_radix(c.as_str().expect("hex"), 16).expect("code point");
+                char::from_u32(n).expect("scalar")
+            })
+            .collect()
+    };
+    let mut rng = TestRunner::new_with_rng(
+        Config::default(),
+        TestRng::from_seed(RngAlgorithm::ChaCha, &[73; 32]),
+    );
+    let sample = proptest::collection::vec((0..sequences.len(), 0..=7usize), 8..24);
+    let dir = tempfile::tempdir().expect("history");
+    let mut app = App::new("test".to_owned(), History::load(dir.path())).with_global_root(None);
+    for width in 1..=200usize {
+        let mut source = "A中 \t✊🏻👍🏻".to_owned();
+        for (i, j) in sample.new_tree(&mut rng).expect("sample").current() {
+            source.push_str(&cluster(i));
+            source.push_str(["", "单", "  ", " \u{7}", "\u{1b}", "\t", "a", "hello "][j]);
+        }
+        source.push('!');
+        let expected = expected_page(&source, width);
+        let visible = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
+        let wrapped = wrap_text(&source, width);
+        assert_eq!(
+            wrapped.iter().map(|s| visible(s)).collect::<Vec<_>>(),
+            expected,
+            "wrap at {width}"
+        );
+        app.messages.clear();
+        app.note_row(source.clone());
+        let mut laid = Laid::empty(0, 0, 0);
+        {
+            let index = app.history_index(width, 12);
+            assert_eq!(index.len(), expected.len(), "viewport at {width}");
+            index.render(
+                &app,
+                &[],
+                width,
+                0..index.len(),
+                &mut viewport::Paint::default(),
+                &mut laid,
+            );
+        }
+        assert_eq!(
+            laid.lines
+                .iter()
+                .map(|s| visible(&s.to_string()))
+                .collect::<Vec<_>>(),
+            expected,
+            "history at {width}"
+        );
+
+        // Leave room for an extra row so an off-by-one cannot be clipped away.
+        let h = u16::try_from(expected.len() + 1).expect("page height");
+        let w = width as u16;
+        let mut term = Terminal::new(TestBackend::new(w, h)).expect("page");
+        term.draw(|f| canvas::page(f, f.area(), &[Line::from(source.as_str())]))
+            .expect("draw page");
+        let buf = term.backend().buffer();
+        let mut actual = Vec::new();
+        for y in 0..h {
+            let mut row = String::new();
+            let mut end = 0;
+            for x in 0..w {
+                let cell = &buf[(x, y)];
+                if let CellDiffOption::ForcedWidth(n) = cell.diff_option {
+                    assert_eq!(x, end, "non-contiguous row at {width}");
+                    row.push_str(cell.symbol());
+                    end += n.get();
+                }
+            }
+            assert!(end <= w);
+            actual.push(row);
+        }
+        assert_eq!(actual.pop().as_deref(), Some(""));
+        assert_eq!(actual, expected, "page at {width}");
+
+        // The application reserves two columns for the prompt. Move to
+        // the source boundary before the ruler and observe the real cursor.
+        app.editor.set(&source);
+        app.editor.left();
+        let mut column = 0;
+        for (_, n) in expected_units(&source[..source.len() - 1], width)
+            .into_iter()
+            .rev()
+        {
+            if column + n >= width {
+                break;
+            }
+            column += n;
+        }
+        assert_eq!(app.editor.view(width).1, column);
+        let mut term = Terminal::new(TestBackend::new(w + 2, 8)).expect("editor");
+        term.draw(|f| app.draw_at(f, 1_800_000_000))
+            .expect("draw editor");
+        let cursor = term.get_cursor_position().expect("cursor");
+        assert_eq!(usize::from(cursor.x), column + 2);
+        assert_eq!(
+            term.backend().buffer()[(cursor.x, cursor.y)].symbol(),
+            "!",
+            "ruler at {width}"
+        );
+        assert_eq!(app.editor.text(), source);
+    }
+}
+
+#[test]
+fn default_workspace_paragraph_draws_without_ascii_substitution() {
+    let paragraph = include_str!("../../../../../docs/03-ux.md")
+        .split_once("## 默认 Workspace\n")
+        .expect("default workspace")
+        .1
+        .trim_start()
+        .split_once("\n\n")
+        .expect("paragraph")
+        .0;
+    let p = page(240, "", &[paragraph]);
+    let shown = body(&p, 240, 1);
+    assert!(!shown[0].contains("<U+"));
+    assert_eq!(shown, [paragraph]);
+}
+
+#[test]
+fn every_ui_glyph_draws_as_itself_except_the_documented_bom() {
+    use crate::tui::tests::{expected_span, observed_span};
+    let inventory: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tests/fixtures/terminal-width/ui-glyphs.json"
+    ))
+    .expect("UI glyph inventory");
+    let mut excluded = Vec::new();
+    let mut lines = Vec::new();
+    for item in inventory["glyphs"].as_array().expect("glyphs") {
+        let g = item["glyph"].as_str().expect("glyph");
+        // Same single exception as width_oracle.rs: the input BOM in hoh-core.
+        if g == "\u{feff}" {
+            assert_eq!(item["sources"], serde_json::json!(["literal:hoh-core"]));
+            excluded.push(g);
+        } else {
+            lines.push(Line::from(g));
+        }
+    }
+    assert_eq!(excluded, ["\u{feff}"]);
+    assert!(!lines.is_empty());
+    let mut term = Terminal::new(TestBackend::new(
+        16,
+        u16::try_from(lines.len()).expect("rows"),
+    ))
+    .expect("terminal");
+    term.draw(|frame| canvas::lines(frame, frame.area(), &lines, Default::default()))
+        .expect("glyphs");
+    let buffer = term.backend().buffer();
+    for (y, line) in lines.iter().enumerate() {
+        let g = line.to_string();
+        let head = &buffer[(0, y as u16)];
+        assert_eq!(head.symbol(), g, "glyph {y}");
+        assert_eq!(Some(observed_span(head)), expected_span(&g), "{g:?}");
+    }
 }

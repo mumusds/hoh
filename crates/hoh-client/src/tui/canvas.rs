@@ -14,7 +14,11 @@ use unicode_segmentation::UnicodeSegmentation;
 
 static TABLE: OnceLock<Result<Intersection, TableError>> = OnceLock::new();
 
-pub(super) fn load() -> Result<&'static Intersection, &'static TableError> {
+pub(super) fn load() -> Result<(), ()> {
+    cached().map(|_| ()).map_err(|_| ())
+}
+
+pub(super) fn cached() -> Result<&'static Intersection, &'static TableError> {
     TABLE
         .get_or_init(|| {
             let table = Intersection::embedded()?;
@@ -29,7 +33,7 @@ pub(super) fn load() -> Result<&'static Intersection, &'static TableError> {
 // run_with checks the cached result before entering the terminal. Unit tests
 // can also exercise the pure layout functions without entering a terminal.
 fn table() -> &'static Intersection {
-    match load() {
+    match cached() {
         Ok(table) => table,
         Err(_) => unreachable!("terminal entry requires the measured table"),
     }
@@ -73,7 +77,7 @@ impl From<usize> for Offset {
     }
 }
 
-pub(super) fn pieces(
+pub(crate) fn pieces(
     g: &str,
     width: usize,
     skip: usize,
@@ -182,6 +186,14 @@ fn put(buf: &mut Buffer, x: u16, y: u16, symbol: &str, cells: usize, style: Styl
     let Some(span) = u16::try_from(cells).ok().and_then(NonZeroU16::new) else {
         return;
     };
+    // A non-clearing overlay (search or status continuation) may
+    // replace only a prefix of a previous wide glyph.
+    let end = x + span.get();
+    if buf[(x, y)].diff_option == CellDiffOption::Skip
+        || (end < buf.area.right() && buf[(end, y)].diff_option == CellDiffOption::Skip)
+    {
+        erase(buf, y, x, end);
+    }
     buf[(x, y)]
         .set_symbol(symbol)
         .set_style(style)
@@ -279,13 +291,48 @@ pub(super) fn page(frame: &mut Frame, area: Rect, lines: &[Line<'_>]) {
     }
 }
 
+/// A dialog can start or end inside a head from the underlying pane.
+/// Erase the whole intersected head or the diff would skip the border.
+fn erase(buf: &mut Buffer, y: u16, mut start: u16, mut end: u16) {
+    while start > buf.area.x && buf[(start, y)].diff_option == CellDiffOption::Skip {
+        start -= 1;
+    }
+    while end < buf.area.right() && buf[(end, y)].diff_option == CellDiffOption::Skip {
+        end += 1;
+    }
+    for x in start..end {
+        buf[(x, y)].reset();
+    }
+}
+
 pub(super) fn clear(frame: &mut Frame, area: Rect) {
     let area = area.intersection(frame.area());
-    for y in area.y..area.bottom() {
-        for x in area.x..area.right() {
-            frame.buffer_mut()[(x, y)].reset();
-        }
+    if area.is_empty() {
+        return;
     }
+    for y in area.y..area.bottom() {
+        erase(frame.buffer_mut(), y, area.x, area.right());
+    }
+}
+
+/// The test backend stores emitted heads and omits their continuations.
+#[cfg(debug_assertions)]
+pub(super) fn buffer_rows(buffer: &Buffer, area: Rect) -> Vec<String> {
+    (area.y..area.bottom())
+        .map(|y| {
+            let mut row = String::new();
+            let mut x = area.x;
+            while x < area.right() {
+                let cell = &buffer[(x, y)];
+                row.push_str(cell.symbol());
+                x += match cell.diff_option {
+                    CellDiffOption::ForcedWidth(n) => n.get(),
+                    _ => 1,
+                };
+            }
+            row
+        })
+        .collect()
 }
 
 /// Read the locked default border from an empty 3x3 sample. No widget

@@ -6,7 +6,6 @@ use super::*;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::MouseButton;
-use unicode_width::UnicodeWidthStr;
 
 const W: u16 = 100;
 const H: u16 = 24;
@@ -36,7 +35,7 @@ fn screen(app: &App) -> String {
             while x < W {
                 let symbol = buffer[(x, y)].symbol();
                 row.push_str(symbol);
-                x += u16::try_from(symbol.width().max(1)).unwrap_or(1);
+                x += crate::tui::tests::observed_span(&buffer[(x, y)]);
             }
             row
         })

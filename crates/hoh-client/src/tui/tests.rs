@@ -6,7 +6,6 @@ use super::history::History;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use unicode_width::UnicodeWidthStr;
 
 pub(super) fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -27,7 +26,7 @@ pub(super) fn screen(app: &App, width: u16, height: u16) -> Vec<String> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
     terminal.draw(|f| app.draw(f)).expect("draw");
     let buffer = terminal.backend().buffer();
-    // A wide character fills two cells; the second is a placeholder and is skipped.
+    // Each head owns the measured number of columns.
     (0..height)
         .map(|y| {
             let mut row = String::new();
@@ -35,7 +34,7 @@ pub(super) fn screen(app: &App, width: u16, height: u16) -> Vec<String> {
             while x < width {
                 let symbol = buffer[(x, y)].symbol();
                 row.push_str(symbol);
-                x += u16::try_from(symbol.width().max(1)).unwrap_or(1);
+                x += observed_span(&buffer[(x, y)]);
             }
             row
         })
@@ -545,7 +544,7 @@ fn a_long_input_keeps_its_end_and_the_cursor_on_screen() {
         assert!(row.ends_with(tail), "{row:?}");
         assert_eq!(
             usize::from(cursor.x),
-            row.width(),
+            expected_width(&row),
             "the cursor right after the text: {row:?}"
         );
         assert!(cursor.x < 40);
@@ -569,7 +568,7 @@ fn an_edit_that_joins_graphemes_keeps_the_cursor_on_a_boundary() {
     );
     for width in 0..8 {
         let (shown, column) = e.view(width);
-        assert!(column <= shown.width());
+        assert!(column <= expected_width(&shown));
     }
     e.backspace();
     assert_eq!(e.text(), "", "one grapheme, one backspace");
@@ -1115,9 +1114,8 @@ fn a_signal_ends_a_batch_between_two_events() {
 
 /// Independent display units from the committed raw snapshots (CR-028
 /// rule 3, option A). An ASCII fallback can cross a viewport boundary.
-pub(super) fn expected_units(text: &str, width: usize) -> Vec<(String, usize)> {
+pub(super) fn expected_span(g: &str) -> Option<u16> {
     use hoh_width_oracle::{IndependentVerdict, RawCommittedTable, verdict};
-    use unicode_segmentation::UnicodeSegmentation;
     static TABLES: std::sync::OnceLock<Vec<RawCommittedTable>> = std::sync::OnceLock::new();
     let tables = TABLES.get_or_init(|| {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1140,20 +1138,55 @@ pub(super) fn expected_units(text: &str, width: usize) -> Vec<(String, usize)> {
         assert!(!tables.is_empty());
         tables
     });
+    thread_local! {
+        static SPANS: std::cell::RefCell<std::collections::HashMap<String, Option<u16>>> = Default::default();
+    }
+    SPANS.with_borrow_mut(|cache| {
+        if let Some(&span) = cache.get(g) {
+            return span;
+        }
+        let item: Vec<_> = g.chars().map(u32::from).collect();
+        let span = match verdict(&item, tables) {
+            IndependentVerdict::Rule3Safe(n) => Some(n),
+            _ => None,
+        };
+        cache.insert(g.to_owned(), span);
+        span
+    })
+}
+
+/// Read what the backend received. A blank untouched cell occupies one
+/// column. This is an observation, never an expected span.
+pub(super) fn observed_span(cell: &ratatui::buffer::Cell) -> u16 {
+    match cell.diff_option {
+        ratatui::buffer::CellDiffOption::ForcedWidth(n) => n.get(),
+        _ => {
+            assert_eq!(cell.symbol(), " ", "painted head without a forced width");
+            1
+        }
+    }
+}
+
+pub(super) fn expected_width(text: &str) -> usize {
+    expected_units(text, usize::MAX)
+        .iter()
+        .map(|(_, n)| n)
+        .sum()
+}
+
+pub(crate) fn expected_units(text: &str, width: usize) -> Vec<(String, usize)> {
+    use unicode_segmentation::UnicodeSegmentation;
     let mut out = Vec::new();
     for g in text
         .graphemes(true)
         .filter(|g| !g.chars().any(char::is_control))
     {
-        let item: Vec<_> = g.chars().map(u32::from).collect();
-        match verdict(&item, tables) {
-            IndependentVerdict::Rule3Safe(n) if usize::from(n) <= width => {
-                out.push((g.to_owned(), usize::from(n)))
-            }
+        match expected_span(g) {
+            Some(n) if usize::from(n) <= width => out.push((g.to_owned(), usize::from(n))),
             _ => {
-                let points = item
-                    .iter()
-                    .map(|c| format!("U+{c:04X}"))
+                let points = g
+                    .chars()
+                    .map(|c| format!("U+{:04X}", u32::from(c)))
                     .collect::<Vec<_>>()
                     .join(" ");
                 out.extend(format!("<{points}>").chars().map(|c| (c.to_string(), 1)));
@@ -1458,7 +1491,7 @@ fn the_workspace_lists_the_runs_not_ended_first_and_the_newest_first_one_line_ea
     let cut = rows[2].trim_end();
     assert!(cut.starts_with("dddddddd  RUNNING  长长"), "{cut:?}");
     assert!(cut.ends_with('…') && !cut.contains("END"), "{cut:?}");
-    assert!(cut.width() <= 80, "{cut:?}");
+    assert!(expected_width(cut) <= 80, "{cut:?}");
 }
 
 #[test]

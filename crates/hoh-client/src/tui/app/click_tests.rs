@@ -12,7 +12,6 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::MouseButton;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
-use unicode_width::UnicodeWidthStr;
 
 /// The draw clock of every frame here, so two draws of one state are the same frame.
 const EPOCH: u64 = 1_800_000_000;
@@ -53,7 +52,7 @@ fn draw(app: &App, width: u16, height: u16) -> Vec<String> {
             while x < width {
                 let symbol = buffer[(x, y)].symbol();
                 row.push_str(symbol);
-                x += u16::try_from(symbol.width().max(1)).unwrap_or(1);
+                x += crate::tui::tests::observed_span(&buffer[(x, y)]);
             }
             row
         })

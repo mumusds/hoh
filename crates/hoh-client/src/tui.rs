@@ -10,7 +10,7 @@
 mod actions;
 mod app;
 mod block_queue;
-mod canvas;
+pub(crate) mod canvas;
 #[cfg(test)]
 mod connection_tests;
 mod decisions;
@@ -32,7 +32,7 @@ mod style_tests;
 mod t10tx_tests;
 mod terminal;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod worker;
 
 use crate::client::{Failure, HostInfo};
@@ -910,10 +910,7 @@ fn terminal_mouse(app: &mut App) -> Result<bool, u8> {
         })
 }
 
-fn require_width<T>(
-    loaded: Result<T, &crate::width::TableError>,
-    report: impl FnOnce(&str),
-) -> Result<(), u8> {
+fn require_width<T, E>(loaded: Result<T, E>, report: impl FnOnce(&str)) -> Result<(), u8> {
     loaded.map(|_| ()).map_err(|_| {
         report("终端字符列数表加载失败");
         code(ClientEvent::Config)
@@ -930,8 +927,8 @@ fn width_load_failure_reports_once_and_prevents_entry() {
     assert_eq!(result, Err(78));
     assert_eq!(lines, ["终端字符列数表加载失败"]);
     assert!(std::ptr::eq(
-        canvas::load().expect("first"),
-        canvas::load().expect("cached")
+        canvas::cached().expect("first"),
+        canvas::cached().expect("cached")
     ));
 }
 
@@ -2906,23 +2903,6 @@ fn write_debug_draft_at(app: &App, path: &Path) {
     crate::debug_hold::publish(path, body.to_string().as_bytes());
 }
 
-#[cfg(debug_assertions)]
-fn buffer_rows(buffer: &ratatui::buffer::Buffer, area: ratatui::layout::Rect) -> Vec<String> {
-    (0..area.height)
-        .map(|y| {
-            let mut row = String::new();
-            let mut x = 0;
-            while x < area.width {
-                let symbol = buffer[(x, y)].symbol();
-                row.push_str(symbol);
-                let cells = editor::cells(symbol).max(1);
-                x = x.saturating_add(u16::try_from(cells).unwrap_or(1));
-            }
-            row
-        })
-        .collect()
-}
-
 /// Debug builds only: `HOH_DEBUG_TUI_FRAME=<path>` gets, after each draw, the same App state drawn
 /// on a ratatui `TestBackend` of the terminal's size, one string per row (`{"rows": [...]}`, a wide
 /// glyph once), written to a temporary file and renamed so a reader never sees half a frame. The
@@ -2944,7 +2924,7 @@ fn write_debug_frame(
         {
             return;
         }
-        let rows = buffer_rows(test.backend().buffer(), area);
+        let rows = canvas::buffer_rows(test.backend().buffer(), area);
         let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, json!({ "rows": rows }).to_string()).is_ok() {
             let _ = std::fs::rename(&tmp, path);
@@ -3422,7 +3402,7 @@ mod draw_clock_consistency {
 
     fn rendered_screen(terminal: &Terminal<TestBackend>) -> String {
         let buf = terminal.backend().buffer();
-        let rows = super::buffer_rows(buf, *buf.area());
+        let rows = super::canvas::buffer_rows(buf, *buf.area());
         normalize_rows(&rows)
     }
 

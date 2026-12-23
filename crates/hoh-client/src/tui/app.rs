@@ -28,7 +28,6 @@ use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -1132,7 +1131,7 @@ fn cells(g: &str) -> usize {
 }
 
 /// Display width of `text`, in cells.
-fn text_width(text: &str) -> usize {
+pub(super) fn text_width(text: &str) -> usize {
     text.graphemes(true).map(cells).sum()
 }
 
@@ -7235,7 +7234,7 @@ impl App {
             head.push(Span::raw(self.host_state()));
         }
         head.push(Span::raw(" "));
-        frame.render_widget(Paragraph::new(Line::from(head)).style(bar), planned.top);
+        canvas::lines(frame, planned.top, &[Line::from(head)], bar);
         if planned.band.height > 0 {
             // One row per line, clipped at the band's width like the top bar: no second layout.
             let rows: Vec<Line> = planned
@@ -7243,12 +7242,12 @@ impl App {
                 .iter()
                 .map(|row| Line::from(row.clone()))
                 .collect();
-            frame.render_widget(Paragraph::new(rows), planned.band);
+            canvas::lines(frame, planned.band, &rows, Default::default());
         }
         // Lines are already wrapped or cut to the pane width. A second wrap would clip the tail.
-        frame.render_widget(Paragraph::new(planned.lines), planned.main);
+        canvas::lines(frame, planned.main, &planned.lines, Default::default());
         for (area, lines) in &planned.extras {
-            frame.render_widget(Paragraph::new(lines.clone()), *area);
+            canvas::lines(frame, *area, lines, Default::default());
         }
         let prompt = "> ";
         let room = usize::from(planned.editor.width).saturating_sub(text_width(prompt));
@@ -7344,9 +7343,9 @@ impl App {
                 .iter()
                 .map(|row| Line::from(row.clone()))
                 .collect();
-            frame.render_widget(Paragraph::new(fact_rows).style(bar), planned.status_bar);
+            canvas::lines(frame, planned.status_bar, &fact_rows, bar);
         }
-        frame.render_widget(Paragraph::new(line).style(bar), planned.status);
+        canvas::lines(frame, planned.status, &[line], bar);
         self.cover(frame, planned.cover);
         if !self.covers() {
             let x = planned
@@ -7365,13 +7364,13 @@ impl App {
     fn paint_compact(&self, frame: &mut Frame) {
         let planned = self.frame_body.borrow().clone();
         if planned.main.width > 0 && planned.main.height > 0 {
-            frame.render_widget(Paragraph::new(planned.lines), planned.main);
+            canvas::lines(frame, planned.main, &planned.lines, Default::default());
         }
         if planned.top.height > 0 {
-            frame.render_widget(Paragraph::new("窗口过小"), planned.top);
+            canvas::line(frame, planned.top, "窗口过小");
         }
         if planned.status.height > 0 {
-            frame.render_widget(Paragraph::new("输入 / Ctrl+C退出"), planned.status);
+            canvas::line(frame, planned.status, "输入 / Ctrl+C退出");
         }
         let prompt = "> ";
         let room = usize::from(planned.editor.width).saturating_sub(text_width(prompt));
@@ -7418,7 +7417,7 @@ impl App {
             width: 1.min(area.width),
             height: 1.min(area.height),
         };
-        frame.render_widget(Paragraph::new(ch.to_string()), cell);
+        canvas::line(frame, cell, ch.to_string());
         frame.set_cursor_position((cell.x, cell.y));
     }
 
@@ -7469,7 +7468,7 @@ impl App {
             },
             self.key_hint(Action::HistorySearch, crate::keymap::Scope::Editor)
         );
-        frame.render_widget(Paragraph::new(line), rect);
+        canvas::line(frame, rect, line);
     }
 
     /// Popups over `body`, bottom to top. [`Self::dispatch_top`] reads keys from the same stack. The top-most layer
@@ -7638,8 +7637,8 @@ impl App {
                     let text = self.diagnosis();
                     let start = self.diag_scroll.min(text.chars().count().saturating_sub(1));
                     let visible: String = text.chars().skip(start).collect();
-                    frame.render_widget(Clear, body);
-                    frame.render_widget(Paragraph::new(visible), body);
+                    canvas::clear(frame, body);
+                    canvas::line(frame, body, visible);
                     frame
                         .set_cursor_position((body.x, body.y.min(body.bottom().saturating_sub(1))));
                     true
@@ -7672,8 +7671,8 @@ impl App {
             .collect();
         // The status row belongs to this page. Clear it even when the fact fits, so a
         // hint from the layer below does not stay on the same row (T06S4201-R-102).
-        frame.render_widget(Clear, status);
-        frame.render_widget(Paragraph::new(lines), status);
+        canvas::clear(frame, status);
+        canvas::lines(frame, status, &lines, Default::default());
     }
 
     /// The Workspace's team summary (CTO Q14), one row per role as getRun's `projection.team`
@@ -7859,7 +7858,7 @@ impl App {
     /// A bordered page of `lines` over `body`, from line `scroll`. A line wider than the block
     /// wraps onto the rows below it (S5b): a drawer row's ids, state and evidence reference are
     /// all on the screen at 120 columns, never cut at the border. Rows past the block's height are
-    /// clipped by the Paragraph; ↑↓ moves by line, so every line can be brought to the top.
+    /// clipped by the canvas; ↑↓ moves by line, so every line can be brought to the top.
     fn draw_page(frame: &mut Frame, body: Rect, title: &str, lines: &[String], scroll: usize) {
         let lines = lines.iter().map(|line| Line::from(line.clone())).collect();
         Self::draw_lines_page(frame, body, title, lines, scroll);
@@ -7886,8 +7885,8 @@ impl App {
         let visible = &rows[first..];
         let (page, overflow) = visible.split_at(visible.len().min(usize::from(area.height)));
         let lines: Vec<Line> = page.iter().map(String::as_str).map(Line::from).collect();
-        frame.render_widget(Clear, area);
-        frame.render_widget(Paragraph::new(lines), area);
+        canvas::clear(frame, area);
+        canvas::lines(frame, area, &lines, Default::default());
         self.draw_status_overflow(frame, area, overflow);
         frame.set_cursor_position((area.x, area.y.min(area.bottom().saturating_sub(1))));
     }
@@ -8012,8 +8011,7 @@ impl App {
         selected: usize,
         look: Look,
     ) {
-        let block = Block::new().borders(Borders::ALL).title(title);
-        let inner = block.inner(body);
+        let inner = canvas::panel(frame, body, title);
         let mut rows: Vec<(usize, String)> = Vec::new();
         let mut cursor_row = 0usize;
         for (i, member) in members.iter().enumerate() {
@@ -8039,8 +8037,7 @@ impl App {
             .take(usize::from(inner.height))
             .map(|(i, text)| selected_line(text.clone(), *i == selected, look))
             .collect();
-        frame.render_widget(Clear, body);
-        frame.render_widget(Paragraph::new(lines).block(block), body);
+        canvas::lines(frame, inner, &lines, Default::default());
         frame.set_cursor_position((
             inner.x,
             inner
@@ -8058,8 +8055,7 @@ impl App {
         selected: usize,
         look: Look,
     ) {
-        let block = Block::new().borders(Borders::ALL).title(title);
-        let inner = block.inner(body);
+        let inner = canvas::panel(frame, body, title);
         let first = selected.saturating_sub(usize::from(inner.height).saturating_sub(1));
         let lines: Vec<Line> = options
             .iter()
@@ -8078,8 +8074,7 @@ impl App {
                 )
             })
             .collect();
-        frame.render_widget(Clear, body);
-        frame.render_widget(Paragraph::new(lines).block(block), body);
+        canvas::lines(frame, inner, &lines, Default::default());
         frame.set_cursor_position((
             inner.x,
             inner
@@ -8096,11 +8091,10 @@ impl App {
             " 选择 Run {dot} Enter 附着 {dot} Esc {} ",
             if picker.leaves { "脱离" } else { "返回" }
         );
-        let block = Block::new().borders(Borders::ALL).title(title);
-        let inner = block.inner(body);
+        let inner = canvas::panel(frame, body, &title);
         let (height, width) = (
             usize::from(inner.height).max(1),
-            usize::from(inner.width).saturating_sub(2),
+            usize::from(inner.width).saturating_sub(text_width("> ")),
         );
         let first = picker.selected.saturating_sub(height - 1);
         let items: Vec<Line> = picker
@@ -8115,8 +8109,7 @@ impl App {
                 selected_line(spans, i == picker.selected, look)
             })
             .collect();
-        frame.render_widget(Clear, body);
-        frame.render_widget(Paragraph::new(items).block(block), body);
+        canvas::lines(frame, inner, &items, Default::default());
         let row = u16::try_from(picker.selected - first).unwrap_or(0);
         frame.set_cursor_position((
             inner.x,
@@ -8155,14 +8148,12 @@ impl App {
                 .saturating_add(row)
                 .min(area.bottom().saturating_sub(1)),
         ));
-        frame.render_widget(Clear, area);
-        frame.render_widget(
-            Paragraph::new(items).block(Block::new().borders(Borders::ALL).title(format!(
-                " Enter 选择 {} Esc 返回 ",
-                self.look.icon(Icon::Dot)
-            ))),
+        let inner = canvas::panel(
+            frame,
             area,
+            &format!(" Enter 选择 {} Esc 返回 ", self.look.icon(Icon::Dot)),
         );
+        canvas::lines(frame, inner, &items, Default::default());
     }
 }
 

@@ -1,11 +1,8 @@
 //! Local prompt settings (ADR-034). The host reads overrides again for the next Attempt.
+use super::canvas;
 use super::icons::{Icon, IconSet};
 use hoh_core::{config, prompt, prompt_files};
-use ratatui::{
-    Frame,
-    layout::Rect,
-    widgets::{Block, Borders, Clear, Paragraph},
-};
+use ratatui::{Frame, layout::Rect, text::Line};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -162,12 +159,7 @@ impl Settings {
     }
 
     pub fn draw(&self, frame: &mut Frame, area: Rect, icons: IconSet) {
-        frame.render_widget(Clear, area);
-        let block = Block::new()
-            .borders(Borders::ALL)
-            .title(format!("设置：{}", self.role));
-        let inside = block.inner(area);
-        frame.render_widget(block, area);
+        let inside = canvas::panel(frame, area, &format!("设置：{}", self.role));
         let [notice, body] = ratatui::layout::Layout::vertical([
             ratatui::layout::Constraint::Length(2),
             ratatui::layout::Constraint::Min(0),
@@ -177,10 +169,17 @@ impl Settings {
             .notice
             .clone()
             .unwrap_or_else(|| self.browse_notice(icons));
-        frame.render_widget(Paragraph::new(text), notice);
-        frame.render_widget(
-            Paragraph::new(self.diff.as_str()).scroll((self.scroll, 0)),
-            body,
-        );
+        for (area, text, scroll) in [
+            (notice, text.as_str(), 0),
+            (body, self.diff.as_str(), self.scroll),
+        ] {
+            let lines: Vec<_> = text
+                .lines()
+                .skip(usize::from(scroll))
+                .take(usize::from(area.height))
+                .map(Line::from)
+                .collect();
+            canvas::lines(frame, area, &lines, Default::default());
+        }
     }
 }

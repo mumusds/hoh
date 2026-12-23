@@ -1726,10 +1726,15 @@ fn scan_rows(
         let skip = if at == start.at { start.inside } else { 0 };
         let complete = if g.chars().any(|c| c.is_ascii_control()) {
             let escaped = crate::tui::fold::visible(g);
-            if escaped.len() <= width {
-                push(&escaped, escaped.len(), 0)
+            let columns = super::text_width(&escaped);
+            if columns <= width {
+                push(&escaped, columns, 0)
             } else {
-                (skip..escaped.len()).all(|i| push(&escaped[i..i + 1], 1, i))
+                // fold::visible escapes C0 and DEL into printable ASCII.
+                (skip..escaped.len()).all(|i| {
+                    let part = &escaped[i..i + 1];
+                    push(part, super::cells(part), i)
+                })
             }
         } else {
             canvas::pieces(g, width, skip, &mut push)
@@ -1761,11 +1766,6 @@ fn page_rows(body: &str, start: Offset, width: usize, rows: usize) -> (Vec<Strin
         true
     });
     (out, next)
-}
-
-fn window(body: &str, from: usize, width: usize, rows: usize) -> (Vec<String>, usize) {
-    let (lines, next) = page_rows(&body[from..], Offset::default(), width, rows);
-    (lines, next.at)
 }
 
 #[cfg(test)]
@@ -5018,7 +5018,7 @@ impl Blocks {
         let fact = self.facts.get(&id)?;
         // Every row is cut to the pane's width here, so the layout lays each as one row and the body window gets
         // exactly the rows the others leave (its rows are already cut to fit).
-        let cut = |line: &str| window(line, 0, room.width, usize::MAX).0;
+        let cut = |line: &str| page_rows(line, Offset::default(), room.width, usize::MAX).0;
         let mut rows = cut(&format!(
             "全屏 {} {} {dot} Esc 返回",
             fact.kind.as_str(),
@@ -5811,8 +5811,21 @@ mod fix5_probe_row_tests {
 #[test]
 fn measured_block_window_pages_by_visible_rows() {
     // Four-path measurements 55/81: tmux rejects concatenated thumbs.
-    let (rows, taken) = window("👍🏻!", 0, 6, 3);
+    let (rows, taken) = page_rows("👍🏻!", Offset::default(), 6, 3);
     assert_eq!(rows, ["<U+1F4", "4D U+1", "F3FB>!"]);
-    assert_eq!(taken, 2);
+    assert_eq!(taken, Offset::from(2));
+    let mut offset = Offset::default();
+    for (line, next) in rows.iter().zip([
+        Offset { at: 0, inside: 6 },
+        Offset { at: 0, inside: 12 },
+        Offset::from(2),
+    ]) {
+        let (page, end) = page_rows("👍🏻!", offset, 6, 1);
+        assert_eq!(page, [line.as_str()]);
+        assert_eq!(end, next);
+        let (starts, _) = row_window("👍🏻!", 6, offset, 1);
+        assert_eq!(starts.back(), Some(&offset));
+        offset = next;
+    }
     assert_eq!(cut("e\u{301}e\u{301}!", 2), "e\u{301}…");
 }

@@ -17,7 +17,7 @@ use super::style::{Look, Status};
 use super::tests::{ctrl, key, typed};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::buffer::{Buffer, CellWidth};
+use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Color, Modifier};
 use serde_json::{Value, json};
@@ -142,7 +142,7 @@ fn cells_of(buffer: &Buffer, width: u16, y: u16) -> Vec<(u16, String)> {
     let mut x = 0;
     while x < width {
         let symbol = buffer[(x, y)].symbol().to_owned();
-        let span = symbol.as_str().cell_width().max(1);
+        let span = super::tests::observed_span(&buffer[(x, y)]);
         out.push((x, symbol));
         x += span;
     }
@@ -978,7 +978,8 @@ fn test_016_04_d_no_row_exceeds_the_display_width_by_the_committed_table() {
         for y in 0..HEIGHT {
             let mut used = 0usize;
             for (x, g) in frame.cells(y) {
-                let placed = usize::from(g.as_str().cell_width().max(1));
+                let placed = usize::from(super::tests::observed_span(&frame.buffer[(x, y)]));
+                assert_eq!(table.cells(&g), super::tests::expected_span(&g), "{g:?}");
                 match table.cells(&g) {
                     Some(measured) if usize::from(measured) == placed => used += placed,
                     other => {

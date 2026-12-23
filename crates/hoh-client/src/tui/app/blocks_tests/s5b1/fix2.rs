@@ -310,9 +310,9 @@ fn s5b12_fix2_r101_the_test_row_keeps_its_width_budget() {
             .map(|(_, rest)| rest)
             .expect("the outcome");
         assert!(
-            summary.width() <= 96,
+            crate::tui::tests::expected_width(summary) <= 96,
             "history={history}: {} cells: {folded}",
-            summary.width()
+            crate::tui::tests::expected_width(summary)
         );
         assert!(
             folded.contains("FAIL 1") && folded.contains("PASS 2"),

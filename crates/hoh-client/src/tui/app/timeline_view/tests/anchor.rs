@@ -961,7 +961,7 @@ fn t08anc_r203_the_marker_row_of_a_full_row_is_cut_not_widened() {
         let rows = drawn(&app, 40, 8, "40x8");
         let (at, _) = block_rows(&app, &rows).remove(0);
         let line = app.frame_body.borrow().lines[at - 1].to_string();
-        assert_eq!(UnicodeWidthStr::width(line.as_str()), 40, "{line:?}");
+        assert_eq!(crate::tui::tests::expected_width(&line), 40, "{line:?}");
         assert!(line.starts_with(mark) && line.ends_with(end), "{line:?}");
         let text = line.trim_start_matches(mark).trim_end_matches("...");
         assert!("abcde".repeat(9).contains(text), "{line:?}");

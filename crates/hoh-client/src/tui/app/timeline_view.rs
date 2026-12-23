@@ -454,7 +454,10 @@ impl App {
             let icons = self.look.icons;
             let text = line.to_string();
             let row = format!(" {} {}", Icon::Ellipsis.glyph(icons), text.trim_start());
-            *line = Line::from(format!(">{}", cut(&row, width.saturating_sub(1), icons)));
+            *line = Line::from(format!(
+                ">{}",
+                cut(&row, width.saturating_sub(text_width(">")), icons)
+            ));
         }
     }
 
@@ -1085,7 +1088,6 @@ mod tests {
     use crate::timeline::TimelineFold;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use unicode_width::UnicodeWidthStr;
 
     const EPOCH: u64 = 1_800_000_000;
     const BLOCKS: usize = 40;
@@ -1107,7 +1109,7 @@ mod tests {
                 while x < width {
                     let symbol = buffer[(x, y)].symbol();
                     row.push_str(symbol);
-                    x += u16::try_from(symbol.width().max(1)).unwrap_or(1);
+                    x += crate::tui::tests::observed_span(&buffer[(x, y)]);
                 }
                 row
             })
