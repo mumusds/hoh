@@ -335,11 +335,6 @@ class T10S2CCloneChain(unittest.TestCase):
         self.assertEqual({r['attempt_id'] for r in chain.facts['attempts']}, {READER_ATTEMPT, APPENDER_ATTEMPT})
         self.assertEqual((block['block_id'], block['parts'], block['bytes']), (BLOCK, 400, 104_857_600))
         self.assertEqual(chain.served(PART - 2, 4), b'AABB')
-        # The reader's thread takes none of the signals the round holds back.
-        status = Path(f'/proc/self/task/{chain.thread.native_id}/status').read_text()
-        held = int(re.search(r'^SigBlk:\s*([0-9a-f]+)$', status, re.M)[1], 16)
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            self.assertTrue(held >> (sig - 1) & 1, sig)
         # Its clients: the attach that starts the host, then Run L; numbered after every other path's.
         clients = [c[1:] for c in priv.calls if c[0] == 'client']
         self.assertEqual([c[:3] for c in clients], [(301, 'attach', FIXTURE_RUN), (302, '-p', 'm4 load tui-block')])
@@ -542,43 +537,174 @@ JUDGED = ('input', 'rss', 'markers', 'anchors', 'cache')
 DEFERRED = ('event', 'windows', 'start_identity')
 
 
-def signalled(root, at):
-    """The body of the child that test_s2c_a_signal_waits_for_the_clean_up_and_the_record signals: one measure phase whose
-    handler raises; it says where it is and goes on when told."""
-    import collect, release
+STEPS = ('ledger', 'session', 'files', 'slice', 'diagnostics', 'proofs')          # of the end, in order
+SIGNALS = {s.name: s for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+ENDS = {                                       # how the session can end: the failures of the round after a clean end
+    'well': [], 'a step': ['TUI_STEP_FAILED: block: not observed in time'], 'its bound': ['ROUND_LATE'],
+    'an error': ['TUI_ROUND_ERROR: RuntimeError'], 'a setup error': ['CLIENT_STOP: setup'],
+    **dict.fromkeys(SIGNALS, ['INTERRUPTED']), 'SIGTERM, SIGHUP in a finally': ['INTERRUPTED'],
+    'SIGINT, SIGINT in a finally': ['INTERRUPTED'], 'SIGTERM, its bound in a finally': ['INTERRUPTED'],
+    'SIGHUP, an error in a finally': ['INTERRUPTED'], 'SIGTERM that nobody let out': ['INTERRUPTED'],
+    'SIGTERM in a handover': ['INTERRUPTED'], 'its bound in a handover': ['ROUND_LATE']}
+
+
+def life(table):
+    """The body of a child of the table tests: every cell is one whole measure.run, its signals sent by the child to itself,
+    the phase's own handler (release.entry's) there before; one line of JSON a cell."""
+    import collect, deadline, release, tui_judge, tui_setup
     test = T10S2CRound()
     test.setUp()
-    test.root = Path(root)
+    given = []
 
     def interrupted(sig, _frame):
+        given.append(signal.Signals(sig).name)
         raise release.Interrupted(sig)
-    for sig in (signal.SIGTERM, signal.SIGHUP):
+    for sig in SIGNALS.values():
         signal.signal(sig, interrupted)
 
-    def here(place, told=True):
-        print(place, flush=True)
-        if told:
-            sys.stdin.readline()
+    # One more thread, as an earlier path's reader may be: whichever the kernel picks for a signal, nothing changes.
+    threading.Thread(target=threading.Event().wait, daemon=True).start()
 
-    def session(_this, ledger):
-        ledger.register('host', 'h', stop=lambda: at == 'publish' or here('stop') or dict(ok=True), ended=lambda: True)
-        if at == 'session':
-            here('session')
-    original = collect.subrecord
+    def send(name):
+        os.kill(os.getpid(), SIGNALS[name])
 
-    def subrecord(evidence, name, record, raw):
-        if at == 'publish' and name == 'tui-block':
-            here('publish')
-        return original(evidence, name, record, raw)
-    ev, raised = test.evidence(), None
-    with mock.patch.object(collect, 'subrecord', subrecord):
-        try:
-            test.measured(ev, session)
-        except release.Interrupted as exc:
-            raised = int(exc.sig)
-    said = json.loads((ev / 'm4/tui-block/session.json').read_text())
-    print(json.dumps(dict(raised=raised, failures=test.record(ev)['failures'], ended=[r['ended'] for r in said['resources']],
-                          later=[int(s) for s in signal.sigpending()])), flush=True)
+    class Broken(list):
+        def append(self, _text):
+            raise BrokenPipeError(32, 'the log')
+
+    def ended(how, done):
+        if how == 'a step':
+            raise setup.StepFailed('block', 'x')
+        if how == 'its bound':
+            raise deadline.Late
+        if how == 'an error':
+            raise RuntimeError('x')
+        if how == 'a setup error':
+            raise private.SetupError('CLIENT_STOP', {})
+        if how == 'its bound in a handover':
+            with deadline.held():
+                time.sleep(0.5)
+                done.append('handed over')
+            time.sleep(5)
+        first, _, then = how.partition(', ')
+        first, _, where = first.partition(' ')
+        if first in SIGNALS:
+            try:
+                if where == 'in a handover':
+                    with deadline.held():
+                        send(first)
+                        done.append('handed over')
+                else:
+                    send(first)
+                done.append('went on')
+            except release.Interrupted:
+                if where != 'that nobody let out':
+                    raise
+            finally:
+                if then.startswith('its bound'):
+                    time.sleep(0.6)
+                elif then.startswith('an error'):
+                    raise OSError(5, 'x')
+                elif then:
+                    send(then.partition(' ')[0])
+                    done.append('unwound')
+
+    def cell(at, act, end='well', session=True, **kw):
+        kept, acted, stops, records, done = [], [], [], [], []
+        test.said = Broken() if act == 'log' else []
+        test.populated(kw.pop('refused', False))
+        given.clear()
+
+        def go():
+            acted.append(act)
+            if act == 'an exception':
+                raise RuntimeError('x')
+            if act == 'Late':
+                raise deadline.Late
+            if act == 'log':
+                kept[0].say('a line')
+            elif act in SIGNALS:
+                send(act)
+                send('SIGHUP' if act == 'SIGTERM' else 'SIGTERM')
+
+        def acting(original, when=lambda *_a: True, after=False):
+            def wrapped(*args, **options):
+                now = not acted and when(*args)
+                got = original(*args, **options) if after or not now else None
+                if now:
+                    go()
+                return got if after or not now else original(*args, **options)
+            return wrapped
+
+        class Kept(test.round.Round):
+            def __init__(self, *args):
+                super().__init__(*args)
+                kept.append(self)
+
+        def stop(kind):
+            stops.append([kind, len(test.said), round(test.chain.end.remaining(), 1)])
+            if at == 'ledger' and act in (*SIGNALS, 'log') and not acted:
+                go()
+                mask = subprocess.check_output(['grep', 'SigBlk', '/proc/self/status'], text=True, timeout=30)
+                done.append(int(mask.split()[1], 16) & sum(1 << s - 1 for s in SIGNALS.values()))
+            return dict(ok=True)
+
+        def seen(this, ledger):
+            this.clauses.update({c: dict(status='PASS') for c in JUDGED if c != 'rss' or end == 'well'})
+            for kind in ('host', 'run'):
+                ledger.register(kind, kind, stop=lambda kind=kind: stop(kind), ended=lambda: True)
+            ended(end, done)
+        mine = lambda ledger, *_a: ledger.label == 'measure-tui-block'  # noqa: E731
+        points = dict(ledger=(owned.Owned, 'close', mine, True), session=(Kept, 'ended_by'), files=(test.round, '_take'),
+                      slice=(tui_setup, 'slice_state', lambda *_a: kept[0].started), diagnostics=(tui_setup, 'socket_names'),
+                      proofs=(Kept, 'prove'), publish=(tui_judge, 'record_problems'))
+        ev, raised, code = test.evidence(), None, None
+        original = collect.subrecord
+
+        def subrecord(evidence, name, *args):
+            got = original(evidence, name, *args)
+            records.extend([name] * (name == 'tui-block'))
+            return got
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(test.round, 'Round', Kept))
+            stack.enter_context(mock.patch.object(collect, 'subrecord', subrecord))
+            if at in points and not (at == 'ledger' and act in (*SIGNALS, 'log')):
+                owner, name, *more = points[at]
+                stack.enter_context(mock.patch.object(owner, name, acting(getattr(owner, name, None), *more), create=True))
+            if 'its bound in a' in end:
+                stack.enter_context(test.budget(0.3, 5))
+            try:
+                code, _ = test.measured(ev, seen if session else None, **kw)
+            except BaseException as exc:  # noqa: BLE001 -- the cell's answer
+                raised = signal.Signals(exc.sig).name if isinstance(exc, release.Interrupted) else type(exc).__name__
+        files = sorted(p.name for p in (ev / 'm4/tui-block').iterdir()) if (ev / 'm4/tui-block').exists() else []
+        record = json.loads((ev / 'm4/tui-block/record.json').read_text())['record'] if 'record.json' in files else {}
+        said = json.loads((ev / 'm4/tui-block/session.json').read_text()) if 'session.json' in files else {}
+        print(json.dumps(dict(
+            at=at, act=act, end=end, acted=acted, stops=stops, records=len(records), failures=record.get('failures'),
+            clauses={c: [v['status'], v.get('reason')] for c, v in record.get('clauses', {}).items() if c in JUDGED},
+            ran=[s for s, sign in dict(slice=(said.get('slice') or {}).get('after') == 'empty', diagnostics='socket_left' in said,
+                                       proofs='resources' in said).items() if sign],
+            raised=raised, code=code, given=list(given), done=done, log=said.get('log'), files=files,
+            private=(ev / 'm4/private.json').exists(),
+            restored=all(signal.getsignal(s) is interrupted for s in SIGNALS.values()) and signal.getsignal(
+                signal.SIGALRM) == signal.SIG_DFL and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0))), flush=True)
+        for sig in SIGNALS.values():
+            signal.signal(sig, interrupted)
+    if table == 'steps':
+        for step in STEPS:
+            for act in ('an exception', 'Late', *SIGNALS, 'log'):
+                cell(step, act)
+        for act in (*SIGNALS, 'log'):
+            cell('publish', act)
+    elif table == 'ends':
+        for end in ENDS:
+            for act in (None, 'log'):
+                cell('session', act, end)
+    else:
+        for act in (*SIGNALS, 'log'):
+            cell('publish', act, end='refused', refused=True)
+            cell('publish', act, end='not reached', broken=True)
     test.doCleanups()
 
 
@@ -928,13 +1054,13 @@ class T10S2CRound(unittest.TestCase):
         def clean_up(this, ledger):
             this.clauses['input'] = dict(status='PASS')
             host(ledger, lambda: time.sleep(20))
-        for session, reason, others in ((work, 'ROUND_LATE', ('NOT_RUN', 'ROUND_LATE')),
-                                        (clean_up, 'CLEANUP_LATE', ('NOT_RUN', 'CLEANUP_LATE'))):
+        for session, reason, unproven, others in ((work, 'ROUND_LATE', (), ('NOT_RUN', 'ROUND_LATE')), (
+                clean_up, 'CLEANUP_LATE', ('END_NOT_PROVEN',), ('NOT_RUN', 'CLEANUP_LATE'))):
             with self.subTest(reason), self.budget(0.5, 0.5):
                 began = time.monotonic()
                 code, record = self.measured(self.evidence(), session)
                 self.assertLess(time.monotonic() - began, 8)
-                self.assertEqual((code, record['failures']), (1, [reason]))
+                self.assertEqual((code, record['failures']), (1, [reason, *unproven]))
                 self.assertEqual(record['clauses']['input'], dict(status='FAIL', reason=reason))
                 self.assertEqual((record['clauses']['rss']['status'], record['clauses']['rss']['reason']), others)
                 self.assertEqual(turns.pop(), 'host', 'a later stop had no turn')
@@ -951,33 +1077,51 @@ class T10S2CRound(unittest.TestCase):
                 time.sleep(8)
                 self.fail('the second step had no end')
 
-    def test_s2c_a_signal_on_the_way_out_of_the_work_leaves_the_clean_up_blocked(self):
-        # It hits before the work's own unblocking is taken back: the clean-up blocks the signals itself.
-        original, hits, blocked = signal.pthread_sigmask, [], []
+    def test_s2c_the_old_alarm_is_back_after_a_block_and_after_a_late_one(self):
+        # S2C2-R-210, M3.
+        import deadline
+        before = signal.signal(signal.SIGALRM, lambda *_a: None)
+        self.addCleanup(signal.signal, signal.SIGALRM, before)
+        mine = signal.getsignal(signal.SIGALRM)
+        for left, late in ((60, False), (0.05, True)):
+            with self.subTest(late=late):
+                try:
+                    with deadline.ends(deadline.Deadline.after(left)):
+                        self.assertIsNot(signal.getsignal(signal.SIGALRM), mine)
+                        time.sleep(1 if late else 0)
+                    self.assertFalse(late)
+                except deadline.Late:
+                    self.assertTrue(late)
+                self.assertIs(signal.getsignal(signal.SIGALRM), mine)
+                self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
 
-        def pthread_sigmask(how, mask):
-            if how == signal.SIG_SETMASK and not hits:
-                hits.append(how)
-                raise KeyboardInterrupt
-            return original(how, mask)
+    def test_s2c_nothing_starts_once_the_works_bound_is_over(self):
+        # The last look at the slice took what was left (S2C2-R-209).
+        import tui_setup
+        original = tui_setup.slice_state
 
-        def session(_this, ledger):
-            ledger.register('host', 'h', stop=lambda: blocked.append(original(signal.SIG_BLOCK, ())) or dict(ok=True),
-                            ended=lambda: True)
-        with mock.patch.object(signal, 'pthread_sigmask', pthread_sigmask), self.assertRaises(KeyboardInterrupt):
-            self.measured(self.evidence(), session)
-        self.assertTrue(blocked and {signal.SIGTERM, signal.SIGINT, signal.SIGHUP} <= set(blocked[0]), blocked)
+        def slow(*args):
+            time.sleep(0.4)
+            return original(*args)
+        with self.budget(0.2, 5), mock.patch.object(tui_setup, 'slice_state', slow):
+            code, record = self.measured(self.evidence())
+        self.assertNotIn('tui-block', self.order, 'the round started')
+        self.assertEqual((code, record['failures'][0], self.reasons(record)), (1, 'ROUND_LATE', ('NOT_RUN', 'ROUND_LATE')))
 
     def test_s2c_what_ends_after_its_bound_is_late_though_no_timer_said_so(self):
-        import deadline
+        import deadline, tui_setup
+        names = tui_setup.socket_names
 
         def judged(this, ledger, stop=0.0, session=0.0):
             this.clauses.update({c: dict(status='PASS') for c in JUDGED})
             ledger.register('host', 'h', stop=lambda: time.sleep(stop) or dict(ok=True), ended=lambda: True)
             time.sleep(session)
-        for late, reason in ((dict(session=0.4), 'ROUND_LATE'), (dict(stop=0.8), 'CLEANUP_LATE'), ({}, None)):
-            with self.subTest(late), self.budget(0.3, 0.3), \
-                    mock.patch.object(deadline, 'ends', lambda _bound: contextlib.nullcontext(), create=True):
+        for late, reason in ((dict(session=0.4), 'ROUND_LATE'), (dict(stop=0.8), 'CLEANUP_LATE'),
+                             (dict(diagnostics=0.8), 'CLEANUP_LATE'), ({}, None)):
+            slow = late.pop('diagnostics', 0)
+            with self.subTest(late, diagnostics=slow), self.budget(0.3, 0.3), \
+                    mock.patch.object(tui_setup, 'socket_names', lambda project, slow=slow: time.sleep(slow) or names(project)), \
+                    mock.patch.object(deadline, 'ends', lambda *_a, **_k: contextlib.nullcontext(), create=True):
                 code, record = self.measured(self.evidence(), lambda this, ledger: judged(this, ledger, **late))
                 self.assertEqual((code, self.reasons(record)), (0, ('PASS', None)) if reason is None
                                  else (1, ('FAIL', reason)))
@@ -1085,90 +1229,93 @@ class T10S2CRound(unittest.TestCase):
         self.assertEqual([(r['kind'], r['ended']) for r in said['resources']], [('host', True), ('run', True)])
         self.assertEqual(said['chain']['block']['block_id'], BLOCK)
 
-    def test_s2c_an_interrupt_cleans_up_writes_the_record_and_goes_on(self):
-        class Stopped(BaseException):
-            pass
-        stopped = []
+    def lives(self, table):
+        """The cells of one table of `life`, run by a child of this test."""
+        done = subprocess.run([sys.executable, '-B', '-c', 'import sys; sys.path.insert(0, sys.argv[1]); '
+                               'import test_m4measure_tui_round as t; t.life(sys.argv[2])', str(Path(__file__).parent), table],
+                              capture_output=True, text=True, timeout=300)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        return [json.loads(line) for line in done.stdout.splitlines()]
 
-        def session(this, ledger):
-            ledger.register('host', 'h', stop=lambda: stopped.append(self.chain.end.remaining()), ended=lambda: True)
-            raise Stopped
-        ev = self.evidence()
-        with self.assertRaises(Stopped):
-            self.measured(ev, session)
-        # The phase runner gives its leader five seconds.
-        self.assertEqual(len(stopped), 1)
-        self.assertLess(stopped[0], 5)
-        record = self.record(ev)
-        self.assertEqual((self.reasons(record), record['failures']), (('NOT_RUN', 'INTERRUPTED'), ['INTERRUPTED']))
-        self.assertTrue((ev / 'm4/private.json').exists())
+    def lived(self, got, stopped=True):
+        """What holds in every cell: the injection came, all was stopped before a word was said, one record was written, the
+        phase's own files too, and the handlers are the phase's again."""
+        self.assertEqual((got['records'], got['private'], got['restored']), (1, True, True))
+        self.assertEqual([s[:2] for s in got['stops']], [['run', 0], ['host', 0]] if stopped else [])
+        self.assertEqual(got['acted'], [got['act']])
+        self.assertEqual(got['log'], 'BrokenPipeError' if got['act'] == 'log' else None)
 
-    def test_s2c_a_judged_clause_keeps_its_decision_when_the_phase_is_stopped(self):
-        class Stopped(BaseException):
-            pass
+    def test_s2c_no_step_of_the_end_keeps_another_from_running_or_leaves_a_success(self):
+        cells = self.lives('steps')
+        self.assertEqual([(c['at'], c['act']) for c in cells], [
+            (step, act) for step in STEPS for act in ('an exception', 'Late', *SIGNALS, 'log')] + [
+                ('publish', act) for act in (*SIGNALS, 'log')])
+        for got in cells:
+            with self.subTest(at=got['at'], act=got['act']):
+                self.lived(got)
+                states = {status for status, _ in got['clauses'].values()}
+                broken = got['at'] if got['act'] in ('an exception', 'Late') else None
+                self.assertEqual(got['ran'], [s for s in ('slice', 'diagnostics', 'proofs') if s != broken], 'a step was skipped')
+                if broken:
+                    kind = 'RuntimeError' if got['act'] == 'an exception' else 'Late'
+                    self.assertEqual(got['failures'][0], f'CLEANUP_ERROR: {got["at"]}: {kind}')
+                    self.assertEqual(got['failures'][-1], 'END_NOT_PROVEN')
+                    self.assertEqual((got['code'], got['raised'], states), (1, None, {'FAIL'}))
+                    continue
+                # A signal, two of them here, waits for the record and is then given once, the first one; no log is a verdict.
+                sent = got['act'] in SIGNALS
+                self.assertEqual((got['raised'], got['given'], got['code']),
+                                 (got['act'], [got['act']], None) if sent else (None, [], 0))
+                self.assertEqual((got['failures'], states), ([], {'PASS'}))
+                if got['at'] == 'ledger':
+                    self.assertEqual(got['done'], [0], 'a child of the end inherits a mask')
 
+    def test_s2c_every_end_of_the_session_is_stopped_recorded_and_no_success(self):
+        cells = self.lives('ends')
+        self.assertEqual([(c['end'], c['act']) for c in cells], [(end, act) for end in ENDS for act in (None, 'log')])
+        for got in cells:
+            with self.subTest(end=got['end'], log=got['act']):
+                self.lived(got)
+                self.assertEqual(got['failures'], ENDS[got['end']])
+                first = got['end'].replace(',', ' ').split()[0]
+                if first in SIGNALS:
+                    # Raised in the session, once, and once more after the record. The phase runner gives its leader 5 s.
+                    self.assertEqual((got['raised'], got['given']), (first, [first, first]))
+                    self.assertLess(max(left for *_, left in got['stops']), 5)
+                    # What was judged stays (`failures` makes it worthless); the rest is not run.
+                    self.assertEqual(got['clauses'], {c: ['NOT_RUN', 'INTERRUPTED'] if c == 'rss' else ['PASS', None]
+                                                      for c in JUDGED})
+                else:
+                    self.assertEqual((got['raised'], got['given'], got['code']), (None, [], int(got['end'] != 'well')))
+                    self.assertEqual({s for s, _ in got['clauses'].values()},
+                                     {'PASS'} if got['end'] == 'well' else {'FAIL', 'NOT_RUN'})
+                self.assertEqual('unwound' in got['done'], 'in a finally' in got['end'] and first + ', SIG' in got['end'])
+                self.assertEqual('handed over' in got['done'], 'handover' in got['end'])
+                self.assertNotIn('went on', got['done'])
+
+    def test_s2c_a_round_that_did_not_start_still_leaves_its_one_record(self):
+        cells = self.lives('without')
+        self.assertEqual(len(cells), 8)
+        for got in cells:
+            with self.subTest(end=got['end'], act=got['act']):
+                self.lived(got, stopped=False)
+                # Without a log the earlier path's own line raises, as before: the record is there all the same.
+                self.assertEqual((got['raised'], got['given']), (got['act'], [got['act']]) if got['act'] in SIGNALS else (
+                    'BrokenPipeError' if got['end'] == 'not reached' else None, []))
+                reason = 'EARLIER_NOT_ENDED' if got['end'] == 'refused' else 'NOT_REACHED'
+                self.assertEqual([f.partition(':')[0] for f in got['failures']], [reason])
+                self.assertEqual({tuple(c) for c in got['clauses'].values()}, {('NOT_RUN', reason)})
+
+    def test_s2c_a_torn_diagnostic_is_a_named_fact(self):
         def session(this, ledger):
             ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True)
-            this.clauses['input'] = dict(status='PASS')
-            raise Stopped
+            self.chain.agent.mkdir(parents=True)
+            (self.chain.agent / 't10-load.jsonl').write_text('{"ident":')
         ev = self.evidence()
-        with self.assertRaises(Stopped):
-            self.measured(ev, session)
-        record = self.record(ev)
-        # `failures` is what makes it worthless (no row of a record that has one).
-        self.assertEqual((record['clauses']['input'], record['clauses']['rss'], record['failures']),
-                         (dict(status='PASS'), dict(status='NOT_RUN', reason='INTERRUPTED'), ['INTERRUPTED']))
-
-    def test_s2c_the_first_interrupt_is_the_one_raised_whatever_the_clean_up_adds(self):
-        class Stopped(BaseException):
-            pass
-        for why in ('a torn diagnostic', 'an interrupt of a stop'):
-            def session(this, ledger):
-                def stop():
-                    if why == 'an interrupt of a stop':
-                        raise Stopped('second')
-                    return dict(ok=True)
-                ledger.register('host', 'h', stop=stop, ended=lambda: True)
-                self.chain.agent.mkdir(parents=True)
-                (self.chain.agent / 't10-load.jsonl').write_text('{"ident":')
-                raise Stopped('first')
-            with self.subTest(why):
-                ev = self.evidence()
-                (self.root / 'priv').exists() and subprocess.run(['rm', '-rf', '--', str(self.root / 'priv')], check=True,
-                                                                 timeout=60)
-                with self.assertRaises(Stopped) as raised:
-                    self.measured(ev, session)
-                self.assertEqual(str(raised.exception), 'first')
-                self.assertEqual(self.record(ev)['failures'][0], 'INTERRUPTED')
-                said = json.loads((ev / 'm4/tui-block/session.json').read_text())
-                self.assertEqual(said['load_runs'], dict(unreadable='JSONDecodeError'))
-                self.assertEqual([r['ended'] for r in said['resources']], [True])
-
-    def test_s2c_a_signal_waits_for_the_clean_up_and_the_record(self):
-        # A child of this test runs the round and is sent the signals, as the phase's leader is.
-        for at, second, failures in (('session', True, ['INTERRUPTED']), ('stop', False, []), ('publish', False, [])):
-            with self.subTest(at=at):
-                root = self.root / f'child-{at}'
-                root.mkdir()
-                child = subprocess.Popen([sys.executable, '-B', '-c', 'import sys; sys.path.insert(0, sys.argv[1]); '
-                                          'import test_m4measure_tui_round as t; t.signalled(*sys.argv[2:])',
-                                          str(Path(__file__).parent), str(root), at], stdin=subprocess.PIPE,
-                                         stdout=subprocess.PIPE, text=True)
-                self.addCleanup(child.stdout.close)
-                self.addCleanup(child.stdin.close)
-                self.addCleanup(child.wait, 30)
-                self.addCleanup(child.kill)
-                self.assertEqual(child.stdout.readline(), at + '\n')
-                child.send_signal(signal.SIGTERM)
-                if second:
-                    self.assertEqual(child.stdout.readline(), 'stop\n')
-                    child.send_signal(signal.SIGHUP)
-                child.stdin.write('go\n')
-                child.stdin.flush()
-                # The signal is what the phase ends with, once the one record is there.
-                self.assertEqual(json.loads(child.stdout.readline()), dict(raised=int(signal.SIGTERM), failures=failures,
-                                                                            ended=[True], later=[]))
-                self.assertEqual(child.wait(30), 0)
+        code, record = self.measured(ev, session)
+        self.assertEqual((code, record['failures']), (0, []))
+        self.assertEqual(json.loads((ev / 'm4/tui-block/session.json').read_text())['load_runs'],
+                         dict(unreadable='JSONDecodeError'))
 
     def test_s2c_no_clause_passes_when_a_resource_of_the_round_is_not_read_back_ended(self):
         for why, ended in (('alive', lambda: False), ('unknown', lambda: None), ('unreadable', lambda: 1 / 0)):
@@ -1224,7 +1371,7 @@ class T10S2CRound(unittest.TestCase):
                     ledger.register('run', 'Run L', stop=stop, ended=lambda: True)
                 code, record = self.measured(self.evidence(), session)
                 self.assertEqual((code, self.reasons(record)), (1, ('FAIL', 'CANCEL_ERRORS')))
-                self.assertEqual(record['failures'], ['CANCEL_ERRORS'])
+                self.assertEqual(record['failures'], ['CANCEL_ERRORS', 'END_NOT_PROVEN'])
 
     def test_s2c_the_samplers_files_are_read_once_and_published_as_they_were_judged(self):
         d = self.root / 'rss'
