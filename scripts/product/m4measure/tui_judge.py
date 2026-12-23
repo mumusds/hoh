@@ -28,8 +28,8 @@ start_identity: lead ruling R-106: the reader of each sample's start_mono_ns is 
     agent (event), never the renderer; the timer, the renderer and the agent are three processes (S2A-R-101); the
     round's clocks pass clock_check, for both kinds (DC-T10S2A-CLOCKS).
 clock_check: start_identity and detach_clause return only a failing verdict unchanged. On PASS each judges its samples.
-record_problems: the shape of m4/tui/record.json's `record` (collect.subrecord(evidence, 'tui', record, raw)): the
-    round's roles, the load agent included, and a clocks key for every required source of them.
+record_problems: the shape of m4/tui-block/record.json's `record` (collect.subrecord(evidence, 'tui-block', record,
+    raw)): the round's roles, the load agent included, and a clocks key for every required source of them.
 
 The round's clock sources (DC-T10S2A-CLOCKS): required_clock_sources(readers) is ROUND_CLOCK_SOURCES (the driver,
 the counting proxy, the lock poller) and 'agent' when the round declares a load agent (readers['agent'] a valid
@@ -47,7 +47,7 @@ missing or malformed fact is FAIL (OBSERVATION_INVALID, SAMPLE_INVALID or the cl
 fewer facts; a NaN or an infinity anywhere in an evaluator's input is OBSERVATION_INVALID (S2A-R-109).
 The numbers the spec states are module constants, not parameters. Nothing here registers an obligation:
 derive.REQUIRED keeps TEST-015-05 and TEST-064-02 release None (NOT_DELIVERED), and the detach result is a done_when
-fact that never becomes a test row; every result stays inside m4/tui/record.json until S4 wires the clauses.
+fact that never becomes a test row; every result stays inside m4/tui-block/record.json until S4 wires the clauses.
 """
 from __future__ import annotations
 import itertools
@@ -87,7 +87,7 @@ CLOCK_NAMES_LISTED = 10
 START_KINDS = ('input', 'event')
 START_ROLES = ('timer', 'renderer', 'agent')   # three processes (S2A-R-101)
 
-# m4/tui/record.json: the record collect.subrecord(evidence, 'tui', record, raw) binds with the raw sample files.
+# m4/tui-block/record.json: what collect.subrecord(evidence, 'tui-block', record, raw) binds with the raw sample files.
 TUI_CLAUSES = ('input', 'event', 'windows', 'start_identity', 'rss', 'markers', 'anchors', 'cache')
 RECORD_KEYS = ('gate', 'mode', 'clauses', 'detach', 'identities', 'clocks', 'seconds', 'failures')
 RECORD_IDENTITIES = ('timer', 'renderer', 'host', 'agent')
@@ -605,7 +605,7 @@ def _start_identity(kind, samples, readers, clocks):
     return result('PASS', kind=kind, samples=len(samples))
 
 
-# -- m4/tui/record.json ---------------------------------------------------------------------------------------------
+# -- m4/tui-block/record.json ---------------------------------------------------------------------------------------
 def _decision_problem(value):
     if not isinstance(value, dict) or value.get('status') not in DECISION_STATUSES:
         return 'status PASS, FAIL or NOT_RUN'
@@ -625,8 +625,8 @@ def _record_sources(identities):
 
 
 def record_problems(record) -> list[str]:
-    """What is wrong with the `record` of m4/tui/record.json (collect.subrecord(evidence, 'tui', record, raw)); [] when
-    it has the shape: exactly RECORD_KEYS; gate (bool) and the matching mode (collect.check_mode); clauses: exactly
+    """What is wrong with the `record` of m4/tui-block/record.json (collect.subrecord(evidence, 'tui-block', record, raw));
+    [] when it has the shape: exactly RECORD_KEYS; gate (bool) and the matching mode (collect.check_mode); clauses: exactly
     TUI_CLAUSES, each a decision (derive.result: status PASS with no reason, or FAIL/NOT_RUN with a reason; a clause
     not yet delivered is NOT_RUN with its reason); detach: a decision (done_when, never a test row); identities: timer,
     renderer, host and agent (DC-T10S2A-CLOCKS D3: the record declares the round's roles; agent null: no load agent in

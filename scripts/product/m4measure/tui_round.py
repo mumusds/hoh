@@ -1,0 +1,400 @@
+"""The record-only TUI round on the million-event clone (M4-T10 S2-C; plan section 3; AC-064-02, AC-015-05).
+
+measure.run calls it once, after the t05 round, in the measure phase's own process: a record that is published starts
+nothing. `Round` holds what was seen and writes m4/tui-block/record.json on every path, once, after the round's ledger has
+closed: gate false, mode component, each clause a decision. A clause nothing was seen for is NOT_RUN with its reason.
+
+- `clear`: nothing starts unless every earlier phase and round of this execution is recorded PASS and its resources are
+  recorded ended, the clone is the one whose backfill passed, and the phase has the time.
+- `run`: the clone's project (tui_setup.py), the block, the driver with its bursts, the bound replay,
+  the judges. It is bounded by the phase's end less what the cleanup and the phase itself need.
+- the exit: a round that was started and did not come to its judges, or has a resource not read back ended, or found no
+  time, makes the phase fail (`blocked`). A clause that fails is recorded and does not, until S4. A round not started for
+  an earlier failure adds nothing to it: a failed backfill does not take the SSE rows with it (cargo-tests.sh).
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import collect
+import deadline
+import judge
+import owned
+import phases
+import private
+import proc
+import setup
+import tui_bind
+import tui_judge
+import tui_path
+import tui_setup
+from deadline import Deadline
+from judge import result
+
+ROUND = tui_setup.ROUND
+TUI_N = 2                            # the t05 round's TUI has the execution's first unit name
+BOUND_RUN = 'tui-block-1'
+CLONE = 'backfill-normal'            # never the kill clone: its host was killed on purpose
+INPUTS = 1000                        # the paced inputs of a size
+ON_EVENT = 3                         # `.on` once so many events of a burst were seen (S2C1-R4)
+STARTUP_S = 5                        # the phase's clock starts before this process
+PHASE_RESERVE_S, CLEANUP_S = 20, 90  # the phase's own end; this round's cleanup (a cancellation waits up to 60 s)
+INTERRUPTED_S = 3                    # a stopped phase gives its leader 5 s (phases.STOP_GRACE)
+LEAST_S = 120                        # plan section 7's lower estimate: with less left nothing starts
+JUDGED = ('input', 'rss', 'markers', 'anchors', 'cache')
+
+
+class Round:
+    """What the round saw, and its one record."""
+
+    def __init__(self, evidence, say):
+        self.evidence, self.say, self.began = Path(evidence), say, deadline.now()
+        self.clauses = {c: result('NOT_RUN', 'NOT_REACHED' if c in JUDGED else 'S3-A') for c in tui_judge.TUI_CLAUSES}
+        self.failures, self.seconds, self.marked = [], {}, None
+        self.identities = dict.fromkeys(tui_judge.RECORD_IDENTITIES)
+        self.clocks = {'driver': None, 'proxy': None, 'lock_poller': None}
+        self.seen, self.files = {}, []
+        self.blocked = self.started = False
+        self.ledger = self.end = self.project = self.fixture_run = None
+
+    # -- before anything starts ---------------------------------------------------------------------------------------
+    def refuse(self, reason, what):
+        self.clauses.update({c: result('NOT_RUN', reason) for c in JUDGED})
+        self.failures.append(f'{reason}: {what}')
+        self.say(f'{ROUND}: not started: {reason}: {what}')
+
+    def clear(self, failed) -> bool:
+        """Whether the round may start; if not, the record says why."""
+        why = _earlier(self.evidence, failed)
+        if why is not None:
+            self.refuse(*why)
+            return False
+        try:
+            self.project, self.fixture_run = _clone(self.evidence)
+            self.end = Deadline(_phase_end(self.began).end - PHASE_RESERVE_S - CLEANUP_S)
+        except (OSError, ValueError, KeyError, TypeError, IndexError, collect.CollectError, phases.LimitsError) as exc:
+            self.blocked = True
+            self.refuse('ROUND_INPUT', type(exc).__name__)
+            return False
+        if Deadline(self.end.end - LEAST_S).expired():
+            self.blocked = True
+            self.refuse('ROUND_BUDGET', f'{self.end.remaining():.0f} s left of the {LEAST_S} s it needs at least')
+            return False
+        return True
+
+    # -- what happened ----------------------------------------------------------------------------------------------------
+    def mark(self, step):
+        """The time since the last mark is `step`'s: serial spans."""
+        at = deadline.now()
+        self.seconds[step] = round(at - self.marked, 3)
+        self.marked = at
+
+    def fail(self, reason, step=None, detail=None):
+        """The session ended before its judges: what was not seen is NOT_RUN for this reason; what was, stays."""
+        self.blocked = True
+        for c in JUDGED:
+            if self.clauses[c].get('reason') == 'NOT_REACHED':
+                self.clauses[c] = result('NOT_RUN', reason)
+        self.failures.append(': '.join(str(x) for x in (reason, step, detail) if x is not None)[:500])
+
+    def judge(self, model, nonce):
+        """The clauses on the bound run, the round's identities and clocks as the run's logs give them."""
+        ticks, sampled = _sampled(self.seen.get('rss_files'))
+        self.clauses.update(judged(model, self.seen, ticks, sampled, nonce))
+        if not model.invalid:
+            clock = dict(zip(('boot_id', 'time_ns'), model.boot))
+            self.clocks.update(driver=clock, proxy=clock, sampler=(sampled or {}).get('clock'))
+            self.identities.update(timer=_process(*model.driver), renderer=_process(*model.tui))
+
+    # -- the record ---------------------------------------------------------------------------------------------------------
+    def _resources(self):
+        """The ledger's final rows, read after it closed. One not read back ended takes every PASS with it."""
+        rows = self.ledger.rows() if self.ledger is not None else []
+        if self.started and not (rows and owned.all_ended(rows)):
+            left = [str(r['identity'])[:120] for r in rows if r.get('ended') is not True]
+            self.blocked = True
+            self.failures.append(f'RESOURCES_NOT_ENDED: {left}'[:1000])
+            for c in JUDGED:
+                if self.clauses[c]['status'] == 'PASS':
+                    self.clauses[c] = dict(self.clauses[c], status='FAIL', reason='RESOURCES_NOT_ENDED')
+        return rows
+
+    def publish(self):
+        """The one record, on every path. What cannot be written is said in the phase's log and fails the phase."""
+        try:
+            rows = self._resources()
+            if self.started:
+                self.mark('cleanup')
+            elif not self.failures:
+                self.failures.append('NOT_REACHED: the phase ended before the round')
+            record = dict(gate=False, mode='component', clauses=self.clauses, detach=result('NOT_RUN', 'S3-A'),
+                          identities=self.identities, clocks=self.clocks, seconds=self.seconds, failures=self.failures)
+            problems = tui_judge.record_problems(record)
+            if problems:
+                self.blocked = True
+                record.update(clauses={c: result('NOT_RUN', 'RECORD_INVALID') for c in tui_judge.TUI_CLAUSES},
+                              identities=dict.fromkeys(tui_judge.RECORD_IDENTITIES), seconds={},
+                              clocks={'driver': None, 'proxy': None, 'lock_poller': None}, failures=problems)
+            out = self.evidence / 'm4' / ROUND
+            raw = []
+            if self.started:
+                proc.write_json(out / 'session.json', json.loads(json.dumps(
+                    dict(self.seen, project=str(self.project), fixture_run=self.fixture_run, resources=rows), default=str)))
+                raw.append(out / 'session.json')
+            for source in filter(Path.exists, self.files):
+                shutil.copyfile(source, out / source.name)
+                raw.append(out / source.name)
+            collect.subrecord(self.evidence, ROUND, record, raw)
+        except Exception as exc:  # noqa: BLE001 -- no second file, no other writer: the phase says it and fails
+            self.blocked = True
+            self.say(f'{ROUND}: RECORD_NOT_WRITTEN: {type(exc).__name__}: {exc}'[:2000])
+
+
+def _process(pid, start_time):
+    """An identity as the judges and the sampler have it: two integers (/proc's text, a log's numbers)."""
+    return dict(pid=int(pid), start_time=int(start_time))
+
+
+# -- the preconditions, read from this execution's own records ------------------------------------------------------------
+def _earlier(evidence, failed):
+    """(reason, what) when an earlier phase or round failed, was not executed or is not proven ended; else None."""
+    if failed:
+        return 'EARLIER_FAILED', f'{", ".join(failed)} of this phase'
+    m4 = evidence / 'm4'
+
+    def passed(path, key=None):
+        data = collect.read_bound(evidence, path)
+        data = data if key is None else data[key]
+        return data, data.get('status') == 'PASS'
+    what = None
+    try:
+        for name in phases.PHASES[:phases.PHASES.index('measure')]:
+            what = f'phase {name}'
+            if not passed(m4 / 'phases' / f'{name}.json')[1]:
+                return 'EARLIER_FAILED', what
+        for what, path, key in (('service', m4 / 'setup/service.json', None), ('scope', m4 / 'setup/scope.json', None),
+                                ('t05', m4 / 't05/record.json', 'record')):
+            data, ok = passed(path, key)
+            if not ok:
+                return 'EARLIER_FAILED', what
+            if not data.get('resources') or not owned.all_ended(data['resources']):
+                return 'EARLIER_NOT_ENDED', what
+        what = CLONE
+        data, ok = passed(m4 / 'backfill' / f'{CLONE}.json', 'backfill')
+        if not ok:
+            return 'EARLIER_FAILED', what
+        if data.get('resources_ended') is not True:
+            return 'EARLIER_NOT_ENDED', what
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, collect.CollectError):
+        return 'EARLIER_NOT_EXECUTED', f'{what}: no record of this execution'
+    return None
+
+
+def _clone(evidence):
+    """(the normal clone's project, a Run of the fixture), as backfill.release_phase takes them."""
+    fixture = collect.read_bound(evidence, evidence / 'm4/fixture.json')['fixture']
+    record = json.loads(collect.checked_file(evidence, fixture['record']).read_text())['record']
+    manifest = json.loads(collect.checked_file(evidence, fixture['manifest']).read_text())
+    [root] = [c['root'] for c in record['clones'] if c['name'] == CLONE]
+    return Path(root) / 'project', manifest['readback']['iterations'][0][0]
+
+
+def _phase_end(began):
+    """The measure phase's end: its limit counted from this process's start, or a feasibility run's work end."""
+    if os.environ.get('HOH_M4_FEASIBILITY') == '1':
+        return Deadline(float(os.environ['HOH_M4_WORK_MONO']))
+    environment = Path(os.environ.get('HOH_M4_ENVIRONMENT', setup.REPO / '.hoh-dev/environment.json'))
+    return Deadline.after(phases.load_limits(environment)['measure'] - STARTUP_S, began)
+
+
+# -- the session --------------------------------------------------------------------------------------------------------------
+def run(this: Round, priv, hoh, exe, helper, ledger):
+    """The round on `this.project`. The caller closes `ledger` and then publishes; only an interrupt is raised."""
+    chain = tui_setup.CloneChain(priv, hoh, exe, helper, ledger=ledger, project=this.project,
+                                 fixture_run=this.fixture_run, end=this.end)
+    this.ledger, this.started, this.marked = ledger, True, deadline.now()
+    cleanup = CLEANUP_S
+    try:
+        _session(this, chain, ledger)
+    except setup.StepFailed as exc:
+        this.fail('TUI_STEP_FAILED', exc.step, getattr(exc, 'public_detail', 'not observed in time'))
+    except private.SetupError as exc:
+        this.say(f'{ROUND}: {exc.reason}: {exc.detail}'[:2000])     # the phase's log alone: not this module's own text
+        this.fail(exc.reason, 'setup')
+    except Exception as exc:  # noqa: BLE001 -- the round's own end, whatever it was: said, never a verdict
+        this.say(f'{ROUND}: {type(exc).__name__}: {exc}'[:2000])
+        this.fail('TUI_ROUND_ERROR', None, type(exc).__name__)
+    except BaseException:
+        cleanup = INTERRUPTED_S
+        this.fail('INTERRUPTED')
+        raise
+    finally:
+        this.mark('other')          # of a step that did not end; next to nothing after the last one
+        this.seen.update(chain=chain.facts, load_runs=chain.load_runs())
+        chain.end = Deadline.after(cleanup)
+
+
+def _session(this, chain, ledger):
+    seen = this.seen
+    chain.prepare()
+    this.mark('prepare')
+    chain.produce()
+    seen['producer'] = chain.producer
+    this.mark('producer')
+    chain.start_host()
+    this.identities['host'] = _process(chain.host['pid'], chain.host['start_time'])
+    this.mark('host')
+    chain.configure()
+    this.mark('team')
+    chain.start_run()
+    this.mark('run')
+    block = chain.block()
+    this.mark('block')
+    chain.identity()
+    plan = tui_path.block_expectations(
+        exec_id=chain.p.exec_id, project=chain.project, run=chain.run_id, reader_role=tui_setup.READER,
+        block_id=block['block_id'], size=block['bytes'], nonce=chain.nonce, inputs=INPUTS, served=chain.served)
+    this.mark('plan')
+    d = chain.base / 'driver'
+    drive(chain, d, plan, ledger, seen, this.files)
+    this.mark('driver')
+    bound = tui_bind.bind_run(this.evidence, d, BOUND_RUN, chain.end, this.say)
+    seen['binding'] = {k: bound.get(k) for k in ('valid', 'reasons', 'replay_sha256')}
+    this.mark('bind')
+    this.judge(tui_path.read_run(this.evidence, BOUND_RUN), chain.nonce)
+    this.mark('judge')
+    if seen['driver_exit'] != 0 or bound.get('valid') is not True:
+        this.fail('DRIVER_EXIT' if seen['driver_exit'] != 0 else 'RUN_NOT_BOUND')
+
+
+def drive(chain, d, plan, ledger, seen, files, **kw):
+    """The scenario t10-block on one attach: its bursts, served as the driver asks for them."""
+    first = kw.pop('first', 1)
+    done = d / 'driver.exit'
+    todo = [(f'burst-{size}.json', lambda n=n, size=size: burst(chain, d, size, n, done, seen))
+            for n, size in enumerate(judge.TERMINAL_SIZES, first)]
+    attach(chain, d, todo, ledger, seen, files, scenario='t10-block', expectations=plan, **kw)
+
+
+def attach(chain, d, todo, ledger, seen, files, n=TUI_N, watch=None, **options):
+    """One attach of the TUI under the driver with these `options` (tui_path.driver_argv); `n` names its units. The host and
+    the TUI are sampled from the TUI's registration on. `todo`: (the file the driver asks by, what answers it), in order.
+    `watch` sees the driver's readback before its release. `seen` gets each fact when it is seen. Returns once the driver
+    and the sampler ended."""
+    p = chain.p
+    d.mkdir(exist_ok=True)
+    unit = private.tui_unit(p.exec_id, n)
+    argv = tui_path.driver_argv(exe=chain.m4_measure, d=d, project=chain.project, run=chain.run_id, hoh=chain.hoh,
+                                unit=unit, slice_name=p.slice, no_expansion=bool(p.no_expansion()), **options)
+    sock = chain.project / '.hoh/host.sock'
+    original = sock.stat()
+    seen.update(driver_exit=None, bursts=[], idle=None)
+    # The launcher makes the driver, the driver the TUI's scope: ended in that order, each read back.
+    scope = tui_path.scope_duty(p, ledger, unit)
+    driver = ledger.child(f'{ROUND}-driver-{n}')
+    owned.link(driver.place, scope)
+    launch = p.launcher(f'{ROUND}-{n}', argv, chain.project, d, owner=driver)
+    done = Path(launch['exit_file'])
+    ready = tui_path.ready_readback(p, launch, d, until=done.exists)
+    tui_setup.check('proxy', not os.path.samestat(original, sock.stat()), 'the socket was not replaced')
+    if watch is not None:
+        watch(ready)
+    proc.write_json(d / 'release', {'released_mono_ns': time.monotonic_ns()})
+    tui = tui_path.tui_readback(p, d, chain.hoh, until=done.exists)['tui']
+    seen['processes'] = [_process(r['pid'], r['start_time']) for r in (ready['ready']['driver'], ready['proxy'], tui)]
+    sampler = _sample(chain, tui, ledger, seen, files, d)
+    todo = list(todo)
+
+    def served():
+        if done.exists():
+            return True
+        if todo and (d / todo[0][0]).exists():
+            todo.pop(0)[1]()
+        return False
+    tui_setup.check('driver', Deadline(chain.end.end).wait(served, tui_setup.STEP_S).ok, 'the driver did not end in time')
+    seen['driver_exit'] = int(done.read_text())
+    sampler.close()
+    tui_setup.check('exit', not any(proc.alive_as(r['pid'], str(r['start_time'])) for r in seen['processes']),
+                    'a process of the driver is alive after its exit')
+    tui_setup.check('socket', os.path.samestat(original, sock.stat()), 'the socket was not restored')
+
+
+def _sample(chain, tui, ledger, seen, files, d):
+    """The VmRSS sampler of the host and the TUI, a process of its own outside the measured slice, in its own ledger."""
+    at = d.with_name(d.name + '-rss')
+    at.mkdir()
+    ticks, facts, ready = (at / n for n in ('rss-ticks.jsonl', 'rss-facts.json', 'rss-ready.json'))
+    files += [ticks, facts]
+    seen['rss_files'] = [str(ticks), str(facts)]
+    seen['host'] = _process(chain.host['pid'], chain.host['start_time'])
+    sampler = ledger.child(f'{ROUND}-rss')
+    sampler.popen([sys.executable, '-I', str(setup.PKG / 'rss_poll.py'), str(chain.host['pid']), str(tui['pid']), str(ticks),
+                   str(facts), str(ready), str(os.getpid())], kind='rss-sampler', stdin=subprocess.DEVNULL,
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    tui_setup.check('rss', Deadline.after(tui_setup.READY_S).earliest(chain.end).wait(ready.exists, 0.01).ok,
+                    'the RSS sampler took no tick')
+    return sampler
+
+
+def burst(chain, d, size, n, done, seen):
+    """The driver's `n`th burst: the appender's load, its first events and its end as this process's event stream shows them.
+    The two answers order the run, no more: what covered the inputs is the proxy's event lines' to say (pace_clause)."""
+    load = json.loads((d / f'burst-{size}.json').read_bytes())
+    row = dict(size=size, asked=load, events=0, first_mono_ns=None, last_mono_ns=None)
+    seen['bursts'].append(row)
+    tui_setup.check('burst', load.get('size') == size and type(load.get('events')) is int and load['events'] > ON_EVENT
+                    and load.get('rate') == 40, 'not the burst the plan has')
+    before = chain.loaded()
+    chain.ask_burst(n, load)
+    limit = Deadline.after(30 + load['events'] / load['rate']).earliest(chain.end)
+
+    def reached(count, key):
+        def look():
+            row['events'] = chain.loaded() - before
+            return row['events'] >= count
+        if limit.wait(look, 0.005, until=done.exists).ok:
+            row[key] = time.monotonic_ns()
+        return row[key] is not None
+    # From the third event on: the first one alone may come before a pause of the agent's start.
+    for count, key, answer in ((ON_EVENT, 'first_mono_ns', 'on'), (load['events'], 'last_mono_ns', 'off')):
+        if not reached(count, key):
+            tui_setup.check('burst', done.exists(), 'the burst did not come whole')
+            return      # the driver ended first: its own exit says why
+        proc.write_json(d / f'burst-{size}.{answer}', {'size': size})
+
+
+# -- the judges ----------------------------------------------------------------------------------------------------------------
+def _sampled(files):
+    """(the sampler's ticks, its facts); (None, None) when it left none that can be read."""
+    try:
+        ticks, facts = map(Path, files)
+        rows, sampled = [json.loads(line) for line in ticks.read_bytes().splitlines()], json.loads(facts.read_bytes())
+    except (OSError, ValueError, TypeError):
+        return None, None
+    return rows, sampled if isinstance(sampled, dict) else None
+
+
+def judged(model, seen, ticks, sampled, nonce) -> dict:
+    """The five clauses of this round on the sealed model. A run the driver did not end well passes none."""
+    pace = tui_judge.pace_clause(tui_path.pace_facts(model))
+    given = tui_path.input_verdict(model)
+    if given['status'] == 'PASS' and pace['status'] != 'PASS':
+        given = dict(given, status='FAIL', reason=pace['reason'])
+    out = dict(
+        input=dict(given, pace=pace),
+        rss=rss_clause(model, seen, ticks, sampled),
+        markers=tui_judge.marker_clause(dict(tui_path.marker_facts(model), nonce=nonce)),
+        anchors=tui_judge.anchor_clause(tui_path.anchor_facts(model)),
+        cache=tui_path.cache_verdict(model))
+    if seen.get('driver_exit') != 0:
+        out = {c: dict(v, status='FAIL', reason='DRIVER_EXIT') if v['status'] == 'PASS' else v for c, v in out.items()}
+    return out
+
+
+def rss_clause(model, seen, ticks, sampled) -> dict:
+    """AC-064-02's RSS: no window of it is proven yet."""
+    return result('NOT_RUN', 'IDLE_WINDOW')
