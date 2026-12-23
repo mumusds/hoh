@@ -138,7 +138,8 @@ Python seam tests (`python3 -B tools/terminal-width/tests/test_regenerate.py`) e
 output isolation. The bundle loads that same file through `tests/bundle/test_terminal_width_regenerate.py`
 (`load_tests`), so `bash scripts/check.sh --bundle` runs these seams. `tests/bundle/test_terminal_width_s1.py` runs
 `side_by_side.py` over a stand-in measurer (refusals, stop and reap) and `tui-pty.sh` over stand-ins; it needs no
-Rust build. The comparison rules of the real `compare` have the example's own Rust tests. The owner record is read as text and the
+Rust build. The comparison rules of the real `compare` have the example's own Rust tests, and
+`tools/terminal-width/tests/compare_dirs.rs` runs the command itself on copies of the committed tables. The owner record is read as text and the
 `/proc/<pid>/stat` start time as bytes; a reused PID whose start time differs is not signalled. The
 compressor has its own process group, so a foreground group SIGINT leaves it alive until the
 measurer closes its input and waits for its trailer. A subprocess regression sends SIGINT to the real driver group
