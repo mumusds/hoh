@@ -3,6 +3,7 @@
 Judges take hand-written facts. A fill of the shared 64 MiB mount runs only when HOH_S2D_SLOT=1
 (the recovery tests share that mount). Names are test_s2d_*: a test_064_NN name would mint a TEST row.
 """
+import ast
 import json
 import os
 import shutil
@@ -488,6 +489,42 @@ class Round(unittest.TestCase):
             phases._publish_phase(out, rec, said.append, before_stop=True)
         skipped.assert_not_called()
 
+    def test_s2d_round_client_starts_on_the_ledger(self):
+        """One Owned( builds the round ledger. The candidate client() runs only as own(start=)."""
+        tree = ast.parse((PKG / 'enospc_round.py').read_text())
+        parents = {}
+        for parent in ast.walk(tree):
+            for child in ast.iter_child_nodes(parent):
+                parents[child] = parent
+        owned = []
+        bare_client = []
+        owned_client = []
+
+        def inside_own_start(node):
+            child, parent = node, parents.get(node)
+            while parent is not None:
+                if isinstance(child, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if isinstance(parent, ast.keyword) and parent.arg == 'start':
+                        call = parents.get(parent)
+                        return isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) \
+                            and call.func.attr == 'own'
+                    return False
+                child, parent = parent, parents.get(parent)
+            return False
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == 'Owned' or \
+                    isinstance(func, ast.Attribute) and func.attr == 'Owned':
+                owned.append(node.lineno)
+            if isinstance(func, ast.Attribute) and func.attr == 'client':
+                (owned_client if inside_own_start(node) else bare_client).append(node.lineno)
+        self.assertEqual(bare_client, [], 'client() outside own(start=)')
+        self.assertEqual(len(owned), 1, owned)
+        self.assertGreaterEqual(len(owned_client), 1)
+
 
 class StepTimes(unittest.TestCase):
     def test_s2d_step_times_reject_a_record_without_a_step(self):
@@ -608,3 +645,7 @@ class SlotFill(unittest.TestCase):
                 shutil.rmtree(slot)
             self.assertEqual(sorted(os.listdir(mount)), before)
             self.assertFalse(slot.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

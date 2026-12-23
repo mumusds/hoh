@@ -72,7 +72,9 @@ def execute(spec) -> dict:
         except Exception as exc:
             _fail(rec, 'ENOSPC_STEP', f'seed: {exc}')
             return rec
-        duty('host', lambda: spec['stop'](host.get('value')) if spec.get('stop') else None)
+        host_duty = duty('host', lambda: spec['stop'](host.get('value')) if spec.get('stop') else None)
+        if spec.get('use_ledger'):
+            spec['use_ledger'](ledger, host_duty)
         rec['steps'].append('start')
         try:
             host['value'] = spec['launch'](spec.get('dest'))
@@ -279,7 +281,12 @@ def _production_spec(evidence, validated) -> dict:
     clones = {c['name']: Path(c['root']) / 'project' for c in stored['clones']}
     source = str(clones['backfill-normal'])
     dest = str(Path(mount) / 'enospc-clone')
-    state: dict = {'service': None, 'handle': None, 'seeded': None, 'objects': None, 'attempts': None}
+    state: dict = {'service': None, 'handle': None, 'seeded': None, 'objects': None, 'attempts': None,
+                   'ledger': None, 'host_duty': None}
+
+    def use_ledger(ledger, host_duty):
+        state['ledger'] = ledger
+        state['host_duty'] = host_duty
 
     def copy(src, dst, recorded):
         return enospc.copy_under(src, dst, recorded)
@@ -295,7 +302,9 @@ def _production_spec(evidence, validated) -> dict:
         import private
         import backfill
         from fixture import disk
-        from owned import Owned
+        ledger = state.get('ledger')
+        if ledger is None:
+            raise RuntimeError('the round ledger is not bound')
         state['objects'] = _tree_shas(Path(project) / '.hoh' / 'objects')
         state['attempts'] = _tree_shas(Path(project) / '.hoh' / 'attempts')
         run = collect.begin(evidence)
@@ -304,7 +313,28 @@ def _production_spec(evidence, validated) -> dict:
         svc.start()
         handle = svc.launch('enospc', Path(project), run_id)
         state['handle'] = handle
-        handle.client(Owned('enospc-client'))
+        client_ledger = ledger.child('enospc-client')
+        box: dict = {}
+
+        def client_stop():
+            client = box.get('client')
+            if handle.client_stop is not None:
+                return handle.client_stop(client)
+            return None
+
+        def client_ended():
+            if 'client' not in box:
+                return handle.client_ended(None) if handle.client_ended is not None else None
+            if handle.client_ended is not None:
+                return handle.client_ended(box['client'])
+            return None
+
+        creates = [client_ledger.place]
+        if state.get('host_duty') is not None:
+            creates.insert(0, state['host_duty'])
+        box['client'] = ledger.own(
+            'client', handle.client_identity, start=lambda: handle.client(client_ledger),
+            stop=client_stop, ended=client_ended, creates=creates)
         first = backfill.wait_ready(project, backfill.deadline_now(), backfill.FIRST_READY_S)
         info = first.get('host') if first.get('ready_mono') else None
         if not info or 'port' not in info or 'token' not in info:
@@ -371,7 +401,8 @@ def _production_spec(evidence, validated) -> dict:
             shutil.rmtree(dest)
 
     return {'mount': mount, 'source': source, 'dest': dest, 'copy': copy, 'rebind': rebind, 'seed': seed,
-            'launch': launch, 'stop': stop, 'exchange': exchange, 'healthz': healthz, 'segments': segments,
+            'launch': launch, 'use_ledger': use_ledger, 'stop': stop, 'exchange': exchange,
+            'healthz': healthz, 'segments': segments,
             'readback': readback,
             'fill_leaving': lambda path, leave: enospc.fill_leaving(path, leave, recorded_mount=mount),
             'fill_to_enospc': lambda path: enospc.fill_to_enospc(path, recorded_mount=mount),
