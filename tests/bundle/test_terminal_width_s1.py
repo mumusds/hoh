@@ -1,24 +1,28 @@
 """S1: tui-pty regenerates the corpus and remeasures four paths side by side.
 
-Self-tests of the runner and of the check script. Not acceptance.
+Self-tests of the runner and of the check script. Not acceptance. Python and shell stand-ins only: no test here needs
+or looks for a built Rust binary. The comparison rules of the measurer's real `compare` have the Rust tests of its
+example.
 """
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 
 from helpers import ROOT, install_m4_stand_in
 
-DEV = Path('/' + 'home') / 'ai' / 'dev'
 FIXTURES = ROOT / 'tests' / 'fixtures' / 'terminal-width'
+PLATFORM = FIXTURES / 'ubuntu-26.04-x86_64'
 RUNNER = ROOT / 'tools' / 'terminal-width' / 'side_by_side.py'
 PATHS = ('direct', 'ssh', 'tmux', 'ssh-tmux')
-ITEMS = 158821
+CLEAN_UP = 0.8  # seconds a stand-in's TERM clean-up takes: a runner that does not wait has ended long before
 
 
 def digests(root: Path) -> dict:
@@ -28,35 +32,48 @@ def digests(root: Path) -> dict:
     return found
 
 
+def read(path: Path):
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
 def kernel_start(pid: int) -> str:
     stat = Path(f'/proc/{pid}/stat').read_bytes().rsplit(b') ', 1)[1].split()
     return stat[19].decode('ascii')
 
 
-def scratch() -> Path:
-    return Path(subprocess.check_output(
-        ['mktemp', '-d', '-p', str(DEV), 't07s1-XXXXXX'], text=True).strip())
+def alive(owner) -> bool:
+    try:
+        return kernel_start(owner['pid']) == owner['start']
+    except (OSError, IndexError):
+        return False
+
+
+def wait_for(ready, seconds=30.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while not ready():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.02)
+    return True
 
 
 def reap_registered(out: Path):
     """Stop only PID/start-time pairs this test's fakes wrote. Never a name pattern, never pid <= 1."""
-    if not out.is_dir():
-        return
-    for owner in out.rglob('*.owner.json'):
+    owners = []
+    for path in out.rglob('*.owner.json'):
         try:
-            data = json.loads(owner.read_text(encoding='utf-8'))
-            pid = data['pid']
-            start = data['start']
+            owner = read(path)
+            pid, start = owner['pid'], owner['start']
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        if not isinstance(pid, int) or pid <= 1 or not isinstance(start, str):
+        if not isinstance(pid, int) or pid <= 1 or not isinstance(start, str) or not alive(owner):
             continue
         try:
-            current = kernel_start(pid)
-        except (OSError, IndexError, UnicodeError):
-            continue
-        if current == start:
             os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+        owners.append(owner)
+    wait_for(lambda: not any(alive(owner) for owner in owners), 10)
 
 
 class FixtureLock(unittest.TestCase):
@@ -65,255 +82,327 @@ class FixtureLock(unittest.TestCase):
         text = (ROOT / 'tools' / 'terminal-width' / 'regenerate.py').read_text(encoding='utf-8')
         self.assertIn('for path in PATHS:', text)
         self.assertNotIn('side-by-side', text)
-        manifest = json.loads((FIXTURES / 'manifest.json').read_text(encoding='utf-8'))
+        manifest = read(FIXTURES / 'manifest.json')
         registered = manifest['measurements']['ubuntu-26.04-x86_64']['identity']['regenerator_sha256']
         actual = hashlib.sha256((ROOT / 'tools' / 'terminal-width' / 'regenerate.py').read_bytes()).hexdigest()
         self.assertEqual(actual, registered)
 
 
-class Regeneration(unittest.TestCase):
+class RunnerCase(unittest.TestCase):
+    """The real runner over FAKE_MEASURER. `plan` tells the fake what to do."""
+
     def setUp(self):
-        self.out = scratch()
+        self.out = Path(tempfile.mkdtemp(prefix='t07s1-'))
         self.addCleanup(self._cleanup)
+        self.run_dir = self.out / 'run'
         self.before = digests(FIXTURES)
         self.binary = self.out / 'fake-measurer.py'
-        self.real = ROOT / 'target' / 'release' / 'examples' / 'terminal-width'
+        self.binary.write_text(FAKE_MEASURER, encoding='utf-8')
+        self.binary.chmod(0o755)
+        self.harness = self.out / 'harness.py'
+        self.harness.write_text(HARNESS, encoding='utf-8')
 
     def _cleanup(self):
         reap_registered(self.out)
-        if self.out.is_dir():
-            subprocess.run(['rm', '-rf', '--', str(self.out)], check=True)
+        shutil.rmtree(self.out)
 
-    def assert_fixtures_unchanged(self):
-        self.assertEqual(digests(FIXTURES), self.before)
-
-    def run_runner(self, timeout, extra=None):
-        env = {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1', 'FAKE_HOME': str(self.out),
-               'REAL_MEASURER': str(self.real)}
-        if extra:
-            env.update(extra)
-        proc = subprocess.run(
-            [sys.executable, str(RUNNER), '--side-by-side', '--slot-held',
-             '--binary', str(self.binary), '--out', str(self.out / 'run')],
-            cwd=ROOT, capture_output=True, text=True, timeout=timeout, env=env)
-        self.assertNotEqual(proc.returncode, 78, proc.stderr[-500:])
+    def start(self, plan, seam=None):
+        """The runner itself, or (`seam`) the runner inside HARNESS, which only times one step of it."""
+        options = ['--side-by-side', '--slot-held', '--binary', str(self.binary), '--out', str(self.run_dir)]
+        command = [str(RUNNER), *options] if seam is None else [str(self.harness), str(RUNNER), seam, *options]
+        plan = {'platform': str(PLATFORM), 'items': read(FIXTURES / 'manifest.json')['corpus']['items'],
+                'clean_up': CLEAN_UP, **plan}
+        proc = subprocess.Popen(
+            [sys.executable, '-W', 'always::ResourceWarning', *command], cwd=ROOT, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+            env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1', 'FAKE_HOME': str(self.out),
+                 'FAKE_PLAN': json.dumps(plan)})
+        self.addCleanup(self._end, proc)
         return proc
 
-    def write_fake(self, body: str):
-        self.binary.write_text(
-            '#!/usr/bin/env python3\n'
-            'import sys\n'
-            'sys.dont_write_bytecode = True\n'
-            + body, encoding='utf-8')
-        self.binary.chmod(0o755)
+    @staticmethod
+    def _end(proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
+
+    def finish(self, proc, timeout=60):
+        stdout, stderr = proc.communicate(timeout=timeout)
+        # Every fake that began its clean-up has finished it by now: the runner ended after its children.
+        for path in PATHS:
+            if (self.run_dir / path / 'cleaning').is_file():
+                self.assertTrue((self.run_dir / path / 'cleaned').is_file(),
+                                f'the runner ended while the {path} measurer was still cleaning up')
+        self.assertEqual(digests(FIXTURES), self.before)
+        return proc.returncode, stdout, stderr
+
+    def registered(self, names, what):
+        files = [self.run_dir / name / what for name in names]
+        self.assertTrue(wait_for(lambda: all(path.is_file() for path in files)), f'no {what} of each of {names}')
+
+    def assert_refused(self, result, reason):
+        """Exit 1 for exactly this reason: an unrelated error cannot stand in for the refusal."""
+        code, stdout, stderr = result
+        self.assertEqual((code, stderr.splitlines()), (1, [f'terminal-width regeneration: {reason}']))
+        self.assertNotIn('MATCH', stdout)
+
+    def assert_reaped(self, path, exit_code=1, signals=()):
+        """The runner waited for this measurer: its code is recorded, and neither it nor its sshd is left."""
+        report = read(self.run_dir / f'{path}.execution.json')
+        self.assertIsInstance(report['exit_code'], int, f'{path}: not reaped')
+        self.assertEqual((report['exit_code'], report['signals']), (exit_code, list(signals)), path)
+        if exit_code == 1:  # the code of a finished clean-up, but also of a fake that crashed
+            self.assertTrue((self.run_dir / path / 'cleaned').is_file(), f'{path}: not stopped by the runner')
+        self.assertTrue((self.run_dir / f'{path}.log').is_file(), path)
+        for name in ('fake', 'sshd'):
+            self.assertFalse(alive(read(self.run_dir / path / f'{name}.owner.json')), f'{path}: orphan {name}')
+
+
+class Regeneration(RunnerCase):
+    def with_tables(self, changed=None):
+        tables = self.out / 'tables'
+        tables.mkdir()
+        for name in ('identity', *PATHS):
+            shutil.copyfile(PLATFORM / f'{name}.json', tables / f'{name}.json')
+        if changed is not None:
+            data = (tables / f'{changed}.json').read_bytes()
+            self.assertIn(b'"cells":[[1,', data)
+            (tables / f'{changed}.json').write_bytes(data.replace(b'"cells":[[1,', b'"cells":[[2,', 1))
+        return {'platform': str(tables)}
+
+    def test_t07s4b2c_unchanged_tables_match(self):
+        """The positive control of every refusal below."""
+        code, stdout, stderr = self.finish(self.start(self.with_tables()))
+        self.assertEqual((code, stderr), (0, ''))
+        self.assertIn(f'MATCH (self-test, not acceptance): {self.run_dir}', stdout.splitlines())
+        self.assertEqual((self.run_dir / 'compare.log').read_text(encoding='utf-8'), 'fake compare: four tables equal\n')
+        for path in PATHS:
+            self.assertTrue((self.run_dir / 'raw' / f'{path}.jsonl.gz').is_file(), path)
+            self.assertEqual(read(self.run_dir / f'{path}.execution.json')['exit_code'], 0)
 
     def test_t07s4b2c_changed_table_byte_fails_and_fixtures_unchanged(self):
-        platform = FIXTURES / 'ubuntu-26.04-x86_64'
-        identity = (platform / 'identity.json').read_text(encoding='utf-8')
-        tables = {path: (platform / f'{path}.json').read_bytes() for path in PATHS}
-        needle = b'"cells":[[1,'
-        self.assertIn(needle, tables['direct'])
-        tables['direct'] = tables['direct'].replace(needle, b'"cells":[[2,', 1)
-        blob = self.out / 'tables'
-        blob.mkdir()
-        (blob / 'identity.json').write_text(identity, encoding='utf-8')
-        for path, data in tables.items():
-            (blob / f'{path}.json').write_bytes(data)
-        self.write_fake(FAKE_COPY.replace('__ITEMS__', str(ITEMS)))
-        proc = self.run_runner(timeout=180)
-        self.assertNotEqual(proc.returncode, 0, proc.stderr[-800:])
-        log_path = self.out / 'run' / 'compare.log'
-        self.assertTrue(log_path.is_file(), proc.stderr[-800:])
-        log = log_path.read_text(encoding='utf-8', errors='replace')
-        self.assertTrue('direct' in log or '!=' in log or 'rejects' in log, log[-800:])
-        self.assert_fixtures_unchanged()
+        # The last path of four: the comparison has read the other three as well.
+        result = self.finish(self.start(self.with_tables(changed='ssh-tmux')))
+        log = self.run_dir / 'compare.log'
+        self.assert_refused(result, f'compare: exit 1, signals []; see {log}')
+        self.assertEqual(log.read_text(encoding='utf-8'), 'fake compare: ssh-tmux table differs\n')
         for path in PATHS:
-            self.assertTrue((self.out / 'run' / 'raw' / f'{path}.jsonl.gz').is_file(), path)
+            self.assertTrue((self.run_dir / 'raw' / f'{path}.jsonl.gz').is_file(), path)
 
     def test_t07s4b2c_changed_identity_field_fails_and_fixtures_unchanged(self):
-        identity = json.loads((FIXTURES / 'ubuntu-26.04-x86_64' / 'identity.json').read_text(encoding='utf-8'))
-        identity['configuration']['rows'] = identity['configuration']['rows'] + 1
-        (self.out / 'identity.json').write_text(json.dumps(identity), encoding='utf-8')
-        self.write_fake(FAKE_IDENTITY_ONLY)
-        proc = self.run_runner(timeout=60)
-        self.assertNotEqual(proc.returncode, 0, proc.stderr[-800:])
-        self.assertIn('identity', proc.stderr.lower())
-        self.assertFalse((self.out / 'run' / 'MEASURED').exists(), 'a drifted identity still started a measurement')
-        self.assert_fixtures_unchanged()
+        plan = self.with_tables()
+        identity = read(self.out / 'tables' / 'identity.json')
+        identity['configuration']['rows'] += 1
+        (self.out / 'tables' / 'identity.json').write_text(json.dumps(identity), encoding='utf-8')
+        self.assert_refused(self.finish(self.start(plan)),
+                            'version/configuration/corpus/measurer identity drift; no source file was rewritten')
+        self.assertEqual([p for p in PATHS if (self.run_dir / f'{p}.log').exists()], [],
+                         'a drifted identity still started a measurement')
 
     def test_t07s4b2c_missing_path_fails_and_fixtures_unchanged(self):
-        identity = (FIXTURES / 'ubuntu-26.04-x86_64' / 'identity.json').read_text(encoding='utf-8')
-        (self.out / 'identity.json').write_text(identity, encoding='utf-8')
-        self.write_fake(FAKE_OMIT_PATH.replace('__ITEMS__', str(ITEMS)).replace('__OMIT__', 'tmux'))
-        proc = self.run_runner(timeout=60)
-        self.assertNotEqual(proc.returncode, 0, proc.stderr[-800:])
-        self.assertIn('missing path', proc.stderr)
-        self.assertIn('tmux', proc.stderr)
-        self.assert_fixtures_unchanged()
+        self.assert_refused(self.finish(self.start({'omit': 'tmux'})), 'missing path: tmux')
+
+    def test_t07s4b2c_run_json_of_another_path_is_refused(self):
+        self.assert_refused(self.finish(self.start({'other_path': 'ssh'})), "ssh: run.json is of path 'direct'")
+
+    def test_t07s4b2c_empty_raw_report_is_refused(self):
+        # Its digest in run.json is right: only the emptiness is wrong.
+        self.assert_refused(self.finish(self.start({'empty_raw': 'ssh'})), 'ssh: the raw report is empty')
+
+    def test_t07s4b2c_raw_report_with_another_digest_is_refused(self):
+        self.assert_refused(self.finish(self.start({'other_raw': 'ssh'})),
+                            "ssh: the raw report differs from run.json's raw_sha256")
+
+
+class Lifetime(RunnerCase):
+    """The runner waits for and reaps every measurer it started, whatever ends the run."""
 
     def test_t07s4b2c_failing_child_among_four_stops_and_reaps(self):
-        (self.out / 'identity.json').write_text(
-            (FIXTURES / 'ubuntu-26.04-x86_64' / 'identity.json').read_text(encoding='utf-8'),
-            encoding='utf-8')
-        self.write_fake(FAKE_SLEEP.replace('__FAIL__', 'ssh').replace('__DELAY__', '0.4').replace('__HOLD__', '60'))
         started = time.monotonic()
-        proc = self.run_runner(timeout=60)
-        elapsed = time.monotonic() - started
-        self.assertNotEqual(proc.returncode, 0, proc.stderr[-800:])
-        self.assertLess(elapsed, 20, 'a failing child left the other three running')
-        run = self.out / 'run'
+        result = self.finish(self.start({'hold': 60, 'fail': 'ssh'}))
+        self.assertLess(time.monotonic() - started, 40, 'a failing child left the other three running')
+        self.assert_refused(result, f'ssh: exit 3, signals []; see {self.run_dir / "ssh.log"}')
         for path in PATHS:
-            self.assertTrue((run / f'{path}.log').is_file(), path)
-            report = json.loads((run / f'{path}.execution.json').read_text(encoding='utf-8'))
-            self.assertIn('exit_code', report)
-            self.assert_dead(run / path / 'sshd.owner.json')
-        self.assert_fixtures_unchanged()
+            self.assert_reaped(path, exit_code=3 if path == 'ssh' else 1)
 
     def test_t07s4b2c_interrupt_stops_and_reaps_all_four(self):
-        (self.out / 'identity.json').write_text(
-            (FIXTURES / 'ubuntu-26.04-x86_64' / 'identity.json').read_text(encoding='utf-8'),
-            encoding='utf-8')
-        self.write_fake(FAKE_SLEEP.replace('__FAIL__', '').replace('__DELAY__', '60').replace('__HOLD__', '60'))
-        run = self.out / 'run'
-        proc = subprocess.Popen(
-            [sys.executable, str(RUNNER), '--side-by-side', '--slot-held',
-             '--binary', str(self.binary), '--out', str(run)],
-            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1', 'FAKE_HOME': str(self.out),
-                 'REAL_MEASURER': str(self.real)})
-        self.addCleanup(lambda: proc.poll() is None and os.kill(proc.pid, signal.SIGTERM))
-        deadline = time.monotonic() + 30
-        owners = [run / path / name for path in PATHS for name in ('measurer.owner.json', 'sshd.owner.json')]
-        while time.monotonic() < deadline and not all(path.is_file() for path in owners):
-            if proc.poll() is not None:
-                err = proc.stderr.read() if proc.stderr else ''
-                self.fail(f'runner exited {proc.returncode} before four children: {err[-800:]}')
-            time.sleep(0.05)
-        self.assertTrue(all(path.is_file() for path in owners), 'the four measurers did not register')
+        proc = self.start({'hold': 60})
+        self.registered(PATHS, 'ready')
         os.kill(proc.pid, signal.SIGTERM)
-        try:
-            _out, err = proc.communicate(timeout=20)
-        except subprocess.TimeoutExpired:
-            self.fail('interrupt did not reap the runner')
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertNotEqual(proc.returncode, 78, err[-500:])
+        self.assert_refused(self.finish(proc), 'interrupted by [15]; the other paths were stopped and reaped')
         for path in PATHS:
-            self.assertTrue((run / f'{path}.log').is_file(), path)
-            self.assert_dead(run / path / 'sshd.owner.json')
-            self.assert_dead(run / path / 'measurer.owner.json')
-        self.assert_fixtures_unchanged()
+            self.assert_reaped(path, signals=[15])
 
-    def assert_dead(self, owner: Path):
-        data = json.loads(owner.read_text(encoding='utf-8'))
-        pid = data['pid']
-        self.assertIsInstance(pid, int)
-        self.assertGreater(pid, 1)
-        try:
-            current = kernel_start(pid)
-        except (OSError, IndexError):
-            return
-        self.assertNotEqual(current, data['start'], f'orphan pid {pid} from {owner.name}')
+    def test_t07s4b2c_second_signal_during_the_clean_up_of_a_failed_start(self):
+        """T07S1-R-101: the third path does not start; the two that run are stopped under the runner's own handlers."""
+        proc = self.start({'hold': 60}, seam='start-fails')
+        self.registered(('direct', 'ssh'), 'cleaning')
+        os.kill(proc.pid, signal.SIGTERM)
+        self.assertFalse((self.run_dir / 'ssh' / 'cleaned').exists(), 'the signal came after the clean-up')
+        self.assert_refused(self.finish(proc), 'planted: tmux did not start')
+        for path in ('direct', 'ssh'):
+            self.assert_reaped(path, signals=[15])
+
+    def owner_record_fails(self, measurer_record):
+        """T07S1-R-102: tmux.owner.json is a directory, so the failure comes after tmux's measurer was started."""
+        proc = self.start({'hold': 60, 'record': measurer_record, 'occupy': 'tmux.owner.json'}, seam='owner-late')
+        self.assert_refused(self.finish(proc),
+                            f'[Errno 21] Is a directory: {str(self.run_dir / "tmux.owner.json")!r}')
+        self.assertEqual((self.run_dir / 'tmux' / 'measurer.owner.json').is_file(), measurer_record)
+        self.assert_reaped('tmux')
+        for path in ('direct', 'ssh'):
+            self.assertIsInstance(read(self.run_dir / f'{path}.execution.json')['exit_code'], int, path)
+        self.assertFalse((self.run_dir / 'ssh-tmux.log').exists())
+
+    def test_t07s4b2c_failed_owner_record_stops_the_child_by_the_measurers_record(self):
+        self.owner_record_fails(measurer_record=True)
+
+    def test_t07s4b2c_failed_owner_record_stops_the_child_by_its_group(self):
+        self.owner_record_fails(measurer_record=False)
+
+    def test_t07s4b2c_half_written_measurer_record_still_stops_the_measurer(self):
+        """The measurer writes its record in place, so a stop can meet an empty one: its group is signalled then."""
+        proc = self.start({'hold': 60, 'half_record': 'ssh'})
+        self.registered(PATHS, 'ready')
+        os.kill(proc.pid, signal.SIGTERM)
+        self.assert_refused(self.finish(proc), 'interrupted by [15]; the other paths were stopped and reaped')
+        for path in PATHS:
+            self.assert_reaped(path, signals=[15])
+
+    def test_t07s4b2c_signal_between_two_registrations_starts_no_further_path(self):
+        """T07S1-R-106: the signal arrives when the first path is registered and the second is not started yet."""
+        proc = self.start({'hold': 60}, seam='signal-after-first')
+        self.assert_refused(self.finish(proc), 'interrupted by [15]; the other paths were stopped and reaped')
+        self.assertEqual([p for p in PATHS if (self.run_dir / f'{p}.log').exists()], ['direct'])
+        report = read(self.run_dir / 'direct.execution.json')
+        self.assertIsInstance(report['exit_code'], int)
+        self.assertEqual(report['signals'], [15])
+        self.assertFalse(alive(read(self.run_dir / 'direct.owner.json')), 'orphan direct measurer')
 
 
-FAKE_COPY = r'''
-import gzip, json, os, shutil, sys
+FAKE_MEASURER = r'''#!/usr/bin/env python3
+import gzip, hashlib, json, os, shutil, signal, sys, time
 from pathlib import Path
 argv = sys.argv[1:]
 home = Path(os.environ['FAKE_HOME'])
-if argv == ['identity']:
-    sys.stdout.write((home / 'tables' / 'identity.json').read_text())
-    raise SystemExit(0)
-if argv[:1] == ['compare']:
-    os.execv(os.environ['REAL_MEASURER'], [os.environ['REAL_MEASURER'], *argv])
-if argv[:1] != ['measure']:
-    raise SystemExit('usage')
-path = argv[argv.index('--path') + 1]
-out = Path(argv[argv.index('--out') + 1])
-(out / 'raw').mkdir(parents=True)
-shutil.copyfile(home / 'tables' / 'identity.json', out / 'identity.json')
-shutil.copyfile(home / 'tables' / f'{path}.json', out / f'{path}.json')
-(out / 'run.json').write_text(json.dumps({'path': path, 'items': __ITEMS__}) + '\n')
-(out / 'raw' / f'{path}.jsonl.gz').write_bytes(gzip.compress(b'{}\n'))
-'''
+plan = json.loads(os.environ['FAKE_PLAN'])
+platform = Path(plan['platform'])
+PATHS = ('direct', 'ssh', 'tmux', 'ssh-tmux')
 
-FAKE_IDENTITY_ONLY = r'''
-import os, sys
-from pathlib import Path
-argv = sys.argv[1:]
-if argv == ['identity']:
-    sys.stdout.write(Path(os.environ['FAKE_HOME'], 'identity.json').read_text())
-    raise SystemExit(0)
-if argv[:1] == ['measure']:
-    Path(os.environ['FAKE_HOME'], 'run', 'MEASURED').write_text('started')
-    raise SystemExit(0)
-raise SystemExit('not reached')
-'''
+def put(path, text):
+    """Complete or absent."""
+    path.with_name(path.name + '.new').write_text(text)
+    os.replace(path.with_name(path.name + '.new'), path)
 
-FAKE_OMIT_PATH = r'''
-import json, os, sys
-from pathlib import Path
-argv = sys.argv[1:]
-home = Path(os.environ['FAKE_HOME'])
-if argv == ['identity']:
-    sys.stdout.write((home / 'identity.json').read_text())
-    raise SystemExit(0)
-if argv[:1] != ['measure']:
-    raise SystemExit('usage')
-path = argv[argv.index('--path') + 1]
-out = Path(argv[argv.index('--out') + 1])
-out.mkdir(parents=True, exist_ok=True)
-(out / 'raw').mkdir(exist_ok=True)
-(out / 'identity.json').write_text((home / 'identity.json').read_text())
-(out / 'run.json').write_text(json.dumps({'path': path, 'items': __ITEMS__}) + '\n')
-if path == '__OMIT__':
-    raise SystemExit(0)
-(out / f'{path}.json').write_text('{}')
-(out / 'raw' / f'{path}.jsonl.gz').write_bytes(b'')
-'''
-
-FAKE_SLEEP = r'''
-import json, os, signal, sys, time
-from pathlib import Path
-argv = sys.argv[1:]
-home = Path(os.environ['FAKE_HOME'])
-
-def kernel_start(pid):
+def owner(pid):
     stat = Path(f'/proc/{pid}/stat').read_bytes().rsplit(b') ', 1)[1].split()
-    return stat[19].decode('ascii')
+    return json.dumps({'pid': pid, 'start': stat[19].decode('ascii')})
 
 if argv == ['identity']:
-    sys.stdout.write((home / 'identity.json').read_text())
+    if 'occupy' in plan:
+        (home / 'run' / plan['occupy']).mkdir()
+    sys.stdout.write((platform / 'identity.json').read_text())
+    raise SystemExit(0)
+if argv[:1] == ['compare'] and len(argv) == 3:
+    expected, actual = Path(argv[1]), Path(argv[2])
+    for path in PATHS:
+        if (expected / f'{path}.json').read_bytes() != (actual / f'{path}.json').read_bytes():
+            print(f'fake compare: {path} table differs')
+            raise SystemExit(1)
+    print('fake compare: four tables equal')
     raise SystemExit(0)
 if argv[:1] != ['measure']:
-    raise SystemExit('usage')
+    raise SystemExit('fake measurer: usage')
 path = argv[argv.index('--path') + 1]
 out = Path(argv[argv.index('--out') + 1])
+
+if 'hold' in plan:
+    sshd = 0
+
+    def stop(_signum, _frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        put(out / 'cleaning', '')
+        if sshd:
+            os.kill(sshd, signal.SIGTERM)
+            os.waitpid(sshd, 0)
+        time.sleep(plan['clean_up'])
+        put(out / 'cleaned', '')
+        raise SystemExit(1)
+
+    out.mkdir()
+    signal.signal(signal.SIGTERM, stop)
+    put(out / 'fake.owner.json', owner(os.getpid()))
+    sshd = os.fork()
+    if sshd == 0:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        os.setsid()
+        time.sleep(120)
+        os._exit(0)
+    put(out / 'sshd.owner.json', owner(sshd))
+    if plan.get('half_record') == path:
+        put(out / 'measurer.owner.json', '')
+    elif plan.get('record', True):
+        put(out / 'measurer.owner.json', owner(os.getpid()))
+    put(out / 'ready', '')
+    if plan.get('fail') == path:
+        deadline = time.monotonic() + 30
+        while not all((out.parent / name / 'ready').is_file() for name in PATHS) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        os.kill(sshd, signal.SIGTERM)
+        os.waitpid(sshd, 0)
+        raise SystemExit(3)
+    time.sleep(plan['hold'])
+    raise SystemExit('fake measurer: never stopped')
+
 (out / 'raw').mkdir(parents=True)
-me = os.getpid()
-(out / 'measurer.owner.json').write_text(json.dumps({'pid': me, 'start': kernel_start(me)}))
-child = os.fork()
-if child == 0:
-    os.setsid()
-    pid = os.getpid()
-    (out / 'sshd.owner.json').write_text(json.dumps({'pid': pid, 'start': kernel_start(pid)}))
-    time.sleep(120)
-    raise SystemExit(0)
+shutil.copyfile(platform / 'identity.json', out / 'identity.json')
+raw = b'' if plan.get('empty_raw') == path else gzip.compress(b'{}\n')
+digest = hashlib.sha256(b'another report' if plan.get('other_raw') == path else raw).hexdigest()
+(out / 'run.json').write_text(json.dumps({
+    'path': 'direct' if plan.get('other_path') == path else path, 'items': plan['items'], 'raw_sha256': digest}))
+if plan.get('omit') != path:
+    shutil.copyfile(platform / f'{path}.json', out / f'{path}.json')
+    (out / 'raw' / f'{path}.jsonl.gz').write_bytes(raw)
+'''
 
-def stop(_signum, _frame):
-    try:
-        os.kill(child, signal.SIGTERM)
-        os.waitpid(child, 0)
-    except (ProcessLookupError, ChildProcessError):
-        pass
-    raise SystemExit(1)
+HARNESS = r'''
+"""Runs the runner's main() with one step timed: every refusal, stop and record is the runner's own."""
+import importlib.util, os, signal, subprocess, sys, time
+from pathlib import Path
+sys.dont_write_bytecode = True
+runner, seam, options = sys.argv[1], sys.argv[2], sys.argv[3:]
+run = Path(options[options.index('--out') + 1])
+spec = importlib.util.spec_from_file_location('side_by_side', runner)
+side = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(side)
+real_write, real_popen = side.regenerate.write, subprocess.Popen
 
-signal.signal(signal.SIGTERM, stop)
-if path == '__FAIL__':
-    time.sleep(__DELAY__)
-    os.kill(child, signal.SIGTERM)
-    os.waitpid(child, 0)
-    raise SystemExit(3)
-time.sleep(__HOLD__)
+def wait_ready(*names):
+    deadline = time.monotonic() + 30
+    while not all((run / name / 'ready').is_file() for name in names):
+        if time.monotonic() > deadline:
+            raise SystemExit(f'harness: {names} never became ready')
+        time.sleep(0.02)
+
+def write(path, value):
+    if seam == 'owner-late' and path.name == 'tmux.owner.json':
+        wait_ready('tmux')
+    real_write(path, value)
+    if seam == 'signal-after-first' and path.name == 'direct.owner.json':
+        os.kill(os.getpid(), signal.SIGTERM)
+
+def popen(argv, *args, **kwargs):
+    if seam == 'start-fails' and 'measure' in argv and 'tmux' in argv:
+        wait_ready('direct', 'ssh')
+        raise OSError('planted: tmux did not start')
+    return real_popen(argv, *args, **kwargs)
+
+side.regenerate.write, subprocess.Popen = write, popen
+try:
+    sys.exit(side.main(options))
+except (OSError, ValueError, RuntimeError) as error:
+    print(f'terminal-width regeneration: {error}', file=sys.stderr)
+    sys.exit(1)
 '''
 
 
@@ -336,7 +425,7 @@ class CheckPhase(unittest.TestCase):
         self._runs_in_a_product_tree_and_passes_the_options()
 
     def _runs_in_a_product_tree_and_passes_the_options(self):
-        work = scratch()
+        work = Path(tempfile.mkdtemp(prefix='t07s1-'))
         try:
             repo = work / 'repo'
             product = repo / 'scripts' / 'product'
