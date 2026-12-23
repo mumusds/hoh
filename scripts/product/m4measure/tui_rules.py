@@ -410,6 +410,7 @@ TRACE = {
     'Sight.text': From('R', ('driver:sight.text',)),
     'Sight.block': From('R', ('driver:sight.block',)),
     'Sight.offset': From('R', ('driver:sight.grapheme_offset',)),
+    'Sight.event': From('R', ('driver:sight.event_seq',)),
     'Model.paced': From('R', ('driver:phase.size', 'driver:input.mono_ns', 'driver:frame.mono_ns'), (
         'driver:input.key', 'driver:outcome.of')),
     'Detach.exit': From('D', ('driver:tui_exit.mono_ns',)),
@@ -467,7 +468,7 @@ OUTPUTS = {
         ('marker', 'name'), ('view', 'view'), ('via', 'via'), ('size', 'size'), ('action_mono_ns', 'action'),
         ('frame_mono_ns', 'frame'), ('row', 'row'), ('text', 'text'))},
     'anchor_facts': {
-        'round_trips.view': _PAIRED, 'edits.committed': ('Event.at', 'Sight.frame') + _PAIRED,
+        'round_trips.view': _PAIRED, 'edits.events_drawn': ('Event.seq', 'Sight.event') + _PAIRED,
         **{f'{group}.{end}.{k}': (f'Sight.{field}',) + _PAIRED for group in ('round_trips', 'edits')
            for end in ('before', 'after')
            for k, field in (('block', 'block'), ('grapheme_offset', 'offset'), ('text', 'text'), ('row', 'row'))}},

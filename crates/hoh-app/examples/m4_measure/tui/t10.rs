@@ -399,6 +399,24 @@ fn marker_on(row: &str, m: &Marker) -> Option<String> {
     row.get(from..from + m.text.len()).map(str::to_owned)
 }
 
+/// The latest event a screen shows: the number after the count in its status row, `事件 N · #seq` (app.rs paint_standard).
+fn event(f: &Frame) -> Option<u64> {
+    let (count, rest) = f.rows.last()?.split_once("事件 ")?.1.split_once(" · #")?;
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    count.parse::<u64>().ok()?;
+    rest[..end].parse().ok()
+}
+
+/// What a `sight` line says of its frame: the screen row, the text there, its offset in the block, the latest event shown.
+struct Place {
+    row: usize,
+    text: String,
+    offset: u64,
+    event: u64,
+}
+
 struct Confirmation<'a> {
     input: u64,
     name: String,
@@ -589,14 +607,14 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         }
     }
 
-    /// A `sight` line: what the frame `of` shows at `row`, in the block at `offset`.
-    fn sight(&self, of: u64, via: &str, name: Option<&str>, row: usize, text: &str, offset: u64) {
+    /// A `sight` line: what the frame `of` shows of the block.
+    fn sight(&self, of: u64, via: &str, name: Option<&str>, place: &Place) {
         let what = if name.is_some() { "marker" } else { "anchor" };
         self.section.env.line(
             "sight",
             Some(of),
-            json!({"what": what, "view": self.view, "via": via, "name": name, "row": row, "text": text,
-                   "block": self.plan.block_id, "grapheme_offset": offset}),
+            json!({"what": what, "view": self.view, "via": via, "name": name, "row": place.row, "text": place.text,
+                   "block": self.plan.block_id, "grapheme_offset": place.offset, "event_seq": place.event}),
         );
     }
 
@@ -606,12 +624,18 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         self.now()?;
         let found = self.seen.last().and_then(|(f, seq)| {
             let b = plan.body(f)?;
-            Some((*seq, b, body_text(&f.rows[b.at])?.to_owned()))
+            let place = Place {
+                row: b.at,
+                text: body_text(&f.rows[b.at])?.to_owned(),
+                offset: b.offset,
+                event: event(f)?,
+            };
+            Some((*seq, place))
         });
-        let Some((of, b, text)) = found else {
+        let Some((of, place)) = found else {
             return Err(Stop::Required("T10 anchor".into()).into());
         };
-        self.sight(of, via, None, b.at, &text, b.offset);
+        self.sight(of, via, None, &place);
         Ok(())
     }
 
@@ -671,7 +695,7 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
                 plan.top(f) == Some(0)
             }
         })?;
-        let (of, (at, text, offset)) = self.sighted(name, |f| {
+        let (of, place) = self.sighted(name, |f| {
             let b = plan.body(f)?;
             let (at, i) = if last {
                 (b.at + usize::try_from(b.count - 1).ok()?, b.next() - 1)
@@ -679,10 +703,14 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
                 (b.at, b.first())
             };
             let shown = f.rows.get(at)?.strip_prefix("  ")?;
-            let text = marker_on(shown, marker)?;
-            Some((at, text, i * ROW + shown.find("M4T10-")? as u64))
+            Some(Place {
+                row: at,
+                text: marker_on(shown, marker)?,
+                offset: i * ROW + shown.find("M4T10-")? as u64,
+                event: event(f)?,
+            })
         })?;
-        self.sight(of, "page", Some(&marker.name), at, &text, offset);
+        self.sight(of, "page", Some(&marker.name), &place);
         Ok(())
     }
 
@@ -703,11 +731,16 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         self.act("ask", b"\r", format!("search {}", marker.name), move |f| {
             plan.open(f) && f.rows.iter().any(|r| r.starts_with(&status))
         })?;
-        let (of, (at, offset, text)) = self.sighted(&format!("hit {}", marker.name), |f| {
-            let (at, offset) = plan.hit(f, marker)?;
-            Some((at, offset, marker_on(&f.rows[at], marker)?))
+        let (of, place) = self.sighted(&format!("hit {}", marker.name), |f| {
+            let (row, offset) = plan.hit(f, marker)?;
+            Some(Place {
+                row,
+                text: marker_on(&f.rows[row], marker)?,
+                offset,
+                event: event(f)?,
+            })
         })?;
-        self.sight(of, "search", Some(&marker.name), at, &text, offset);
+        self.sight(of, "search", Some(&marker.name), &place);
         Ok(())
     }
 
