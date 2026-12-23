@@ -81,7 +81,7 @@ use crate::proxy_replay::{digest, removed};
 use crate::schema::{Reason, STAMP_MAX, tags};
 use crate::screen::{Frame, PROMPT, Predicate, Screen, Size};
 use crate::tui_env::{
-    self, Chunk, Decoder, Env, Live, Master, Recv, Start, hold_file, registration,
+    self, Chunk, Decoder, Env, Live, Master, Recv, Start, burst_file, hold_file, registration,
 };
 
 pub type R<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -1739,7 +1739,12 @@ enum Program {
 impl Program {
     fn parse(raw: &[u8], value: &Value) -> R<Self> {
         if value.is_object() {
-            return Ok(Self::Blocks(Box::new(t05::Plan::parse(raw)?)));
+            return match value["scenario"].as_str() {
+                Some(t10::NAME) => Ok(Self::Block(Box::new(t10::Plan::parse(raw)?))),
+                // The T05 parser checks its own tag, and words every refusal of its plan.
+                Some("t05-blocks") => Ok(Self::Blocks(Box::new(t05::Plan::parse(raw)?))),
+                _ => Err("no scenario of that name".into()),
+            };
         }
         let phases = parse_plan(value)?;
         validate_plan(&phases)?;

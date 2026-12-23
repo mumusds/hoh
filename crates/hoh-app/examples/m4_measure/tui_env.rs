@@ -73,6 +73,8 @@ pub enum Name {
     Exact(&'static str),
     /// `hold-<cols>x<rows>-<n>.<this>` ([`hold_file`]): a held input's file, the orchestrator's answers to it.
     Hold(&'static str),
+    /// `burst-<cols>x<rows>.<this>` ([`burst_file`]): a size's event load, the orchestrator's answers to it.
+    Burst(&'static str),
     /// The proxy's own file at the name the driver gives it (the proxy's ready file, its journal and its stderr): a proxy
     /// started without a driver has them beside its capture too, so they do not make a directory a driver's.
     Proxy(&'static str),
@@ -96,6 +98,9 @@ pub const PROTOCOL: &[Name] = &[
     Name::Hold("json"),
     Name::Hold("on"),
     Name::Hold("off"),
+    Name::Burst("json"),
+    Name::Burst("on"),
+    Name::Burst("off"),
     // Its proxy's, at the names it gives it.
     Name::Exact(PROXY_STDOUT),
     Name::Proxy(proxy_env::JOURNAL),
@@ -117,18 +122,24 @@ pub fn hold_file(k: &str, ext: &str) -> String {
     format!("hold-{k}.{ext}")
 }
 
+/// The file of `size`'s event load (scenario `t10-block`) with the extension `ext` of [`Name::Burst`]: the driver asks for
+/// the load (`json`), the orchestrator writes when its first event was seen (`on`) and when its last one was (`off`).
+pub fn burst_file(size: Size, ext: &str) -> String {
+    format!("burst-{}.{ext}", size.name())
+}
+
 /// Whether `name` makes a directory a driver's run: one of the driver's files ([`PROTOCOL`], not the proxy's own), or the
 /// sibling a write leaves when it is killed before its rename (`Store::write_proved`: the file's name with the extension
 /// `tmp`; the orchestrator's `release` has no extension, its sibling is `release.tmp`).
 pub fn protocol_file(name: &str) -> bool {
     let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let sized = |size: &str| {
+        size.split_once('x')
+            .is_some_and(|(cols, rows)| number(cols) && number(rows))
+    };
     let hold = |k: &str| {
-        k.rsplit_once('-').is_some_and(|(size, n)| {
-            number(n)
-                && size
-                    .split_once('x')
-                    .is_some_and(|(cols, rows)| number(cols) && number(rows))
-        })
+        k.rsplit_once('-')
+            .is_some_and(|(size, n)| number(n) && sized(size))
     };
     let listed = |name: &str| {
         PROTOCOL.iter().any(|known| match known {
@@ -137,6 +148,10 @@ pub fn protocol_file(name: &str) -> bool {
                 .strip_prefix("hold-")
                 .and_then(|rest| rest.strip_suffix(ext)?.strip_suffix('.'))
                 .is_some_and(hold),
+            Name::Burst(ext) => name
+                .strip_prefix("burst-")
+                .and_then(|rest| rest.strip_suffix(ext)?.strip_suffix('.'))
+                .is_some_and(sized),
             Name::Proxy(_) => false,
         })
     };
@@ -1228,6 +1243,9 @@ mod tests {
         }
         for ext in ["json", "on", "off"] {
             assert!(protocol_file(&hold_file("180x40-12", ext)), "{ext}");
+            let size = Size::parse("180x40").unwrap();
+            assert_eq!(burst_file(size, ext), format!("burst-180x40.{ext}"));
+            assert!(protocol_file(&burst_file(size, ext)), "{ext}");
         }
         for name in [
             "",
@@ -1237,6 +1255,9 @@ mod tests {
             "proxy-ready.tmp",
             PROXY_STDERR,
             "release.json",
+            "burst-.json",
+            "burst-80x24-1.json",
+            "burst-80x24.txt",
             "hold-.json",
             "hold-80x24.json",
             "hold-80x24-.json",

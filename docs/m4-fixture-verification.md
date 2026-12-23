@@ -396,7 +396,7 @@ S2-B 修复 4 的两次槽位会话共 10 次，全绿；修复 2 时 30 个测�
 | 生产者 | 种类（字段） |
 | --- | --- |
 | 代理（24 种，42 个字段，含 r6 阶段 A 的 B4 字段，见下） | `begin`（pid、start_time、boot_id、time_ns、capture_cap、cap_option、capture：`on` 或 `off`，B7，见 r6 阶段 C）；`accept`；`connect`、`connect_failed`（why）；`client_read`（offset：已从客户端接受的字节）、`host_write`（offset：其中已写给 host 的字节）；`request`（method、path、query：解码后每键一值、query_repeated：解码后重复的键）、`request_head`（length：头部与声明正文的字节、range：`bytes=a-b` 为 `[a, b]` 或 null）、`command`（name、command_id，`POST /v1/commands` 的正文读完时）；`response`（status、media：json/sse/other，响应头完整转发时）、`body`（offset：已写给客户端的正文字节，去分块，trailer 不算）、`event`（id、data_bytes、json、text_bytes，完成它的字节转发时）、`body_end`（items：JSON 页的 `items` 数、watermark：getRun 的水位，正文最后一个字节及 trailer 转发时）；`invalid`（why，连接、请求或响应的事实不可读）；`stray`（side、bytes）；`client_eof`、`client_close`（客户端完全关闭，代理看到挂断时）、`host_shut`（客户端的 EOF 传给 host）、`host_eof`、`client_shut`（host 的 EOF 传给客户端）、`relay_end`；`stop`；`swap_back`（restored）；`exit`（status） |
-| 驱动（25 种，41 个字段） | `begin`（pid、start_time、boot_id、time_ns、capture_cap、cap_option、capture）；`plan`（bound_ns、settle_ns）；`proxy`（pid、start_time）；`release`；`phase`（size）；`attach`；`child`（pid）；`tui`（unit、pid、start_time）；`registered`（unit、pid、start_time）；`input`（key、expected、single_line，写入之前）；`out`（read_ns：读时刻、offset：已解析的输出字节，解析之后）；`frame`（end：show_cup/hide、size、cursor、editor，该块输出里的每个帧结束）；`outcome`（status：seen/late/premature）；`timeout`；`settle`（outcome：quiet/cap/eof；stable_mono_ns：quiet 的稳定时刻，否则 null）；`check`（ok）；`enter`、`restore`、`lock_held`、`lock_free`（S3-A 的脱离时刻与锁窗口，S2-B 的驱动不写）；`hangup`（master_closed）；`tui_exit`、`proxy_exit`（exit、signal、killed）；`stop`（why：signal、`predicate: …`、`observation_invalid: …`、`error: …`）；`exit`（status） |
+| 驱动（26 种，49 个字段） | `begin`（pid、start_time、boot_id、time_ns、capture_cap、cap_option、capture）；`plan`（bound_ns、settle_ns）；`proxy`（pid、start_time）；`release`；`phase`（size）；`attach`；`child`（pid）；`tui`（unit、pid、start_time）；`registered`（unit、pid、start_time）；`input`（key、expected、single_line，写入之前）；`out`（read_ns：读时刻、offset：已解析的输出字节，解析之后）；`frame`（end：show_cup/hide、size、cursor、editor，该块输出里的每个帧结束）；`outcome`（status：seen/late/premature）；`timeout`；`settle`（outcome：quiet/cap/eof；stable_mono_ns：quiet 的稳定时刻，否则 null）；`check`（ok）；`sight`（what：marker/anchor、view：workspace/focus、via：search/page/round_trip/edit、name：first/middle/last 或 null、row、text、block、grapheme_offset，场景 `t10-block` 在 `of` 指的帧上看到的大块位置，见 S2-C C1）；`enter`、`restore`、`lock_held`、`lock_free`（S3-A 的脱离时刻与锁窗口，S2-B 的驱动不写）；`hangup`（master_closed）；`tui_exit`、`proxy_exit`（exit、signal、killed）；`stop`（why：signal、`predicate: …`、`observation_invalid: …`、`error: …`）；`exit`（status） |
 
 运行身份、登记的 TUI、锁窗口与 Enter/退出/恢复时刻都是驱动日志的行；`D/ready.json`、`D/tui.json` 只供编排的读回，判定不读。
 
@@ -800,7 +800,7 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
 - 令牌（B3、C1）：驱动在测量前从 `<project>/.hoh/host.json`（被测 host 的客户端读的同一文件，只拿路径）把令牌读进内存；不足
   16 字节或含非可打印 ASCII 即 `token_invalid`，不测量；计划文件是输出，含令牌（原字节、JSON 字符串、或键入后的草稿行）即
   `token_in_plan`，不测量，只留 `token-verdict.json`；字节与字符串在解析计划之前查，因为解析的拒绝信息会写出它拒绝的值。
-  写出之前落盘的每个协议文件（驱动的 `driver-plan.json`、`ready.json`、`tui.json`、`hold-*.json`，代理的 `proxy-ready.json`）
+  写出之前落盘的每个协议文件（驱动的 `driver-plan.json`、`ready.json`、`tui.json`、`hold-*.json`、`burst-*.json`，代理的 `proxy-ready.json`）
   只经 `proxy_env::Store::write_proved`（修订 5 C7.4，R-1503）：先在内存里生成，原字节与其中每个 JSON 字符串字面量解码后的值
   （键、重复的键也算）都对 host 令牌查过才写；命中即不写该文件，记 `token_in_protocol_file`（`in` 是文件名），运行照样收尾后以
   INVALID 结束，只有 `token-verdict.json`（代理在就绪之前就此结束，套接字名换回）。代理拒绝的协议文件使整轮 INVALID（修订 6 C9.5，
@@ -814,7 +814,7 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   | --- | --- | --- |
   | `Text` | PTY 输出里转义序列之外的可打印字节，整轮一条流（跨块、跨光标移动的出现都找得到） | tui.rs:1023（`Section::decoded`） |
   | `Rows` | 屏幕各行无分隔相接的文字，每个帧结束处与每块之后（折行的文字是完整的） | tui.rs:1026（`Section::decoded`） |
-  | `Json` | 重放段等到的文件里每个 JSON 字符串（登记、挂起文件） | tui.rs:890（`Section::wait_file`） |
+  | `Json` | 重放段等到的文件里每个 JSON 字符串（登记、挂起文件、负载文件） | tui.rs:890（`Section::wait_file`） |
   | `Journal` | 重放发布的每行日志里每个 JSON 字符串 | tui_replay.rs:332（`replay_buffers`） |
 
 - 日志（A1.1、B1）：实时与重放从同一批调用写出同一份日志。时刻是代码自己的戳：输入的可见时刻是第一个满足谓词的 `frame` 行的
@@ -824,8 +824,8 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   （否则 `line_fields`，两半相同）。编排者写的 `tui-registered.json` 只贡献 `registered` 行的 unit、pid、start_time 三个字段
   （`tui_env::registration`）：对象多一个键、少一个键或类型不符，驱动就写 `stop` 并以 1 退出，不写 `registered` 行。
 - 驱动的文件（修订 6 C9.3，R-1602）：`tui_env::PROTOCOL` 是唯一一张表，驱动的每个写出处、等待处与它替代理指定的文件名都用它的
-  常量或 `hold_file`：`driver-plan.json`、`driver-pty.bin`、`driver.jsonl`、`driver-calls.jsonl`、`ready.json`、`release`、
-  `tui.json`、`tui-registered.json`、`hold-<列>x<行>-<n>.json/.on/.off`、`proxy-ready.json`、`proxy.stdout`、`proxy.stderr`、
+  常量、`hold_file` 或 `burst_file`：`driver-plan.json`、`driver-pty.bin`、`driver.jsonl`、`driver-calls.jsonl`、`ready.json`、`release`、
+  `tui.json`、`tui-registered.json`、`hold-<列>x<行>-<n>.json/.on/.off`、`burst-<列>x<行>.json/.on/.off`、`proxy-ready.json`、`proxy.stdout`、`proxy.stderr`、
   `token-verdict.json`、`driver-invalid.json`、代理的日志 `proxy.jsonl`，以及写出中被杀时留下的同名 `.tmp`（`release` 的是
   `release.tmp`，R-1751）。其中 `proxy-ready.json`、`proxy.stderr` 与 `proxy.jsonl` 是代理自己的文件，不经驱动单独启动的代理也把它们
   放在捕获旁（组件测试即如此），所以在表里供驱动的代码取名，但不使目录成为驱动的运行。两个模块可以各有同名的常量（`JOURNAL`），表与
@@ -1021,14 +1021,26 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   | `Event.request` | R | `proxy:request.seq` | `proxy:event.of` |
   | `Event.seq` | R | `proxy:event.id` | — |
   | `Event.text_bytes` | R | `proxy:event.text_bytes` | — |
-  | `Model.sent` | R | `driver:phase.size` | `driver:input.seq`、`driver:phase.seq` |
-  | `Sample.size`、`Sample.id` | R | `driver:phase.size` | `driver:input.seq`、`driver:input.single_line`、`driver:phase.seq`、`driver:outcome.status`、`driver:check.ok`、`driver:plan.bound_ns` |
-  | `Sample.start` | R | `driver:input.mono_ns` | `driver:outcome.status`、`driver:check.ok`、`driver:input.single_line`、`driver:plan.bound_ns` |
-  | `Sample.visible` | R | `driver:frame.mono_ns` | `driver:outcome.of`、`driver:outcome.status`、`driver:check.ok`、`driver:input.single_line`、`driver:plan.bound_ns` |
-  | `Sample.read` | R | `driver:out.read_ns` | `driver:outcome.of`、`driver:outcome.status`、`driver:check.ok`、`driver:input.single_line`、`driver:plan.bound_ns` |
-  | `Sample.frame_index` | R | `driver:frame.seq` | `driver:outcome.of`、`driver:outcome.status`、`driver:check.ok`、`driver:input.single_line`、`driver:plan.bound_ns` |
-  | `Sample.input` | R | `driver:input.key` | `driver:outcome.status`、`driver:check.ok`、`driver:input.single_line`、`driver:plan.bound_ns` |
-  | `Sample.expected` | R | `driver:input.expected` | `driver:outcome.status`、`driver:check.ok`、`driver:input.single_line`、`driver:plan.bound_ns` |
+  | `Event.at` | R | `proxy:event.mono_ns` | — |
+  | `Model.sent` | R | `driver:phase.size` | `driver:input.seq`、`driver:phase.seq`、`driver:input.key` |
+  | `Sample.size`、`Sample.id` | R | `driver:phase.size` | `driver:input.seq`、`driver:input.single_line`、`driver:phase.seq`、`driver:outcome.status`、`driver:check.ok`、`driver:plan.bound_ns`、`driver:input.key` |
+  | `Sample.start` | R | `driver:input.mono_ns` | `driver:outcome.status`、`driver:check.ok`、`driver:input.single_line`、`driver:plan.bound_ns`、`driver:input.key` |
+  | `Sample.visible` | R | `driver:frame.mono_ns` | `driver:outcome.of`、`driver:outcome.status`、`driver:check.ok`、`driver:input.single_line`、`driver:plan.bound_ns`、`driver:input.key` |
+  | `Sample.read` | R | `driver:out.read_ns` | `driver:outcome.of`、`driver:outcome.status`、`driver:check.ok`、`driver:input.single_line`、`driver:plan.bound_ns`、`driver:input.key` |
+  | `Sample.frame_index` | R | `driver:frame.seq` | `driver:outcome.of`、`driver:outcome.status`、`driver:check.ok`、`driver:input.single_line`、`driver:plan.bound_ns`、`driver:input.key` |
+  | `Sample.input` | R | `driver:input.key` | `driver:outcome.status`、`driver:check.ok`、`driver:input.single_line`、`driver:plan.bound_ns`、`driver:input.key` |
+  | `Sample.expected` | R | `driver:input.expected` | `driver:outcome.status`、`driver:check.ok`、`driver:input.single_line`、`driver:plan.bound_ns`、`driver:input.key` |
+  | `Sight.size` | R | `driver:phase.size` | — |
+  | `Sight.view` | R | `driver:sight.view` | — |
+  | `Sight.via` | R | `driver:sight.via` | — |
+  | `Sight.name` | R | `driver:sight.name` | `driver:sight.what` |
+  | `Sight.action` | R | `driver:input.mono_ns` | `driver:input.key` |
+  | `Sight.frame` | R | `driver:frame.mono_ns` | `driver:sight.of` |
+  | `Sight.row` | R | `driver:sight.row` | — |
+  | `Sight.text` | R | `driver:sight.text` | — |
+  | `Sight.block` | R | `driver:sight.block` | — |
+  | `Sight.offset` | R | `driver:sight.grapheme_offset` | — |
+  | `Model.paced` | R | `driver:phase.size`、`driver:input.mono_ns` | `driver:input.key` |
   | `Detach.exit` | D | `driver:tui_exit.mono_ns` | — |
   | `Detach.enter` | S3-A | `driver:enter.mono_ns` | — |
   | `Detach.restore` | S3-A | `driver:restore.mono_ns` | — |
@@ -1153,6 +1165,25 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
     | `input_samples.samples.timer`、`input_samples.samples.start_reader`、`input_samples.timer` | `Model.driver` | 驱动 `begin` 行的身份（R4 `driver.start`、`run.identity`）；整轮一个值 |
     | `input_samples.samples.kind`、`input_samples.samples.clock` | — | 常量（`input`、`outer_pty`），不取自任何行 |
     | `input_samples.renderer` | `Model.tui` | 登记的 TUI，同 `detach_sample.tui` |
+    | `marker_facts.reaches.marker` | `Sight.name` | `sight` 行的 `name`；主线程写的 `sight` 行自己的字段：这一帧屏幕的内容由重放的 Screen 从捕获的字节重算，次序被重新执行；没有别的线程写这种行 |
+    | `marker_facts.reaches.view` | `Sight.view`、`Sight.name` | 脚本此刻所在的视图，主线程写的 `sight` 行自己的字段：这一帧屏幕的内容由重放的 Screen 从捕获的字节重算，次序被重新执行；没有别的线程写这种行 |
+    | `marker_facts.reaches.via` | `Sight.via`、`Sight.name` | 到达方式，推导核对它与引出它的键相符；主线程写的 `sight` 行自己的字段：这一帧屏幕的内容由重放的 Screen 从捕获的字节重算，次序被重新执行；没有别的线程写这种行 |
+    | `marker_facts.reaches.size` | `Sight.size`、`Sight.name` | 引出它的输入所属的 `phase` 行；阶段的次序被重新执行 |
+    | `marker_facts.reaches.action_mono_ns` | `Sight.action`、`Sight.name` | 该帧之前最后一个 `input` 行的戳，写入之前由主线程取；推导拒绝早于它的帧 |
+    | `marker_facts.reaches.frame_mono_ns` | `Sight.frame`、`Sight.name` | `of` 指的 `frame` 行自己的戳（B1）；读线程何时交块只会让它变晚 |
+    | `marker_facts.reaches.row` | `Sight.row`、`Sight.name` | 主线程写的 `sight` 行自己的字段：这一帧屏幕的内容由重放的 Screen 从捕获的字节重算，次序被重新执行；没有别的线程写这种行 |
+    | `marker_facts.reaches.text` | `Sight.text`、`Sight.name` | 主线程写的 `sight` 行自己的字段：这一帧屏幕的内容由重放的 Screen 从捕获的字节重算，次序被重新执行；没有别的线程写这种行 |
+    | `anchor_facts.round_trips.view` | `Sight.via`、`Sight.view`、`Sight.size` | 往返的两个 `sight` 行按日志次序成对，只由主线程写，次序被重新执行；两行须同一视图与尺寸 |
+    | `anchor_facts.round_trips.before.block`、`anchor_facts.round_trips.after.block`、`anchor_facts.edits.before.block`、`anchor_facts.edits.after.block` | `Sight.block`、`Sight.via`、`Sight.view`、`Sight.size` | 主线程写的 `sight` 行自己的字段：这一帧屏幕的内容由重放的 Screen 从捕获的字节重算，次序被重新执行；没有别的线程写这种行 |
+    | `anchor_facts.round_trips.before.grapheme_offset`、`anchor_facts.round_trips.after.grapheme_offset`、`anchor_facts.edits.before.grapheme_offset`、`anchor_facts.edits.after.grapheme_offset` | `Sight.offset`、`Sight.via`、`Sight.view`、`Sight.size` | 主线程写的 `sight` 行自己的字段：这一帧屏幕的内容由重放的 Screen 从捕获的字节重算，次序被重新执行；没有别的线程写这种行 |
+    | `anchor_facts.round_trips.before.text`、`anchor_facts.round_trips.after.text`、`anchor_facts.edits.before.text`、`anchor_facts.edits.after.text` | `Sight.text`、`Sight.via`、`Sight.view`、`Sight.size` | 主线程写的 `sight` 行自己的字段：这一帧屏幕的内容由重放的 Screen 从捕获的字节重算，次序被重新执行；没有别的线程写这种行 |
+    | `anchor_facts.round_trips.before.row`、`anchor_facts.round_trips.after.row`、`anchor_facts.edits.before.row`、`anchor_facts.edits.after.row` | `Sight.row`、`Sight.via`、`Sight.view`、`Sight.size` | 主线程写的 `sight` 行自己的字段：这一帧屏幕的内容由重放的 Screen 从捕获的字节重算，次序被重新执行；没有别的线程写这种行 |
+    | `anchor_facts.edits.committed` | `Event.at`、`Sight.frame`、`Sight.via`、`Sight.view`、`Sight.size` | 代理转发完的事件中，戳落在编辑前后两帧之间的个数；跨线程只比较时刻，从不比较 seq |
+    | `pace_facts.sizes.size` | `Model.paced` | `phase` 行；`input` 行只由主线程写，次序被重新执行 |
+    | `pace_facts.sizes.inputs` | `Model.paced` | 该尺寸的定时 `input` 行数，不论看到没有；`input` 行只由主线程写，次序被重新执行 |
+    | `pace_facts.sizes.late_ns` | `Model.paced` | 每个定时 `input` 行自己的戳减去它的时隙；时隙只由第一个定时输入的戳与步长算出；`input` 行只由主线程写，次序被重新执行 |
+    | `pace_facts.sizes.span_ns` | `Model.paced` | 首末两个定时 `input` 行的戳之差；`input` 行只由主线程写，次序被重新执行 |
+    | `pace_facts.sizes.events` | `Model.paced`、`Event.at` | 戳落在首末两个定时输入之间的已转发事件数；跨线程只比较时刻 |
     | `input_verdict.terminal_p95` | `input_samples()` | `judge.terminal_p95` 对上面各字段的纯函数；p95 只看时延的多重集，与样本的次序无关 |
 
 - 变异（A1.9，第 7 项）：`tests/bundle/test_m4measure_bound.py` 的扫掠改报告的每个字段（绑定之前、绑定之后）与记录文件的每个字段（数 ±1、
@@ -1185,3 +1216,40 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
 - 限度：绑定之前（驱动退出到 `bind_run` 结束之间）有权写 `D` 的同一用户可以同时改写捕获、记录与日志使其自洽，这是伪造，不在范围内（上文的边界）；
   `tests/bundle` 的其余测试用合成日志，放进由那次真实捕获复制出的绑定目录，同样只经 `read_run` 得到模型（`test_m4measure_rebound.placed`）；
   内嵌的真实捕获只有 80x24 的两个输入，两个尺寸与两臂的真实运行在 Rust 测试里。
+
+### 大块场景 `t10-block`（M4-T10 S2-C C1，`tui/t10.rs`）
+
+驱动的计划是对象时，其 `scenario` 标签选定一个封闭的解析器：`t05-blocks`（M4-T05，不变）或 `t10-block`；别的名字与不带名字的对象
+一律拒绝（`Program::parse`、`tui_path.driver_argv`）。`t10-block` 的计划由 `tui_path.block_expectations` 写：只有公开的期望，三个
+标记周围的行按生产者的规则（`fixtures/tool20.py`）算出，再与 host 给出的字节核对，不同即 `ValueError`；驱动用自己的一份规则再核对
+一次。块只能是 5 MiB（组件）或 100 MiB（正式），每个尺寸的定时输入只能是 40 或 1000。
+
+会话：一次附着；先 Focus、后 Workspace，在两个视图里各以全屏打开块，End、Home 到 `last`、`first`，块内搜索 `first`、`middle`、
+`last`，从 `middle` 向后翻三页再翻回；然后 80x24 与 180x40 各一段限量负载。180x40 先搜索 `middle` 与 `last`，使命中时间按尺寸各有
+记录。全屏的块留在编辑器作用域之下，所以编辑时屏幕上仍有它的位置。
+
+步骤的类别由键决定，运行之前就定下（`t10.rs` `KEYS` 与 `tui_rules.T10_KEYS` 是同一张表，计划携带它，驱动拒绝另一张）：
+
+| 类别 | 键 | 含义 |
+| --- | --- | --- |
+| `paced` | `paced_type`、`paced_erase`、`paced_scope`、`paced_page` | 定时输入：是输入样本，按绝对时刻表发出 |
+| `input` | `find`、`query`、`ask`，以及 `resize` | 输入样本：在第一个显示**这个键自己的效果**的帧结束（提示框、到此为止的查询、客户端为该查询画的状态行），不等命中 |
+| `reach` | `reach_scope`、`reach_select`、`reach_open`、`reach_edge`、`reach_page`、`reach_back`、`reach_palette`、`reach_enter` | 走到某处的步骤：不进 `sent`，也不进样本；上限是自己的 60 s |
+
+慢的输入不会变成到达：类别只看键，从不看时间；超过上限的输入仍在 `sent` 里而没有样本，判定因此看到缺口。封闭表之外的
+`reach_*`、`paced_*` 键使运行 `OBSERVATION_INVALID`。搜索命中是到达：`marker_facts` 按尺寸给出它自己的两个时刻（按键与命中帧），
+不进输入的 p95。
+
+`sight` 行记录一帧里看到的块：标记（经搜索，或在页首、页尾），或锚点（正文首行，往返与编辑的前后各一行）。它在重放段内写，
+由重放从捕获的字节重算。`grapheme_offset` 是该行在块里的字节偏移：生产者的正文是 ASCII，一字节一个字素。推导核对 `of` 是引出它的
+键之后的真实帧、`via` 与该键相符、`name` 当且仅当是标记时非 null、`row` 在屏幕之内。`marker_facts` 不含生产者的 nonce：它是计划的，
+由调用者加上再交给 `tui_judge.marker_clause`。编辑的 `committed` 是代理在前后两帧之间转发给 TUI 的事件数，每个事件转发之前已提交。
+
+限量负载与时刻表：AC-015-05 的窗口是 50 ms，负载是每秒 40 个事件，即每 25 ms 一个，所以任何 50 ms 窗口里都有事件；每 30 ms 一个
+输入，短于一个窗口，所以窗口里也总有输入，而 30 与 25 不成倍数，输入相对事件的相位会走遍。每个尺寸驱动写
+`burst-<尺寸>.json`（size、events、rate），编排者让负载开始并在看到第一个事件时写 `.on`（`first_mono_ns`），在看到最后一个事件后写
+`.off`（`last_mono_ns`：最后一次看到负载未完的时刻）。40 个输入配 120 个事件，1000 个输入配 1300 个。负载没有盖住全部输入的运行
+是 `OBSERVATION_INVALID`。第 k 个定时输入的时隙是第一个的 `input` 行的戳加 k × 30 ms；上一个输入没看到之前不发下一个，所以会迟，
+迟了就立刻发，记录下来，从不补发；早于时隙的输入使推导无效。时延永远从该输入自己的 `input` 行（写入之前）算起，与时隙无关；
+`pace_facts` 报告每个输入比时隙晚多少。负载之中没有安静的屏幕：300 ms 安静规则只在附着和每个尺寸的末尾（负载之后）使用。
+负载中一个超过上限的输入记为 `late` 或 `timeout`，脚本至多再等 5 s 使状态到达，然后继续；它是 `sent` 而无样本。
