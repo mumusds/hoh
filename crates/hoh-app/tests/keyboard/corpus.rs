@@ -287,6 +287,10 @@ enum Fault {
         missing: usize,
         doubled: usize,
     },
+    /// hoh's canvas one column further behind the first head of the slot at `at`, its bytes and the terminal right.
+    Claimed {
+        at: (u16, u16),
+    },
     /// Answers nobody can read, and one nobody asked for after the frame's own.
     Garbled,
     Late,
@@ -327,6 +331,7 @@ impl Fault {
             Fault::Silent { .. } | Fault::Twice { .. } => "the first that does not fit",
             Fault::OneMore { .. } | Fault::Swapped { .. } => "the terminal reports",
             Fault::Garbled => "not a report",
+            Fault::Claimed { .. } => "hoh's canvas",
             Fault::Late => "more than the reports asked for",
             Fault::Sent => "hoh sent",
             Fault::Blanked => "hoh blanked the frame with",
@@ -450,11 +455,17 @@ impl Wire {
     }
 }
 
-/// What hoh wrote down of one frame: what it sent to blank the frame before, then the frame, and what it read back.
+/// What hoh's canvas claimed for one slot: its row and column, then each head with its columns, as hoh wrote them down
+/// from the frame it had just drawn.
+type Claim = (u16, u16, Vec<(String, u16)>);
+
+/// What hoh wrote down of one frame: what it sent to blank the frame before, then the frame, what its canvas claimed for
+/// each slot, and what it read back.
 #[derive(Debug, Default)]
 struct Record {
     clear: String,
     items: String,
+    heads: Vec<Claim>,
     reports: String,
 }
 
@@ -567,6 +578,7 @@ impl Session {
         let record = Record {
             clear: text("clear")?,
             items: text("items")?,
+            heads: serde_json::from_value(line["heads"].clone())?,
             reports: text("reports")?,
         };
         Ok((record, text("late")?))
@@ -1411,14 +1423,15 @@ fn reds(kind: Kind) -> R {
     transport::enforce();
     let _scope = transport::PathScope::enter();
     transport::activate(kind);
-    let [wide, four, combining, fallback, joined] = kinds()?;
+    let [wide, four, combining, fallback, joins] = kinds()?;
+    let joined = joins.key.clone();
     let narrow = first("letter", |p| p == [0x41], |_| true)?;
     let base = place(&[
         narrow,
         combining,
-        fallback,
+        fallback.clone(),
         wide.clone(),
-        joined,
+        joins,
         four.clone(),
     ])
     .remove(0);
@@ -1431,6 +1444,10 @@ fn reds(kind: Kind) -> R {
 
     type Change<'a> = Box<dyn Fn(&mut Vec<Placed>, &mut Vec<Slot>) + 'a>;
     let same = || -> Change { Box::new(|_, _| {}) };
+    let claimed = |i: usize| {
+        let at = (base[i].row, base[i].column);
+        Some(Fault::Claimed { at })
+    };
     let mut cases: Vec<(&str, Option<&str>, Change, Option<Fault>)> = vec![
         // The first frame of all: nothing was drawn before it, and its first two questions have no text between them.
         (
@@ -1457,6 +1474,18 @@ fn reds(kind: Kind) -> R {
             Some(FRAME),
             same(),
             Some(Fault::Garbled),
+        ),
+        (
+            "hoh's own columns one too many for an item the ruler joins",
+            Some(&joined),
+            same(),
+            claimed(4),
+        ),
+        (
+            "hoh's own columns one too many for a fallback",
+            Some(&fallback.key),
+            same(),
+            claimed(2),
         ),
         (
             "other bytes in hoh's own record",
@@ -1656,6 +1685,12 @@ fn reds(kind: Kind) -> R {
         |n, record| {
             if faults[n] == Some(Fault::Garbled) {
                 record.reports = "?".into();
+            }
+            if let Some(Fault::Claimed { at }) = faults[n] {
+                let slot = record.heads.iter_mut().find(|(y, x, _)| (*y, *x) == at);
+                if let Some(head) = slot.and_then(|(_, _, heads)| heads.first_mut()) {
+                    head.1 += 1;
+                }
             }
             if faults[n] == Some(Fault::Sent) {
                 record.items = record.items.replacen(&wide.shown, "\u{4e2d}", 1);
