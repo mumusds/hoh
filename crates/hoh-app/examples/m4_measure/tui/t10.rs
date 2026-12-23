@@ -969,6 +969,24 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         self.check()
     }
 
+    /// The idle hold (plan 3.6), the scenario's last step: the driver says that it sends nothing more, and keeps the TUI until
+    /// the orchestrator, who ends the load and reads the index before and after the window, says that it is over. The last
+    /// input's state holds all the while.
+    fn idle(&mut self) -> R {
+        use super::hold_file;
+        const IDLE: &str = "t10-idle";
+        // The orchestrator's time to end it: the load's Attempt to its end, the index to ready, the window itself.
+        const IDLE_NS: i64 = 150 * SECOND;
+        let k = format!("{}-1", SIZES[1].name());
+        self.section
+            .env
+            .write_file(&hold_file(&k, "json"), &json!({"id": IDLE, "hold_ms": 0}))?;
+        if self.section.wait_file(&hold_file(&k, "on"), IDLE_NS)? != json!({"id": IDLE}) {
+            return Err(Stop::Invalid("wrong T10 idle answer".into()).into());
+        }
+        self.check()
+    }
+
     fn resize(&mut self, size: Size) -> R {
         let plan = self.plan;
         self.check()?;
@@ -1026,7 +1044,8 @@ impl Plan {
         script.edge(false)?;
         script.editor()?;
         script.burst(SIZES[1])?;
-        script.end()
+        script.end()?;
+        script.idle()
     }
 }
 
