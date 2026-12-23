@@ -59,7 +59,8 @@ class Child:
         })
 
 
-def start_child(binary: Path, out: Path, path: str, slot_held: bool) -> Child:
+def start_child(binary: Path, out: Path, path: str, slot_held: bool, running) -> None:
+    """Start one path. It joins `running` before anything else can fail, so run_four stops, reaps and records it."""
     argv = measure_argv(binary, out, path, slot_held)
     print(f'{path}: starting (log {out / (path + ".log")})', flush=True)
     log = (out / f'{path}.log').open('xb')
@@ -68,17 +69,23 @@ def start_child(binary: Path, out: Path, path: str, slot_held: bool) -> Child:
     except Exception:
         log.close()
         raise
-    started = time.monotonic()
+    running.append(Child(path, argv, child, log, time.monotonic()))
     kernel = Path(f'/proc/{child.pid}/stat').read_bytes().rsplit(b') ', 1)[1].split()[19].decode('ascii')
     regenerate.write(out / f'{path}.owner.json', {'pid': child.pid, 'start': kernel, 'process_group': child.pid})
-    return Child(path, argv, child, log, started)
 
 
 def stop_running(children, out: Path):
-    """SIGTERM each registered measurer so its own cleanup reaps sshd and tmux, then wait."""
+    """SIGTERM each registered measurer so its own cleanup reaps sshd and tmux, then wait.
+
+    No SIGKILL follows: it would orphan that sshd and tmux. The wait is bounded by the limit of the check that runs
+    this file; when that limit kills the runner, README's "Recovery after SIGKILL" applies."""
     for proc in children:
         if proc.code is None and proc.child.poll() is None:
-            regenerate.stop_child(proc.child, out, proc.name)
+            try:
+                regenerate.stop_child(proc.child, out, proc.name)
+            except ValueError:
+                # The measurer is still writing its owner record. The group is our own unreaped Popen's.
+                os.killpg(proc.child.pid, signal.SIGTERM)
     for proc in children:
         if proc.code is None:
             proc.code = proc.child.wait()
@@ -101,7 +108,7 @@ def run_four(binary: Path, out: Path, slot_held: bool):
         for path in PATHS:
             if signals:
                 break
-            running.append(start_child(binary, out, path, slot_held))
+            start_child(binary, out, path, slot_held, running)
         pending = {proc.name: proc for proc in running}
         while pending and not signals and failed is None:
             for name, proc in list(pending.items()):
@@ -115,15 +122,14 @@ def run_four(binary: Path, out: Path, slot_held: bool):
                     failed = proc
             if failed is None and pending and not signals:
                 time.sleep(0.05)
-        if failed is not None or signals:
-            stop_running([proc for proc in running if proc.code is None], out)
     finally:
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)
-        # A start failure still reaps anything already spawned.
-        stop_running([proc for proc in running if proc.code is None], out)
+        # A failed path, a signal or a start failure: stopped and reaped under the handlers above, so a further signal
+        # cannot end this wait.
+        stop_running(running, out)
         for proc in running:
             proc.record(out, signals)
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
     if signals:
         raise RuntimeError(f'interrupted by {signals}; the other paths were stopped and reaped')
     if failed is not None:
@@ -143,6 +149,12 @@ def finish_tables(out: Path, identity, built):
         if regenerate.read(identity_path) != identity:
             raise RuntimeError(f'{path}: identity changed during regeneration')
         report = regenerate.read(out / path / 'run.json')
+        if report.get('path') != path:
+            raise RuntimeError(f'{path}: run.json is of path {report.get("path")!r}')
+        if raw.stat().st_size == 0:
+            raise RuntimeError(f'{path}: the raw report is empty')
+        if regenerate.sha(raw) != report.get('raw_sha256'):
+            raise RuntimeError(f"{path}: the raw report differs from run.json's raw_sha256")
         if report['items'] != built['counts']['items']:
             raise RuntimeError(f'{path}: did not measure the complete expanded corpus')
         os.rename(table, out / f'{path}.json')
