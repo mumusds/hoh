@@ -12,7 +12,6 @@ import hashlib
 import http.client
 import json
 import shutil
-import signal
 import socket
 import threading
 import time
@@ -35,7 +34,6 @@ APPENDER = 'researcher'             # its Attempt runs the event bursts
 BYTES, PART = 100 << 20, 256 << 10  # the block, and one part of it as the product stores it
 CLIENTS = 300                       # client numbers: service 0+, scope 100+, t05 200+
 STEP_S = 0.02
-HELD = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}     # the round's clean-up and record come before them
 SUITES_S, RUNNING_S, BLOCK_S, READY_S, END_S, INDEX_S = 120, 120, 180, 60, 60, 60
 
 
@@ -202,7 +200,6 @@ class CloneChain(setup.Chain):
         check('events', response.status == 200, 'the event stream was refused')
 
         def collect():
-            signal.pthread_sigmask(signal.SIG_BLOCK, HELD)      # a thread that takes one would not let the round hold it
             try:
                 while line := response.readline():
                     if line.startswith(b'data:'):
