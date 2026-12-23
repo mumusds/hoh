@@ -9,25 +9,14 @@
 //! - The cursor is a byte offset that is always on a grapheme cluster boundary of the whole text; it moves and deletes
 //!   by grapheme cluster. Home and End go to the start and end of the cursor's line.
 //! - Every edit says whether the draft's content changed: the submit-arming guard re-arms only on a change (`guard`).
-//! - [`view`] wraps the lines into rows of whole grapheme clusters with the width function the caller passes: the
-//!   cells ratatui draws today (`tui::editor::cells`). It is not what the measured width tables draw with, and S4
-//!   does not just pass it their spans ([`Intersection::columns`]): a cluster drawn as its `<U+XXXX ...>` fallback
-//!   wraps at any of its ASCII characters ([`Intersection::layout`]), which rows of whole graphemes cannot show, and
-//!   the view wraps the cursor's line from its start and each line above the cursor's whole, so a 1 MiB line is
-//!   measured on every draw.
-//! - S4 entry requirement (M4-T07 S4, recorded as its entry condition; not met by this slice): a bounded,
-//!   viewport-windowed layout over [`Placed`] cells that wraps fallback strings at ASCII boundaries, keeps the cursor
-//!   on cluster boundaries, and never lays out a whole 1 MiB line in a draw. Today both this view and
-//!   [`Intersection::layout`] lay a whole line out.
+//! - [`view`] expands the visible window with the same width table as the terminal.
+//!   A row can begin in an ASCII fallback. Edits and the cursor still use source offsets.
 //!
 //! [`new_line`]: MultilineEditor::new_line
 //! [`view`]: MultilineEditor::view
-//! [`Intersection::columns`]: crate::width::Intersection::columns
-//! [`Intersection::layout`]: crate::width::Intersection::layout
-//! [`Placed`]: crate::width::Placed
 
 use std::borrow::Cow;
-use std::ops::Range;
+use std::collections::VecDeque;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 /// The most UTF-8 bytes an editor body holds (CR-028 §4: "编辑器 UTF-8 正文限 1 MiB").
@@ -67,11 +56,10 @@ pub struct MultilineEditor {
     cursor: usize,
 }
 
-/// What [`MultilineEditor::view`] shows: rows of the text, each a slice of one line (never its LF) made of whole
-/// grapheme clusters, and the cursor's row and column among them.
+/// Rows borrow original slices unless they include a fallback. Cursor coordinates are relative to this window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View<'a> {
-    pub rows: Vec<&'a str>,
+    pub rows: Vec<Cow<'a, str>>,
     pub cursor_row: usize,
     pub cursor_column: usize,
 }
@@ -208,14 +196,20 @@ impl MultilineEditor {
         self.cursor = line_end(&self.text, self.cursor);
     }
 
-    /// At most `height` rows of at most `width` cells around the cursor, `cells` giving a grapheme's cells. Each line
-    /// is wrapped into rows of whole graphemes; a grapheme wider than `width` has a row of its own. The cursor's column
-    /// is always below `width`: when it is at the end of a full row, it begins a row of its own. Rows above the
-    /// cursor's are shown first, as many as fit, then rows below. A draw wraps only the lines it shows (M1T08R-31: not
-    /// the whole text): each line after the cursor's only as far as it shows it, the cursor's line from its start to
-    /// the last row it shows, and each line above the cursor's whole. Its work is bounded by those lines, not by the
-    /// rows shown (the S4 entry requirement in the module docs).
-    pub fn view(&self, width: usize, height: usize, cells: impl Fn(&str) -> usize) -> View<'_> {
+    /// Wrap a bounded window around the cursor. A full final row gives
+    /// the cursor its own row. The source is never rewritten.
+    pub fn view(&self, width: usize, height: usize) -> View<'_> {
+        self.layout(width, height, |g, visit| {
+            crate::tui::canvas::pieces(g, width, 0, |s, n, _| visit(s, n))
+        })
+    }
+
+    fn layout(
+        &self,
+        width: usize,
+        height: usize,
+        draw: impl Fn(&str, &mut dyn FnMut(&str, usize) -> bool) -> bool,
+    ) -> View<'_> {
         if width == 0 || height == 0 {
             return View {
                 rows: Vec::new(),
@@ -224,53 +218,77 @@ impl MultilineEditor {
             };
         }
         let text = self.text.as_str();
-        let cursor = self.cursor;
-        let start = line_start(text, cursor);
-        let end = line_end(text, cursor);
-        let mut after_cursor = 0;
-        let mut line = wrap(text, start..end, width, &cells, |r| {
-            after_cursor += usize::from(r.start > cursor);
-            after_cursor >= height
-        });
-        // The cursor's row: the one it is in, or the next one when it is at the end of a row.
-        let mut row = line
-            .iter()
-            .position(|r| cursor < r.end || (cursor == r.end && r.end == end))
-            .unwrap_or(line.len() - 1);
-        let mut column = columns(&text[line[row].start..cursor], &cells);
-        if column >= width {
-            line.insert(row + 1, cursor..cursor);
-            row += 1;
-            column = 0;
+        // Never materialize all preceding rows of a megabyte-long draft.
+        // On a very long logical line, the window owns its own wrap origin.
+        let budget = width.saturating_mul(height).saturating_mul(2).max(1024);
+        let start = text[..self.cursor]
+            .grapheme_indices(true)
+            .rev()
+            .nth(budget)
+            .map_or(0, |(i, _)| i);
+        let mut rows = VecDeque::from([Cow::Borrowed(&text[start..start])]);
+        let mut x = 0;
+        let mut cursor = None;
+        let advance = |rows: &mut VecDeque<_>, at: usize, found: bool| {
+            if rows.len() == height {
+                if found {
+                    return false;
+                }
+                rows.pop_front();
+            }
+            rows.push_back(Cow::Borrowed(&text[at..at]));
+            true
+        };
+        for (i, g) in text[start..]
+            .grapheme_indices(true)
+            .chain(std::iter::once((text.len() - start, "")))
+        {
+            let at = start + i;
+            if g == "\n" || g.is_empty() {
+                if at == self.cursor && cursor.is_none() {
+                    if x >= width {
+                        advance(&mut rows, at, false);
+                        x = 0;
+                    }
+                    cursor = Some((rows.len() - 1, x));
+                }
+                if g.is_empty() || !advance(&mut rows, at + 1, cursor.is_some()) {
+                    break;
+                }
+                x = 0;
+                continue;
+            }
+            if !draw(g, &mut |s, n| {
+                // A zero-column control still occupies a source range.
+                if x >= width || (x + n > width && rows.back().is_some_and(|r| !r.is_empty())) {
+                    if !advance(&mut rows, at, cursor.is_some()) {
+                        return false;
+                    }
+                    x = 0;
+                }
+                if at == self.cursor && cursor.is_none() {
+                    cursor = Some((rows.len() - 1, x));
+                }
+                let Some(row) = rows.back_mut() else {
+                    unreachable!("window has an active row")
+                };
+                if s == g && matches!(row, Cow::Borrowed(_)) {
+                    *row = Cow::Borrowed(&text[at - row.len()..at + g.len()]);
+                } else {
+                    row.to_mut().push_str(s);
+                }
+                x += n;
+                true
+            }) {
+                break;
+            }
         }
-        // Rows above: the cursor's line before its row, then earlier lines from their end.
-        let mut above: Vec<Range<usize>> = line[..row].to_vec();
-        let mut before = start;
-        while above.len() < height - 1 && before > 0 {
-            let previous = line_start(text, before - 1);
-            let mut rows = wrap(text, previous..before - 1, width, &cells, |_| false);
-            rows.append(&mut above);
-            above = rows;
-            before = previous;
-        }
-        let mut rows = above.split_off(above.len().saturating_sub(height - 1));
-        let cursor_row = rows.len();
-        rows.extend(line.drain(row..));
-        let mut after = end;
-        while rows.len() < height && after < text.len() {
-            let next = line_end(text, after + 1);
-            let mut wanted = height - rows.len();
-            rows.extend(wrap(text, after + 1..next, width, &cells, |_| {
-                wanted -= 1;
-                wanted == 0
-            }));
-            after = next;
-        }
-        rows.truncate(height);
+        let (cursor_row, cursor_column) =
+            cursor.unwrap_or_else(|| unreachable!("cursor is in the window"));
         View {
-            rows: rows.into_iter().map(|r| &text[r]).collect(),
+            rows: rows.into(),
             cursor_row,
-            cursor_column: column,
+            cursor_column,
         }
     }
 }
@@ -283,56 +301,30 @@ fn line_end(text: &str, at: usize) -> usize {
     text[at..].find('\n').map_or(text.len(), |i| at + i)
 }
 
-fn columns(text: &str, cells: &impl Fn(&str) -> usize) -> usize {
-    text.graphemes(true).map(cells).sum()
-}
-
-/// The rows of the line `line` of `text` in `width` cells, until `stop` says so of a row: a row ends before the
-/// grapheme that would take it over `width` or start at column `width`; an empty line is one empty row.
-fn wrap(
-    text: &str,
-    line: Range<usize>,
-    width: usize,
-    cells: &impl Fn(&str) -> usize,
-    mut stop: impl FnMut(&Range<usize>) -> bool,
-) -> Vec<Range<usize>> {
-    let mut rows = Vec::new();
-    let mut row_start = line.start;
-    let mut column = 0;
-    for (i, g) in text[line.clone()].grapheme_indices(true) {
-        let at = line.start + i;
-        let w = cells(g);
-        if at > row_start && (column + w > width || column >= width) {
-            let row = row_start..at;
-            let done = stop(&row);
-            rows.push(row);
-            if done {
-                return rows;
-            }
-            row_start = at;
-            column = 0;
-        }
-        column += w;
-    }
-    rows.push(row_start..line.end);
-    rows
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
     use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 
-    /// The cells the Workspace draws a grapheme in today (`tui::editor::cells`, which this module cannot name until
-    /// S1 declares it beside that one): ratatui's width, a control character none.
-    fn drawn(g: &str) -> usize {
-        use ratatui::buffer::CellWidth;
-        if g.chars().any(char::is_control) {
-            0
-        } else {
-            usize::from(g.cell_width())
+    // Exercise the very same window algorithm with indivisible synthetic
+    // spans, including the deliberately oversized atom and counting probe.
+    impl MultilineEditor {
+        fn view_with(
+            &self,
+            width: usize,
+            height: usize,
+            cells: impl Fn(&str) -> usize,
+        ) -> View<'_> {
+            self.layout(width, height, |g, visit| visit(g, cells(g)))
         }
+    }
+
+    fn drawn(g: &str) -> usize {
+        crate::tui::tests::expected_units(g, usize::MAX)
+            .iter()
+            .map(|(_, n)| n)
+            .sum()
     }
 
     fn editor(text: &str) -> MultilineEditor {
@@ -488,14 +480,14 @@ mod tests {
     fn view_wraps_whole_wide_graphemes_and_keeps_the_cursor_below_the_width() {
         let e = editor("中文终端工作台");
         // Seven wide characters in 5 cells: two to a row.
-        let v = e.view(5, 10, drawn);
+        let v = e.view(5, 10);
         assert_eq!(v.rows, ["中文", "终端", "工作", "台"]);
         assert_eq!((v.cursor_row, v.cursor_column), (3, 2));
         // In 6 cells a row is full: the cursor at its end begins a row of its own.
-        let v = e.view(6, 10, drawn);
+        let v = e.view(6, 10);
         assert_eq!(v.rows, ["中文终", "端工作", "台"]);
         let e = editor("中文终端工作");
-        let v = e.view(6, 10, drawn);
+        let v = e.view(6, 10);
         assert_eq!(v.rows, ["中文终", "端工作", ""]);
         assert_eq!((v.cursor_row, v.cursor_column), (2, 0));
     }
@@ -503,21 +495,21 @@ mod tests {
     #[test]
     fn view_shows_the_rows_around_the_cursor_and_lines_without_their_lf() {
         let mut e = editor("甲\n乙\n丙\n丁\n戊");
-        let v = e.view(10, 3, drawn);
+        let v = e.view(10, 3);
         assert_eq!(v.rows, ["丙", "丁", "戊"]);
         assert_eq!((v.cursor_row, v.cursor_column), (2, 2));
         for _ in 0..9 {
             e.left();
         }
         assert_eq!(e.cursor(), 0);
-        let v = e.view(10, 3, drawn);
+        let v = e.view(10, 3);
         assert_eq!(v.rows, ["甲", "乙", "丙"]);
         assert_eq!((v.cursor_row, v.cursor_column), (0, 0));
         // An empty line is an empty row; nothing fits in zero cells or rows.
         let e = editor("a\n\nb");
-        assert_eq!(e.view(4, 4, drawn).rows, ["a", "", "b"]);
-        assert!(e.view(0, 4, drawn).rows.is_empty());
-        assert!(e.view(4, 0, drawn).rows.is_empty());
+        assert_eq!(e.view(4, 4).rows, ["a", "", "b"]);
+        assert!(e.view(0, 4).rows.is_empty());
+        assert!(e.view(4, 0).rows.is_empty());
     }
 
     #[test]
@@ -531,10 +523,10 @@ mod tests {
             }
         };
         let e = editor("ab👨\u{200d}👩\u{200d}👧\u{200d}👦c");
-        let v = e.view(9, 5, wide);
+        let v = e.view_with(9, 5, wide);
         assert_eq!(v.rows, ["ab", "👨\u{200d}👩\u{200d}👧\u{200d}👦c", ""]);
         assert_eq!((v.cursor_row, v.cursor_column), (2, 0));
-        let v = e.view(6, 5, wide);
+        let v = e.view_with(6, 5, wide);
         assert_eq!(v.rows, ["ab", "👨\u{200d}👩\u{200d}👧\u{200d}👦", "c"]);
         assert_eq!((v.cursor_row, v.cursor_column), (2, 1));
     }
@@ -546,7 +538,7 @@ mod tests {
         let mut e = editor("a\t");
         e.left();
         assert_eq!(e.cursor(), 1);
-        let v = e.view(1, 4, drawn);
+        let v = e.view(1, 4);
         assert_eq!(v.rows, ["a", "\t"]);
         assert_eq!((v.cursor_row, v.cursor_column), (1, 0));
         let base = e.text().as_ptr() as usize;
@@ -574,7 +566,7 @@ mod tests {
         // The cursor at the start of a long line.
         let mut e = editor(&long);
         e.home();
-        let v = e.view(80, 3, counting);
+        let v = e.view_with(80, 3, counting);
         assert_eq!(v.rows.len(), 3);
         assert!(calls.get() < 1000, "measured {} graphemes", calls.get());
         // A long line after the cursor's.
@@ -583,7 +575,7 @@ mod tests {
         e.left();
         assert_eq!(e.insert("甲"), Ok(true));
         calls.set(0);
-        let v = e.view(80, 3, counting);
+        let v = e.view_with(80, 3, counting);
         assert_eq!(v.rows, ["甲", &"乙".repeat(40), &"乙".repeat(40)]);
         assert!(calls.get() < 1000, "measured {} graphemes", calls.get());
     }
@@ -750,7 +742,7 @@ mod tests {
                 for _ in 0..lefts {
                     e.left();
                 }
-                let v = e.view(width, height, drawn);
+                let v = e.view_with(width, height, drawn);
                 prop_assert!(!v.rows.is_empty() && v.rows.len() <= height);
                 prop_assert!(v.cursor_row < v.rows.len());
                 prop_assert!(v.cursor_column < width);

@@ -56,9 +56,8 @@ impl ScrollBounds {
 #[cfg(test)]
 mod tests {
     use crate::tui::app::{Action, App, History, KeyCode};
-    use crate::tui::tests::{ctrl, key, screen};
+    use crate::tui::tests::{ctrl, expected_width, key, screen};
     use unicode_segmentation::UnicodeSegmentation;
-    use unicode_width::UnicodeWidthStr;
 
     /// A RUNNING BUILD with a blocked reason and a budget cap: the page's facts wrap on a narrow page.
     fn narrow_page_app(dir: &std::path::Path) -> App {
@@ -113,15 +112,15 @@ mod tests {
                     overflow.push(shown[2].clone());
                     let end = rest
                         .grapheme_indices(true)
-                        .find(|(i, g)| rest[..i + g.len()].width() > usize::from(width))
+                        .find(|(i, g)| expected_width(&rest[..i + g.len()]) > usize::from(width))
                         .map_or(rest.len(), |(i, _)| i);
                     assert_ne!(end, 0);
                     let (expected, tail) = rest.split_at(end);
-                    let padding = " ".repeat(usize::from(width) - expected.width());
+                    let padding = " ".repeat(usize::from(width) - expected_width(expected));
                     let row = shown[0].strip_suffix(&padding).unwrap_or_else(|| {
                         panic!("expected {expected:?} from {fact:?} at {width}, got {shown:?}")
                     });
-                    assert!(row.width() <= usize::from(width));
+                    assert!(expected_width(row) <= usize::from(width));
                     read.push_str(row);
                     rest = tail;
                     app.key(key(KeyCode::Down));

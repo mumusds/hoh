@@ -807,7 +807,7 @@ fn cells_in(app: &App, width: u16, height: u16, rect: ratatui::layout::Rect) -> 
             while x < rect.right().min(width) {
                 let symbol = buffer[(x, y)].symbol();
                 row.push_str(symbol);
-                x += u16::try_from(symbol.width().max(1)).unwrap_or(1);
+                x += crate::tui::tests::observed_span(&buffer[(x, y)]);
             }
             row
         })

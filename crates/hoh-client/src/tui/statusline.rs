@@ -5,10 +5,10 @@
 //! for `resolved_model`, never renders `0`/`$0`/`0%` for unknown usage/cost, and never adds
 //! Run-level `blocked_reason` into the unique `BLOCKED` task count.
 
+use super::app::text_width;
 use super::icons::{Icon, IconSet};
 use super::style::marked;
 use serde_json::Value;
-use unicode_segmentation::UnicodeSegmentation as _;
 
 /// Active Focus identity pinned by the user, passed in only while `View::Focus` has a selected target.
 #[derive(Debug, Clone, Copy)]
@@ -38,11 +38,6 @@ pub(super) struct StatusInput<'a> {
 const STANDARD_FIELDS: [&str; 4] = ["git", "candidate", "elapsed", "budget"];
 const FOCUS_ONLY_FIELDS: [&str; 3] = ["agent", "model", "context"];
 const MAX_FACT_LINES: usize = 2;
-
-/// Display cell width matching `app.rs::text_width`.
-fn text_width(text: &str) -> usize {
-    text.graphemes(true).map(super::editor::cells).sum()
-}
 
 /// `(phase, task)` from `projection.ui.task` at getRun's H, falling back to `state` / `unknown`.
 pub(super) fn ui_task_and_phase(snapshot: Option<&Value>) -> (&str, &str) {
