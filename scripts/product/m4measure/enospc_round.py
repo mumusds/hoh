@@ -267,7 +267,7 @@ def _production_spec(evidence, validated) -> dict:
     import collect
     import clone_project
     evidence = Path(evidence)
-    mount = validated['mount']
+    mount, cap = validated['mount'], enospc.fill_cap(validated)
     fixture = collect.read_bound(evidence, evidence / 'm4/fixture.json')['fixture']
     manifest_path = collect.checked_file(evidence, fixture['manifest'])
     manifest = json.loads(Path(manifest_path).read_text())
@@ -404,8 +404,8 @@ def _production_spec(evidence, validated) -> dict:
             'launch': launch, 'use_ledger': use_ledger, 'stop': stop, 'exchange': exchange,
             'healthz': healthz, 'segments': segments,
             'readback': readback,
-            'fill_leaving': lambda path, leave: enospc.fill_leaving(path, leave, recorded_mount=mount),
-            'fill_to_enospc': lambda path: enospc.fill_to_enospc(path, recorded_mount=mount),
+            'fill_leaving': lambda path, leave: enospc.fill_leaving(path, leave, recorded_mount=mount, cap=cap),
+            'fill_to_enospc': lambda path: enospc.fill_to_enospc(path, recorded_mount=mount, cap=cap),
             'delete_filler': lambda: None, 'delete_clone': delete_clone,
             'prove_empty': lambda: enospc.prove_empty(mount), 'min_free': enospc.MIN_FREE,
             'run_id': run_id, 'revision': 0}
