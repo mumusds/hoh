@@ -37,27 +37,21 @@ class FacilityMissing(FacilityError):
         super().__init__('FACILITY_MISSING', detail)
 
 
-def _fail(code, detail) -> dict:
-    return _result([{'code': code, 'detail': detail}])
-
-
 def _result(failures: list) -> dict:
     return {'status': 'FAIL' if failures else 'PASS', 'reason': failures[0]['code'] if failures else None,
             'failures': failures}
 
 
 def _invalid(value, shape, name='facts'):
-    """The name of the first field that is not what `shape` says, else None. A dict's keys are all required; `[x]` is a
-    list with at least one x and `(x,)` one that may be empty; `{x, None}` is x or null; a type is meant exactly (an
-    int is not a bool), a number is finite and not negative (`float` also takes an int), a text is not empty."""
+    """Exact fixed keys before values. [x] is nonempty, {x, None} nullable. Numbers are finite and nonnegative."""
     if isinstance(shape, dict):
         if type(value) is not dict:
             return name
-        inner = [f'{name}.{key}' if key not in value else _invalid(value[key], want, f'{name}.{key}')
-                 for key, want in shape.items()]
-        return next((bad for bad in inner if bad), None)
-    if isinstance(shape, (list, tuple)):
-        if type(value) is not list or (isinstance(shape, list) and not value):
+        if value.keys() != shape.keys():
+            return f'{name}.{next(iter(value.keys() ^ shape.keys()))}'
+        return next((bad for k, want in shape.items() if (bad := _invalid(value[k], want, f'{name}.{k}'))), None)
+    if isinstance(shape, list):
+        if type(value) is not list or not value:
             return name
         return next((bad for i, item in enumerate(value) if (bad := _invalid(item, shape[0], f'{name}[{i}]'))), None)
     if isinstance(shape, set):
@@ -70,12 +64,13 @@ def _invalid(value, shape, name='facts'):
 
 
 def _judge(shape):
-    """D7: a judge judges only complete facts. Anything else is OBSERVATION_INVALID with the field's name, never an
-    exception and never PASS. The judge itself returns its failures."""
+    """D7: judge only complete facts."""
     def wrap(judge):
         def judged(facts) -> dict:
             bad = _invalid(facts, shape)
-            return _fail('OBSERVATION_INVALID', bad) if bad else _result(judge(facts))
+            if bad:
+                return _result([{'code': 'OBSERVATION_INVALID', 'detail': bad}])
+            return _result(judge(facts))
         judged.__doc__ = judge.__doc__
         return judged
     return wrap
@@ -309,15 +304,13 @@ def _sha256(path: Path, head: int | None = None) -> str:
 
 
 def seed_logs(log_dir, *, segment=SEGMENT_BYTES) -> dict:
-    """host.log.1..4 of exactly `segment` bytes and host.log of `segment - 1`, each with its own marker.
-
-    The product default is 8 MiB, one byte under the host's rotate point, so the host's own writes rotate it.
-    """
+    """Five distinct markers. The current segment has one byte left before the host rotates it."""
     log_dir = Path(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
     files = {}
 
-    def write(name: str, n: int, size: int) -> None:
+    for n, name in enumerate(LOGS):
+        size = segment - (n == 0)
         path = log_dir / name
         marker = b'S2D' + bytes([n]) + bytes(12)
         with open(path, 'wb') as fh:
@@ -326,11 +319,8 @@ def seed_logs(log_dir, *, segment=SEGMENT_BYTES) -> dict:
             chunk = bytes([0xA0 + n]) * min(left, 1 << 20)
             while left:
                 left -= fh.write(chunk[:left])
-        files[name] = {'sha256': _sha256(path), 'bytes': size, 'path': str(path)}
+        files[name] = {'sha256': _sha256(path), 'bytes': size}
 
-    for n in (1, 2, 3, 4):
-        write(f'host.log.{n}', n, segment)
-    write('host.log', 0, segment - 1)
     return {'files': files, 'segment': segment}
 
 
@@ -352,27 +342,27 @@ def judge_log_rotation(facts) -> list:
     def fail(code, detail):
         failures.append({'code': code, 'detail': detail})
     seeds = [item['sha256'] for item in seeded.values()]
-    if len(set(seeds)) != SEGMENTS or len(seeded) != SEGMENTS:
+    if len(set(seeds)) != SEGMENTS:
         fail('OBSERVATION_INVALID', 'facts.seeded')
     if any(after[name]['bytes'] > SEGMENT_BYTES for name in LOGS):  # s2d-mutant: oversize
         fail('SEGMENT_OVERSIZE', f'a segment is larger than {SEGMENT_BYTES} bytes')
-    if set(after) != set(LOGS):
-        fail('SEGMENT_COUNT', sorted(set(after) - set(LOGS)))
     for src, dst in zip(LOGS[1:-1], LOGS[2:]):
-        if after[dst]['sha256'] != seeded[src]['sha256']:
+        if after[dst] != seeded[src]:
             fail('SEGMENT_SHIFT', f'{src} did not move to {dst}')
     rotated = after['host.log.1']
     if rotated['head_sha256'] != seeded['host.log']['sha256'] or \
-            not seeded['host.log']['bytes'] < rotated['bytes'] <= SEGMENT_BYTES:
+            not 0 < seeded['host.log']['bytes'] < rotated['bytes'] == SEGMENT_BYTES:
         fail('SEGMENT_SHIFT', 'host.log.1 is not the seeded host.log written on to its segment\'s end')
     if any(after[name]['sha256'] == seeded[LOGS[-1]]['sha256'] for name in LOGS):
         fail('OLDEST_RETAINED', 'the oldest seeded segment is still present')
-    if after['host.log']['sha256'] in seeds:
+    if not after['host.log']['bytes'] or after['host.log']['sha256'] in seeds:
         fail('NO_ROTATION', 'host.log is not a new file')
     if not facts['attempts_same']:
         fail('ATTEMPTS_CHANGED', 'attempts stderr changed')
     if not facts['objects_same']:
         fail('OBJECTS_CHANGED', 'a registered object changed')
+    if not facts['disk_full']:
+        fail('DISK_NOT_FULL', 'rotation survival requires ENOSPC')
     if facts['healthz'] != 200:
         fail('HOST_DIED', f'healthz {facts["healthz"]}')
     return failures
@@ -400,23 +390,22 @@ def judge_reference(facts) -> list:
 
 _CONTROL = {'status': int, 'late': bool, 'error': {str, None}}
 _ANSWER = {**_CONTROL, 'body': dict}
+ANSWERS = {'send': _ANSWER, 'full': _ANSWER, 'pause': _CONTROL, 'cancel': _CONTROL}
 
 
 def answered(reply):
     return reply.get('late') is False and reply.get('error') is None
 
 
-
 _ROWS = (('command_row', 'COMMAND_ROW'), ('input_row', 'INPUT_ROW'), ('input_accepted', 'INPUT_ACCEPTED'),
          ('public_message', 'PUBLIC_MESSAGE'))
 
 
-@_judge({'send': _ANSWER, 'full': _ANSWER, 'pause': _CONTROL, 'cancel': _CONTROL,
-         'controls_persisted': bool, **{key: bool for key, _code in _ROWS}})
+@_judge({**ANSWERS, 'controls_persisted': bool, **{key: bool for key, _code in _ROWS}})
 def judge_low_space(facts) -> list:
     """Under low space and on a full disk SendInput is the product's own 503 STORAGE_LOW_SPACE (http.rs; CR-028 section
     5) and leaves no row or event. PauseRun and CancelRun are 202 under low space and persisted."""
-    for key in ('send', 'full', 'pause', 'cancel'):
+    for key in ANSWERS:
         if not answered(facts[key]):
             return [{'code': 'HTTP_FAILED', 'detail': key}]
     failures = []
@@ -438,12 +427,8 @@ def judge_low_space(facts) -> list:
     return failures + [{'code': code, 'detail': key} for key, code in _ROWS if facts[key]]
 
 
-def judge_step_times(facts, required=PHASE_STEPS) -> dict:
-    """Each required step is present as a number that is finite and not negative. A step without one fails (S2D-R9)."""
-    steps = facts['steps_s'] if type(facts) is dict and 'steps_s' in facts else facts
-    if type(steps) is not dict:
-        return _fail('OBSERVATION_INVALID', 'facts.steps_s')
-    missing = [name for name in required if steps.get(name) is None]
-    if missing:  # s2d-mutant: step-missing
-        return _fail('STEP_MISSING', missing)
-    return _judge({'steps_s': {name: float for name in required}})(lambda _facts: [])({'steps_s': steps})
+def judge_step_times(facts, shape=None) -> dict:
+    """Each required step is a finite nonnegative number."""
+    if type(facts) is dict and 'steps_s' not in facts:
+        facts = {'steps_s': facts}
+    return _judge({'steps_s': shape or dict.fromkeys(PHASE_STEPS, float)})(lambda _: [])(facts)
