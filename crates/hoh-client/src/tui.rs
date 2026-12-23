@@ -2143,10 +2143,14 @@ fn event_loop(
                 *link = Some(conn.resume(&run_id, project_events, h));
             }
         }
+        // A round that took events and left some queued goes on after its draw instead of sitting out the idle wait: at
+        // one slow event a round the screen would fall behind by up to a TICK for each of them.
+        let mut behind = false;
         if let Some(link) = link.as_ref()
             && take_events_until(app, link, || stdin_ready(&stdin))
         {
             dirty = true;
+            behind = link.budget.waiting();
         }
         loop {
             match effects.try_recv() {
@@ -2231,7 +2235,12 @@ fn event_loop(
                 let now = std::time::Instant::now();
                 let until = wait_until.get_or_insert(now + timeout);
                 let left = timeout.min(until.saturating_duration_since(now));
-                wait(&stdin, left, (!left.is_zero()).then_some(&block_queue))
+                wait_behind(
+                    &stdin,
+                    left,
+                    (!left.is_zero()).then_some(&block_queue),
+                    behind,
+                )
             },
         )?;
         if matches!(woke, Wait::Input | Wait::Idle) {
@@ -2257,7 +2266,7 @@ fn event_loop(
                 false
             }
             Wait::Idle => true,
-            Wait::Interrupted | Wait::Blocks => continue,
+            Wait::Interrupted | Wait::Blocks | Wait::Events => continue,
         };
         match handle(
             app,
@@ -2692,6 +2701,8 @@ enum Wait {
     Idle,
     /// The queue finished work. Pump its answers before waiting again.
     Blocks,
+    /// Events are queued. Take them before waiting again.
+    Events,
     /// A signal came: its flag is to be looked at.
     Interrupted,
 }
@@ -2741,6 +2752,23 @@ fn wait(
         Err(rustix::io::Errno::INTR) => Ok(Wait::Interrupted),
         Err(e) => Err(e.into()),
     }
+}
+
+/// [`wait`], but only a look when the loop is `behind` with its events. Ending that look is no idle timeout (a lone Esc
+/// and a split UTF-8 character keep their time): once `left` is over the wait ends as any other.
+fn wait_behind(
+    stdin: &impl std::os::fd::AsFd,
+    left: Duration,
+    blocks: Option<&block_queue::BlockQueue>,
+    behind: bool,
+) -> std::io::Result<Wait> {
+    if !behind || left.is_zero() {
+        return wait(stdin, left, blocks);
+    }
+    Ok(match wait(stdin, Duration::ZERO, blocks)? {
+        Wait::Idle => Wait::Events,
+        woke => woke,
+    })
 }
 
 fn hangup() -> std::io::Error {

@@ -209,3 +209,27 @@ fn s5b3_block_wakes_coalesce_without_consuming_keyboard_input() {
     replies.sort_unstable();
     assert_eq!(replies, [0, 1]);
 }
+
+/// The loop's wait when it left events queued: no idle time passes, and it is no idle timeout either, so a lone Esc keeps
+/// its time. A key still comes first, and once the time is over the wait ends as any other.
+#[test]
+fn s5b3_a_loop_behind_with_its_events_does_not_sit_out_the_idle_wait() {
+    use std::io::Write as _;
+    let (terminal, mut peer) = std::os::unix::net::UnixStream::pair().expect("terminal");
+    let queue = BlockQueue::waking().expect("queue wake");
+    let long = Duration::from_secs(20);
+    let look = |left, behind| {
+        let begin = Instant::now();
+        let woke = tui::wait_behind(&terminal, left, Some(&queue), behind).expect("poll");
+        assert!(begin.elapsed() < long / 2, "the idle wait was sat out");
+        woke
+    };
+    assert!(matches!(look(long, true), tui::Wait::Events));
+    assert!(matches!(look(Duration::ZERO, true), tui::Wait::Idle));
+    assert!(matches!(
+        look(Duration::from_millis(1), false),
+        tui::Wait::Idle
+    ));
+    peer.write_all(b"n").expect("key");
+    assert!(matches!(look(long, true), tui::Wait::Input));
+}
