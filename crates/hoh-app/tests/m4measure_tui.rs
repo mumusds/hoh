@@ -1389,6 +1389,81 @@ fn t10s2b_r6c_b7_the_capture_is_within_its_perturbation_bounds() -> R {
     Ok(())
 }
 
+/// The loaded perturbation A/B (after [`BOUND`]; argv: repo root hoh exe pairs inputs).
+const LOADED: &str = include_str!("m4measure_t10/loaded.py");
+
+/// B7 for S2-C (plan section 6): `pairs` pairs of arms in the order ABABAB, each arm the paced inputs under their load, the
+/// unpaced ones inside a burst, and the attach with its paging, `inputs` inputs a size; written under `HOH_M4T10_RECORD`
+/// when it is set.
+fn loaded(pairs: usize, inputs: usize) -> R<Value> {
+    let _one = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::Builder::new().prefix("m4t10s2c-").tempdir()?;
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(format!("{BOUND}{LOADED}"))
+        .arg(repository())
+        .arg(root.path())
+        .arg(env!("CARGO_BIN_EXE_hoh"))
+        .arg(example()?)
+        .args([pairs.to_string(), inputs.to_string()])
+        .env(
+            "PYTHONPATH",
+            repository().join("crates/hoh-app/tests/m4measure_t10"),
+        )
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::null())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}", without_env_values(&stderr));
+    let stdout = String::from_utf8(out.stdout)?;
+    let got: Value = serde_json::from_str(stdout.lines().last().ok_or("no record")?)?;
+    println!("loaded perturbation: {got}");
+    if let Some(record) = std::env::var_os("HOH_M4T10_RECORD") {
+        std::fs::write(
+            Path::new(&record).join(format!("perturbation-loaded-{inputs}.json")),
+            serde_json::to_vec_pretty(&got)?,
+        )?;
+    }
+    assert_eq!(got["wrong"], json!([]), "{got}");
+    Ok(got)
+}
+
+/// The loaded A/B's harness on one short pair: both arms end whole, and one reader has every scenario of each. Its numbers
+/// are no A/B: no bound is held.
+#[test]
+#[ignore = "the loaded A/B's harness, one short pair (some two minutes): run by hand when it changes"]
+fn t10s2c_both_arms_of_the_loaded_perturbation_run() -> R {
+    let got = loaded(1, 40)?;
+    assert_eq!(
+        got["verdict"]["rows"].as_array().map(Vec::len),
+        Some(5),
+        "{got}"
+    );
+    for arm in [&got["arms"][0], &got["arms"][1]] {
+        for size in ["80x24", "180x40"] {
+            assert!(int(&arm["unpaced"][size]["inputs"]) >= 40, "{arm}");
+            assert_eq!(arm["paced"][size]["inputs"], 40, "{arm}");
+        }
+        assert!(int(&arm["paging"]["pages"]) >= 16, "{arm}");
+        for not_yet in ["event_p95", "merge_windows"] {
+            assert_eq!(arm[not_yet], json!({"status": "NOT_RUN", "reason": "S3-A"}));
+        }
+    }
+    Ok(())
+}
+
+/// B7, A1.8 under the event load: ABABAB, at least 1000 inputs a size in each scenario. Run once by the lead, alone, in the
+/// release profile; outside a bound it fails with the numbers, and they are the lead's to rule on.
+#[test]
+#[ignore = "the perturbation A/B of the instrument under the event load (B7): six arms, alone on the machine, once"]
+fn t10s2c_b7_the_capture_is_within_its_perturbation_bounds_under_the_event_load() -> R {
+    let got = loaded(3, 1000)?;
+    assert_eq!(got["verdict"]["status"], "WITHIN", "{}", got["verdict"]);
+    Ok(())
+}
+
 /// DR5: the TUI runs in its own literal scope `hoh-m4-tui-<exec>-1.scope` in the slice, never in the driver's scope,
 /// as a session leader whose controlling terminal and stdio are the PTY slave, its affinity within 0-3. The real run's
 /// converters (R-508): the attach window has the getRun watermark, no command was sent, the detach sample has no
