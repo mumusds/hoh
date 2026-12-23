@@ -57,14 +57,10 @@ def slice_state(cgroup, ident):
     return {'removed': 'empty', 'replaced': 'unknown'}.get(state, state)
 
 
-def gone(process) -> bool:
-    """Whether the kernel says that this process is no more; another error of /proc is no answer, and raised."""
-    try:
-        return proc.start_time(process['pid']) != str(process['start_time'])
-    except OSError as exc:
-        if lifecycle.proc_gone(exc):
-            return True
-        raise
+def gone(process):
+    """Whether this process is no more: True, False, or None when /proc gave no whole answer."""
+    same = proc.same_process(process['pid'], process['start_time'])
+    return None if same is None else not same
 
 
 def socket_names(project):
@@ -103,6 +99,13 @@ class CloneChain(setup.Chain):
 
     def host_ended(self):
         return super().host_ended() and (self.host is None or gone(self.host))
+
+    def stop_host(self):
+        """The chain's stop, its process's end taken from `gone`: an unreadable one is unknown, and then the stop is not ok."""
+        said = super().stop_host()
+        ended = self.host is None or gone(self.host)
+        said.update(host_ended=ended, ok=said['ok'] and ended is True)
+        return said
 
     def own_run(self):
         """Run L, cancelled before its host stops (a later duty is stopped first)."""
