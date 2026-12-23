@@ -1887,8 +1887,13 @@ fn t08anc_r303_a_grapheme_wider_than_the_text_columns_is_drawn() {
                 "<U+0915U+094DU+0937U+094DU+092E>",
             ),
         ] {
-            // After a word, as the first text, and after a word that fills a row.
-            for lead in ["", "word ", &"b".repeat(usize::from(width))] {
+            // As the first text, after a word, after a word that fills a row, and after heads of two columns.
+            for lead in [
+                "",
+                "word ",
+                &"b".repeat(usize::from(width)),
+                &"中".repeat(usize::from(width) / 2 - 1),
+            ] {
                 let summary = format!("{lead}{cluster}Z");
                 let (_dir, app) = load_page(page_with(42, 42, |_| summary.clone()));
                 let rows = draw(&app, width, 60);
