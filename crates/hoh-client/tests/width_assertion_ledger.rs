@@ -7,7 +7,6 @@
 #![forbid(clippy::disallowed_methods)]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 struct AssertSite {
     line: usize,
@@ -350,19 +349,11 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn git_show(rev: &str, path: &str) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo_root())
-        .args(["show", &format!("{rev}:{path}")])
-        .output()
-        .ok()?;
-    if output.status.success() {
-        String::from_utf8(output.stdout).ok()
-    } else {
-        None
-    }
-}
+/// The assertions of earlier branch versions, by short commit name: `texts` and, per version, `[path, line, text index]`.
+/// They are committed data: a rebase leaves those commits out of main, so a clone cannot `git show` them.
+const HISTORY: &str = include_str!("width_assertion_history.json");
+/// `width_oracle.rs` of the version whose braces in strings the old ledger miscounted.
+const ORACLE_954353A20: &str = include_str!("width_oracle_954353a20.txt");
 
 fn sites_of(source: &str) -> Vec<AssertSite> {
     extract_assertions(source)
@@ -391,16 +382,16 @@ const LEDGER_PATHS: &[&str] = &[
 ];
 
 fn sites_at(rev: &str) -> Vec<(String, AssertSite)> {
-    let mut all = Vec::new();
-    for path in LEDGER_PATHS {
-        let Some(source) = git_show(rev, path) else {
-            continue;
-        };
-        for site in sites_of(&source) {
-            all.push(((*path).to_owned(), site));
-        }
-    }
-    all
+    // A row that does not parse is left out; the pinned digest and counts below then fail.
+    let history: serde_json::Value = serde_json::from_str(HISTORY).unwrap_or_default();
+    let site = |row: &serde_json::Value| {
+        let line = usize::try_from(row[1].as_u64()?).ok()?;
+        let text = usize::try_from(row[2].as_u64()?).ok()?;
+        let text = history["texts"][text].as_str()?.to_owned();
+        Some((row[0].as_str()?.to_owned(), AssertSite { line, text }))
+    };
+    let rows = history["sites"][rev].as_array();
+    rows.into_iter().flatten().filter_map(site).collect()
 }
 
 fn worktree_sites() -> Vec<(String, AssertSite)> {
@@ -441,12 +432,31 @@ fn test_015_i7_brace_inside_a_string_does_not_hide_the_next_assertion() {
     );
 }
 
+/// The recorded history is whole: trimming it would let a lost assertion pass.
+#[test]
+fn test_015_i7_the_recorded_history_is_unchanged() {
+    use sha2::{Digest, Sha256};
+    let digest = |text: &str| -> String {
+        let bytes = Sha256::digest(text.as_bytes());
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    };
+    assert_eq!(
+        digest(HISTORY),
+        "56853dc8e272778586c81a68ae8a5ccd70075a45cda087185da81a57a0440308"
+    );
+    assert_eq!(
+        digest(ORACLE_954353A20),
+        "e31bc7a462283797b6ae12f2ae0c0e936ba8e3091f763f87bb87574f1ff88da5"
+    );
+    let counts =
+        ["89de7dfe3", "e9a1c6778", "3fec8b821", "cbfa2f08d"].map(|rev| sites_at(rev).len());
+    assert_eq!(counts, [439, 450, 457, 412]);
+}
+
 /// The six assertions a brace-counting ledger dropped at 954353a20.
 #[test]
 fn test_015_i7_six_oracle_assertions_are_tokens() {
-    let source =
-        git_show("954353a20", "crates/hoh-client/tests/width_oracle.rs").expect("git show");
-    let sites = extract_assertions(&source);
+    let sites = extract_assertions(ORACLE_954353A20);
     let needles = [
         "oracle source names the library-internal classify path",
         "oracle source names the public classify path",
