@@ -97,10 +97,12 @@ def sse_record(evidence: Path, path: str, rec: dict) -> dict:
 
 def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = None) -> int:
     evidence = Path(evidence)
-    block = None if setup_only else tui_round.Round(evidence, say)
-    before = priv = None
+    block = before = priv = None
     failed = []
     try:
+        if not setup_only:
+            block = tui_round.Round(evidence, say)
+            block.signals.own()
         builds = collect.read_bound(evidence, evidence / 'm4/builds.json')['builds']
         candidate = builds['candidate']['binaries']
         hoh, m4, helper = candidate['hoh']['path'], candidate['m4_measure']['path'], builds['helper']['binary']
@@ -180,10 +182,12 @@ def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = No
         if block is not None:
             block.run(failed, priv, hoh, m4, helper, Owned('measure-tui-block'))
     finally:
-        if block is not None:
-            block.publish()     # of a phase that did not come to the round
-        if priv is not None:
-            collect.bound_json(evidence, evidence / 'm4/private.json', priv.records)
-        if before is not None:
-            collect.subrecord(evidence, 'units', units_record(before, real_state(exec_id)), [])
+        try:
+            if priv is not None:
+                collect.bound_json(evidence, evidence / 'm4/private.json', priv.records)
+            if before is not None:
+                collect.subrecord(evidence, 'units', units_record(before, real_state(exec_id)), [])
+        finally:
+            if block is not None:
+                block.close()       # the record of a phase that did not come to the round
     return 1 if failed or (block is not None and block.blocked) else 0

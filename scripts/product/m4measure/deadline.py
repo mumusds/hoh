@@ -12,7 +12,8 @@ clock, a call of `accept` and a blocking wait anywhere else):
   what the last observation returned, `at` when it completed, `late` how far after the end it came;
 - `expired()` is the loop condition of a bounded loop whose result is judged afterwards by one of the primitives.
 
-`ends(bound)` holds a whole block of the main thread to its bound, whatever the waits inside it allow themselves.
+`ends(bound)` holds a whole block of the main thread to its bound, whatever the waits inside it allow themselves. `held()`
+is the handover inside such a block that neither its timer nor a signal owned by `Signals` may cut in two.
 """
 from __future__ import annotations
 import contextlib
@@ -31,16 +32,80 @@ class Late(Exception):
     """The bound of a block run under `ends` passed."""
 
 
+_noted = None       # inside `held`: the signals that came there, each to be taken again on leaving
+
+
 @contextlib.contextmanager
-def ends(bound: 'Deadline'):
+def held():
+    """Nothing raises inside: the alarm of `ends` does nothing (it comes again a second later) and a signal of `Signals` is
+    noted and raised on leaving. For the start of a process until its owner has its handle; never nested, main thread only."""
+    global _noted
+    _noted = []
+    try:
+        yield
+    finally:
+        noted, _noted = _noted, None
+        for again in noted:
+            again()
+
+
+class Signals:
+    """The one owner of SIGTERM, SIGINT and SIGHUP from `own` to `release`. Python runs a handler in the main thread whichever
+    thread the kernel picked, so what a signal does is decided here, by no mask, and no child inherits one.
+
+    The first signal is noted. Each is given to the handler that was found, which raises; in the `session` only the first
+    one is (`struck`), and from then on, or once `holding` is set, a signal is noted and nothing more. `release` puts the
+    handlers back and gives the first signal to its own, once."""
+
+    def __init__(self):
+        self.found, self.first = {}, None
+        self.session = self.struck = self.holding = False
+
+    def own(self):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            self.found[sig] = signal.getsignal(sig)
+            signal.signal(sig, self._take)
+
+    def _take(self, sig, _frame=None):
+        self.first = self.first or sig
+        if self.holding:
+            return
+        if _noted is not None:
+            _noted.append(lambda: self._take(sig))
+            return
+        self.struck = self.holding = self.session
+        try:
+            self._give(sig)
+        finally:
+            signal.signal(sig, self._take)
+
+    def _give(self, sig):
+        signal.signal(sig, self.found[sig])
+        signal.raise_signal(sig)
+
+    def release(self):
+        self.holding = True
+        try:
+            for sig, handler in self.found.items():
+                signal.signal(sig, handler)
+        finally:
+            first, self.first = self.first, None
+            if first is not None:
+                self._give(first)
+
+
+@contextlib.contextmanager
+def ends(bound: 'Deadline', turn: float = 0.001):
     """Every step inside ends with `bound`, also one whose own waits are longer (another module's constants, a copy, an
-    fsync): SIGALRM raises Late there, and again each second, so each later stop still gets its turn. Main thread only."""
+    fsync): SIGALRM raises Late there, and again each second, so each later stop still gets its turn. A block entered after
+    its bound has `turn` seconds. Main thread only."""
     def late(_sig, _frame):
-        raise Late(f'the bound ended ({bound!r})')
+        if _noted is None:
+            raise Late(f'the bound ended ({bound!r})')
     before = signal.signal(signal.SIGALRM, late)
     try:
         try:
-            signal.setitimer(signal.ITIMER_REAL, bound.remaining(floor=0.001), 1.0)
+            signal.setitimer(signal.ITIMER_REAL, bound.remaining(floor=turn), 1.0)
             yield
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
