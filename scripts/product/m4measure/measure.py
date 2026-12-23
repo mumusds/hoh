@@ -176,7 +176,7 @@ def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = No
             if rec['status'] != 'PASS':
                 failed.append('t05')
                 say(f"t05: {rec['reason']} step={rec.get('step')}")
-        if block is not None and block.clear(failed):
+        if block is not None and block.clear(failed, priv):
             with Owned('measure-tui-block') as ledger:
                 tui_round.run(block, priv, hoh, m4, helper, ledger)
     finally:

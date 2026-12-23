@@ -1051,11 +1051,14 @@ fn t10s2c_reaches_in_workspace_and_focus_on_a_real_pty() -> R {
         assert!(resources.iter().any(|r| r["kind"] == kind), "{kind}: {out}");
     }
     assert!(resources.iter().all(|r| r["ended"] == true), "{out}");
-    assert_eq!(
-        out["states"][out["facts"]["run"]["run_id"].as_str().ok_or("no Run")?],
-        "CANCELLED",
-        "{out}"
-    );
+    let run = out["facts"]["run"]["run_id"].as_str().ok_or("no Run")?;
+    assert_eq!(out["states"][run], "CANCELLED", "{out}");
+    // Nothing of the round is left where all of it lived; its cancellation went cleanly; the driver put the socket back.
+    assert_eq!(out["slice"], json!(["empty", "empty"]), "{out}");
+    let cancelled = json!([{"ok": true, "errors": 0, "states": {run: "CANCELLED"}}]);
+    assert_eq!(out["cancel"], cancelled, "{out}");
+    assert!(out["socket"]["host.sock"].is_array(), "{out}");
+    assert_eq!(out["socket"]["m4px.sock"], Value::Null, "{out}");
     // Both clauses on the converters' facts, every view and way named.
     assert_eq!(
         out["marker_clause"],

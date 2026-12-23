@@ -4,8 +4,8 @@ measure.run calls it once, after the t05 round, in the measure phase's own proce
 nothing. `Round` holds what was seen and writes m4/tui-block/record.json on every path, once, after the round's ledger has
 closed: gate false, mode component, each clause a decision. A clause nothing was seen for is NOT_RUN with its reason.
 
-- `clear`: nothing starts unless every earlier phase and round of this execution is recorded PASS and its resources are
-  recorded ended, the clone is the one whose backfill passed, and the phase has the time.
+- `clear`: nothing starts unless every earlier phase and round of this execution passed, the clone is the one whose
+  backfill passed, the phase has the time and its slice, which holds every unit of it, is empty.
 - `run`: the clone's project (tui_setup.py), the block, the driver with its bursts and its idle window, the bound replay,
   the judges. It is bounded by the phase's end less what the cleanup and the phase itself need.
 - the exit: a round that was started and did not come to its judges, or has a resource not read back ended, or found no
@@ -23,6 +23,7 @@ from pathlib import Path
 import collect
 import deadline
 import judge
+import lifecycle
 import owned
 import phases
 import private
@@ -60,7 +61,7 @@ class Round:
         self.clocks = {'driver': None, 'proxy': None, 'lock_poller': None}
         self.seen, self.files = {}, []
         self.blocked = self.started = False
-        self.ledger = self.end = self.project = self.fixture_run = None
+        self.ledger = self.end = self.over = self.slice = self.project = self.fixture_run = None
 
     # -- before anything starts ---------------------------------------------------------------------------------------
     def refuse(self, reason, what):
@@ -68,7 +69,7 @@ class Round:
         self.failures.append(f'{reason}: {what}')
         self.say(f'{ROUND}: not started: {reason}: {what}')
 
-    def clear(self, failed) -> bool:
+    def clear(self, failed, priv) -> bool:
         """Whether the round may start; if not, the record says why."""
         why = _earlier(self.evidence, failed)
         if why is not None:
@@ -85,6 +86,14 @@ class Round:
             self.blocked = True
             self.refuse('ROUND_BUDGET', f'{self.end.remaining():.0f} s left of the {LEAST_S} s it needs at least')
             return False
+        # The last look before the first start: the end of every service, scope and T05 unit, whatever their rows say.
+        self.slice = _slice(priv)
+        before = tui_setup.slice_state(*self.slice)
+        self.seen['slice'] = dict(before=before, after=None)
+        if before != 'empty':
+            self.blocked = True
+            self.refuse('EARLIER_NOT_ENDED', f'the slice of the phase is {before}')
+            return False
         return True
 
     # -- what happened ----------------------------------------------------------------------------------------------------
@@ -95,7 +104,7 @@ class Round:
         self.marked = at
 
     def fail(self, reason, step=None, detail=None):
-        """The session ended before its judges: what was not seen is NOT_RUN for this reason; what was, stays."""
+        """The round proves nothing: what was not seen is NOT_RUN for this reason; what was, stays."""
         self.blocked = True
         for c in JUDGED:
             if self.clauses[c].get('reason') == 'NOT_REACHED':
@@ -113,15 +122,25 @@ class Round:
 
     # -- the record ---------------------------------------------------------------------------------------------------------
     def _resources(self):
-        """The ledger's final rows, read after it closed. One not read back ended takes every PASS with it."""
-        rows = self.ledger.rows() if self.ledger is not None else []
-        if self.started and not (rows and owned.all_ended(rows)):
-            left = [str(r['identity'])[:120] for r in rows if r.get('ended') is not True]
-            self.blocked = True
-            self.failures.append(f'RESOURCES_NOT_ENDED: {left}'[:1000])
+        """The ledger's final rows, read after it closed. A row not read back ended, a slice not empty then, or a Run whose
+        cancellation did not go cleanly takes every PASS with it."""
+        if not self.started:
+            return []
+        rows = self.ledger.rows()
+        Deadline(self.over.end).wait(lambda: self.seen['slice'].update(after=tui_setup.slice_state(*self.slice))
+                       or self.seen['slice']['after'] != 'populated')
+        self.seen['socket_left'] = tui_setup.socket_names(self.project)
+        left = [str(r['identity'])[:120] for r in rows if r.get('ended') is not True]
+        wrong = []
+        if not rows or left or self.seen['slice']['after'] != 'empty':
+            wrong.append(('RESOURCES_NOT_ENDED', f'the slice is {self.seen["slice"]["after"]}', left))
+        if any((r.get('stop') or {}).get('ok') is not True for r in rows if r['kind'] == 'run'):
+            wrong.append(('CANCEL_ERRORS',))
+        for reason, *what in wrong:
+            self.fail(reason, *what)
             for c in JUDGED:
                 if self.clauses[c]['status'] == 'PASS':
-                    self.clauses[c] = dict(self.clauses[c], status='FAIL', reason='RESOURCES_NOT_ENDED')
+                    self.clauses[c] = dict(self.clauses[c], status='FAIL', reason=reason)
         return rows
 
     def publish(self):
@@ -177,13 +196,6 @@ def _earlier(evidence, failed):
             what = f'phase {name}'
             if not passed(m4 / 'phases' / f'{name}.json')[1]:
                 return 'EARLIER_FAILED', what
-        for what, path, key in (('service', m4 / 'setup/service.json', None), ('scope', m4 / 'setup/scope.json', None),
-                                ('t05', m4 / 't05/record.json', 'record')):
-            data, ok = passed(path, key)
-            if not ok:
-                return 'EARLIER_FAILED', what
-            if not data.get('resources') or not owned.all_ended(data['resources']):
-                return 'EARLIER_NOT_ENDED', what
         what = CLONE
         data, ok = passed(m4 / 'backfill' / f'{CLONE}.json', 'backfill')
         if not ok:
@@ -193,6 +205,15 @@ def _earlier(evidence, failed):
     except (OSError, ValueError, KeyError, TypeError, AttributeError, collect.CollectError):
         return 'EARLIER_NOT_EXECUTED', f'{what}: no record of this execution'
     return None
+
+
+def _slice(priv):
+    """(the phase's one slice, its (device, inode) now: null when it has none or cannot be read)."""
+    cgroup = priv.records['slice']['ControlGroup']
+    try:
+        return cgroup, lifecycle.cgroup_id(cgroup)
+    except OSError:
+        return cgroup, None
 
 
 def _clone(evidence):
@@ -236,7 +257,7 @@ def run(this: Round, priv, hoh, exe, helper, ledger):
     finally:
         this.mark('other')          # of a step that did not end; next to nothing after the last one
         this.seen.update(chain=chain.facts, load_runs=chain.load_runs())
-        chain.end = Deadline.after(cleanup)
+        chain.end = this.over = Deadline.after(cleanup)
 
 
 def _session(this, chain, ledger):
@@ -292,8 +313,8 @@ def attach(chain, d, todo, ledger, seen, files, n=TUI_N, watch=None, **options):
     unit = private.tui_unit(p.exec_id, n)
     argv = tui_path.driver_argv(exe=chain.m4_measure, d=d, project=chain.project, run=chain.run_id, hoh=chain.hoh,
                                 unit=unit, slice_name=p.slice, no_expansion=bool(p.no_expansion()), **options)
-    sock = chain.project / '.hoh/host.sock'
-    original = sock.stat()
+    original = tui_setup.socket_names(chain.project)
+    tui_setup.check('socket', type(original['host.sock']) is list, 'the host has no socket')
     seen.update(driver_exit=None, bursts=[], idle=None)
     # The launcher makes the driver, the driver the TUI's scope: ended in that order, each read back.
     scope = tui_path.scope_duty(p, ledger, unit)
@@ -302,7 +323,8 @@ def attach(chain, d, todo, ledger, seen, files, n=TUI_N, watch=None, **options):
     launch = p.launcher(f'{ROUND}-{n}', argv, chain.project, d, owner=driver)
     done = Path(launch['exit_file'])
     ready = tui_path.ready_readback(p, launch, d, until=done.exists)
-    tui_setup.check('proxy', not os.path.samestat(original, sock.stat()), 'the socket was not replaced')
+    tui_setup.check('proxy', tui_setup.socket_names(chain.project)['host.sock'] != original['host.sock'],
+                    'the socket was not replaced')
     if watch is not None:
         watch(ready)
     proc.write_json(d / 'release', {'released_mono_ns': time.monotonic_ns()})
@@ -320,9 +342,9 @@ def attach(chain, d, todo, ledger, seen, files, n=TUI_N, watch=None, **options):
     tui_setup.check('driver', Deadline(chain.end.end).wait(served, tui_setup.STEP_S).ok, 'the driver did not end in time')
     seen['driver_exit'] = int(done.read_text())
     sampler.close()
-    tui_setup.check('exit', not any(proc.alive_as(r['pid'], str(r['start_time'])) for r in seen['processes']),
-                    'a process of the driver is alive after its exit')
-    tui_setup.check('socket', os.path.samestat(original, sock.stat()), 'the socket was not restored')
+    tui_setup.check('exit', all([tui_setup.gone(r) for r in seen['processes']]), 'a process of the driver outlived its exit')
+    seen['socket'] = tui_setup.socket_names(chain.project)
+    tui_setup.check('socket', seen['socket'] == {**original, 'm4px.sock': None}, 'the socket was not restored')
 
 
 def _sample(chain, tui, ledger, seen, files, d):
