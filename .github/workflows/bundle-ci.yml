@@ -68,8 +68,11 @@ jobs:
         timeout-minutes: 10
         run: cargo deny --locked check
   product-app:
-    # Parallel shard of the required `product` check (CI-SPLIT, REQ-062): hoh-app (and any future workspace member)
-    # tests plus db_faults --ignored and all prerequisites the single `product` job ran that are not in another shard.
+    # Parallel shard of the required `product` check (CI-SPLIT, REQ-062): complement of the product-app
+    # split (CI-APP-SHARD). scripts/dev/ci_app_shard.py names one integration-test list, run on
+    # product-app-listed. This job runs every other target of today's
+    # `cargo test --workspace --exclude ...` (lib, bins, test=true examples, the other integration
+    # tests, doctests, and any future member or test file) plus db_faults --ignored.
     # Measured on PR #180 (ubuntu-24.04 4-vCPU): ~47-48 min total (~1.6 min setup/strace/linger/m4-only, 44.24 min
     # workspace tests [3.37 min build + 40.87 min hoh-app], ~1.5-2 min db_faults --ignored).
     # Timeouts: 100 min job (keeps old single-job limit, 2.1x), 80 min workspace tests (1.8x), 10 min fault matrix,
@@ -154,11 +157,24 @@ jobs:
       # chacha20 in every m4measure test. The same step as product-client's.
       - name: fetch every package of Cargo.lock for all targets
         run: cargo fetch --locked
+      # CI-APP-SHARD (REQ-062): every target today's unfiltered workspace command executes that
+      # the written list does not name. The script reads `cargo metadata`, so a new test file or
+      # a new workspace member is tested here without a workflow edit. Doctests are a second
+      # top-level `cargo test --doc` in this same step (`--doc` cannot share a command with other
+      # selectors). Same `--workspace` excludes as the listed shard: feature unification follows
+      # today's command, which `-p hoh-app --test X` does not.
+      # LC_ALL is its own line so each cargo invocation stays a top-level `cargo test`.
+      # `test -s` refuses an empty arg file, so a failed script cannot expand into the unfiltered
+      # workspace command and repeat the listed shard.
+      # PR #336 run 51291895570 job 158444964639: 4260s of tests; this complement is the other 2022s.
       - name: workspace tests (hoh-app and any future member)
         timeout-minutes: 80
         run: |
           export LC_ALL=C.UTF-8
-          cargo test --workspace --exclude hoh-core --exclude hoh-agents --exclude hoh-client --exclude hoh-terminal-width --locked --no-fail-fast
+          python3 scripts/dev/ci_app_shard.py rest --exclude hoh-core --exclude hoh-agents --exclude hoh-client --exclude hoh-terminal-width > "$RUNNER_TEMP/ci-app-rest-args"
+          test -s "$RUNNER_TEMP/ci-app-rest-args"
+          cargo test --workspace --exclude hoh-core --exclude hoh-agents --exclude hoh-client --exclude hoh-terminal-width --locked --no-fail-fast $(< "$RUNNER_TEMP/ci-app-rest-args")
+          cargo test --workspace --exclude hoh-core --exclude hoh-agents --exclude hoh-client --exclude hoh-terminal-width --locked --no-fail-fast --doc
       # docs/09 fault matrix item 7 on file systems of the tests' own (a small tmpfs, an ext4 image that turns
       # read-only), mounted with sudo -n: the tests marked ignore for that. GitHub's ubuntu runners have passwordless
       # sudo; where it does not work the step fails, never skips.
@@ -167,6 +183,105 @@ jobs:
         run: |
           sudo -n true
           cargo test -p hoh-app --locked --test db_faults -- --ignored
+  product-app-listed:
+    # Parallel shard of the required `product` check (CI-APP-SHARD, REQ-062): the one written
+    # integration-test list in scripts/dev/ci_app_shard.py. Every prerequisite of product-app is
+    # repeated here (sharing them would need a third-party action or a new permission).
+    # PR #336 run 51291895570 job 158444964639: those six targets are 2238s, plus ~3.3 min build
+    # and ~1.6 min setup, about 43 min. db_faults --ignored stays on product-app only.
+    # Timeouts stay the product-app hang guards: 100 min job, 80 min test step. Do not raise them.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      # The m4measure tests read blobs of the pinned old commit (fixture/pin.py).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install  # installs the channel and components from rust-toolchain.toml
+      # The Rust tests cross-check shapes with Python's jsonschema, date-time formats included (requirements-dev.txt).
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-dev.txt
+      # TEST-006-02 traces hoh doctor's opens with strace (REQ-006: credential files are never opened). tui_pty's tmux
+      # mouse-on probe (M4-T07 S3a) starts a private tmux server; the runner image is not relied on to carry tmux.
+      - name: strace and tmux
+        timeout-minutes: 10
+        run: sudo apt-get update -q && sudo apt-get install -y -q strace tmux
+      # The cgroup tracking tests (CR-011, ADR-021 decision 8d v5) run in a delegated scope of the user's systemd
+      # manager (systemd-run --user): lingering starts one for the runner user.
+      - name: user systemd manager
+        run: |
+          sudo loginctl enable-linger "$USER"
+          runtime="/run/user/$(id -u)"
+          for _ in $(seq 1 100); do [ -S "$runtime/systemd/private" ] && break; sleep 0.1; done
+          [ -S "$runtime/systemd/private" ]
+          echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
+      # TEST-064-04's real-ENOSPC test needs the user-writable loop ext4 mount (and the D4 lock policy) that
+      # test-infra.sh --m4-only provisions with sudo -n. Without it the test fails with FACILITY_MISSING; it never skips.
+      - name: M4 measurement facility (sudo -n)
+        run: |
+          bash scripts/dev/test-infra.sh --m4-only
+          mount="$(python3 -c 'import json; print(json.load(open(".hoh-dev/test-infra.json"))["m4"]["enospc"]["mount"])')"
+          echo "HOH_ENOSPC_MOUNT=$mount" >> "$GITHUB_ENV"
+      # AC-015-02's SSH paths use the unpacked sshd (not the system one). Merge test_sshd into the
+      # json --m4-only already wrote, and keep its m4 key. Helpers are null on OpenSSH 9.6.
+      - name: unpacked test sshd (AC-015-02)
+        timeout-minutes: 10
+        run: |
+          dest="$(bash scripts/dev/extract-test-sshd.sh "$PWD/.hoh-dev/tools")"
+          python3 - "$PWD/.hoh-dev/test-infra.json" "$dest" <<'PY'
+          import hashlib, json, pathlib, sys
+          out, dest = sys.argv[1:]
+          p = pathlib.Path(out)
+          data = json.loads(p.read_text()) if p.exists() else {"schema_version": "1.1"}
+          ssh = pathlib.Path(dest)
+          bins = {
+              "sshd": "usr/sbin/sshd",
+              "sshd_session": "usr/lib/openssh/sshd-session",
+              "sshd_auth": "usr/lib/openssh/sshd-auth",
+          }
+          def entry(rel):
+              f = ssh / rel
+              if not f.is_file():
+                  return None
+              return {"path": str(f), "sha256": hashlib.sha256(f.read_bytes()).hexdigest()}
+          test_sshd = {
+              "package": "openssh-server",
+              "version": ssh.name,
+              "installed_as_system_package": False,
+              "dir": str(ssh),
+          }
+          for key, rel in bins.items():
+              test_sshd[key] = entry(rel)
+          if test_sshd["sshd"] is None:
+              raise SystemExit("test sshd missing under " + str(ssh))
+          data["test_sshd"] = test_sshd
+          p.write_text(json.dumps(data, indent=2) + "\n")
+          PY
+      # Keep HOH_TEST_ALLOW_MISSING_PREREQUISITES unset: this job provides linger and the user manager.
+      # The m4measure tests build the m4_measure example with `cargo build --workspace --locked --offline` (the
+      # integration check's feature set); that needs the other members' dev-dependencies (proptest's chacha20),
+      # which this shard's `cargo test --workspace --exclude ...` never downloads: PR #284's first runs failed on
+      # chacha20 in every m4measure test. The same step as product-client's.
+      - name: fetch every package of Cargo.lock for all targets
+        run: cargo fetch --locked
+      # CI-APP-SHARD (REQ-062): the one written list is scripts/dev/ci_app_shard.py.
+      # PR #336 run 51291895570 job 158444964639 named these six integration tests at 2238s
+      # (tui_pty 704, spec_source 465, m4measure 331, m3t10 262, product 251, m4t05_s5b 225).
+      # A name that is not an integration test makes the script exit 2 with empty stdout, and
+      # `test -s` then fails the step before cargo can run a partial list.
+      # Stay on `--workspace` with the same excludes as the complement, not `-p hoh-app --test X`:
+      # a dev-dependency of an excluded member still unifies features under `--workspace --exclude`
+      # (getrandom's sys_rng via hoh-width's proptest; `-p hoh-app` resolves that edge without it).
+      # LC_ALL is its own line so each cargo invocation stays a top-level `cargo test`.
+      - name: listed workspace tests
+        timeout-minutes: 80
+        run: |
+          export LC_ALL=C.UTF-8
+          python3 scripts/dev/ci_app_shard.py listed --exclude hoh-core --exclude hoh-agents --exclude hoh-client --exclude hoh-terminal-width > "$RUNNER_TEMP/ci-app-listed-args"
+          test -s "$RUNNER_TEMP/ci-app-listed-args"
+          cargo test --workspace --exclude hoh-core --exclude hoh-agents --exclude hoh-client --exclude hoh-terminal-width --locked --no-fail-fast $(< "$RUNNER_TEMP/ci-app-listed-args")
   product-client:
     # Parallel shard of the required `product` check (CI-SPLIT, REQ-062): all hoh-client tests including
     # ui_glyph_inventory (rustc MIR/HIR of every shipped target in dev and release).
@@ -231,7 +346,7 @@ jobs:
             persistence::selftest::tests::a_file_system_that_fills_before_the_probes_commit_is_db_full
   product:
     # Required check aggregator (M0-T02, CI-SPLIT, REQ-062). Branch protection requires `bundle (3.11..3.14)` and
-    # `product` only. All heavy work runs in parallel across the four `product-*` shards on separate 4-vCPU runners;
+    # `product` only. All heavy work runs in parallel across the five `product-*` shards on separate 4-vCPU runners;
     # this light final job depends on every shard via `needs:` (no API calls, default `contents: read` permissions).
     # Dependent re-run guarantee: when a failed job or any single shard is re-run, GitHub automatically re-runs the
     # jobs that depend on it (`product`), so re-running a shard cannot leave a stale green `product` status:
@@ -240,7 +355,7 @@ jobs:
     # skipped (instead of being marked `skipped`, which branch protection treats as passing).
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    needs: [product-static, product-app, product-client, product-core-agents]
+    needs: [product-static, product-app, product-app-listed, product-client, product-core-agents]
     if: always()
     steps:
       - name: verify all product shards succeeded
@@ -248,6 +363,7 @@ jobs:
         env:
           RESULT_PRODUCT_STATIC: ${{ needs.product-static.result }}
           RESULT_PRODUCT_APP: ${{ needs.product-app.result }}
+          RESULT_PRODUCT_APP_LISTED: ${{ needs.product-app-listed.result }}
           RESULT_PRODUCT_CLIENT: ${{ needs.product-client.result }}
           RESULT_PRODUCT_CORE_AGENTS: ${{ needs.product-core-agents.result }}
         run: |
@@ -263,6 +379,7 @@ jobs:
           }
           check "product-static" "${RESULT_PRODUCT_STATIC:-}"
           check "product-app" "${RESULT_PRODUCT_APP:-}"
+          check "product-app-listed" "${RESULT_PRODUCT_APP_LISTED:-}"
           check "product-client" "${RESULT_PRODUCT_CLIENT:-}"
           check "product-core-agents" "${RESULT_PRODUCT_CORE_AGENTS:-}"
           if [ "$failed" -ne 0 ]; then
