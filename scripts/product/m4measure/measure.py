@@ -176,12 +176,11 @@ def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = No
             if rec['status'] != 'PASS':
                 failed.append('t05')
                 say(f"t05: {rec['reason']} step={rec.get('step')}")
-        if block is not None and block.clear(failed, priv):
-            with Owned('measure-tui-block') as ledger:
-                tui_round.run(block, priv, hoh, m4, helper, ledger)
+        if block is not None:
+            block.run(failed, priv, hoh, m4, helper, Owned('measure-tui-block'))
     finally:
         if block is not None:
-            block.publish()     # on every path, once the round's ledger has closed; it starts nothing
+            block.publish()     # of a phase that did not come to the round
         collect.bound_json(evidence, evidence / 'm4/private.json', priv.records)
         if before is not None:
             collect.subrecord(evidence, 'units', units_record(before, real_state(exec_id)), [])

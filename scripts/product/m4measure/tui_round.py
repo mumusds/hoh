@@ -6,15 +6,19 @@ closed: gate false, mode component, each clause a decision. A clause nothing was
 
 - `clear`: nothing starts unless every earlier phase and round of this execution passed, the clone is the one whose
   backfill passed, the phase has the time and its slice, which holds every unit of it, is empty.
-- `run`: the clone's project (tui_setup.py), the block, the driver with its bursts and its idle window, the bound replay,
-  the judges. It is bounded by the phase's end less what the cleanup and the phase itself need.
+- `run`: the round's whole life. Its session is the clone's project (tui_setup.py), the block, the driver with its bursts
+  and its idle window, the bound replay, the judges. The session ends PHASE_RESERVE_S + CLEANUP_S before the phase does, the
+  clean-up CLEANUP_S later (deadline.ends). A signal ends the session and waits for the clean-up and the record.
 - the exit: a round that was started and did not come to its judges, or has a resource not read back ended, or found no
-  time, makes the phase fail (`blocked`). A clause that fails is recorded and does not, until S4. A round not started for
-  an earlier failure adds nothing to it: a failed backfill does not take the SSE rows with it (cargo-tests.sh).
+  time, makes the phase fail (`blocked`) and its record names it in `failures`: no clause of it is then worth a row. A
+  clause that fails is recorded and does not, until S4. A round not started for an earlier failure adds nothing to it: a
+  failed backfill does not take the SSE rows with it (cargo-tests.sh).
 """
+import contextlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -43,7 +47,6 @@ CLONE = 'backfill-normal'            # never the kill clone: its host was killed
 INPUTS = 1000                        # the paced inputs of a size
 ON_EVENT = 3                         # `.on` once so many events of a burst were seen (S2C1-R4)
 IDLE_S = 10.5
-STARTUP_S = 5                        # the phase's clock starts before this process
 PHASE_RESERVE_S, CLEANUP_S = 20, 90  # the phase's own end; this round's cleanup (a cancellation waits up to 60 s)
 INTERRUPTED_S = 3                    # a stopped phase gives its leader 5 s (phases.STOP_GRACE)
 LEAST_S = 120                        # plan section 7's lower estimate: with less left nothing starts
@@ -54,14 +57,14 @@ class Round:
     """What the round saw, and its one record."""
 
     def __init__(self, evidence, say):
-        self.evidence, self.say, self.began = Path(evidence), say, deadline.now()
+        self.evidence, self.say = Path(evidence), say
         self.clauses = {c: result('NOT_RUN', 'NOT_REACHED' if c in JUDGED else 'S3-A') for c in tui_judge.TUI_CLAUSES}
         self.failures, self.seconds, self.marked = [], {}, None
         self.identities = dict.fromkeys(tui_judge.RECORD_IDENTITIES)
         self.clocks = {'driver': None, 'proxy': None, 'lock_poller': None}
         self.seen, self.files = {}, []
-        self.blocked = self.started = False
-        self.ledger = self.end = self.over = self.slice = self.project = self.fixture_run = None
+        self.blocked = self.started = self.published = False
+        self.end = self.over = self.slice = self.project = self.fixture_run = None
 
     # -- before anything starts ---------------------------------------------------------------------------------------
     def refuse(self, reason, what):
@@ -77,12 +80,13 @@ class Round:
             return False
         try:
             self.project, self.fixture_run = _clone(self.evidence)
-            self.end = Deadline(_phase_end(self.began).end - PHASE_RESERVE_S - CLEANUP_S)
-        except (OSError, ValueError, KeyError, TypeError, IndexError, collect.CollectError, phases.LimitsError) as exc:
+            self.over = Deadline(float(os.environ['HOH_M4_PHASE_END_MONO']) - PHASE_RESERVE_S)     # phases._run_phase
+            self.end = Deadline(self.over.end - CLEANUP_S)
+        except (OSError, ValueError, KeyError, TypeError, IndexError, collect.CollectError) as exc:
             self.blocked = True
             self.refuse('ROUND_INPUT', type(exc).__name__)
             return False
-        if Deadline(self.end.end - LEAST_S).expired():
+        if not Deadline(self.end.end - LEAST_S).remaining():
             self.blocked = True
             self.refuse('ROUND_BUDGET', f'{self.end.remaining():.0f} s left of the {LEAST_S} s it needs at least')
             return False
@@ -103,12 +107,15 @@ class Round:
         self.seconds[step] = round(at - self.marked, 3)
         self.marked = at
 
-    def fail(self, reason, step=None, detail=None):
-        """The round proves nothing: what was not seen is NOT_RUN for this reason; what was, stays."""
+    def fail(self, reason, step=None, detail=None, keep=False):
+        """The round proves nothing: what was not seen is NOT_RUN for this reason, and no clause passes (`keep`: one that was
+        judged stays as it was)."""
         self.blocked = True
         for c in JUDGED:
             if self.clauses[c].get('reason') == 'NOT_REACHED':
                 self.clauses[c] = result('NOT_RUN', reason)
+            elif self.clauses[c]['status'] == 'PASS' and not keep:
+                self.clauses[c] = dict(self.clauses[c], status='FAIL', reason=reason)
         self.failures.append(': '.join(str(x) for x in (reason, step, detail) if x is not None)[:500])
 
     def judge(self, model, nonce):
@@ -120,36 +127,80 @@ class Round:
             self.clocks.update(driver=clock, proxy=clock, sampler=(sampled or {}).get('clock'))
             self.identities.update(timer=_process(*model.driver), renderer=_process(*model.tui))
 
-    # -- the record ---------------------------------------------------------------------------------------------------------
-    def _resources(self):
-        """The ledger's final rows, read after it closed. A row not read back ended, a slice not empty then, or a Run whose
-        cancellation did not go cleanly takes every PASS with it."""
-        if not self.started:
-            return []
-        rows = self.ledger.rows()
-        Deadline(self.over.end).wait(lambda: self.seen['slice'].update(after=tui_setup.slice_state(*self.slice))
-                       or self.seen['slice']['after'] != 'populated')
-        self.seen['socket_left'] = tui_setup.socket_names(self.project)
+    # -- its life -------------------------------------------------------------------------------------------------------------
+    def run(self, failed, priv, hoh, exe, helper, ledger):
+        """The round on the clone, if it may start: session, clean-up, record. `ledger` is its own, still empty. Only an
+        interrupt is raised, the first one, once the record is written."""
+        if not self.clear(failed, priv):
+            return
+        chain = tui_setup.CloneChain(priv, hoh, exe, helper, ledger=ledger, project=self.project,
+                                     fixture_run=self.fixture_run, end=self.end)
+        interrupt = None
+        try:
+            with _signals(signal.SIG_BLOCK):
+                self.started, self.marked = True, deadline.now()
+                try:
+                    with _signals(signal.SIG_UNBLOCK), deadline.ends(self.end):
+                        _session(self, chain, ledger)
+                    if self.end.expired():
+                        raise deadline.Late
+                except BaseException as exc:  # noqa: BLE001 -- the session's end, whatever it was: said, never a verdict
+                    signal.pthread_sigmask(signal.SIG_BLOCK, tui_setup.HELD)    # again: one may have hit the line that blocks
+                    interrupt = None if isinstance(exc, Exception) else exc
+                    self.ended_by(exc)
+                self.mark('other')          # of a step that did not end; next to nothing after the last one
+                self.clean_up(chain, ledger, self.over if interrupt is None else self.over.earliest(
+                    Deadline.after(INTERRUPTED_S)))
+                self.publish()
+        finally:
+            if interrupt is not None:
+                raise interrupt
+
+    def ended_by(self, exc):
+        if isinstance(exc, deadline.Late):
+            self.fail('ROUND_LATE')
+        elif isinstance(exc, setup.StepFailed):
+            self.fail('TUI_STEP_FAILED', exc.step, getattr(exc, 'public_detail', 'not observed in time'))
+        elif isinstance(exc, private.SetupError):
+            self.say(f'{ROUND}: {exc.reason}: {exc.detail}'[:2000])     # the phase's log alone: not this module's own text
+            self.fail(exc.reason, 'setup')
+        elif isinstance(exc, Exception):
+            self.say(f'{ROUND}: {type(exc).__name__}: {exc}'[:2000])
+            self.fail('TUI_ROUND_ERROR', None, type(exc).__name__)
+        else:
+            self.fail('INTERRUPTED', keep=True)
+
+    def clean_up(self, chain, ledger, bound: Deadline):
+        """Everything of the round stopped and read back by `bound`: the ledger's rows, then the slice without a process.
+        Neither stands in for the other; a clean end does not hide a cancellation that went wrong."""
+        chain.end = bound
+        try:
+            with deadline.ends(bound):
+                ledger.close()
+        except BaseException as exc:  # noqa: BLE001 -- the rows say what it left; the bound is judged below
+            self.say(f'{ROUND}: clean-up: {type(exc).__name__}: {exc}'[:2000])
+        rows, slices = ledger.rows(), self.seen['slice']
+        bound.wait(lambda: slices.update(after=tui_setup.slice_state(*self.slice)) or slices['after'] != 'populated')
+        late = bound.expired()
         left = [str(r['identity'])[:120] for r in rows if r.get('ended') is not True]
-        wrong = []
-        if not rows or left or self.seen['slice']['after'] != 'empty':
-            wrong.append(('RESOURCES_NOT_ENDED', f'the slice is {self.seen["slice"]["after"]}', left))
+        if not rows or left or slices['after'] != 'empty':
+            self.fail('RESOURCES_NOT_ENDED', f'the slice is {slices["after"]}', left)
         if any((r.get('stop') or {}).get('ok') is not True for r in rows if r['kind'] == 'run'):
-            wrong.append(('CANCEL_ERRORS',))
-        for reason, *what in wrong:
-            self.fail(reason, *what)
-            for c in JUDGED:
-                if self.clauses[c]['status'] == 'PASS':
-                    self.clauses[c] = dict(self.clauses[c], status='FAIL', reason=reason)
-        return rows
+            self.fail('CANCEL_ERRORS')
+        if late:
+            self.fail('CLEANUP_LATE')
+        self.seen.update(chain=chain.facts, load_runs=chain.load_runs(), resources=rows, project=str(self.project),
+                         fixture_run=self.fixture_run, socket_left=tui_setup.socket_names(self.project))
+        self.mark('cleanup')
 
     def publish(self):
-        """The one record, on every path. What cannot be written is said in the phase's log and fails the phase."""
+        """The one record, on every path: measure.run's last call finds it written. What cannot be written is said in the
+        phase's log and fails the phase."""
+        if self.published:
+            return
+        self.published = True
         try:
-            rows = self._resources()
-            if self.started:
-                self.mark('cleanup')
-            elif not self.failures:
+            if not self.started and not self.failures:
                 self.failures.append('NOT_REACHED: the phase ended before the round')
             record = dict(gate=False, mode='component', clauses=self.clauses, detach=result('NOT_RUN', 'S3-A'),
                           identities=self.identities, clocks=self.clocks, seconds=self.seconds, failures=self.failures)
@@ -162,8 +213,7 @@ class Round:
             out = self.evidence / 'm4' / ROUND
             raw = []
             if self.started:
-                proc.write_json(out / 'session.json', json.loads(json.dumps(
-                    dict(self.seen, project=str(self.project), fixture_run=self.fixture_run, resources=rows), default=str)))
+                proc.write_json(out / 'session.json', json.loads(json.dumps(self.seen, default=str)))
                 raw.append(out / 'session.json')
             for source in filter(Path.exists, self.files):
                 shutil.copyfile(source, out / source.name)
@@ -172,6 +222,16 @@ class Round:
         except Exception as exc:  # noqa: BLE001 -- no second file, no other writer: the phase says it and fails
             self.blocked = True
             self.say(f'{ROUND}: RECORD_NOT_WRITTEN: {type(exc).__name__}: {exc}'[:2000])
+
+
+@contextlib.contextmanager
+def _signals(how):
+    """The signals that end the phase, blocked or let through inside: one that comes while blocked is raised after."""
+    before = signal.pthread_sigmask(how, tui_setup.HELD)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 def _process(pid, start_time):
@@ -225,41 +285,7 @@ def _clone(evidence):
     return Path(root) / 'project', manifest['readback']['iterations'][0][0]
 
 
-def _phase_end(began):
-    """The measure phase's end: its limit counted from this process's start, or a feasibility run's work end."""
-    if os.environ.get('HOH_M4_FEASIBILITY') == '1':
-        return Deadline(float(os.environ['HOH_M4_WORK_MONO']))
-    environment = Path(os.environ.get('HOH_M4_ENVIRONMENT', setup.REPO / '.hoh-dev/environment.json'))
-    return Deadline.after(phases.load_limits(environment)['measure'] - STARTUP_S, began)
-
-
 # -- the session --------------------------------------------------------------------------------------------------------------
-def run(this: Round, priv, hoh, exe, helper, ledger):
-    """The round on `this.project`. The caller closes `ledger` and then publishes; only an interrupt is raised."""
-    chain = tui_setup.CloneChain(priv, hoh, exe, helper, ledger=ledger, project=this.project,
-                                 fixture_run=this.fixture_run, end=this.end)
-    this.ledger, this.started, this.marked = ledger, True, deadline.now()
-    cleanup = CLEANUP_S
-    try:
-        _session(this, chain, ledger)
-    except setup.StepFailed as exc:
-        this.fail('TUI_STEP_FAILED', exc.step, getattr(exc, 'public_detail', 'not observed in time'))
-    except private.SetupError as exc:
-        this.say(f'{ROUND}: {exc.reason}: {exc.detail}'[:2000])     # the phase's log alone: not this module's own text
-        this.fail(exc.reason, 'setup')
-    except Exception as exc:  # noqa: BLE001 -- the round's own end, whatever it was: said, never a verdict
-        this.say(f'{ROUND}: {type(exc).__name__}: {exc}'[:2000])
-        this.fail('TUI_ROUND_ERROR', None, type(exc).__name__)
-    except BaseException:
-        cleanup = INTERRUPTED_S
-        this.fail('INTERRUPTED')
-        raise
-    finally:
-        this.mark('other')          # of a step that did not end; next to nothing after the last one
-        this.seen.update(chain=chain.facts, load_runs=chain.load_runs())
-        chain.end = this.over = Deadline.after(cleanup)
-
-
 def _session(this, chain, ledger):
     seen = this.seen
     chain.prepare()

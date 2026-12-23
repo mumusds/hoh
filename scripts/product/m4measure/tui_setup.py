@@ -12,6 +12,7 @@ import hashlib
 import http.client
 import json
 import shutil
+import signal
 import socket
 import threading
 import time
@@ -34,6 +35,7 @@ APPENDER = 'researcher'             # its Attempt runs the event bursts
 BYTES, PART = 100 << 20, 256 << 10  # the block, and one part of it as the product stores it
 CLIENTS = 300                       # client numbers: service 0+, scope 100+, t05 200+
 STEP_S = 0.02
+HELD = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}     # the round's clean-up and record come before them
 SUITES_S, RUNNING_S, BLOCK_S, READY_S, END_S, INDEX_S = 120, 120, 180, 60, 60, 60
 
 
@@ -108,7 +110,10 @@ class CloneChain(setup.Chain):
 
     def end_runs(self):
         errors = self.cancel_runs()
-        self.run_state = {run: self.snapshot(run)['state'] for run in self.runs} if self.info else {}
+        try:
+            self.run_state = {run: self.snapshot(run)['state'] for run in self.runs} if self.info else {}
+        except (private.SetupError, OSError, ValueError, KeyError) as exc:
+            errors.append(type(exc).__name__)       # the states stay as they were last read
         return {'ok': not errors, 'errors': len(errors), 'states': self.run_state}
 
     def runs_ended(self):
@@ -194,6 +199,7 @@ class CloneChain(setup.Chain):
         check('events', response.status == 200, 'the event stream was refused')
 
         def collect():
+            signal.pthread_sigmask(signal.SIG_BLOCK, HELD)      # a thread that takes one would not let the round hold it
             try:
                 while line := response.readline():
                     if line.startswith(b'data:'):
@@ -220,6 +226,21 @@ class CloneChain(setup.Chain):
 
     def _headers(self):
         return {'X-HoH-Token': self.info['token'], 'Host': f'127.0.0.1:{self.info["port"]}'}
+
+    def _asked(self, method, path, body=None):
+        """(status, body) of one exchange, which takes no longer than what is left of the round's bound."""
+        conn = http.client.HTTPConnection('127.0.0.1', self.info['port'], timeout=self.end.remaining(setup.HTTP_S))
+        try:
+            conn.request(method, path, body=None if body is None else json.dumps(body),
+                         headers=dict(self._headers(), **({} if body is None else {'Content-Type': 'application/json'})))
+            answer = conn.getresponse()
+            return answer.status, answer.read()
+        finally:
+            conn.close()
+
+    def http(self, method, path, body=None):
+        status, raw = self._asked(method, path, body)
+        return status, json.loads(raw or b'null')
 
     # -- Run L -----------------------------------------------------------------------------------------------------------
     def configure(self):
@@ -321,15 +342,9 @@ class CloneChain(setup.Chain):
         return out
 
     def artifact(self, artifact_id):
-        conn = http.client.HTTPConnection('127.0.0.1', self.info['port'], timeout=self.end.remaining(setup.HTTP_S))
-        try:
-            conn.request('GET', '/v1/artifacts/' + quote(artifact_id, safe=''), headers=self._headers())
-            answer = conn.getresponse()
-            raw = answer.read()
-            check('artifact', answer.status == 200, 'an artifact was refused')
-            return raw
-        finally:
-            conn.close()
+        status, raw = self._asked('GET', '/v1/artifacts/' + quote(artifact_id, safe=''))
+        check('artifact', status == 200, 'an artifact was refused')
+        return raw
 
     # -- the load, as the event stream shows it ----------------------------------------------------------------------------
     def loaded(self):
@@ -360,4 +375,7 @@ class CloneChain(setup.Chain):
 
     def load_runs(self):
         """Each run of the load, as its own process recorded itself: which burst, its process, its clock."""
-        return self.fixture_rows('t10-load.jsonl')
+        try:
+            return self.fixture_rows('t10-load.jsonl')
+        except (OSError, ValueError) as exc:
+            return dict(unreadable=type(exc).__name__)

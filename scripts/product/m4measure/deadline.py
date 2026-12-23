@@ -11,9 +11,13 @@ clock, a call of `accept` and a blocking wait anywhere else):
   and `readable(fd)` for a descriptor. Each returns a `Waited`: `ok` only for a success completed by the end, `value`
   what the last observation returned, `at` when it completed, `late` how far after the end it came;
 - `expired()` is the loop condition of a bounded loop whose result is judged afterwards by one of the primitives.
+
+`ends(bound)` holds a whole block of the main thread to its bound, whatever the waits inside it allow themselves.
 """
 from __future__ import annotations
+import contextlib
 import select
+import signal
 import subprocess
 import time
 
@@ -21,6 +25,28 @@ import time
 def now() -> float:
     """CLOCK_MONOTONIC in seconds: the completion time of an observation."""
     return time.monotonic()
+
+
+class Late(Exception):
+    """The bound of a block run under `ends` passed."""
+
+
+@contextlib.contextmanager
+def ends(bound: 'Deadline'):
+    """Every step inside ends with `bound`, also one whose own waits are longer (another module's constants, a copy, an
+    fsync): SIGALRM raises Late there, and again each second, so each later stop still gets its turn. Main thread only."""
+    def late(_sig, _frame):
+        raise Late(f'the bound ended ({bound!r})')
+    before = signal.signal(signal.SIGALRM, late)
+    try:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, bound.remaining(floor=0.001), 1.0)
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    finally:   # again: an alarm that hit the line above left it armed, and the next one is a second away
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
 
 
 class Waited:
