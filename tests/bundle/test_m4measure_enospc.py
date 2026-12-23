@@ -1,8 +1,7 @@
 """S2-D part 1 (S2D-R1, R2, R3, R4, R9). Component tests, not acceptance.
 
 Judges take hand-written facts. The round is the production one over a fake manager, host and disk (World): nothing is
-mounted, started or filled. A fill of the shared 64 MiB mount runs only when HOH_S2D_SLOT=1 (the recovery tests share
-that mount). Names are test_s2d_*: a test_064_NN name would mint a TEST row.
+mounted, started or filled. Names are test_s2d_*: a test_064_NN name would mint a TEST row.
 """
 import ast
 import contextlib
@@ -401,7 +400,7 @@ class Facility(unittest.TestCase):
             (world.mount / 'round-x').mkdir(parents=True)
             (world.mount / 'round-x/kept').write_text('not ours')
             before = world.left()
-            for call in (lambda: held.fill('filler-low', {}, 0), held.create, held.remove, held.entries):
+            for call in (lambda: held.fill('filler-low', {}, 0), held.create, held.entries):
                 with self.assertRaisesRegex(enospc.FacilityError, 'FACILITY_LOST'):
                     call()
             self.assertEqual((world.left(), world.disk.asked), (before, []))
@@ -414,7 +413,6 @@ class Facility(unittest.TestCase):
             held.path.mkdir()
             with self.assertRaisesRegex(enospc.FacilityError, 'FACILITY_LOST'):
                 held.fill('filler-low', {}, 0)
-            self.assertTrue(held.remove().startswith('not_proven'))
             self.assertEqual((held.path.is_dir(), world.disk.asked), (True, []))
 
     def test_s2d_a_filler_never_goes_through_a_link(self):
@@ -437,21 +435,19 @@ class Facility(unittest.TestCase):
         with enospc.hold(world.infra, 'round-x') as held:
             with self.assertRaisesRegex(enospc.FacilityError, 'FACILITY_DIRTY'):
                 held.create()
-            self.assertEqual(held.remove(), 'not_created')
         self.assertTrue((world.mount / 'round-x/kept').exists())
 
     def test_s2d_fill_never_writes_more_than_its_cap(self):
         """S2D1-L1: a filesystem that never fills ends the fill at the cap, and no filler is left behind."""
-        world = World(self, free=1 << 40)
         for leave in (0, None):
             for cap in (0, 4096, (1 << 20) + 4096):
+                world = World(self, free=1 << 40)
                 with self.subTest(leave=leave, cap=cap), world.held(cap) as held:
                     world.disk.took.clear()
                     with self.assertRaisesRegex(enospc.FacilityError, 'FILL_CAP'):
                         held.fill('filler-x', {}, leave)
                     self.assertLessEqual(sum(world.disk.took.values()), cap)
                     self.assertEqual(list(held.path.iterdir()), [])
-                    self.assertEqual(held.remove(), 'removed')
 
     def test_s2d_the_tail_append_is_inside_the_same_cap(self):
         """S2D1-R-102: a short write, then ENOSPC, then a disk that never fills: every byte the kernel took counts."""
@@ -519,17 +515,6 @@ class Facility(unittest.TestCase):
                 held.fill('filler-x', seen, enospc.MIN_FREE - 1)
         self.assertEqual(seen['available_after'], 100 << 20)
 
-    def test_s2d_emptiness_rejects_a_leftover(self):
-        got = enospc.judge_emptiness({'entries': ['leftover.bin'], 'lost_found': []})
-        self.assertEqual((got['status'], got['reason']), ('FAIL', 'MOUNT_NOT_EMPTY'))
-        self.assertEqual(enospc.judge_emptiness({'entries': [], 'lost_found': []})['status'], 'PASS')
-
-    def test_s2d_emptiness_knows_ext4_s_own_directory(self):
-        """S2D1-R-112: lost+found is the image's own, while something in it is a leftover."""
-        self.assertEqual(enospc.judge_emptiness({'entries': ['lost+found'], 'lost_found': []})['status'], 'PASS')
-        got = enospc.judge_emptiness({'entries': ['lost+found'], 'lost_found': ['#12']})
-        self.assertEqual((got['status'], got['reason']), ('FAIL', 'MOUNT_NOT_EMPTY'))
-
     def test_s2d_clone_size_names_its_addends(self):
         state_db = 784461824
         objects = 173365637
@@ -579,7 +564,7 @@ class Facility(unittest.TestCase):
         self.assertIn('2048', clone.stdout)
         self.assertIn('enospc-clone', clone.stdout)
         self.assertNotIn('sudo', clone.stdout)
-        unknown = self._run_infra(['--not-a-flag'])
+        unknown = self._run_infra(['--dry-run', '--not-a-flag'])
         self.assertEqual(unknown.returncode, 64)
 
 
@@ -588,7 +573,14 @@ class Infra(unittest.TestCase):
     logs its arguments; `sudo` runs nothing. No mount, no mkfs; the image is a sparse file in the test's directory."""
     MIB = 2048
     STUBS = {
-        'sudo': 'case "$2" in tee) cat >/dev/null;; test) exit 1;; esac',
+        'sudo': """case "$2" in
+            tee) cat >/dev/null;;
+            test) exit 1;;
+            umount) [[ "$STUB_FAIL" != busy ]];;
+            mount) mkdir -p "$6/lost+found";;
+            chown) [[ "$4" != "$HOH_ENOSPC_CLONE_MOUNT" || "$STUB_FAIL" != chown ]];;
+            esac""",
+        'umount': 'exit 1', 'mount': 'exit 1',
         'mkfs.ext4': '', 'npx': '',
         'mountpoint': '[ -n "$STUB_MOUNTED" ]',
         'findmnt': 'case "$*" in *OPTIONS*) echo "$STUB_MOUNTED";; *) echo "/dev/loop9 ext4 1.9G";; esac',
@@ -637,13 +629,98 @@ class Infra(unittest.TestCase):
         with open(self.image, 'wb') as fh:
             fh.truncate(size)
 
+    def test_s2d_paths_with_colons_and_crossed_paths_are_compared_whole(self):
+        name = str(self.dir / 'mnt:a')
+        for key in ('HOH_ENOSPC_CLONE_IMAGE', 'HOH_ENOSPC_CLONE_MOUNT'):
+            with self.subTest(key=key):
+                got = self.run_infra('--dry-run', '--m4-clone', HOH_ENOSPC_MOUNT=name, **{key: name})
+                self.assertEqual(got.returncode, 64)
+
+    def test_s2d_links_refused_before_setup(self):
+        for name in ('image', 'mount', 'mount/lost+found'):
+            with self.subTest(name=name):
+                base = self.dir / name.replace('/', '-')
+                path, outside = base / name, base / 'outside'
+                path.parent.mkdir(parents=True)
+                path.symlink_to(outside)
+                got = self.run_infra('--m4-only', '--m4-clone', HOH_ENOSPC_CLONE_IMAGE=str(base / 'image'),
+                                     HOH_ENOSPC_CLONE_MOUNT=str(base / 'mount'))
+                self.assertFalse(outside.exists())
+                self.assertEqual(got.returncode, 69)
+                self.assertFalse([c for c in got.commands if c.startswith(('sudo -n mount', 'mkfs', 'sudo -n chown'))])
+
+    def recorded(self):
+        self.sparse(self.MIB << 20)
+        (self.mount / 'lost+found').mkdir(parents=True)
+        self.old = {'image': str(self.dir / 'e.img'), 'mount': str(self.dir / 'e'), 'size_mib': 64}
+        self.clone = {'image': str(self.image), 'mount': str(self.mount), 'size_mib': self.MIB, 'fstype': 'ext4'}
+        self.json.write_text(json.dumps({'m4': {'enospc': self.old, 'enospc_clone': self.clone}}))
+        return dict(mounted='/dev/loop9 ext4 rw,nosuid,nodev', backing=self.image)
+
+    def test_s2d_reset_requires_the_recorded_separate_clone(self):
+        case = self.recorded()
+        for change in (None, {}, dict(self.clone, mount=self.old['mount']), dict(self.clone, size_mib=64),
+                       dict(self.clone, image=str(self.mount / 'hidden.img'))):
+            with self.subTest(record=bool(change)):
+                before = json.dumps({'m4': {'enospc': self.old, 'enospc_clone': change}})
+                self.json.write_text(before)
+                got = self.run_infra('--m4-clone-reset', **case)
+                self.assertEqual((got.returncode, self.json.read_text()), (69, before))
+                self.assertFalse([c for c in got.commands if c.startswith(('sudo -n umount', 'mkfs'))])
+
+    def test_s2d_reset_busy_changes_nothing(self):
+        case = self.recorded()
+        before = self.json.read_bytes()
+        got = self.run_infra('--m4-clone-reset', STUB_FAIL='busy', **case)
+        changes = [c for c in got.commands if c.startswith(('sudo', 'mkfs')) and c != 'sudo -n true']
+        self.assertEqual(changes, [f'sudo -n umount {self.mount}'])
+        self.assertEqual((got.returncode, self.json.read_bytes()), (69, before))
+
+    def test_s2d_reset_only_rebuilds_the_recorded_image_after_umount(self):
+        got = self.run_infra('--m4-clone-reset', HOH_ENOSPC_CLONE_IMAGE=str(self.dir / 'ignored'),
+                             **self.recorded())
+        self.assertEqual(got.returncode, 0, got.stderr)
+        changes = [c for c in got.commands if c.startswith(('sudo', 'mkfs')) and c != 'sudo -n true']
+        self.assertEqual([c.split()[2] if c.startswith('sudo') else c.split()[0] for c in changes],
+                         ['umount', 'mkfs.ext4', 'mount', 'chown'])
+        self.assertEqual(changes[0], f'sudo -n umount {self.mount}')
+        self.assertTrue(changes[1].endswith(f' {self.image}'))
+        self.assertIn(f'{self.image} {self.mount}', changes[2])
+        self.assertTrue(changes[3].endswith(f'{self.mount} {self.mount}/lost+found'))
+        m4 = json.loads(self.json.read_text())['m4']
+        self.assertEqual((m4['enospc'], m4['enospc_clone']['image']), (self.old, str(self.image)))
+
+    def test_s2d_resume_after_mount_chown_or_record_error(self):
+        for fail in ('chown', 'findmnt', 'losetup'):
+            with self.subTest(fail=fail):
+                self.json.write_text('{}')
+                self.image = self.dir / f'{fail} a clone.img'
+                self.mount = self.dir / f'{fail} a mount'
+                cmd = self.dir / 'bin' / ('sudo' if fail == 'chown' else fail)
+                original = cmd.read_text()
+                if fail != 'chown':
+                    cmd.write_text('#!/bin/bash\n'
+                                   'if [[ "$*" == *"a mount"* || "$*" == *"a clone.img"* ]]; then exit 1; fi\n' +
+                                   original.splitlines()[-1] + '\n')
+                args = ('--m4-only', '--m4-clone')
+                first = self.run_infra(*args, STUB_FAIL=fail)
+                cmd.write_text(original)
+                self.assertNotEqual(first.returncode, 0)
+                self.assertIn(f'sudo -n mount -o loop,nosuid,nodev {self.image} {self.mount}', first.commands)
+                self.assertFalse(any('umount' in c for c in first.commands))
+                self.assertFalse('enospc_clone' in json.loads(self.json.read_text())['m4'])
+                again = self.run_infra(*args, mounted='/dev/loop9 ext4 rw,nosuid,nodev', backing=self.image)
+                self.assertEqual(again.returncode, 0, again.stderr)
+                self.assertFalse(any(c.startswith(('mkfs', 'sudo -n mount')) for c in again.commands))
+                self.assertEqual(json.loads(self.json.read_text())['m4']['enospc_clone']['image'], str(self.image))
+
     def test_s2d_the_clone_paths_are_absolute_and_its_own(self):
         """S2D1-R-104, R-113."""
         shared = str(self.dir / 'x/../e.img')
         for env in ({'HOH_ENOSPC_CLONE_IMAGE': 'clone.img'}, {'HOH_ENOSPC_CLONE_MOUNT': 'clone'},
                     {'HOH_ENOSPC_CLONE_IMAGE': shared}, {'HOH_ENOSPC_CLONE_MOUNT': str(self.dir / 'e')}):
             for dry in (['--dry-run'], []):
-                with self.subTest(env=env, dry=dry):
+                with self.subTest(keys=sorted(env), dry=dry):
                     got = self.run_infra(*dry, '--m4-only', '--m4-clone', **env)
                     self.assertEqual((got.returncode, len(got.stderr.splitlines())), (64, 1), got.stderr)
                     self.assertFalse([c for c in got.commands if c.startswith('sudo')])
@@ -709,7 +786,6 @@ class Complete(unittest.TestCase):
     """S2D1-R-150, R-151: a judge never passes, and never raises, on facts that are not all there and typed."""
     GOOD = ((enospc.judge_log_rotation, _pass_rotation()), (enospc.judge_reference, _reference()),
             (enospc.judge_low_space, _low()),
-            (enospc.judge_emptiness, {'entries': ['lost+found'], 'lost_found': []}),
             (enospc.judge_step_times, {'steps_s': {name: 1.0 for name in enospc.PHASE_STEPS}}))
 
     # Facts that are typed and all there, and that fail for what they say.
@@ -928,10 +1004,12 @@ class Round(unittest.TestCase):
         rec = world.round()
         self.assertEqual((rec['status'], rec['reason'], rec['failures']), ('PASS', None, []))
         self.assertEqual(self.ends(rec),
-                         {'directory': True, 'host': True, 'client': True, 'filler': True})
+                         {'host': True, 'client': True, 'filler': True})
         self.assertIn(('stop', private.host_unit(world.host_project)), world.calls)
         self.assertIn(('manager', f'{world.exec_id}-enospc-backfill'), world.calls)
-        self.assertEqual(world.left(), ['lost+found'])
+        self.assertTrue((world.host_project / '.hoh/state.db').is_file())
+        self.assertFalse(list(world.mount.glob('*/filler-*')))
+        self.assertNotIn('emptiness', rec)
         self.assertEqual(world.sent, [('SendInput', True), ('PauseRun', True), ('CancelRun', True),
                                       ('SendInput', True), ('SendInput', False), ('CancelRun', False)])
         self.assertEqual(rec['fills']['full']['errno'], errno.ENOSPC)
@@ -950,7 +1028,6 @@ class Round(unittest.TestCase):
         world.stop_works = False
         rec = world.round(seconds=4, CLEANUP_S=2.0, WORK_MIN_S=0.1)
         self.reason(rec, 'HOST_STOP')
-        self.assertIn('CLONE_KEPT', [f['code'] for f in rec['failures']])
         self.assertIsNot(self.ends(rec).get('host'), True)
         self.assertTrue((world.host_project / '.hoh/state.db').exists())
 
@@ -961,7 +1038,7 @@ class Round(unittest.TestCase):
         rec = world.round(seconds=4, CLEANUP_S=2.0, WORK_MIN_S=0.1)
         self.reason(rec, 'HOST_STOP')
         rows = self.ends(rec)
-        self.assertEqual((rows['client'], rows['host'], rows['directory']), (None, None, False))
+        self.assertEqual(rows, {'client': None, 'host': None, 'filler': True})
 
     def test_s2d_an_unseen_filler_end_fails_the_round(self):
         """S2D1-R-106: every row of the ledger has to read back ended, not only the host's."""
@@ -969,7 +1046,7 @@ class Round(unittest.TestCase):
         with mock.patch.object(enospc_round.Round, '_fillers_gone', side_effect=OSError('unreadable')):
             rec = world.round()
         self.reason(rec, 'ROUND_STOP')
-        self.assertEqual(self.ends(rec), {'directory': True, 'host': True, 'client': True, 'filler': None})
+        self.assertEqual(self.ends(rec), {'host': True, 'client': True, 'filler': None})
 
     def test_s2d_duties_are_registered_before_their_resource_starts(self):
         import owned
@@ -982,7 +1059,6 @@ class Round(unittest.TestCase):
         with mock.patch.object(owned.Owned, 'register', spy):
             world.round()
         at = [call[0] if call[0] != 'register' else call for call in world.calls]
-        self.assertLess(at.index(('register', 'directory')), at.index('rebind'))
         self.assertLess(at.index(('register', 'host')), at.index('manager'))
         self.assertLess(at.index(('register', 'client')), at.index('host'))
         self.assertLess(at.index('host'), at.index(('register', 'filler')))
@@ -994,13 +1070,32 @@ class Round(unittest.TestCase):
         self.reason(rec, 'ENOSPC_STEP')
         self.assertEqual(rec['steps'], ['clean', 'create', 'copy'])
         self.assertIn('copy failed', rec['failures'][0]['detail'])
-        self.assertEqual((self.ends(rec), world.left()), ({'directory': True}, ['lost+found']))
+        self.assertEqual((self.ends(rec), world.left()), ({}, ['lost+found', f'round-{world.exec_id}']))
 
     def test_s2d_round_fails_a_202_under_low_space(self):
         world = World(self)
         world.answer = lambda got, body: {**got, 'status': 202}   # the store then has the rows, too
         rec = world.round()
         self.reason(rec, 'LOW_SPACE_ACCEPTED')
+
+    def test_s2d_lost_found_must_be_a_real_directory_on_the_held_mount(self):
+        for what in ('absent', 'link', 'other device'):
+            with self.subTest(what=what):
+                world = World(self)
+                lost = world.mount / 'lost+found'
+                lost.rename(world.dir / 'outside')
+                if what == 'link':
+                    lost.symlink_to(world.dir / 'outside')
+                if what == 'other device':
+                    lost.mkdir()
+                    real, ino = os.fstat, lost.stat().st_ino
+
+                    def device(fd):
+                        st = real(fd)
+                        return mock.Mock(st_dev=st.st_dev + 1) if st.st_ino == ino else st
+                    world.patch(mock.patch('os.fstat', device))
+                self.reason(world.round(), 'FACILITY_DIRTY')
+                self.assertEqual(world.calls, [])
 
     def test_s2d_a_dirty_facility_is_refused_and_left(self):
         """S2D1-R-111: what a killed round left is named, kept, and nothing is started."""
@@ -1034,7 +1129,7 @@ class Round(unittest.TestCase):
             rec = world.round(seconds=6, CLEANUP_S=5.0, WORK_MIN_S=0.1)
         self.assertLess(time.monotonic() - started, 5)
         self.reason(rec, 'ROUND_DEADLINE')
-        self.assertEqual((rec['steps'][-1], world.left()), ('copy', ['lost+found']))
+        self.assertEqual((rec['steps'][-1], world.left()), ('copy', ['lost+found', f'round-{world.exec_id}']))
 
     def test_s2d_too_little_time_starts_nothing(self):
         world = World(self)
@@ -1053,7 +1148,9 @@ class Round(unittest.TestCase):
         self.assertIsNotNone(rec, 'the interrupted round left no record')
         self.assertEqual((rec['status'], rec['reason'], rec['host_started']), ('FAIL', 'ROUND_INTERRUPTED', True))
         self.assertEqual(set(self.ends(rec).values()), {True})
-        self.assertEqual((world.alive, world.left()), (False, ['lost+found']))
+        self.assertFalse(world.alive)
+        self.assertTrue(world.host_project.is_dir())
+        self.assertFalse(list(world.mount.glob('*/filler-*')))
 
     def test_s2d_round_client_starts_on_the_ledger(self):
         """One Owned( builds the round ledger. The candidate client() runs only as own(start=)."""
@@ -1333,27 +1430,6 @@ class StepTimes(unittest.TestCase):
                 summary = self.phase(**kill)
                 self.assertEqual((summary['steps_s']['integrity'], summary['steps_s']['readback']), (1.5, 2.25))
                 self.assertEqual(summary['steps_clones'], ['backfill-normal'])
-
-
-class SlotFill(unittest.TestCase):
-    def test_s2d_recorded_mount_fill_proves_empty(self):
-        if os.environ.get('HOH_S2D_SLOT') != '1':
-            self.skipTest('slot session only')
-        infra, low, full = ROOT / '.hoh-dev/test-infra.json', {}, {}
-        with enospc.hold(infra, f't10s2d1-{os.getpid()}', key='enospc') as held:
-            before = os.listdir(held.fd)
-            held.create()
-            try:
-                held.fill('low', low, 8 << 20)
-                self.assertLessEqual(low['available_after'], 8 << 20)
-                held.fill('full', full)
-                self.assertEqual(full['errno'], errno.ENOSPC)
-                with self.assertRaises(OSError) as cm:
-                    (held.path / 'probe').write_bytes(b'x' * 4096)
-                self.assertIn(cm.exception.errno, (28, 122))
-            finally:
-                self.assertEqual(held.remove(), 'removed')
-            self.assertEqual(sorted(os.listdir(held.fd)), sorted(before))
 
 
 if __name__ == '__main__':
