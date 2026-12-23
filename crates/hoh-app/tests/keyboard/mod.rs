@@ -17,6 +17,10 @@ pub(crate) mod transport;
 #[cfg(feature = "tui-acceptance")]
 #[allow(dead_code)]
 pub(crate) mod width;
+// M4-T07 S4b-2 2b-2: the whole corpus on each path, by tui_matrix alone.
+#[cfg(feature = "tui-acceptance")]
+#[allow(dead_code)] // as above: tui_pty compiled with the feature runs none of it
+pub(crate) mod corpus;
 
 use super::pty::{self, Hoh, Pty, R};
 use super::world::{self, Team, World};

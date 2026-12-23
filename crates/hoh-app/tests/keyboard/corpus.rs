@@ -1,0 +1,1337 @@
+//! M4-T07 S4b-2 2b-2, S2 (AC-015-01; DC-T07S4B2-STEP2 Amendment 3): every item of the committed corpus drawn by hoh's
+//! canvas on each of the four paths and judged by the terminal's own report. Run by `tui_matrix` as
+//! `test_015_01_corpus_<path>` in the tui-pty check only.
+//!
+//! The test writes the list of slots; a debug build of `hoh` started with `HOH_DEBUG_TUI_CORPUS` draws them, a frame of
+//! 48 slots at a time, through the product's canvas and backend (`tui/corpus.rs` in hoh-client), asking `CSI 6n` before
+//! every `MoveTo` and at the end of a frame. The expected spans are the independent classifier's (`tools/width-oracle`)
+//! from the four committed raw tables, computed once per run; nothing here measures a text. Per item:
+//! - (a) the bytes hoh sent at the slot are the item's, or its ASCII fallback's, and the ruler's;
+//! - (b) the terminal's report after it is the slot's start plus the span, and so is the column hoh goes on at. The
+//!   ruler alone would show nothing: ratatui-crossterm sends an absolute `MoveTo` after a head of several columns, so a
+//!   ruler behind one stands where hoh put it, whatever the terminal did;
+//! - (c) the cells show it whole in its span, the ruler behind it and blanks around: the outer terminal (vt100), and on
+//!   the tmux paths also the pane (`capture-pane`, once a frame).
+//!
+//! On the direct and ssh paths the terminal is this test's vt100 and answers the reports, and the bytes are those that
+//! arrived at it. On the tmux paths tmux answers, and the bytes are hoh's own record of what it wrote to the pane.
+//!
+//! An item whose grapheme the ruler would join is drawn without one, found per item ([`Item::of`]).
+
+use super::WAIT;
+use super::transport::{self, Kind, Launched, Slave};
+use crate::pty::R;
+use hoh_width_oracle::{IndependentVerdict, RawCommittedTable, verdict};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{Mode, OFlags};
+use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::io::{Read, Write as _};
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
+
+const ROWS: u16 = 24;
+const COLUMNS: u16 = 180;
+/// Where the slots of a row start, never at column 0; each holds the longest fallback (76 columns) and the ruler.
+const STARTS: [u16; 2] = [4, 92];
+const SLOT: u16 = 80;
+const RULER: &str = "|";
+/// What the terminal is asked.
+const ASK: &str = "\x1b[6n";
+/// tmux asks the terminal it is on what it is and, unanswered for five seconds, draws its whole screen once more. That
+/// would hide what its own drawing of a frame did, so the first frame waits until it is over.
+const UNANSWERED: Duration = Duration::from_secs(6);
+/// What tmux's drawing of its whole screen has in every row, and its drawing of a frame of hoh's never.
+const REDRAWN: &str = "\x1b[K";
+/// Failures printed; the rest are counted.
+const SHOWN: usize = 20;
+/// A wrapper may still be drawing a frame hoh has finished; a screen nothing came to for this long is what it is.
+const QUIET: Duration = Duration::from_secs(1);
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/terminal-width")
+}
+
+/// One corpus item and what must be drawn for it.
+#[derive(Clone, Debug, PartialEq)]
+struct Item {
+    /// Upper case hex code points joined by `-`.
+    key: String,
+    text: String,
+    /// The item, or its ASCII fallback.
+    shown: String,
+    span: u16,
+    /// False when the ruler would join the item's grapheme.
+    ruler: bool,
+}
+
+impl Item {
+    fn of(points: &[u32], tables: &[RawCommittedTable]) -> R<Self> {
+        let text = points
+            .iter()
+            .map(|p| char::from_u32(*p).ok_or_else(|| format!("U+{p:04X} is no character")))
+            .collect::<Result<String, _>>()?;
+        let hex: Vec<String> = points.iter().map(|p| format!("{p:04X}")).collect();
+        let (shown, span) = match verdict(points, tables) {
+            IndependentVerdict::Rule3Safe(n) | IndependentVerdict::Decision2Eligible(n) => {
+                (text.clone(), n)
+            }
+            // CR-028 section 4, rule 4: `<U+XXXX U+YYYY>`, one column a character.
+            IndependentVerdict::Fallback => {
+                let ascii = format!("<U+{}>", hex.join(" U+"));
+                let span = u16::try_from(ascii.len())?;
+                (ascii, span)
+            }
+        };
+        let joined = format!("{text}{RULER}");
+        Ok(Item {
+            key: hex.join("-"),
+            ruler: joined.graphemes(true).next() == Some(text.as_str()),
+            text,
+            shown,
+            span,
+        })
+    }
+
+    fn fallback(&self) -> bool {
+        self.shown != self.text
+    }
+}
+
+struct Corpus {
+    items: Vec<Item>,
+    /// The classifier's time over all of them.
+    seconds: f64,
+}
+
+/// `corpus.json` expanded: every single code point of its ranges, then every sequence.
+fn expand(doc: &Value) -> R<Vec<Vec<u32>>> {
+    let point =
+        |v: &Value| -> R<u32> { Ok(u32::from_str_radix(v.as_str().ok_or("a code point")?, 16)?) };
+    let mut out = Vec::new();
+    for range in doc["single_code_point_ranges"].as_array().ok_or("ranges")? {
+        out.extend((point(&range[0])?..=point(&range[1])?).map(|p| vec![p]));
+    }
+    for sequence in doc["sequences"].as_array().ok_or("sequences")? {
+        let points = sequence["code_points"].as_array().ok_or("code_points")?;
+        out.push(points.iter().map(point).collect::<R<_>>()?);
+    }
+    Ok(out)
+}
+
+/// The corpus file's items and the four committed raw tables.
+struct Source {
+    points: Vec<Vec<u32>>,
+    tables: Vec<RawCommittedTable>,
+}
+
+fn read_source() -> R<Source> {
+    let read = |path: PathBuf| std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()));
+    let doc: Value = serde_json::from_slice(&read(fixtures().join("corpus.json"))?)?;
+    let points = expand(&doc)?;
+    let unique: BTreeSet<&[u32]> = points.iter().map(Vec::as_slice).collect();
+    if unique.len() != points.len() || json!(points.len()) != doc["counts"]["items"] {
+        return Err(format!(
+            "corpus.json: {} items, {} unique, its count {}",
+            points.len(),
+            unique.len(),
+            doc["counts"]["items"]
+        )
+        .into());
+    }
+    let platform = transport::platform_id()?;
+    let mut tables = Vec::new();
+    for path in hoh_terminal_width::PATHS {
+        let file = fixtures().join(&platform).join(format!("{path}.json"));
+        tables.push(RawCommittedTable::from_json_bytes(&read(file)?));
+    }
+    Ok(Source { points, tables })
+}
+
+fn source() -> R<&'static Source> {
+    static SOURCE: OnceLock<Result<Source, String>> = OnceLock::new();
+    SOURCE
+        .get_or_init(|| read_source().map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(|e| e.as_str().into())
+}
+
+fn build() -> R<Corpus> {
+    let Source { points, tables } = source()?;
+    let started = Instant::now();
+    let threads = std::thread::available_parallelism()?.get();
+    let part = points.len().div_ceil(threads);
+    let items = std::thread::scope(|scope| {
+        let workers: Vec<_> = points
+            .chunks(part)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|p| Item::of(p, tables).map_err(|e| e.to_string()))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+            })
+            .collect();
+        let mut items = Vec::with_capacity(points.len());
+        for worker in workers {
+            items.extend(worker.join().map_err(|_| "the classifier panicked")??);
+        }
+        Ok::<_, String>(items)
+    })?;
+    Ok(Corpus {
+        items,
+        seconds: started.elapsed().as_secs_f64(),
+    })
+}
+
+/// Every item, classified once per run.
+fn corpus() -> R<&'static Corpus> {
+    static CORPUS: OnceLock<Result<Corpus, String>> = OnceLock::new();
+    CORPUS
+        .get_or_init(|| build().map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(|e| e.as_str().into())
+}
+
+/// An item and the slot it must be seen in.
+#[derive(Clone, Debug)]
+struct Placed {
+    row: u16,
+    column: u16,
+    item: Item,
+}
+
+/// What hoh is told to draw: a slot, code points and whether the ruler follows.
+#[derive(Clone, Debug)]
+struct Slot {
+    row: u16,
+    column: u16,
+    width: u16,
+    key: String,
+    ruler: bool,
+}
+
+impl Slot {
+    fn of(placed: &Placed) -> Self {
+        Slot {
+            row: placed.row,
+            column: placed.column,
+            width: SLOT,
+            key: placed.item.key.clone(),
+            ruler: placed.item.ruler,
+        }
+    }
+}
+
+fn place(items: &[Item]) -> Vec<Vec<Placed>> {
+    items
+        .chunks(usize::from(ROWS) * STARTS.len())
+        .map(|frame| {
+            let at = (0..ROWS).flat_map(|row| STARTS.map(|column| (row, column)));
+            at.zip(frame)
+                .map(|((row, column), item)| Placed {
+                    row,
+                    column,
+                    item: item.clone(),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The list hoh reads: `frame row column width key ruler` a line.
+fn list<'a>(frames: impl Iterator<Item = &'a [Slot]>) -> R<String> {
+    let mut out = String::new();
+    for (n, frame) in frames.enumerate() {
+        for slot in frame {
+            let Slot {
+                row,
+                column,
+                width,
+                key,
+                ruler,
+            } = slot;
+            writeln!(out, "{n} {row} {column} {width} {key} {}", u8::from(*ruler))?;
+        }
+    }
+    Ok(out)
+}
+
+/// A fault of the terminal itself, for the negative cases: its answer while the cursor is at `at`; the cell at `at` left
+/// empty on the outer screen, or the last one of a row in the pane, with every answer right; or a tmux that draws its
+/// whole screen during the frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault {
+    Silent { at: (u16, u16) },
+    OneMore { at: (u16, u16) },
+    Twice { at: (u16, u16) },
+    Cell { at: (u16, u16) },
+    Pane { row: u16 },
+    Redrawn,
+}
+
+/// The outer terminal's answers to `CSI 6n`, waiting to be sent.
+#[derive(Default)]
+struct Answers {
+    replies: Vec<u8>,
+    fault: Option<Fault>,
+}
+
+impl vt100::Callbacks for Answers {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        i1: Option<u8>,
+        i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        if i1.is_some() || i2.is_some() || c != 'n' || params != [&[6][..]] {
+            return;
+        }
+        let (row, column) = screen.cursor_position();
+        let here = Some((row, column));
+        let (mut times, mut said) = (1, column + 1);
+        match self.fault {
+            Some(Fault::Silent { at }) if Some(at) == here => times = 0,
+            Some(Fault::Twice { at }) if Some(at) == here => times = 2,
+            Some(Fault::OneMore { at }) if Some(at) == here => said += 1,
+            _ => {}
+        }
+        if times != 1 || said != column + 1 {
+            self.fault = None;
+        }
+        for _ in 0..times {
+            self.replies
+                .extend_from_slice(format!("\x1b[{};{said}R", row + 1).as_bytes());
+        }
+    }
+}
+
+/// The outer terminal: a PTY whose master this test reads itself, frame by frame, into a vt100 that answers.
+struct Wire {
+    master: std::fs::File,
+    slave: OwnedFd,
+    parser: vt100::Parser<Answers>,
+    /// Bytes read since the last step, on the paths where hoh's own bytes arrive here.
+    received: Vec<u8>,
+}
+
+impl Slave for Wire {
+    fn stdio(&self) -> R<Stdio> {
+        Ok(Stdio::from(self.slave.try_clone()?))
+    }
+}
+
+impl Wire {
+    fn new() -> R<Self> {
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
+        grantpt(&master)?;
+        unlockpt(&master)?;
+        let name = ptsname(&master, Vec::new())?;
+        let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
+        let slave = rustix::fs::open(name.as_c_str(), flags, Mode::empty())?;
+        let size = rustix::termios::Winsize {
+            ws_row: ROWS,
+            ws_col: COLUMNS,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        rustix::termios::tcsetwinsize(&slave, size)?;
+        let cells = |n: u16| std::num::NonZeroU16::new(n).ok_or("a terminal has a size");
+        Ok(Wire {
+            master: std::fs::File::from(master),
+            slave,
+            parser: vt100::Parser::new_with_callbacks(
+                cells(ROWS)?,
+                cells(COLUMNS)?,
+                0,
+                Answers::default(),
+            ),
+            received: Vec::new(),
+        })
+    }
+
+    /// Read what comes within `limit`, show it and answer; whether anything came.
+    fn pump(&mut self, limit: Duration) -> R<bool> {
+        let tick = Timespec {
+            tv_sec: 0,
+            tv_nsec: limit.subsec_nanos().into(),
+        };
+        if poll(&mut [PollFd::new(&self.master, PollFlags::IN)], Some(&tick))? == 0 {
+            return Ok(false);
+        }
+        let mut chunk = [0u8; 16384];
+        let n = self.master.read(&mut chunk)?;
+        self.parser.process(&chunk[..n]);
+        self.received.extend_from_slice(&chunk[..n]);
+        let replies = std::mem::take(&mut self.parser.callbacks_mut().replies);
+        self.master.write_all(&replies)?;
+        Ok(n > 0)
+    }
+
+    fn screen(&self) -> &vt100::Screen {
+        self.parser.screen()
+    }
+}
+
+/// What hoh wrote down of one frame: what it sent to blank the frame before, then the frame, and what it read back.
+#[derive(Debug, Default)]
+struct Record {
+    clear: String,
+    items: String,
+    reports: String,
+}
+
+/// hoh drawing a list on the active path.
+struct Session {
+    launched: Launched,
+    wire: Wire,
+    kind: Kind,
+    frames: PathBuf,
+    /// How much of `frames` was read, and what is not a whole line yet.
+    file: Option<std::fs::File>,
+    pending: Vec<u8>,
+    /// hoh's `VmHWM`, looked at after each frame.
+    peak_kib: u64,
+    /// Last: the processes above end before their directory goes.
+    _dir: tempfile::TempDir,
+}
+
+impl Session {
+    fn open(list: &str) -> R<Self> {
+        let dir = tempfile::Builder::new().prefix("m4t07-s4b-").tempdir()?;
+        let root = std::fs::canonicalize(dir.path())?;
+        let (work, project) = (root.join("corpus"), root.join("p"));
+        std::fs::create_dir_all(&work)?;
+        std::fs::create_dir_all(project.join(".hoh"))?;
+        // No other entry of hoh gets past this file (exit 78), so nothing here can look for or start a host.
+        std::fs::write(project.join(".hoh/config.toml"), "not a configuration\n")?;
+        std::fs::write(work.join("slots"), list)?;
+        let wire = Wire::new()?;
+        let env = [(
+            "HOH_DEBUG_TUI_CORPUS".to_owned(),
+            work.display().to_string(),
+        )];
+        let launched = transport::launch_alone(&wire, &root, &project, &env)?;
+        let mut session = Session {
+            launched,
+            wire,
+            kind: transport::active_kind(),
+            frames: work.join("frames"),
+            file: None,
+            pending: Vec::new(),
+            peak_kib: 0,
+            _dir: dir,
+        };
+        let line = session.next_line()?;
+        if line != json!({"ready": true}) {
+            return Err(format!("hoh is not ready: {line}").into());
+        }
+        let ready = Instant::now();
+        while session.kind.tmux() && ready.elapsed() < UNANSWERED {
+            session.wire.pump(Duration::from_millis(20))?;
+        }
+        session.step()?;
+        Ok(session)
+    }
+
+    /// How many rows tmux drew in a redraw of its whole screen since the last step.
+    fn redrawn(&self) -> usize {
+        let got = String::from_utf8_lossy(&self.wire.received);
+        got.matches(REDRAWN).count()
+    }
+
+    /// hoh's next line, the terminal served meanwhile.
+    fn next_line(&mut self) -> R<Value> {
+        let end = Instant::now() + WAIT;
+        loop {
+            if self.file.is_none() {
+                self.file = std::fs::File::open(&self.frames).ok();
+            }
+            if let Some(file) = &mut self.file {
+                file.read_to_end(&mut self.pending)?;
+            }
+            if let Some(at) = self.pending.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.pending.drain(..=at).collect();
+                return Ok(serde_json::from_slice(&line)?);
+            }
+            let served = self.wire.pump(Duration::from_millis(1));
+            let ended = self.launched.child.0.try_wait()?;
+            if ended.is_some() || Instant::now() >= end {
+                let screen = self.wire.screen().contents();
+                return Err(format!(
+                    "hoh drew no frame (its exit: {ended:?}, the terminal: {served:?}); the screen:\n{}",
+                    screen.trim_end()
+                )
+                .into());
+            }
+            // A closed terminal is an ended program; the exit status above says which.
+            if served.is_err() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// Frame `n`, and what hoh read after the reports of the frame before.
+    fn frame(&mut self, n: usize) -> R<(Record, String)> {
+        let line = self.next_line()?;
+        let text = |name: &str| -> R<String> {
+            Ok(line[name]
+                .as_str()
+                .ok_or_else(|| format!("no {name}: {line}"))?
+                .to_owned())
+        };
+        if line["frame"] != json!(n) || line["size"] != json!([COLUMNS, ROWS]) {
+            return Err(format!(
+                "frame {n} of {COLUMNS}x{ROWS} expected, hoh drew frame {} of {}",
+                line["frame"], line["size"]
+            )
+            .into());
+        }
+        let record = Record {
+            clear: text("clear")?,
+            items: text("items")?,
+            reports: text("reports")?,
+        };
+        Ok((record, text("late")?))
+    }
+
+    /// Everything of the frame was seen: hoh may draw the next one. Whatever hoh reads before this key is a report.
+    fn step(&mut self) -> R {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.launched.app_pid));
+        let peak = status.unwrap_or_default().lines().find_map(|l| {
+            let kib = l.strip_prefix("VmHWM:")?.trim().strip_suffix(" kB")?;
+            kib.parse().ok()
+        });
+        self.peak_kib = self.peak_kib.max(peak.unwrap_or(0));
+        self.wire.received.clear();
+        self.wire.master.write_all(b"\n")?;
+        Ok(())
+    }
+
+    /// The pane's rows, trailing blanks kept; `None` where there is no tmux.
+    fn pane(&self) -> R<Option<Vec<String>>> {
+        let Some(sup) = &self.launched.supervision else {
+            return Ok(None);
+        };
+        let rows = sup.tmux(&["capture-pane", "-p", "-N", "-t", "s3b:0.0"])?;
+        Ok(rows.map(|rows| rows.split('\n').map(str::to_owned).collect()))
+    }
+
+    /// After a finding: tmux does not know what the outer terminal shows wrong and would leave it there, in the slots of
+    /// the frames to come. It draws its whole screen again, so that every finding is its own item's.
+    fn repair(&mut self) -> R {
+        let Some(sup) = self
+            .launched
+            .supervision
+            .as_ref()
+            .filter(|_| self.kind.tmux())
+        else {
+            return Ok(());
+        };
+        sup.tmux(&["refresh-client"])?;
+        // All of it, or the rest would come to the next frame.
+        let want = self.redrawn() + usize::from(ROWS);
+        let end = Instant::now() + WAIT;
+        while self.redrawn() < want {
+            if Instant::now() >= end {
+                return Err("tmux did not draw its screen again".into());
+            }
+            self.wire.pump(Duration::from_millis(1))?;
+        }
+        Ok(())
+    }
+
+    /// The end: what came after the last frame's reports, and hoh's exit.
+    fn close(mut self) -> R<String> {
+        let line = self.next_line()?;
+        let late = line["late"].as_str().ok_or("no late")?.to_owned();
+        if line["end"] != json!(true) {
+            return Err(format!("hoh drew more than the list: {line}").into());
+        }
+        // The terminal is served until hoh has left it.
+        let end = Instant::now() + WAIT;
+        let status = loop {
+            let _ = self.wire.pump(Duration::from_millis(5));
+            if let Some(status) = self.launched.child.0.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= end {
+                return Err("hoh did not leave after the last frame".into());
+            }
+        };
+        let code = match &self.launched.status_file {
+            Some(file) => std::fs::read_to_string(file)?,
+            None => status.code().map_or("none".into(), |c| c.to_string()),
+        };
+        if code != "0" {
+            return Err(format!("hoh's exit status: {code}").into());
+        }
+        Ok(late)
+    }
+}
+
+/// One `MoveTo` and the text after it.
+#[derive(Clone, Debug, PartialEq)]
+struct Run {
+    row: u16,
+    column: u16,
+    text: String,
+}
+
+/// The runs of what hoh sent for one draw. It asks before each `MoveTo` and at the end, and nowhere else; colours and the
+/// hidden cursor are the only other sequences.
+fn runs(sent: &str) -> Result<Vec<Run>, String> {
+    let pieces: Vec<&str> = sent.split(ASK).collect();
+    let [first, middle @ .., last] = &pieces[..] else {
+        return Err(format!("hoh asked nothing in {sent:?}"));
+    };
+    if !plain(first)?.is_empty() || !last.is_empty() {
+        return Err(format!("text outside every run in {sent:?}"));
+    }
+    middle
+        .iter()
+        .map(|piece| {
+            let at = piece
+                .strip_prefix("\x1b[")
+                .and_then(|p| p.split_once('H'))
+                .and_then(|(at, text)| {
+                    let (row, column) = at.split_once(';')?;
+                    Some((row.parse::<u16>().ok()?, column.parse::<u16>().ok()?, text))
+                });
+            match at {
+                Some((row @ 1.., column @ 1.., text)) => Ok(Run {
+                    row: row - 1,
+                    column: column - 1,
+                    text: plain(text)?,
+                }),
+                _ => Err(format!("no MoveTo after a question: {piece:?}")),
+            }
+        })
+        .collect()
+}
+
+/// `text` without colours, attributes and the cursor's visibility; any other sequence is an error.
+fn plain(text: &str) -> Result<String, String> {
+    let mut parts = text.split('\x1b');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let end = part.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(0);
+        let (sequence, rest) = part.split_at((end + 1).min(part.len()));
+        let known = sequence == "[?25l"
+            || sequence
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix('m'))
+                .is_some_and(|s| s.chars().all(|c| c.is_ascii_digit() || c == ';'));
+        if !known {
+            return Err(format!("an unexpected sequence {sequence:?} in {text:?}"));
+        }
+        out.push_str(rest);
+    }
+    Ok(out)
+}
+
+/// The answers to `CSI 6n`, `(row, column)` from zero.
+fn reports(read: &str) -> Result<Vec<(u16, u16)>, String> {
+    let mut out = Vec::new();
+    for piece in read.split_inclusive('R') {
+        let at = piece
+            .strip_prefix("\x1b[")
+            .and_then(|p| p.strip_suffix('R'))
+            .and_then(|p| p.split_once(';'))
+            .and_then(|(row, column)| {
+                Some((row.parse::<u16>().ok()?, column.parse::<u16>().ok()?))
+            });
+        match at {
+            Some((row @ 1.., column @ 1..)) => out.push((row - 1, column - 1)),
+            _ => return Err(format!("not a report: {piece:?}")),
+        }
+    }
+    Ok(out)
+}
+
+/// One item (or, with no key, one frame) that is not as it must be.
+#[derive(Debug)]
+struct Finding {
+    key: Option<String>,
+    what: String,
+}
+
+/// Whose a finding without a key is.
+const FRAME: &str = "(the frame)";
+
+impl Finding {
+    fn of(&self) -> &str {
+        self.key.as_deref().unwrap_or(FRAME)
+    }
+}
+
+struct Seen<'a> {
+    record: &'a Record,
+    outer: &'a vt100::Screen,
+    pane: Option<&'a [String]>,
+}
+
+fn blank(cell: &str) -> bool {
+    cell.is_empty() || cell == " "
+}
+
+/// The slot's cells on the outer terminal: blank before it, the item whole in its span, the ruler, blank after it.
+fn outer_problem(screen: &vt100::Screen, placed: &Placed) -> Option<String> {
+    let Placed { row, column, item } = placed;
+    let cell = |x: u16| screen.cell(*row, x).map_or("", vt100::Cell::contents);
+    let (left, right) = if *column == STARTS[0] {
+        (0, STARTS[1])
+    } else {
+        (*column, COLUMNS)
+    };
+    let end = column + item.span;
+    let after = end + u16::from(item.ruler);
+    let held: String = (*column..end).map(cell).collect();
+    let stray = (left..*column)
+        .chain(after..right)
+        .find(|x| !blank(cell(*x)));
+    let whole = held == item.shown && !cell(*column).is_empty();
+    let ruler = !item.ruler || cell(end) == RULER;
+    (!whole || !ruler || stray.is_some()).then(|| {
+        let cells: Vec<&str> = (*column..after + 2).map(cell).collect();
+        format!("the outer terminal's cells from column {column}: {cells:?}, a stray at {stray:?}")
+    })
+}
+
+/// The slot in the pane's row. The row is the text of its cells, a wide one once: a pane that gave the item another
+/// span has another number of blanks before the second slot, or lost some of the text.
+fn pane_problem(pane: &[String], placed: &Placed) -> Option<String> {
+    let Placed { row, column, item } = placed;
+    let got = pane.get(usize::from(*row)).map_or("", String::as_str);
+    let ruler = if item.ruler { RULER } else { "" };
+    let text = format!("{}{ruler}", item.shown);
+    let holds = if *column == STARTS[0] {
+        let used = usize::from(item.span) + ruler.len();
+        let blanks = usize::from(STARTS[1] - STARTS[0]).saturating_sub(used);
+        let want = format!("{}{text}", " ".repeat(STARTS[0].into()));
+        got.strip_prefix(want.as_str())
+            .is_some_and(|rest| rest.chars().take(blanks).all(|c| c == ' '))
+    } else {
+        got.trim_end_matches(' ').ends_with(&format!(" {text}"))
+    };
+    (!holds).then(|| format!("the pane's row {row}: {got:?}"))
+}
+
+/// Where the cursor must be when a question is answered, if that is known, and in whose slot that is.
+type Due = (Option<(u16, u16)>, Option<usize>);
+
+/// Every slot of `frame` on every layer; at most one finding an item. Without a finding every item of it is as it must be.
+fn judge(frame: &[Placed], seen: &Seen) -> Vec<Finding> {
+    let broken = |what: String| vec![Finding { key: None, what }];
+    let (clear, items, answers) = match (
+        runs(&seen.record.clear),
+        runs(&seen.record.items),
+        reports(&seen.record.reports),
+    ) {
+        (Ok(clear), Ok(items), Ok(answers)) => (clear, items, answers),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return broken(e),
+    };
+    let slot_of = |run: &Run| {
+        frame
+            .iter()
+            .position(|p| p.row == run.row && (p.column..p.column + SLOT).contains(&run.column))
+    };
+    // Blanks are one column each.
+    let mut due: Vec<Due> = vec![(None, None)];
+    let after = |run: &Run, columns: usize| (run.row, run.column + columns as u16);
+    for run in &clear {
+        due.push((Some(after(run, run.text.len())), slot_of(run)));
+    }
+    let end = due[due.len() - 1].0;
+    due.push((end, None));
+    for run in &items {
+        let slot = slot_of(run);
+        let columns = slot.and_then(|i| {
+            let Placed { column, item, .. } = &frame[i];
+            let span = usize::from(item.span);
+            match run.text.strip_prefix(item.shown.as_str()) {
+                Some("") if run.column == *column => Some(span),
+                Some(RULER) if run.column == *column => Some(span + 1),
+                _ if run.text == RULER => Some(1),
+                _ => None,
+            }
+        });
+        due.push((columns.map(|n| after(run, n)), slot));
+    }
+    let mut problems: Vec<Vec<String>> = vec![Vec::new(); frame.len()];
+    let mut findings = Vec::new();
+    let counted = answers.len() == due.len();
+    let wrong = due
+        .iter()
+        .enumerate()
+        .filter(|(i, (at, _))| at.is_some() && answers.get(*i) != at.as_ref());
+    if counted {
+        for (i, (at, slot)) in wrong {
+            let what = format!("the terminal reports {:?}, expected {at:?}", answers[i]);
+            match slot {
+                Some(slot) => problems[*slot].push(what),
+                None => findings.push(Finding { key: None, what }),
+            }
+        }
+    } else {
+        // Every later answer is out of step: only the first that does not fit says where one is missing or too many.
+        let first = { wrong }.next();
+        let slot = first.and_then(|(_, (_, slot))| *slot);
+        let what = format!(
+            "{} reports for {} questions; the first that does not fit is number {:?}",
+            answers.len(),
+            due.len(),
+            first.map(|(i, _)| i)
+        );
+        match slot {
+            Some(slot) => problems[slot].push(what),
+            None => findings.push(Finding { key: None, what }),
+        }
+    }
+    for run in &clear {
+        if !run.text.chars().all(|c| c == ' ') {
+            findings.extend(broken(format!("hoh blanked the frame with {run:?}")));
+        }
+    }
+    for run in items.iter().filter(|run| slot_of(run).is_none()) {
+        findings.extend(broken(format!("hoh drew outside every slot: {run:?}")));
+    }
+    for (i, placed) in frame.iter().enumerate() {
+        let Placed { column, item, .. } = placed;
+        let sent: Vec<&Run> = items.iter().filter(|run| slot_of(run) == Some(i)).collect();
+        // (a), and the column hoh goes on at: its next `MoveTo`, or for a head of one column and for ASCII, which it
+        // follows without one, the cell after.
+        let with_ruler = format!("{}{RULER}", item.shown);
+        let ascii = item.shown.is_ascii();
+        let next = match &sent[..] {
+            [head] if item.ruler && head.text == with_ruler => {
+                Some(column + if ascii { item.shown.len() as u16 } else { 1 })
+            }
+            [head, ruler] if item.ruler && head.text == item.shown && ruler.text == RULER => {
+                Some(ruler.column)
+            }
+            [head] if !item.ruler && head.text == item.shown => Some(column + item.span),
+            _ => None,
+        };
+        let expected = if item.ruler { &with_ruler } else { &item.shown };
+        match next {
+            _ if sent.first().is_some_and(|head| head.column != *column) => {
+                problems[i].push(format!("hoh starts at {:?}", sent[0]));
+            }
+            None => problems[i].push(format!("hoh sent {sent:?}, expected {expected:?}")),
+            Some(next) if next != column + item.span => problems[i].push(format!(
+                "hoh goes on at column {next}, the item ends at {}",
+                column + item.span
+            )),
+            Some(_) => {}
+        }
+        // (c)
+        problems[i].extend(outer_problem(seen.outer, placed));
+        problems[i].extend(seen.pane.and_then(|pane| pane_problem(pane, placed)));
+    }
+    for (placed, problems) in frame.iter().zip(problems) {
+        if !problems.is_empty() {
+            findings.push(Finding {
+                key: Some(placed.item.key.clone()),
+                what: format!(
+                    "row {} column {}, {:?} in {} columns: {}",
+                    placed.row,
+                    placed.column,
+                    placed.item.shown.escape_unicode().to_string(),
+                    placed.item.span,
+                    problems.join("; ")
+                ),
+            });
+        }
+    }
+    findings
+}
+
+/// The bytes, reports and rows of one item, for the record.
+fn sample(placed: &Placed, seen: &Seen) -> Value {
+    let row = usize::from(placed.row);
+    let sent: Vec<String> = runs(&seen.record.items)
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| {
+            r.row == placed.row && (placed.column..placed.column + SLOT).contains(&r.column)
+        })
+        .map(|r| format!("MoveTo({},{}) {:?}", r.row, r.column, r.text))
+        .collect();
+    let answers: Vec<(u16, u16)> = reports(&seen.record.reports)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(y, x)| *y == placed.row && *x > placed.column && *x <= placed.column + SLOT)
+        .collect();
+    json!({
+        "key": placed.item.key, "shown": placed.item.shown, "span": placed.item.span,
+        "ruler": placed.item.ruler, "slot": [placed.row, placed.column],
+        "hoh": sent, "reports_in_slot": answers,
+        "outer_row": seen.outer.rows(0, COLUMNS).nth(row),
+        "pane_row": seen.pane.and_then(|p| p.get(row)),
+    })
+}
+
+#[derive(Default)]
+struct Outcome {
+    findings: Vec<(usize, Finding)>,
+    judged: Vec<String>,
+    asked: usize,
+    answered: usize,
+    samples: Vec<Value>,
+    /// The first [`SHOWN`] frames with a finding: hoh's bytes, the reports, the terminal's bytes and both screens.
+    wrong: Vec<Value>,
+    peak_kib: u64,
+}
+
+/// Draw `drawn` on the active path and judge each frame by `expected`. `fault` is the terminal's, by frame; `tamper`
+/// changes what was read back before it is judged. A screen that may still be drawing is looked at again until its
+/// findings are `settled`.
+fn run(
+    expected: &[Vec<Placed>],
+    drawn: &[Vec<Slot>],
+    samples: &[&str],
+    fault: impl Fn(usize) -> Option<Fault>,
+    tamper: impl Fn(usize, &mut Record),
+    settled: impl Fn(usize, &[Finding]) -> bool,
+) -> R<Outcome> {
+    let mut session = Session::open(&list(drawn.iter().map(Vec::as_slice))?)?;
+    let mut out = Outcome::default();
+    let late = |n: usize, late: &str, out: &mut Outcome| {
+        if !late.is_empty() {
+            let what = format!("more than the reports asked for came back: {late:?}");
+            out.findings.push((n, Finding { key: None, what }));
+        }
+    };
+    for (n, frame) in expected.iter().enumerate() {
+        session.wire.parser.callbacks_mut().fault = fault(n);
+        let (mut record, before) = session.frame(n)?;
+        if n > 0 {
+            late(n - 1, &before, &mut out);
+        }
+        let own = format!("{}{}", record.clear, record.items);
+        if !session.kind.tmux() {
+            // The terminal's own copy of hoh's bytes; before the first frame hoh also enters the screen.
+            let got = &session.wire.received;
+            if !(got == own.as_bytes() || n == 0 && got.ends_with(own.as_bytes())) {
+                let what = "the terminal received other bytes than hoh wrote down".to_owned();
+                out.findings.push((n, Finding { key: None, what }));
+            }
+        }
+        tamper(n, &mut record);
+        match fault(n) {
+            Some(Fault::Redrawn) => session.repair()?,
+            Some(Fault::Cell { at: (row, column) }) => {
+                // Behind everything the terminal still gets of this frame.
+                while session.wire.pump(Duration::from_millis(100))? {}
+                let blank = format!("\x1b7\x1b[{};{}H \x1b8", row + 1, column + 1);
+                session.wire.parser.process(blank.as_bytes());
+            }
+            _ => {}
+        }
+        out.asked += own.matches(ASK).count();
+        out.answered += record.reports.matches('R').count();
+        let mut quiet = Instant::now();
+        let mut findings = loop {
+            let mut pane = session.pane()?;
+            if let (Some(pane), Some(Fault::Pane { row })) = (&mut pane, fault(n)) {
+                let row = &mut pane[usize::from(row)];
+                row.truncate(row.trim_end().len().saturating_sub(1));
+            }
+            let seen = Seen {
+                record: &record,
+                outer: session.wire.screen(),
+                pane: pane.as_deref(),
+            };
+            let findings = judge(frame, &seen);
+            // The frame is out and answered; a wrapper may still be on its way to the outer screen with it.
+            let tick = Duration::from_millis(2);
+            if settled(n, &findings) || !session.kind.wrapped() || quiet.elapsed() >= QUIET {
+                if !findings.is_empty() && out.wrong.len() < SHOWN {
+                    out.wrong.push(json!({
+                        "frame": n, "hoh": own, "reports": record.reports,
+                        "terminal_received": String::from_utf8_lossy(&session.wire.received),
+                        "outer": seen.outer.rows(0, COLUMNS).collect::<Vec<_>>(), "pane": seen.pane,
+                    }));
+                }
+                let wanted = frame
+                    .iter()
+                    .filter(|p| samples.contains(&p.item.key.as_str()));
+                out.samples.extend(wanted.map(|p| sample(p, &seen)));
+                break findings;
+            }
+            if session.wire.pump(tick)? {
+                quiet = Instant::now();
+            }
+        };
+        if session.kind.tmux() && session.redrawn() > 0 {
+            let what = "tmux drew its whole screen over the frame, which hides how it drew the frame itself";
+            findings.push(Finding {
+                key: None,
+                what: what.to_owned(),
+            });
+        }
+        out.judged.extend(frame.iter().map(|p| p.item.key.clone()));
+        if !findings.is_empty() {
+            session.repair()?;
+        }
+        out.findings.extend(findings.drain(..).map(|f| (n, f)));
+        session.step()?;
+    }
+    out.peak_kib = session.peak_kib;
+    let last = expected.len().saturating_sub(1);
+    let rest = session.close()?;
+    late(last, &rest, &mut out);
+    Ok(out)
+}
+
+/// At most [`SHOWN`] of the findings, each with its path, and how many there are.
+fn say(path: &str, findings: &[(usize, Finding)]) -> String {
+    let mut out = format!("{path}: {} findings", findings.len());
+    for (n, finding) in findings.iter().take(SHOWN) {
+        let (key, what) = (finding.of(), &finding.what);
+        let _ = write!(out, "\n  {key} on {path}, frame {n}: {what}");
+    }
+    out
+}
+
+/// Whether `judged` is every key of `corpus` once; the first ones that are not, by name.
+fn accounted(corpus: &[Item], judged: &[String]) -> Result<(), String> {
+    let want: BTreeSet<&str> = corpus.iter().map(|i| i.key.as_str()).collect();
+    let mut got = BTreeSet::new();
+    let twice: Vec<&String> = judged.iter().filter(|k| !got.insert(k.as_str())).collect();
+    let missing: Vec<&&str> = want.difference(&got).collect();
+    let foreign: Vec<&&str> = got.difference(&want).collect();
+    if twice.is_empty() && missing.is_empty() && foreign.is_empty() && judged.len() == want.len() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} items judged, the corpus has {}: {} missing {:?}, {} twice {:?}, {} not of it {:?}",
+        judged.len(),
+        want.len(),
+        missing.len(),
+        &missing[..missing.len().min(SHOWN)],
+        twice.len(),
+        &twice[..twice.len().min(SHOWN)],
+        foreign.len(),
+        &foreign[..foreign.len().min(SHOWN)],
+    ))
+}
+
+/// The first item among the `candidates` of the corpus file that is `like` by the classifier's verdict.
+fn first(what: &str, candidates: impl Fn(&[u32]) -> bool, like: impl Fn(&Item) -> bool) -> R<Item> {
+    let Source { points, tables } = source()?;
+    for points in points.iter().filter(|p| candidates(p)) {
+        let item = Item::of(points, tables)?;
+        if like(&item) {
+            return Ok(item);
+        }
+    }
+    Err(format!("the corpus has no {what}").into())
+}
+
+/// An ideograph of two columns, a sequence of four, a combining sequence of one, a fallback, and one the ruler joins.
+fn kinds() -> R<[Item; 5]> {
+    let own = |i: &Item| !i.fallback();
+    Ok([
+        first(
+            "wide ideograph",
+            |p| matches!(p, [0x4E00..=0x9FFF]),
+            |i| own(i) && i.span == 2,
+        )?,
+        first(
+            "sequence of four columns",
+            |p| p.len() > 1 && p[0] > 0xFFFF || p[0] == 0x270A,
+            |i| own(i) && i.span == 4,
+        )?,
+        first(
+            "combining sequence",
+            |p| p.len() > 1 && p[1] == 0x0301,
+            |i| own(i) && i.span == 1,
+        )?,
+        first(
+            "fallback",
+            |p| p.len() == 1 && p[0] >= 0x0300,
+            |i| i.fallback() && i.ruler,
+        )?,
+        first(
+            "item the ruler joins",
+            |p| p.len() == 1 && p[0] >= 0x0600,
+            |i| !i.ruler,
+        )?,
+    ])
+}
+
+/// The whole corpus on the active path, recorded for the gate.
+pub(crate) fn run_corpus() -> R {
+    let path = transport::active_kind().id();
+    let Corpus { items, seconds } = corpus()?;
+    let kinds = kinds()?;
+    let samples: Vec<&str> = kinds.iter().map(|i| i.key.as_str()).collect();
+    let started = Instant::now();
+    let expected = place(items);
+    let drawn: Vec<Vec<Slot>> = expected
+        .iter()
+        .map(|frame| frame.iter().map(Slot::of).collect())
+        .collect();
+    let out = run(
+        &expected,
+        &drawn,
+        &samples,
+        |_| None,
+        |_, _| {},
+        |_, found| found.is_empty(),
+    )?;
+    let unique: BTreeSet<&String> = out.judged.iter().collect();
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let own_peak = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+    transport::record_width(&json!({
+        "path": path, "wrong_frames": out.wrong,
+        "corpus": {
+            "items": items.len(),
+            "drawn": drawn.iter().map(Vec::len).sum::<usize>(),
+            "judged": out.judged.len(),
+            "unique": unique.len(),
+            "findings": out.findings.len(),
+            "seconds": started.elapsed().as_secs_f64(),
+        },
+        "classifier_seconds": seconds,
+        "frames": expected.len(),
+        "reports_asked": out.asked,
+        "reports_received": out.answered,
+        "fallback_items": items.iter().filter(|i| i.fallback()).count(),
+        "items_without_ruler": items.iter().filter(|i| !i.ruler).count(),
+        "hoh_vmhwm_kib": out.peak_kib,
+        "test_vmhwm": own_peak.map(str::trim),
+        "samples": out.samples,
+    }))?;
+    if !out.findings.is_empty() {
+        return Err(say(path, &out.findings).into());
+    }
+    accounted(items, &out.judged)?;
+    Ok(())
+}
+
+/// The negative cases on the active path: the same small frame again and again, one thing wrong in each but the first and
+/// the last, and the judge names the one item.
+fn reds(kind: Kind) -> R {
+    transport::enforce();
+    let _scope = transport::PathScope::enter();
+    transport::activate(kind);
+    let [wide, four, combining, fallback, joined] = kinds()?;
+    let narrow = first("letter", |p| p == [0x41], |_| true)?;
+    let base = place(&[
+        narrow,
+        combining,
+        fallback,
+        wide.clone(),
+        joined,
+        four.clone(),
+    ])
+    .remove(0);
+    let slots: Vec<Slot> = base.iter().map(Slot::of).collect();
+    let (w, f) = (3, 5);
+    let (row, column) = (base[w].row, base[w].column);
+    // The question after the wide item is asked with the cursor behind it.
+    let at = (row, column + wide.span);
+    let direct = matches!(kind, Kind::Direct);
+
+    type Change<'a> = Box<dyn Fn(&mut Vec<Placed>, &mut Vec<Slot>) + 'a>;
+    let same = || -> Change { Box::new(|_, _| {}) };
+    let mut cases: Vec<(&str, Option<&str>, Change, Option<Fault>)> = vec![
+        ("nothing wrong", None, same(), None),
+        (
+            "an expected span one too large",
+            Some(&wide.key),
+            Box::new(|expected, _| expected[w].item.span += 1),
+            None,
+        ),
+        (
+            "an expected span one too small",
+            Some(&wide.key),
+            Box::new(|expected, _| expected[w].item.span -= 1),
+            None,
+        ),
+        (
+            "other bytes for a wide item",
+            Some(&wide.key),
+            Box::new(|_, slots| slots[w].key = "4E2D".into()),
+            None,
+        ),
+        (
+            "a cluster drawn in two parts, in the same cells",
+            Some(&four.key),
+            Box::new(|_, slots| {
+                let (head, rest) = four.key.split_once('-').unwrap_or_default();
+                slots[f].key = head.into();
+                slots[f].ruler = false;
+                slots[f].width = 2;
+                let mut tail = slots[f].clone();
+                (tail.column, tail.width) = (tail.column + 2, SLOT - 2);
+                (tail.key, tail.ruler) = (rest.into(), true);
+                slots.push(tail);
+            }),
+            None,
+        ),
+        (
+            "an item missing from hoh's list",
+            Some(&wide.key),
+            Box::new(|_, slots| {
+                slots.remove(w);
+            }),
+            None,
+        ),
+        // The terminal's own faults: this test is the terminal on the direct path; tmux's answers are changed after hoh
+        // read them, below.
+        (
+            "a report that never comes",
+            Some(&wide.key),
+            same(),
+            Some(Fault::Silent { at }),
+        ),
+        (
+            "a report too many",
+            Some(&wide.key),
+            same(),
+            Some(Fault::Twice { at }),
+        ),
+        (
+            "a terminal that is one column further, every cell in its place",
+            Some(&wide.key),
+            same(),
+            Some(Fault::OneMore { at }),
+        ),
+    ];
+    cases.push((
+        "a cell of the outer screen that is empty, every report right",
+        Some(&wide.key),
+        same(),
+        Some(Fault::Cell { at }),
+    ));
+    if !direct {
+        cases.push((
+            "a row of the pane without its last cell, every report right",
+            Some(&wide.key),
+            same(),
+            Some(Fault::Pane { row }),
+        ));
+        cases.push((
+            "a frame tmux drew over",
+            Some(FRAME),
+            same(),
+            Some(Fault::Redrawn),
+        ));
+    }
+    cases.push(("nothing wrong again", None, same(), None));
+
+    let (mut expected, mut drawn) = (Vec::new(), Vec::new());
+    for (_, _, change, _) in &cases {
+        let (mut frame, mut slots) = (base.clone(), slots.clone());
+        change(&mut frame, &mut slots);
+        expected.push(frame);
+        drawn.push(slots);
+    }
+    let faults: Vec<Option<Fault>> = cases.iter().map(|c| c.3).collect();
+    let said = |at: (u16, u16)| format!("\x1b[{};{}R", at.0 + 1, at.1 + 1);
+    let out = run(
+        &expected,
+        &drawn,
+        &[],
+        |n| {
+            let own =
+                |f: &Fault| matches!(f, Fault::Cell { .. } | Fault::Pane { .. } | Fault::Redrawn);
+            faults[n].filter(|fault| direct || own(fault))
+        },
+        |n, record| {
+            if !direct && let Some(fault) = faults[n] {
+                let with = match fault {
+                    Fault::Silent { .. } => String::new(),
+                    Fault::Twice { .. } => said(at).repeat(2),
+                    Fault::OneMore { .. } => said((at.0, at.1 + 1)),
+                    _ => return,
+                };
+                record.reports = record.reports.replacen(&said(at), &with, 1);
+            }
+        },
+        // What is said of the whole frame is added after the last look at it.
+        |n, found| {
+            let want = cases[n].1.filter(|k| *k != FRAME);
+            found.iter().map(Finding::of).eq(want)
+        },
+    )?;
+    println!("{}", say(kind.id(), &out.findings));
+    for (n, (name, key, ..)) in cases.iter().enumerate() {
+        let named: Vec<&str> = out
+            .findings
+            .iter()
+            .filter(|(at, _)| *at == n)
+            .map(|(_, f)| f.of())
+            .collect();
+        let want: Vec<&str> = key.iter().copied().collect();
+        assert_eq!(
+            named,
+            want,
+            "{}, {name}: {}",
+            kind.id(),
+            say(kind.id(), &out.findings)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn t07s4b2c_one_wrong_item_is_named_on_the_direct_path() -> R {
+    reds(Kind::Direct)
+}
+
+#[test]
+fn t07s4b2c_one_wrong_item_is_named_in_tmux() -> R {
+    reds(Kind::Tmux { mouse: false })
+}
+
+/// An item that was not judged, one judged twice and one that is not of the corpus are named.
+#[test]
+fn t07s4b2c_every_item_is_accounted_for_once() -> R {
+    transport::enforce_if_matrix();
+    let Corpus { items, seconds } = corpus()?;
+    let all: Vec<String> = items.iter().map(|i| i.key.clone()).collect();
+    accounted(items, &all)?;
+    println!(
+        "{} items in {seconds:.1} s, {} fallbacks, {} without a ruler",
+        all.len(),
+        items.iter().filter(|i| i.fallback()).count(),
+        items.iter().filter(|i| !i.ruler).count()
+    );
+    let mut less = all.clone();
+    let gone = less.remove(70_000);
+    let mut more = all.clone();
+    more.push(gone.clone());
+    let mut other = less.clone();
+    other.push("10FFFF".into());
+    for (judged, want) in [
+        (less, format!("1 missing [\"{gone}\"], 0 twice")),
+        (more, format!("0 missing [], 1 twice [\"{gone}\"]")),
+        (
+            other,
+            format!("1 missing [\"{gone}\"], 0 twice [], 1 not of it [\"10FFFF\"]"),
+        ),
+    ] {
+        let said = accounted(items, &judged).err().unwrap_or_default();
+        assert!(said.contains(&want), "{said:?} does not say {want:?}");
+    }
+    // A slot is wide enough, and every item is one grapheme of hoh's or the ruler rule could not hold.
+    for item in items {
+        assert!(item.span + 1 < SLOT && item.span > 0, "{item:?}");
+        assert_eq!(item.text.graphemes(true).count(), 1, "{item:?}");
+    }
+    Ok(())
+}

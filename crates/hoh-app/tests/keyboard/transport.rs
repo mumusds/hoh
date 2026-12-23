@@ -110,6 +110,11 @@ impl Kind {
         matches!(self, Kind::Tmux { .. } | Kind::SshTmux { .. })
     }
 
+    /// Whether something stands between hoh and the outer terminal.
+    pub(super) fn wrapped(self) -> bool {
+        !matches!(self, Kind::Direct)
+    }
+
     fn term(self) -> &'static str {
         if self.tmux() {
             "tmux-256color"
@@ -278,9 +283,10 @@ pub(crate) fn record_variant(kind: Kind) -> R {
     Ok(())
 }
 
-/// One finished width of the last-column cases (`keyboard/width.rs`), appended to the same file for the gate.
+/// One finished width of the last-column cases (`keyboard/width.rs`) or one path's corpus (`keyboard/corpus.rs`),
+/// appended to the same file for the gate.
 #[allow(dead_code)]
-// only the matrix records widths
+// only the matrix records them
 pub(super) fn record_width(record: &Value) -> R {
     // The bytes it was judged from stay in the record file.
     let mut said = record.clone();
@@ -939,8 +945,20 @@ fn wait_app(pidfile: &Path, want: &str) -> R<(u32, String)> {
     Err(format!("{}: {last}", pidfile.display()).into())
 }
 
+/// The terminal a started program gets: the tests' [`Pty`], or the corpus test's own, which answers its reports itself
+/// (`keyboard/corpus.rs`).
+pub(super) trait Slave {
+    fn stdio(&self) -> R<Stdio>;
+}
+
+impl Slave for Pty {
+    fn stdio(&self) -> R<Stdio> {
+        Pty::stdio(self)
+    }
+}
+
 fn spawn_raw(
-    pty: &Pty,
+    pty: &dyn Slave,
     program: &Path,
     args: &[String],
     env: &[(&str, &std::ffi::OsStr)],
@@ -1302,6 +1320,85 @@ fn launch_wrapped(
             let _ = sup_note(&dir, e.as_ref());
             kill_owned(&mut child);
             Err(e)
+        }
+    }
+}
+
+/// Bare `hoh` in `project` with `env` on the active path: no world, no host, no run. `dir` is the caller's, for the
+/// direct path's script. The wrapped paths start it as [`measure`] starts its recorder, under the foreman.
+pub(super) fn launch_alone(
+    tty: &dyn Slave,
+    dir: &Path,
+    project: &Path,
+    env: &[(String, String)],
+) -> R<Launched> {
+    let kind = active_kind();
+    if matches!(kind, Kind::Direct) {
+        let script = dir.join("direct.sh");
+        let exports: String = env
+            .iter()
+            .map(|(k, v)| format!("export {k}={}\n", sh_quote(v)))
+            .collect();
+        let project = sh_quote(&project.display().to_string());
+        let body = format!("{exports}cd {project}\nexec {}", sh_quote(world::HOH));
+        fs::write(&script, pane_script(&body))?;
+        let child = spawn_raw(
+            tty,
+            Path::new("/bin/sh"),
+            &[script.display().to_string()],
+            &[
+                ("HOME", dir.as_os_str()),
+                ("PATH", std::ffi::OsStr::new("/usr/bin:/bin")),
+                ("TERM", std::ffi::OsStr::new(kind.term())),
+                ("LC_ALL", std::ffi::OsStr::new("C.UTF-8")),
+            ],
+        )?;
+        // The shell execs hoh: one process, one pid, one start time.
+        let app_pid = child.0.id();
+        let start = hoh_agents::identity::start_id(app_pid)?.ok_or("hoh's start time")?;
+        return Ok(Launched {
+            child,
+            app_pid,
+            start,
+            status_file: None,
+            supervision: None,
+        });
+    }
+    let mut sup = Supervision {
+        temp: OwnedTemp::new()?,
+        sshd: None,
+        sshd_start: None,
+        tmux_socket: None,
+        tmux_server: None,
+    };
+    let own = sup.temp.path.clone();
+    let pidfile = own.join("app.pid");
+    let status = own.join("app.status");
+    let foreman = own.join("foreman.py");
+    fs::write(&foreman, FOREMAN_PY)?;
+    sup.temp.foreman = true;
+    let foreman_env = foreman_exports(&sup, &[world::HOH], &pidfile, &status)?;
+    let script = own.join("pane.sh");
+    let mut env = env.to_vec();
+    env.push(("LC_ALL".into(), "C.UTF-8".into()));
+    fs::write(
+        &script,
+        pane_script(&hoh_body(project, &foreman, &foreman_env, &env)),
+    )?;
+    let mut child = spawn_measure(kind, tty, &mut sup, &script)?;
+    match wait_app(&pidfile, "hoh") {
+        Ok((app_pid, start)) => Ok(Launched {
+            child,
+            app_pid,
+            start,
+            status_file: Some(status),
+            supervision: Some(sup),
+        }),
+        Err(e) => {
+            let _ = sup_note(&own, e.as_ref());
+            kill_owned(&mut child);
+            let ended = fs::read_to_string(&status).unwrap_or_default();
+            Err(format!("{e}; hoh's exit status {ended:?}").into())
         }
     }
 }
@@ -1803,7 +1900,7 @@ fn wait_log(path: &Path, before: usize, extra: usize, timeout: Duration) -> R<Ve
     .into())
 }
 
-fn spawn_measure(kind: Kind, pty: &Pty, sup: &mut Supervision, script: &Path) -> R<Hoh> {
+fn spawn_measure(kind: Kind, pty: &dyn Slave, sup: &mut Supervision, script: &Path) -> R<Hoh> {
     // A World is not required: the recorder only reads the PTY. HOME is the temp dir.
     let home = sup.temp.path.clone();
     let run = if kind.tmux() {

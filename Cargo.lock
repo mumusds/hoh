@@ -544,6 +544,7 @@ dependencies = [
  "hoh-client",
  "hoh-core",
  "hoh-terminal-width",
+ "hoh-width-oracle",
  "httparse",
  "hyper",
  "hyper-util",

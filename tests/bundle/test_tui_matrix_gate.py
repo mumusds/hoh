@@ -170,6 +170,84 @@ def width_records() -> list[dict]:
     ]
 
 
+CORPUS_TESTS = tuple(f"test_015_01_corpus_{path}" for path in ("direct", "ssh", "tmux", "ssh_tmux"))
+CORPUS_COUNT = json.loads((ROOT / "tests/fixtures/terminal-width/corpus.json").read_text(encoding="utf-8"))["counts"]["items"]
+
+
+def corpus_records() -> list[dict]:
+    """One record per path, every item of the committed corpus drawn and judged once."""
+    counts = {name: CORPUS_COUNT for name in ("items", "drawn", "judged", "unique")}
+    return [
+        {"path": path_id, "corpus": {**counts, "findings": 0, "seconds": 30.5}} for path_id in COMMITTED["paths"]
+    ]
+
+
+class CorpusGateTests(unittest.TestCase):
+    """M4-T07 S4b-2 2b-2 S2 (AC-015-01): the whole corpus is drawn and judged on every path."""
+
+    def problems(self, log=None, doc=None, recs=None) -> list[str]:
+        return GATE.missing_corpus(
+            log or log_for(*CORPUS_TESTS), doc or COMMITTED, corpus_records() if recs is None else recs
+        )
+
+    def test_t07s4b2c_the_committed_manifest_and_a_complete_run_pass(self) -> None:
+        self.assertEqual(self.problems(), [])
+        self.assertEqual(GATE.CORPUS_ITEMS, CORPUS_COUNT)
+        self.assertEqual(len(corpus_records()), 4)
+
+    def test_t07s4b2c_a_missing_path_fails(self) -> None:
+        for name, gone in zip(CORPUS_TESTS, ("direct", "ssh", "tmux", "ssh-tmux"), strict=True):
+            log = log_for(*[n for n in CORPUS_TESTS if n != name])
+            self.assertEqual(self.problems(log=log), [f"{name} did not pass"])
+            failed = log_for(*CORPUS_TESTS).replace(f"test {name} ... ok", f"test {name} ... FAILED")
+            self.assertEqual(self.problems(log=failed), [f"{name} did not pass"])
+            recs = [r for r in corpus_records() if r["path"] != gone]
+            self.assertEqual(self.problems(recs=recs), [f"{gone}: 0 corpus records, exactly one required"])
+            doc = copy.deepcopy(COMMITTED)
+            del doc["paths"][gone]["corpus"]
+            self.assertEqual(len(self.problems(doc=doc)), 1)
+            doc = copy.deepcopy(COMMITTED)
+            doc["paths"][gone]["corpus"]["items"] -= 1
+            self.assertEqual(len(self.problems(doc=doc)), 1)
+
+    def test_t07s4b2c_a_smaller_count_or_a_duplicate_fails(self) -> None:
+        for at, record in enumerate(corpus_records()):
+            for name in ("items", "drawn", "judged", "unique"):
+                for wrong in (CORPUS_COUNT - 1, CORPUS_COUNT + 1, None, str(CORPUS_COUNT)):
+                    recs = corpus_records()
+                    recs[at]["corpus"][name] = wrong
+                    self.assertEqual(
+                        self.problems(recs=recs), [f"{record['path']}: corpus {name} {wrong!r}, required {CORPUS_COUNT}"]
+                    )
+            recs = corpus_records() + [record]
+            self.assertEqual(self.problems(recs=recs), [f"{record['path']}: 2 corpus records, exactly one required"])
+
+    def test_t07s4b2c_a_finding_or_a_run_without_its_time_fails(self) -> None:
+        for name, wrong in (("findings", 1), ("findings", None), ("seconds", None), ("seconds", 0)):
+            recs = corpus_records()
+            recs[2]["corpus"][name] = wrong
+            problems = self.problems(recs=recs)
+            self.assertEqual(len(problems), 1, (name, wrong, problems))
+            self.assertIn(f"tmux: corpus {name} {wrong!r}", problems[0])
+
+    def test_t07s4b2c_a_run_without_the_corpus_is_refused(self) -> None:
+        # main() joins the three parts: the log passes them all, the record file has no corpus.
+        doc = copy.deepcopy(COMMITTED)
+        for entry in doc["paths"].values():
+            entry["not_applicable"] = entry["mouse_on_not_applicable"] = []
+        plain = [dict(r, not_applicable=[]) for r in records()] + width_records()
+        with tempfile.TemporaryDirectory(prefix="t07b2-gate-") as at:
+            files = {name: Path(at) / name for name in ("log", "manifest", "record")}
+            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS), encoding="utf-8")
+            files["manifest"].write_text(json.dumps(doc), encoding="utf-8")
+            argv = [word for name, path in files.items() for word in (f"--{name}", str(path))]
+            for recs, code in ((plain, 1), (plain + corpus_records(), 0)):
+                files["record"].write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+                with contextlib.redirect_stderr(io.StringIO()) as said:
+                    self.assertEqual(GATE.main(argv), code, said.getvalue())
+                self.assertEqual(said.getvalue().count("0 corpus records"), 4 * code)
+
+
 class LastColumnGateTests(unittest.TestCase):
     """M4-T07 S4b-2 2b-1 (CR-048 decision 2 proof 2): the last column runs on every path at every width."""
 
@@ -224,10 +302,10 @@ class LastColumnGateTests(unittest.TestCase):
         plain = [dict(r, not_applicable=[]) for r in records()]
         with tempfile.TemporaryDirectory(prefix="t07b1-gate-") as at:
             files = {name: Path(at) / name for name in ("log", "manifest", "record")}
-            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS), encoding="utf-8")
+            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS), encoding="utf-8")
             files["manifest"].write_text(json.dumps(doc), encoding="utf-8")
             argv = [word for name, path in files.items() for word in (f"--{name}", str(path))]
-            for recs, code in ((plain, 1), (plain + width_records(), 0)):
+            for recs, code in ((plain + corpus_records(), 1), (plain + width_records() + corpus_records(), 0)):
                 files["record"].write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
                 with contextlib.redirect_stderr(io.StringIO()) as said:
                     self.assertEqual(GATE.main(argv), code, said.getvalue())
