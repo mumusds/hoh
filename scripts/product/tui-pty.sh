@@ -7,7 +7,8 @@
 # test_015_02_direct, _ssh, _tmux and _ssh_tmux must pass, and every variant (the tmux paths with tmux's mouse off and on)
 # must have recorded its finished cases and not-applicable clauses (scripts/product/tui_matrix_gate.py). The same run and
 # gate hold the last column and the exact fit (CR-048): test_015_01_direct, _ssh, _tmux and _ssh_tmux, each at 80, 120 and
-# 180 columns with every case of the platform manifest recorded.
+# 180 columns with every case of the platform manifest recorded. The draw-path guard runs first (CR-048 decisions 2 and 3
+# want both proofs in this check of one candidate; the cheapest failure): the t07s4b2b_ tests of ui_glyph_inventory.
 # Then a product tree remeasures the four terminal-width paths side by side and fails on any drift (nonzero, never 78).
 set -Eeuo pipefail
 # shellcheck source=scripts/product/m4shared.sh
@@ -21,6 +22,25 @@ if [[ "$HOH_CHECK_ID" != "tui-pty" ]]; then
 fi
 log="$(mktemp)"; matrix_log="$(mktemp)"; record="$(mktemp)"; trap 'rm -f "$log" "$matrix_log" "$record"' EXIT
 rc=0
+# The guard: its exit code, its log's lines, a test run at all (a filter that matches nothing exits 0), and the test that
+# reads the product.
+guard=t07s4b2b_every_draw_path_goes_through_the_canvas
+cargo test -p hoh-client --locked --test ui_glyph_inventory -- t07s4b2b_ | tee "$log" || rc=$?
+if [[ -n "${HOH_EVIDENCE_DIR:-}" ]]; then
+  python3 scripts/product/test_results.py --log "$log" --out "$HOH_EVIDENCE_DIR/test-results.jsonl"
+fi
+[[ "$rc" -eq 0 ]] || exit "$rc"
+python3 scripts/product/test_results.py --log "$log" --check-stdout
+guarded="$(grep -Ec '^test .* \.\.\. ok$' "$log" || true)"
+if [[ "$guarded" -eq 0 ]]; then
+  echo "NO_TESTS: the draw-path guard ran 0 tests." >&2
+  exit 3
+fi
+if ! grep -Fxq "test $guard ... ok" "$log"; then
+  echo "tui-pty: $guard did not pass: the product's draw paths were not read." >&2
+  exit 3
+fi
+echo "tui-pty: the draw-path guard: $guarded tests passed." >&2
 # The parsed log is cargo's stdout only: its stderr (build output, and diagnostics of the processes the tests start)
 # stays on this script's stderr, where it cannot break a libtest result line (M3QA-018, DC-QA018).
 cargo test -p hoh-app --locked --test tui_pty | tee "$log" || rc=$?
