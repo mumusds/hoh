@@ -999,6 +999,10 @@ def _require_shard_arg_guard(lines: list[str], mode: str, label: str) -> list[st
             f'{label}: `test -s "$RUNNER_TEMP/{fname}"` must sit between '
             f'`ci_app_shard.py {mode}` and `cargo test`'
         )
+    known = {py[0], guards[0]} | {i for i, line in enumerate(lines) if line.startswith('cargo test ')}
+    other = [line for i, line in enumerate(lines) if i not in known and line != 'export LC_ALL=C.UTF-8']
+    if other:
+        raise ContractViolation(f'{label}: no other line may stand in a shard step: {other[0]!r}')
     return _excludes_on_shard_script_line(lines[py[0]], label)
 
 
