@@ -6,6 +6,7 @@
 # (TEST-001-01/02 arrive with M2-T13). Fails if no test passed. Then the AC-015-02 four-path matrix (tui_matrix, CR-045):
 # test_015_02_direct, _ssh, _tmux and _ssh_tmux must pass, and every variant (the tmux paths with tmux's mouse off and on)
 # must have recorded its finished cases and not-applicable clauses (scripts/product/tui_matrix_gate.py).
+# Then a product tree remeasures the four terminal-width paths side by side and fails on any drift (nonzero, never 78).
 set -Eeuo pipefail
 # shellcheck source=scripts/product/m4shared.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/m4shared.sh"  # under the shared D4 measurement lock
@@ -54,5 +55,19 @@ passed="$(grep -h -Eo 'test result: [a-z]+\. [0-9]+ passed' "$log" "$matrix_log"
 if [[ "$passed" -eq 0 ]]; then
   echo "NO_TESTS: the tui-pty check passed 0 executed tests; an empty or all-ignored suite is not evidence." >&2
   exit 3
+fi
+if [[ -f Cargo.toml ]]; then
+  # Product trees have Cargo.toml. The bundle stand-in that copies only this script has none and keeps today's
+  # exit code. A tree with Cargo.toml never skips a missing platform or a drift.
+  if [[ -n ${HOH_EVIDENCE_DIR:-} ]]; then
+    tw_out=$HOH_EVIDENCE_DIR/terminal-width
+  else
+    tw_parent=$(mktemp -d)
+    tw_out=$tw_parent/terminal-width
+    trap 'rm -f "$log" "$matrix_log" "$record"; rm -rf "$tw_parent"' EXIT
+  fi
+  cargo build -p hoh-terminal-width --locked --release --example terminal-width
+  python3 tools/terminal-width/side_by_side.py --side-by-side --slot-held \
+    --binary target/release/examples/terminal-width --out "$tw_out"
 fi
 echo "tui-pty: $passed tests passed." >&2

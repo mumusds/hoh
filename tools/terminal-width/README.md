@@ -116,14 +116,24 @@ synthetic records without dropping their arbitrary fields. Terminal tests inject
 ASCII sequence and the pending-margin/visible-column distinction. Emoji observations are never expected widths
 in tests. A separate error-path test requires the completed raw records and gzip trailer to survive an error.
 
+`regenerate.py` stays one path after another. Its bytes are the measurer identity (`regenerator_sha256`). A side-by-side
+run is `side_by_side.py --side-by-side`, which owns all four children: one failure or a signal stops and reaps the
+other three, and each path keeps its log. Without that flag the run is `regenerate.py` unchanged.
 `regenerate.py --generate --out <fresh-evidence-directory>` runs the complete corpus into that directory. It takes
 one shared test-slot session per path and never writes the source fixtures. The normal comparison mode also checks
 the manifest identity and table digests, rebuilds the corpus from locked inputs, then compares every expanded field
-and complete item set. A future caller already holding the test slot can pass `--slot-held`; this slice does not
-register or modify the tui-pty check plan. All these results are developer self-tests, not acceptance.
+and complete item set. A caller that already holds the test slot passes `--slot-held`; the driver then takes neither
+the slot nor the D4 lock again.
+
+`scripts/product/tui-pty.sh`, after its cargo tests and only when `Cargo.toml` is present, builds the release example
+and runs `side_by_side.py --side-by-side --slot-held` into `$HOH_EVIDENCE_DIR/terminal-width` (or a fresh temporary
+directory when that variable is unset, removed at the end). The pass bit is `regenerate.py`'s identity plus the
+canonical tables. Raw traces are kept and not compared. Drift, a missing path, a missing platform or a tool failure
+exits nonzero and is never 78. All these results are developer self-tests, not acceptance.
 
 Cancellation of the regeneration driver signals the PID/start-time-registered measurer first, so its owned gzip
-process can finish the raw report. A queued wrapper with no measurer is stopped as its registered process group.
+process can finish the raw report. `side_by_side.py` uses that same stop for every path it started, then waits for
+each of them. A queued wrapper with no measurer is stopped as its registered process group.
 Python seam tests (`python3 -B tools/terminal-width/tests/test_regenerate.py`) exercise these cases, PID reuse and
 output isolation. The bundle loads that same file through `tests/bundle/test_terminal_width_regenerate.py`
 (`load_tests`), so `bash scripts/check.sh --bundle` runs these seams. The owner record is read as text and the
