@@ -17,7 +17,7 @@ import collect
 import enospc
 import proc
 from deadline import Deadline, now
-from owned import Owned, all_ended
+from owned import STOP_S, Owned, all_ended
 
 INFRA = Path(__file__).resolve().parents[3] / '.hoh-dev/test-infra.json'
 CLEANUP_S = 40.0     # the cleanup's own part of the bound: the client's and the host's stops, the fillers and the record
@@ -33,21 +33,32 @@ class Late(Exception):
 
 
 @contextlib.contextmanager
-def _ends(bound):
-    """Externally bounded even inside blocking I/O. A stop may catch the alarm; check on return too."""
-    def late(*_):
-        raise Late('round deadline expired')
+def _ends(bound: 'Deadline'):
+    """Every step inside ends with `bound`, also one whose own waits are longer (another module's constants, a copy, an
+    fsync): SIGALRM raises Late there, and again each second, so each later stop still gets its turn. Main thread only."""
+    def late(_sig, _frame):
+        raise Late(f'the bound ended ({bound!r})')
     before = signal.signal(signal.SIGALRM, late)
     try:
-        if bound.expired():
-            late()
-        signal.setitimer(signal.ITIMER_REAL, bound.remaining(floor=.001), .025)
-        yield
-        if bound.expired():
-            late()
-    finally:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, bound.remaining(floor=0.001), 1.0)
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    finally:   # again: an alarm that hit the line above left it armed, and the next one is a second away
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, before)
+
+
+@contextlib.contextmanager
+def _on_time(bound):
+    """A stop may catch Late. Check both ends even when the alarm did not reach us."""
+    if bound.expired():
+        raise Late('round deadline expired')
+    with _ends(bound):
+        yield
+    if bound.expired():
+        raise Late('round deadline expired')
 
 
 def _fail(rec, code, detail) -> None:
@@ -131,7 +142,10 @@ class Round:
         self.service.start()
         handle = self.handle = self.service.launch('enospc', self.project, self.inputs['run_id'])
         kid = self.ledger.child('enospc-client')
+        # The ledger waits twice for an unproven creator. Leave half the cleanup for the host and record
+        # even when the entire reserve is shorter than two alarm intervals.
         self.ledger.own('client', handle.client_identity, start=lambda: handle.client(kid),
+                        stop_s=min(STOP_S, CLEANUP_S / 4),
                         stop=lambda: handle.client_stop(None), ended=lambda: handle.client_ended(None),
                         creates=[self.host_duty, kid.place])
         self.client_duty = self.ledger.duties[-1]
@@ -247,41 +261,57 @@ class Round:
 
 def run(evidence, inputs, bound, field, say) -> None:
     """One absolute end, with stop time reserved before even inspecting the mount."""
+    from release import Interrupted
+    if bound.reached():
+        field.update(name='enospc', status='NOT_EXECUTED', reason='ROUND_BUDGET', record=None)
+        return
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    interrupted = None
+
+    def block_interrupts():
+        nonlocal interrupted
+        try:
+            signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS)
+        except (Interrupted, KeyboardInterrupt) as exc:
+            # Delivery can precede the syscall or its return. Keep the first interrupt and ensure the mask is set.
+            interrupted = interrupted or exc
+            signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS)
+
     rec = {'gate': False, 'mode': 'component', 'status': 'FAIL', 'reason': None, 'host_started': False,
            'failures': [], 'steps': [], 'answers': [], 'ready': False}
     ledger, stack = Owned('enospc-round'), contextlib.ExitStack()
     work = Deadline(bound.end - CLEANUP_S)
-    mask = interrupted = None
+    stopping = False
     try:
         if Deadline(work.end - WORK_MIN_S).expired():
             rec.update(status='NOT_EXECUTED', reason='ROUND_BUDGET', left_s=bound.remaining())
         else:
-            with _ends(work):
+            with _on_time(work):
                 held = stack.enter_context(enospc.hold(INFRA, f'round-{inputs["exec_id"]}'))
                 task = Round(inputs, held, ledger, work, rec)
             for step in task.steps:
                 if step == task.stop:
-                    mask = signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS)
+                    block_interrupts()
+                    stopping = True
                     bound = bound.earliest(Deadline.after(CLEANUP_S))
                     work = work.earliest(Deadline(bound.end - min(1, CLEANUP_S / 10)))
-                with _ends(work), candidate_readback.budget(work):
+                with _on_time(work), candidate_readback.budget(work):
                     rec['steps'].append(step.__name__)
                     held.check()
                     step()
-                if mask is not None and signal.sigpending() & INTERRUPTS:
+                if stopping and (interrupted or signal.sigpending() & INTERRUPTS):
                     break
     except Exception as exc:
         where = rec['steps'][-1] if rec['steps'] else None
         _fail(rec, getattr(exc, 'code', 'ENOSPC_STEP' if where else 'ENOSPC_ROUND'), f'{where}: {type(exc).__name__}: {exc}')
     except BaseException as exc:
-        interrupted = exc
+        interrupted = interrupted or exc
     finally:
-        if mask is None:
-            mask = signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS)
+        block_interrupts()
         try:
             cleanup = bound.earliest(Deadline.after(CLEANUP_S))
             try:
-                with stack, _ends(Deadline(cleanup.end - min(1, cleanup.remaining() / 10))):
+                with stack, _on_time(Deadline(cleanup.end - min(1, cleanup.remaining() / 10))):
                     ledger.close()
             except BaseException as exc:
                 if not isinstance(exc, Exception):
@@ -316,7 +346,7 @@ def _write(evidence, rec, field, say, bound) -> None:
     path = evidence / 'm4/enospc/record.json'
     field.update(name='enospc', status=rec['status'], reason=rec['reason'], record=None)
     try:
-        with _ends(bound):
+        with _on_time(bound):
             collect.bound_json(evidence, path, {'subcase': 'enospc', 'record': rec, 'files': []})
             field['record'] = {'path': collect.relative(evidence, path), 'sha256': collect.sha256_file(path)}
     except Exception as exc:
@@ -327,7 +357,7 @@ def _write(evidence, rec, field, say, bound) -> None:
         except OSError as error:
             field['part_error'] = str(error)
         try:
-            with _ends(bound):
+            with _on_time(bound):
                 say(f'warning: m4/enospc/record.json: {type(exc).__name__}: {exc}')
         except Exception as error:
             field['warning_error'] = str(error)

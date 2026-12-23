@@ -93,7 +93,7 @@ phase runner 从前者取阶段记录的 reason，即 TEST-064-01 `m4_measure::p
 
 **每次运行前由 lead 重置专用镜像。** 首次用 `bash scripts/dev/test-infra.sh --m4-only --m4-clone` 准备并登记。留存上一轮所需的证据后，每次运行前执行 `bash scripts/dev/test-infra.sh --m4-clone-reset`。此操作会清空已登记的 2048 MiB 镜像。没有有效的 `m4.enospc_clone` 登记、挂载不符或卸载失败时退出 69，不更改设施或登记。遇到 EBUSY 先等使用者退出。卸载成功才依次格式化登记的镜像、重新挂载、交给当前用户、更新登记。重置不准备或修改 64 MiB 设施。挂载成功后若在交接属主或写登记时失败，保留现场，重跑同一命令。准备命令会复用已核对的挂载。
 
-`backfill.release_phase` 在发布摘要前只调用一次 `enospc_round.run`。输入与结果都须恰好按 `backfill-normal`、`backfill-kill` 的顺序各出现一次，二者均 PASS 且各自 `resources_ended=true`。发布记录、取消后的重写、未执行、拒绝和超时路径均不触发轮次。阶段从启动时计时，派发和读入也占用预算。轮次的绝对截止时间比阶段早 20 s，轮次内预留 40 s 收尾，至少需要 60 s 工作时间。预算不足记 `NOT_EXECUTED/ROUND_BUDGET`。挂载验证、复制、helper、HTTP、停机、读回与记录都受截止时间约束。超过时限才完成的停机也失败。停止和收尾期间阻塞 INT、TERM、HUP，写记录后恢复掩码，先到的中断优先传播。
+`backfill.release_phase` 在发布摘要前只调用一次 `enospc_round.run`。输入与结果都须恰好按 `backfill-normal`、`backfill-kill` 的顺序各出现一次，二者均 PASS 且各自 `resources_ended=true`。发布记录、取消后的重写、未执行、拒绝和超时路径均不触发轮次。阶段从启动时计时，派发和读入也占用预算。轮次的绝对截止时间比阶段早 20 s，轮次内预留 40 s 收尾，至少需要 60 s 工作时间。预算不足记 `NOT_EXECUTED/ROUND_BUDGET`。进入轮次时已无剩余时间就只更新阶段摘要，不尝试写轮次记录。挂载验证、复制、helper、HTTP、停机、读回与记录都受截止时间约束。达到时限后每秒重发一次告警，让客户端停机超时后 host 仍有机会停止。退出时解除两次定时器，防止告警打断第一次解除。超过时限才完成的停机也失败。轮次开始前保存原信号掩码。正常停止和异常收尾期间都阻塞 INT、TERM、HUP。设置屏蔽时收到中断，先记下中断并重新屏蔽，继续收尾。写记录后恢复原掩码，先到的中断优先传播。
 
 `enospc.hold` 以 `O_DIRECTORY|O_NOFOLLOW` 打开挂载目录，收尾前一直持有。核对 mountinfo 的精确挂载点、根 `/`、ext4、主次设备号与目录的 `st_dev`、当前用户属主、loop 设备的 backing file 与登记镜像的设备号和 inode、镜像大小。另一设施未登记时可继续，已登记则必须能读回并确认两者不同。宿主文件系统必须能容纳镜像尚未分配的字节，另留 10 GiB。以上条件不成立记 `FACILITY_MISSING`。镜像根目录只能有空的 `lost+found`，通过持有的描述符无跟随地打开并核对设备。缺失、链接、非空或上轮残留都以 `FACILITY_DIRTY` 拒绝。
 
