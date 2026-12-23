@@ -1277,7 +1277,8 @@ pub(super) struct LaunchPaths<'a> {
     pub bound: &'a Path,
     pub keys: &'a Path,
     pub trace: &'a Path,
-    /// tmux paths only: tap the pane's output into this file from before hoh starts.
+    /// On a tmux path, pipe the pane into this file before hoh starts. On direct and ssh the
+    /// test fills the same path from the pty after the shell is ready; launch does not read it.
     pub tap: Option<&'a Path>,
 }
 
@@ -1389,9 +1390,8 @@ fn launch_wrapped(
         tap,
         ..
     } = paths;
-    if tap.is_some() && !kind.tmux() {
-        return Err("a pane tap needs a tmux path".into());
-    }
+    // Only a tmux path taps the pane. A path on direct or ssh is the test's own file.
+    let pane_tap = tap.filter(|_| kind.tmux());
     env.extend(debug_env(draft, bound, keys, trace));
     for (k, v) in extra {
         env.push(((*k).to_owned(), (*v).to_owned()));
@@ -1415,7 +1415,7 @@ fn launch_wrapped(
         sup.temp.foreman = true;
         foreman_env = foreman_exports(&sup, &[world::HOH, "attach", run], &pidfile, &status)?;
     }
-    if tap.is_some() {
+    if pane_tap.is_some() {
         foreman_env.push_str(&format!(
             "export HOH_GO={}\n",
             sh_quote(&go.display().to_string())
@@ -1429,7 +1429,7 @@ fn launch_wrapped(
         retained.push(("HOH_RUN".into(), run.to_owned()));
         retained.push(("HOH_PIDFILE".into(), pidfile.display().to_string()));
         retained.push(("HOH_STATUS".into(), status.display().to_string()));
-        if tap.is_some() {
+        if pane_tap.is_some() {
             retained.push(("HOH_GO".into(), go.display().to_string()));
         }
         let exports = retained
@@ -1446,7 +1446,7 @@ fn launch_wrapped(
     };
     fs::write(&script, pane_script(&body))?;
     let mut child = spawn_kind(kind, pty, world, &mut sup, &script)?;
-    if let Some(tap) = tap {
+    if let Some(tap) = pane_tap {
         let sock = sup.tmux_socket.clone().ok_or("tmux socket")?;
         let out = Command::new(tmux_bin()?)
             .arg("-S")

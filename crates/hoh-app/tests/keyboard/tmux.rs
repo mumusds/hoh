@@ -420,3 +420,30 @@ pub(crate) fn mouse_capture_exit_pairing() -> R {
     super::transport::finished(super::transport::MOUSE_CAPTURE);
     Ok(())
 }
+
+/// The tmux pane's own rows (`capture-pane -p -N`), trailing blanks removed. `Ok(None)` when this
+/// path has no pane. A tmux path with no capture, or an empty one, is an error.
+///
+/// Only the S3 clauses call this, and that module is itself behind `tui-acceptance`. `tui_pty`
+/// compiles this file without the feature, so the function is not there for that target.
+#[cfg(feature = "tui-acceptance")]
+pub(crate) fn capture_pane(client: &super::Client) -> R<Option<Vec<String>>> {
+    if !super::transport::active_kind().tmux() {
+        return Ok(None);
+    }
+    let sup = client
+        .supervision
+        .as_ref()
+        .ok_or("a tmux path has no supervision")?;
+    let text = sup
+        .tmux(&["capture-pane", "-p", "-N", "-t", "s3b:0.0"])?
+        .ok_or("capture-pane returned nothing on a tmux path")?;
+    let rows: Vec<String> = text
+        .lines()
+        .map(|line| line.trim_end().to_owned())
+        .collect();
+    if rows.iter().all(|row| row.is_empty()) {
+        return Err("capture-pane rows are empty on a tmux path".into());
+    }
+    Ok(Some(rows))
+}
