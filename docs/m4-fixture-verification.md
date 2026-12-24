@@ -83,7 +83,7 @@ unit 的 cgroup 中，或 `NRestarts` 在首次 ready 时不为 0、kill 之后�
 release 组。阶段总是写 `m4/backfill/phase.json`（status、reason、各克隆记录的路径与 sha256）与 `m4/backfill/private.json`，
 phase runner 从前者取阶段记录的 reason，即 TEST-064-01 `m4_measure::phase_backfill` 行的 `cause`。
 
-## ENOSPC 克隆与轮次（S2-D 第 1 部分，S2D-R1、R2、R3、R4、R9）
+## ENOSPC 克隆与轮次（S2-D 第 1、2 部分，S2D-R1、R2、R3、R4、R9）
 
 第二份回环镜像由 `scripts/dev/test-infra.sh --m4-clone` 创建，不属于 `--m4-only`，因此 CI 的 `--m4-only` 不会造它。镜像为稀疏 ext4，挂载选项 `loop,nosuid,nodev`，属主是运行脚本的用户，记在 `.hoh-dev/test-infra.json` 的 `m4.enospc_clone`。不带 `--m4-clone` 的运行（`--m4-only` 与完整运行）保留已有的这一项；64 MiB 的 `m4.enospc` 不变，恢复测试继续用它。镜像和挂载点必须用绝对路径，逐项与 64 MiB 设施的两条路径比较，不能相同或交叉共用（退出 64）。路径中的冒号按原字符处理。镜像、挂载点和 lost+found 任一为符号链接时拒绝操作。改动任何东西之前先核对现状：已有镜像须恰为记录的大小，已有挂载须是由该镜像支撑的 ext4 且带 `nosuid,nodev`，否则退出 69、只说一行、什么都不改。挂载后把挂载点与 `lost+found` 都交给该用户，因为轮次要读得到它是空的。记录里的 `cleanup` 命令按 shell 规则加引号。设施缺失是轮次的失败，从不记为跳过。
 
@@ -106,9 +106,21 @@ phase runner 从前者取阶段记录的 reason，即 TEST-064-01 `m4_measure::p
 
 轮次复制 `fixture_verify` 已造好的 `backfill-normal` 项目（一份项目，不是整个 fixture 根），`clone_project.rebind`，在 host 首次启动之前种下日志（`host.log.1` 到 `host.log.4` 各恰好 8 MiB，`host.log` 为 8 MiB 减 1 字节，各带自己的标记），再经第二个 `private.Backfill`（`<exec id>-enospc`，登记在 release 组，由 guardian 的收尾结束；决定 1：不直接 `__host`）启动候选。轮转由候选 host 自己的 `RotatingLog` 完成。账本记录 client、host 和填充文件的最终读回，client 可以启动 host。证明 host 已结束需要单元已停止，且原 PID 的启动时间已变化，或读取得到 ENOENT、ESRCH。其他身份读取错误记未知，禁止读库，轮次失败。最终有任一项未证明结束就记 `ROUND_STOP`。
 
+预制夹具的 Run 已结束。对它提交 `SendInput`，host 在检查修订号和剩余空间之前就会以 409 `ILLEGAL_TRANSITION` 拒绝。因此夹具的 Run 只供 `attach` 启动服务。host 就绪后，轮次向 `POST /v1/commands` 提交两次 `StartRun`（BUILD，交互式，无 run_id，初始修订号 0）。两次均须以 202 确认各自的命令并返回不同的新 Run 标识，否则不填充。轮次按下表操作。
+
+| 磁盘状态 | Run | 顺序与预期 |
+|---|---|---|
+| 低空间 | 第一个 | 32 KiB `SendInput` 得到 503 `STORAGE_LOW_SPACE`，随后 `PauseRun`、`CancelRun` 各得到 202 且持久化 |
+| 满盘 | 第二个 | 32 KiB `SendInput` 得到 503 `STORAGE_LOW_SPACE`，原 host 仍健康 |
+| 删除两个填充文件后 | 第二个 | `SendInput`、`CancelRun` 各得到 202 |
+
+暂停和取消请求被接受后，host 还会自行推进 Run 的状态和修订号。每次向已有 Run 提交命令前先 `GET /v1/runs/{run_id}`，核对身份并用返回的修订号作 `expected_revision`。只对 409 `STALE_REVISION` 再读、再发，每次换命令标识和幂等键，最多重试三次。其他响应以及第四次请求的响应直接交给对应步骤判定。记录中 `starts` 保存创建响应，`reads` 保存各次读取的状态和修订号，`answers` 逐次保存命令、修订号及响应，包含所有冲突。
+
+轮转比较保留原有文件的相对路径和 SHA-256。新 Run 可新增文件，满盘时与停机后分别在 `added.full` 和 `added.stopped` 按 attempts、objects 列出相对路径。原文件丢失或摘要变化均失败。私有管理器使用空 HOME 和系统工具路径。host 停止后，`agent_activity` 记录只读核对结果，包括两个 Run 的标识、关联到进程或会话的尝试，以及启动前水位之后的 `attempt.tracking`、`adapter.agent_start`、`adapter.turn`、`adapter.turn_failed`、`session.native` 事件计数。缺少任一 Run 或出现上述尝试或事件均失败。
+
 轮次通过 `collect.bound_json` 写一次 `m4/enospc/record.json`，保留 host 启动与就绪、逐次响应、判定与资源读回。模式为 component，`gate=false`。阶段摘要 `m4/backfill/phase.json` 的 `enospc_round` 字段给出名称、状态、原因和记录摘要。记录写入失败时清理本线程的临时文件，在该字段保留已观察事实并记 `RECORD_WRITE`。告警写入再失败也记录原因。两者均不改变阶段状态、原因或退出码。
 
-判定函数先用同一个校验器核对事实：固定字段的键集合精确相等，先查缺键和多余键再读值，类型精确（整数不是布尔值，数值有限且非负），必需的集合非空；否则是 `OBSERVATION_INVALID` 并指出字段，不抛异常，也不会 PASS。日志轮转按 `crates/hoh-app/src/host/log.rs`：种下的五个文件摘要互异；之后恰有 `host.log` 与 `host.log.1` 到 `.4`；`host.log.1` 的开头是种下的 `host.log`、种下的当前段大于 0 且小于 8 MiB，轮转出的段恰为 8 MiB。`host.log` 是非空新文件，`.2` 到 `.4` 的大小与摘要分别等于上移前的种子。必须观察到满盘且 healthz 为 200。低空间、满盘和恢复请求出现迟到或错误时只记录原始事实，禁止按响应状态码判通过。低空间与满盘的 503 都必须是产品自己的 `STORAGE_LOW_SPACE`（`http.rs`，CR-028 §5）。host 被证明结束之后，helper 的只读 select 在 `commands`、`input_queue`、`events` 里查找被拒命令的 id，并确认 PauseRun 与 CancelRun 的命令行已持久；已登记对象逐个与 `artifacts` 行比对。没有走到的观察列在 `not_observed`：没有失败但清单非空时，轮次是 `INCOMPLETE` / `NOT_OBSERVED`，不是 PASS。命令的 `expected_revision` 写 0；若真实 Run 的修订不同，命令失败记入该记录，不记为接受。
+判定函数先用同一个校验器核对事实：固定字段的键集合精确相等，先查缺键和多余键再读值，类型精确（整数不是布尔值，数值有限且非负），必需的集合非空；否则是 `OBSERVATION_INVALID` 并指出字段，不抛异常，也不会 PASS。日志轮转按 `crates/hoh-app/src/host/log.rs`：种下的五个文件摘要互异；之后恰有 `host.log` 与 `host.log.1` 到 `.4`；`host.log.1` 的开头是种下的 `host.log`、种下的当前段大于 0 且小于 8 MiB，轮转出的段恰为 8 MiB。`host.log` 是非空新文件，`.2` 到 `.4` 的大小与摘要分别等于上移前的种子。必须观察到满盘且 healthz 为 200。低空间、满盘和恢复请求出现迟到或错误时只记录原始事实，禁止按响应状态码判通过。低空间与满盘的 503 都必须是产品自己的 `STORAGE_LOW_SPACE`（`http.rs`，CR-028 §5）。host 被证明结束之后，helper 的只读 select 在 `commands`、`input_queue`、`events` 里查找被拒命令的 id，并确认 PauseRun 与 CancelRun 的命令行已持久；已登记对象逐个与 `artifacts` 行比对。没有走到的观察列在 `not_observed`：没有失败但清单非空时，轮次是 `INCOMPLETE` / `NOT_OBSERVED`，不是 PASS。
 
 backfill 记录增加 `steps_s`，不改变各步在做什么。克隆记录的 `steps_s` 是同一串时间标记切出的连续、互不重叠的区间：`rebind`（不含其 integrity）、`integrity`（`project_row.integrity_s`）、`outbox`、`first_ready`、`index`（ready 之后；kill 克隆为 kill 之前与重启就绪之后两段之和）、`kill_restart`、`client`（索引完成之后对客户端的等待）、`probe_ready`、`stop`、`readback`，其余归 `other`；总和等于 `steps_wall_s`。没跑或没跑完的步为 null。与这些步并行的客户端结束时间另记在 `concurrent_s`。阶段记录列出 `install`（`private.Backfill.start`）、`integrity` 与 `readback`：后两项只对各步齐全的克隆求和，克隆名列在 `steps_clones`。没有 `copy` 键：复制属于 `fixture_verify`。`derive.REQUIRED`、判定阈值、`PHASES` 与阶段时限都不改。
 

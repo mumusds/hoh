@@ -9,6 +9,7 @@ import shutil
 import signal
 import threading
 from pathlib import Path
+from urllib.parse import quote
 
 import backfill
 import candidate_readback
@@ -78,8 +79,8 @@ class Round:
         self.project = held.path / 'project'
         self.service = self.handle = self.host = self.host_duty = self.client_duty = None
         self.identity = None     # (pid, start time, boot id) of the round's host
-        self.steps = (self.clean, held.create, self.copy, self.rebind, self.seed, self.start, self.low_space,
-                      self.full_disk, self.recover, self.stop, self.rows, self.readback)
+        self.steps = (self.clean, held.create, self.copy, self.rebind, self.seed, self.start, self.start_runs,
+                      self.low_space, self.full_disk, self.recover, self.stop, self.rows, self.readback)
 
     def _host_ended(self):
         """Fresh: the unit is inactive and the recorded process is gone. Not launched: only the client starts a host."""
@@ -124,6 +125,13 @@ class Round:
     def _trees(self):
         return {name: _tree_shas(self.project / '.hoh' / name) for name in ('attempts', 'objects')}
 
+    def _compare(self, step):
+        trees = self._trees()
+        self.rec.setdefault('added', {})[step] = {
+            name: sorted(trees[name].keys() - before.keys()) for name, before in self.trees.items()}
+        same = {name: before.items() <= trees[name].items() for name, before in self.trees.items()}
+        return trees, same
+
     def _select(self, sql):
         return candidate_readback.select(self.inputs['helper'], self.project / '.hoh/state.db', sql, '--readonly')
 
@@ -160,21 +168,58 @@ class Round:
         if bad:
             raise RuntimeError(f'the ready host is not its unit: {bad}')
 
-    def _send(self, kind, step):
-        """One command, its answer kept in the record before anything is judged."""
+    def _post(self, kind, step, run, revision, payload):
+        """Keep each attempt before judging it. Fixed-width ids also keep a refused id out of later ids in events."""
         import scale_probe
-        answers = self.rec['answers']
+        answers = self.rec['starts' if kind == 'StartRun' else 'answers']
+        command = f's2d-{self.inputs["exec_id"]}-{kind}-{len(answers):02d}'
+        request = {'schema_version': '1.0', 'command_id': command, 'idempotency_key': f'{command}-key', 'kind': kind,
+                   'run_id': run, 'expected_revision': revision}
+        got = scale_probe.exchange(self.host, 'POST', '/v1/commands', self.work.earliest(Deadline.after(REQUEST_S)),
+                                   {**request, 'payload': payload})
+        answer = {**request, 'step': step, 'status': got['status'], 'body': got['body'],
+                  'late': got.get('late'), 'error': got.get('error')}
+        answers.append(answer)
+        if not enospc.answered(answer):
+            raise enospc.FacilityError('HTTP_FAILED', command)
+        return answer
+
+    def start_runs(self):
+        """The fixture Run is for attach only. Cancel the first new Run under low space, the second after recovery."""
+        runs = []
+        for _ in range(2):
+            reply = self._post('StartRun', 'start_runs', None, 0,
+                               {'goal': 'ENOSPC round', 'mode': 'BUILD', 'interactive': True})
+            body = reply['body']
+            run = body.get('run_id') if isinstance(body, dict) else None
+            if (reply['status'] != 202 or not isinstance(run, str) or not run or run == self.inputs['run_id']
+                    or run in runs or body.get('command_id') != reply['command_id'] or body.get('status') != 'ACCEPTED'):
+                raise enospc.FacilityError('START_RUN', reply['command_id'])
+            runs.append(run)
+        self.control, self.survivor = runs
+
+    def _revision(self, run):
+        import scale_probe
+        got = scale_probe.exchange(self.host, 'GET', f'/v1/runs/{quote(run, safe="")}',
+                                   self.work.earliest(Deadline.after(REQUEST_S)))
+        body = got['body']
+        revision = scale_probe.dig(body, 'revision')
+        self.rec['reads'].append(scale_probe.answer('getRun', got, run_id=run, revision=revision,
+                                                   state=scale_probe.dig(body, 'state')))
+        if (not enospc.answered(got) or got['status'] != 200 or scale_probe.dig(body, 'run_id') != run
+                or type(revision) is not int or revision < 0):
+            raise enospc.FacilityError('GET_RUN', run)
+        return revision
+
+    def _send(self, kind, step, run):
+        import scale_probe
         payload = {'text': 'x' * (32 << 10), 'target_role': None, 'input_kind': 'REPLY'} if kind == 'SendInput' \
             else {'reason': kind}
-        command = f's2d-{self.inputs["exec_id"]}-{len(answers)}'
-        got = scale_probe.exchange(self.host, 'POST', '/v1/commands', self.work.earliest(Deadline.after(REQUEST_S)), {
-            'schema_version': '1.0', 'command_id': command, 'idempotency_key': f'{command}-key', 'kind': kind,
-            'run_id': self.inputs['run_id'], 'expected_revision': 0, 'payload': payload})
-        answers.append({'step': step, 'kind': kind, 'command_id': command, 'status': got['status'],
-                        'body': got['body'], 'late': got.get('late'), 'error': got.get('error')})
-        if not enospc.answered(answers[-1]):
-            raise enospc.FacilityError('HTTP_FAILED', command)
-        return answers[-1]
+        for _ in range(4):   # one request and at most three retries, even if the host keeps advancing
+            reply = self._post(kind, step, run, self._revision(run), payload)
+            if reply['status'] != 409 or scale_probe.dig(reply['body'], 'code') != 'STALE_REVISION':
+                break
+        return reply
 
     def _fill(self, name, leave=None):
         if 'fills' not in self.rec:
@@ -185,13 +230,13 @@ class Round:
 
     def low_space(self):
         self._fill('low', enospc.MIN_FREE - 1)
-        self.sent = {key: self._send(kind, 'low_space') for key, kind in
+        self.sent = {key: self._send(kind, 'low_space', self.control) for key, kind in
                      (('send', 'SendInput'), ('pause', 'PauseRun'), ('cancel', 'CancelRun'))}
 
     def full_disk(self):
         import private
         filled = self._fill('full')
-        self.sent['full'] = self._send('SendInput', 'full_disk')
+        self.sent['full'] = self._send('SendInput', 'full_disk', self.survivor)
         # The same host, not one its unit restarted.
         alive = private.alive_as(*self.identity[:2]) and \
             backfill.healthz(self.host['port'], self.work.earliest(Deadline.after(backfill.HEALTHZ_S)))
@@ -200,16 +245,16 @@ class Round:
         if 'host.log.1' in after:
             after['host.log.1']['head_sha256'] = enospc._sha256(self.project / '.hoh/host.log.1',
                                                                 self.seeded['host.log']['bytes'])
-        trees = self._trees()
+        _, same = self._compare('full')
         self._judge('rotation', enospc.judge_log_rotation, {
-            'seeded': self.seeded, 'after': after, 'attempts_same': trees['attempts'] == self.trees['attempts'],
-            'objects_same': trees['objects'] == self.trees['objects'],
+            'seeded': self.seeded, 'after': after, 'attempts_same': same['attempts'],
+            'objects_same': same['objects'],
             'disk_full': filled['errno'] == errno.ENOSPC, 'healthz': 200 if alive else 0})
 
     def recover(self):
         self._discard()
         for kind, code in (('SendInput', 'RECOVER_SEND'), ('CancelRun', 'RECOVER_CANCEL')):
-            status = self._send(kind, 'recover')['status']
+            status = self._send(kind, 'recover', self.survivor)['status']
             if status != 202:
                 _fail(self.rec, code, status)
 
@@ -239,12 +284,27 @@ class Round:
             'input_accepted': 'input.accepted' in kinds, 'public_message': 'public.message' in kinds,
             'controls_persisted': len(rows['controls']) == len(controls)})
 
+        # A missing Run is not proof of inactivity. Inspect the attempts of both Runs, and every new process/turn
+        # event on this clone (the fixture's old events precede the watermark).
+        ids = candidate_readback.sql_ids([self.control, self.survivor])
+        activity = self.rec['agent_activity'] = {
+            'runs': self._select(f'SELECT run_id FROM runs WHERE run_id IN ({ids}) ORDER BY run_id'),
+            'attempts': self._select('SELECT attempt_id, pid IS NOT NULL, process_start_id IS NOT NULL, '
+                                     f'session_id IS NOT NULL FROM attempts JOIN tasks USING(task_id) WHERE run_id IN ({ids}) '
+                                     'AND (pid IS NOT NULL OR process_start_id IS NOT NULL OR session_id IS NOT NULL)'),
+            'events': self._select(f'SELECT kind, count(*) FROM events WHERE seq > {self.watermark} AND kind IN '
+                                   "('attempt.tracking','adapter.agent_start','adapter.turn','adapter.turn_failed',"
+                                   "'session.native') GROUP BY kind")}
+        if (activity['runs'] != sorted([[self.control], [self.survivor]]) or activity['attempts'] or activity['events']):
+            _fail(self.rec, 'AGENT_ACTIVITY', activity)
+
     def readback(self):
         """The registered objects of before the round are still registered as they were, and every registered one, a new
         one of the recovered host too, has its file with its bytes."""
         before, after = self.registered, self._artifacts()
         rows = {**after, **before}
-        files = _tree_shas(self.project / '.hoh/objects')
+        trees, same = self._compare('stopped')
+        files = trees['objects']
         objects = [{'path': path, 'expected': sha, 'actual': files.get(path.removeprefix('.hoh/objects/'))}
                    for sha, path, _bytes, _mime in rows.values()]
         for item in objects:
@@ -253,6 +313,10 @@ class Round:
             'objects': objects, 'registered': [row[1] for row in after.values()],
             'digest_same': all(after.get(name) == row for name, row in before.items()),
             'deletions': len(before.keys() - after.keys()) + sum(item['missing'] for item in objects)})
+
+        for name, kept in same.items():
+            if not kept:
+                _fail(self.rec, f'{name.upper()}_CHANGED', 'stopped')
 
     def _judge(self, name, judge, facts):
         self.rec[name] = got = judge(facts)
@@ -278,7 +342,7 @@ def run(evidence, inputs, bound, field, say) -> None:
             signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS)
 
     rec = {'gate': False, 'mode': 'component', 'status': 'FAIL', 'reason': None, 'host_started': False,
-           'failures': [], 'steps': [], 'answers': [], 'ready': False}
+           'failures': [], 'steps': [], 'starts': [], 'reads': [], 'answers': [], 'ready': False}
     ledger, stack = Owned('enospc-round'), contextlib.ExitStack()
     work = Deadline(bound.end - CLEANUP_S)
     stopping = False
