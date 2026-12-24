@@ -414,6 +414,38 @@ class T10S2CEveryBytecode(unittest.TestCase):
         # By sys.settrace: all that Python 3.11 has.
         self.holds(True)
 
+    def test_s2c_a_part_that_did_not_run_whole_is_seen(self):
+        # S2C2-R-502: one cell of each share, a signal nobody heard, a share left out.
+        both = [True] * 50 + [False] * 10
+        whole = [dict(cells=10, whole=9 if share < 2 else 8) for share in range(SHARES)]
+        self.assertEqual(short(whole, 60, both), [])
+        for why, got in (('one cell each', [dict(cells=1, whole=1)] * SHARES), ('a share less', whole[1:]),
+                         ('one cell less', [dict(cells=9, whole=9), *whole[1:]]),
+                         ('a signal not heard', [dict(cells=10, whole=8), *whole[1:]])):
+            with self.subTest(why):
+                self.assertNotEqual(short(got, 60, both), [])
+
+    def test_s2c_an_end_with_another_name_or_out_of_order_is_seen(self):
+        # S2C2-R-503.
+        came = types.SimpleNamespace(sig=TERM, heard=True, guarded=True, ending=False, work=[], early=['t05'], records=[])
+        for why, started, steps, name, holds in (
+                ('interrupted', True, STEPS, 'INTERRUPTED', True), ('not started', False, None, 'NOT_REACHED', True),
+                ('started', True, STEPS, 'NOT_REACHED', False), ('never started', False, None, 'INTERRUPTED', False),
+                ('out of order', True, [STEPS[1], STEPS[0], *STEPS[2:]], 'INTERRUPTED', False)):
+            with self.subTest(why), mock.patch.object(signal, 'getsignal', lambda sig: before_alarm if sig == ALRM else before):
+                vars(world).update(ended=False, came=[came], code=128 + TERM, raised=[TERM], early=['t05'], work=[], forked=0,
+                                   handed=0, records=['private.json', 'units', 'tui-block'], failures=[name], timer=0,
+                                   rounds=[types.SimpleNamespace(started=started, seen=dict(end_steps=steps))])
+                self.assertEqual(judged((0, [])) == [], holds)
+
+    def test_s2c_the_shares_end_together(self):
+        # S2C2-R-552.
+        made, original = [], subprocess.Popen
+        with mock.patch.object(subprocess, 'Popen', lambda *a, **kw: made.append(original(*a, **kw)) or made[-1]):
+            with self.assertRaisesRegex(AssertionError, 'exit 3'):
+                at_once([[sys.executable, '-c', f'import time; time.sleep({long}); raise SystemExit(3)'] for long in (0, 600)])
+        self.assertEqual([child.returncode for child in made], [3, -signal.SIGKILL])
+
 
 if __name__ == '__main__':
     unittest.main()
