@@ -61,7 +61,6 @@ struct Outer {
     parser: vt100::Parser<Replies>,
     wire: Vec<u8>,
     error: Option<String>,
-    redrawn: u64,
 }
 
 impl Outer {
@@ -70,7 +69,6 @@ impl Outer {
             parser: terminal::parser()?,
             wire: Vec::new(),
             error: None,
-            redrawn: 0,
         })
     }
 
@@ -79,19 +77,19 @@ impl Outer {
         self.parser.process(bytes);
     }
 
-    /// The screen at `marker` and the bytes up to it, once the terminal has read it.
+    /// The screen at `marker`, as it was at that byte, and the bytes up to it, once the terminal has read it. What was read
+    /// behind it stays for the next marker, so nothing here depends on where a read ended.
     fn at(&mut self, marker: u16) -> Result<Option<(vt100::Screen, Vec<u8>)>> {
-        if marker == BARRIER {
-            if self.parser.callbacks().marker == self.redrawn {
-                return Ok(None);
-            }
-            self.redrawn = self.parser.callbacks().marker;
-            let wire = std::mem::take(&mut self.wire);
-            return Ok(Some((self.parser.screen().clone(), wire)));
-        }
-        let Some(screen) = self.parser.callbacks_mut().live.take() else {
+        let seen = &mut self.parser.callbacks_mut().seen;
+        if seen.is_empty() {
             return Ok(None);
-        };
+        }
+        let (read, screen) = seen.remove(0);
+        if read != marker {
+            return Err(
+                format!("the outer terminal read the marker {read} before {marker}").into(),
+            );
+        }
         let marker = format!("\x1b[{marker}n").into_bytes();
         let at = self
             .wire
