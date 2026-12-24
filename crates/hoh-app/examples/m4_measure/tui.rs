@@ -1793,12 +1793,30 @@ impl Program {
     }
 }
 
-/// Whether the first row names the Run `run`, whole: a blank after the id, or the end of the row (at 80 columns an id can
-/// end in the last one).
+/// The Run the first row names (its field after `│ run `), and whether the row's edge ends it there: the client clips the row
+/// without a mark, so such an id may be a part of a longer one.
+fn run_shown(frame: &Frame) -> Option<(&str, bool)> {
+    use unicode_width::UnicodeWidthStr;
+    let row = frame.rows[0].as_str();
+    let (_, field) = row.rsplit_once("│ run ")?;
+    match field.split_once(' ') {
+        Some((id, _)) => Some((id, false)),
+        None => Some((field, row.width() == usize::from(frame.size.cols))),
+    }
+}
+
+/// Whether the first row names the Run `run`, whole.
 fn names_run(frame: &Frame, run: &str) -> bool {
-    let label = format!("run {run}");
-    let mut after = frame.rows[0].split(label.as_str()).skip(1);
-    after.any(|rest| rest.is_empty() || rest.starts_with(' '))
+    run_shown(frame) == Some((run, false))
+}
+
+/// Whether the first row names the Run `run` as far as the row goes: 80 columns can end in the id. A wider size of the same
+/// session has to name it whole.
+fn may_name_run(frame: &Frame, run: &str) -> bool {
+    match run_shown(frame) {
+        Some((id, true)) => id.len() >= 16 && run.starts_with(id),
+        shown => shown == Some((run, false)),
+    }
 }
 
 #[cfg(test)]
@@ -2016,33 +2034,71 @@ mod tests {
         d.end_phase("end")
     }
 
-    /// The first row of the million-event round (2026-12-24, project `project`, mode AUTO): 80 columns end with the Run's id.
+    /// The first row at 80 columns with the round's project and a real Run id (2026-12-24): it ends with the id in the mode AUTO,
+    /// inside it in BUILD and while a mode waits. The rows are clipped as the client clips them.
     #[test]
-    fn t10s2c_the_attach_row_may_end_with_the_run_id() {
+    fn t10s2c_the_attach_row_may_end_in_the_run_id() {
+        use unicode_width::UnicodeWidthStr;
         let run = "2d83cf82-73e1-487d-87b6-4cc54da938d5";
-        let named = |row: String| {
+        let frame = |cols: u16, project: &str, mode: &str, id: &str| {
+            let row = format!(
+                "布局 单区 │ HoH │ {project} │ 模式 {mode} │ run {id} RUNNING │ baseline - │ host 已连接"
+            );
             let mut rows = vec![String::new(); 24];
-            rows[0] = row;
-            let frame = Frame {
+            for c in row.chars() {
+                if rows[0].width() + c.to_string().width() > usize::from(cols) {
+                    break;
+                }
+                rows[0].push(c);
+            }
+            rows[0] = rows[0].trim_end().to_owned();
+            Frame {
                 index: 1,
-                size: size("80x24"),
+                size: Size { cols, rows: 24 },
                 rows,
                 cursor: (22, 2),
                 clears: 0,
                 end: crate::screen::End::ShowCup,
-            };
-            names_run(&frame, run)
+            }
         };
-        let row = format!("布局 单区 │ HoH │ project │ 模式 AUTO │ run {run}");
-        assert_eq!(unicode_width::UnicodeWidthStr::width(row.as_str()), 80);
-        assert!(named(row.clone()));
-        assert!(named(format!(
-            "布局 单区 │ HoH │ p │ 模式 BUILD │ run {run} RUNN"
-        )));
-        assert!(!named(row[..row.len() - 1].to_owned()), "an id cut short");
-        assert!(!named(format!("{row}0")), "a longer id");
-        assert!(!named(row.replace("run ", "Run ")), "no label");
-        assert!(!named(String::new()));
+        let both = |f: &Frame| (may_name_run(f, run), names_run(f, run));
+        for mode in ["AUTO", "PLAN", "BUILD", "AUTO · 待 BUILD"] {
+            assert_eq!(
+                both(&frame(80, "project", mode, run)),
+                (true, false),
+                "{mode}"
+            );
+            assert_eq!(
+                both(&frame(180, "project", mode, run)),
+                (true, true),
+                "{mode}"
+            );
+        }
+        assert_eq!(both(&frame(80, "p", "BUILD", run)), (true, true));
+        // A longer id that begins with it: 80 columns cannot tell, a wider size does.
+        let longer = format!("{run}0");
+        assert_eq!(both(&frame(80, "project", "AUTO", &longer)), (true, false));
+        assert_eq!(
+            both(&frame(180, "project", "AUTO", &longer)),
+            (false, false)
+        );
+        let other = "2d83cf82-73e1-487d-87b6-4cc54da938d6";
+        for f in [
+            frame(80, "project", "AUTO", other),
+            frame(180, "project", "AUTO", other),
+            frame(180, &format!("a │ run {run} b"), "AUTO", other),
+            frame(80, "a project of an even longer name", "AUTO", run), // too little of the id is left
+            frame(80, "project", "AUTO", ""),
+        ] {
+            assert_eq!(both(&f), (false, false), "{}", f.rows[0]);
+        }
+        let mut cut = frame(80, "p", "BUILD", run);
+        cut.rows[0] = format!("布局 单区 │ HoH │ p │ 模式 BUILD │ run {}", &run[..30]);
+        assert_eq!(
+            both(&cut),
+            (false, false),
+            "an id cut short before the edge"
+        );
     }
 
     /// The driver's log as the tests read it (DC-T10S2B-OBS r4: the log holds observations only; these views are the

@@ -985,6 +985,9 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
             s.section.screen.resize(size)?;
             Ok(())
         })?;
+        if !names_run(self.frame()?, &plan.run_id) {
+            return Err(Stop::Invalid("T10 Run identity at the wide size".into()).into());
+        }
         Ok(())
     }
 }
@@ -1001,7 +1004,7 @@ impl Plan {
             loaded: false,
         };
         script.check()?;
-        if !names_run(script.frame()?, &self.run_id) {
+        if !super::may_name_run(script.frame()?, &self.run_id) {
             return Err(Stop::Invalid("T10 attach identity".into()).into());
         }
         // The scope's marker shows once the focus has moved: from here on every screen names its scope.
@@ -1169,6 +1172,8 @@ mod tests {
         short: i64,
         /// From the `n`th key after the load began on, this part of the screen says nothing.
         mute: Option<(u64, Mute)>,
+        /// The first row at 80 columns and at the wide size.
+        top: Option<[&'static str; 2]>,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1457,7 +1462,12 @@ mod tests {
         }
 
         fn screen(&self) -> Vec<String> {
-            let mut out = vec!["布局 单区 │ HoH │ p │ 模式 BUILD │ run r1 RUNNING".to_owned()];
+            let first = "布局 单区 │ HoH │ p │ 模式 BUILD │ run r1 RUNNING";
+            let first = self
+                .way
+                .top
+                .map_or(first, |t| t[usize::from(self.size.cols > 80)]);
+            let mut out = vec![first.to_owned()];
             let mark = |on: bool| if on { "> " } else { "  " };
             if let Some(at) = self.palette {
                 out.push("┌ 命令面板 ┐".to_owned());
@@ -1839,6 +1849,26 @@ mod tests {
         assert_eq!(seen.keys.load(Ordering::SeqCst), 41, "one key an input");
         assert!(late[12].0 > 400 * MS, "{late:?}");
         assert!(late[39].0 < late[12].0 / 2, "{late:?}");
+    }
+
+    /// At 80 columns the first row can end in the Run's id; the wide size names the Run whole, or the session stops there.
+    #[test]
+    fn t10s2c_the_wide_size_names_the_run_whole() {
+        let narrow = "布局 单区 │ HoH │ p │ 模式 BUILD │ run r1 RUNNING";
+        for (wide, right) in [
+            ("布局 单区 │ HoH │ p │ 模式 BUILD │ run r1 RUNNING", true),
+            ("布局 单区 │ HoH │ p │ 模式 BUILD │ run r10 RUNNING", false),
+        ] {
+            let way = Way {
+                top: Some([narrow, wide]),
+                ..Way::default()
+            };
+            let (result, _, _) = played(way, 5_000, |script| script.resize(SIZES[1]));
+            let error = result.err().map(|e| e.to_string());
+            let stop = "T10 Run identity at the wide size";
+            assert_eq!(error.is_none(), right, "{error:?}");
+            assert!(error.is_none_or(|e| e.contains(stop)));
+        }
     }
 
     /// The whole session over the fake: every sight is in the journal, and the replay writes the same lines from the
