@@ -1097,14 +1097,10 @@ pub(crate) fn test_016_01_keyboard_traversal_blocks_no_colour_sgr_and_mouse_off(
         "connection.reconnect",
         Via::Palette,
         "connection up, a block selected with a search",
-        "the block anchor (a renewed connection starts the block state again)",
-        &|client| {
-            Ok(debug_record(client)?["block"]
-                .as_str()
-                .unwrap_or("")
-                .to_owned())
-        },
-        &str::is_empty,
+        "the block action layers (a renewed connection starts the block state again; its search is gone for good, while \
+         the anchor is empty only until the new window brings the block back: FLAKE-115)",
+        &|client| Ok(debug_record(client)?["block_layers"].to_string()),
+        &|value| !value.contains("search"),
         &[],
     )?;
     walk.finish(Part::Blocks)
