@@ -411,8 +411,8 @@ except (OSError, ValueError, RuntimeError) as error:
 '''
 
 
-# The width parts the matrix gate asks of the platform manifest (last column: 2b-1).
-WIDTH_PARTS = ('last_column',)
+# The width parts the matrix gate asks of the platform manifest (last column: 2b-1; corpus: 2b-2 S2).
+WIDTH_PARTS = ('last_column', 'corpus')
 BUILD = ['-p', 'hoh-terminal-width', '--locked', '--release', '--example', 'terminal-width',
          '--message-format=json-render-diagnostics']
 
@@ -508,7 +508,7 @@ class CheckPhase(unittest.TestCase):
                 self.assertEqual(binary.read_text(encoding='utf-8'), 'fresh')
                 rows = (self.evidence / 'test-results.jsonl').read_text(encoding='utf-8').splitlines()
                 results = [json.loads(row)['test_id'] for row in rows]
-                self.assertEqual(results, ['TEST-001-01', 'TEST-002-01', *['TEST-015-01'] * 4, *['TEST-015-02'] * 4])
+                self.assertEqual(results, ['TEST-001-01', 'TEST-002-01', *['TEST-015-01'] * 8, *['TEST-015-02'] * 4])
                 self.assertTrue((self.evidence / 'tui-matrix-variants.jsonl').is_file())
                 self.assertTrue((self.evidence / 'terminal-width' / 'measured').is_file())
 
@@ -672,7 +672,7 @@ if 'ui_glyph_inventory' in args:
     raise SystemExit(0)
 if 'tui_matrix' in args:
     note('cargo test matrix')
-    report([f'test_015_0{part}_{name}' for part in ('1', '2') for name in ('direct', 'ssh', 'tmux', 'ssh_tmux')])
+    report([f'test_015_0{part}_{name}' for part in ('1_corpus', '1', '2') for name in ('direct', 'ssh', 'tmux', 'ssh_tmux')])
     paths = json.loads(next(Path('tests/fixtures/tui-matrix').glob('*.json')).read_text())['paths']
     kb = ['multiline', 'shift-enter', 'escape-timing', 'layers', 'history', 'noops', 'rearm', 'palette-cancel',
           'detach-cancel', 'ctrl-c', 'armed-list', 'rejected-paste', 'rejected-history', 'bounded-paste']
@@ -687,6 +687,8 @@ if 'tui_matrix' in args:
             for columns in entry['last_column']['columns']:
                 record.write(json.dumps({'path': path, 'width_columns': columns,
                                          'cases': entry['last_column']['cases']}) + '\n')
+            whole = dict.fromkeys(('items', 'drawn', 'judged', 'unique'), entry['corpus']['items'])
+            record.write(json.dumps({'path': path, 'corpus': {**whole, 'findings': 0, 'seconds': 30.0}}) + '\n')
     raise SystemExit(plan.get('matrix_exit', 0))
 note('cargo test')
 time.sleep(plan.get('tests_hold', 0))
