@@ -739,7 +739,7 @@ const COMPUTED_CHARS: &[(&str, &str, &str)] = &[
     (
         "hoh-client",
         "tui::corpus::slot::{closure#0}",
-        "debug builds only (corpus.rs slot): the code points of a corpus item in a test's file; every one is drawn from the \
+        "debug builds only (`NOT_IN_RELEASE`; corpus.rs slot): the code points of a corpus item in a test's file; every one is drawn from the \
          measured table and judged by that test",
     ),
     (
@@ -9006,18 +9006,18 @@ const OUTSIDE_CANVAS: &[Listed] = &[
             "ratatui::backend::CrosstermBackend::new",
         ],
         bodies: &["tui::corpus::draw"],
-        why: "debug builds only (`DEBUG_ONLY`): the acceptance surface of AC-015-01 draws listed slots with the product's own terminal and \
+        why: "debug builds only (`NOT_IN_RELEASE`): the acceptance surface of AC-015-01 draws listed slots with the product's own terminal and \
               backend, through the canvas, and keeps the bytes to ask for the cursor between them",
     },
     Listed {
         items: &["ratatui::layout::Rect {}"],
         bodies: &["tui::corpus::slot"],
-        why: "debug builds only (`DEBUG_ONLY`): a slot a test listed; the canvas cuts it to the frame's",
+        why: "debug builds only (`NOT_IN_RELEASE`): a slot a test listed; the canvas cuts it to the frame's",
     },
     Listed {
         items: &["ratatui::buffer::Buffer"],
         bodies: &["tui::corpus::draw", "tui::corpus::claimed"],
-        why: "debug builds only (`DEBUG_ONLY`): the frame ratatui has drawn, behind a shared reference; what writes a cell of it is an item \
+        why: "debug builds only (`NOT_IN_RELEASE`): the frame ratatui has drawn, behind a shared reference; what writes a cell of it is an item \
               of its own and not listed here",
     },
     Listed {
@@ -9028,7 +9028,7 @@ const OUTSIDE_CANVAS: &[Listed] = &[
             "ratatui::buffer::CellDiffOption",
         ],
         bodies: &["tui::corpus::claimed"],
-        why: "debug builds only (`DEBUG_ONLY`): reads the text and the columns the canvas claimed from that frame's cells",
+        why: "debug builds only (`NOT_IN_RELEASE`): reads the text and the columns the canvas claimed from that frame's cells",
     },
     Listed {
         items: &["ratatui::crossterm::Command"],
@@ -9253,13 +9253,13 @@ fn listing(list: &'static [Listed], body: &str, item: &str) -> Option<&'static L
     })
 }
 
-/// Bodies that do nothing in a release build, or are not in it: their rows' reason is that they serve tests. All one may
-/// name there is a rectangle it is given.
-const DEBUG_ONLY: &[&str] = &[
-    "tui::write_debug_frame",
-    "tui::canvas::buffer_rows",
-    "tui::corpus",
-];
+/// Bodies that do nothing in a release build: their rows' reason is that they serve tests. All one may name there is a
+/// rectangle it is given.
+const DEBUG_ONLY: &[&str] = &["tui::write_debug_frame", "tui::canvas::buffer_rows"];
+
+/// A module that a release build does not have: no body of it may be there, whatever it does. The reason of its rows in the
+/// draw lists and in COMPUTED_CHARS.
+const NOT_IN_RELEASE: &[&str] = &["tui::corpus"];
 
 /// Every item a production body reaches that its list does not hold. Only hoh-client draws: another member's list is
 /// empty.
@@ -9273,6 +9273,13 @@ fn draw_hits(scan: &Scan) -> Vec<String> {
                 "hoh-client" => OUTSIDE_CANVAS,
                 _ => &[],
             };
+            if profile == "release" && among(NOT_IN_RELEASE, &name) {
+                hits.insert(format!(
+                    "rule=DRAW profile={profile} crate={} body={name} debug builds only",
+                    body.package
+                ));
+                continue;
+            }
             for item in &body.draws {
                 let idle = profile == "release" && among(DEBUG_ONLY, &name);
                 if (idle && item != "ratatui::layout::Rect") || listing(list, &name, item).is_none()
@@ -9937,9 +9944,6 @@ fn t07s4b2b_a_debug_only_body_in_release_is_refused() {
     for (body, item) in [
         ("tui::write_debug_frame", "ratatui::backend::TestBackend"),
         ("tui::canvas::buffer_rows", "ratatui::buffer::Cell::symbol"),
-        ("tui::corpus::draw", "ratatui::Terminal::draw"),
-        ("tui::corpus::slot", "ratatui::layout::Rect {}"),
-        ("tui::corpus::claimed", "ratatui::buffer::Cell::symbol"),
     ] {
         let mut scan = Scan::default();
         for profile in DRAW_PROFILES {

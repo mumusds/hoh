@@ -252,7 +252,7 @@ class CorpusGateTests(unittest.TestCase):
             self.assertIn("1 ignored", said.getvalue())
 
     def test_t07s2_r151_a_test_that_was_not_run_or_did_not_pass_is_refused(self) -> None:
-        # T07S2-R-151: 36 of the matrix's tests have no line of their own in the gate; the summary counts them all.
+        # T07S2-R-151: most of the matrix's tests have no line of their own in the gate; the summary counts them all.
         whole = log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS)
         good = "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
         self.assertIn(good, whole)
