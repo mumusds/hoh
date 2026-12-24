@@ -1,9 +1,9 @@
 # After m4measure_bound::BOUND. The loaded perturbation A/B (B7; plan section 6; tui_perturb.loaded_facts): argv after the
-# repository: root hoh exe pairs inputs. Each arm has a private manager, a small prepared project and a host of its own and
-# two runs of the driver on them: the scenario t10-block, then the default plan's inputs inside one event burst a size (the
-# scenario finds its block among the newest entries, so no other load may come before it). The arms are alike but for the
-# driver's --no-capture. One JSON line: the arms' facts, what is wrong with them, the verdict.
+# repository: root hoh exe pairs inputs design. Each arm has a private manager, a small prepared project and its own host.
+# Run t10-block first (it finds its block among the newest entries), then repeat the default inputs with a fresh attach
+# and a burst per size. The arms differ only by --no-capture. A numeric design collects facts only, "judge" requires B5.
 import shutil
+import time
 import uuid
 
 import judge
@@ -66,12 +66,12 @@ def unpaced(chain, d, plan, first):
     return todo
 
 
-def arm(root, hoh, exe, capture, inputs):
-    """One arm: (its two run directories, the watch of each)."""
+def arm(root, hoh, exe, capture, inputs, repeats):
+    """One arm: (its run directories, the watch of each)."""
     root.mkdir()
     extra = ('--no-capture',) if capture == 'off' else ()
     p = private.Private(root, uuid.uuid4().hex[:16], register=[].append)
-    dirs, watches = {}, {}
+    dirs, watches, seconds = {}, {}, {}
     try:
         p.start()
         p.start_slice()
@@ -93,8 +93,10 @@ def arm(root, hoh, exe, capture, inputs):
                 chain.prepare()
                 chain.produce()
                 block = chain.build()
-                chain.end_load = lambda: dict(state=None)       # the second run's load is still to come
-                for n, name in enumerate(('session', 'unpaced'), 1):
+                chain.end_load = lambda: dict(state=None)       # keep the appender for all unpaced groups
+                for n in range(1, repeats + 2):
+                    name = 'session' if n == 1 else f'unpaced-{n - 1}'
+                    started = time.monotonic()
                     seen = {}
                     if name == 'session':
                         plan = tui_path.block_expectations(
@@ -107,11 +109,12 @@ def arm(root, hoh, exe, capture, inputs):
                         d = chain.base / name
                         d.mkdir()
                         (d / 'plan.json').write_text(json.dumps(plan))
-                        tui_round.attach(chain, d, unpaced(chain, d, plan, first=3), n=n,
+                        tui_round.attach(chain, d, unpaced(chain, d, plan, first=2 * n - 1), n=n,
                                          extra=('--plan', d / 'plan.json', *extra), **watched(name))
                     setup.check(name, seen['driver_exit'] == 0, (seen['driver_exit'], (
                         dirs[name] / 'driver.stderr').read_text(errors='replace')[-1500:]))
                     watches[name] = watches[name].result()
+                    seconds[name] = time.monotonic() - started
                     # The manager's end takes its directory: the run's files are read from a copy.
                     dirs[name] = shutil.copytree(dirs[name], root / name, ignore=lambda at, names: [
                         n for n in names if not ((Path(at) / n).is_file() or (Path(at) / n).is_dir())])
@@ -121,7 +124,7 @@ def arm(root, hoh, exe, capture, inputs):
     finally:
         problems = p.close()['problems']
     setup.check('close', not problems, problems)
-    return dirs, watches
+    return dirs, watches, seconds
 
 
 def refused(k, name, d, exe, capture, facts):
@@ -135,24 +138,28 @@ def refused(k, name, d, exe, capture, facts):
         mine = tui_judge.paced_figures(model.paced)
         return [] if mine == facts['paced'] else [f'arm {k}: {name}: the converter gives {mine}']
     samples = tui_path.input_samples(model)['samples']
-    p95 = {size: judge.p95([s['latency_ns'] for s in samples if s['size'] == size] or [0]) for size in facts['unpaced']}
-    return [] if p95 == {size: f['p95_ns'] for size, f in facts['unpaced'].items()} else [f'arm {k}: {name}: {p95}']
+    sizes = facts['unpaced'][int(name.removeprefix('unpaced-')) - 1]['sizes']
+    p95 = {size: judge.p95([s['latency_ns'] for s in samples if s['size'] == size] or [0]) for size in sizes}
+    return [] if p95 == {size: f['p95_ns'] for size, f in sizes.items()} else [f'arm {k}: {name}: {p95}']
 
 
-def loaded(root, hoh, exe, pairs, inputs):
+def loaded(root, hoh, exe, pairs, inputs, design):
     arms, wrong = [], []
-    for k in range(2 * pairs):
-        capture = tui_perturb.ARMS[k % 2]
+    repeats = tui_perturb.loaded_repeats() if design == 'judge' else int(design)
+    for k, capture in enumerate(tui_perturb.order(pairs)):
         at = root / f'arm{k}'
-        dirs, watches = arm(at, hoh, exe, capture, inputs)
-        arms.append(tui_perturb.loaded_facts(dirs['unpaced'], dirs['session'], capture, watches, inputs))
+        dirs, watches, seconds = arm(at, hoh, exe, capture, inputs, repeats)
+        groups = [dirs[f'unpaced-{i}'] for i in range(1, repeats + 1)]
+        facts = tui_perturb.loaded_facts(groups, dirs['session'], capture, watches, inputs)
+        arms.append(dict(facts, seconds=seconds))
         for name, d in dirs.items():
-            wrong += refused(k, name, d, exe, capture, arms[-1])
+            wrong += refused(k, name, d, exe, capture, facts)
         shutil.rmtree(at)                        # the arm's own directory, made above
-    print(json.dumps(dict(pairs=pairs, inputs=inputs, arms=arms, wrong=wrong, verdict=tui_perturb.loaded_verdict(arms, pairs))))
+    verdict = tui_perturb.loaded_verdict(arms, pairs) if design == 'judge' and not wrong else None
+    print(json.dumps(dict(pairs=pairs, inputs=inputs, repeats=repeats, arms=arms, wrong=wrong, verdict=verdict)))
 
 
 try:
-    loaded(*map(Path, sys.argv[2:5]), *map(int, sys.argv[5:7]))
+    loaded(*map(Path, sys.argv[2:5]), *map(int, sys.argv[5:7]), sys.argv[7])
 except (setup.StepFailed, private.SetupError) as error:
     raise AssertionError(f'{getattr(error, "step", "")}: {error}'[:2000]) from None
