@@ -252,16 +252,17 @@ fn t07s4_a_run_that_ends_with_another_size_fails() -> R {
     Ok(())
 }
 
-/// T07S4-R-102: a directory of the same name that was there before belongs to somebody else and stays.
+/// T07S4-R-102: a directory of the same name that was there before belongs to somebody else and stays. Theirs is made in a
+/// directory of this test's own.
 #[test]
 fn t07s4_a_directory_this_test_did_not_make_is_not_removed() -> R {
-    let theirs = directory("taken");
-    std::fs::create_dir_all(&theirs)?;
+    let own = Out::new("taken")?;
+    let theirs = own.0.join("theirs");
+    std::fs::create_dir(&theirs)?;
     let kept = theirs.join("kept");
     std::fs::write(&kept, b"theirs")?;
-    let refused = measured("taken", "tmux", "4E00");
+    let refused = measured("taken/theirs", "tmux", "4E00");
     let still = std::fs::read(&kept);
-    let _ = std::fs::remove_dir_all(&theirs);
     let error = refused.err().ok_or("measured into it")?.to_string();
     assert!(error.contains("File exists"), "{error}");
     assert_eq!(still?, b"theirs");
