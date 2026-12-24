@@ -18,9 +18,13 @@
 //!   the target crate whose `.rlib`/binary is never read (byte-for-byte identical MIR across all 6 workspace targets in
 //!   both dev and release on rustc 1.99.1).
 //!   cargo leaves a fresh unit alone, so every scan writes to paths of its own (beside the target directory), which
-//!   makes cargo run rustc again. cargo hashes a path package by its path relative to the workspace root, so the
-//!   synthetic workspaces of the tests, sharing one target directory, run one at a time and `cargo clean -p` their
-//!   path packages first.
+//!   makes cargo ask for rustc again. cargo builds what the target needs and says how it would run rustc for the target
+//!   itself (`ASK`, its wrapper for the workspace's crates); the scan runs that command, with its own arguments where
+//!   cargo put its mark, twice at once: for the MIR and for the HIR tree. Run by cargo, one HIR tree after the other
+//!   passed through it under its lock (hoh-core's, 1.7 GB: 57 s, 31 s without cargo). Nothing is kept from one scan for
+//!   the next: every scan has rustc read the sources again. cargo hashes a path package by its path relative to the
+//!   workspace root, so the synthetic workspaces of the tests, sharing one target directory, run one at a time and
+//!   `cargo clean -p` their path packages first.
 //! - `--profile check` gives no MIR: `cargo rustc --offline --locked -p hoh-core --lib --profile check -- --emit=mir=F`
 //!   exits 101 with "missing optimized MIR for `serde_json::from_str::<'_, serde_json::Value>` in the crate
 //!   `serde_json` (was the crate `serde_json` compiled with `--emit=metadata`?)". Both profiles are full builds.
@@ -65,7 +69,8 @@
 //!   Those are the callee crates' code, read by the table (ratatui) or holding no UI text (std): with
 //!   `-Zinline-mir=no` each body is the one its own crate was compiled from, and each crate's constants are in its own
 //!   MIR.
-//! - Wall time: the dev/release product builds dominate this test. The inventory test prints per-profile and total
+//! - Wall time: rustc's printing of the HIR trees dominates this test. The profiles run beside each other, and so do the
+//!   targets of one, as many as there are processors (`place`). The inventory test prints per-profile and total
 //!   product-scan times; libtest reports the whole file's wall time. Synthetic workspaces share their own target
 //!   directory and run serially under SCRATCH, beside the product scan. The file also runs in `cargo test --workspace`
 //!   (`scripts/check.sh --product` and scripts/dev/pre-pr.sh); reported self-test timings distinguish test execution
@@ -174,7 +179,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader};
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -1197,17 +1204,63 @@ struct Options {
     clean: bool,
 }
 
-/// `cargo rustc` of one target in one profile, with the given rustc arguments; the lints are capped (they decide
-/// nothing about the code) and no wrapper stands between cargo and the pinned rustc.
-fn cargo_rustc(
+/// What stands between cargo and the pinned rustc for the workspace's own crates: the rustc command that has the mark
+/// `HOH_SCAN_MARK` in it is written down (arguments, environment, directory) and not run; every other one runs unchanged.
+const ASK: &str = r#"#!/bin/sh
+for arg in "$@"; do
+    if [ "$arg" = "$HOH_SCAN_MARK" ]; then
+        umask 077
+        env -0 > "$HOH_SCAN_ASKED.env" && printf '%s\0' "$@" > "$HOH_SCAN_ASKED.args" && pwd > "$HOH_SCAN_ASKED.dir"
+        exit
+    fi
+done
+exec "$@"
+"#;
+
+/// Writes [`ASK`] beside the target directory: cargo counts the path into what it builds of the workspace's crates, so
+/// it is the same for every scan. Written in `dir`, the caller's own, and moved there whole.
+fn write_ask(opts: &Options, dir: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let ask = PathBuf::from(format!("{}-ask", opts.target_dir.display()));
+    if std::fs::read(&ask).is_ok_and(|there| there == ASK.as_bytes()) {
+        return Ok(ask);
+    }
+    let fresh = dir.join("ask");
+    std::fs::write(&fresh, ASK)
+        .and_then(|()| {
+            std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::rename(&fresh, &ask)
+        })
+        .map_err(|e| format!("{}: {e}", ask.display()))?;
+    Ok(ask)
+}
+
+/// The rustc command cargo has for one target in one profile, its dependencies built.
+struct Asked {
+    args: Vec<OsString>,
+    /// Where cargo put the scan's own argument, the mark.
+    mark: usize,
+    env: Vec<(OsString, OsString)>,
+    dir: PathBuf,
+}
+
+/// Has cargo build what a target needs and say how it would run rustc for the target itself (`cargo rustc`). It holds its
+/// lock on the profile's directory only that long, and does not pass on the gigabytes of a HIR tree; the scan runs the
+/// command (`Asked::rustc`). The lints are capped there: they decide nothing about the code.
+fn ask(
     ws: &Workspace,
     tc: &Toolchain,
     opts: &Options,
     bootstrap: &str,
     t: &Target,
     profile: &str,
-    rustc_args: &[String],
-) -> Command {
+    dir: &Path,
+) -> Result<Asked, String> {
+    let to = dir.join(format!("{}-{}", t.package, t.select.join("-")));
+    let of = |suffix: &str| PathBuf::from(format!("{}.{suffix}", to.display()));
+    // This scan's own (see `scan`), so cargo never takes the target for fresh.
+    let mark = format!("--cfg=hoh_scan=\"{}\"", to.display());
+    let wrapper = json(&write_ask(opts, dir)?.display().to_string());
     let mut c = Command::new(&tc.cargo);
     c.current_dir(&ws.root)
         .args(["rustc", "--quiet", "--offline", "--manifest-path"])
@@ -1217,18 +1270,111 @@ fn cargo_rustc(
         .args(["--profile", profile, "--target-dir"])
         .arg(&opts.target_dir)
         .args(["--config", "build.rustc-wrapper=\"\""])
-        .args(["--config", "build.rustc-workspace-wrapper=\"\""]);
+        .arg("--config")
+        .arg(format!("build.rustc-workspace-wrapper={wrapper}"));
     if opts.locked {
         c.arg("--locked");
     }
-    c.arg("--")
-        .arg("--cap-lints=allow")
-        .args(rustc_args)
+    c.args(["--", &mark])
+        .env("HOH_SCAN_MARK", &mark)
+        .env("HOH_SCAN_ASKED", &to)
         .env("RUSTC", &tc.rustc)
         .env("RUSTC_BOOTSTRAP", bootstrap)
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER");
-    c
+    let what = format!(
+        "cargo rustc -p {} {} ({profile})",
+        t.package,
+        t.select.join(" ")
+    );
+    run(c, &what)?;
+    // The environment's values are this user's alone, and no longer on the disk than it takes to read them.
+    let read = |suffix: &str| {
+        let there = std::fs::read(of(suffix));
+        let _ = std::fs::remove_file(of(suffix));
+        there.map_err(|e| format!("{what}: cargo asked for no rustc: {e}"))
+    };
+    let list = |bytes: Vec<u8>| -> Vec<Vec<u8>> {
+        let whole = bytes.strip_suffix(b"\0").unwrap_or(&bytes);
+        whole.split(|b| *b == 0).map(<[u8]>::to_vec).collect()
+    };
+    // cargo reads rustc's messages as JSON; a refusal of the scan holds them as rustc writes them for people.
+    let args: Vec<OsString> = list(read("args")?)
+        .into_iter()
+        .filter(|a| !a.starts_with(b"--error-format=") && !a.starts_with(b"--json="))
+        .map(OsString::from_vec)
+        .collect();
+    if args.first() != Some(&tc.rustc.clone().into_os_string()) {
+        return Err(format!("{what}: not the pinned rustc: {:?}", args.first()));
+    }
+    let at = args
+        .iter()
+        .position(|a| *a == *mark)
+        .ok_or_else(|| format!("{what}: a rustc command without the scan's mark"))?;
+    let mut env = Vec::new();
+    for entry in list(read("env")?) {
+        let eq = entry
+            .iter()
+            .position(|b| *b == b'=')
+            .ok_or_else(|| format!("{what}: an environment entry without a value"))?;
+        let value = OsString::from_vec(entry[eq + 1..].to_vec());
+        env.push((OsString::from_vec(entry[..eq].to_vec()), value));
+    }
+    // The pipes of cargo's job server ended with it.
+    env.retain(|(name, _)| {
+        ["HOH_SCAN_MARK", "HOH_SCAN_ASKED", "CARGO_MAKEFLAGS"]
+            .iter()
+            .all(|own| name != own)
+    });
+    let cwd = read("dir")?;
+    Ok(Asked {
+        args,
+        mark: at,
+        env,
+        dir: PathBuf::from(OsStr::from_bytes(cwd.strip_suffix(b"\n").unwrap_or(&cwd))),
+    })
+}
+
+impl Asked {
+    /// The command with the scan's arguments where cargo put the mark.
+    fn rustc(&self, scan_args: &[String]) -> Command {
+        let mut c = Command::new(&self.args[0]);
+        c.args(&self.args[1..self.mark])
+            .arg("--cap-lints=allow")
+            .args(scan_args)
+            .args(&self.args[self.mark + 1..])
+            .env_clear()
+            .envs(self.env.iter().map(|(name, value)| (name, value)))
+            .current_dir(&self.dir);
+        c
+    }
+}
+
+/// One of as many places as there are processors: what a scan runs of rustc, with the reading of what it prints, takes one,
+/// so scans beside each other do not start all of it at once.
+struct Place;
+
+static TAKEN: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+fn place() -> Place {
+    let places = std::thread::available_parallelism().map_or(1, usize::from);
+    let poisoned = std::sync::PoisonError::into_inner;
+    let mut taken = TAKEN.lock().unwrap_or_else(poisoned);
+    while *taken >= places {
+        taken = FREED.wait(taken).unwrap_or_else(poisoned);
+    }
+    *taken += 1;
+    Place
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        *TAKEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
+        FREED.notify_one();
+    }
 }
 
 fn run(mut c: Command, what: &str) -> Result<(), String> {
@@ -1425,6 +1571,12 @@ fn ident(t: Option<&Tok>) -> Option<&str> {
         Some(Tok::Ident(s)) => Some(s),
         _ => None,
     }
+}
+
+/// Whether `t` has an identifier that `is` holds of. The readers below ask this first: a line without the words they look
+/// for has nothing for them, and most lines are such.
+fn names_any(t: &[Tok], is: impl Fn(&str) -> bool) -> bool {
+    t.iter().any(|tok| ident(Some(tok)).is_some_and(&is))
 }
 
 fn runs(t: &[Tok]) -> Vec<Run> {
@@ -1684,6 +1836,72 @@ struct Scan {
     times: Vec<(&'static str, std::time::Duration)>,
 }
 
+impl Scan {
+    /// Adds what another scan found, as if it had been read after this one: the place a glyph or a refusal was first
+    /// named at stays. Taken apart by field, so a new field does not compile until it is added here.
+    fn absorb(&mut self, other: Self) {
+        let Self {
+            inv,
+            selected,
+            computed,
+            external_consts,
+            guard,
+            refused,
+            width_bodies,
+            width_dep_profiles,
+            width_adopts_values,
+            mir_bodies,
+            width_env_hits,
+            direct_literal_hits,
+            call_graph_profiles,
+            closure_child_edges,
+            local_method_edges,
+            width_build_bools,
+            production_edges,
+            times,
+        } = other;
+        for (mine, theirs) in [
+            (&mut self.inv.glyphs, inv.glyphs),
+            (&mut self.inv.not_glyphs, inv.not_glyphs),
+        ] {
+            for (glyph, sources) in theirs {
+                mine.entry(glyph).or_default().extend(sources);
+            }
+        }
+        for (glyph, place) in inv.places {
+            self.inv.places.entry(glyph).or_insert(place);
+        }
+        self.selected.extend(selected);
+        self.computed.extend(computed);
+        self.external_consts.extend(external_consts);
+        for (form, n) in guard {
+            *self.guard.entry(form).or_default() += n;
+        }
+        for (why, place) in refused {
+            self.refused.entry(why).or_insert(place);
+        }
+        self.width_bodies.extend(width_bodies);
+        self.width_dep_profiles.extend(width_dep_profiles);
+        self.width_adopts_values.extend(width_adopts_values);
+        for (profile, bodies) in mir_bodies {
+            self.mir_bodies.entry(profile).or_default().extend(bodies);
+        }
+        self.width_env_hits.extend(width_env_hits);
+        self.direct_literal_hits.extend(direct_literal_hits);
+        self.call_graph_profiles.extend(call_graph_profiles);
+        self.closure_child_edges += closure_child_edges;
+        self.local_method_edges += local_method_edges;
+        for (profile, values) in width_build_bools {
+            self.width_build_bools
+                .entry(profile)
+                .or_default()
+                .extend(values);
+        }
+        self.production_edges.extend(production_edges);
+        self.times.extend(times);
+    }
+}
+
 /// Summary of one MIR body used to build the workspace call graph for the width guard.
 #[derive(Debug, Clone)]
 struct MirBody {
@@ -1748,6 +1966,9 @@ fn forbidden_width_hint_str(s: &str) -> bool {
 
 fn extract_trait_calls(t: &[Tok]) -> Vec<(Vec<String>, String)> {
     let mut out = Vec::new();
+    if !names_any(t, |w| w == "as") {
+        return out;
+    }
     for k in 0..t.len() {
         let Some(end) = angle_end(t, k) else {
             continue;
@@ -2125,7 +2346,8 @@ fn split_impl_body(name: &str) -> Option<(&str, &str)> {
 fn analyze_width_call_graph(profile: &str, ws: &Workspace, scan: &mut Scan) {
     // Before any early return, so a mutant that skips release still drops "release" (G5).
     scan.call_graph_profiles.insert(profile.to_owned());
-    let Some(bodies) = scan.mir_bodies.get(profile).cloned() else {
+    // Taken out for the time of the walk, which writes to `scan`, and put back below.
+    let Some((profile_key, bodies)) = scan.mir_bodies.remove_entry(profile) else {
         return;
     };
     let member_krates: BTreeSet<String> = ws.targets.iter().map(|t| t.krate.clone()).collect();
@@ -2291,6 +2513,7 @@ fn analyze_width_call_graph(profile: &str, ws: &Workspace, scan: &mut Scan) {
             }
         }
     }
+    scan.mir_bodies.insert(profile_key, bodies);
 }
 
 /// The first token of a body line rustc prints, other than an assignment to a place.
@@ -2397,15 +2620,21 @@ impl Reader<'_> {
     /// Collects the text of a line's tokens and classifies each `const` in it.
     fn tokens(&mut self, t: &[Tok], body: &str, header: bool) -> Result<(), String> {
         body.clone_into(&mut self.last_body);
-        let (source, place) = (self.source(), self.place(body));
         for (k, tok) in t.iter().enumerate() {
             match tok {
                 Tok::Ident(a) if alloc_id(a) => {
                     self.referred.insert(a.clone());
                 }
-                Tok::Text(s) => self.scan.inv.add(s, &source, &place),
-                Tok::Bytes(b) => self.scan.inv.add_bytes(b, &source, &place),
+                Tok::Text(s) => {
+                    let (source, place) = (self.source(), self.place(body));
+                    self.scan.inv.add(s, &source, &place);
+                }
+                Tok::Bytes(b) => {
+                    let (source, place) = (self.source(), self.place(body));
+                    self.scan.inv.add_bytes(b, &source, &place);
+                }
                 Tok::Ident(w) if w == "const" => {
+                    let place = self.place(body);
                     let form = const_form(t, k, header).map_err(|why| {
                         format!("{place}: {why}: the completeness guard refuses the scan")
                     })?;
@@ -2438,10 +2667,7 @@ impl Reader<'_> {
                                 && let Some(owner) = runs(&inner[..at]).first()
                                 && (owner.segs.first().is_some_and(|h| {
                                     self.members.contains(h) || self.local_heads.contains(h)
-                                }) || self
-                                    .local_items
-                                    .iter()
-                                    .any(|item| owner.segs.starts_with(item)))
+                                }) || self.in_local_item(&owner.segs))
                             {
                                 continue;
                             }
@@ -2472,6 +2698,12 @@ impl Reader<'_> {
         Ok(())
     }
 
+    /// Whether a local item is `path` or a leading part of it: one lookup per length of `path`, for a file has thousands
+    /// of items (an item has at least one segment).
+    fn in_local_item(&self, path: &[String]) -> bool {
+        (1..=path.len()).any(|n| self.local_items.contains(&path[..n]))
+    }
+
     /// Member-local paths are unqualified in MIR. The prepass records definitions and local type/module heads;
     /// metadata tells those apart from dependency crate names. Every other qualified constant needs a prefix.
     fn external_path(&mut self, path: &[String], place: &str) {
@@ -2483,7 +2715,7 @@ impl Reader<'_> {
             || self.family.contains(head)
             || self.members.contains(head)
             || self.local_heads.contains(head)
-            || self.local_items.iter().any(|item| path.starts_with(item))
+            || self.in_local_item(path)
         {
             return;
         }
@@ -2830,6 +3062,10 @@ fn angle_end(t: &[Tok], open: usize) -> Option<usize> {
 
 /// What a line can make a char from, including a conversion taken as a function pointer.
 fn computed_char(t: &[Tok]) -> Option<&'static str> {
+    // Every form below has one of these words in it.
+    if !names_any(t, |w| ["char", "str", "From", "TryFrom"].contains(&w)) {
+        return None;
+    }
     for k in 0..t.len() {
         if ident(t.get(k)) == Some("as")
             && ident(t.get(k + 1)) == Some("char")
@@ -3156,7 +3392,8 @@ fn read_mir(path: &Path, r: &mut Reader<'_>) -> Result<(), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     enum State {
         Top,
-        Body(String, Vec<Vec<Tok>>),
+        /// The header, the name in it and the lines.
+        Body(String, String, Vec<Vec<Tok>>),
         Alloc(String, bool, Vec<Option<u8>>),
     }
     let mut state = State::Top;
@@ -3195,9 +3432,10 @@ fn read_mir(path: &Path, r: &mut Reader<'_>) -> Result<(), String> {
                     || (line.contains(": ") && (line.ends_with(" = {") || line.contains(" = const ")))
                 {
                     let t = lex(&line).map_err(at)?;
-                    r.tokens(&t, &body_name(&line), true)?;
+                    let name = body_name(&line);
+                    r.tokens(&t, &name, true)?;
                     if line.ends_with('{') {
-                        State::Body(line, vec![t])
+                        State::Body(line, name, vec![t])
                     } else if line.ends_with(';') {
                         r.body(&line, &[t])?;
                         State::Top
@@ -3212,18 +3450,18 @@ fn read_mir(path: &Path, r: &mut Reader<'_>) -> Result<(), String> {
                     )));
                 }
             }
-            State::Body(header, mut lines) => {
+            State::Body(header, name, mut lines) => {
                 if line == "}" {
                     if !r.by_body && computed_text_const(&header, &lines, &statics) {
                         return Err(at(format!(
                             "{}: computed text constant: MIR contains its computation, not the evaluated text; make it a static or a literal",
-                            r.place(&body_name(&header))
+                            r.place(&name)
                         )));
                     }
                     r.body(&header, &lines)?;
                     State::Top
                 } else if line.is_empty() {
-                    State::Body(header, lines)
+                    State::Body(header, name, lines)
                 } else {
                     // Optimized MIR keeps a debuginfo statement of a removed one as `// DBG: <statement>`.
                     let statement = match line.trim_start().strip_prefix("// DBG: ") {
@@ -3252,9 +3490,9 @@ fn read_mir(path: &Path, r: &mut Reader<'_>) -> Result<(), String> {
                         )));
                     }
                     r.count("body line");
-                    r.tokens(&t, &body_name(&header), false)?;
+                    r.tokens(&t, &name, false)?;
                     lines.push(t);
-                    State::Body(header, lines)
+                    State::Body(header, name, lines)
                 }
             }
             State::Alloc(name, text, mut bytes) => {
@@ -3326,10 +3564,22 @@ fn read_hir(
     // `width_module` reads `width_env_hits`.
     let mut hir_bool = HirBoolScan::default();
     let track_hir_bool = package == "hoh-width";
-    for line in out.lines() {
-        let line = line.map_err(|e| format!("{place}: hir-tree: {e}"))?;
+    let (mut out, mut whole) = (out, String::new());
+    loop {
+        // One buffer for the tens of millions of lines a tree has.
+        whole.clear();
+        let read = out.read_line(&mut whole);
+        if read.map_err(|e| format!("{place}: hir-tree: {e}"))? == 0 {
+            break;
+        }
+        let line = whole.strip_suffix('\n').unwrap_or(&whole);
         if track_hir_bool {
-            hir_bool.push(&line);
+            hir_bool.push(line);
+        }
+        // Outside an item only the first line of one matters.
+        if open.is_none() && !(line.ends_with("kind: Use(") || line.ends_with("kind: ExternCrate("))
+        {
+            continue;
         }
         let t = line.trim_start();
         let indent = line.len() - t.len();
@@ -3619,19 +3869,19 @@ fn scan(root: &Path, opts: &Options) -> Result<(Workspace, Scan), String> {
     let ws = workspace(root, &tc, opts.locked)?;
     if opts.clean {
         // `cargo clean -p` cleans one profile, dev unless told: another plant's member stayed in release.
-        for (p, profile) in ws
-            .path_packages
-            .iter()
-            .flat_map(|p| opts.profiles.iter().map(move |profile| (p, *profile)))
-        {
+        for profile in opts.profiles {
             let mut c = Command::new(&tc.cargo);
             c.current_dir(&ws.root)
                 .args(["clean", "--offline", "--manifest-path"])
                 .arg(ws.root.join("Cargo.toml"))
-                .args(["-p", p, "--profile", profile, "--target-dir"])
+                .args(ws.path_packages.iter().flat_map(|p| ["-p", p]))
+                .args(["--profile", profile, "--target-dir"])
                 .arg(&opts.target_dir)
                 .env("RUSTC", &tc.rustc);
-            run(c, &format!("cargo clean -p {p} ({profile})"))?;
+            run(
+                c,
+                &format!("cargo clean of {:?} ({profile})", ws.path_packages),
+            )?;
         }
     }
     let krates: BTreeSet<&str> = ws.targets.iter().map(|t| t.krate.as_str()).collect();
@@ -3645,8 +3895,8 @@ fn scan(root: &Path, opts: &Options) -> Result<(Workspace, Scan), String> {
             "{k}: not among the crates RUSTC_BOOTSTRAP names ({bootstrap})"
         ));
     }
-    // A directory of this scan's own: the output paths are rustc arguments, so a fresh one makes cargo run rustc
-    // again even when nothing changed since the last scan (cargo leaves a fresh unit alone, and its MIR file is no
+    // A directory of this scan's own: the output paths are rustc arguments, so a fresh one makes cargo ask for
+    // rustc again even when nothing changed since the last scan (cargo leaves a fresh unit alone, and its MIR file is no
     // output cargo knows of).
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3752,14 +4002,157 @@ fn w12_std_hits(scan: &Scan) -> Vec<String> {
     hits.into_iter().collect()
 }
 
-fn scan_into(
+/// What a thread returned; its panic goes on in this one.
+fn finished<T>(thread: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    thread
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// One profile of a scan. cargo is asked for one target after the other (it locks the directory); rustc then writes the MIR
+/// and the HIR tree of each on threads of their own, and each is read there, into a `Scan` of its own. Those are put
+/// together in the order of the targets, so neither what is found nor the place it is first named at depends on which
+/// thread was faster.
+fn scan_profile(
     ws: &Workspace,
     tc: &Toolchain,
     opts: &Options,
     bootstrap: &str,
     out: &Path,
+    profile: &'static str,
 ) -> Result<Scan, String> {
+    let start = std::time::Instant::now();
+    let dir = &out.join(profile);
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let (read, hir) = std::thread::scope(|on| {
+        // The last target first: cargo then builds the crates under it in one go, beside each other. Asked from the
+        // front, it builds one of them at a time.
+        let mut running: Vec<_> = ws
+            .targets
+            .iter()
+            .rev()
+            .map(|t| {
+                let asked = ask(ws, tc, opts, bootstrap, t, profile, dir).map(std::sync::Arc::new);
+                let same = asked.clone();
+                let read = on.spawn(move || {
+                    let (asked, _place) = (asked?, place());
+                    build_mir(&asked, t, profile, dir)?;
+                    read_target(ws, t, profile, dir)
+                });
+                let hir = on.spawn(move || {
+                    let (asked, _place) = (same?, place());
+                    scan_hir(ws, &asked, t, profile, dir)
+                });
+                (read, hir)
+            })
+            .collect();
+        running.reverse();
+        let (read, hir): (Vec<_>, Vec<_>) = running.into_iter().unzip();
+        let read: Vec<Result<Scan, String>> = read.into_iter().map(finished).collect();
+        let hir: Vec<_> = hir.into_iter().map(finished).collect();
+        (read, hir)
+    });
+    // Of several refusals the first is the scan's: the MIR of the targets in their order, then their HIR trees.
     let mut s = Scan::default();
+    for part in read {
+        s.absorb(part?);
+    }
+    analyze_width_call_graph(profile, ws, &mut s);
+    if let Some(bools) = s.width_build_bools.get(profile).cloned() {
+        let adopts = s.width_adopts_values.get(profile).copied();
+        let place = format!("hoh-client ({profile}) build_intersection");
+        if bools.len() > 1 {
+            s.width_env_hits
+                .insert((place, "rule=G4 runtime-choice".to_owned()));
+        } else if let (Some(value), Some(expected)) = (bools.iter().next(), adopts)
+            && *value != expected
+        {
+            s.width_env_hits
+                .insert((place, format!("rule=G4 instantiation {value}")));
+        }
+    }
+    for found in hir {
+        let (place, items, hits) = found?;
+        for hit in hits {
+            s.width_env_hits.insert((place.clone(), hit));
+        }
+        *s.guard.entry("hir use or extern crate item").or_default() += items;
+    }
+    s.times.push((profile, start.elapsed()));
+    Ok(s)
+}
+
+/// Where the MIR and the dep-info of a target are written.
+fn mir_files(t: &Target, dir: &Path) -> (PathBuf, PathBuf) {
+    let name = format!("{}-{}", t.package, t.select.join("-"));
+    (
+        dir.join(format!("{name}.mir")),
+        dir.join(format!("{name}.d")),
+    )
+}
+
+/// Has rustc write the MIR and the dep-info of one target in one profile.
+fn build_mir(asked: &Asked, t: &Target, profile: &str, dir: &Path) -> Result<(), String> {
+    let (file, dep_file) = mir_files(t, dir);
+    let args = [
+        format!(
+            "--emit=mir={},dep-info={}",
+            file.display(),
+            dep_file.display()
+        ),
+        "-Ztrim-diagnostic-paths=false".to_owned(),
+        "-Zinline-mir=no".to_owned(),
+        "-Zno-codegen".to_owned(),
+    ];
+    let what = format!(
+        "rustc of {} {} ({profile}) for MIR",
+        t.package,
+        t.select.join(" ")
+    );
+    run(asked.rustc(&args), &what)
+}
+
+/// What the MIR and the dep-info of one target in one profile hold.
+fn read_target(
+    ws: &Workspace,
+    t: &Target,
+    profile: &'static str,
+    dir: &Path,
+) -> Result<Scan, String> {
+    let (file, dep_file) = mir_files(t, dir);
+    let mut s = Scan::default();
+    if t.package == "hoh-client" {
+        check_hoh_client_dep_info(&dep_file, &ws.root, profile, &mut s)?;
+    }
+    // Include potential extern spellings defensively, even though Cargo renames are refused before building.
+    let prefixes = ws.family.union(&ws.externs).cloned().collect();
+    let members = ws.targets.iter().map(|t| t.krate.clone()).collect();
+    let mut r = Reader {
+        package: &t.package,
+        family: &prefixes,
+        members: &members,
+        crates: &ws.crates,
+        local_heads: BTreeSet::new(),
+        local_items: BTreeSet::new(),
+        profile,
+        scan: &mut s,
+        by_body: false,
+        last_body: String::new(),
+        referred: BTreeSet::new(),
+        dumped: BTreeSet::new(),
+    };
+    read_mir(&file, &mut r)?;
+    Ok(s)
+}
+
+/// The HIR tree of one target in one profile: its place, how many `use` and `extern crate` items it has, and the hits.
+fn scan_hir(
+    ws: &Workspace,
+    asked: &Asked,
+    t: &Target,
+    profile: &str,
+    dir: &Path,
+) -> Result<(String, usize, Vec<String>), String> {
     // The draw-path guard reads these by name too, so their names are kept as ratatui's are.
     let named = |of: &BTreeSet<String>| -> BTreeSet<String> {
         of.iter()
@@ -3767,119 +4160,59 @@ fn scan_into(
             .chain(DRAW_PACKAGES.iter().map(|p| p.replace('-', "_")))
             .collect()
     };
-    let (hir_family, hir_externs) = (named(&ws.family), named(&ws.externs));
-    // Include potential extern spellings defensively, even though Cargo renames are refused before building.
-    let prefixes = ws.family.union(&ws.externs).cloned().collect();
-    let members = ws.targets.iter().map(|t| t.krate.clone()).collect();
-    for profile in opts.profiles {
-        let start = std::time::Instant::now();
-        let dir = out.join(profile);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        for t in &ws.targets {
-            let file = dir.join(format!("{}-{}.mir", t.package, t.select.join("-")));
-            let dep_file = dir.join(format!("{}-{}.d", t.package, t.select.join("-")));
-            let args = [
-                format!(
-                    "--emit=mir={},dep-info={}",
-                    file.display(),
-                    dep_file.display()
-                ),
-                "-Ztrim-diagnostic-paths=false".to_owned(),
-                "-Zinline-mir=no".to_owned(),
-                "-Zno-codegen".to_owned(),
-            ];
-            let what = format!(
-                "cargo rustc -p {} {} ({profile}) for MIR",
-                t.package,
-                t.select.join(" ")
-            );
-            run(
-                cargo_rustc(ws, tc, opts, bootstrap, t, profile, &args),
-                &what,
-            )?;
-            if t.package == "hoh-client" {
-                check_hoh_client_dep_info(&dep_file, &ws.root, profile, &mut s)?;
-            }
-            let mut r = Reader {
-                package: &t.package,
-                family: &prefixes,
-                members: &members,
-                crates: &ws.crates,
-                local_heads: BTreeSet::new(),
-                local_items: BTreeSet::new(),
-                profile,
-                scan: &mut s,
-                by_body: false,
-                last_body: String::new(),
-                referred: BTreeSet::new(),
-                dumped: BTreeSet::new(),
-            };
-            read_mir(&file, &mut r)?;
-        }
-        analyze_width_call_graph(profile, ws, &mut s);
-        if let Some(bools) = s.width_build_bools.get(*profile).cloned() {
-            let adopts = s.width_adopts_values.get(*profile).copied();
-            let place = format!("hoh-client ({profile}) build_intersection");
-            if bools.len() > 1 {
-                s.width_env_hits
-                    .insert((place, "rule=G4 runtime-choice".to_owned()));
-            } else if let (Some(value), Some(expected)) = (bools.iter().next(), adopts)
-                && *value != expected
-            {
-                s.width_env_hits
-                    .insert((place, format!("rule=G4 instantiation {value}")));
-            }
-        }
-        for t in &ws.targets {
-            let place = format!("{} {} ({profile})", t.package, t.select.join(" "));
-            let stderr = dir.join(format!("{}-{}.hir-stderr", t.package, t.select.join("-")));
-            // rustc stops after printing the tree; the path it is given for MIR it never writes is only there to make
-            // the arguments this scan's own (see `scan`).
-            let unused = dir.join(format!("{}-{}.hir.mir", t.package, t.select.join("-")));
-            let mut c = cargo_rustc(
-                ws,
-                tc,
-                opts,
-                bootstrap,
-                t,
-                profile,
-                &[
-                    "-Zunpretty=hir-tree".to_owned(),
-                    format!("--emit=mir={}", unused.display()),
-                ],
-            );
-            let err = std::fs::File::create(&stderr).map_err(|e| e.to_string())?;
-            let mut child = c
-                .stdout(Stdio::piped())
-                .stderr(err)
-                .spawn()
-                .map_err(|e| format!("{place}: hir-tree: {e}"))?;
-            let read = read_hir(
-                BufReader::new(child.stdout.take().ok_or("hir-tree: no stdout")?),
-                &hir_family,
-                &hir_externs,
-                &place,
-                &ws.root,
-                &t.package,
-            );
-            if read.is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            let (items, hir_hits) = read?;
-            for hit in hir_hits {
-                s.width_env_hits.insert((place.clone(), hit));
-            }
-            let status = child.wait().map_err(|e| e.to_string())?;
-            if !status.success() {
-                return Err(format!(
-                    "{place}: cargo rustc -Zunpretty=hir-tree failed ({status}): {}",
-                    std::fs::read_to_string(&stderr).unwrap_or_default()
-                ));
-            }
-            *s.guard.entry("hir use or extern crate item").or_default() += items;
-        }
-        s.times.push((profile, start.elapsed()));
+    let place = format!("{} {} ({profile})", t.package, t.select.join(" "));
+    let stderr = dir.join(format!("{}-{}.hir-stderr", t.package, t.select.join("-")));
+    // rustc stops after printing the tree.
+    let mut c = asked.rustc(&["-Zunpretty=hir-tree".to_owned()]);
+    let err = std::fs::File::create(&stderr).map_err(|e| e.to_string())?;
+    let mut child = c
+        .stdout(Stdio::piped())
+        .stderr(err)
+        .spawn()
+        .map_err(|e| format!("{place}: hir-tree: {e}"))?;
+    let read = read_hir(
+        BufReader::new(child.stdout.take().ok_or("hir-tree: no stdout")?),
+        &named(&ws.family),
+        &named(&ws.externs),
+        &place,
+        &ws.root,
+        &t.package,
+    );
+    if read.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let (items, hits) = read?;
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!(
+            "{place}: rustc -Zunpretty=hir-tree failed ({status}): {}",
+            std::fs::read_to_string(&stderr).unwrap_or_default()
+        ));
+    }
+    Ok((place, items, hits))
+}
+
+fn scan_into(
+    ws: &Workspace,
+    tc: &Toolchain,
+    opts: &Options,
+    bootstrap: &str,
+    out: &Path,
+) -> Result<Scan, String> {
+    // The profiles beside each other: cargo locks a target directory per profile. What they found is put together in the
+    // order of `opts.profiles`, and of two refusals the first in that order is the scan's.
+    let parts: Vec<Result<Scan, String>> = std::thread::scope(|on| {
+        let running: Vec<_> = opts
+            .profiles
+            .iter()
+            .map(|profile| on.spawn(|| scan_profile(ws, tc, opts, bootstrap, out, profile)))
+            .collect();
+        running.into_iter().map(finished).collect()
+    });
+    let mut s = Scan::default();
+    for part in parts {
+        s.absorb(part?);
     }
     s.production_edges = production_edges_of(&s);
     // W12(a) is judged on the repository scan in `product`. A synthetic
@@ -8425,9 +8758,9 @@ fn d1_scan(deps: &str, src: &str) -> Result<Scan, String> {
         computed: &[],
         clean: true,
     };
-    let _one = SCRATCH
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Its target directory is not the other plants', so it waits for its own kind only.
+    static D1: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = D1.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     scan(dir.path(), &opts).map(|(_, scan)| scan)
 }
 
@@ -8608,7 +8941,9 @@ const MEASURING_DEPENDENCIES: &[(&str, &str)] = &[(
 
 /// Whether a path that starts with `head` is an item of a crate that draws or measures.
 fn draws_or_measures(head: &str) -> bool {
-    head.starts_with("ratatui") || DRAW_PACKAGES.iter().any(|p| p.replace('-', "_") == head)
+    // Asked of every identifier: the lengths first, and no copy of a package's name with its `-` made `_`.
+    let named = |p: &&str| p.len() == head.len() && p.replace('-', "_") == head;
+    head.starts_with("ratatui") || DRAW_PACKAGES.iter().any(named)
 }
 
 /// libc's `wc*` functions, and `wcwidth` and `wcswidth` wherever they are declared.
@@ -8678,6 +9013,12 @@ fn top_level(t: &[Tok], word: &str) -> Option<usize> {
 fn draw_items(t: &[Tok]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let watched = |segs: &[String]| draws_or_measures(&segs[0]) || wide_char_call(segs);
+    // A path is watched for its first segment or for a wide character function's name in it.
+    if !names_any(t, |w| {
+        draws_or_measures(w) || ["wcwidth", "wcswidth", "libc"].contains(&w)
+    }) {
+        return out;
+    }
     for r in runs(t) {
         let mut found = false;
         if r.imp
