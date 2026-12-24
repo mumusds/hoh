@@ -703,63 +703,6 @@ ENDS = {                                       # how the session can end: the fa
     'SIGTERM in a handover': ['INTERRUPTED'], 'its bound in a handover': ['ROUND_LATE'],
     'SIGTERM in a handover, its bound before it is raised': ['INTERRUPTED']}
 WRITES = ('private', 'units')                  # what measure.run writes between the round's end and the release
-OWNED = (*SIGNALS.values(), signal.SIGALRM)    # the handlers that are put back
-
-
-def restores():
-    """The body of a child of the test of the restoring: a signal the child sends itself right after each single call that puts
-    a handler back or stops the timer, for `Signals.release` with and without a first signal, and for a block of `ends` in the
-    session that comes to its end or raises. One line of JSON a cell."""
-    import deadline
-    given, call, arm = [], signal.signal, signal.setitimer
-
-    def old(sig, _frame):
-        given.append(signal.Signals(sig).name)
-        raise InterruptedError(signal.Signals(sig).name)
-
-    def cell(what, act, at):
-        given.clear()
-        calls, on, raised = [], [False], None
-        for sig in OWNED:
-            call(sig, old)
-
-        def after(original):
-            def wrapped(*args):
-                got = original(*args)
-                if on[0]:
-                    calls.append(args[0])
-                    if len(calls) == at + 1:
-                        os.kill(os.getpid(), getattr(signal, act))
-                return got
-            return wrapped
-        held = deadline.Signals()
-        with mock.patch.object(signal, 'signal', after(call)), mock.patch.object(signal, 'setitimer', after(arm)):
-            try:
-                held.own()
-                if what.startswith('release'):
-                    held.holding = True
-                    if what == 'release after SIGINT':
-                        os.kill(os.getpid(), signal.SIGINT)
-                    on[0] = True
-                    held.release()
-                else:
-                    held.session = True
-                    with deadline.ends(deadline.Deadline.after(60)):
-                        on[0] = True
-                        if what == 'a block that raises':
-                            raise RuntimeError('x')
-            except Exception as exc:  # noqa: BLE001 -- the cell's answer
-                raised = str(exc)
-        if not calls[at:]:
-            return False
-        print(json.dumps(dict(what=what, act=act, at=at, raised=raised, given=list(given), struck=held.struck, timer=signal.getitimer(
-            signal.ITIMER_REAL)[0], old=[s.name for s in OWNED if signal.getsignal(s) is old])), flush=True)
-        return True
-    for what in ('release', 'release after SIGINT', 'a block', 'a block that raises'):
-        for act in ('SIGTERM', 'SIGHUP'):
-            at = 0
-            while cell(what, act, at):
-                at += 1
 
 
 def edges(_table):
@@ -882,18 +825,15 @@ def life(table):
         if how == 'a setup error':
             raise private.SetupError('CLIENT_STOP', {})
         if how == 'its bound in a handover':
-            with deadline.held():
-                time.sleep(0.5)
-                done.append('handed over')
-            time.sleep(5)
+            deadline.held(lambda: (time.sleep(0.5), done.append('handed over')))
+            test.chain.look()
         first, _, then = how.partition(', ')
         first, _, where = first.partition(' ')
         if first in SIGNALS:
             try:
                 if where == 'in a handover':
-                    with deadline.held():
-                        send(first)
-                        done.append('handed over')
+                    deadline.held(lambda: (send(first), done.append('handed over')))
+                    test.chain.look()
                 else:
                     send(first)
                 done.append('went on')
@@ -962,12 +902,20 @@ def life(table):
                       proofs=(Kept, 'prove'), publish=(tui_judge, 'record_problems'), units=(test.measure, 'units_record'),
                       private=(collect, 'bound_json', lambda _ev, path, _data: path.name == 'private.json'))
         ev, raised, code = test.evidence(), None, None
-        original, take = collect.subrecord, deadline.Signals._take
+        original, look = collect.subrecord, deadline.Guard.look
 
-        def alarmed(self, sig, frame=None):     # what a handover noted, about to be raised: the bound ends first
-            if frame is None:
+        def alarmed(self):                      # what a handover noted, about to be raised: the bound ends first
+            if done[-1:] == ['handed over']:
+                done.append('the bound')
                 os.kill(os.getpid(), signal.SIGALRM)
-            take(self, sig, frame)
+            look(self)
+
+        def passed_on(sig):                     # after a signal the guard keeps the handlers: each later one is the phase's
+            try:
+                signal.getsignal(sig)(sig, sys._getframe())
+            except release.Interrupted as exc:
+                return signal.Signals(exc.sig).name == raised
+            return False
 
         def subrecord(evidence, name, *args):
             got = original(evidence, name, *args)
@@ -980,7 +928,7 @@ def life(table):
                 owner, name, *more = points[at]
                 stack.enter_context(mock.patch.object(owner, name, acting(getattr(owner, name, None), *more), create=True))
             if end.endswith('before it is raised'):
-                stack.enter_context(mock.patch.object(deadline.Signals, '_take', alarmed))
+                stack.enter_context(mock.patch.object(deadline.Guard, 'look', alarmed))
             if 'its bound in a' in end:
                 stack.enter_context(test.budget(0.3, 5))
             try:
@@ -990,18 +938,21 @@ def life(table):
         files = sorted(p.name for p in (ev / 'm4/tui-block').iterdir()) if (ev / 'm4/tui-block').exists() else []
         record = json.loads((ev / 'm4/tui-block/record.json').read_text())['record'] if 'record.json' in files else {}
         said = json.loads((ev / 'm4/tui-block/session.json').read_text()) if 'session.json' in files else {}
+        gave = list(given)
+        restored = all(signal.getsignal(s) is interrupted for s in SIGNALS.values()) and signal.getsignal(
+            signal.SIGALRM) == signal.SIG_DFL if raised not in SIGNALS else all(map(passed_on, SIGNALS.values()))
         print(json.dumps(dict(
             at=at, act=act, end=end, acted=acted, stops=stops, records=len(records), failures=record.get('failures'),
             clauses={c: [v['status'], v.get('reason')] for c, v in record.get('clauses', {}).items() if c in JUDGED},
             ran=[s for s, sign in dict(slice=(said.get('slice') or {}).get('after') == 'empty', diagnostics='socket_left' in said,
                                        proofs='resources' in said).items() if sign],
             steps=said.get('end_steps'), ticks=(ev / 'm4/tui-block/rss-ticks.jsonl').read_text() if 'rss-ticks.jsonl' in files
-            else None, raised=raised, code=code, given=list(given), done=done, log=said.get('log'), files=files,
+            else None, raised=raised, code=code, given=gave, done=done, log=said.get('log'), files=files,
             private=(ev / 'm4/private.json').exists() and (ev / 'm4/units/record.json').exists(),
-            restored=all(signal.getsignal(s) is interrupted for s in SIGNALS.values()) and signal.getsignal(
-                signal.SIGALRM) == signal.SIG_DFL and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0))), flush=True)
+            restored=restored and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0))), flush=True)
         for sig in SIGNALS.values():
             signal.signal(sig, interrupted)
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
     if table == 'steps':
         for step in STEPS:
             for act in ('an exception', 'Late', *SIGNALS, 'log'):
@@ -1506,32 +1457,36 @@ class T10S2CRound(unittest.TestCase):
 
     def test_s2c_a_step_that_swallows_its_end_is_ended_again(self):
         import deadline
-        with self.assertRaises(deadline.Late):
-            with deadline.ends(deadline.Deadline.after(0.1)):
-                try:
-                    time.sleep(8)
-                except deadline.Late:
-                    pass
+        guard, turns = deadline.Guard(), []
+        guard.own()
+        self.addCleanup(guard.release)
+
+        def step():
+            try:
                 time.sleep(8)
-                self.fail('the second step had no end')
+            except deadline.Late:
+                turns.append(1)
+            time.sleep(8)
+            turns.append(2)
+        _, raised = guard.attempt(step, Deadline.after(0.1))
+        self.assertIsInstance(raised, deadline.Late)
+        self.assertEqual(turns, [1], 'the second wait had no end')
 
     def test_s2c_the_old_alarm_is_back_after_a_block_and_after_a_late_one(self):
-        # S2C2-R-210, M3.
+        # S2C2-R-210, M3: the timer is disarmed after each attempt, the handler goes back with the others.
         import deadline
-        before = signal.signal(signal.SIGALRM, lambda *_a: None)
-        self.addCleanup(signal.signal, signal.SIGALRM, before)
-        mine = signal.getsignal(signal.SIGALRM)
+        mine = lambda *_a: None  # noqa: E731
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, mine))
         for left, late in ((60, False), (0.05, True)):
             with self.subTest(late=late):
-                try:
-                    with deadline.ends(deadline.Deadline.after(left)):
-                        self.assertIsNot(signal.getsignal(signal.SIGALRM), mine)
-                        time.sleep(1 if late else 0)
-                    self.assertFalse(late)
-                except deadline.Late:
-                    self.assertTrue(late)
-                self.assertIs(signal.getsignal(signal.SIGALRM), mine)
+                guard = deadline.Guard()
+                guard.own()
+                _, raised = guard.attempt(lambda: (self.assertIsNot(signal.getsignal(signal.SIGALRM), mine), self.assertGreater(
+                    signal.getitimer(signal.ITIMER_REAL)[0], 0), time.sleep(1 if late else 0)), Deadline.after(left))
+                self.assertEqual(type(raised), deadline.Late if late else type(None))
                 self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+                guard.release()
+                self.assertIs(signal.getsignal(signal.SIGALRM), mine)
 
     def test_s2c_nothing_starts_once_the_works_bound_is_over(self):
         # The last look at the slice took what was left (S2C2-R-209).
@@ -1559,7 +1514,7 @@ class T10S2CRound(unittest.TestCase):
             slow = late.pop('diagnostics', 0)
             with self.subTest(late, diagnostics=slow), self.budget(0.3, 0.3), \
                     mock.patch.object(tui_setup, 'socket_names', lambda project, slow=slow: time.sleep(slow) or names(project)), \
-                    mock.patch.object(deadline, 'ends', lambda *_a, **_k: contextlib.nullcontext(), create=True):
+                    mock.patch.object(deadline.signal, 'setitimer'):
                 code, record = self.measured(self.evidence(), lambda this, ledger: judged(this, ledger, **late))
                 self.assertEqual((code, self.reasons(record)), (0, ('PASS', None)) if reason is None
                                  else (1, ('FAIL', reason)))
@@ -1647,6 +1602,8 @@ class T10S2CRound(unittest.TestCase):
                 mock.patch.object(self.round, '_given', lambda *_a: (project, FIXTURE_RUN)), \
                 mock.patch.object(tui_setup.CloneChain, 'command', lambda _self, argv, **_k: said_by_tool20(argv)), \
                 mock.patch.object(tui_path, 'block_expectations', plan), mock.patch.object(self.round, 'drive', drive):
+            this.guard.own()
+            self.addCleanup(this.guard.release)
             this.run([], priv, '/b/hoh', '/b/m4', '/b/helper', owned.Owned('test-tui-block'))
         record = self.record(ev)
         self.assertEqual((asked['block_id'], asked['run'], asked['reader_role'], asked['inputs'], asked['first']),
@@ -1678,7 +1635,7 @@ class T10S2CRound(unittest.TestCase):
 
     def lived(self, got, stopped=True):
         """What holds in every cell: the injection came, all was stopped before a word was said, one record was written, the
-        phase's own files too, and the handlers are the phase's again."""
+        phase's own files too, and the handlers are the phase's again, or after a signal give it each later one."""
         self.assertEqual((got['records'], got['private'], got['restored']), (1, True, True))
         self.assertEqual([s[:2] for s in got['stops']], [['run', 0], ['host', 0]] if stopped else [])
         self.assertEqual(got['acted'], [got['act']])
@@ -1748,24 +1705,6 @@ class T10S2CRound(unittest.TestCase):
                 self.assertEqual('unwound' in got['done'], 'in a finally' in got['end'] and first + ', SIG' in got['end'])
                 self.assertEqual('handed over' in got['done'], 'handover' in got['end'])
                 self.assertNotIn('went on', got['done'])
-
-    def test_s2c_a_signal_between_two_restores_keeps_no_handler_from_its_place(self):
-        # S2C2-R-303.
-        done = subprocess.run([sys.executable, '-B', '-c', 'import sys; sys.path.insert(0, sys.argv[1]); '
-                               'import test_m4measure_tui_round as t; t.restores()', str(Path(__file__).parent)],
-                              capture_output=True, text=True, timeout=120)
-        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
-        cells = [json.loads(line) for line in done.stdout.splitlines()]
-        # Three handlers for the release; for a block its timer, stopped twice, and one handler.
-        self.assertEqual([(c['what'], c['act'], c['at']) for c in cells], [
-            (what, act, at) for what in ('release', 'release after SIGINT', 'a block', 'a block that raises')
-            for act in ('SIGTERM', 'SIGHUP') for at in range(3)])
-        for got in cells:
-            with self.subTest(got['what'], act=got['act'], after=got['at']):
-                block = got['what'].startswith('a block')
-                self.assertEqual((got['old'], got['timer']), (['SIGALRM'] if block else [s.name for s in OWNED], 0))
-                self.assertEqual(got['raised'], 'SIGINT' if 'SIGINT' in got['what'] else got['act'])
-                self.assertIs(got['struck'], block)
 
     def test_s2c_a_signal_as_the_session_is_left_costs_no_step_of_the_end(self):
         # S2C2-R-401, with the real sampler, a real signal and W's real timer.
@@ -2088,7 +2027,7 @@ class T10S2CAttach(unittest.TestCase):
         priv = types.SimpleNamespace(exec_id='x' * 16, slice='s.slice', no_expansion=lambda: [], launcher=launcher,
                                      stop_unit=lambda _u: dict(ok=True), unit_ended=lambda _u: True)
         chain = types.SimpleNamespace(p=priv, project=project, run_id=RUN, hoh='/b/hoh', m4_measure='/b/m4', host=one(2001),
-                                      end=Deadline.after(60))
+                                      end=Deadline.after(60), look=lambda: None)
         seen = {}
         with owned.Owned('test-attach') as ledger, stat_of(lambda pid: (stat if done.exists() else first)(pid)), \
                 mock.patch.object(tui_path, 'ready_readback', lambda *_a, **_k: dict(
@@ -2156,13 +2095,14 @@ class T10S2CHandover(unittest.TestCase):
             time.sleep(0.5)                     # the child is there; its handle is on its way
             return made[0]
         me = dict(pid=os.getpid(), start_time='1')
-        chain = types.SimpleNamespace(host=me, end=Deadline.after(60))
+        guard = deadline.Guard()
+        chain = types.SimpleNamespace(host=me, end=Deadline.after(60), look=guard.look)
         ledger = owned.Owned('test-sampler')
-        with mock.patch.object(owned.subprocess, 'Popen', popen), contextlib.suppress(deadline.Late):
-            with deadline.ends(Deadline.after(0.2)):
-                tui_round._sample(chain, me, ledger, {}, {}, root / 'driver')
-                time.sleep(5)
-                self.fail('the bound never came')
+        guard.own()
+        self.addCleanup(guard.release)
+        with mock.patch.object(owned.subprocess, 'Popen', popen):
+            _, raised = guard.attempt(lambda: tui_round._sample(chain, me, ledger, {}, {}, root / 'driver'), Deadline.after(0.2))
+        self.assertIsInstance(raised, deadline.Late)
         [row] = ledger.close()
         self.assertEqual((row['kind'], row['started'], row['ended'], row['identity'].get('pid')),
                          ('rss-sampler', True, True, made[0].pid))

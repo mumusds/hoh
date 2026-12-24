@@ -185,8 +185,10 @@ ALLOWLIST = {
     'scripts/product/m4measure/fixture_verify.py:Source.file:held-open:part':
         'a path walk: each child descriptor replaces its parent, which is closed at once; the last one is closed by the try around the read',
     # -- DC-R23c item 1: the entry points of a ledger (one per path, clone, experiment cell and phase command) -------
-    'scripts/product/m4measure/measure.py:run:owned-entry:Owned':
+    'scripts/product/m4measure/measure.py:run.earlier:owned-entry:Owned':
         "the path ledger: made before the path's first start, passed to the chain; the next path waits for all True",
+    'scripts/product/m4measure/measure.py:run:owned-entry:Owned':
+        "the TUI round's ledger: made before the round's first start and closed by a step of its end, which proves every row",
     'scripts/product/m4measure/backfill.py:_subcase:owned-entry:Owned':
         "the clone ledger: made before the clone's first start; release_phase starts the next clone only when every row is True",
     'scripts/dev/m4_lifecycle_experiment.py:case:owned-entry:Owned':

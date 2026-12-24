@@ -8,8 +8,8 @@ each clause a decision, NOT_RUN with its reason when nothing was seen for it.
   backfill passed, the phase has the time and its slice, which holds every unit of it, is empty. A failure that its own
   record states is counted there (cargo-tests.sh); every other refusal makes this phase fail.
 - the session: the clone's project (tui_setup.py), the block, the driver with its bursts and its idle window, the bound
-  replay, the judges. It ends PHASE_RESERVE_S + CLEANUP_S before the phase does, the end CLEANUP_S later (deadline.ends);
-  a signal ends it and waits for the end and the record (deadline.Signals).
+  replay, the judges. It ends PHASE_RESERVE_S + CLEANUP_S before the phase does, the end CLEANUP_S later; a signal
+  ends it and waits for the end and the record (deadline.Guard: only what an attempt runs is ever cut, never what is around it).
 - the end: from the session's start on the record has the failure END_NOT_PROVEN, and `prove` alone takes it away.
 - a failure of a started round makes the phase fail (`blocked`), and no clause of a record with `failures` is worth a row.
   A clause that fails is recorded and does not, until S4.
@@ -62,7 +62,7 @@ class Round:
     """What the round saw, and its one record."""
 
     def __init__(self, evidence, say):
-        self.evidence, self.log, self.signals = Path(evidence), say, deadline.Signals()
+        self.evidence, self.log, self.guard = Path(evidence), say, deadline.Guard()
         self.clauses = {c: result('NOT_RUN', 'NOT_REACHED' if c in JUDGED else 'S3-A') for c in tui_judge.TUI_CLAUSES}
         self.failures, self.standing, self.seconds, self.marked = [], [], {}, None
         self.identities = dict.fromkeys(tui_judge.RECORD_IDENTITIES)
@@ -145,31 +145,18 @@ class Round:
             return
         chain = tui_setup.CloneChain(priv, hoh, exe, helper, ledger=ledger, project=self.project,
                                      fixture_run=self.fixture_run, end=self.end)
-        self.started, self.standing, self.marked, ended = True, ['END_NOT_PROVEN'], deadline.now(), None
-
-        def in_time():
-            if self.end.expired():
-                raise deadline.Late
-        try:
-            try:
-                self.signals.session = True
-                with deadline.ends(self.end):
-                    in_time()
-                    _session(self, chain, ledger)
-                in_time()               # whatever the timer did
-            finally:
-                self.signals.holding = True
-        except BaseException as exc:  # noqa: BLE001 -- kept: it is said once the ledger is closed
-            ended = exc
-        try:
-            self.finish(chain, ledger, ended)
-        finally:
-            self.publish()
+        chain.look = self.guard.look
+        self.started, self.standing, self.marked = True, ['END_NOT_PROVEN'], deadline.now()
+        _, ended = self.guard.attempt(lambda: _session(self, chain, ledger), self.end, signals='first')
+        if ended is None and self.end.expired():        # whatever the timer did
+            ended = deadline.Late()
+        self.finish(chain, ledger, ended)               # what ended it is said once the ledger is closed
+        self.publish()
 
     def finish(self, chain, ledger, ended):
-        """The end, step by step, each in the same guard: what one raises is a failure, and the next one runs. After the
-        bound a step has its turn of a second, no more. Only the last one can take END_NOT_PROVEN away."""
-        struck = self.signals.struck or not (ended is None or isinstance(ended, Exception))
+        """The end, step by step, each an attempt: what one raises is a failure, and the next one runs. After the bound a step
+        has its turn of a second, no more. Only the last one can take END_NOT_PROVEN away."""
+        struck = self.guard.first is not None       # a signal that came by now, wherever it came
         chain.end = bound = self.over.earliest(Deadline.after(INTERRUPTED_S)) if struck else self.over
         self.mark('other')          # of a step that did not end; next to nothing after the last one
         ran, slices = self.seen.setdefault('end_steps', []), self.seen['slice']
@@ -180,12 +167,13 @@ class Round:
                      diagnostics=lambda: self.diagnose(chain),
                      proofs=lambda: self.prove(ledger, bound, ran == [*steps][:-1]))
         for name, step in steps.items():
-            try:
-                with deadline.ends(bound, turn=1.0):
-                    step()
+            proven, bad = self.guard.attempt(step, bound, turn=1.0)
+            if bad is None:
                 ran.append(name)
-            except BaseException as exc:  # noqa: BLE001 -- its type alone: a stop's error may carry the host's token
-                self.fail('CLEANUP_ERROR', name, type(exc).__name__)
+            else:                   # its type alone: a stop's error may carry the host's token
+                self.fail('CLEANUP_ERROR', name, type(bad).__name__)
+        if proven is True:          # the last step's answer, taken where nothing can cut it
+            self.standing = []
         self.mark('cleanup')
 
     def children(self, ledger, bound):
@@ -237,8 +225,7 @@ class Round:
             self.fail('CANCEL_ERRORS')
         if bound.expired():
             self.fail('CLEANUP_LATE')
-        if ran and len(self.failures) == failures and kin['after'] == kin['before']:
-            self.standing = []
+        return ran and len(self.failures) == failures and kin['after'] == kin['before']
 
     def publish(self):
         """The one record, on every path. What cannot be written is said in the phase's log and fails the phase."""
@@ -419,10 +406,12 @@ def _sample(chain, tui, ledger, seen, files, d):
     files.update({ticks.name: ticks, facts.name: facts})
     seen['host'] = _process(chain.host['pid'], chain.host['start_time'])
     sampler = ledger.child(f'{ROUND}-rss')
-    with deadline.held():       # no slice proves its end, its wait does: nothing raises until the ledger has its handle
-        sampler.popen([sys.executable, '-I', str(setup.PKG / 'rss_poll.py'), str(chain.host['pid']), str(tui['pid']),
-                       str(ticks), str(facts), str(ready), str(os.getpid())], kind='rss-sampler',
-                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # No slice proves its end, its wait does: nothing raises until the ledger has its handle.
+    deadline.held(lambda: sampler.popen(
+        [sys.executable, '-I', str(setup.PKG / 'rss_poll.py'), str(chain.host['pid']), str(tui['pid']), str(ticks), str(facts),
+         str(ready), str(os.getpid())], kind='rss-sampler', stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL))
+    chain.look()
     tui_setup.check('rss', Deadline.after(tui_setup.READY_S).earliest(chain.end).wait(ready.exists, 0.01).ok,
                     'the RSS sampler took no tick')
     return sampler
