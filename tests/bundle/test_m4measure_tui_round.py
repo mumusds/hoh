@@ -516,6 +516,18 @@ k._p9_child(sys.argv[2], sys.argv[3], "residue")''', str(Path(__file__).parent),
                               capture_output=True, text=True, timeout=120)
         got = json.loads(done.stdout.splitlines()[-1])
         self.assertEqual((got['rc'], got['killed']), (1, ['hoh-m4-prepare-first.scope']), got)
+        # The other kill, of a phase that ran out of its time (S2C2-R-350).
+        import test_m4measure_pk1 as pk1
+        read = pk1.lifecycle._read_beneath
+        for why, answer in (('torn', lambda *a: (read(*a) or '').replace('populated 1\n', 'populated 1')),
+                            ('EIO', mock.Mock(side_effect=OSError(5, 'read')))):
+            with self.subTest(why), mock.patch.object(pk1.lifecycle, '_read_beneath', answer):
+                late, log = root / why, []
+                late.mkdir()
+                pk1._r3_phase(self, late, 'timeout', log)
+                said = json.loads((late / 'm4/phases/measure.json').read_text())
+                self.assertEqual((said['status'], said['reason']), ('FAIL', 'PHASE_TIMEOUT'))
+                self.assertEqual([e for e in log if e.startswith('cgroup.kill ')], ['cgroup.kill hoh-m4-prepare-first.scope'])
 
     def test_s2c_proc_says_of_a_process_what_a_whole_answer_does_and_else_nothing(self):
         import proc
@@ -853,6 +865,8 @@ def life(table):
 
         def seen(this, ledger):
             this.clauses.update({c: dict(status='PASS') for c in JUDGED if c != 'rss' or end == 'well'})
+            this.files['rss-ticks.jsonl'] = test.root / 'ticks'         # still to be taken when the session ends
+            this.files['rss-ticks.jsonl'].write_bytes(b'the ticks\n')
             for kind in ('host', 'run'):
                 ledger.register(kind, kind, stop=lambda kind=kind: stop(kind), ended=lambda: True)
             ended(end, done)
@@ -895,7 +909,8 @@ def life(table):
             clauses={c: [v['status'], v.get('reason')] for c, v in record.get('clauses', {}).items() if c in JUDGED},
             ran=[s for s, sign in dict(slice=(said.get('slice') or {}).get('after') == 'empty', diagnostics='socket_left' in said,
                                        proofs='resources' in said).items() if sign],
-            raised=raised, code=code, given=list(given), done=done, log=said.get('log'), files=files,
+            steps=said.get('end_steps'), ticks=(ev / 'm4/tui-block/rss-ticks.jsonl').read_text() if 'rss-ticks.jsonl' in files
+            else None, raised=raised, code=code, given=list(given), done=done, log=said.get('log'), files=files,
             private=(ev / 'm4/private.json').exists() and (ev / 'm4/units/record.json').exists(),
             restored=all(signal.getsignal(s) is interrupted for s in SIGNALS.values()) and signal.getsignal(
                 signal.SIGALRM) == signal.SIG_DFL and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0))), flush=True)
@@ -1581,6 +1596,11 @@ class T10S2CRound(unittest.TestCase):
         self.assertEqual([s[:2] for s in got['stops']], [['run', 0], ['host', 0]] if stopped else [])
         self.assertEqual(got['acted'], [got['act']])
         self.assertEqual(got['log'], 'BrokenPipeError' if got['act'] == 'log' else None)
+        # Every step of the end came to its end, in the order, but the one that was broken; what was still to be taken of the
+        # sampler's files is in the evidence (S2C2-R-306).
+        broken = got['at'] if got['act'] in ('an exception', 'Late') else None
+        self.assertEqual(got['steps'], [s for s in STEPS if s != broken] if stopped else None)
+        self.assertEqual(got['ticks'], 'the ticks\n' if stopped and broken != 'files' else None)
 
     def test_s2c_no_step_of_the_end_keeps_another_from_running_or_leaves_a_success(self):
         cells = self.lives('steps')
@@ -1781,6 +1801,11 @@ class T10S2CRound(unittest.TestCase):
         code, record = self.measured(self.evidence(), session, deferred='RECORD_INVALID')
         self.assertEqual((code, self.collect and record['clauses']['input']['reason']), (1, 'RECORD_INVALID'))
         self.assertIn('identities', ' '.join(record['failures']))
+        # Beside the round's own failures, the standing one among them (S2C2-R-305).
+        code, record = self.measured(self.evidence(), lambda this, ledger: (session(this, ledger), ledger.register(
+            'run', 'Run L', stop=lambda: dict(ok=True), ended=lambda: None)), deferred='RECORD_INVALID')
+        self.assertEqual((code, [f.partition(':')[0] for f in record['failures']]),
+                         (1, ['RESOURCES_NOT_ENDED', 'END_NOT_PROVEN', 'identities']))
         # A record that cannot be written is said in the phase's log and fails the phase; no other file takes its place.
         ev = self.evidence()
         self.bound(ev, 'tui-block/record.json', dict(subcase='tui-block', record=dict(gate=False, mode='component'),
