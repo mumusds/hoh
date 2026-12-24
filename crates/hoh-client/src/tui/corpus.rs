@@ -191,7 +191,7 @@ fn more(stdin: &Stdin, limit: Duration, got: &mut Vec<u8>) -> io::Result<bool> {
             Ok(true)
         }
         Wait::Idle => Ok(false),
-        Wait::Blocks | Wait::Interrupted => Ok(true),
+        Wait::Blocks | Wait::Events | Wait::Interrupted => Ok(true),
     }
 }
 
