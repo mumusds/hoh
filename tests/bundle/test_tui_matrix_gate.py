@@ -297,7 +297,7 @@ class PaneReportGateTests(unittest.TestCase):
         self.assertEqual(len(report_records()), 6)
         # The cases are the last-column ones without the composer's, on the tmux paths alone.
         for path_id, entry in COMMITTED["paths"].items():
-            want = [c for c in entry["last_column"]["cases"] if not c.startswith("cursor-")]
+            want = [c for c in entry["last_column"]["cases"] if not c.startswith(("cursor-", "narrow-"))]
             got = entry.get("pane_reports")
             self.assertEqual(got, {"columns": [80, 120, 180], "cases": want} if "tmux" in path_id else None)
 
