@@ -1039,7 +1039,7 @@ class Release(unittest.TestCase):
         import os
         from contextlib import ExitStack
         from test_m4measure import compared_reference
-        import collect, locks, release
+        import collect, deadline, locks, release
 
         execution = collect.begin(ev)['exec_id']
         with ExitStack() as stack:
@@ -1060,13 +1060,14 @@ class Release(unittest.TestCase):
             stack.enter_context(patch.dict(os.environ, HOH_M4_FEASIBILITY='1' if feasibility else '0'))
             stack.enter_context(patch.object(release.phases, 'reference', return_value=compared_reference()['reference']))
             stack.enter_context(patch.object(release, 'root', return_value=ev))
+            stack.enter_context(deadline.Handler(release.Interrupted))      # entry's
             return release.run('measure', None, ev, lambda _: None)
 
     def publish_round(self, ev, rec, writer):
         """Give the serial dispatcher a successful component with a real replay binding."""
         import os
         from unittest.mock import Mock
-        import collect, measure
+        import collect, deadline, measure, release
 
         rec.update(mode='component', gate=False)
         del rec['measure_exec_id']
@@ -1087,7 +1088,7 @@ class Release(unittest.TestCase):
                 patch.object(measure.tui_round.Round, 'run'):     # no phase ran before this one: it would refuse, and say so
             if writer in ('omitted', 'no gate'):
                 kwargs = {} if writer == 'omitted' else dict(lock_context=dict(exec_id=collect.begin(ev)['exec_id']))
-                with patch.dict(os.environ, HOH_M4_FEASIBILITY='0'):
+                with patch.dict(os.environ, HOH_M4_FEASIBILITY='0'), deadline.Handler(release.Interrupted):
                     self.assertEqual(measure.run(ev, lambda _: None, False, **kwargs), 0)
             else:
                 self.assertEqual(self.dispatch(ev, fixture=writer == 'fixture', feasibility=writer == 'feasibility'), 0)

@@ -12,8 +12,7 @@ clock, a call of `accept` and a blocking wait anywhere else):
   what the last observation returned, `at` when it completed, `late` how far after the end it came;
 - `expired()` is the loop condition of a bounded loop whose result is judged afterwards by one of the primitives.
 
-`Guard.attempt(fn, bound)` holds a whole piece of the main thread's work to its bound, whatever the waits inside it allow
-themselves, and `held(fn)` is the handover inside it that neither its timer nor a signal may cut in two.
+`Guard.attempt(fn, bound)` holds a whole piece of the main thread's work to its bound; nothing cuts `held(fn)` inside it in two.
 """
 from __future__ import annotations
 import select
@@ -32,93 +31,94 @@ class Late(Exception):
     """The bound of an `attempt` passed."""
 
 
-class Guard:
-    """The one owner, from `own` to `release`, of what cuts the main thread's work: SIGTERM, SIGINT, SIGHUP and the alarm of a
-    bound (ADR-042). Python runs a handler in the main thread, whichever thread the kernel picked, and gives it the frame it
-    interrupts. It raises only when that frame is inside the work of an `attempt`, as the stack itself says, and else notes the
-    signal and does nothing: no flag has to be set in time, no mask is used and no child inherits one. The first signal is
-    noted as it arrives, and it alone is raised, by the handler that was found. Not for a thread, nor where another interval
-    timer runs."""
+class Handler:
+    """The one handler of SIGTERM, SIGINT and SIGHUP for the life of a phase (release.entry; ADR-042). The first signal is noted as
+    it arrives; it alone is ever raised, as `error`, and a later one cuts again for that reason: only inside the work (`work`'s, or
+    its owner's while that is a guard), as the stack of the frame it interrupts says. So no flag has to be set in time."""
 
-    def __init__(self):
-        self.found, self.first, self.passes = {}, None, False
-        self.mark = self.end = self.signals = None
-        self.given = False
+    def __init__(self, error):
+        self.error, self.owner, self.takes, self.first, self.mark = error, self, 'each', None, None
 
-    def own(self):
-        self.found = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGALRM)}
-        for sig in self.found:
-            signal.signal(sig, self._alarm if sig == signal.SIGALRM else self._take)
+    def __enter__(self):
+        self.before = {sig: signal.signal(sig, self) for sig in SIGNALS}
 
-    def attempt(self, fn, bound: 'Deadline | None' = None, turn: float = 0.0, signals: str | None = None):
-        """(what `fn` returned, None), or (None, what it raised): nothing is raised here. SIGALRM raises Late in it at `bound`,
-        also in a wait that is longer, and again each second, so that each later stop in it gets its turn; one begun after its
-        bound has `turn` seconds. `signals`: 'each' one is raised in it, the 'first' alone, or none. Never nested."""
-        end = bound if bound is None or bound.remaining() >= turn else Deadline.after(turn)
-
-        def work():
-            self.mark = sys._getframe()
-            self.look()
-            return fn()
-        self.end, self.signals, self.given = end, signals, False
-        try:
-            if end is not None:
-                signal.setitimer(signal.ITIMER_REAL, end.remaining(floor=0.001), 1.0)
-            return work(), None
-        except BaseException as exc:  # noqa: BLE001 -- the caller's to judge
-            return None, exc
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            self.mark = None
-
-    def look(self):
-        """What was only noted, raised: the first line of the work, and of what follows `held`."""
-        if self.signals and self.first is not None:
-            self._give(None)
-        if self.end is not None and self.end.expired():
-            raise Late(f'the bound ended ({self.end!r})')
-
-    def release(self):
-        """From here on every signal is the found handlers'. The first one is given to its own; without one all go back."""
-        self.passes = True
-        if self.first is not None:
-            self._give(None)
-        for sig, handler in self.found.items():
+    def __exit__(self, *_exc):
+        for sig, handler in self.before.items():
             signal.signal(sig, handler)
 
-    def _take(self, sig, frame):
-        inside, at = self._inside(frame), frame
-        while at is not None:       # one that comes in the handler of another came after it
-            sig, at = at.f_locals['sig'] if at.f_code is _TAKE else sig, at.f_back
-        self.first = self.first or sig
-        if self.passes or inside and (self.signals == 'each' or self.signals and not self.given):
-            self._give(frame)
+    def work(self, fn):
+        self.mark = sys._getframe()
+        self.look()
+        return fn()
 
-    def _alarm(self, _sig, frame):
-        if self.end is not None and self._inside(frame):
-            raise Late(f'the bound ended ({self.end!r})')
+    def look(self):
+        """What was only noted, raised if its owner takes it: 'each' time, or the 'first' alone."""
+        if self.owner.takes and self.first is not None:
+            self.owner.takes = 'each' if self.owner.takes == 'each' else None
+            raise self.error(self.first)
 
-    def _give(self, frame):
-        self.given, handler = True, self.found[self.first]
-        if callable(handler):
-            return handler(self.first, frame)
-        signal.signal(self.first, handler)      # the default action, or none
-        signal.raise_signal(self.first)
-
-    def _inside(self, frame):
+    def inside(self, frame):
         """Whether `frame` is in the work, and neither in a handover nor in the handler of a signal."""
         while frame is not None and frame is not self.mark and frame.f_code not in (_HELD, _TAKE):
             frame = frame.f_back
         return frame is not None and frame is self.mark
 
+    def __call__(self, sig, frame):
+        at = frame
+        while at is not None:       # one that comes in the handler of another came after it
+            sig, at = at.f_locals['sig'] if at.f_code is _TAKE else sig, at.f_back
+        self.first = self.first or sig
+        if self.owner.inside(frame):
+            self.look()
+
+
+class Guard:
+    """What cuts the main thread's work from `own` to `release`: the phase's handler, and the one interval timer for a bound."""
+    heard = mark = end = takes = None
+    work, inside = Handler.work, Handler.inside
+
+    def own(self):
+        self.heard, *others = map(signal.getsignal, SIGNALS)
+        if not isinstance(self.heard, Handler) or others != [self.heard] * 2:
+            raise RuntimeError('no handler of the phase hears the signals')
+        self.heard.owner = self             # one store: from here on nothing is raised outside an attempt
+        self.alarm = signal.signal(signal.SIGALRM, self.late)
+
+    def release(self):
+        signal.signal(signal.SIGALRM, self.alarm)
+        self.heard.owner = self.heard       # one store
+        self.heard.look()
+
+    def attempt(self, fn, bound: 'Deadline | None' = None, turn: float = 0.0, signals: str | None = None):
+        """(what `fn` returned, None), or (None, what it raised): nothing is raised here. SIGALRM raises Late in it at `bound`,
+        also in a wait that is longer, and again each second, so that each later stop in it gets its turn; one begun after its
+        bound has `turn` seconds. `signals`: 'each' one is raised in it, the 'first' alone, or none. Never nested."""
+        self.end, self.takes = bound if bound is None or bound.remaining() >= turn else Deadline.after(turn), signals
+        try:
+            if self.end is not None:
+                signal.setitimer(signal.ITIMER_REAL, self.end.remaining(floor=0.001), 1.0)
+            return self.work(fn), None
+        except BaseException as exc:  # noqa: BLE001 -- the caller's to judge
+            return None, exc
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+
+    def look(self):
+        self.heard.look()
+        self.late()
+
+    def late(self, _sig=None, frame=None):
+        if self.end is not None and (self.end.expired() if frame is None else self.inside(frame)):
+            raise Late(f'the bound ended ({self.end!r})')
+
 
 def held(fn):
-    """`fn()`, in which nothing is raised: the start of a process until its owner has its handle, which `fn` stores. The caller
-    then calls `Guard.look`."""
+    """`fn()`, in which nothing is raised: a process's start until `fn` stored its handle. Then the caller calls `Guard.look`."""
     return fn()
 
 
-_HELD, _TAKE = held.__code__, Guard._take.__code__
+SIGNALS = signal.SIGTERM, signal.SIGINT, signal.SIGHUP
+_HELD, _TAKE = held.__code__, Handler.__call__.__code__
 
 
 class Waited:

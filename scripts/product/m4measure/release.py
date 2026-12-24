@@ -14,6 +14,7 @@ import tempfile
 
 import client
 import collect
+import deadline
 from fixture import build, disk, pin
 import locks
 import owned
@@ -143,18 +144,23 @@ def run(phase, environment, evidence, say, setup_only=False):
 
 
 def entry(phase, environment, evidence, say, setup_only=False):
-    def interrupted(sig, _frame):
-        raise Interrupted(sig)
-    previous = {s: signal.signal(s, interrupted) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
-    try:
-        return run(phase, environment, evidence, say, setup_only)
-    except Interrupted as exc:
-        say(f'RELEASE_INTERRUPTED: {signal.Signals(exc.sig).name}; registered objects go to teardown')
-        return 128 + exc.sig
-    except (OSError, ValueError, KeyError, build.BuildError, disk.DiskError, collect.CollectError, client.GuardianError,
-            locks.InheritError, phases.LimitsError, subprocess.SubprocessError) as exc:
-        say(f'RELEASE_FAILED: {exc}')
-        return 1
-    finally:
-        for s, handler in previous.items():
-            signal.signal(s, handler)
+    """The phase's exit code: 128 + the first signal once there is one, whatever `run` made of it. Its handler is installed and
+    given back outside the work, where nothing is raised (deadline.Handler; DC-T10S2C Amendment 8)."""
+    code, raised, heard = 1, None, deadline.Handler(Interrupted)
+    with heard:
+        try:
+            code = heard.work(lambda: run(phase, environment, evidence, say, setup_only))
+        except Interrupted as exc:
+            heard.first = heard.first or exc.sig
+        except BaseException as exc:  # noqa: BLE001 -- raised again below, unless a signal is the reason of the end
+            raised = exc
+            say(f'RELEASE_FAILED: {exc}')
+        if heard.first is not None:
+            say(f'RELEASE_INTERRUPTED: {signal.Signals(heard.first).name}; registered objects go to teardown')
+    if heard.first is not None:
+        return 128 + heard.first
+    if raised is not None and not isinstance(raised, (
+            OSError, ValueError, KeyError, build.BuildError, disk.DiskError, collect.CollectError, client.GuardianError,
+            locks.InheritError, phases.LimitsError, subprocess.SubprocessError)):
+        raise raised
+    return code
