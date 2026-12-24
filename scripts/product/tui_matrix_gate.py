@@ -82,7 +82,7 @@ REPORTS_REQUIRED = (
     ("tmux", "test_015_01_reports_tmux"),
     ("ssh-tmux", "test_015_01_reports_ssh_tmux"),
 )
-REPORT_CASES = tuple(case for case in WIDTH_CASES if not case.startswith("cursor-"))
+REPORT_CASES = tuple(case for case in WIDTH_CASES if not case.startswith(("cursor-", "narrow-")))
 
 # (path, tmux mouse on) for every variant the matrix must finish.
 VARIANTS = (

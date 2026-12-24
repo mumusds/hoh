@@ -959,7 +959,7 @@ class TestLogStreams(unittest.TestCase):
         self.assertIn(self.GUARD,r.stdout)
         self.assertLess(r.stdout.index(self.GUARD),r.stdout.index('test test_001_01_first ... ok'))
         self.assertIn('the draw-path guard: 2 tests passed',r.stderr)
-        self.assertEqual(len(results),14)
+        self.assertEqual(len(results),16)
     def test_t07s4b2b_tui_pty_fails_without_a_part_of_the_guard(self):
         """One part dropped at a time: the step itself, its exit code, every test, the test that reads the product. The
         check fails for that part and starts no PTY test."""
