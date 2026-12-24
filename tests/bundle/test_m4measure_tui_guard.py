@@ -71,7 +71,7 @@ def at_site(site, sig=TERM):
     """The first signal of a cell of the third table, by the kernel: only so are its handler's own bytecodes seen."""
     if world.site == site:
         world.site, world.within = None, True
-        world.came.append((sig, bool(world.work), 'over' in world.work, list(world.work)))
+        came(sig, sys._getframe())
         try:
             signal.raise_signal(sig)
         finally:
@@ -120,6 +120,14 @@ HANDLERS = GUARD | codes(found)
 world = types.SimpleNamespace(on=False)
 
 
+def came(sig, frame):
+    """A signal, whether the end had begun when it came, and how far the session was."""
+    ending = any('end_steps' in this.seen for this in world.rounds)
+    while frame is not None:
+        ending, frame = ending or frame.f_code is tui_round.Round.finish.__code__, frame.f_back
+    world.came.append((sig, ending, list(world.work)))
+
+
 def come(frame):
     """One bytecode is about to run: what the plan has for it comes here."""
     if not world.on:
@@ -130,7 +138,7 @@ def come(frame):
     at, world.n = world.n, world.n + 1
     if at in world.plan:
         sig, handler = world.plan[at], signal.getsignal(world.plan[at])
-        world.came.append((sig, bool(world.work), 'over' in world.work, list(world.work)))
+        came(sig, frame)
         world.where.append(f'{frame.f_code.co_name}:{frame.f_lineno}')
         handler(sig, frame)
 
@@ -227,7 +235,7 @@ def judged(clean):
         if ran != STEPS and 'END_NOT_PROVEN' not in failures:
             bad.append('an end that was not proven')
     if asked:
-        _, begun, over, work = asked[0]
+        _, over, work = asked[0]
         if not over and not {'INTERRUPTED', 'NOT_REACHED'} & {f.partition(':')[0] for f in failures}:
             bad.append(f'no interruption: {failures}')
         # Only the handover comes to its end after a signal; nothing begins after one.
@@ -250,10 +258,13 @@ def swallowed():
 
 
 def installed(_clean):
-    """The oracle while the handlers are being installed: the signal is raised as if there were no guard, nothing begins."""
+    """The oracle while the handlers are being installed: nothing begins, the signal is raised, and one the guard has noted
+    leaves the records of the phase, as everywhere else."""
     asked = [c for c in world.came if c[0] != ALRM]
     raised = isinstance(world.raised, release.Interrupted) and world.raised.sig == asked[0][0] if asked else world.raised is None
-    return ['not raised at once'] * (not raised) + ['the work began'] * bool(asked and world.early) + swallowed()
+    noted, names = world.rounds[0].guard.first, [name for name, _ in world.records]
+    return ['not raised'] * (not raised) + ['the work began'] * bool(asked and world.early) + [
+        f'noted, and the records: {names}'] * (noted is not None and names != ['tui-block']) + swallowed()
 
 
 def table(share, shares, trace=False):
@@ -330,16 +341,25 @@ class T10S2CEveryBytecode(unittest.TestCase):
                   f'with every signal, {got["bad"]} bad')
         return parts
 
+    def holds(self, *trace):
+        parts = self.shared(SHARES, *trace)
+        self.assertEqual(len(parts), 3 if trace else 5 + len(SITES))
+        for name, got in parts.items():
+            with self.subTest(name):
+                self.assertEqual(got['bad'], 0, json.dumps(got['examples'][:12], indent=1))
+                # The table saw what it is for: every bytecode, and in a cell the signals that it is made of.
+                least = 4000 if name.startswith(('single', 'pairs')) else 100
+                self.assertGreater(got['opcodes'], least)
+                self.assertGreaterEqual(got['whole'], got['cells'] * (0.95 if name.startswith('pairs') else 1))
+
     def test_s2c_a_signal_or_the_alarm_at_any_bytecode_cuts_the_work_or_nothing(self):
-        # By sys.monitoring, which goes on after a raise (3.12); its second half needs that. The single cells by sys.settrace
-        # too: all that 3.11 has.
-        for trace in ([False] if hasattr(sys, 'monitoring') else []) + [True]:
-            parts = self.shared(SHARES, *['1'] * trace)
-            self.assertEqual(len(parts), 3 if trace else 5 + len(SITES))
-            for name, got in parts.items():
-                with self.subTest(name, trace=trace):
-                    self.assertEqual(got['bad'], 0, json.dumps(got['examples'][:12], indent=1))
-                    # The table saw what it is for: every bytecode, and in a cell the signals that it is made of.
-                    least = 2000 if name.startswith(('single', 'pairs')) else 15
-                    self.assertGreater(got['opcodes'], least)
-                    self.assertGreaterEqual(got['whole'], got['cells'] * (0.95 if name.startswith('pairs') else 1))
+        # By sys.monitoring, which goes on after a raise (3.12): the pairs and the handlers' own bytecodes need that.
+        self.holds(*[] if hasattr(sys, 'monitoring') else ['1'])
+
+    def test_s2c_the_single_cells_hold_by_a_trace_too(self):
+        # By sys.settrace: all that Python 3.11 has.
+        self.holds('1')
+
+
+if __name__ == '__main__':
+    unittest.main()

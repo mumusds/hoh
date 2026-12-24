@@ -92,6 +92,7 @@ class CloneChain(setup.Chain):
         self.run_state = None
         self.facts = {}                 # what each step saw, for the record: public values only
         self.record.update(path=ROUND, mode='component', gate=False)
+        self.look = lambda: None        # the round's guard's (deadline.Guard.look), where one has the signals
 
     def _take_host(self, seen):
         self._host = None               # nothing of a host that was not confirmed is kept

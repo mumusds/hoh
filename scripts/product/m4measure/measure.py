@@ -97,12 +97,12 @@ def sse_record(evidence: Path, path: str, rec: dict) -> dict:
 
 def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = None) -> int:
     evidence = Path(evidence)
-    block = before = priv = None
+    before = priv = hoh = m4 = helper = exec_id = None
     failed = []
-    try:
-        if not setup_only:
-            block = tui_round.Round(evidence, say)
-            block.signals.own()
+
+    def earlier():
+        """The two paths and the T05 round; True once the TUI round may ask whether it can start."""
+        nonlocal before, priv, hoh, m4, helper, exec_id
         builds = collect.read_bound(evidence, evidence / 'm4/builds.json')['builds']
         candidate = builds['candidate']['binaries']
         hoh, m4, helper = candidate['hoh']['path'], candidate['m4_measure']['path'], builds['helper']['binary']
@@ -116,7 +116,7 @@ def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = No
         except private.SetupError as exc:
             priv.records['error'] = exc.record()
             say(f'{exc.reason}: {exc.detail}')
-            return 1
+            return False
         for path in PATHS:
             # A successful scope path now has a successor too. Its host and T05's
             # must never share the scope forwarder's first host unit.
@@ -179,20 +179,35 @@ def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = No
             if rec['status'] != 'PASS':
                 failed.append('t05')
                 say(f"t05: {rec['reason']} step={rec.get('step')}")
-        if block is not None:
+        return True
+
+    def own_records():
+        if priv is not None:
+            collect.bound_json(evidence, evidence / 'm4/private.json', priv.records)
+        if before is not None:
+            collect.subrecord(evidence, 'units', units_record(before, real_state(exec_id)), [])
+    if setup_only:
+        try:
+            whole = earlier()
+        finally:
+            own_records()
+        return 0 if whole and not failed else 1
+    # The guard owns the signals from here to its release: one is raised inside the earlier work or the round's session, and
+    # else waits for every record of this phase (deadline.Guard; DC-T10S2C Amendment 7).
+    block = tui_round.Round(evidence, say)
+    block.guard.own()
+    try:
+        whole, raised = block.guard.attempt(earlier, signals='each')
+        if whole:
             block.run(failed, priv, hoh, m4, helper, Owned('measure-tui-block'))
     finally:
         try:
-            if block is not None:
-                block.signals.holding = True    # every record of this phase is written before a signal is raised
-            if priv is not None:
-                collect.bound_json(evidence, evidence / 'm4/private.json', priv.records)
-            if before is not None:
-                collect.subrecord(evidence, 'units', units_record(before, real_state(exec_id)), [])
+            own_records()
         finally:
-            if block is not None:
-                try:
-                    block.publish()     # the record of a phase that did not come to the round
-                finally:
-                    block.signals.release()
-    return 1 if failed or (block is not None and block.blocked) else 0
+            try:
+                block.publish()         # the record of a phase that did not come to the round
+            finally:
+                block.guard.release()
+    if raised is not None:
+        raise raised
+    return 0 if whole and not failed and not block.blocked else 1
