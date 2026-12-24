@@ -607,46 +607,44 @@ mod tests {
         check_boundary(&synth, family, 8, "synthetic s=8");
     }
 
-    #[test]
-    fn loader_per_case_results_match_independent_classification_for_every_committed_item() {
-        let fixtures = repo_root().join("tests/fixtures/terminal-width");
-        let manifest: Value =
-            serde_json::from_slice(&std::fs::read(fixtures.join("manifest.json")).unwrap())
-                .unwrap();
-        let mut total_items = 0usize;
-        for platform in manifest["measurements"].as_object().unwrap().keys() {
-            for path_name in ["direct", "ssh", "tmux", "ssh-tmux"] {
-                let bytes =
-                    std::fs::read(fixtures.join(platform).join(format!("{path_name}.json")))
-                        .unwrap();
-                let raw = RawCommittedTable::from_json_bytes(&bytes);
-                let loaded = PathTable::from_measurements_json(&bytes).unwrap();
-                let mut count = 0usize;
+    /// An item of a committed table: a code point of a range or a sequence, and the place of its observation.
+    enum Item<'a> {
+        Single(u32, usize),
+        Sequence(&'a [u32], usize),
+    }
 
-                for &(first, last, obs_idx) in &raw.ranges {
+    /// The items of `part`, each checked: the independent classifier against the committed observation, and the loader
+    /// against the classifier, case by case. Returns how many there were.
+    fn check_items(
+        raw: &RawCommittedTable,
+        loaded: &PathTable,
+        platform: &str,
+        path_name: &str,
+        part: &[Item<'_>],
+    ) -> usize {
+        let mut count = 0usize;
+        for item in part {
+            match *item {
+                Item::Single(cp, obs_idx) => {
                     let obs = &raw.observations[obs_idx];
-                    for cp in first..=last {
-                        let ch = char::from_u32(cp).unwrap();
-                        let mut buf = [0u8; 4];
-                        let s = ch.encode_utf8(&mut buf);
-                        let (cells, expected) =
-                            hoh_width_oracle::classify_four_cases(raw.path, &obs.cases, &[cp])
-                                .unwrap();
-                        assert_eq!(cells, obs.cells, "{platform}/{path_name} U+{cp:04X}: cells");
-                        assert_eq!(
-                            expected.union_reasons(),
-                            obs.unsafe_reasons,
-                            "{platform}/{path_name} U+{cp:04X}: union_reasons"
-                        );
-                        let got = loaded.case_results(s).unwrap();
-                        assert!(
-                            case_results_match(&got, &expected),
-                            "{platform}/{path_name} U+{cp:04X}: loader per-case mismatch: got={got:?}, independent={expected:?}"
-                        );
-                        count += 1;
-                    }
+                    let ch = char::from_u32(cp).unwrap();
+                    let mut buf = [0u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    let (cells, expected) =
+                        hoh_width_oracle::classify_four_cases(raw.path, &obs.cases, &[cp]).unwrap();
+                    assert_eq!(cells, obs.cells, "{platform}/{path_name} U+{cp:04X}: cells");
+                    assert_eq!(
+                        expected.union_reasons(),
+                        obs.unsafe_reasons,
+                        "{platform}/{path_name} U+{cp:04X}: union_reasons"
+                    );
+                    let got = loaded.case_results(s).unwrap();
+                    assert!(
+                        case_results_match(&got, &expected),
+                        "{platform}/{path_name} U+{cp:04X}: loader per-case mismatch: got={got:?}, independent={expected:?}"
+                    );
                 }
-                for (seq, &obs_idx) in &raw.sequences {
+                Item::Sequence(seq, obs_idx) => {
                     let obs = &raw.observations[obs_idx];
                     let text: String = seq.iter().map(|&cp| char::from_u32(cp).unwrap()).collect();
                     let (cells, expected) =
@@ -662,9 +660,52 @@ mod tests {
                         case_results_match(&got, &expected),
                         "{platform}/{path_name} {seq:04X?}: loader per-case mismatch: got={got:?}, independent={expected:?}"
                     );
-                    count += 1;
                 }
+            }
+            count += 1;
+        }
+        count
+    }
+
+    #[test]
+    fn loader_per_case_results_match_independent_classification_for_every_committed_item() {
+        let fixtures = repo_root().join("tests/fixtures/terminal-width");
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(fixtures.join("manifest.json")).unwrap())
+                .unwrap();
+        let mut total_items = 0usize;
+        // A minute and more on one thread: every table's items are dealt out to one thread per processor.
+        let workers = std::thread::available_parallelism().map_or(1, usize::from);
+        for platform in manifest["measurements"].as_object().unwrap().keys() {
+            for path_name in ["direct", "ssh", "tmux", "ssh-tmux"] {
+                let bytes =
+                    std::fs::read(fixtures.join(platform).join(format!("{path_name}.json")))
+                        .unwrap();
+                let raw = RawCommittedTable::from_json_bytes(&bytes);
+                let loaded = PathTable::from_measurements_json(&bytes).unwrap();
+                let singles = raw.ranges.iter().flat_map(|&(first, last, obs_idx)| {
+                    (first..=last).map(move |cp| Item::Single(cp, obs_idx))
+                });
+                let sequences = raw.sequences.iter();
+                let items: Vec<Item<'_>> = singles
+                    .chain(sequences.map(|(seq, &obs_idx)| Item::Sequence(seq, obs_idx)))
+                    .collect();
+                let count: usize = std::thread::scope(|on| {
+                    let running: Vec<_> = items
+                        .chunks(items.len().div_ceil(workers).max(1))
+                        .map(|part| {
+                            let (raw, loaded) = (&raw, &loaded);
+                            on.spawn(move || check_items(raw, loaded, platform, path_name, part))
+                        })
+                        .collect();
+                    // A failed item's message is on stderr from its thread; its panic goes on here.
+                    running
+                        .into_iter()
+                        .map(|t| t.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                        .sum()
+                });
                 assert!(count > 0, "{platform}/{path_name}: empty table");
+                assert_eq!(count, items.len(), "{platform}/{path_name}: items checked");
                 total_items += count;
             }
         }
