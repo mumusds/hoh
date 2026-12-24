@@ -9957,6 +9957,38 @@ fn t07s4b2b_a_debug_only_body_in_release_is_refused() {
     }
 }
 
+/// A body of a module that a release build does not have is refused there whatever it does: one that is given a rectangle, one
+/// that makes a char (the reason of its row in COMPUTED_CHARS), one that names nothing.
+#[test]
+fn t07s4b2b_a_body_of_a_debug_only_module_in_release_is_refused() {
+    for (body, item) in [
+        ("tui::corpus::draw", Some("ratatui::Terminal::draw")),
+        (
+            "tui::corpus::claimed",
+            Some("ratatui::buffer::Cell::symbol"),
+        ),
+        ("tui::corpus::slot", Some("ratatui::layout::Rect")),
+        ("tui::corpus::slot::{closure#0}", None),
+        ("tui::corpus", None),
+        ("tui::corpus_extra", None),
+    ] {
+        let mut scan = Scan::default();
+        for profile in DRAW_PROFILES {
+            let mut read = mir_body("hoh-client", body, &[]);
+            read.draws.extend(item.map(str::to_owned));
+            scan.mir_bodies.insert((*profile).into(), vec![read]);
+        }
+        let want =
+            format!("rule=DRAW profile=release crate=hoh-client body={body} debug builds only");
+        let want = if body == "tui::corpus_extra" {
+            Vec::new()
+        } else {
+            vec![want]
+        };
+        assert_eq!(draw_hits(&scan), want, "{body}");
+    }
+}
+
 /// A name MIR would print differently is refused before it is read: a renamed dependency, an `extern crate` alias, a
 /// re-export by another member; and so is a dependency that measures or draws in code this scan does not read.
 #[test]
