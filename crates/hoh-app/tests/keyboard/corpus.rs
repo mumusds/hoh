@@ -767,13 +767,24 @@ impl Finding {
 /// What one column of the outer terminal holds. A written blank and a cell nothing was written to look the same and are
 /// not, and neither is the second half of a wide cell.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Cell<'a> {
+pub(super) enum Cell<'a> {
     Never,
     /// Text of one column, a written blank too.
     One(&'a str),
     /// Text of two columns, and the second of them.
     Wide(&'a str),
     Rest,
+}
+
+impl<'a> Cell<'a> {
+    pub(super) fn at(screen: &'a vt100::Screen, row: u16, column: u16) -> Self {
+        match screen.cell(row, column) {
+            Some(cell) if cell.is_wide_continuation() => Cell::Rest,
+            Some(cell) if cell.is_wide() => Cell::Wide(cell.contents()),
+            Some(cell) if cell.has_contents() => Cell::One(cell.contents()),
+            _ => Cell::Never,
+        }
+    }
 }
 
 /// The outer terminal after a frame, its cells row by row.
@@ -786,12 +797,7 @@ impl<'a> Outer<'a> {
     fn of(screen: &'a vt100::Screen) -> Self {
         let at = (0..ROWS).flat_map(|row| (0..COLUMNS).map(move |column| (row, column)));
         let cells = at
-            .map(|(row, column)| match screen.cell(row, column) {
-                Some(cell) if cell.is_wide_continuation() => Cell::Rest,
-                Some(cell) if cell.is_wide() => Cell::Wide(cell.contents()),
-                Some(cell) if cell.has_contents() => Cell::One(cell.contents()),
-                _ => Cell::Never,
-            })
+            .map(|(row, column)| Cell::at(screen, row, column))
             .collect();
         Outer { screen, cells }
     }

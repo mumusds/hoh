@@ -1,10 +1,10 @@
 //! M4-T07 S4b-2 2b-2 S3: the then-clauses of AC-015-01 that the last column (2b-1), regeneration and
 //! the corpus draw do not cover. Each clause runs on the four paths. Clusters come from the classifier
 //! output (`tests/fixtures/tui-matrix/<platform>.clusters.json`) or are chosen by the same walk of the
-//! committed width tables. A cursor read after ratatui's absolute MoveTo is not evidence: a cluster is
-//! judged by its bytes, by vt100's wide and continuation cells, and by the cursor immediately after
-//! those bytes.
+//! committed width tables. A cluster is judged by its cells, each by its kind, in a row compared whole: a cursor read
+//! after ratatui's absolute MoveTo says where hoh put it, not how wide the cluster is.
 
+use super::corpus::Cell;
 use super::{COLS, Client, Fixture, ROWS, WAIT, transport, world};
 use crate::pty::R;
 use serde_json::{Value, json};
@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
-const PROMPT: &str = "> ";
 const DOCS_SHA256: &str = "4a430adc9db1c4475002487d4223139c36fc82309f7a2a925fef28b3335e3e6d";
 const SENTINEL_BEFORE: &str = "S3SENTINEL-BEFORE";
 const SENTINEL_AFTER: &str = "S3SENTINEL-AFTER";
@@ -130,14 +129,6 @@ fn walk_tables(tables: &[Value]) -> R<(Item, Item)> {
     ))
 }
 
-fn clean_continuation(cont: bool, tail: &str) -> Result<(), String> {
-    if !cont || tail.chars().any(|c| !c.is_whitespace()) {
-        Err(format!("continuation is {tail:?} (continuation={cont})"))
-    } else {
-        Ok(())
-    }
-}
-
 /// Unicode combining class > 0 for nonspacing marks. Not a width function and not a cluster list.
 fn combining_mark(c: char) -> bool {
     matches!(
@@ -189,275 +180,481 @@ fn capture(name: &str, value: &Value) {
     let _ = std::fs::write(dir.join(format!("{name}.json")), value.to_string());
 }
 
-fn open(fixture: &Fixture, label: &str, rows: u16, cols: u16) -> R<Client> {
-    let tap = tap_path(fixture, label);
-    let mut client = Client::launch_client(
-        &fixture.world,
-        &fixture.run,
-        label,
-        Some(&tap),
-        rows,
-        cols,
-        &[],
-    )?;
-    client.wait_ready(&fixture.run, rows, cols)?;
-    Ok(client)
+// ---- What a clause sees. Every clause has one form: a look before (the whole state, known), the act, a look after, and
+// every row of it compared with what the classifier's spans, the look before and the host's own rows say it must be.
+
+/// Nothing came to the terminal for this long: what it shows is what the user sees.
+const QUIET: Duration = Duration::from_millis(120);
+
+/// The screens at one settled moment: the outer terminal, and on a tmux path the pane.
+struct Look {
+    screen: vt100::Screen,
+    pane: Option<Vec<String>>,
+    /// The bytes and the sizes it was made of.
+    at: usize,
+    sized: usize,
 }
 
-/// Every path has a tap file. tmux fills it with `pipe-pane` before hoh starts. Direct and ssh
-/// leave it for the test to fill from the pty after the shell is ready.
-fn tap_path(fixture: &Fixture, label: &str) -> PathBuf {
-    fixture.world.root().join(format!("{label}.tap"))
+/// The outer terminal of one client. It gets the bytes that arrived there once, in their order, and has at each of them
+/// the size the test had given it by then.
+struct Eyes {
+    parser: vt100::Parser,
+    fed: usize,
+    /// The first size, then each later one with the byte it holds from.
+    sizes: Vec<(usize, u16, u16)>,
+    /// How many of `sizes` hold already.
+    sized: usize,
 }
 
-struct Term {
-    rows: u16,
-    cols: u16,
+fn cells_of(n: u16) -> R<std::num::NonZeroU16> {
+    std::num::NonZeroU16::new(n).ok_or_else(|| "a terminal has a size".into())
 }
 
-/// Enter's fence can return while the screen still says `提交中…` and the composer still holds
-/// the line. The timeline echo is a later paint (no `你：` before the host's 202). Ask for a new
-/// frame until `needle` is visible. The first read wins when that paint is already in the stream.
-fn wait_echo(client: &mut Client, term: &Term, needle: &str) -> R<Vec<String>> {
-    let end = Instant::now() + WAIT;
+impl Eyes {
+    fn new(rows: u16, cols: u16) -> R<Self> {
+        Ok(Self {
+            parser: vt100::Parser::new(cells_of(rows)?, cells_of(cols)?, 0),
+            fed: 0,
+            sizes: vec![(0, rows, cols)],
+            sized: 1,
+        })
+    }
+
+    /// Show what is new in `stream`; whether anything was.
+    fn feed(&mut self, stream: &[u8]) -> R<bool> {
+        let before = self.fed;
+        while let Some((_, rows, cols)) = self.sizes.get(self.sized).copied() {
+            let (rows, cols) = (cells_of(rows)?, cells_of(cols)?);
+            self.parser.screen_mut().set_size(rows, cols);
+            self.sized += 1;
+        }
+        self.parser.process(&stream[self.fed..]);
+        self.fed = stream.len();
+        Ok(self.fed > before)
+    }
+
+    fn look(&self, pane: Option<Vec<String>>) -> Look {
+        Look {
+            screen: self.parser.screen().clone(),
+            pane,
+            at: self.fed,
+            sized: self.sized,
+        }
+    }
+
+    /// `look` with `more` written to the outer terminal behind it, for the judge to refuse.
+    fn altered(&self, stream: &[u8], look: &Look, more: &str) -> R<Look> {
+        let (_, rows, cols) = self.sizes[0];
+        let mut other = Self::new(rows, cols)?;
+        other.sizes = self.sizes[..look.sized].to_vec();
+        other.feed(&stream[..look.at])?;
+        other.parser.process(more.as_bytes());
+        Ok(other.look(look.pane.clone()))
+    }
+}
+
+impl Look {
+    fn size(&self) -> (u16, u16) {
+        let (rows, cols) = self.screen.size();
+        (rows.get(), cols.get())
+    }
+
+    fn cells(&self, y: u16) -> Vec<Cell<'_>> {
+        let columns = 0..self.size().1;
+        columns.map(|x| Cell::at(&self.screen, y, x)).collect()
+    }
+
+    /// The row's text: each cell's, a wide one's once.
+    fn text(&self, y: u16) -> String {
+        let cells = self.cells(y);
+        let texts = cells.iter().map(|cell| match cell {
+            Cell::One(text) | Cell::Wide(text) => text,
+            Cell::Rest => "",
+            Cell::Never => " ",
+        });
+        texts.collect::<String>().trim_end_matches(' ').to_owned()
+    }
+
+    fn texts(&self, rows: std::ops::Range<u16>) -> Vec<String> {
+        rows.map(|y| self.text(y)).collect()
+    }
+
+    fn cursor(&self) -> (u16, u16) {
+        self.screen.cursor_position()
+    }
+
+    /// The one row whose text is `fits`.
+    fn row(&self, what: &str, fits: impl Fn(&str) -> bool) -> Result<u16, String> {
+        let rows: Vec<u16> = (0..self.size().0)
+            .filter(|y| fits(&self.text(*y)))
+            .collect();
+        match rows[..] {
+            [row] => Ok(row),
+            _ => Err(format!("{what} is on rows {rows:?}, one is due\n{self}")),
+        }
+    }
+
+    /// No character of `cluster` stands anywhere: one that does later is the act's.
+    fn lacks(&self, cluster: &Item) -> Result<(), String> {
+        let shown = self.to_string();
+        match cluster.text.chars().find(|c| shown.contains(*c)) {
+            Some(c) => Err(format!("{c:?} before the act\n{self}")),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether `text` begins the composer's row, everywhere, and the cursor stands at `column` of it.
+    fn composes(&self, text: &str, column: u16) -> bool {
+        let (y, x) = self.cursor();
+        let pane = self.pane.as_ref().map(|rows| rows.get(usize::from(y)));
+        x == column
+            && self.text(y).starts_with(text)
+            && pane.is_none_or(|row| row.is_some_and(|row| row.starts_with(text)))
+    }
+}
+
+impl std::fmt::Display for Look {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (rows, _) = self.size();
+        let outer = self.texts(0..rows).join("\n");
+        write!(f, "outer, cursor {:?}:\n{outer}", self.cursor())?;
+        match &self.pane {
+            Some(pane) => write!(f, "\npane:\n{}", pane.join("\n")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Texts one behind the other, each with its columns.
+type Pieces = Vec<(String, u16)>;
+
+/// What a row must be, from its first column to its last.
+enum Row<'a> {
+    /// These pieces from column 0, each whole in its columns, and blanks behind them.
+    Is(Pieces),
+    /// The row of that look, cell by cell.
+    As(&'a Look, u16),
+    /// The same with other numbers in it: hoh's clock and counters.
+    Counts(&'a Look, u16),
+}
+
+/// The rows of `look` that the act is about, outer and pane.
+fn judge(look: &Look, want: &[Row], _cursor: (u16, u16)) -> Result<(), String> {
+    let mut wrong = Vec::new();
+    let (rows, _) = look.size();
+    for (y, row) in (0..rows).zip(want) {
+        let text: String = match row {
+            Row::Is(pieces) => pieces.iter().map(|(text, _)| text.as_str()).collect(),
+            Row::As(other, at) | Row::Counts(other, at) => {
+                if *at >= other.size().0 {
+                    wrong.push(format!("no row {at} to compare row {y} with"));
+                }
+                continue;
+            }
+        };
+        let got = look.text(y);
+        if got.trim_end() != text.trim_end() {
+            wrong.push(format!("outer row {y} must be {text:?}, is {got:?}"));
+        }
+        let pane = look.pane.as_ref().and_then(|pane| pane.get(usize::from(y)));
+        if let Some(got) = pane.filter(|got| got.trim_end() != text.trim_end()) {
+            wrong.push(format!("pane row {y} must be {text:?}, is {got:?}"));
+        }
+    }
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    Err(format!("{}\n{look}", wrong.join("\n")))
+}
+
+/// Whether the rows `shown` are the end of the text `all` (rows of another width), glyph by glyph in its order, and whether
+/// they are the whole of it. Blanks count but for those a row begins or ends with: there the text was broken.
+fn the_end_of(all: &[String], shown: &[String]) -> Result<bool, String> {
+    let flat = |rows: &[String]| -> Vec<char> { rows.join("\n").chars().rev().collect() };
+    let (all, shown) = (flat(all), flat(shown));
+    let edge = |c: Option<&char>| c.is_none_or(|c| *c == '\n');
+    let skip = |text: &[char], mut i: usize| {
+        while text.get(i).is_some_and(|c| *c == ' ' || *c == '\n') {
+            i += 1;
+        }
+        i
+    };
+    let (mut a, mut s) = (0, 0);
     loop {
-        let rows = screen_rows(&client.pty.output(), term.rows, term.cols)?;
-        let flat = rows.join("\n");
-        if flat.contains(needle) && !flat.contains("提交中") {
-            return Ok(rows);
+        if edge(all.get(a)) || edge(shown.get(s)) {
+            (a, s) = (skip(&all, a), skip(&shown, s));
         }
-        if Instant::now() >= end {
-            return Err(format!(
-                "the timeline did not draw {needle:?} after the draft was empty\n{}",
-                rows.join("\n")
-            )
-            .into());
+        match (all.get(a), shown.get(s)) {
+            (_, None) => return Ok(a == all.len()),
+            (Some(x), Some(y)) if x == y => (a, s) = (a + 1, s + 1),
+            (x, y) => {
+                let behind: String = shown[..s].iter().rev().take(40).collect();
+                return Err(format!("{y:?} stands before {behind:?}, due is {x:?}"));
+            }
         }
-        client.fence()?;
     }
 }
 
-fn resize(client: &mut Client, term: &mut Term, rows: u16, cols: u16) -> R {
-    client.pty.resize(rows, cols)?;
-    if let Some(sup) = &client.supervision {
-        let x = cols.to_string();
-        let y = rows.to_string();
-        sup.tmux(&["resize-window", "-t", "s3b", "-x", &x, "-y", &y])?;
-    }
-    client.fence()?;
-    term.rows = rows;
-    term.cols = cols;
-    Ok(())
+type Judge<'a> = dyn Fn(&Look) -> Result<(), String> + 'a;
+
+/// A client and the eyes on its terminal.
+struct Seat {
+    client: Client,
+    eyes: Eyes,
 }
 
-/// [`resize`] plus a tmux pane that cannot snap back to the client. The move clause asks for a
-/// size other than the one the session was created at; `window-size` stays `latest` otherwise, and
-/// a client SIGWINCH puts the compact frame back.
-fn resize_pinned(client: &mut Client, term: &mut Term, rows: u16, cols: u16) -> R {
-    let want_tmux = transport::active_kind().tmux();
-    if want_tmux {
-        let sup = client
-            .supervision
-            .as_ref()
-            .ok_or("a tmux path has no supervision")?;
-        if sup
-            .tmux(&["set-option", "-w", "-t", "s3b:0", "window-size", "manual"])?
-            .is_none()
-        {
-            return Err("a tmux path did not set the pane window-size".into());
-        }
-    } else if let Some(sup) = &client.supervision {
-        let _ = sup.tmux(&["set-option", "-w", "-t", "s3b:0", "window-size", "manual"])?;
+impl Seat {
+    fn open(fixture: &Fixture, label: &str) -> R<Self> {
+        let mut client =
+            Client::launch_client(&fixture.world, &fixture.run, label, None, ROWS, COLS, &[])?;
+        client.wait_ready(&fixture.run, ROWS, COLS)?;
+        Ok(Self {
+            client,
+            eyes: Eyes::new(ROWS, COLS)?,
+        })
     }
-    resize(client, term, rows, cols)?;
-    if want_tmux {
-        let sup = client
-            .supervision
-            .as_ref()
-            .ok_or("a tmux path has no supervision")?;
-        let state = sup
-            .tmux(&[
+
+    /// The screens once `there` holds for them and nothing came for [`QUIET`]. `there` is only what the look waits for; it
+    /// says nothing of the rest, which is for the judge. The wait ends with the clause's limit and shows the last look.
+    fn look(&mut self, what: &str, there: impl Fn(&Look) -> bool) -> R<Look> {
+        let end = Instant::now() + WAIT;
+        let mut since = Instant::now();
+        loop {
+            if self.eyes.feed(&self.client.pty.output())? {
+                since = Instant::now();
+            }
+            let late = Instant::now() >= end;
+            if late || since.elapsed() >= QUIET {
+                let pane = super::tmux::capture_pane(&self.client)?;
+                judge_pane(transport::active_kind().tmux(), pane.as_deref())?;
+                let look = self.eyes.look(pane);
+                let quiet = self.client.pty.output().len() == look.at;
+                if quiet && there(&look) {
+                    return Ok(look);
+                }
+                if late {
+                    return Err(
+                        format!("{what}: not within {WAIT:?}; the last look:\n{look}").into(),
+                    );
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The look at an empty composer once hoh shows everything the host has recorded.
+    fn settled(&mut self, fixture: &Fixture) -> R<Look> {
+        let last = || fixture.world.query("SELECT max(seq) FROM events");
+        let end = Instant::now() + WAIT;
+        loop {
+            let seq = last()?;
+            let followed = format!("已跟到 {seq} ");
+            let look = self.look("every event of the host", |look| {
+                look.composes(">", 2) && look.texts(0..look.size().0).join("\n").contains(&followed)
+            })?;
+            if last()? == seq {
+                // On a tmux path the pane shows what the outer terminal does.
+                let own: Vec<Row> = (0..look.size().0).map(|y| Row::As(&look, y)).collect();
+                judge(&look, &own, look.cursor())?;
+                return Ok(look);
+            }
+            if Instant::now() >= end {
+                return Err("the host records without end".into());
+            }
+        }
+    }
+
+    /// Give the terminal, and on a tmux path the pane, another size from the next byte on.
+    fn resize(&mut self, rows: u16, cols: u16) -> R {
+        if let Some(sup) = &self.client.supervision {
+            // `latest` would give the pane its first size back with the client's next SIGWINCH.
+            sup.tmux(&["set-option", "-w", "-t", "s3b:0", "window-size", "manual"])?;
+        }
+        let from = self.client.pty.output().len();
+        self.client.pty.resize(rows, cols)?;
+        self.eyes.sizes.push((from, rows, cols));
+        if let Some(sup) = &self.client.supervision {
+            let (x, y) = (cols.to_string(), rows.to_string());
+            sup.tmux(&["resize-window", "-t", "s3b", "-x", &x, "-y", &y])?;
+            let size = [
                 "display-message",
                 "-p",
                 "-t",
                 "s3b:0.0",
                 "#{pane_width} #{pane_height}",
-            ])?
-            .ok_or("a tmux path reported no pane size")?;
-        let got: Vec<u16> = state
-            .split_whitespace()
-            .map(str::parse)
-            .collect::<Result<_, _>>()
-            .map_err(|e| format!("pane size {state:?}: {e}"))?;
-        if got.first().copied() != Some(cols) || got.get(1).copied() != Some(rows) {
-            return Err(format!("pane is {got:?}, asked {cols}x{rows}").into());
-        }
-    }
-    Ok(())
-}
-
-fn screen_rows(bytes: &[u8], rows: u16, cols: u16) -> R<Vec<String>> {
-    let mut parser = vt100_parser(rows, cols)?;
-    parser.process(bytes);
-    Ok((0..rows)
-        .map(|y| {
-            (0..cols)
-                .map(|x| cell_contents(parser.screen(), y, x))
-                .collect::<String>()
-        })
-        .collect())
-}
-
-fn vt100_parser(rows: u16, cols: u16) -> R<vt100::Parser> {
-    let n = |v| std::num::NonZeroU16::new(v).ok_or("a terminal has a size");
-    Ok(vt100::Parser::new(n(rows)?, n(cols)?, 0))
-}
-
-fn cell_contents(screen: &vt100::Screen, y: u16, x: u16) -> String {
-    screen
-        .cell(y, x)
-        .map(|cell| cell.contents().to_owned())
-        .unwrap_or_default()
-}
-
-fn cell_flags(screen: &vt100::Screen, y: u16, x: u16) -> (bool, bool, String) {
-    match screen.cell(y, x) {
-        Some(cell) => (
-            cell.is_wide(),
-            cell.is_wide_continuation(),
-            cell.contents().to_owned(),
-        ),
-        None => (false, false, String::new()),
-    }
-}
-
-/// Last place `needle` is printed, outside an escape sequence.
-fn last_print(stream: &[u8], needle: &[u8]) -> Option<usize> {
-    let mut index = 0;
-    let mut last = None;
-    let mut escape = false;
-    while index < stream.len() {
-        if escape {
-            let byte = stream[index];
-            if (0x40..=0x7e).contains(&byte) {
-                escape = false;
+            ];
+            let got = sup.tmux(&size)?;
+            if transport::active_kind().tmux()
+                && got.as_deref().map(str::trim) != Some(&format!("{x} {y}"))
+            {
+                return Err(format!("the pane is {got:?}, asked {x} {y}").into());
             }
-            index += 1;
-            continue;
         }
-        if stream[index] == 0x1b {
-            escape = true;
-            index += 1;
-            continue;
-        }
-        if stream[index..].starts_with(needle) {
-            last = Some(index);
-            index += needle.len();
-            continue;
-        }
-        index += 1;
+        Ok(())
     }
-    last
+
+    /// A key, and the draft it must leave.
+    fn key(&mut self, bytes: &[u8], draft: &str) -> R {
+        self.client.deliver(bytes)?;
+        self.client.wait_draft(draft)
+    }
+
+    /// `judge` must refuse `look` with one thing changed: `outer` written over the outer terminal, and in the pane `new` for
+    /// `old`. Each alone, so that neither screen's fault can hide behind the other's.
+    fn refuses(&self, look: &Look, outer: &str, (old, new): (&str, &str), judge: &Judge) -> R {
+        let stream = self.client.pty.output();
+        let wrong = self
+            .eyes
+            .altered(&stream, look, &format!("\x1b7{outer}\x1b8"))?;
+        if judge(&wrong).is_ok() {
+            return Err(format!("accepted with {outer:?} on it:\n{wrong}").into());
+        }
+        let mut wrong = self.eyes.altered(&stream, look, "")?;
+        judge(&wrong).map_err(|e| format!("the look itself, made again: {e}"))?;
+        if let Some(pane) = &mut wrong.pane {
+            let row = pane.iter_mut().find(|row| row.contains(old));
+            let row = row.ok_or_else(|| format!("no {old:?} in the pane"))?;
+            *row = row.replacen(old, new, 1);
+            if judge(&wrong).is_ok() {
+                return Err(format!("accepted with {new:?} for {old:?} in the pane").into());
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Replay the stream through the end of the cluster's print and stop before the next byte, which is
-/// where a following absolute MoveTo would begin.
-fn prove_print(stream: &[u8], item: &Item, rows: u16, cols: u16) -> R<Value> {
-    let needle = item.text.as_bytes();
-    let at = last_print(stream, needle).ok_or_else(|| {
-        format!(
-            "cluster {:?} was not printed as itself",
-            item.text.escape_unicode().to_string()
-        )
-    })?;
-    let end = at + needle.len();
-    let mut parser = vt100_parser(rows, cols)?;
-    parser.process(&stream[..end]);
-    let (y, x) = parser.screen().cursor_position();
-    let mut cells = Vec::new();
-    let from = x.saturating_sub(item.span.max(2));
-    for col in from..x.saturating_add(2).min(cols) {
-        let (wide, cont, text) = cell_flags(parser.screen(), y, col);
-        cells.push(json!({"col": col, "wide": wide, "continuation": cont, "text": text}));
-    }
-    if item.span == 2 {
-        if x < 2 {
-            return Err(format!("cursor {x} is inside a span-2 cluster").into());
-        }
-        let (wide, _, head) = cell_flags(parser.screen(), y, x - 2);
-        let (_, cont, tail) = cell_flags(parser.screen(), y, x - 1);
-        if !wide {
-            return Err(format!("span 2 at ({y}, {}) is not wide, head {head:?}", x - 2).into());
-        }
-        clean_continuation(cont, &tail)?;
-        if !item.text.starts_with(&head) && head != item.text {
-            return Err(format!("span 2 head {head:?}, cluster {:?}", item.text).into());
-        }
-    } else {
-        // vt100 stores at most two columns, so a span-4 cluster is two wide cells
-        // (U+270A then the skin tone) and the cursor sits just after them. The cells'
-        // contents joined are the cluster; a cut leaves a different string.
-        let cells: Vec<(u16, bool, bool, String)> = (0..x)
-            .map(|col| {
-                let (wide, cont, text) = cell_flags(parser.screen(), y, col);
-                (col, wide, cont, text)
-            })
-            .collect();
-        let start = cells.iter().position(|(col, _, _, _)| {
-            cells
-                .iter()
-                .skip(*col as usize)
-                .map(|(_, _, _, text)| text.as_str())
-                .collect::<String>()
-                == item.text
-        });
-        let Some(start) = start else {
-            let seen: Vec<String> = cells
-                .iter()
-                .filter(|(_, wide, cont, text)| *wide || *cont || !text.is_empty())
-                .map(|(col, wide, cont, text)| format!("{col}:{text:?}:w{wide}:c{cont}"))
-                .collect();
-            return Err(format!(
-                "no cells of {:?} before cursor ({y}, {x}); cells {seen:?}",
-                item.text
-            )
-            .into());
+/// `text` with the columns of each piece: `cluster` in its span, ASCII and `·` in one, the few other characters of hoh's own
+/// words used here in two.
+fn pieces(text: &str, cluster: &Item) -> Pieces {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let (piece, span) = match rest.strip_prefix(cluster.text.as_str()) {
+            Some(_) => (cluster.text.clone(), cluster.span),
+            None if c.is_ascii() || matches!(c, '·' | '→') => (c.to_string(), 1),
+            None => (c.to_string(), 2),
         };
-        let (head_col, wide, _, _) = cells[start];
-        if !wide {
-            return Err(format!("cluster {:?} head {head_col} is not wide", item.text).into());
-        }
-        let (_, _, cont, tail) = cells
-            .get(start + 1)
-            .ok_or("cluster has no continuation cell")?;
-        clean_continuation(*cont, tail)?;
-        for (_, wide_cell, cont, text) in cells.iter().skip(start) {
-            if text.contains("<U+") {
-                return Err(format!("cluster {:?} was drawn as a fallback", item.text).into());
-            }
-            // A wide head can also carry the continuation bit. A leftover is a
-            // non-wide continuation that still shows a character.
-            if *cont && !*wide_cell && text.chars().any(|c| !c.is_whitespace()) {
-                let seen: Vec<String> = cells
-                    .iter()
-                    .filter(|(_, w, c, t)| *w || *c || !t.is_empty())
-                    .map(|(col, w, c, t)| format!("{col}:{t:?}:w{w}:c{c}"))
-                    .collect();
-                return Err(format!("continuation still holds {text:?}; cells {seen:?}").into());
-            }
-        }
+        rest = &rest[piece.len()..];
+        out.push((piece, span));
     }
-    Ok(json!({
-        "bytes_at": at,
-        "bytes": item.text,
-        "span": item.span,
-        "cursor_after_bytes": [y, x],
-        "cells": cells,
-    }))
+    out
 }
 
-fn joined_rows(rows: &[String]) -> String {
-    rows.iter().map(|row| row.trim_end()).collect()
+/// `pieces` in rows of `width` columns: a piece that does not fit goes whole to the next row.
+fn wrapped(pieces: Pieces, width: u16) -> Vec<Pieces> {
+    let mut rows = vec![Pieces::new()];
+    let mut col = 0;
+    for (text, span) in pieces {
+        if col + span > width {
+            rows.push(Pieces::new());
+            col = 0;
+        }
+        col += span;
+        if let Some(row) = rows.last_mut() {
+            row.push((text, span));
+        }
+    }
+    rows
+}
+
+/// `look`, but for the row at `y`.
+fn but<'a>(look: &'a Look, y: u16, row: Pieces) -> Vec<Row<'a>> {
+    let mut want: Vec<Row> = (0..look.size().0).map(|y| Row::As(look, y)).collect();
+    // hoh's clock ticks on its own.
+    if let Ok(clock) = look.row("the clock", |text| text.contains("elapsed ")) {
+        want[usize::from(clock)] = Row::Counts(look, clock);
+    }
+    want[usize::from(y)] = Row::Is(row);
+    want
+}
+
+/// The rows between the team's and the status bar's.
+fn timeline(look: &Look) -> Result<std::ops::Range<u16>, String> {
+    let team = look.row("the team's last row", |text| text.contains(" 个职位 · "))?;
+    let status = look.row("the status bar", |text| text.contains("│ implement/"))?;
+    Ok(team + 1..status)
+}
+
+/// What the host knows of the one input sent: its card, and the rows of the events since `seq`.
+struct Sent {
+    card: String,
+    events: Vec<String>,
+}
+
+const RECEIPT: &str = "已排队 · 已接受";
+
+impl Sent {
+    /// Once the host has recorded the last of it.
+    fn of(fixture: &Fixture, since: &str) -> R<Self> {
+        let delivered = "SELECT count(*) FROM events WHERE kind='input.delivered'";
+        fixture.world.wait(delivered, "1", WAIT)?;
+        let id = fixture.world.query("SELECT input_id FROM input_queue")?;
+        let sql =
+            format!("SELECT seq, kind, payload_json FROM events WHERE seq > {since} ORDER BY seq");
+        let rows = fixture.world.rows(&sql)?;
+        // The input's move is its card, and its own text the echo.
+        let own = |row: &&Value| {
+            let payload = row["payload_json"].as_str().unwrap_or_default();
+            let text = row["kind"] == "public.message" && payload.contains(&id);
+            row["kind"] != "input.moved" && !text
+        };
+        let rows = rows.iter().filter(own);
+        let events = rows.map(|row| {
+            let kind = row["kind"].as_str().ok_or("an event's kind")?;
+            Ok(format!("#{} {kind}", row["seq"]))
+        });
+        Ok(Self {
+            card: format!("输入 {id} QUEUED→DELIVERED role=commander epoch=1 boundary=无"),
+            events: events.collect::<R<_>>()?,
+        })
+    }
+
+    /// The screen after the input, from the one before it at the same size: the timeline moved up by the host's new events,
+    /// the `echo` and its receipt, the card on one row of it; the composer empty; all else as it was, but for hoh's counters.
+    fn screen<'a>(
+        &self,
+        before: &'a Look,
+        after: &Look,
+        echo: Vec<Row<'a>>,
+    ) -> Result<Vec<Row<'a>>, String> {
+        let none = Item {
+            text: "\n".to_owned(),
+            span: 0,
+        };
+        let here = timeline(after)?;
+        let there = timeline(before)?;
+        let last = there.clone().rfind(|y| !before.text(*y).is_empty());
+        let last = last.ok_or("nothing in the timeline before the input")?;
+        let mut rows: Vec<Row> = (there.start..=last).map(|y| Row::As(before, y)).collect();
+        rows.extend(
+            self.events
+                .iter()
+                .map(|event| Row::Is(pieces(event, &none))),
+        );
+        rows.extend(echo);
+        rows.push(Row::Is(pieces(RECEIPT, &none)));
+        let card = after.row("the input's card", |text| text == self.card)?;
+        if !here.contains(&card) {
+            return Err(format!(
+                "the input's card is on row {card}, outside {here:?}"
+            ));
+        }
+        let room = here.len() - 1;
+        let mut rows = rows.split_off(rows.len().saturating_sub(room));
+        // Fewer than there is room for: blank rows below them.
+        rows.resize_with(room, || Row::Is(Pieces::new()));
+        rows.insert(
+            usize::from(card - here.start),
+            Row::Is(pieces(&self.card, &none)),
+        );
+        // The composer's row is where it was.
+        let (editor, _) = before.cursor();
+        let mut want: Vec<Row> = (0..here.start).map(|y| Row::As(before, y)).collect();
+        want.extend(rows);
+        want.extend((here.end..after.size().0).map(|y| Row::Counts(before, y)));
+        want[usize::from(editor)] = Row::Is(pieces("> ", &none));
+        Ok(want)
+    }
 }
 
 fn docs_paragraph() -> R<String> {
@@ -505,170 +702,207 @@ fn ui_glyphs() -> R<Vec<String>> {
     Ok(glyphs)
 }
 
-/// The paragraph's characters are the joined timeline rows, and every glyph is drawn as itself.
-/// Rows are joined from their cell contents. Empty padding is already absent; a space that is part
-/// of the paragraph is kept, including one that lands at the end of a wrapped row.
-fn docs_screen(rows: &[String], paragraph: &str, glyphs: &[String]) -> Result<(), String> {
-    let flat: String = rows.iter().map(String::as_str).collect();
-    if let Some(at) = flat.find("<U+") {
-        return Err(format!(
-            "fallback text on the screen at {at}: {}",
-            flat[at..].chars().take(24).collect::<String>()
-        ));
+/// Send the draft and look once the host has it and hoh shows it.
+fn send(seat: &mut Seat, fixture: &Fixture, text: &str, before: &Look) -> R<(Look, Sent)> {
+    let since = shown_seq(before)?;
+    seat.client.deliver(b"\r")?;
+    seat.client.wait_draft("")?;
+    seat.client.bound_count(1)?;
+    fixture.sent(text, 1)?;
+    let sent = Sent::of(fixture, &since)?;
+    seat.settled(fixture).map(|after| (after, sent))
+}
+
+/// The last event `look` shows as followed.
+fn shown_seq(look: &Look) -> R<String> {
+    let row = look.row("the followed event", |text| text.contains("已跟到 "))?;
+    let text = look.text(row);
+    let (_, rest) = text.split_once("已跟到 ").ok_or("the followed event")?;
+    Ok(rest.chars().take_while(char::is_ascii_digit).collect())
+}
+
+/// The rows from `你：` to the receipt are the paragraph and then the glyph list, each character once and in its place in the
+/// text, whatever row it is on.
+fn docs_rows(
+    look: &Look,
+    paragraph: &str,
+    glyphs: &[String],
+) -> Result<std::ops::Range<u16>, String> {
+    let from = look.row("你：", |text| text.starts_with("你："))?;
+    let to = look.row("the receipt", |text| text == RECEIPT)?;
+    let shown = look.texts(from..to).concat();
+    if !shown.contains(&format!("你：{paragraph}")) {
+        return Err(format!("the paragraph is not whole\n{look}"));
     }
-    let marker = "你：";
-    let Some(start) = rows.iter().position(|row| row.contains(marker)) else {
-        return Err(format!("the timeline has no 你：\n{}", rows.join("\n")));
-    };
-    let at = rows[start]
-        .find(marker)
-        .ok_or_else(|| "the timeline row lost 你：".to_owned())?;
-    let mut body = rows[start][at + marker.len()..].to_owned();
-    if body.chars().count() < paragraph.chars().count() {
-        for row in rows.iter().skip(start + 1) {
-            body.push_str(row);
-            if body.chars().count() >= paragraph.chars().count() {
-                break;
-            }
-        }
+    match glyphs.iter().find(|glyph| !shown.contains(*glyph)) {
+        Some(glyph) => Err(format!("due is Some({:?})\n{look}", glyph.chars().next())),
+        None => Ok(from..to),
     }
-    let shown: String = body.chars().take(paragraph.chars().count()).collect();
-    if shown != paragraph {
-        return Err(format!(
-            "joined rows are {shown:?}, the paragraph is {paragraph:?}"
-        ));
-    }
-    for glyph in glyphs {
-        if !flat.contains(glyph) {
-            return Err(format!("glyph {glyph:?} is not drawn as itself"));
-        }
-    }
-    Ok(())
 }
 
 fn docs() -> R {
     let paragraph = docs_paragraph()?;
     let glyphs = ui_glyphs()?;
     let fixture = Fixture::new()?;
-    let mut term = Term {
-        rows: ROWS,
-        cols: COLS,
+    let mut seat = Seat::open(&fixture, "s3-docs")?;
+    // Tall and wide enough for the paragraph and the whole glyph list on one screen.
+    seat.resize(100, 200)?;
+    let before = seat.settled(&fixture)?;
+    let body = format!("{paragraph}\n{}", glyphs.concat());
+    seat.client
+        .deliver(format!("\x1b[200~{body}\x1b[201~").as_bytes())?;
+    seat.client.wait_draft(&body)?;
+    let (after, sent) = send(&mut seat, &fixture, &body, &before)?;
+    let check = |look: &Look| -> Result<(), String> {
+        let echo = docs_rows(look, &paragraph, &glyphs)?;
+        // Which column each of the glyphs has is the corpus's to prove; the pane shows the same rows.
+        let echo = echo.map(|y| Row::As(look, y)).collect();
+        judge(look, &sent.screen(&before, look, echo)?, before.cursor())
     };
-    let mut client = open(&fixture, "s3-docs", term.rows, term.cols)?;
-    // The event list already fills a short terminal. The paragraph and the glyph list have to be
-    // on the same screen, so the terminal is tall and wide enough for that one frame.
-    resize(&mut client, &mut term, 100, 200)?;
-    let mut body = paragraph.clone();
-    body.push('\n');
-    for glyph in &glyphs {
-        body.push_str(glyph);
-    }
-    client.send(format!("\x1b[200~{body}\x1b[201~").as_bytes())?;
-    client.wait_draft(&body)?;
-    client.send(b"\r")?;
-    client.bound_count(1)?;
-    fixture.sent(&body, 1)?;
-    client.wait_draft("")?;
-    let rows = wait_echo(&mut client, &term, "你：")?;
-    docs_screen(&rows, &paragraph, &glyphs).map_err(|e| -> Box<dyn std::error::Error> {
-        format!("{e}\n{}", rows.join("\n")).into()
-    })?;
-    // Once, after the outer screen matches: the pane's own rows, not another sample inside the wait.
-    compare_pane(&client, term.rows, term.cols, |pane| {
-        docs_screen(pane, &paragraph, &glyphs)
-    })?;
-    capture(
-        &format!("docs03-{}", transport::active_kind().id()),
-        &json!({"paragraph_chars": paragraph.chars().count(), "glyphs": glyphs.len(), "rows": rows.len()}),
-    );
-    client.close()?;
-    Ok(())
+    check(&after)?;
+    let first: String = paragraph.chars().take(1).collect();
+    seat.refuses(&after, "\x1b[1;1H|", (&first, "|"), &check)?;
+    seat.client.close()
 }
 
 fn paste_two_crlf() -> R {
     let fixture = Fixture::new()?;
-    let mut client = open(&fixture, "s3-paste", ROWS, COLS)?;
-    client.no_bound_commands()?;
-    client.send(b"\x1b[200~line1\r\nline2\x1b[201~")?;
-    client.no_bound_commands()?;
-    assert_eq!(
-        client.draft()?,
-        "line1\nline2",
-        "CR LF inside a paste joins as LF"
-    );
-    client.send(b"\r")?;
-    client.bound_count(1)?;
-    fixture.sent("line1\nline2", 1)?;
-    client.close()?;
-    Ok(())
+    let none = &picked()?.wide;
+    let mut seat = Seat::open(&fixture, "s3-paste")?;
+    let before = seat.settled(&fixture)?;
+    let (editor, _) = before.cursor();
+    seat.client.no_bound_commands()?;
+    // CR LF inside a paste joins as LF.
+    seat.key(b"\x1b[200~line1\r\nline2\x1b[201~", "line1\nline2")?;
+    // The composer has one row and shows the line the cursor is on.
+    let pasted = seat.look("the pasted lines", |look| look.composes("> line2", 7))?;
+    seat.client.no_bound_commands()?;
+    let want = but(&before, editor, pieces("> line2", none));
+    judge(&pasted, &want, (editor, 7))?;
+    let (after, sent) = send(&mut seat, &fixture, "line1\nline2", &before)?;
+    // The timeline of today draws a text's lines one behind the other (`canvas::rows` has no row for a line break); that
+    // the break is in the text sent is what `Fixture::sent` has asked the host.
+    let echo = || vec![Row::Is(pieces("你：line1line2", none))];
+    let check = |look: &Look| judge(look, &sent.screen(&before, look, echo())?, before.cursor());
+    check(&after)?;
+    seat.refuses(&after, "\x1b[1;1H|", ("line2", "line2 line2"), &check)?;
+    seat.client.close()
+}
+
+/// The look after a key that leaves `text` in the composer and the cursor at `column`: that row is `text`, whole, with
+/// blanks behind it, and every other row is what it was in `before`.
+fn edited(
+    seat: &mut Seat,
+    before: &Look,
+    key: &[u8],
+    (draft, column): (&str, u16),
+    cluster: &Item,
+) -> R<Look> {
+    seat.key(key, draft)?;
+    let text = format!("> {draft}");
+    let look = seat.look(&format!("{text:?}"), |look| {
+        look.composes(text.trim_end(), column)
+    })?;
+    let (editor, _) = before.cursor();
+    judge(
+        &look,
+        &but(before, editor, pieces(&text, cluster)),
+        (editor, column),
+    )?;
+    Ok(look)
 }
 
 fn backspace_wide() -> R {
-    let items = picked()?;
+    let cluster = &picked()?.wide;
+    let (glyph, span) = (cluster.text.as_str(), cluster.span);
     let fixture = Fixture::new()?;
-    let mut client = open(&fixture, "s3-bs", ROWS, COLS)?;
-    let cluster = &items.wide;
-    client.send(format!("ab{}", cluster.text).as_bytes())?;
-    assert_eq!(client.draft()?, format!("ab{}", cluster.text));
-    let before = prove_print(&client.pty.output(), cluster, ROWS, COLS)?;
-    client.send(b"\x7f")?;
-    assert_eq!(
-        client.draft()?,
-        "ab",
-        "one wide cluster leaves whole on backspace"
-    );
-    let after_bs = composer(&client, ROWS, COLS, "> ab", 4)?;
-    client.send(b"\x03")?;
-    assert_eq!(client.draft()?, "", "Ctrl+C clears a non-empty draft");
-    client.send(format!("{}ab", cluster.text).as_bytes())?;
-    client.send(b"\x1b[H")?;
-    client.send(b"\x1b[3~")?;
-    assert_eq!(
-        client.draft()?,
-        "ab",
-        "one wide cluster leaves whole on delete"
-    );
-    let after_del = composer(&client, ROWS, COLS, "> ab", 2)?;
-    capture(
-        &format!("backspace-{}", transport::active_kind().id()),
-        &json!({
-            "cluster": cluster.text,
-            "span": cluster.span,
-            "before": before,
-            "after_backspace": after_bs,
-            "after_delete": after_del,
-        }),
-    );
-    client.close()?;
-    Ok(())
+    let mut seat = Seat::open(&fixture, "s3-bs")?;
+    let empty = seat.settled(&fixture)?;
+    empty.lacks(cluster)?;
+    let (editor, _) = empty.cursor();
+    let whole = format!("ab{glyph}");
+    let typed = edited(
+        &mut seat,
+        &empty,
+        whole.as_bytes(),
+        (&whole, 4 + span),
+        cluster,
+    )?;
+    let deleted = edited(&mut seat, &typed, b"\x7f", ("ab", 4), cluster)?;
+    let left = |look: &Look| {
+        judge(
+            look,
+            &but(&typed, editor, pieces("> ab", cluster)),
+            (editor, 4),
+        )
+    };
+    left(&deleted)?;
+    // What a deletion may leave behind: a blank of two columns where the cluster was, a half of it, another row's cell.
+    let half: String = glyph.chars().skip(1).collect();
+    for outer in [
+        format!("\x1b[{};5H\u{3000}", editor + 1),
+        format!("\x1b[{};5H{half}", editor + 1),
+        format!("\x1b[{editor};27H{half}"),
+    ] {
+        seat.refuses(&deleted, &outer, ("> ab", "> ab\u{3000}"), &left)?;
+    }
+    let cleared = edited(&mut seat, &deleted, b"\x03", ("", 2), cluster)?;
+    let whole = format!("{glyph}ab");
+    let typed = edited(
+        &mut seat,
+        &cleared,
+        whole.as_bytes(),
+        (&whole, 4 + span),
+        cluster,
+    )?;
+    // Delete starts from a look in which the cluster stands whole behind the cursor.
+    let home = edited(&mut seat, &typed, b"\x1b[H", (&whole, 2), cluster)?;
+    edited(&mut seat, &home, b"\x1b[3~", ("ab", 2), cluster)?;
+    seat.client.close()
 }
 
-/// The composer row's cells equal `want`, and the cursor column is the oracle's. Cells are the
-/// proof; the column is where the spans say the cursor stands, read from vt100 after the line's bytes.
-fn composer(client: &Client, rows: u16, cols: u16, want: &str, column: u16) -> R<Value> {
-    let painted = screen_rows(&client.pty.output(), rows, cols)?;
-    let row = painted
-        .iter()
-        .rposition(|line| line.trim_end().starts_with(PROMPT))
-        .ok_or("no composer row")?;
-    let got = painted[row].trim_end();
-    if got != want {
-        return Err(format!("composer {got:?}, oracle {want:?}\n{}", painted.join("\n")).into());
-    }
-    let mut parser = vt100_parser(rows, cols)?;
-    parser.process(&client.pty.output());
-    let (y, x) = parser.screen().cursor_position();
-    if y != u16::try_from(row)? || x != column {
-        return Err(format!("cursor ({y}, {x}), oracle ({row}, {column}) for {want:?}").into());
-    }
-    let mut cells = Vec::new();
-    for col in 0..cols.min(column.saturating_add(4)) {
-        let (wide, cont, text) = cell_flags(parser.screen(), y, col);
-        if wide || cont || !text.is_empty() {
-            cells.push(json!({"col": col, "wide": wide, "continuation": cont, "text": text}));
-        }
-    }
-    Ok(json!({"row": row, "text": got, "cursor": [y, x], "cells": cells}))
+fn open(fixture: &Fixture, label: &str, rows: u16, cols: u16) -> R<Client> {
+    let tap = tap_path(fixture, label);
+    let mut client = Client::launch_client(
+        &fixture.world,
+        &fixture.run,
+        label,
+        Some(&tap),
+        rows,
+        cols,
+        &[],
+    )?;
+    client.wait_ready(&fixture.run, rows, cols)?;
+    Ok(client)
+}
+
+/// Every path has a tap file. tmux fills it with `pipe-pane` before hoh starts. Direct and ssh
+/// leave it for the test to fill from the pty after the shell is ready.
+fn tap_path(fixture: &Fixture, label: &str) -> PathBuf {
+    fixture.world.root().join(format!("{label}.tap"))
+}
+
+fn screen_rows(bytes: &[u8], rows: u16, cols: u16) -> R<Vec<String>> {
+    let mut parser = vt100::Parser::new(cells_of(rows)?, cells_of(cols)?, 0);
+    parser.process(bytes);
+    Ok((0..rows)
+        .map(|y| {
+            (0..cols)
+                .map(|x| cell_contents(parser.screen(), y, x))
+                .collect::<String>()
+        })
+        .collect())
+}
+
+fn cell_contents(screen: &vt100::Screen, y: u16, x: u16) -> String {
+    screen
+        .cell(y, x)
+        .map(|cell| cell.contents().to_owned())
+        .unwrap_or_default()
+}
+
+fn joined_rows(rows: &[String]) -> String {
+    rows.iter().map(|row| row.trim_end()).collect()
 }
 
 fn submit_bytes() -> R {
@@ -907,269 +1141,98 @@ fn hex_bytes(bytes: &[u8]) -> String {
 }
 
 fn move_resize() -> R {
-    let items = picked()?;
-    let cluster = &items.wide;
+    let cluster = &picked()?.wide;
+    let (glyph, span) = (cluster.text.as_str(), cluster.span);
     let fixture = Fixture::new()?;
-    let mut term = Term {
-        rows: ROWS,
-        cols: COLS,
+    let mut seat = Seat::open(&fixture, "s3-move")?;
+    let empty = seat.settled(&fixture)?;
+    empty.lacks(cluster)?;
+    // The cluster's first and last column before the move and after it: [`holds`] counts them from the row's first.
+    let typed = edited(
+        &mut seat,
+        &empty,
+        glyph.as_bytes(),
+        (glyph, 2 + span),
+        cluster,
+    )?;
+    let home = edited(&mut seat, &typed, b"\x1b[H", (glyph, 2), cluster)?;
+    let moved = edited(&mut seat, &home, b"x", (&format!("x{glyph}"), 3), cluster)?;
+    edited(&mut seat, &moved, b"\x03", ("", 2), cluster)?;
+
+    const WIDE: (u16, u16) = (40, 100);
+    const NARROW: (u16, u16) = (30, 40);
+    let line = format!("{}{glyph}", "a".repeat(60));
+    seat.resize(WIDE.0, WIDE.1)?;
+    let before = seat.settled(&fixture)?;
+    seat.key(format!("\x1b[200~{line}\x1b[201~").as_bytes(), &line)?;
+    let (first, sent) = send(&mut seat, &fixture, &line, &before)?;
+    let echo = |cols: u16| wrapped(pieces(&format!("你：{line}"), cluster), cols);
+    let (editor, _) = before.cursor();
+    let at_first = |look: &Look| {
+        let echo = echo(WIDE.1).into_iter().map(Row::Is).collect();
+        judge(look, &sent.screen(&before, look, echo)?, (editor, 2))
     };
-    let mut client = open(&fixture, "s3-move", term.rows, term.cols)?;
-    client.send(cluster.text.as_bytes())?;
-    assert_eq!(client.draft()?, cluster.text);
-    let typed = prove_print(&client.pty.output(), cluster, term.rows, term.cols)?;
-    client.send(b"\x1b[H")?;
-    client.send(b"x")?;
-    let moved_text = format!("x{}", cluster.text);
-    assert_eq!(client.draft()?, moved_text);
-    let moved = prove_print(&client.pty.output(), cluster, term.rows, term.cols)?;
-    let before_col = cursor_column(&typed, "the typed cluster")?;
-    let after_col = cursor_column(&moved, "the moved cluster")?;
-    if after_col != before_col + 1 {
-        return Err(format!(
-            "cluster cursor column {before_col} then {after_col}, expected a move of one column"
+    at_first(&first)?;
+
+    // Narrower than the line. hoh shows its small frame: a title, the timeline, the composer, a hint.
+    seat.resize(NARROW.0, NARROW.1)?;
+    let narrow = seat.look("the line in two rows", |look| {
+        look.composes(">", 2) && look.row("你：", |text| text.starts_with("你：")).is_ok()
+    })?;
+    let at_narrow = |look: &Look| -> Result<(), String> {
+        let last = NARROW.0 - 1;
+        // The input's card is cut to the row in the small frame; it is the one row that is.
+        let cut = |text: &str| {
+            text.strip_suffix('…')
+                .is_some_and(|text| text.starts_with("输入 ") && sent.card.starts_with(text))
+        };
+        let card = look.row("the input's card", cut)?;
+        let without = |look: &Look, rows: std::ops::Range<u16>, card: u16| -> Vec<String> {
+            rows.filter(|y| *y != card).map(|y| look.text(y)).collect()
+        };
+        let wide_card = first.row("the input's card", |text| text == sent.card)?;
+        let all = without(&first, timeline(&first)?, wide_card);
+        the_end_of(&all, &without(look, 1..last - 1, card)).map_err(|e| format!("{e}\n{look}"))?;
+        let echo = echo(NARROW.1);
+        let mut want = vec![Row::Is(pieces("窗口过小", cluster))];
+        want.extend(
+            (1..last - 2 - u16::try_from(echo.len()).unwrap_or(0)).map(|y| Row::As(look, y)),
+        );
+        want.extend(echo.into_iter().map(Row::Is));
+        for text in [RECEIPT, "> ", "输入 / Ctrl+C退出"] {
+            want.push(Row::Is(pieces(text, cluster)));
+        }
+        judge(look, &want, (last - 1, 2))
+    };
+    at_narrow(&narrow)?;
+
+    seat.resize(WIDE.0, WIDE.1)?;
+    let again = seat.settled(&fixture)?;
+    let at_last = |look: &Look| {
+        at_first(look)?;
+        judge(
+            look,
+            &but(&first, editor, pieces("> ", cluster)),
+            (editor, 2),
         )
-        .into());
-    }
-    client.send(b"\x03")?;
-    // The pty is created at 120×30. Asking for that size again does not change the pane, so HoH
-    // keeps the compact frame it painted first (窗口过小, about 32 columns). A different size is
-    // what the docs clause applies before it reads the screen.
-    const WIDE_ROWS: u16 = 40;
-    const WIDE_COLS: u16 = 100;
-    resize_pinned(&mut client, &mut term, WIDE_ROWS, WIDE_COLS)?;
-    let prefix = "a".repeat(60);
-    let line = format!("{prefix}{}", cluster.text);
-    client.send(format!("\x1b[200~{line}\x1b[201~").as_bytes())?;
-    client.wait_draft(&line)?;
-    client.send(b"\r")?;
-    client.bound_count(1)?;
-    fixture.sent(&line, 1)?;
-    client.wait_draft("")?;
-    let wide_head = oracle_rows(&user_pieces(&line, cluster), cluster, term.cols)
-        .into_iter()
-        .next()
-        .map(|row| row.text)
-        .filter(|text| !text.is_empty())
-        .ok_or("the wide oracle row is empty")?;
-    wait_echo(&mut client, &term, &wide_head)?;
-    let wide_rows = await_timeline(&mut client, &term, &line, cluster)?;
-    // Narrower than the line (68 columns) and different from the wide size, so the pane changes.
-    resize_pinned(&mut client, &mut term, ROWS, 40)?;
-    let wrapped = await_timeline(&mut client, &term, &line, cluster)?;
-    let wrapped_len = wrapped["oracle_rows"]
-        .as_array()
-        .ok_or("wrapped oracle_rows is missing")?
-        .len();
-    if wrapped_len < 2 {
-        return Err(format!("the line did not wrap at {} columns: {wrapped}", term.cols).into());
-    }
-    // Once, after the outer rows match. Not the 100-column state and not inside the wait.
-    pane_timeline(&client, &term, &line, cluster)?;
-    resize_pinned(&mut client, &mut term, WIDE_ROWS, WIDE_COLS)?;
-    let unwrapped = await_timeline(&mut client, &term, &line, cluster)?;
-    pane_timeline(&client, &term, &line, cluster)?;
-    capture(
-        &format!("move-resize-{}", transport::active_kind().id()),
-        &json!({
-            "cluster": cluster.text,
-            "span": cluster.span,
-            "typed": typed,
-            "moved": moved,
-            "wide": wide_rows,
-            "wrapped": wrapped,
-            "unwrapped": unwrapped,
-        }),
-    );
-    client.close()?;
-    Ok(())
-}
-
-fn user_pieces(line: &str, cluster: &Item) -> Vec<(String, u16)> {
-    let mut pieces = vec![("你".to_owned(), 2u16), ("：".to_owned(), 2)];
-    let mut rest = line;
-    while !rest.is_empty() {
-        if let Some(stripped) = rest.strip_prefix(&cluster.text) {
-            pieces.push((cluster.text.clone(), cluster.span));
-            rest = stripped;
-            continue;
-        }
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
-        pieces.push((ch.to_string(), 1));
-        rest = &rest[ch.len_utf8()..];
-    }
-    pieces
-}
-
-struct RowPlan {
-    text: String,
-    /// Column of the cluster on this row. A byte index is not a column: `你` is three bytes and two columns.
-    cluster_at: Option<u16>,
-}
-
-fn oracle_rows(pieces: &[(String, u16)], cluster: &Item, width: u16) -> Vec<RowPlan> {
-    let mut rows = vec![RowPlan {
-        text: String::new(),
-        cluster_at: None,
-    }];
-    let mut col = 0u16;
-    for (text, span) in pieces {
-        if col > 0 && col.saturating_add(*span) > width {
-            rows.push(RowPlan {
-                text: String::new(),
-                cluster_at: None,
-            });
-            col = 0;
-        }
-        let Some(row) = rows.last_mut() else {
-            break;
-        };
-        if text == &cluster.text {
-            row.cluster_at = Some(col);
-        }
-        row.text.push_str(text);
-        col = col.saturating_add(*span);
-    }
-    rows
-}
-
-fn orphan_continuation(screen: &vt100::Screen, y: u16, cols: u16) -> Result<(), String> {
-    let mut in_wide = false;
-    for x in 0..cols {
-        let (wide, cont, _) = cell_flags(screen, y, x);
-        if cont && !in_wide {
-            return Err(format!("half cell at row {y} column {x}"));
-        }
-        in_wide = wide || cont;
-    }
-    Ok(())
-}
-
-/// A resize paint can still be arriving when the first read runs. Fence until the rows match a
-/// fresh draw, or two seconds have passed and the last mismatch is the error.
-fn await_timeline(client: &mut Client, term: &Term, line: &str, cluster: &Item) -> R<Value> {
-    let end = Instant::now() + Duration::from_secs(2);
-    loop {
-        match timeline_rows(client, term, line, cluster) {
-            Ok(value) => return Ok(value),
-            Err(err) if Instant::now() >= end => return Err(err),
-            Err(_) => client.fence()?,
-        }
-    }
-}
-
-fn timeline_rows(client: &Client, term: &Term, line: &str, cluster: &Item) -> R<Value> {
-    let want = oracle_rows(&user_pieces(line, cluster), cluster, term.cols);
-    let rows = screen_rows(&client.pty.output(), term.rows, term.cols)?;
-    let flat = joined_rows(&rows);
-    let head = match want.first() {
-        Some(row) if !row.text.is_empty() => row.text.as_str(),
-        _ => return Err("the oracle has no head row".into()),
     };
-    let start = rows
-        .iter()
-        .position(|row| row.trim_end() == head || row.trim_end().starts_with(head))
-        .ok_or_else(|| format!("timeline has no row {head:?}\n{}", rows.join("\n")))?;
-    if start + want.len() > rows.len() {
-        return Err(format!("timeline ends before {} oracle rows", want.len()).into());
-    }
-    for (offset, expected) in want.iter().enumerate() {
-        let got = rows[start + offset].trim_end();
-        if got != expected.text {
-            return Err(format!(
-                "row {} is {got:?}, a fresh draw at {} columns is {:?}\n{}",
-                start + offset,
-                term.cols,
-                expected.text,
-                rows.join("\n")
-            )
-            .into());
-        }
-    }
-    let shown = rows
-        .iter()
-        .filter(|row| row.contains(&cluster.text))
-        .count();
-    let fresh = want
-        .iter()
-        .filter(|row| row.text.contains(&cluster.text))
-        .count();
-    if shown != fresh {
-        return Err(format!(
-            "cluster {:?} is on {shown} rows, a fresh draw has {fresh}",
-            cluster.text
-        )
-        .into());
-    }
-    if flat.contains("<U+") {
-        return Err("the wide cluster was drawn as a fallback".into());
-    }
-    let mut parser = vt100_parser(term.rows, term.cols)?;
-    parser.process(&client.pty.output());
-    for (offset, expected) in want.iter().enumerate() {
-        let y = u16::try_from(start + offset)?;
-        orphan_continuation(parser.screen(), y, term.cols)?;
-        let Some(column) = expected.cluster_at else {
-            continue;
-        };
-        let (wide, _, _) = cell_flags(parser.screen(), y, column);
-        // vt100 keeps at most two columns in one cell, so a span-4 cluster is several cells.
-        // Their contents joined are the cluster; one cell's contents are not.
-        if cluster.span >= 2 && !wide {
-            return Err(format!("row {y} column {column} is not a wide head").into());
-        }
-        let mut joined = String::new();
-        for dx in 0..cluster.span {
-            let (wide_dx, cont, tail) = cell_flags(parser.screen(), y, column + dx);
-            if dx == 1 && cluster.span >= 2 {
-                clean_continuation(cont, &tail).map_err(|e| format!("row {y}: {e}"))?;
-            }
-            if cont && tail.chars().any(|c| !c.is_whitespace()) {
-                return Err(format!("row {y} column {} still holds {tail:?}", column + dx).into());
-            }
-            if !cont && dx > 0 && cluster.span >= 2 && !wide_dx && !tail.is_empty() {
-                return Err(
-                    format!("row {y} column {} cut the cluster ({tail:?})", column + dx).into(),
-                );
-            }
-            joined.push_str(&tail);
-        }
-        if joined != cluster.text {
-            return Err(format!(
-                "row {y} columns {column}..{} are {joined:?}, not the cluster",
-                column + cluster.span
-            )
-            .into());
-        }
-    }
-    let next = start + want.len();
-    if next < rows.len() {
-        orphan_continuation(parser.screen(), u16::try_from(next)?, term.cols)?;
-        if rows[next].contains(&cluster.text) {
-            return Err(format!("old tail remains on row {next}: {:?}", rows[next]).into());
-        }
-    }
-    Ok(json!({
-        "columns": term.cols,
-        "oracle_rows": want.iter().map(|row| &row.text).collect::<Vec<_>>(),
-        "screen_from": start,
-    }))
-}
+    at_last(&again)?;
 
-/// The line with the cluster removed once. A scalar left behind is not that line.
-fn cluster_left_whole(before: &str, cluster: &str, after: &str) -> Result<(), String> {
-    let Some(at) = before.find(cluster) else {
-        return Err("the line does not hold the cluster".into());
-    };
-    let want = format!("{}{}", &before[..at], &before[at + cluster.len()..]);
-    if after != want {
-        return Err(format!(
-            "remaining {after:?} is not the line with the whole cluster gone ({want:?})"
-        ));
+    // What a resize may leave behind: a half of the cluster on the row below, where the narrow line ended, or beside it.
+    let half: String = glyph.chars().skip(1).collect();
+    let looks: [(&Look, &Judge); 3] = [
+        (&first, &at_first),
+        (&narrow, &at_narrow),
+        (&again, &at_last),
+    ];
+    for (look, judge) in looks {
+        let receipt = look.row("the receipt", |text| text == RECEIPT)?;
+        for (y, x) in [(receipt + 1, 27), (receipt, 30), (3, 30)] {
+            let pane = (RECEIPT, &*format!("{RECEIPT}          {half}"));
+            seat.refuses(look, &format!("\x1b[{y};{x}H{half}"), pane, judge)?;
+        }
     }
-    Ok(())
+    seat.client.close()
 }
 
 fn panic_exit() -> R {
@@ -1415,77 +1478,6 @@ fn modes_closed(bytes: &[u8]) -> Result<Value, String> {
     Ok(Value::Object(report))
 }
 
-fn cursor_column(value: &Value, what: &str) -> R<u64> {
-    value["cursor_after_bytes"]
-        .get(1)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| format!("{what} has no cursor column").into())
-}
-
-fn compare_pane(
-    client: &Client,
-    rows: u16,
-    cols: u16,
-    check: impl FnOnce(&[String]) -> Result<(), String>,
-) -> R {
-    let captured = super::tmux::capture_pane(client)
-        .map_err(|error| format!("{error}\nouter:\n{}", screen_text(client, rows, cols)))?;
-    let preview = captured
-        .as_ref()
-        .and_then(|lines| lines.first().map(String::as_str));
-    judge_pane(transport::active_kind().tmux(), preview)?;
-    let Some(lines) = captured else {
-        return Ok(());
-    };
-    check(&lines).map_err(|error| -> Box<dyn std::error::Error> {
-        format!(
-            "{error}\nouter:\n{}\npane:\n{}",
-            screen_text(client, rows, cols),
-            lines.join("\n")
-        )
-        .into()
-    })
-}
-
-fn pane_timeline(client: &Client, term: &Term, line: &str, cluster: &Item) -> R {
-    compare_pane(client, term.rows, term.cols, |rows| {
-        oracle_text(rows, line, cluster, term.cols)
-    })
-}
-
-fn oracle_text(rows: &[String], line: &str, cluster: &Item, cols: u16) -> Result<(), String> {
-    let want = oracle_rows(&user_pieces(line, cluster), cluster, cols);
-    let head = match want.first() {
-        Some(row) if !row.text.is_empty() => row.text.as_str(),
-        _ => return Err("the oracle has no head row".into()),
-    };
-    let start = rows
-        .iter()
-        .position(|row| row.trim_end() == head || row.trim_end().starts_with(head))
-        .ok_or_else(|| format!("pane has no row {head:?}\n{}", rows.join("\n")))?;
-    if start + want.len() > rows.len() {
-        return Err(format!("pane ends before {} oracle rows", want.len()));
-    }
-    for (offset, expected) in want.iter().enumerate() {
-        let got = rows[start + offset].trim_end();
-        if got != expected.text {
-            return Err(format!(
-                "pane row {} is {got:?}, a fresh draw at {cols} columns is {:?}",
-                start + offset,
-                expected.text
-            ));
-        }
-    }
-    let flat = joined_rows(rows);
-    if flat.contains("<U+") {
-        return Err("the wide cluster was drawn as a fallback on the pane".into());
-    }
-    if !flat.contains(&cluster.text) {
-        return Err("the pane cut the cluster".into());
-    }
-    Ok(())
-}
-
 fn find_all(hay: &[u8], needle: &[u8]) -> Vec<usize> {
     hay.windows(needle.len())
         .enumerate()
@@ -1515,18 +1507,37 @@ pub(crate) fn run(clause: &str) -> R {
 
 /// Permanent negatives: the judge rejects a broken screen, a cut cluster, a scalar deletion and an
 /// unclosed bracketed-paste mode. They pass when the judge refuses; they do not open a PTY.
-#[test]
-fn test_015_01_judge_negative_fallback_marker() {
-    let rows = vec!["你：<U+0041>".to_owned()];
-    let err = docs_screen(&rows, "A", &[]).expect_err("a fallback marker must be refused");
-    assert!(err.contains("<U+"), "{err}");
+/// A look at a terminal of this size that got `stream`.
+#[cfg(test)]
+fn shown(rows: u16, cols: u16, stream: &str) -> R<(Eyes, Look)> {
+    let mut eyes = Eyes::new(rows, cols)?;
+    eyes.feed(stream.as_bytes())?;
+    let look = eyes.look(None);
+    Ok((eyes, look))
 }
 
 #[test]
-fn test_015_01_judge_negative_joined_paragraph() {
-    let rows = vec!["你：顶部".to_owned()];
-    let err = docs_screen(&rows, "顶部：项目", &[]).expect_err("a short join must be refused");
-    assert!(err.contains("joined rows"), "{err}");
+fn test_015_01_judge_negative_fallback_marker() -> R {
+    let glyphs = ["◇".to_owned()];
+    let (_, good) = shown(4, 40, &format!("你：顶部◇\r\n{RECEIPT}"))?;
+    docs_rows(&good, "顶部", &glyphs)?;
+    let (_, look) = shown(4, 40, &format!("你：顶部<U+25C7>\r\n{RECEIPT}"))?;
+    let err = docs_rows(&look, "顶部", &glyphs).expect_err("a fallback marker must be refused");
+    assert!(err.contains("due is Some('◇')"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn test_015_01_judge_negative_joined_paragraph() -> R {
+    // Short, twice, and with a character of its own that stands on another row (R-108).
+    for rows in ["你：顶部", "你：顶部：顶部：项目", "你：顶部：项目\r\n部"] {
+        let (_, look) = shown(6, 40, &format!("{rows}\r\n{RECEIPT}"))?;
+        let err = docs_rows(&look, "顶部：项目", &[]).expect_err("another text must be refused");
+        assert!(err.contains("due is") || err.contains("begin"), "{err}");
+    }
+    let (_, broken) = shown(6, 40, &format!("你：顶部：\r\n项目\r\n{RECEIPT}"))?;
+    docs_rows(&broken, "顶部：项目", &[])?;
+    Ok(())
 }
 
 #[test]
@@ -1537,27 +1548,83 @@ fn test_015_01_judge_negative_unclosed_paste() {
 }
 
 #[test]
-fn test_015_01_judge_negative_cut_span() {
-    // A cell that is not a continuation, or a continuation that still holds a character, is a cut cluster.
-    let err = clean_continuation(false, "x").expect_err("a cut cluster must be refused");
-    assert!(err.contains("continuation"), "{err}");
-    let dirty = clean_continuation(true, "x").expect_err("a dirty continuation must be refused");
-    assert!(dirty.contains("continuation"), "{dirty}");
-    assert!(clean_continuation(true, "").is_ok());
+fn test_015_01_judge_negative_cut_span() -> R {
+    let cluster = picked()?.wide;
+    let glyph = &cluster.text;
+    let (_, before) = shown(3, 20, "> ")?;
+    let want = || but(&before, 0, pieces(&format!("> {glyph}"), &cluster));
+    let (_, whole) = shown(3, 20, &format!("> {glyph}"))?;
+    judge(&whole, &want(), (0, 2 + cluster.span))?;
+    // Written over its second column, its last scalar gone, a column further right, in one column too many.
+    for wrong in [
+        format!("> {glyph}\x1b[1;4Hx"),
+        format!("> {}", glyph.chars().take(1).collect::<String>()),
+        format!(">  {glyph}"),
+        format!("> {glyph}\u{3000}"),
+    ] {
+        let (_, look) = shown(3, 20, &format!("{wrong}\x1b[1;{}H", 3 + cluster.span))?;
+        let err = judge(&look, &want(), (0, 2 + cluster.span)).expect_err("a cut cluster");
+        assert!(err.contains("outer row 0"), "{err}");
+    }
+    Ok(())
 }
 
 #[test]
-fn test_015_01_judge_negative_scalar_deletion() {
+fn test_015_01_judge_negative_scalar_deletion() -> R {
     // The cluster is the classifier's safe4, not a hand-written span. A deletion that keeps one
     // scalar of it is not the line with the whole cluster gone.
-    let items = picked().expect("classifier clusters");
-    let cluster = items.wide.text;
-    let before = format!("ab{cluster}");
-    let cut: String = before.chars().take(before.chars().count() - 1).collect();
-    let err = cluster_left_whole(&before, &cluster, &cut)
-        .expect_err("a scalar left behind must be refused");
-    assert!(err.contains("whole cluster"), "{err}");
-    assert!(cluster_left_whole(&before, &cluster, "ab").is_ok());
+    let cluster = picked()?.wide;
+    let (_, before) = shown(3, 20, &format!("> ab{}\r\nrow", cluster.text))?;
+    let want = || but(&before, 0, pieces("> ab", &cluster));
+    let (_, gone) = shown(3, 20, "> ab\r\nrow\x1b[1;5H")?;
+    judge(&gone, &want(), (0, 4))?;
+    for left in cluster
+        .text
+        .chars()
+        .map(String::from)
+        .chain(["\u{3000}".to_owned()])
+    {
+        for stream in [
+            format!("> ab{left}\r\nrow\x1b[1;5H"),
+            format!("> ab\r\nrow{left}\x1b[1;5H"),
+        ] {
+            let (_, look) = shown(3, 20, &stream)?;
+            judge(&look, &want(), (0, 4)).expect_err("a scalar left behind must be refused");
+        }
+    }
+    Ok(())
+}
+
+/// S3-6: the outer terminal has each size from the byte on at which the test gave it. Fed with one size throughout, or with
+/// the next size a byte early or late, these streams show something else.
+#[test]
+fn t07s4b2c_a_look_resizes_at_its_byte() -> R {
+    let mut eyes = Eyes::new(2, 4)?;
+    // Four columns: the fifth letter wraps. Ten: it does not.
+    let (first, second) = ("abcde", "\x1b[2J\x1b[Habcde");
+    eyes.sizes.push((first.len(), 2, 10));
+    let stream = format!("{first}{second}");
+    assert!(eyes.feed(&stream.as_bytes()[..3])?);
+    assert_eq!(eyes.look(None).texts(0..2), ["abc", ""]);
+    assert!(eyes.feed(first.as_bytes())?);
+    let narrow = eyes.look(None);
+    assert_eq!(
+        (narrow.texts(0..2), narrow.size()),
+        (vec!["abcd".to_owned(), "e".to_owned()], (2, 10))
+    );
+    assert!(eyes.feed(stream.as_bytes())?);
+    let wide = eyes.look(None);
+    assert_eq!(wide.texts(0..2), ["abcde", ""]);
+    assert!(!eyes.feed(stream.as_bytes())?);
+    // The same from the beginning, in one piece.
+    let again = eyes.altered(stream.as_bytes(), &wide, "")?;
+    assert_eq!(
+        (again.texts(0..2), again.cursor()),
+        (wide.texts(0..2), wide.cursor())
+    );
+    let again = eyes.altered(stream.as_bytes(), &narrow, "")?;
+    assert_eq!(again.texts(0..2), narrow.texts(0..2));
+    Ok(())
 }
 
 /// A copy is proven only by the export's bytes. No file, or any other bytes, is a failure.
@@ -1591,7 +1658,7 @@ fn judge_stty(before: &str, after: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn judge_pane(tmux: bool, pane: Option<&str>) -> Result<(), String> {
+fn judge_pane(tmux: bool, pane: Option<&[String]>) -> Result<(), String> {
     if tmux && pane.is_none() {
         return Err("a tmux path has no pane capture".into());
     }
@@ -1664,7 +1731,7 @@ fn test_015_01_judge_negative_pane_unread() {
     let err = judge_pane(true, None).expect_err("a tmux path with no pane capture must be refused");
     assert!(err.contains("pane"), "{err}");
     assert!(judge_pane(false, None).is_ok());
-    assert!(judge_pane(true, Some("row")).is_ok());
+    assert!(judge_pane(true, Some(&["row".to_owned()])).is_ok());
 }
 
 #[test]
