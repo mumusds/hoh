@@ -20,9 +20,9 @@ pub const BARRIER: u16 = 999;
 pub struct Replies {
     pub bytes: Vec<u8>,
     pub dsr: u64,
-    pub marker: u64,
-    /// The screen at the last LOOK, as it was at that byte: tmux puts its cursor back right behind it.
-    pub live: Option<vt100::Screen>,
+    /// Each marker and the screen as it was at that byte: right behind it tmux sets its terminal again, with the cursor at
+    /// home, and then puts the cursor back.
+    pub seen: Vec<(u16, vt100::Screen)>,
 }
 
 impl vt100::Callbacks for Replies {
@@ -41,11 +41,10 @@ impl vt100::Callbacks for Replies {
             self.dsr += 1;
         }
         // A passthrough marker is only a place in the output; it supplies no cursor or cell values.
-        if i1.is_none() && i2.is_none() && c == 'n' && params == [&[LOOK][..]] {
-            self.live = Some(screen.clone());
-        }
-        if i1.is_none() && i2.is_none() && c == 'n' && params == [&[BARRIER][..]] {
-            self.marker += 1;
+        for marker in [LOOK, BARRIER] {
+            if i1.is_none() && i2.is_none() && c == 'n' && params == [&[marker][..]] {
+                self.seen.push((marker, screen.clone()));
+            }
         }
     }
 }
@@ -422,8 +421,11 @@ mod tests {
                 .as_bytes(),
         );
         let after = screen(parser.screen(), &item);
-        let live = parser.callbacks_mut().live.take().unwrap();
-        let live = screen(&live, &item);
+        let seen = &parser.callbacks().seen;
+        let [(LOOK, live)] = &seen[..] else {
+            panic!("LOOK is one marker and no BARRIER: {} seen", seen.len());
+        };
+        let live = screen(live, &item);
         let left = Cell(1, 3, vec![76], false, false);
         assert!(!live.cells.contains(&left), "{live:?}");
         assert_eq!(live.cursor, [1, 6], "{live:?}");
@@ -431,7 +433,6 @@ mod tests {
         let head = |column| Cell(1, column, vec![-1, -2], true, false);
         assert!(live.cells.contains(&head(4)), "{live:?}");
         assert!(after.cells.contains(&head(5)), "{after:?}");
-        assert_eq!(parser.callbacks().marker, 0, "LOOK is no BARRIER");
     }
 
     /// T07S4-R-151: two screens are the same where each position holds the same cell; how many cells they have, and that
