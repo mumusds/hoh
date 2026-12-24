@@ -267,3 +267,37 @@ fn t07s4_a_directory_this_test_did_not_make_is_not_removed() -> R {
     assert_eq!(still?, b"theirs");
     Ok(())
 }
+
+/// T07S4-R-202: the test above in a process whose number somebody else's directory carries already. The directory is made
+/// for that process here, by the shell it replaces.
+#[test]
+fn t07s4_the_collision_test_removes_nobody_else_s_directory() -> R {
+    let ours = directory("taken");
+    let ours = ours.to_str().ok_or("a path")?;
+    let number = format!("-{}-", std::process::id());
+    let (front, back) = ours.split_once(&number).ok_or("no process number")?;
+    let plant = r#"mkdir -p "${1%/*}" && mkdir "$1-$$-$2" && echo prior > "$1-$$-$2/prior" || exit 97
+        exec "$0" --exact t07s4_a_directory_this_test_did_not_make_is_not_removed"#;
+    let run = Command::new("sh")
+        .args(["-c", plant])
+        .arg(std::env::current_exe()?)
+        .args([front, back])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let theirs = PathBuf::from(format!("{front}-{}-{back}", run.id()));
+    let status = run.wait_with_output()?.status;
+    assert_ne!(status.code(), Some(97), "no directory of its own");
+    let prior = std::fs::read(theirs.join("prior"));
+    // Only what the shell made.
+    let _ = std::fs::remove_file(theirs.join("prior"));
+    let _ = std::fs::remove_dir(&theirs);
+    let prior = prior.map_err(|error| error.to_string());
+    assert_eq!(
+        prior,
+        Ok(b"prior\n".to_vec()),
+        "the test ended with {status}"
+    );
+    Ok(())
+}
