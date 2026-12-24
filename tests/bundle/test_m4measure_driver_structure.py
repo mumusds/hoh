@@ -21,7 +21,7 @@ Amendment 1 A1.6, Amendment 2 B9, Amendment 3 C1.3, C2.3 and C3), on test_m4meas
 
 What this test is: a LEXICAL TRIPWIRE, not a proof (Amendment 3 C3). The proof that the published journal is the
 replayed code's is the replay's byte equality (C2, C5)."""
-import functools, re, unittest
+import functools, itertools, re, unittest
 from helpers import ROOT
 
 from test_m4measure_proxy_structure import BY_NAME, DIR, RECORDS, Source, hits_in, module_hits, owner_name
@@ -271,10 +271,13 @@ class T10S2BR6DriverStructure(unittest.TestCase):
         for name in SCENARIOS:
             text = (DIR / name).read_text(encoding='utf-8')
             anchor = '        if self.section.env.term() {\n'
-            self.assertEqual(text.count(anchor), 1, name)
-            for mutant, (snippet, token) in SCENARIO_MUTANTS.items():
-                with self.subTest(program=name, mutant=mutant):
-                    hits, _ = scenario_hits(name, text.replace(anchor, f'        {snippet}\n{anchor}', 1))
+            parts = text.split(anchor)
+            self.assertGreater(len(parts), 1, name)
+            for at, (mutant, (snippet, token)) in itertools.product(range(1, len(parts)), SCENARIO_MUTANTS.items()):
+                with self.subTest(program=name, place=at, mutant=mutant):
+                    planted = f'{anchor.join(parts[:at])}        {snippet}\n{anchor}{anchor.join(parts[at:])}'
+                    self.assertEqual(len(planted), len(text) + len(snippet) + 9)
+                    hits, _ = scenario_hits(name, planted)
                     self.assertTrue(any(f' {token} ' in h or h.endswith(f' {token}') for h in hits), hits)
 
     def test_s2b_r6b_env_module_mutants_are_each_a_named_hit(self):
