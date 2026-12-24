@@ -200,6 +200,21 @@ fn events(f: &Frame) -> Vec<u64> {
     f.rows.iter().filter_map(|s| event(s)).collect()
 }
 
+fn loaded(f: &Frame) -> R<u64> {
+    f.rows
+        .iter()
+        .rev()
+        .find_map(|r| {
+            r.split_once("已载入事件 ")?
+                .1
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
+        .ok_or_else(|| "missing T05 loaded event count".into())
+}
+
 fn selected(row: &str) -> bool {
     row.trim_start().starts_with("> ")
 }
@@ -409,6 +424,7 @@ struct Script<'a, 's, 'e, E: Env> {
     section: &'s mut Section<'e, E>,
     last: Option<Confirmation<'a>>,
     stamp: i64,
+    frame_end: u64,
 }
 
 fn edited(f: &Frame) -> bool {
@@ -419,7 +435,25 @@ fn cursor(f: &Frame) -> bool {
     edited(f) && f.end == End::ShowCup && f.cursor == SIZE.cursor_after(&DRAFT[..DRAFT.len() - 1])
 }
 
-impl<'a, E: Env> Script<'a, '_, '_, E> {
+impl<'a, 's, 'e, E: Env> Script<'a, 's, 'e, E> {
+    fn new(plan: &'a Plan, section: &'s mut Section<'e, E>) -> Self {
+        Self {
+            plan,
+            frame_end: section.parsed,
+            section,
+            last: None,
+            stamp: 0,
+        }
+    }
+
+    fn feed(&mut self, read: i64, bytes: &[u8]) -> Vec<(Frame, u64, i64)> {
+        let frames = self
+            .section
+            .screen
+            .feed_each(bytes, &mut |end, _, _| self.frame_end = end);
+        self.section.log_frames(read, bytes.len(), frames)
+    }
+
     fn frame(&self) -> R<&Frame> {
         self.section
             .screen
@@ -435,12 +469,20 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
 
     // The previous input must hold through every later completed frame, including frames
     // after its first hit in the same chunk and the drain up to the next action.
-    fn check(&mut self) -> R {
+    fn drain(&mut self) {
         while let Some((read, bytes)) = self.section.next_ready() {
-            for (frame, _, _) in self.section.feed(read, &bytes) {
+            for (frame, _, _) in self.feed(read, &bytes) {
                 self.observe(&frame);
             }
         }
+    }
+
+    fn check(&mut self) -> R {
+        self.drain();
+        self.confirm()
+    }
+
+    fn confirm(&mut self) -> R {
         if self.section.ended_at.is_some() {
             return Err(Stop::Invalid("T05 terminal ended".into()).into());
         }
@@ -461,20 +503,97 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         Ok(())
     }
 
+    // Check after choosing coordinates, before recording or writing the press.
+    // Even a chunk without a frame end invalidates the choice. Finish that
+    // redraw through Env so file replay makes exactly the same decision.
+    fn row_update(&mut self, deadline: i64) -> R<Option<(i64, Vec<u8>)>> {
+        if self.section.env.term() {
+            return Err(Stop::Signal.into());
+        }
+        if self.section.env.clock() >= deadline {
+            return Err(Stop::Invalid("T05 unfinished redraw".into()).into());
+        }
+        let chunk = if self.frame_end == self.section.parsed {
+            self.section.next_ready()
+        } else {
+            Some(
+                self.section
+                    .next(deadline)?
+                    .ok_or_else(|| Stop::Invalid("T05 unfinished redraw".into()))?,
+            )
+        };
+        if self.section.ended_at.is_some() {
+            return Err(Stop::Invalid("T05 terminal ended".into()).into());
+        }
+        Ok(chunk)
+    }
+
+    fn history_page(&self, action: &Action<'_>) -> R<Option<u64>> {
+        if !matches!(action, Action::Scroll(true)) {
+            return Ok(None);
+        }
+        // T05's initial upward wheels fetch older pages (feed::tail and
+        // history_query both page by 100). A short page exhausts this Run.
+        // Subtract the known barrier appends before testing the page size.
+        // The project watermark can include other Runs, so a full page is
+        // ambiguous: fail closed if no reply arrives by the original deadline.
+        let f = self.frame()?;
+        let added = watermark(f)
+            .and_then(|w| w.checked_sub(self.plan.watermark))
+            .ok_or("missing T05 append watermark")?;
+        let count = loaded(f)?;
+        let initial = count.checked_sub(added).ok_or("invalid T05 event count")?;
+        Ok((initial < self.plan.watermark && initial.is_multiple_of(100)).then_some(count))
+    }
+
+    fn position<T>(&mut self, choose: impl Fn(&Frame) -> R<T>) -> R<T> {
+        let deadline = self.section.env.clock().saturating_add(2 * SECOND);
+        loop {
+            let choice = choose(self.frame()?);
+            let Some((read, bytes)) = self.row_update(deadline)? else {
+                return choice;
+            };
+            for (frame, _, _) in self.feed(read, &bytes) {
+                self.observe(&frame);
+            }
+        }
+    }
+
     fn input(
         &mut self,
         action: Action<'_>,
         name: impl Into<String>,
         predicate: impl Fn(&Frame) -> bool + 'a,
     ) -> R {
-        self.check()?;
-        let name = name.into();
+        let plan = self.plan;
+        let encoded = match action {
+            Action::Click(_)
+            | Action::Open(_, true)
+            | Action::Wheel(..)
+            | Action::Scroll(_)
+            | Action::Return(..) => self.position(|f| action.encode(f, plan))?,
+            _ => {
+                self.drain();
+                action.encode(self.frame()?, plan)?
+            }
+        };
+        self.send(action, encoded, name.into(), predicate)
+    }
+
+    fn send(
+        &mut self,
+        action: Action<'_>,
+        (key, bytes): (&str, Vec<u8>),
+        name: String,
+        predicate: impl Fn(&Frame) -> bool + 'a,
+    ) -> R {
+        self.confirm()?;
         let holds = move |f: &Frame| edited(f) && predicate(f);
         let before = self.frame()?;
         if holds(before) {
             return Err(Stop::Invalid(format!("T05 already satisfied: {name}")).into());
         }
-        let (key, bytes) = action.encode(before, self.plan)?;
+        let mut pending = self.history_page(&action)?;
         let (input, start) = self.section.input_line(key, name.clone(), true);
         self.section.write_input(&bytes)?;
         // Only the two-opening functional probe may use the debug matrix's longer
@@ -497,17 +616,18 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         };
         let mut turn = start;
         loop {
-            let until = if detents > 0 {
+            let until = if detents > 0 && pending.is_none() {
                 deadline.min(turn.saturating_add(250 * MS))
             } else {
                 deadline
             };
-            let Some((read, bytes)) = self.section.next(until)? else {
+            let (read, bytes) = if let Some(chunk) = self.section.next(until)? {
+                chunk
+            } else {
                 turn = self.section.env.clock();
                 if detents == 0 || turn >= deadline || self.section.ended_at.is_some() {
                     break;
                 }
-                detents -= 1;
                 let frame = self.frame()?;
                 let wheel = match action {
                     Action::Scroll(older) => Action::Scroll(older),
@@ -519,11 +639,24 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
                         continue;
                     }
                 };
-                let (_, bytes) = wheel.encode(frame, self.plan)?;
-                self.section.write_input(&bytes)?;
-                continue;
+                let encoded = wheel.encode(frame, self.plan);
+                // A queued frame may itself acknowledge the arrow or wheel.
+                // Run it through the ordinary first-hit logic before deciding.
+                if let Some(chunk) = self.row_update(deadline)? {
+                    chunk
+                } else {
+                    pending = self.history_page(&wheel)?;
+                    detents -= 1;
+                    self.section.write_input(&encoded?.1)?;
+                    continue;
+                }
             };
-            for (frame, seq, at) in self.section.feed(read, &bytes) {
+            for (frame, seq, at) in self.feed(read, &bytes) {
+                if let Some(count) = pending
+                    && loaded(&frame)? > count
+                {
+                    pending = None;
+                }
                 if hit.is_some() {
                     stable &= holds(&frame);
                 } else if holds(&frame) {
@@ -557,6 +690,18 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
                     holds: Box::new(holds),
                     stable,
                 });
+                // Keep the first visible scroll's original stamp and outcome.
+                // A local paint can move rows before the page reanchors them.
+                if let Some(count) = pending {
+                    while loaded(self.frame()?)? <= count {
+                        let Some((read, bytes)) = self.section.next(deadline)? else {
+                            return Err(Stop::Required("T05 history page".into()).into());
+                        };
+                        for (frame, _, _) in self.feed(read, &bytes) {
+                            self.observe(&frame);
+                        }
+                    }
+                }
                 return Ok(());
             }
         } else {
@@ -581,15 +726,23 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
     fn reveal(&mut self, text: &str, older: bool) -> R {
         let end = self.section.env.clock().saturating_add(12 * SECOND);
         for _ in 0..=20 {
-            let f = self.frame()?;
-            if unique(f, text).is_some() {
+            let action = Action::Scroll(older);
+            let plan = self.plan;
+            let Some((encoded, prior)) = self.position(|f| {
+                if unique(f, text).is_some() {
+                    return Ok(None);
+                }
+                Ok(Some((action.encode(f, plan)?, events(f))))
+            })?
+            else {
                 return Ok(());
-            }
+            };
             if self.section.env.clock() >= end {
                 break;
             }
-            let prior = events(f);
-            self.input(Action::Scroll(older), "reveal", move |f| events(f) != prior)?;
+            self.send(action, encoded, "reveal".into(), move |f| {
+                events(f) != prior
+            })?;
         }
         Err(Stop::Required("T05 unique visible row".into()).into())
     }
@@ -599,7 +752,7 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
             // Do not pair M1 with either press. Time and incoming redraws both come from Env.
             let until = self.stamp.saturating_add(410 * MS);
             while let Some((read, bytes)) = self.section.next(until)? {
-                for (f, _, _) in self.section.feed(read, &bytes) {
+                for (f, _, _) in self.feed(read, &bytes) {
                     self.observe(&f);
                 }
             }
@@ -616,27 +769,27 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         // line. Its body would paint below the viewport. Approach from the adjacent
         // older page instead, before M1, without selecting or opening the target.
         if b.kind == "message" && events(self.frame()?).last() == Some(&b.seq) {
-            let prior = events(self.frame()?);
-            self.input(Action::Scroll(true), "history", move |f| {
+            let action = Action::Scroll(true);
+            let plan = self.plan;
+            let (encoded, prior) = self.position(|f| Ok((action.encode(f, plan)?, events(f))))?;
+            self.send(action, encoded, "history".into(), move |f| {
                 let next = events(f);
                 next != prior && next.last().is_some_and(|&seq| seq < b.seq)
             })?;
             self.reveal(&label, false)?;
-            // A queued history reply can re-anchor this page. Consume it before
-            // choosing a neighbor and locate the target again from the new frame.
-            let until = self.stamp.saturating_add(300 * MS);
-            while let Some((read, bytes)) = self.section.next(until)? {
-                for (f, _, _) in self.section.feed(read, &bytes) {
-                    self.observe(&f);
-                }
-            }
-            self.reveal(&label, true)?;
         }
-        let other = neighbor(self.frame()?, &label)?;
-        let row = other.clone();
-        self.input(Action::Click(&other), "neighbor", move |f| {
-            collapsed(f) && unique(f, &row).is_some_and(|i| selected(&f.rows[i]))
+        let plan = self.plan;
+        let (encoded, other) = self.position(|f| {
+            let row = neighbor(f, &label)?;
+            Ok((Action::Click(&row).encode(f, plan)?, row))
         })?;
+        let row = other.clone();
+        self.send(
+            Action::Click(&other),
+            encoded,
+            "neighbor".into(),
+            move |f| collapsed(f) && unique(f, &row).is_some_and(|i| selected(&f.rows[i])),
+        )?;
         self.input(Action::Click(&label), "M1", move |f| {
             b.chosen(f) && collapsed(f) && !f.rows.iter().any(|r| selected(r) && r.contains(&other))
         })?;
@@ -758,7 +911,7 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
             let Some((read, bytes)) = self.section.next(end)? else {
                 return Err(Stop::Required(id).into());
             };
-            for (frame, _, _) in self.section.feed(read, &bytes) {
+            for (frame, _, _) in self.feed(read, &bytes) {
                 self.observe(&frame);
             }
         }
@@ -786,12 +939,7 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
 
 impl Plan {
     pub(super) fn execute<E: Env>(&self, section: &mut Section<'_, E>) -> R {
-        let mut script = Script {
-            plan: self,
-            section,
-            last: None,
-            stamp: 0,
-        };
+        let mut script = Script::new(self, section);
         script.check()?;
         let frame = script.frame()?;
         if watermark(frame) != Some(self.watermark)
@@ -839,6 +987,8 @@ mod tests {
         queue: RefCell<VecDeque<(i64, Vec<u8>)>>,
         clicks: RefCell<Vec<u64>>,
         split: bool,
+        drop_page: bool,
+        double_click: bool,
     }
 
     fn paint(top: u64, loaded: u64, picked: u64) -> Vec<u8> {
@@ -900,18 +1050,30 @@ mod tests {
             }
         }
         fn write(&self, bytes: &[u8]) -> rustix::io::Result<usize> {
-            if bytes.starts_with(b"\x1b[<64;") {
+            if bytes == b"\x1b[A" {
+                // The returning selection starts painting before the 250 ms
+                // detent. Its end arrives just after it. A wheel would hide it.
+                let mut frame = paint(217, 384, 220);
+                self.schedule(240, frame.drain(..frame.len() - 6).collect());
+                self.schedule(260, frame);
+            } else if bytes.starts_with(b"\x1b[<64;") {
                 // Either the local scroll paints before history, or history has
                 // painted but the next redraw straddles the reader's chunks.
-                let mut first = paint(218, if self.split { 284 } else { 200 }, 0);
-                let mut moved = paint(217, 284, 0);
+                let mut first = paint(218, if self.split { 384 } else { 300 }, 0);
+                let mut moved = paint(217, 384, 0);
                 if self.split {
                     first.extend(moved.drain(..moved.len() - 6));
                 }
                 println!("wheel: 10ms #219 y=4 #220 y=5; redraw: 90ms #219 y=5 #220 y=6");
                 self.schedule(10, first);
-                self.schedule(90, moved);
+                if !self.drop_page {
+                    self.schedule(90, moved);
+                }
             } else {
+                assert!(
+                    !bytes.starts_with(b"\x1b[<65;"),
+                    "extra wheel while the returning selection is painting"
+                );
                 let sgr = std::str::from_utf8(bytes).unwrap();
                 let y: u64 = sgr
                     .strip_prefix("\x1b[<0;3;")
@@ -921,13 +1083,15 @@ mod tests {
                     .0
                     .parse()
                     .unwrap();
+                let pair = format!("\x1b[<0;3;{y}M\x1b[<0;3;{y}m");
+                assert_eq!(sgr, pair.repeat(if self.double_click { 2 } else { 1 }));
                 let picked = 217 + y - 3;
                 println!(
                     "press at {}ms y={y} handled on redrawn rows: > #{picked}",
                     self.clock() / MS
                 );
                 self.clicks.borrow_mut().push(picked);
-                self.schedule(100, paint(217, 284, picked));
+                self.schedule(100, paint(217, 384, picked));
             }
             Ok(bytes.len())
         }
@@ -985,15 +1149,8 @@ mod tests {
         }
     }
 
-    fn prepare(split: bool) -> R {
-        let env = Terminal {
-            split,
-            ..Terminal::default()
-        };
-        let mut section = Section::new(&env)?;
-        section.phase(SIZE);
-        section.feed(0, &paint(353, 200, 0));
-        let plan = Plan {
+    fn plan() -> Plan {
+        Plan {
             scenario: NAME.into(),
             exec_id: String::new(),
             project: String::new(),
@@ -1019,13 +1176,19 @@ mod tests {
                 first_hit: vec![],
                 last_hit: vec![],
             }),
+        }
+    }
+
+    fn prepare(split: bool) -> R {
+        let env = Terminal {
+            split,
+            ..Terminal::default()
         };
-        let mut script = Script {
-            plan: &plan,
-            section: &mut section,
-            last: None,
-            stamp: 0,
-        };
+        let mut section = Section::new(&env)?;
+        section.phase(SIZE);
+        section.feed(0, &paint(263, 300, 0));
+        let plan = plan();
+        let mut script = Script::new(&plan, &mut section);
         let error = script.mouse(&plan.blocks[0]).unwrap_err();
         let (why, _) = stopped(&*error);
         env.line("stop", None, json!({"why":why}));
@@ -1037,6 +1200,7 @@ mod tests {
         );
         assert_eq!(*env.clicks.borrow(), [219, 220], "{why}");
         assert_eq!(why, "signal");
+        assert_eq!(script.stamp, 290 * MS);
         assert!(plan.blocks[0].chosen(frame));
         Ok(())
     }
@@ -1049,5 +1213,90 @@ mod tests {
     #[test]
     fn test_012_01_neighbor_rechecks_a_split_redraw() -> R {
         prepare(true)
+    }
+
+    #[test]
+    fn test_012_01_m1_recomputes_the_encoded_position() -> R {
+        let env = Terminal::default();
+        let mut section = Section::new(&env)?;
+        section.phase(SIZE);
+        section.feed(0, &paint(218, 384, 219));
+        let mut moved = paint(217, 384, 219);
+        env.schedule(0, moved.drain(..moved.len() - 6).collect());
+        env.schedule(20, moved);
+        let plan = plan();
+        let target = &plan.blocks[0];
+        let mut script = Script::new(&plan, &mut section);
+        script.input(Action::Click(&target.label()), "M1", |f| target.chosen(f))?;
+        assert_eq!(*env.clicks.borrow(), [220]);
+        assert_eq!(script.stamp, 120 * MS);
+        Ok(())
+    }
+
+    #[test]
+    fn test_012_01_return_finishes_the_arrow_frame_before_a_detent() -> R {
+        let env = Terminal::default();
+        let mut section = Section::new(&env)?;
+        section.phase(SIZE);
+        section.feed(0, &paint(263, 384, 264));
+        let plan = plan();
+        let target = &plan.blocks[0];
+        let mut script = Script::new(&plan, &mut section);
+        script.input(
+            Action::Return(false, &target.label()),
+            "return message",
+            |f| target.chosen(f),
+        )?;
+        assert_eq!(script.stamp, 260 * MS);
+        Ok(())
+    }
+
+    #[test]
+    fn test_012_01_missing_history_stops_before_the_click() -> R {
+        let env = Terminal {
+            drop_page: true,
+            ..Terminal::default()
+        };
+        let mut section = Section::new(&env)?;
+        section.phase(SIZE);
+        section.feed(0, &paint(263, 300, 0));
+        let plan = plan();
+        let mut script = Script::new(&plan, &mut section);
+        let error = script.mouse(&plan.blocks[0]).unwrap_err();
+        assert_eq!(
+            stopped(&*error).0,
+            "predicate: required input T05 history page not seen"
+        );
+        assert_eq!(script.stamp, 10 * MS, "keep the first local scroll paint");
+        assert_eq!(env.clock(), 2 * SECOND);
+        assert!(env.clicks.borrow().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_012_01_an_unanswered_opening_is_never_retried() -> R {
+        let env = Terminal {
+            double_click: true,
+            ..Terminal::default()
+        };
+        let mut section = Section::new(&env)?;
+        section.phase(SIZE);
+        section.feed(0, &paint(218, 384, 220));
+        // The redraw straddles the end of the M1 guard. The terminal echoes
+        // the selection but never opens the body.
+        let mut moved = paint(217, 384, 220);
+        env.schedule(400, moved.drain(..moved.len() - 6).collect());
+        env.schedule(430, moved);
+        let plan = plan();
+        let mut script = Script::new(&plan, &mut section);
+        let error = script.opening(&plan.blocks[0], 1).unwrap_err();
+        assert!(
+            stopped(&*error)
+                .0
+                .starts_with("predicate: required input t05-first/message/1/")
+        );
+        assert_eq!(*env.clicks.borrow(), [220]);
+        assert_eq!(env.clock(), (430 + 2000 + 100) * MS);
+        Ok(())
     }
 }

@@ -989,12 +989,12 @@ impl<'e, E: Env> Section<'e, E> {
         Ok(line)
     }
 
-    /// Apply one chunk to the screen; its `out` line is the parse's stamp (O1: written after the parser consumed the
-    /// chunk, by the code that ran the parse) with the chunk's read time; then a `frame` line per frame end it held,
-    /// in order (r2 F1), each the pending input's (else the phase's). The frames with their lines' seq and stamps.
-    fn feed(&mut self, read: i64, bytes: &[u8]) -> Vec<(Frame, u64, i64)> {
-        let frames = self.screen.feed(bytes);
-        self.parsed += bytes.len() as u64;
+    /// Journal one parsed chunk from either program. O1: only after the parser consumed it, stamp
+    /// the out line with its read time, then log each frame end in order (r2 F1) against the pending
+    /// input or phase. Both paths return the frames with their lines' sequence numbers and stamps.
+    fn log_frames(&mut self, read: i64, len: usize, frames: Vec<Frame>) -> Vec<(Frame, u64, i64)> {
+        // The offset includes any bytes of the next frame in this chunk.
+        self.parsed += len as u64;
         if self.env.scanning() {
             self.decoded(&frames);
         }
@@ -1726,6 +1726,14 @@ fn end_child(child: &mut Child, seconds: i64) -> Value {
 
 mod t05;
 mod t10;
+
+impl<E: Env> Section<'_, E> {
+    /// Ordinary parser path. T05 also observes frame-end offsets via Screen::feed_each.
+    fn feed(&mut self, read: i64, bytes: &[u8]) -> Vec<(Frame, u64, i64)> {
+        let frames = self.screen.feed(bytes);
+        self.log_frames(read, bytes.len(), frames)
+    }
+}
 
 /// The same tagged plan is parsed at admission and from the digest-bound bytes on replay.
 /// The original editor plan remains an array. An object is the plan of the scenario its `scenario` tag names, each with a

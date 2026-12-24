@@ -81,6 +81,13 @@ def matrix(model, rows, plan):
                       for b in plan['blocks'] for n, key in enumerate(['double_click', 'enter'], 1)]
     assert copies == [f"t05-copy/{b['kind']}/{b['bytes']}/{b['sha256']}/{b['block_id']}" for b in plan['blocks']]
     assert [r['outcome'] for r in rows if r['kind'] == 'settle'] == ['quiet', 'quiet']
+    # Diagnostic only. These gaps include ordinary processing as well as any
+    # history or split-frame wait. Keep M1's existing double-click guard separate.
+    gaps = dict(scroll=0, click=0, double_click=0, wheel=0, arrow=0)
+    for (_, _, frame), (sent, _, _) in zip(inputs, inputs[1:]):
+        if sent['key'] in gaps:
+            gaps[sent['key']] += sent['mono_ns'] - frame['mono_ns']
+    print('before row inputs ns', gaps, flush=True)
     print('driver samples', len(samples), 'openings', len(opened), 'copies', len(copies), flush=True)
 
 
