@@ -1,6 +1,6 @@
 //! AC-012-01. T05 supplies expectations, never terminal commands. Both the PTY run and replay
 //! execute this program over Section's Env, including holds, partial writes and every frame end.
-use super::{Env, MS, Opts, R, SECOND, Section, Size, Stop, digest, hold_file, holds};
+use super::{Env, MS, Opts, R, SECOND, Section, Size, Stop, digest, hold_file, holds, names_run};
 use crate::screen::{End, Frame, editor_text};
 use serde::Deserialize;
 use serde_json::json;
@@ -943,7 +943,7 @@ impl Plan {
         script.check()?;
         let frame = script.frame()?;
         if watermark(frame) != Some(self.watermark)
-            || !frame.rows[0].contains(&format!("run {} ", self.run_id))
+            || !names_run(frame, &self.run_id)
             || !has(frame, "已连接")
         {
             return Err(Stop::Invalid("T05 attach identity".into()).into());

@@ -12,7 +12,9 @@
 //! sample, however fast; every other key is an input sample, however slow. A search key is an input: its sample ends at
 //! the first screen that shows that key's own effect (the prompt, the query so far, the status the client draws for the
 //! query); the hit it leads to is a reach, a `sight` line of the frame that shows it (lead ruling Q6).
-use super::{Env, MS, Opts, Predicate, R, SECOND, Section, Size, Stop, burst_file, holds};
+use super::{
+    Env, MS, Opts, Predicate, R, SECOND, Section, Size, Stop, burst_file, holds, names_run,
+};
 use crate::screen::{End, Frame, editor_text};
 use serde::Deserialize;
 use serde_json::json;
@@ -999,7 +1001,7 @@ impl Plan {
             loaded: false,
         };
         script.check()?;
-        if !script.frame()?.rows[0].contains(&format!("run {} ", self.run_id)) {
+        if !names_run(script.frame()?, &self.run_id) {
             return Err(Stop::Invalid("T10 attach identity".into()).into());
         }
         // The scope's marker shows once the focus has moved: from here on every screen names its scope.
