@@ -434,6 +434,29 @@ mod tests {
         assert_eq!(parser.callbacks().marker, 0, "LOOK is no BARRIER");
     }
 
+    /// T07S4-R-151: two screens are the same where each position holds the same cell; how many cells they have, and that
+    /// each of one is somewhere in the other, does not say so.
+    #[test]
+    fn t07s4_two_screens_are_the_same_only_position_by_position() {
+        let left = Cell(1, 4, vec![76], false, false);
+        let item = Cell(1, 5, vec![-1], false, false);
+        let of = |cells: &[&Cell]| Screen {
+            cursor: [1, 6],
+            cells: cells.iter().map(|cell| (*cell).clone()).collect(),
+        };
+        let pane = Pane {
+            origin: [0, 0],
+            cursor: [1, 6],
+            rows: Vec::new(),
+        };
+        let outer = of(&[&left, &item]);
+        assert!(!live_differs(&of(&[&item, &left]), &outer, &pane));
+        assert!(live_differs(&of(&[&left, &left]), &outer, &pane));
+        assert!(live_differs(&outer, &of(&[&left, &left]), &pane));
+        assert!(live_differs(&of(&[&left]), &outer, &pane));
+        assert!(live_differs(&outer, &of(&[&left]), &pane));
+    }
+
     #[test]
     fn a_repositioned_cursor_does_not_hide_cells_beyond_the_span() {
         // Fault: a wrapper presents eight occupied cells but repositions its cursor to column two.
