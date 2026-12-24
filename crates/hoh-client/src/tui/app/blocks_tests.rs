@@ -1630,6 +1630,7 @@ fn s5a_q3_a_focus_block_unseen_in_the_workspace_probes_its_length_only_when_open
 mod fix1;
 mod fix2;
 mod fix3;
+mod t10e;
 
 mod fix4;
 mod fix5;
