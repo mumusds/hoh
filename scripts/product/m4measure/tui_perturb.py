@@ -2,14 +2,15 @@
 call (capture=on) change what the instrument measures, against the arm that keeps the live journals alone
 (`m4_measure tui --no-capture`, capture=off)?
 
-The order is ABABAB: PAIRS pairs, each the on arm then the off arm, each arm one run of AC-015-05's input scenario.
+DC-B7-RATE: alternating on-off and off-on pairs. Each quiet arm runs AC-015-05's input scenario once.
 `facts` gives one arm's numbers with ONE reader for both arms: their live journals, the only record the off arm has.
 They are a diagnostic of the instrument: no Model is built here, no converter reads them, and an off arm's run stays refused
-by every converter (tui_rules R4 `run.capture`). `verdict` holds each pair and size to A1.8's bounds. The bounds are a
-validity check of the tool, not a product threshold: outside one, the numbers are reported and nothing is run again.
+by every converter (tui_rules R4 `run.capture`). Each p95 difference is bounded. Each size's mean rate drop has a one-sided
+95% bound. These bounds check the instrument. Only WITHIN passes, with no retry.
 
 `loaded_facts` and `loaded_verdict` hold the same two arms to the same bounds under the event load (S2-C): the scenario
-t10-block's paced inputs, unpaced inputs inside a burst, and the attach with its paging.
+t10-block's paced inputs, repeated unpaced groups inside bursts, and the attach with its paging.
+T05 keeps its own three on-off pairs and its per-kind verdict.
 
 `Watch` is what the journals cannot say, read the same way in both arms: the slice's `memory.current`, each producer's peak
 RSS (VmHWM), and when each producer ended (a pidfd's readiness). A producer's write-out time is from its last journal line
@@ -22,6 +23,7 @@ import json
 import math
 import os
 import re
+import statistics
 import threading
 from pathlib import Path
 
@@ -34,6 +36,11 @@ from deadline import Deadline
 
 ARMS = ('on', 'off')
 PAIRS = 3
+QUIET_PAIRS = 48  # DC-B7-RATE B3, docs/m4-fixture-verification.md
+LOADED_REPEATS = None  # B5 stop: the study found dependent repetitions at 180x40.
+_DEFAULT_PAIRS = object()
+# Student's t, one-sided 95%, keyed by sample size (df = n - 1). Fixed design choices only.
+T95 = {12: 1.795884819, 24: 1.713871528, 36: 1.689572458, 48: 1.677926722}
 BLOCK_DIFF_NS = 50_000_000  # Q13: the event bound on first-screen p95 for each kind, in both directions
 P95_DIFF_NS = 10_000_000     # the input p95 difference at most, either way (A1.8: 10% of AC-015-05's 100 ms)
 RATE_DROP = 0.05             # the input rate's drop at most (A1.8)
@@ -95,8 +102,8 @@ def _sizes(run, inputs: int) -> dict:
     return sizes
 
 
-def loaded_facts(unpaced: Path, session: Path, arm: str, watches: dict, inputs: int) -> dict:
-    """The numbers of one arm of the loaded A/B (S2-C, plan section 6), from the live journals of its two runs, or Unusable:
+def loaded_facts(unpaced: list[Path], session: Path, arm: str, watches: dict, inputs: int) -> dict:
+    """The numbers of one arm of the loaded A/B (S2-C, plan section 6), from the live journals of all its runs, or Unusable:
 
     - `unpaced`: the default plan's inputs, `inputs` a size, each sent once the one before it was seen, inside one burst a
       size: p95 and rate, as `facts` gives them;
@@ -104,17 +111,19 @@ def loaded_facts(unpaced: Path, session: Path, arm: str, watches: dict, inputs: 
     - `paging`: the same run's attach to its first screen, its Home and End before the load, its page keys under it: one p95
       over all of them.
 
-    Both runs' inputs of a size lie inside their load by the proxy's event lines (tui_judge.pace_clause's own rule). What
+    All runs' inputs of a size lie inside their load by the proxy's event lines (tui_judge.pace_clause's own rule). What
     needs an event's marker on the screen is not run before S3-A."""
-    both, run, first = _read(unpaced, arm, watches['unpaced'])
-    spans = {size: (len(mine), mine[0].start, mine[-1].start, mine[-1].visible) for size, mine in run['samples'] if mine}
-    out = dict(capture=arm, unpaced=_sizes(run, inputs), load={'unpaced': _covered(both, spans)})
+    out = dict(capture=arm, unpaced=[])
+    for i, path in enumerate(unpaced, 1):
+        both, run, watch = _read(path, arm, watches[f'unpaced-{i}'])
+        spans = {size: (len(mine), mine[0].start, mine[-1].start, mine[-1].visible) for size, mine in run['samples'] if mine}
+        out['unpaced'].append(dict(repetition=i, sizes=_sizes(run, inputs), load=_covered(both, spans), watched=watch))
     both, run, second = _read(session, arm, watches['session'])
     paced = dict(run['paced'])
     if set(paced) != set(judge.TERMINAL_SIZES) or any(len(rows) < inputs or None in [r[2] for r in rows]
                                                       for rows in paced.values()):
         raise Unusable(f'the paced inputs of {sorted(paced)}: {inputs} confirmed ones a size needed')
-    out['load']['session'] = _covered(both, {size: (len(rows), rows[0][1], rows[-1][1], rows[-1][2]) for size, rows in paced.items()})
+    out['load'] = _covered(both, {size: (len(rows), rows[0][1], rows[-1][1], rows[-1][2]) for size, rows in paced.items()})
     out['paced'] = tui_judge.paced_figures(run['paced'])
     pages = [s.frame - s.action for s in run['sights'] if s.via == 'page']
     pages += [s.visible - s.start for _, mine in run['samples'] for s in mine if s.input == 'paced_page']
@@ -122,7 +131,7 @@ def loaded_facts(unpaced: Path, session: Path, arm: str, watches: dict, inputs: 
         raise Unusable('no page of the session')
     screen = run['attach'][1] - run['attach'][0]
     out['paging'] = dict(first_screen_ns=screen, pages=len(pages), p95_ns=judge.p95([screen, *pages]))
-    return dict(out, watched=dict(unpaced=first, session=second), event_p95=dict(NOT_YET), merge_windows=dict(NOT_YET))
+    return dict(out, watched=second, event_p95=dict(NOT_YET), merge_windows=dict(NOT_YET))
 
 
 def _covered(both, spans: dict) -> dict:
@@ -142,40 +151,107 @@ def _covered(both, spans: dict) -> dict:
     return got['max_gap_ns']
 
 
+def order(pairs: int) -> list[str]:
+    """Capture settings in execution order; neither sorting arms nor choosing the first arm after the run is allowed."""
+    return [capture for i in range(pairs) for capture in (ARMS[::-1] if i % 2 else ARMS)]
+
+
+def rate_bound(drops: list[float]) -> dict:
+    """One size in one scenario. The caller checks the complete, predeclared series before reduction."""
+    n = len(drops)
+    if n not in T95 or any(type(x) is not float or not math.isfinite(x) for x in drops):
+        raise Unusable('incomplete or invalid rate series')
+    mean = statistics.mean(drops)
+    sd = statistics.stdev(drops)
+    t = T95[n]
+    half = t * sd / math.sqrt(n)
+    lower, upper = mean - half, mean + half
+    if not math.isfinite(lower) or not math.isfinite(upper):
+        raise Unusable('non-finite rate bound')
+    status = 'WITHIN' if upper <= RATE_DROP else 'OUTSIDE' if lower > RATE_DROP else 'UNDECIDED'
+    return dict(n=n, mean=mean, sd=sd, t=t, half=half, lower=lower, upper=upper, status=status)
+
+
+def _paired(arms, count):
+    if (not isinstance(arms, list) or not all(isinstance(a, dict) for a in arms)
+            or [a.get('capture') for a in arms] != order(count)):
+        raise Unusable(f'expected {count} alternating pairs starting on-off')
+    for i in range(count):
+        a, b = arms[2 * i:2 * i + 2]
+        on, off = (a, b) if a['capture'] == 'on' else (b, a)
+        yield i + 1, on, off
+
+
+def _row(pair, scenario, size, on, off, **extra):
+    if any(type(x['p95_ns']) is not int or x['p95_ns'] < 0 for x in (on, off)):
+        raise Unusable(f'{scenario}: invalid p95')
+    diff = on['p95_ns'] - off['p95_ns']
+    row = dict(pair=pair, scenario=scenario, size=size, p95_diff_ns=diff, p95_within=abs(diff) <= P95_DIFF_NS, **extra)
+    if size is not None:
+        key = 'rate_hz' if scenario == 'paced' else 'rate_per_s'
+        if any(type(x[key]) is not float or not math.isfinite(x[key]) or x[key] <= 0 for x in (on, off)):
+            raise Unusable(f'{scenario}: invalid {key}')
+        row['rate_drop'] = (off[key] - on[key]) / off[key]
+        if not math.isfinite(row['rate_drop']):
+            raise Unusable(f'{scenario}: non-finite drop')
+    return row
+
+
+def _verdict(rows, scenario, n):
+    rates = {}
+    for size in judge.TERMINAL_SIZES:
+        drops = [r['rate_drop'] for r in rows if r['scenario'] == scenario and r['size'] == size]
+        if len(drops) != n:
+            raise Unusable(f'{scenario} {size}: expected {n} drops')
+        rates[size] = rate_bound(drops)
+    statuses = {rate['status'] for rate in rates.values()}
+    if 'OUTSIDE' in statuses or not all(r['p95_within'] for r in rows):
+        status = 'OUTSIDE'
+    else:
+        status = 'UNDECIDED' if 'UNDECIDED' in statuses else 'WITHIN'
+    return dict(status=status, rows=rows, rates=rates, bounds=dict(p95_diff_ns=P95_DIFF_NS, rate_drop=RATE_DROP))
+
+
+def _check_load(run):
+    for size in judge.TERMINAL_SIZES:
+        gap = run['load'][size]
+        if type(gap) is not int or not 0 <= gap <= tui_judge.MAX_LOAD_GAP_NS:
+            raise Unusable(f'{size}: invalid load gap')
+
+
+def loaded_repeats() -> int:
+    """Refuse the formal row before launch as well as at judgment when B5 has no independent design."""
+    if LOADED_REPEATS is None:
+        raise Unusable('DC-B7-RATE B5: between-process variation exceeds within-process variation at 180x40')
+    return LOADED_REPEATS
+
+
 def loaded_verdict(arms: list, pairs: int = PAIRS) -> dict:
-    """A1.8's bounds over the loaded arms in the order they ran: per pair the paced inputs' p95 of each size (their rate is
-    the schedule's: reported), the unpaced ones' p95 and rate, and the paging p95. No scenario stands in for another. An arm
-    counts only with its load's largest gap under both runs' inputs of both sizes, within the clause's own bound."""
-    if type(pairs) is not int or pairs < 1 or not isinstance(arms, list) or not all(isinstance(a, dict) for a in arms):
-        raise Unusable(f'{pairs!r} pairs of arms, each its facts, needed')
-    if [a.get('capture') for a in arms] != list(ARMS) * pairs:
-        raise Unusable(f'the arms ran as {[a.get("capture") for a in arms]}, not {pairs} pair(s) of {ARMS}')
+    """One paced session per arm (scheduled rate reported only). Match unpaced repetition i to i in the other arm."""
+    repeats = loaded_repeats()
+    if type(pairs) is not int or pairs != PAIRS:
+        raise Unusable('expected three loaded pairs')
     rows = []
     try:
-        for gap in [arm['load'][run][size] for arm in arms for run in ('unpaced', 'session') for size in judge.TERMINAL_SIZES]:
-            if type(gap) is not int or not 0 <= gap <= tui_judge.MAX_LOAD_GAP_NS:
-                raise ValueError(f'load: {gap!r}')
-        for k in range(pairs):
-            on, off = arms[2 * k:2 * k + 2]
-            for scenario, size in [(s, z) for s in ('paced', 'unpaced') for z in judge.TERMINAL_SIZES] + [('paging', None)]:
-                a, b = ((arm[scenario] if size is None else arm[scenario][size]) for arm in (on, off))
-                if any(type(x['p95_ns']) is not int or x['p95_ns'] < 0 for x in (a, b)):
-                    raise ValueError(f'{scenario}: p95_ns')
-                diff = a['p95_ns'] - b['p95_ns']
-                row = dict(pair=k + 1, scenario=scenario, size=size, p95_diff_ns=diff, p95_within=abs(diff) <= P95_DIFF_NS)
-                if size is not None:
-                    key = 'rate_hz' if scenario == 'paced' else 'rate_per_s'
-                    if any(type(x[key]) is not float or not math.isfinite(x[key]) or x[key] <= 0 for x in (a, b)):
-                        raise ValueError(f'{scenario}: {key}')
-                    row['rate_drop'] = (b[key] - a[key]) / b[key]
-                if scenario == 'unpaced':
-                    row['rate_within'] = row['rate_drop'] <= RATE_DROP
-                rows.append(row)
+        for pair, on, off in _paired(arms, PAIRS):
+            for arm in (on, off):
+                _check_load(arm)
+                runs = arm['unpaced']
+                if not isinstance(runs, list) or len(runs) != repeats:
+                    raise Unusable('wrong number of unpaced groups')
+                for i, run in enumerate(runs, 1):
+                    if type(run['repetition']) is not int or run['repetition'] != i:
+                        raise Unusable('unpaced groups out of order')
+                    _check_load(run)
+            for size in judge.TERMINAL_SIZES:
+                rows.append(_row(pair, 'paced', size, on['paced'][size], off['paced'][size]))
+            rows.append(_row(pair, 'paging', None, on['paging'], off['paging']))
+            for a, b in zip(on['unpaced'], off['unpaced'], strict=True):
+                for size in judge.TERMINAL_SIZES:
+                    rows.append(_row(pair, 'unpaced', size, a['sizes'][size], b['sizes'][size], repetition=a['repetition']))
     except (KeyError, TypeError, ValueError) as exc:
-        raise Unusable(f'incomplete loaded facts: {type(exc).__name__}: {exc}') from None
-    within = all(r['p95_within'] and r.get('rate_within', True) for r in rows)
-    return {'status': 'WITHIN' if within else 'OUTSIDE', 'rows': rows, 'event_p95': dict(NOT_YET),
-            'merge_windows': dict(NOT_YET), 'bounds': {'p95_diff_ns': P95_DIFF_NS, 'rate_drop': RATE_DROP}}
+        raise Unusable(f'incomplete loaded facts: {exc}') from None
+    return dict(_verdict(rows, 'unpaced', PAIRS * repeats), event_p95=dict(NOT_YET), merge_windows=dict(NOT_YET))
 
 
 def _block_facts(run, plan, inputs, measured):
@@ -238,26 +314,22 @@ def _block_verdict(arms):
             'bounds': {'p95_diff_ns': BLOCK_DIFF_NS, 'rate_drop': RATE_DROP}}
 
 
-def verdict(arms: list, pairs: int = PAIRS) -> dict:
-    """A1.8's bounds over the arms' facts in the order they ran: one row per pair and size; WITHIN when every row is,
-    else OUTSIDE."""
-    if [a['capture'] for a in arms] != list(ARMS) * pairs:
-        raise Unusable(f'the arms ran as {[a["capture"] for a in arms]}, not {pairs} pair(s) of {ARMS}')
-    if any('kinds' in a for a in arms):
-        if pairs != PAIRS:
-            raise Unusable('T05 needs three pairs')
+def verdict(arms: list, pairs=_DEFAULT_PAIRS) -> dict:
+    """Keep T05's original order and per-kind rule. Quiet B7 requires the whole predetermined design."""
+    if isinstance(arms, (list, tuple)) and any(isinstance(a, dict) and 'kinds' in a for a in arms):
+        if pairs is _DEFAULT_PAIRS:
+            pairs = PAIRS
+        if [a['capture'] for a in arms] != list(ARMS) * pairs or pairs != PAIRS:
+            raise Unusable('T05 needs three on-off pairs')
         return _block_verdict(arms)
-    rows = []
-    for k in range(pairs):
-        on, off = arms[2 * k:2 * k + 2]
-        for size in judge.TERMINAL_SIZES:
-            a, b = on['sizes'][size], off['sizes'][size]
-            diff, drop = a['p95_ns'] - b['p95_ns'], (b['rate_per_s'] - a['rate_per_s']) / b['rate_per_s']
-            rows.append({'pair': k + 1, 'size': size, 'p95_diff_ns': diff, 'p95_within': abs(diff) <= P95_DIFF_NS,
-                         'rate_drop': drop, 'rate_within': drop <= RATE_DROP})
-    within = all(r['p95_within'] and r['rate_within'] for r in rows)
-    return {'status': 'WITHIN' if within else 'OUTSIDE', 'rows': rows,
-            'bounds': {'p95_diff_ns': P95_DIFF_NS, 'rate_drop': RATE_DROP}}
+    if pairs is not _DEFAULT_PAIRS and (type(pairs) is not int or pairs != QUIET_PAIRS):
+        raise Unusable('wrong number of quiet pairs')
+    try:
+        rows = [_row(pair, 'quiet', size, on['sizes'][size], off['sizes'][size])
+                for pair, on, off in _paired(arms, QUIET_PAIRS) for size in judge.TERMINAL_SIZES]
+    except (KeyError, TypeError) as exc:
+        raise Unusable(f'incomplete quiet facts: {exc}') from None
+    return _verdict(rows, 'quiet', QUIET_PAIRS)
 
 
 def _rss_peak(pid: int) -> int:

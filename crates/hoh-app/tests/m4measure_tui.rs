@@ -1306,7 +1306,7 @@ fn t10s2b_r6c_every_field_of_a_real_runs_report_and_record_is_held() -> R {
     Ok(())
 }
 
-/// The perturbation A/B's reading (after [`BOUND`]; argv: repo arms inputs exe): the facts of each arm (tui_perturb.facts),
+/// The perturbation A/B's reading (after [`BOUND`]; argv: repo arms inputs exe design): the facts of each arm (tui_perturb.facts),
 /// the verdict over them; for each on arm the model of its bound replay, whose converter must give the same p95 from the
 /// same samples, and for each off arm the refusals of its binding.
 const PERTURB: &str = r##"
@@ -1332,25 +1332,36 @@ for k, arm in enumerate(arms):
         f['recorded_write_out_ns'] = {p: end['write_out_ns'] for p, end in ends.items()}
         f['records'] = {p: end['records'] for p, end in ends.items()}
     facts.append(f)
-print(json.dumps({'arms': facts, 'wrong': wrong, 'verdict': tui_perturb.verdict(facts, len(arms) // 2)}))
+verdict = tui_perturb.verdict(facts) if sys.argv[5] == 'judge' and not wrong else None
+print(json.dumps(dict(arms=facts, wrong=wrong, verdict=verdict)))
 "##;
 
-/// B7, A1.8: `pairs` pairs of arms in the order ABABAB, each arm one run of the driver's default plan (both sizes,
-/// `inputs` inputs each) without an event load (S2-C's): the arms' facts and the verdict, printed, and written under
-/// `HOH_M4T10_RECORD` when it is set.
-fn perturbation(pairs: usize, inputs: usize) -> R<Value> {
+/// A numeric design collects facts only (short harness or variance study). Only "judge" uses the fixed B7 design.
+fn perturbation(design: &str, inputs: usize) -> R<Value> {
+    let plan = Command::new("python3")
+        .arg("-c")
+        .arg(format!("{BOUND}\nimport tui_perturb as ab\nprint(json.dumps(ab.order(ab.QUIET_PAIRS if sys.argv[2] == 'judge' else int(sys.argv[2]))))"))
+        .arg(repository())
+        .arg(design)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        plan.status.success(),
+        "{}",
+        without_env_values(&String::from_utf8_lossy(&plan.stderr))
+    );
+    let order: Vec<String> = serde_json::from_slice(&plan.stdout)?;
     let count = inputs.to_string();
     let mut runs = Vec::new();
-    for k in 0..pairs {
-        for capture in ["on", "off"] {
-            let mut extra = vec!["--inputs", count.as_str()];
-            extra.extend((capture == "off").then_some("--no-capture"));
-            let mode = format!("ab{}{capture}", k + 1);
-            let run = component(&mode, &Value::Null, &extra, "watch")?;
-            assert_eq!(run.out["driver_exit"], "0", "{mode}: {}", run.out);
-            assert_all_ended(&run);
-            runs.push((capture, run));
-        }
+    for (k, capture) in order.iter().enumerate() {
+        let mut extra = vec!["--inputs", count.as_str()];
+        extra.extend((capture == "off").then_some("--no-capture"));
+        let mode = format!("ab{}{capture}", k / 2 + 1);
+        let run = component(&mode, &Value::Null, &extra, "watch")?;
+        assert_eq!(run.out["driver_exit"], "0", "{mode}: {}", run.out);
+        assert_all_ended(&run);
+        runs.push((capture, run));
     }
     let arms: Vec<Value> = runs
         .iter()
@@ -1365,13 +1376,14 @@ fn perturbation(pairs: usize, inputs: usize) -> R<Value> {
         .arg(json!(arms).to_string())
         .arg(&count)
         .arg(example()?)
+        .arg(design)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::null())
         .output()?;
     assert!(
         out.status.success(),
         "{}",
-        String::from_utf8_lossy(&out.stderr)
+        without_env_values(&String::from_utf8_lossy(&out.stderr))
     );
     let got: Value = serde_json::from_slice(&out.stdout)?;
     println!("perturbation: {got}");
@@ -1389,7 +1401,8 @@ fn perturbation(pairs: usize, inputs: usize) -> R<Value> {
 /// converter's, the off arm is refused as an observation. Its numbers are no A/B (20 inputs a size): no bound is held.
 #[test]
 fn t10s2b_r6c_both_arms_of_the_perturbation_run_and_only_one_is_an_observation() -> R {
-    let got = perturbation(1, 20)?;
+    let got = perturbation("1", 20)?;
+    assert!(got["verdict"].is_null());
     for arm in [&got["arms"][0], &got["arms"][1]] {
         for size in ["80x24", "180x40"] {
             assert!(int(&arm["sizes"][size]["inputs"]) >= 20, "{arm}");
@@ -1403,23 +1416,32 @@ fn t10s2b_r6c_both_arms_of_the_perturbation_run_and_only_one_is_an_observation()
     Ok(())
 }
 
-/// B7, A1.8: the A/B of S2-B's scenario: ABABAB, at least 1000 inputs a size. Run once, alone, in the release profile
-/// (`cargo test --release -- --ignored`); outside a bound it fails with the numbers, and they are the lead's to rule on.
+/// DC-B7-RATE B3. Design data only, never the judging row.
 #[test]
-#[ignore = "the perturbation A/B of the instrument (B7): six runs of 2000 inputs, alone on the machine, once"]
+#[ignore = "quiet variance study, once before choosing n"]
+fn t10s2b_b7_quiet_variance_study() -> R {
+    let got = perturbation("12", 1000)?;
+    assert_eq!(got["arms"].as_array().map(Vec::len), Some(24));
+    assert!(got["verdict"].is_null());
+    Ok(())
+}
+
+/// B7: the fixed alternating quiet design. Only WITHIN passes, no retry.
+#[test]
+#[ignore = "the perturbation A/B of the instrument (B7): alone on the machine, once"]
 fn t10s2b_r6c_b7_the_capture_is_within_its_perturbation_bounds() -> R {
-    let got = perturbation(3, 1000)?;
+    let got = perturbation("judge", 1000)?;
     assert_eq!(got["verdict"]["status"], "WITHIN", "{}", got["verdict"]);
     Ok(())
 }
 
-/// The loaded perturbation A/B (after [`BOUND`]; argv: repo root hoh exe pairs inputs).
+/// The loaded perturbation A/B (after [`BOUND`]; argv: repo root hoh exe pairs inputs design).
 const LOADED: &str = include_str!("m4measure_t10/loaded.py");
 
-/// B7 for S2-C (plan section 6): `pairs` pairs of arms in the order ABABAB, each arm the paced inputs under their load, the
+/// B7 for S2-C (plan section 6): `pairs` pairs of arms in alternating order, each arm the paced inputs under their load, the
 /// unpaced ones inside a burst, and the attach with its paging, `inputs` inputs a size; written under `HOH_M4T10_RECORD`
 /// when it is set.
-fn loaded(pairs: usize, inputs: usize) -> R<Value> {
+fn loaded(pairs: usize, inputs: usize, design: &str) -> R<Value> {
     let _one = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1432,6 +1454,7 @@ fn loaded(pairs: usize, inputs: usize) -> R<Value> {
         .arg(env!("CARGO_BIN_EXE_hoh"))
         .arg(example()?)
         .args([pairs.to_string(), inputs.to_string()])
+        .arg(design)
         .env(
             "PYTHONPATH",
             repository().join("crates/hoh-app/tests/m4measure_t10"),
@@ -1459,15 +1482,14 @@ fn loaded(pairs: usize, inputs: usize) -> R<Value> {
 #[test]
 #[ignore = "the loaded A/B's harness, one short pair (some two minutes): run by hand when it changes"]
 fn t10s2c_both_arms_of_the_loaded_perturbation_run() -> R {
-    let got = loaded(1, 40)?;
-    assert_eq!(
-        got["verdict"]["rows"].as_array().map(Vec::len),
-        Some(5),
-        "{got}"
-    );
+    let got = loaded(1, 40, "1")?;
+    assert!(got["verdict"].is_null());
     for arm in [&got["arms"][0], &got["arms"][1]] {
         for size in ["80x24", "180x40"] {
-            assert!(int(&arm["unpaced"][size]["inputs"]) >= 40, "{arm}");
+            assert!(
+                int(&arm["unpaced"][0]["sizes"][size]["inputs"]) >= 40,
+                "{arm}"
+            );
             assert_eq!(arm["paced"][size]["inputs"], 40, "{arm}");
         }
         assert!(int(&arm["paging"]["pages"]) >= 16, "{arm}");
@@ -1478,12 +1500,26 @@ fn t10s2c_both_arms_of_the_loaded_perturbation_run() -> R {
     Ok(())
 }
 
-/// B7, A1.8 under the event load: ABABAB, at least 1000 inputs a size in each scenario. Run once by the lead, alone, in the
+/// DC-B7-RATE B3/B5. Compare variation across processes to variation within each process, without judging.
+#[test]
+#[ignore = "loaded variance study, once before choosing k"]
+fn t10s2c_b7_loaded_variance_study() -> R {
+    let got = loaded(3, 1000, "8")?;
+    let arms = got["arms"].as_array().ok_or("no arms")?;
+    assert_eq!(arms.len(), 6);
+    for arm in arms {
+        assert_eq!(arm["unpaced"].as_array().map(Vec::len), Some(8));
+    }
+    assert!(got["verdict"].is_null());
+    Ok(())
+}
+
+/// B7 under load: three alternating pairs, fixed unpaced repetitions. Run once by the lead, alone, in the
 /// release profile; outside a bound it fails with the numbers, and they are the lead's to rule on.
 #[test]
 #[ignore = "the perturbation A/B of the instrument under the event load (B7): six arms, alone on the machine, once"]
 fn t10s2c_b7_the_capture_is_within_its_perturbation_bounds_under_the_event_load() -> R {
-    let got = loaded(3, 1000)?;
+    let got = loaded(3, 1000, "judge")?;
     assert_eq!(got["verdict"]["status"], "WITHIN", "{}", got["verdict"]);
     Ok(())
 }
