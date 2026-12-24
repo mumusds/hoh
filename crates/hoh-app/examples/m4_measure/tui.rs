@@ -1798,7 +1798,7 @@ impl Program {
 fn names_run(frame: &Frame, run: &str) -> bool {
     let label = format!("run {run}");
     let mut after = frame.rows[0].split(label.as_str()).skip(1);
-    after.any(|rest| rest.starts_with(' '))
+    after.any(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
 #[cfg(test)]
