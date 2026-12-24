@@ -1287,14 +1287,14 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
 两个克隆与正常克隆的 backfill 以本次执行的已核验记录为准：每份阶段记录写的是它自己的阶段；fixture 记录的克隆恰好是 `backfill-normal` 与 `backfill-kill` 各一个；正常克隆是
 本次执行的 release root（设备号与 inode）下同名的真实目录；它的 backfill 记录由 `backfill/phase.json` 以摘要指名，且 `kill` 为 false、`resources_ended` 为 true、项目路径相同。
 记录之间也不得矛盾：`fixture_verify` 阶段记录的 `fixture_record`、`backfill` 阶段记录的 `backfill_record` 以路径与摘要指名的正是这里读的两个文件，`backfill/phase.json` 里正常克隆的那一项自己写着 `PASS`。
-最后在启动任何东西之前读一次阶段的 slice：它必须是空的。任一条不满足就什么也不启动，五个子句为 `NOT_RUN` 并带原因：
+最后在启动任何东西之前记下本进程此刻的直接子进程（`proc.children()`，每个是 pid 与 start_time；`/proc` 里任何一个进程读不完整就不启动），并读一次阶段的 slice：它必须是空的。任一条不满足就什么也不启动，五个子句为 `NOT_RUN` 并带原因：
 
 | 原因 | 何时 | measure 是否因此失败 |
 | --- | --- | --- |
 | `EARLIER_FAILED` | 本阶段已有失败，或更早某个阶段自己的记录写着 `FAIL` | 否（失败已由它自己算过；见下） |
 | `EARLIER_NOT_PROVEN` | 更早阶段、克隆或 backfill 的记录缺失、读不出、自相矛盾、是 `SKIPPED`，或没有写明资源已结束 | 是 |
 | `EARLIER_NOT_ENDED` | 阶段的 slice 里还有进程，或读不出它的状态 | 是 |
-| `ROUND_INPUT` | 没有 `HOH_M4_PHASE_END_MONO`，或 slice 的记录与身份读不出 | 是 |
+| `ROUND_INPUT` | 没有 `HOH_M4_PHASE_END_MONO`，或 slice 的记录与身份、本进程的子进程读不出 | 是 |
 | `ROUND_BUDGET` | 离阶段结束不足 230 s：20 s（阶段自己的收尾）、90 s（本轮的收尾）、120 s（本轮至少需要的） | 是 |
 
 只有「自己的记录已写明的失败」不再加一次，是因为 `cargo-tests.sh` 在 backfill 失败之后仍然运行 measure，以保住 SSE 的各行；其余的拒绝没有别人算，由本轮算。以今天冻结的
@@ -1318,19 +1318,25 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
 **收尾。** 每个资源在启动之前登记，由账本停止。正常路径上驱动（连同它的 TUI scope）先自己退出，采样进程随即停止；其余按登记的逆序。会话中途失败时先停采样进程，再停驱动与 TUI scope、各客户端、
 Run L（取消并读到终态）、事件流的读线程（自己的一行，以线程已不在运行为结束），最后是 host。**结束由空的 slice 证明**：measure 阶段的每个 unit（host 与它的 agent、客户端、launcher、driver scope、TUI scope）都在 private manager 的同一个
 slice 之下，账本关闭之后它必须在收尾的截止时刻之前变空（内核只删除没有进程的 cgroup，所以已被删除也算空；换了 inode、读取出错或内容不完整是未知）。`session.json` 的 `slice` 记下启动前后的两个答案。账本的
-每一行是细节：进程只有在内核说「没有这个进程」（ENOENT、ESRCH），或一行完整的 stat 写着另一个 start_time 时才算结束，其他错误与残缺的内容是未知（`proc.same_process`）。采样进程是本进程在 slice 之外的子进程，由自己的 `wait` 证明；启动被打断而没有拿到句柄的子进程是未知（`owned.popen`）。不为空、未知或有一行未读回结束，都是
+每一行是细节：进程只有在内核说「没有这个进程」（ENOENT、ESRCH），或一行完整的 stat 写着另一个 start_time 时才算结束，其他错误与残缺的内容是未知（`proc.same_process`）。一个身份只有在 `/proc` 确认过「它活着，start_time 相同」之后才算知道（`tui_setup.confirmed`），否则那一步失败：残缺的 start_time 不会被当成「已结束」。
+host 的结束有三个答案，只由 `CloneChain.process_ended` 给出：从未要求过启动是已结束；要求过而没有确认过身份是未知；确认过的由内核回答。采样进程是本进程在 slice 之外的子进程，由自己的 `wait` 证明；启动被打断而没有拿到句柄的子进程是未知（`owned.popen`）。不为空、未知或有一行未读回结束，都是
 `RESOURCES_NOT_ENDED`。Run L 只有在 host 给出终态时才算结束；要求过启动却没有拿到 Run 的 id，这一行就是未知，不去找它。取消过程中出过错（`CANCEL_ERRORS`）不会被后来的终态掩盖：
 每一次停止的回答都算，包括客户端晚结束之后的再次取消（`restop`），以及停止自己抛出的错误。
 
 **未证明就不算成功（DC-T10S2C J1）。** 从会话可以开始的那一刻起，记录带着一条常设的失败 `END_NOT_PROVEN`，只有收尾的最后一步能去掉它，而且要全部成立：前面每一步都走到了自己的结尾；
-账本有行且每行都读回结束；slice 为空；取消的每个回答都没有错误；没有超过收尾的截止时刻。收尾是六个有名字的步骤：`ledger`（关账本）、`session`（说出会话是怎样结束的）、`files`（读采样文件）、`slice`、`diagnostics`、`proofs`。
-每一步在同一个保护里运行，抛出的异常成为 `CLEANUP_ERROR: <步骤>: <类型>`，下一步照常运行。会话的结局先只存下，账本关闭之后才写进日志与 `failures`。日志写不出不停止任何事，也不改变结论，只在 `session.json` 记为 `log`（异常的类型）。
+账本有行且每行都读回结束；slice 为空；取消的每个回答都没有错误；没有超过收尾的截止时刻。最后，本进程此刻的直接子进程恰好是启动前记下的那些。收尾是七个有名字的步骤：`children`（见下）、`ledger`（关账本）、`session`（说出会话是怎样结束的）、`files`（读采样文件）、`slice`、`diagnostics`、`proofs`。
+每一步在同一个保护里运行，抛出的异常成为 `CLEANUP_ERROR: <步骤>: <类型>`，下一步照常运行。会话的结局先只存下，账本关闭之后才写进 `failures`；失败的各行由写记录的那一步写进日志，所以没有一行日志先于停止。走到结尾的步骤按次序记为 `session.json` 的 `end_steps`。日志写不出不停止任何事，也不改变结论，只在 `session.json` 记为 `log`（异常的类型）。
+
+**没有主人的子进程（Amendment 6 L1）。** 一条命令可能正好在内核造出子进程之后、句柄返回之前被定时器或信号打断。它既不是启动前就有的，也没有句柄在账本里，但它是本进程没有等过的子进程，所以它的 pid 不会被别人用。
+`children` 在账本关闭之前结束它（SIGKILL 后 `waitpid`），免得它在账本按名字停止之后才让 systemd 启动什么；这样的一轮以 `START_CUT: <个数>` 失败。最后一步再读一次子进程，所以收尾自己的命令被打断也不会算作干净。
+`session.json` 的 `children` 记下 `before`、`cut`、`after`。读不出是未知，未知不算证明。
 
 驱动自己退出之后，host 的 socket 的两个名字都要对：`host.sock` 是原来的 inode，`m4px.sock` 不存在。其他结局下本轮已经失败，只把两个名字当时的内容记为 `socket_left`，不清理：这个克隆不再有人用。
 
 **信号。** `deadline.Signals` 是 SIGTERM、SIGINT、SIGHUP 的唯一主人，从 `measure.run` 的第一行到记录写完。不用线程的信号掩码：Python 总在主线程里运行处理函数，所以由处理函数决定，子进程也不继承任何掩码。
 会话中的第一个信号照旧由原来的处理函数抛出，它结束会话（`INTERRUPTED`，不论出来时又抛了什么）；从那时起，以及在整个收尾与写记录期间（拒绝启动与 `NOT_REACHED` 的记录也一样），信号只被记下。
-记录写完之后放回原来的处理函数，把记下的第一个信号交给它一次。收尾期间才到的信号不改变结论。被中断的收尾只有 3 s（`phases.STOP_GRACE` 是 5 s），
+信号一到就是事实（`struck`），在 `held()` 里也一样：截止时刻先抛出时，结局仍是 `INTERRUPTED`。归还只有一处，在 `measure.run` 的最后：先写它自己的 `private.json` 与各 unit 的记录，再写本轮的记录，然后放回原来的处理函数（每个各在自己的 finally 里，两个之间再来一个信号也不会漏掉下一个），
+把记下的第一个信号交给它一次。收尾期间才到的信号不改变结论。被中断的收尾只有 3 s（`phases.STOP_GRACE` 是 5 s），
 其余由 private manager 的拆除完成。中断之前已判定的子句保留它的决定，使它作废的是 `failures`。如果阶段本身超时，运行器在宽限之后杀掉整个 cgroup：那时没有本轮的记录，阶段自己的记录写着 `PHASE_TIMEOUT`，失败由它负责。
 
 **记录。** 形状见上（`record_problems`）。各子句的附加内容：
@@ -1348,7 +1354,7 @@ slice 之下，账本关闭之后它必须在收尾的截止时刻之前变空�
 host 与 TUI，slot 从 0 起严格递增，没有错误，由停止信号结束；任何差别或缺少文件都是 `OBSERVATION_INVALID`，不给出数值。
 
 会话开始之后没有走到判定（`TUI_STEP_FAILED`、setup 的原因、`TUI_ROUND_ERROR`、`ROUND_LATE`、`INTERRUPTED`）、驱动退出非 0（`DRIVER_EXIT`）、绑定无效（`RUN_NOT_BOUND`）、
-收尾的一步抛出异常（`CLEANUP_ERROR`）、资源未证明结束、取消出错、收尾迟了、记录写不出或形状不对，都使 measure 失败，并写进 `failures`：这样的记录对任何子句都不给出一行；子句自己的 `FAIL` 只记录，S4 之前不影响退出码。`session.json` 是同一目录里的原始事实。
+收尾的一步抛出异常（`CLEANUP_ERROR`）、资源未证明结束、取消出错、收尾迟了、记录写不出或形状不对，都使 measure 失败，并写进 `failures`（形状不对时先是本轮原有的失败，再是形状的问题）：这样的记录对任何子句都不给出一行；子句自己的 `FAIL` 只记录，S4 之前不影响退出码。`session.json` 是同一目录里的原始事实。
 setup 错误的详情（可能带有 `host.json` 的 token）既不进阶段日志，也不进记录，只写原因。
 
 **RSS 窗口（`tui_round.rss_windows`）。** active 从稳定附着之后第一次走到大块的按键起，到最后一个尺寸最后一个定时输入发出为止，两端都取自驱动日志。idle
