@@ -223,7 +223,12 @@ impl Eyes {
     /// Show what is new in `stream`; whether anything was.
     fn feed(&mut self, stream: &[u8]) -> R<bool> {
         let before = self.fed;
-        while let Some((_, rows, cols)) = self.sizes.get(self.sized).copied() {
+        while let Some((from, rows, cols)) = self.sizes.get(self.sized).copied() {
+            if from > stream.len() {
+                break;
+            }
+            self.parser.process(&stream[self.fed..from]);
+            self.fed = from;
             let (rows, cols) = (cells_of(rows)?, cells_of(cols)?);
             self.parser.screen_mut().set_size(rows, cols);
             self.sized += 1;
@@ -338,28 +343,103 @@ enum Row<'a> {
     Counts(&'a Look, u16),
 }
 
-/// The rows of `look` that the act is about, outer and pane.
-fn judge(look: &Look, want: &[Row], _cursor: (u16, u16)) -> Result<(), String> {
+fn blank(cell: &Cell) -> bool {
+    matches!(cell, Cell::Never | Cell::One(" "))
+}
+
+/// Whether `cells` are `pieces` and then blanks. A piece is whole when the cells of its columns hold its text and no other: one
+/// cell a column, a wide one with its second half, or for a cluster vt100 spreads several of them.
+fn holds(cells: &[Cell], pieces: &Pieces) -> bool {
+    let mut x = 0;
+    for (text, span) in pieces {
+        let (end, mut held) = (x + usize::from(*span), String::new());
+        while x < end {
+            let (part, columns) = match (cells.get(x), cells.get(x + 1)) {
+                (Some(cell), _) if text == " " && blank(cell) => (" ", 1),
+                (Some(Cell::One(part)), _) => (*part, 1),
+                (Some(Cell::Wide(part)), Some(Cell::Rest)) => (*part, 2),
+                _ => return false,
+            };
+            held.push_str(part);
+            x += columns;
+        }
+        if x != end || held != *text {
+            return false;
+        }
+    }
+    cells[x..].iter().all(blank)
+}
+
+/// `text` with every number as one digit.
+fn uncounted(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.trim_end_matches(' ').chars() {
+        if !c.is_ascii_digit() {
+            out.push(c);
+        } else if !out.ends_with('0') {
+            out.push('0');
+        }
+    }
+    out
+}
+
+/// Every row of `look`, outer and pane, and the outer cursor.
+fn judge(look: &Look, want: &[Row], cursor: (u16, u16)) -> Result<(), String> {
     let mut wrong = Vec::new();
     let (rows, _) = look.size();
+    if want.len() != usize::from(rows) {
+        wrong.push(format!("{} rows are due, there are {rows}", want.len()));
+    }
+    if look
+        .pane
+        .as_ref()
+        .is_some_and(|pane| pane.len() != want.len())
+    {
+        wrong.push("the pane has another number of rows".to_owned());
+    }
     for (y, row) in (0..rows).zip(want) {
-        let text: String = match row {
-            Row::Is(pieces) => pieces.iter().map(|(text, _)| text.as_str()).collect(),
-            Row::As(other, at) | Row::Counts(other, at) => {
-                if *at >= other.size().0 {
-                    wrong.push(format!("no row {at} to compare row {y} with"));
-                }
-                continue;
+        let cells = look.cells(y);
+        let (fits, text) = match row {
+            Row::Is(pieces) => (
+                holds(&cells, pieces),
+                pieces.iter().map(|(text, _)| text.as_str()).collect(),
+            ),
+            Row::As(other, at) => {
+                let due = other.cells(*at);
+                let same = |(a, b): (&Cell, &Cell)| a == b || (blank(a) && blank(b));
+                let fits = cells.len() == due.len() && cells.iter().zip(&due).all(same);
+                (fits, other.text(*at))
+            }
+            Row::Counts(other, at) => {
+                let due = other.text(*at);
+                (uncounted(&look.text(y)) == uncounted(&due), due)
             }
         };
-        let got = look.text(y);
-        if got.trim_end() != text.trim_end() {
-            wrong.push(format!("outer row {y} must be {text:?}, is {got:?}"));
+        if !fits {
+            let got = look.text(y);
+            // The same letters in other cells.
+            let cells = if got == text {
+                format!(", cells {cells:?}")
+            } else {
+                String::new()
+            };
+            wrong.push(format!("outer row {y} must be {text:?}, is {got:?}{cells}"));
         }
-        let pane = look.pane.as_ref().and_then(|pane| pane.get(usize::from(y)));
-        if let Some(got) = pane.filter(|got| got.trim_end() != text.trim_end()) {
-            wrong.push(format!("pane row {y} must be {text:?}, is {got:?}"));
+        if let Some(got) = look.pane.as_ref().and_then(|pane| pane.get(usize::from(y))) {
+            let fits = match row {
+                Row::Counts(..) => uncounted(got) == uncounted(&text),
+                _ => got.trim_end_matches(' ') == text.trim_end_matches(' '),
+            };
+            if !fits {
+                wrong.push(format!("pane row {y} must be {text:?}, is {got:?}"));
+            }
         }
+    }
+    if look.cursor() != cursor {
+        wrong.push(format!(
+            "the cursor must be at {cursor:?}, is at {:?}",
+            look.cursor()
+        ));
     }
     if wrong.is_empty() {
         return Ok(());
@@ -730,14 +810,11 @@ fn docs_rows(
 ) -> Result<std::ops::Range<u16>, String> {
     let from = look.row("你：", |text| text.starts_with("你："))?;
     let to = look.row("the receipt", |text| text == RECEIPT)?;
-    let shown = look.texts(from..to).concat();
-    if !shown.contains(&format!("你：{paragraph}")) {
-        return Err(format!("the paragraph is not whole\n{look}"));
-    }
-    match glyphs.iter().find(|glyph| !shown.contains(*glyph)) {
-        Some(glyph) => Err(format!("due is Some({:?})\n{look}", glyph.chars().next())),
-        None => Ok(from..to),
-    }
+    let all = [format!("你：{paragraph}"), glyphs.concat()];
+    let whole = the_end_of(&all, &look.texts(from..to))?;
+    whole
+        .then_some(from..to)
+        .ok_or_else(|| format!("the paragraph does not begin at 你：\n{look}"))
 }
 
 fn docs() -> R {
