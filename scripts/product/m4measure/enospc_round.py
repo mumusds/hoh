@@ -296,8 +296,8 @@ class Round:
         key = candidate_readback.sql_ids([recovery['SendInput'] + '/input'])
         inputs = rows['recovery_input'] = self._select("SELECT input_id, state, json_extract(payload_json, '$.reason') "
                                                       f'FROM input_queue WHERE input_id = {key}')
-        # The round's own cancel ends the Run: the product then rejects an input that still waited, for one of these reasons.
-        swept = ('run_ended', 'commander_wake_closed', 'UNKNOWN_DELIVERY')
+        # The round's own cancel ends the Run: the product then rejects an input that still waited, for one of these two reasons.
+        swept = ('run_ended', 'commander_wake_closed')
         if len(rows['recovery']) != 2 or len(inputs) != 1 or (inputs[0][1] == 'REJECTED' and inputs[0][2] not in swept):
             _fail(self.rec, 'RECOVERY_NOT_PERSISTED', recovery)
 
