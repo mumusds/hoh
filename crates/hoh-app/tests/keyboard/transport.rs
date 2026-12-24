@@ -1247,16 +1247,25 @@ clean_up_after_the_test()
 raise SystemExit(code)
 "#;
 
-/// The foreman's environment: the child it forks, where it reports, and whose life it follows.
-fn foreman_exports(sup: &Supervision, argv: &[&str], pidfile: &Path, status: &Path) -> R<String> {
+/// The test, for what must end with it.
+fn owner() -> R<[(&'static str, String); 2]> {
     let me = std::process::id();
     let start = hoh_agents::identity::start_id(me)?.ok_or("test process start time")?;
+    Ok([
+        ("HOH_OWNER_PID", me.to_string()),
+        ("HOH_OWNER_START", start),
+    ])
+}
+
+/// The foreman's environment: the child it forks, where it reports, and whose life it follows.
+fn foreman_exports(sup: &Supervision, argv: &[&str], pidfile: &Path, status: &Path) -> R<String> {
+    let [pid, start] = owner()?;
     let pairs = [
         ("HOH_CHILD_ARGV", serde_json::to_string(argv)?),
         ("HOH_PIDFILE", pidfile.display().to_string()),
         ("HOH_STATUS", status.display().to_string()),
-        ("HOH_OWNER_PID", me.to_string()),
-        ("HOH_OWNER_START", start),
+        pid,
+        start,
         ("HOH_OWNED_DIR", sup.temp.path.display().to_string()),
         ("HOH_OWNED_DEV", sup.temp.dev.to_string()),
         ("HOH_OWNED_INO", sup.temp.ino.to_string()),
@@ -1290,9 +1299,18 @@ done
 exit "$status"
 "#;
 
-/// On the direct path the test holds the terminal: its end hangs it up, and that ends this shell. The python child execs
-/// hoh, so `$?` is hoh's.
-const RETAIN_DIRECT: &str = r#"follow() { :; }
+/// Whether the test is there, by pid and start time. It goes before every other part.
+const RETAIN_OWNER: &str = r#"owner() {
+  { read -r stat < "/proc/$HOH_OWNER_PID/stat"; } 2>/dev/null || return 1
+  # Behind the command name: the state is the first field, the start time the twentieth. A zombie has ended.
+  set -- ${stat##*")"}
+  [ "$1" != Z ] && [ "$1" != X ] && [ "${20}" = "$HOH_OWNER_START" ]
+}
+"#;
+
+/// On the direct path the test holds the terminal, and its end hangs that up. A runner may have the hangup ignored
+/// (`nohup`), so the shell looks for the test here too. The python child execs hoh, so `$?` is hoh's.
+const RETAIN_DIRECT: &str = r#"follow() { owner || exit 1; }
 set -- /usr/bin/python3 -c "$HOH_DIRECT_PY"
 "#;
 
@@ -1302,12 +1320,6 @@ set -- /usr/bin/python3 -c "$HOH_DIRECT_PY"
 /// ([`FOREMAN_PY`]). A hangup alone ends no wait: over SSH it comes with the test's death and before the look, and a test
 /// that lives writes `release` ([`Release`]).
 const RETAIN_WRAPPED: &str = r#"trap : HUP INT TERM
-owner() {
-  { read -r stat < "/proc/$HOH_OWNER_PID/stat"; } 2>/dev/null || return 1
-  # Behind the command name: the state is the first field, the start time the twentieth. A zombie has ended.
-  set -- ${stat##*")"}
-  [ "$1" != Z ] && [ "$1" != X ] && [ "${20}" = "$HOH_OWNER_START" ]
-}
 follow() {
   owner || exec /usr/bin/python3 "$HOH_FOREMAN"
 }
@@ -1348,7 +1360,7 @@ fn retained_script(
     for (k, v) in env {
         export(k, v);
     }
-    Ok(format!("{out}{RETAIN_WRAPPED}{RETAIN_BODY}"))
+    Ok(format!("{out}{RETAIN_OWNER}{RETAIN_WRAPPED}{RETAIN_BODY}"))
 }
 
 /// The directory of the test's world, for the foreman to remove once the test is gone.
@@ -1441,10 +1453,11 @@ fn launch_direct(
         let script = dir.join("retain.sh");
         fs::write(
             &script,
-            pane_script(&format!("{RETAIN_DIRECT}{RETAIN_BODY}")),
+            pane_script(&format!("{RETAIN_OWNER}{RETAIN_DIRECT}{RETAIN_BODY}")),
         )?;
         more.push(("HOH_DIRECT_PY".into(), DIRECT_PY.into()));
         more.push(("HOH_RETAIN".into(), dir.as_os_str().to_owned()));
+        more.extend(owner()?.map(|(k, v)| (k.to_owned(), v.into())));
         ("/bin/sh".into(), vec![script.display().to_string()])
     } else {
         (

@@ -1456,8 +1456,8 @@ pub(crate) fn run(clause: &str) -> R {
     result
 }
 
-/// Permanent negatives: the judge rejects a broken screen, a cut cluster, a scalar deletion and an
-/// unclosed bracketed-paste mode. They pass when the judge refuses; they do not open a PTY.
+// ---- Permanent negatives: they pass when a clause's own judge refuses, and open no PTY.
+
 /// A look at a terminal of this size that got `stream`.
 #[cfg(test)]
 fn shown(rows: u16, cols: u16, stream: &str) -> R<(Eyes, Look)> {
