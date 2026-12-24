@@ -426,8 +426,9 @@ mod tests {
             panic!("LOOK is one marker and no BARRIER: {} seen", seen.len());
         };
         let live = screen(live, &item);
-        let left = Cell(1, 3, vec![76], false, false);
+        let left = Cell(1, 4, vec![76], false, false);
         assert!(!live.cells.contains(&left), "{live:?}");
+        assert!(after.cells.contains(&left), "{after:?}");
         assert_eq!(live.cursor, [1, 6], "{live:?}");
         assert_eq!(after.cursor, [1, 7], "{after:?}");
         let head = |column| Cell(1, column, vec![-1, -2], true, false);
