@@ -51,9 +51,11 @@ a stage, and what it does not know fails the measurement; it is never measured a
 - Between the two markers stands one whole redraw of the eight rows, in one of the six ways tmux writes it.
 
 All 5,082,272 stages of both tmux paths pass. At the end of a run tmux is asked once for the sizes of its terminals and
-panes. Not checked: a wrong drawing that brings new text of the probe with it (tmux has none that we know); a reset more
+panes. Not checked: a wrong drawing that brings new text of the probe with it (tmux has none that we know; if one came in the
+same stage of both repetitions it could hide a drift, and the comparison with the committed table would show it); a reset more
 behind a cluster that was two columns wide before it was drawn again from the start of a row (1,180 stages of a path could
-hide one); and the text of the redrawn rows, which both looks and the pane are compared for cell by cell.
+hide one); and the text of the redrawn rows: the two looks are compared cell by cell, the outer screen and the pane by the text of
+each row without its trailing blanks and by the cursor.
 
 An owner-only Unix socket in the temporary directory carries probe commands and the received DSR coordinates. It
 is a control/observation channel on this loopback machine, not a substitute for either terminal transport: measured

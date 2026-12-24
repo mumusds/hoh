@@ -31,6 +31,16 @@ impl Out {
     }
 }
 
+/// The directory the shell of the test below made, away with what the shell put into it, however the test ends.
+struct Planted(PathBuf);
+
+impl Drop for Planted {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0.join("prior"));
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
 fn directory(name: &str) -> PathBuf {
     let own = format!("live-outer-{}-{name}", std::process::id());
     root().join(".hoh-dev/self-tests").join(own)
@@ -277,7 +287,9 @@ fn t07s4_the_collision_test_removes_nobody_else_s_directory() -> R {
     let ours = ours.to_str().ok_or("a path")?;
     let number = format!("-{}-", std::process::id());
     let (front, back) = ours.split_once(&number).ok_or("no process number")?;
-    let plant = r#"mkdir -p "${1%/*}" && mkdir "$1-$$-$2" && echo prior > "$1-$$-$2/prior" || exit 97
+    // 96: no directory was made, so none is removed; 97: it was made and is empty or cut.
+    let plant = r#"mkdir -p "${1%/*}" && mkdir "$1-$$-$2" || exit 96
+        echo prior > "$1-$$-$2/prior" || exit 97
         exec "$0" --exact t07s4_a_directory_this_test_did_not_make_is_not_removed"#;
     let run = Command::new("sh")
         .args(["-c", plant])
@@ -289,12 +301,10 @@ fn t07s4_the_collision_test_removes_nobody_else_s_directory() -> R {
         .spawn()?;
     let theirs = PathBuf::from(format!("{front}-{}-{back}", run.id()));
     let status = run.wait_with_output()?.status;
-    assert_ne!(status.code(), Some(97), "no directory of its own");
-    let prior = std::fs::read(theirs.join("prior"));
-    // Only what the shell made.
-    let _ = std::fs::remove_file(theirs.join("prior"));
-    let _ = std::fs::remove_dir(&theirs);
-    let prior = prior.map_err(|error| error.to_string());
+    assert_ne!(status.code(), Some(96), "no directory of its own");
+    let theirs = Planted(theirs);
+    assert_ne!(status.code(), Some(97), "nothing was put into it");
+    let prior = std::fs::read(theirs.0.join("prior")).map_err(|error| error.to_string());
     assert_eq!(
         prior,
         Ok(b"prior\n".to_vec()),
