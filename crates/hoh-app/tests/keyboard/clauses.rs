@@ -171,16 +171,6 @@ fn combining_mark(c: char) -> bool {
     )
 }
 
-fn capture(name: &str, value: &Value) {
-    eprintln!("S3_CAPTURE {name} {value}");
-    let Some(root) = std::env::var_os("HOH_S3_CAPTURE") else {
-        return;
-    };
-    let dir = PathBuf::from(root);
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(dir.join(format!("{name}.json")), value.to_string());
-}
-
 // ---- What a clause sees. Every clause has one form: a look before (the whole state, known), the act, a look after, and
 // every row of it compared with what the classifier's spans, the look before and the host's own rows say it must be.
 
@@ -912,83 +902,130 @@ fn backspace_wide() -> R {
     seat.client.close()
 }
 
-fn open(fixture: &Fixture, label: &str, rows: u16, cols: u16) -> R<Client> {
-    let tap = tap_path(fixture, label);
-    let mut client = Client::launch_client(
-        &fixture.world,
-        &fixture.run,
-        label,
-        Some(&tap),
-        rows,
-        cols,
-        &[],
-    )?;
-    client.wait_ready(&fixture.run, rows, cols)?;
-    Ok(client)
-}
-
-/// Every path has a tap file. tmux fills it with `pipe-pane` before hoh starts. Direct and ssh
-/// leave it for the test to fill from the pty after the shell is ready.
-fn tap_path(fixture: &Fixture, label: &str) -> PathBuf {
-    fixture.world.root().join(format!("{label}.tap"))
-}
-
-fn screen_rows(bytes: &[u8], rows: u16, cols: u16) -> R<Vec<String>> {
-    let mut parser = vt100::Parser::new(cells_of(rows)?, cells_of(cols)?, 0);
-    parser.process(bytes);
-    Ok((0..rows)
-        .map(|y| {
-            (0..cols)
-                .map(|x| cell_contents(parser.screen(), y, x))
-                .collect::<String>()
-        })
-        .collect())
-}
-
-fn cell_contents(screen: &vt100::Screen, y: u16, x: u16) -> String {
-    screen
-        .cell(y, x)
-        .map(|cell| cell.contents().to_owned())
-        .unwrap_or_default()
-}
-
-fn joined_rows(rows: &[String]) -> String {
-    rows.iter().map(|row| row.trim_end()).collect()
-}
-
 fn submit_bytes() -> R {
     let items = picked()?;
-    let typed = format!(
-        "{}{}{}",
-        items.wide.text, items.combining.text, items.fallback.text
-    );
-    // The typed line is not a copyable block. A `speaker=user` public.message whose input_id is
-    // the local exchange is that exchange's row (crates/hoh-client/src/tui/tests.rs:1872). Copy
-    // needs an anchored block (crates/hoh-client/src/tui/app/blocks.rs:4248). This scripted team
-    // records no public.message (crates/hoh-app/tests/keyboard/mod.rs:112). The host serves an
-    // assistant message instead; the typed half below is unchanged.
+    let clusters = [&items.wide, &items.combining, &items.fallback];
+    let typed: String = clusters.iter().map(|item| item.text.as_str()).collect();
+    let form = hoh_client::width::fallback(&items.fallback.text);
+    let shown = typed.replace(&items.fallback.text, &form);
+    let drawn = |before: &str| [pieces(before, &[]), pieces(&shown, &clusters)].concat();
+    // The typed line is not a copyable block: the scripted team records no public.message for it. The host serves one.
     let original = format!("{typed}\n{COPY_TAIL}");
     let fixture = Fixture::new()?;
     let block = serve_assistant_block(&fixture, &original)?;
-    let mut client = open(&fixture, "s3-submit", ROWS, COLS)?;
-    client.send(typed.as_bytes())?;
-    assert_eq!(client.draft()?.as_bytes(), typed.as_bytes());
-    client.no_bound_commands()?;
-    client.send(b"\r")?;
-    client.bound_count(1)?;
-    fixture.sent(&typed, 1)?;
-    let copy = prove_copy(&mut client, &fixture, &items, &original, &block)?;
-    capture(
-        &format!("submit-{}", transport::active_kind().id()),
-        &json!({
-            "typed": typed,
-            "wide": items.wide.text,
-            "combining": items.combining.text,
-            "fallback": items.fallback.text,
-            "copy": copy,
-        }),
-    );
-    client.close()?;
+    let mut seat = Seat::open(&fixture, "s3-submit")?;
+    let before = seat.settled(&fixture)?;
+    let editor = before.editor();
+    // The block's row in the list, the last one of `before`.
+    let served = shown_seq(&before)?;
+    let title = |mark: &str| {
+        let mut row = drawn(&format!("{mark}助手 developer · #{served} public.message "));
+        row.extend(pieces(&format!("<C0:0A>{COPY_TAIL}"), &[]));
+        row
+    };
+    let there = timeline(&before)?;
+    judge(
+        &before,
+        &but(&before, there.end - 1, title("")),
+        before.cursor(),
+    )?;
+
+    let line = drawn("> ");
+    let column = line.iter().map(|(_, span)| span).sum();
+    seat.key(typed.as_bytes(), &typed)?;
+    seat.client.no_bound_commands()?;
+    let full = seat.look("the typed line", |look| {
+        look.cursor() == Some((editor, column))
+    })?;
+    judge(&full, &but(&before, editor, line), Some((editor, column)))?;
+    let echo = || vec![Row::Is(drawn("你："))];
+    let (after, sent) = send(&mut seat, &fixture, &typed, &before)?;
+    sent.judge(&before, &after, echo())?;
+
+    // The served block selected in the list, then open: the two states before the key.
+    let last = "> 焦点 list";
+    seat.client.deliver(b"\t")?;
+    seat.look("the list", |look| look.has(|text| text == last))?;
+    seat.client.deliver(b"\x1b[A")?;
+    let selected = |text: &str| text.starts_with("> 助手 developer");
+    seat.look("the served block", |look| look.has(selected))?;
+    // `under` is what stands below the block's row.
+    let list = |look: &Look, under: &[Row<'static>]| -> Result<(), String> {
+        let shown = look.texts(0..ROWS).concat();
+        let due = under.iter().chain([&words(last)]).all(|row| match row {
+            Row::Is(row) => shown.contains(
+                row.iter()
+                    .map(|(text, _)| text.as_str())
+                    .collect::<String>()
+                    .trim(),
+            ),
+            _ => false,
+        });
+        let block = pieces(
+            &title("> ")
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<String>(),
+            &[],
+        );
+        match due && !block.is_empty() && !sent.events.is_empty() {
+            true => Ok(()),
+            false => Err(format!("the block is not drawn\n{look}")),
+        }
+    };
+    let sha = world::sha256_hex(original.as_bytes());
+    let exports = fixture.world.project().join(".hoh/exports");
+    let file = exports.join(format!("{sha}.txt")).display().to_string();
+    let title = format!("  展开 message {block} · Space 折叠 · Esc 返回");
+    let tail = words(&format!("  {COPY_TAIL}"));
+    let open = [words(&title), Row::Is(drawn("  ")), tail];
+    // The viewport breaks at the last blank that fits.
+    let mut receipt = vec![format!("  copied to file {file}")];
+    if receipt[0].len() > usize::from(COLS) {
+        receipt = vec!["  copied to file".to_owned(), file.clone()];
+    }
+    receipt.extend([
+        format!("  sha256 {sha}"),
+        format!("  bytes {}", original.len()),
+    ]);
+    let receipt: Vec<Row> = receipt.iter().map(|row| words(row)).collect();
+    let copied = [&open[..], &receipt].concat();
+    seat.client.deliver(b"\r")?;
+    let opened = seat.look("the open block", |look| look.has(|text| text == title))?;
+    // Known before the key: the block is selected and open, nothing says that it was copied, and there is no export.
+    list(&opened, &open)?;
+    exported(&exports, None)?;
+    seat.client.deliver(b"y")?;
+    let size = |text: &str| text.starts_with("  bytes ");
+    let done = seat.look("the receipt", |look| look.has(size))?;
+    // And after it: the receipt, and one file with these bytes.
+    list(&done, &copied)?;
+    exported(&exports, Some((&file, original.as_bytes())))?;
+    if list(&done, &open).is_ok() || list(&opened, &copied).is_ok() {
+        return Err("the receipt makes no difference to the judge".into());
+    }
+    let path = transport::active_kind().id();
+    let bytes = original.len();
+    eprintln!("S3_CAPTURE submit {path} y {block} {bytes} bytes sha256 {sha}");
+    seat.client.close()
+}
+
+/// The files in the project's `.hoh/exports` are this one with these bytes, or none. The product publishes by rename (CR-028
+/// D7): a temporary file left there is one too many.
+fn exported(dir: &Path, want: Option<(&str, &[u8])>) -> R {
+    let Some((name, bytes)) = want else {
+        return Ok(());
+    };
+    let due = vec![(PathBuf::from(name), bytes.to_vec())];
+    let mut found = if dir.exists() {
+        crate::pty::tree(dir)?
+    } else {
+        Vec::new()
+    };
+    found.retain(|(path, _)| *path == due[0].0);
+    if found != due {
+        return Err(format!("the exports are {found:?}, due are {due:?}").into());
+    }
     Ok(())
 }
 
@@ -1039,156 +1076,6 @@ fn serve_assistant_block(fixture: &Fixture, text: &str) -> R<String> {
     Ok(hoh_core::public_output::PublicPart::block_id(
         attempt_id, "claude", "s3-copy",
     ))
-}
-
-fn debug_json(client: &Client) -> R<Value> {
-    Ok(serde_json::from_slice(&std::fs::read(&client.draft)?)?)
-}
-
-fn debug_block(client: &Client) -> R<String> {
-    match debug_json(client)?.get("block").and_then(Value::as_str) {
-        Some(id) => Ok(id.to_owned()),
-        None => Ok(String::new()),
-    }
-}
-
-fn screen_text(client: &Client, rows: u16, cols: u16) -> String {
-    match screen_rows(&client.pty.output(), rows, cols) {
-        Ok(lines) => lines.join("\n"),
-        Err(error) => format!("the screen could not be read: {error}"),
-    }
-}
-
-/// Focus the served block, require its drawn form on the screen, press `y`, and read the export.
-fn prove_copy(
-    client: &mut Client,
-    fixture: &Fixture,
-    items: &Picked,
-    original: &str,
-    block_id: &str,
-) -> R<Value> {
-    client.send(b"\t")?;
-    let end = Instant::now() + WAIT;
-    loop {
-        let flat = screen_text(client, ROWS, COLS);
-        if flat.contains("> 焦点 list") {
-            break;
-        }
-        if Instant::now() >= end {
-            return Err(format!("Tab did not focus the list\n{flat}").into());
-        }
-        client.fence()?;
-    }
-    let mut focused = false;
-    for direction in [b"\x1b[B".as_slice(), b"\x1b[A".as_slice()] {
-        for _ in 0..120 {
-            let now = debug_block(client)?;
-            if now == block_id {
-                focused = true;
-                break;
-            }
-            client.send(direction)?;
-            let next = debug_block(client)?;
-            if next == now && !now.is_empty() {
-                break;
-            }
-        }
-        if focused {
-            break;
-        }
-    }
-    if !focused {
-        return Err(format!(
-            "the served block {block_id} is not the list focus\n{}",
-            screen_text(client, ROWS, COLS)
-        )
-        .into());
-    }
-    let layers = debug_json(client)?["block_layers"].to_string();
-    if !layers.contains("expand") {
-        client.send(b"\r")?;
-    }
-    let form = hoh_client::width::fallback(&items.fallback.text);
-    let drawn_end = Instant::now() + WAIT;
-    loop {
-        let rows = screen_rows(&client.pty.output(), ROWS, COLS)?;
-        let flat = joined_rows(&rows);
-        let raw_left = flat.replace(&form, "");
-        if flat.contains(&form)
-            && flat.contains(&items.wide.text)
-            && flat.contains(&items.combining.text)
-            && flat.contains(COPY_TAIL)
-            && !raw_left.contains(&items.fallback.text)
-        {
-            break;
-        }
-        if Instant::now() >= drawn_end {
-            return Err(format!(
-                "the served block is not drawn (fallback form {form:?}, tail {COPY_TAIL})\n{}",
-                rows.join("\n")
-            )
-            .into());
-        }
-        client.fence()?;
-    }
-    client.send(b"y")?;
-    let sha = world::sha256_hex(original.as_bytes());
-    // The product publishes by rename onto this name (CR-028 D7). A temporary `.export-*.tmp`
-    // is not the proof: reading it mid-write would compare a short file and fail a good copy.
-    let path = fixture
-        .world
-        .project()
-        .join(".hoh/exports")
-        .join(format!("{sha}.txt"));
-    let file_end = Instant::now() + WAIT;
-    let bytes = loop {
-        let flat = screen_text(client, ROWS, COLS);
-        if path.is_file() {
-            let got = std::fs::read(&path)?;
-            judge_export(original.as_bytes(), Some(&got)).map_err(|e| {
-                format!(
-                    "{e}\noriginal {}\nexport   {}\n{flat}",
-                    hex_bytes(original.as_bytes()),
-                    hex_bytes(&got)
-                )
-            })?;
-            if flat.contains("copied to file") && flat.contains(&sha) {
-                break got;
-            }
-        }
-        if Instant::now() >= file_end {
-            let why = match judge_export(original.as_bytes(), None) {
-                Err(error) => error,
-                Ok(()) => "the copy was not proven".to_owned(),
-            };
-            return Err(format!("{why}\n{flat}").into());
-        }
-        client.fence()?;
-    };
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or("export file name")?;
-    Ok(json!({
-        "action": "list.copy",
-        "key": "y",
-        "block": block_id,
-        "bytes": original.len(),
-        "sha256": sha,
-        "file": name,
-        "original_hex": hex_bytes(original.as_bytes()),
-        "export_hex": hex_bytes(&bytes),
-    }))
-}
-
-fn hex_bytes(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    out
 }
 
 fn move_resize() -> R {
@@ -1753,21 +1640,6 @@ fn t07s4b2c_a_look_resizes_at_its_byte() -> R {
     Ok(())
 }
 
-/// A copy is proven only by the export's bytes. No file, or any other bytes, is a failure.
-fn judge_export(original: &[u8], exported: Option<&[u8]>) -> Result<(), String> {
-    let Some(got) = exported else {
-        return Err("no export file; the copy is not proven".into());
-    };
-    if got != original {
-        return Err(format!(
-            "export is {} bytes, the original is {} bytes",
-            got.len(),
-            original.len()
-        ));
-    }
-    Ok(())
-}
-
 fn judge_stty(before: &str, after: &str) -> Result<(), String> {
     let before = before.trim();
     let after = after.trim();
@@ -1792,12 +1664,23 @@ fn judge_pane(tmux: bool, pane: Option<&[String]>) -> Result<(), String> {
 }
 
 #[test]
-fn test_015_01_judge_negative_copy_unproven() {
-    let err = judge_export(b"original", None).expect_err("no export file must be refused");
-    assert!(err.contains("export") || err.contains("proven"), "{err}");
-    let drawn = judge_export(b"A", Some(b"<U+0041>")).expect_err("drawn text must be refused");
-    assert!(drawn.contains("bytes"), "{drawn}");
-    assert!(judge_export(b"A", Some(b"A")).is_ok());
+fn test_015_01_judge_negative_copy_unproven() -> R {
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("exports");
+    let file = dir.join("sha.txt").display().to_string();
+    let due: Option<(&str, &[u8])> = Some((&file, b"A"));
+    exported(&dir, None)?;
+    exported(&dir, due).expect_err("no export file must be refused");
+    std::fs::create_dir(&dir)?;
+    exported(&dir, None)?;
+    std::fs::write(&file, "<U+0041>")?;
+    exported(&dir, due).expect_err("drawn text must be refused");
+    std::fs::write(&file, "A")?;
+    exported(&dir, due)?;
+    exported(&dir, None).expect_err("an export before the key must be refused");
+    std::fs::write(dir.join(".export-1.tmp"), "A")?;
+    exported(&dir, due).expect_err("a second file must be refused");
+    Ok(())
 }
 
 #[test]
