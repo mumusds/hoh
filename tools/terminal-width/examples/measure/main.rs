@@ -381,7 +381,14 @@ fn measure(root: &Path, args: &[String]) -> Result {
     let mut transport = if path == "direct" {
         None
     } else {
-        Some(transport::Transport::new(path, root, &out, stop.clone())?)
+        let exe = std::env::current_exe()?;
+        Some(transport::Transport::new(
+            path,
+            &exe,
+            root,
+            &out,
+            stop.clone(),
+        )?)
     };
     let mut raw = isolation::RawReport::new(&out, path)?;
     let mut builder = table::Builder::new(identity["platform"].as_str().ok_or("platform")?, path);
