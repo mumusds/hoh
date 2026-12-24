@@ -49,7 +49,7 @@
           "columns": 128,
           "dsr": "Application sends CSI 6n. For SSH, vt100 Callbacks::unhandled_csi reads current screen.cursor_position() and returns CSI row+1;col+1 R. tmux answers pane DSR itself; capture-pane and display-message are independent pane observations. Remote probe calls no width function.",
           "locale": "C.UTF-8",
-          "outer_barrier": "two looks at the outer screen a stage, each at a DCS tmux passthrough marker as vt100 unhandled_csi observes it; never wait for cursor equality. live: CSI 998n, written by the probe after its DSR reply, before anything asks tmux to redraw; recorded where a cell or the cursor differs from outer (a cursor waiting for the wrap in column 128 with the pane's own is the place 127 the redraw gives it). outer: CSI 999n after tmux refresh-client completed. The first item starts 6 s after the client attached, when tmux's own redraw is over; a stage with a whole redraw (EL) before 998 fails the measurement",
+          "outer_barrier": "two looks at the outer screen a stage, each at a DCS tmux passthrough marker as vt100 unhandled_csi observes it; never wait for cursor equality. live: CSI 998n, written by the probe after its DSR reply, before anything asks tmux to redraw; recorded where a cell or the cursor differs from outer (a cursor waiting for the wrap in column 128 with the pane's own is the place 127 the redraw gives it). outer: the screen at CSI 999n, after tmux refresh-client completed. A stage's bytes end at its 999; the next begins with tmux's return to the pane's cursor. The first item starts 6 s after the client attached, when tmux's own redraw is over, behind a 999 of its own. Before 998 only the closed set of drawing.rs may stand; anything else fails the measurement, as does another size of the terminal or the pane at the end",
           "outer_term": "xterm-256color",
           "pane_term": "tmux-256color",
           "paths": {
@@ -88,15 +88,16 @@
         "machine": "x86_64",
         "measurer": {
           "sources_sha256": {
-            "crates/hoh-width/src/classify.rs": "e459e899281c1212d2e2b32d6e1f56e6637417c5fac73e802f0e342345323f2c",
+            "crates/hoh-width/src/classify.rs": "34801abbcbd1234ed1e1c2839e8d8d47ec69b370ab1c7a1cc9e735e671d2f5ac",
             "crates/hoh-width/src/width_serde.rs": "77ede0e4197185183b498a44798ac3c1f3ba33b48bbbb1f091d3fe4c243953bc",
             "tools/terminal-width/Cargo.toml": "6c710dfaf5393cea18a8a6484ed93070c22c4d55d0a3a345e00eeda41a2d8f1b",
+            "tools/terminal-width/examples/measure/drawing.rs": "0ff0c906462ac76d7e0d8731c9a54735ab85eb18df87b2bea8074910e62f6f0c",
             "tools/terminal-width/examples/measure/isolation.rs": "bbbaaf437ebe256caa4785575e593860d5943d7837f330c164e030fb80f66121",
-            "tools/terminal-width/examples/measure/main.rs": "e812f77a26c2348019868d7aa574d144e609d00b1a3bcbd1210a04af17ff9074",
+            "tools/terminal-width/examples/measure/main.rs": "14435edcbec49f57025d6a393bb78b6c76fae34566fa5997660cfbdb4b3407d2",
             "tools/terminal-width/examples/measure/model.rs": "289fdf474cc3b3cd026185605a67ffef0b3a7b00c997c3e1b52517c67dcb1e73",
             "tools/terminal-width/examples/measure/table.rs": "3cc4110318c5be975aa332b3c45bcf4ab91a4c8c0dbe40a5a89685f532913962",
-            "tools/terminal-width/examples/measure/terminal.rs": "6a0b863d7fad2f5a31e71d47749bf96627a5a78e1b2481179776def17cdbfeea",
-            "tools/terminal-width/examples/measure/transport.rs": "e2e98c09290159315196736dcaf49d68bd6f672b58daac8f5cc7cafb74784856",
+            "tools/terminal-width/examples/measure/terminal.rs": "86519c7e16f0021ca2a4b29220387896d6cb341dc474aefec70af74442af5904",
+            "tools/terminal-width/examples/measure/transport.rs": "615089e1cdf902b716a8b7180b60f6cd758980f6574ed33c64093a4daad17898",
             "tools/terminal-width/src/lib.rs": "70ef2b5d164639f2a3435df95e40b3a400db6b0563943d9fa2cfb8d8e7488050"
           }
         },
@@ -177,7 +178,7 @@
           "items": 158821,
           "repetitions": 2,
           "raw_report": {
-            "path": ".hoh-dev/self-tests/m4t07/s4b2-2b2-s4/regen1/raw/direct.jsonl.gz",
+            "path": ".hoh-dev/self-tests/m4t07/s4b2-2b2-s4/regen2/raw/direct.jsonl.gz",
             "sha256": "24c7be4dac8e37faae47e956258008ddc07010a58d7632a3c3b14943fd623c29",
             "committed": false,
             "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
@@ -189,7 +190,7 @@
           "items": 158821,
           "repetitions": 2,
           "raw_report": {
-            "path": ".hoh-dev/self-tests/m4t07/s4b2-2b2-s4/regen1/raw/ssh.jsonl.gz",
+            "path": ".hoh-dev/self-tests/m4t07/s4b2-2b2-s4/regen2/raw/ssh.jsonl.gz",
             "sha256": "aa2e216049a0f79710c1c6a3e0991330460a64c7454fb765d967bdfbcc4c0f49",
             "committed": false,
             "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
@@ -201,8 +202,8 @@
           "items": 158821,
           "repetitions": 2,
           "raw_report": {
-            "path": ".hoh-dev/self-tests/m4t07/s4b2-2b2-s4/regen1/raw/tmux.jsonl.gz",
-            "sha256": "6048f8ece32bb0d5f6a87a6365577f2d90484315e5559d9ac2fbb1e4f8fad5ab",
+            "path": ".hoh-dev/self-tests/m4t07/s4b2-2b2-s4/regen2/raw/tmux.jsonl.gz",
+            "sha256": "ad6dd63b81c9ce46ffbbad5d17caedb200eb69a2871ed8cb3782af88ac1d68d0",
             "committed": false,
             "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
           }
@@ -213,8 +214,8 @@
           "items": 158821,
           "repetitions": 2,
           "raw_report": {
-            "path": ".hoh-dev/self-tests/m4t07/s4b2-2b2-s4/regen1/raw/ssh-tmux.jsonl.gz",
-            "sha256": "6048f8ece32bb0d5f6a87a6365577f2d90484315e5559d9ac2fbb1e4f8fad5ab",
+            "path": ".hoh-dev/self-tests/m4t07/s4b2-2b2-s4/regen2/raw/ssh-tmux.jsonl.gz",
+            "sha256": "ad6dd63b81c9ce46ffbbad5d17caedb200eb69a2871ed8cb3782af88ac1d68d0",
             "committed": false,
             "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
           }
