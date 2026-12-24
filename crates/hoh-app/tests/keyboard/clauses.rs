@@ -1792,3 +1792,32 @@ pub(crate) fn failing_clause_ends_its_shell() -> R {
     }
     Ok(())
 }
+
+/// Amendment 15, root cause (A) (T07S3-R-201, R-205): a fault that is in every frame of a size is in the look the others are
+/// compared with too.
+#[test]
+fn t07s4b2c_judge_negative_a_fault_in_every_look() -> R {
+    let cluster = picked()?.wide;
+    let tone: String = cluster.text.chars().skip(1).collect();
+    for fault in [tone.as_str(), "<U+0041>"] {
+        let stream = format!("top  {fault}\r\n#7 end\x1b[3;1H> ");
+        let (_, first) = shown(3, 40, &stream)?;
+        let (_, next) = shown(3, 40, &stream)?;
+        let want = but(&first, 2, pieces("> ", &[]));
+        judge(&next, &want, next.cursor()).expect_err("in every look");
+    }
+    Ok(())
+}
+
+/// S3-13 (T07S3-R-202, R-205): a blank row where there is more text, and a row broken where there is room.
+#[test]
+fn t07s4b2c_judge_negative_a_narrow_timeline() -> R {
+    let rows = |rows: &[&str]| rows.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>();
+    let all = rows(&["#1 a", "#2 b", "#3 c"]);
+    let room = the_end_of(&all, &rows(&["", "#2 b", "#3 c"]));
+    let (_, look) = shown(6, 40, &format!("你：a b c\r\nd e f\r\n{RECEIPT}"))?;
+    let broken = docs_rows(&look, "a b c d e f");
+    let refused = (room.is_err(), broken.is_err());
+    assert_eq!(refused, (true, true), "a blank row, a row broken early");
+    Ok(())
+}
