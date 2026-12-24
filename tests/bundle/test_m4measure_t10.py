@@ -622,9 +622,11 @@ class T10S2CComponentBurst(unittest.TestCase):
         source = (ROOT / 'crates/hoh-app/tests/m4measure_t10/component.py').read_text(encoding='utf-8')
         [function] = [n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == 'burst']
         now, files, seen = [0.0], {}, []
+        self.shown = {}                              # the events shown when each file was written
 
         def write_json(path, value):
             files[Path(path).name] = value
+            self.shown[Path(path).name] = count(now[0])
 
         def monotonic():
             now[0] += jump
@@ -653,6 +655,11 @@ class T10S2CComponentBurst(unittest.TestCase):
         for name in ('burst-80x24.on', 'burst-80x24.off'):
             self.assertEqual([k for k in files[name] if k.endswith('_ns')], [], name)
         self.assertEqual([(s['size'], s['events']) for s in seen], [('80x24', 120)])
+
+    def test_flake118_a_burst_is_signalled_at_its_third_event(self):
+        # One event more at every tenth of a second: at the first the driver's proxy may have forwarded none.
+        self.served(lambda t: min(int(t * 10), 120))
+        self.assertEqual((self.shown['burst-80x24.on'], self.shown['burst-80x24.off']), (3, 120))
 
     def test_s2c_a_burst_that_is_whole_at_the_first_look_ends(self):
         files, _ = self.served(lambda t: 120)
