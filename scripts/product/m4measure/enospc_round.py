@@ -294,8 +294,11 @@ class Round:
         recovery = {a['kind']: a['command_id'] for a in self.rec['answers'] if a['step'] == 'recover'}
         rows['recovery'] = named('commands', 'command_id', recovery.values())
         key = candidate_readback.sql_ids([recovery['SendInput'] + '/input'])
-        inputs = rows['recovery_input'] = self._select(f'SELECT input_id, state FROM input_queue WHERE input_id = {key}')
-        if len(rows['recovery']) != 2 or len(inputs) != 1 or inputs[0][1] == 'REJECTED':
+        inputs = rows['recovery_input'] = self._select("SELECT input_id, state, json_extract(payload_json, '$.reason') "
+                                                      f'FROM input_queue WHERE input_id = {key}')
+        # The round's own cancel ends the Run: the product then rejects an input that still waited, for one of these reasons.
+        swept = ('run_ended', 'UNKNOWN_DELIVERY')
+        if len(rows['recovery']) != 2 or len(inputs) != 1 or (inputs[0][1] == 'REJECTED' and inputs[0][2] not in swept):
             _fail(self.rec, 'RECOVERY_NOT_PERSISTED', recovery)
 
         # A missing Run is not proof of inactivity. Inspect the attempts of both Runs, and every new process/turn
