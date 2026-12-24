@@ -1942,14 +1942,16 @@ fn t07s4b2c_judge_negative_copy_unproven() -> R {
 
 #[test]
 fn t07s4b2c_judge_negative_nothing_opened() {
-    for bytes in [
-        &b""[..],
-        b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h",
-    ] {
-        let err = modes(bytes).expect_err("a session that opened nothing must be refused");
-        assert!(err.contains("it ends where 1049h is due"), "{err}");
+    let reset = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h";
+    for (bytes, due) in [("", "1000l"), (reset, "1049h")] {
+        let err = modes_text(bytes).expect_err("a session that opened nothing must be refused");
+        assert!(
+            err.contains(&format!("it ends where {due} is due")),
+            "{err}"
+        );
     }
-    // Opened twice, out of order, taken back twice before it, a cursor left hidden, sequences hoh does not send.
+    // Opened twice, out of order; the start's reset with one twice, missing, in another order, without the cursor (S3-16); a
+    // cursor left hidden, hidden once more than shown; sequences hoh does not send.
     for (old, new, why) in [
         (
             "\x1b[?1049h",
@@ -1960,7 +1962,23 @@ fn t07s4b2c_judge_negative_nothing_opened() {
         (
             "\x1b[?1003l",
             "\x1b[?1003l\x1b[?1003l",
-            "1003l where 1049h is due",
+            "1003l where 1006l is due",
+        ),
+        ("\x1b[?1003l", "", "1006l where 1003l is due"),
+        (
+            "\x1b[?1000l\x1b[?1002l",
+            "\x1b[?1002l\x1b[?1000l",
+            "1002l where 1000l is due",
+        ),
+        (
+            "\x1b[?25h\x1b[?1049h",
+            "\x1b[?1049h",
+            "1049h where 25h is due",
+        ),
+        (
+            "\x1b[?25l\x1b[H",
+            "\x1b[?25l\x1b[?25l\x1b[H",
+            "hidden 2 times and shown 1",
         ),
         (
             "\x1b[?25h\r\nAFTER",
@@ -1973,6 +1991,22 @@ fn t07s4b2c_judge_negative_nothing_opened() {
         let err = modes(&session(old, new)).expect_err(new);
         assert!(err.contains(why), "{new:?}: {err}");
     }
+}
+
+/// S3-18 (T07S3-R-206), and the others: one mode alone left on is named.
+#[test]
+fn t07s4b2c_judge_negative_a_mode_left_on() -> R {
+    all_off(&shown(3, 20, "x")?.1)?;
+    for (on, name) in [
+        ("\x1b[?1006h", "the mouse encoding"),
+        ("\x1b[?1000h", "the mouse"),
+        ("\x1b[?2004h", "bracketed paste"),
+        ("\x1b[?25l", "a hidden cursor"),
+    ] {
+        let err = all_off(&shown(3, 20, on)?.1).expect_err(name);
+        assert_eq!(err, format!("left on: [{name:?}]"));
+    }
+    Ok(())
 }
 
 #[test]
