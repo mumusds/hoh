@@ -7,6 +7,7 @@ import copy
 import importlib.util
 import io
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -468,6 +469,113 @@ class ClauseGateTests(unittest.TestCase):
         recs.append(dict(recs[0]))
         problems = GATE.missing_clauses(log_for(*clause_names()), COMMITTED, recs)
         self.assertTrue(any("duplicate clause record" in problem for problem in problems), problems)
+
+    def verdict(self, recs: list | None = None, doc: dict | None = None, edit=None) -> tuple[int, str]:
+        """`GATE.main` on a complete run of all four parts, but for what is given."""
+        doc = copy.deepcopy(COMMITTED) if doc is None else doc
+        for entry in doc["paths"].values():
+            entry["not_applicable"] = entry["mouse_on_not_applicable"] = []
+        rest = [dict(r, not_applicable=[]) for r in records()] + width_records() + corpus_records()
+        log = log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS, *clause_names())
+        with tempfile.TemporaryDirectory(prefix="t07b2s3-gate-") as at:
+            files = {name: Path(at) / name for name in ("log", "manifest", "record")}
+            files["log"].write_text(edit(log) if edit else log, encoding="utf-8")
+            files["manifest"].write_text(json.dumps(doc), encoding="utf-8")
+            whole = rest + (clause_records() if recs is None else recs)
+            files["record"].write_text("".join(json.dumps(r) + "\n" for r in whole), encoding="utf-8")
+            argv = [word for name, path in files.items() for word in (f"--{name}", str(path))]
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                return GATE.main(argv), said.getvalue()
+
+    def refused(self, why: str, **given) -> None:
+        code, said = self.verdict(**given)
+        self.assertEqual(code, 1, (given.keys(), said))
+        self.assertIn(why, said)
+
+    def test_t07s4b2c_the_gate_asks_for_the_clauses(self) -> None:
+        # T07S3-R-151: `main` without `missing_clauses` accepted a run with no clause record.
+        self.assertEqual(self.verdict()[0], 0, self.verdict()[1])
+        self.refused("direct docs03: no clause record", recs=[])
+        recs = clause_records()
+        self.refused("ssh-tmux stty_while_alive: no clause record", recs=recs[:-1])
+        self.refused("direct docs03: duplicate clause record", recs=recs + recs[:1])
+
+    def test_t07s4b2c_a_clause_record_is_exactly_that(self) -> None:
+        # T07S3-R-151: `cases` with other names in it, a truthy `skipped`, a clause or path of nobody's, one more key.
+        for wrong, why in (
+            ({"cases": []}, "record cases []"),
+            ({"cases": None}, "record cases None"),
+            ({"cases": ["docs03", "other"]}, "record cases ['docs03', 'other']"),
+            ({"cases": ["docs03", "docs03"]}, "record cases ['docs03', 'docs03']"),
+            ({"skipped": True}, "skipped record"),
+            ({"skipped": 1}, "skipped record"),
+            ({"skipped": "yes"}, "skipped record"),
+            ({"skipped": None}, "skipped record"),
+            ({"clause": "docs04"}, "'direct' 'docs04': a record of no clause"),
+            ({"clause": None}, "'direct' None: a record of no clause"),
+            ({"clause": ["docs03"]}, "'direct' ['docs03']: a record of no clause"),
+            ({"path": "serial"}, "a clause record of path 'serial'"),
+            ({"path": None}, "a clause record of path None"),
+            ({"reason": "not here"}, "record with ['reason']"),
+        ):
+            with self.subTest(wrong=wrong):
+                recs = clause_records()
+                self.assertEqual((recs[0]["path"], recs[0]["clause"]), ("direct", "docs03"))
+                recs[0] = {**recs[0], **wrong}
+                self.refused(why, recs=recs)
+                # And beside a whole set: a record too many is not ignored.
+                self.refused(why, recs=clause_records() + recs[:1])
+        recs = clause_records()
+        recs[0]["skipped"] = False
+        self.assertEqual(self.verdict(recs=recs)[0], 0)
+
+    def test_t07s4b2c_every_record_belongs_to_one_part(self) -> None:
+        for extra, why in (
+            ({"path": "direct"}, "a record of no part"),
+            ({}, "a record of no part"),
+            ([], "a record of no part: []"),
+            ("clause", "a record of no part: 'clause'"),
+            (None, "a record of no part: None"),
+            ({"path": "direct", "clauses": ["docs03"]}, "a record of no part"),
+            ({"path": "direct", "clause": "docs03", "cases": ["docs03"], "tmux_mouse": False}, "keyboard and clause"),
+            ({"path": "direct", "clause": "docs03", "cases": ["docs03"], "width_columns": 80}, "width and clause"),
+            ({"path": "serial", "width_columns": 80, "cases": []}, "a width record of path 'serial'"),
+        ):
+            with self.subTest(extra=extra):
+                self.refused(why, recs=[*clause_records(), extra])
+        of, problems = GATE.parts(records() + width_records() + corpus_records() + clause_records())
+        self.assertEqual(problems, [])
+        self.assertEqual({part: len(found) for part, found in of.items()}, {"keyboard": 6, "width": 12, "corpus": 4, "clause": 28})
+
+    def test_t07s4b2c_the_manifest_names_the_clauses(self) -> None:
+        for path_id in COMMITTED["paths"]:
+            for change in ("pop", "clear", "reverse"):
+                doc = copy.deepcopy(COMMITTED)
+                getattr(doc["paths"][path_id]["clauses"], change)()
+                self.refused(f"path {path_id}: manifest clauses", doc=doc)
+            doc = copy.deepcopy(COMMITTED)
+            del doc["paths"][path_id]["clauses"]
+            self.refused(f"path {path_id}: manifest clauses None", doc=doc)
+
+    def test_t07s4b2c_a_clause_passes_by_its_whole_line(self) -> None:
+        for name in clause_names():
+            line = f"test {name} ... ok"
+            for wrong in ("FAILED", "not ok", "ok ", "ok (skipped)", "ignored, ok"):
+                self.refused(name, edit=lambda log, new=f"test {name} ... {wrong}\n": log.replace(line + "\n", new))
+            self.refused(f"{name} duplicate result", edit=lambda log: log.replace(line, f"{line}\n{line}"))
+
+    def test_t07s4b2c_a_test_named_015_01_runs_on_a_real_path(self) -> None:
+        # T07S3-R-152: tests/bundle/test_tools.py and the check's rows count these names. A test of a judge in the
+        # process has none of them: its row would say that AC-015-01 held on a path.
+        tests = ROOT / "crates/hoh-app/tests"
+        named = re.compile(r"\btest_015_01_\w+")
+        found = named.findall(re.sub(r"(?m)^\s*//.*$", "", (tests / "tui_matrix.rs").read_text(encoding="utf-8")))
+        real = {*WIDTH_TESTS, *CORPUS_TESTS, *clause_names()}
+        self.assertEqual(len(real), 36)
+        self.assertEqual(set(found), real)
+        inside = {path.name: re.findall(r"\bfn (test_015_01_\w+)", path.read_text(encoding="utf-8"))
+                  for path in sorted((tests / "keyboard").rglob("*.rs"))}
+        self.assertEqual({name: names for name, names in inside.items() if names}, {})
 
 
 if __name__ == "__main__":
