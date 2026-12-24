@@ -1317,8 +1317,7 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
 
 **收尾。** 每个资源在启动之前登记，由账本停止。正常路径上驱动（连同它的 TUI scope）先自己退出，采样进程随即停止；其余按登记的逆序。会话中途失败时先停采样进程，再停驱动与 TUI scope、各客户端、
 Run L（取消并读到终态）、事件流的读线程（自己的一行，以线程已不在运行为结束），最后是 host。**结束由空的 slice 证明**：measure 阶段的每个 unit（host 与它的 agent、客户端、launcher、driver scope、TUI scope）都在 private manager 的同一个
-slice 之下，账本关闭之后它必须在收尾的截止时刻之前变空（内核只删除没有进程的 cgroup，所以已被删除也算空；换了 inode 或读取出错是未知；
-限度：`lifecycle.cgroup_state` 仍把没有 `populated` 行的 `cgroup.events` 读作空，S2C2-R-201 的这一半待 lead 决定）。`session.json` 的 `slice` 记下启动前后的两个答案。账本的
+slice 之下，账本关闭之后它必须在收尾的截止时刻之前变空（内核只删除没有进程的 cgroup，所以已被删除也算空；换了 inode、读取出错或内容不完整是未知）。`session.json` 的 `slice` 记下启动前后的两个答案。账本的
 每一行是细节：进程只有在内核说「没有这个进程」（ENOENT、ESRCH），或一行完整的 stat 写着另一个 start_time 时才算结束，其他错误与残缺的内容是未知（`proc.same_process`）。采样进程是本进程在 slice 之外的子进程，由自己的 `wait` 证明；启动被打断而没有拿到句柄的子进程是未知（`owned.popen`）。不为空、未知或有一行未读回结束，都是
 `RESOURCES_NOT_ENDED`。Run L 只有在 host 给出终态时才算结束；要求过启动却没有拿到 Run 的 id，这一行就是未知，不去找它。取消过程中出过错（`CANCEL_ERRORS`）不会被后来的终态掩盖：
 每一次停止的回答都算，包括客户端晚结束之后的再次取消（`restop`），以及停止自己抛出的错误。

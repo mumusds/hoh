@@ -1348,7 +1348,8 @@ def cgroup_state(path: str, ident: tuple[int, int]) -> str:
 
     PROCS_GONE (ENOENT, ENODEV) at any step is removed: cgroupfs returns ENODEV from the open of a dead node as well as
     from a read after the cgroup went away. Any other OSError is raised with its step (`at_step`): `directory open` and
-    `identity check` before the dev/inode matched, `cgroup.events open` and `cgroup.events read` after it. A release
+    `identity check` before the dev/inode matched, `cgroup.events open`, `cgroup.events read` and `cgroup.events content`
+    (no newline at its end, or not exactly one `populated` line of 0 or 1) after it. A release
     that fails in a caught call is its own fault (`directory close`, `cgroup.events close`) and the state read stands
     (E4)."""
     try:
@@ -1374,11 +1375,16 @@ def _state_beneath(dfd: int, ident: tuple[int, int]) -> str:
     if not matched:
         return 'replaced'
     _matched()
-    text = _read_beneath(dfd, 'cgroup.events', 4096)
+    try:
+        text = _read_beneath(dfd, 'cgroup.events', 4096)
+    except UnicodeDecodeError:
+        text = ''               # not understood, below
     if text is None:
         return 'removed'
-    pop = next((line.split()[1] for line in text.splitlines() if line.startswith('populated ')), '0')
-    return 'populated' if pop == '1' else 'empty'
+    said = [line for line in text.split('\n') if line.startswith('populated')]
+    if not text.endswith('\n') or said not in (['populated 0'], ['populated 1']):
+        raise at_step(OSError(errno.EBADMSG, 'not understood'), 'cgroup.events content', True)
+    return 'populated' if said == ['populated 1'] else 'empty'
 
 
 def _read_beneath(dfd: int, name: str, size: int) -> str | None:

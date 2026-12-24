@@ -348,7 +348,7 @@ def _run_phase(ex, name: str, argv: list[str], environment: Path | None, dry_run
             child.wait(timeout=STOP_GRACE)
         except subprocess.TimeoutExpired:
             pass
-        if ex.step('readback', state) == 'populated':
+        if ex.step('readback', state) in ('populated', None):      # unread is not ended (DC-T10S2C J4)
             ex.step('kill', lambda: kill_group(rec))
         rec['scope']['result'] = ex.step('readback', state)
         try:
@@ -365,10 +365,10 @@ def _run_phase(ex, name: str, argv: list[str], environment: Path | None, dry_run
     # A setsid or daemonized descendant stays in the phase scope after the leader exits. ADR-042
     # decision 4 step 5: a sealed phase scope is empty. Wait out the stop grace, then cgroup.kill
     # and record PHASE_RESIDUE. The scope emptying during the grace keeps the leader's status.
-    if ex.step('readback', state) == 'populated':
+    if ex.step('readback', state) in ('populated', None):
         grace = Deadline.after(STOP_GRACE)
         settled = ex.step('settle', lambda: settle(gate.cgroup, ident, grace.end))
-        if settled is not None and not settled[2]:
+        if settled is None or not settled[2]:
             ex.step('kill', lambda: kill_group(rec))
             rec['scope']['result'] = ex.step('readback', state)
             rec.update(status='FAIL', reason='PHASE_RESIDUE', exit=rc,
