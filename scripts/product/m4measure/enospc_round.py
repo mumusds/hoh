@@ -182,6 +182,13 @@ class Round:
         answers.append(answer)
         if not enospc.answered(answer):
             raise enospc.FacilityError('HTTP_FAILED', command)
+        if answer['status'] == 202:
+            body = answer['body']
+            current = scale_probe.dig(body, 'revision')
+            if (type(current) is not int or current < 0
+                    or body.get('command_id') != command or body.get('status') != 'ACCEPTED'
+                    or (kind != 'StartRun' and (body.get('run_id') != run or current <= revision))):
+                raise enospc.FacilityError('INVALID_ACK', command)
         return answer
 
     def start_runs(self):
@@ -190,10 +197,8 @@ class Round:
         for _ in range(2):
             reply = self._post('StartRun', 'start_runs', None, 0,
                                {'goal': 'ENOSPC round', 'mode': 'BUILD', 'interactive': True})
-            body = reply['body']
-            run = body.get('run_id') if isinstance(body, dict) else None
-            if (reply['status'] != 202 or not isinstance(run, str) or not run or run == self.inputs['run_id']
-                    or run in runs or body.get('command_id') != reply['command_id'] or body.get('status') != 'ACCEPTED'):
+            run = reply['body'].get('run_id') if reply['status'] == 202 else None
+            if not isinstance(run, str) or not run or run == self.inputs['run_id'] or run in runs:
                 raise enospc.FacilityError('START_RUN', reply['command_id'])
             runs.append(run)
         self.control, self.survivor = runs
@@ -269,7 +274,9 @@ class Round:
         def named(table, column, ids):
             listed = candidate_readback.sql_ids(ids)
             return self._select(f'SELECT {column} FROM {table} WHERE {column} IN ({listed})')
-        refused = [self.sent[key]['command_id'] for key in ('send', 'full')]
+        # Only the accepted recovery input may leave rows. Include every stale request, even before a successful retry.
+        refused = [a['command_id'] for a in self.rec['answers'] if a['kind'] == 'SendInput'
+                   and (a['step'] != 'recover' or a['status'] != 202)]
         controls = [self.sent[key]['command_id'] for key in ('pause', 'cancel')]
         about = ' OR '.join(f'instr(payload_json, {candidate_readback.sql_ids([cmd])}) > 0' for cmd in refused)
         kinds = {kind for kind, in self._select(f'SELECT DISTINCT kind FROM events WHERE seq > {self.watermark} '
@@ -283,6 +290,13 @@ class Round:
             'command_row': bool(rows['commands']), 'input_row': bool(rows['inputs']),
             'input_accepted': 'input.accepted' in kinds, 'public_message': 'public.message' in kinds,
             'controls_persisted': len(rows['controls']) == len(controls)})
+
+        recovery = {a['kind']: a['command_id'] for a in self.rec['answers'] if a['step'] == 'recover'}
+        rows['recovery'] = named('commands', 'command_id', recovery.values())
+        key = candidate_readback.sql_ids([recovery['SendInput'] + '/input'])
+        inputs = rows['recovery_input'] = self._select(f'SELECT input_id, state FROM input_queue WHERE input_id = {key}')
+        if len(rows['recovery']) != 2 or len(inputs) != 1 or inputs[0][1] == 'REJECTED':
+            _fail(self.rec, 'RECOVERY_NOT_PERSISTED', recovery)
 
         # A missing Run is not proof of inactivity. Inspect the attempts of both Runs, and every new process/turn
         # event on this clone (the fixture's old events precede the watermark).
