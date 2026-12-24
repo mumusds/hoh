@@ -651,6 +651,48 @@ fn t10tx_prepending_wrapped_history_does_not_skip_a_screen_row() -> R {
     Ok(())
 }
 
+/// FLAKE-118 (REQ-015). A fullscreen block owns the pane. There are no transcript rows
+/// to locate, even when the underlying document is scrolled away from the tail.
+#[test]
+fn t10tx_live_events_do_not_lay_out_a_fullscreen_block_to_find_history_rows() -> R {
+    use crate::tui::tests::key;
+    for (width, height) in [(80, 24), (180, 40)] {
+        let (_dir, mut app) = app()?;
+        app.install_window(window(
+            100,
+            (1..=100).map(|seq| message(seq, "history")).collect(),
+        ));
+        screen(&app, width, height);
+        app.key(key(KeyCode::PageUp));
+        assert!(app.body_scroll > 0);
+        app.blocks.select("b50");
+        app.blocks.full();
+        app.poll_blocks();
+        let shown = screen(&app, width, height);
+        assert!(shown.iter().any(|line| line.contains("b50")));
+        assert!(app.paint_cost.get()[0] > 0);
+
+        app.paint_cost.set([0; 6]);
+        app.event(&message(101, "live"));
+        assert_eq!(app.paint_cost.get()[0], 0, "rows prepared during an event");
+        assert_eq!(app.reading_bounds(), Some((101, 101)));
+        assert_eq!(app.blocks.fullscreen(), Some("b50"));
+
+        assert!(app.blocks.back());
+        let visible = |app: &App| {
+            screen(app, width, height)
+                .into_iter()
+                .filter(|line| line.contains("public.message history"))
+                .collect::<Vec<_>>()
+        };
+        let before = visible(&app);
+        assert!(!before.is_empty());
+        app.event(&message(102, "next"));
+        assert_eq!(visible(&app), before);
+    }
+    Ok(())
+}
+
 /// AC-010-04, AC-064-02. Identical tail at 100x history. Count all rows
 /// prepared, including those eventually clipped, and check the actual grid.
 #[test]
