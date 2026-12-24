@@ -418,7 +418,14 @@ pub struct Transport {
 }
 
 impl Transport {
-    pub fn new(path: &str, root: &Path, out: &Path, stop: Arc<AtomicBool>) -> Result<Self> {
+    /// `exe` is this executable: in the pane it is the probe.
+    pub fn new(
+        path: &str,
+        exe: &Path,
+        root: &Path,
+        out: &Path,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self> {
         let temp = Temp::new(out.parent().ok_or("output parent")?)?;
         writeln!(
             std::io::stderr(),
@@ -428,10 +435,9 @@ impl Transport {
         let socket = temp.path.join("probe.sock");
         let listener = UnixListener::bind(&socket)?;
         listener.set_nonblocking(true)?;
-        let exe = std::env::current_exe()?;
         let program = format!(
             "exec env -u TMUX LC_ALL=C.UTF-8 {} probe {}",
-            isolation::quote(&exe),
+            isolation::quote(exe),
             isolation::quote(&socket)
         );
         let is_tmux = path == "tmux" || path == "ssh-tmux";
@@ -809,6 +815,115 @@ impl Drop for Transport {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// What a test does to one stage of a measurement, from between the measurer and its probe.
+    #[derive(Clone, Copy)]
+    enum Fault {
+        No,
+        /// Bytes for the outer terminal between the pane's reply and LOOK.
+        Drawn(&'static str),
+    }
+
+    /// The measurer as an executable, built beside the one that runs this test: a test executable is no probe.
+    fn measurer() -> Result<PathBuf> {
+        let profile = if cfg!(debug_assertions) {
+            "dev"
+        } else {
+            "release"
+        };
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        isolation::output(
+            Command::new(cargo)
+                .args([
+                    "build",
+                    "--locked",
+                    "--offline",
+                    "--example",
+                    "terminal-width",
+                ])
+                .args(["--profile", profile])
+                .current_dir(env!("CARGO_MANIFEST_DIR")),
+        )?;
+        Ok(std::env::current_exe()?.with_file_name("terminal-width"))
+    }
+
+    /// `item` measured on a private tmux with a `fault` in one `stage`, counted from 0 over both repetitions.
+    fn faulty(item: &[u32], stage: usize, fault: Fault) -> Result<Vec<Observation>> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let exe = measurer()?;
+        let own = Temp::new(&root)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut transport = Transport::new("tmux", &exe, &root, &own.path, stop)?;
+        let (ours, theirs) = UnixStream::pair()?;
+        let probe = std::mem::replace(&mut transport.conn, BufReader::new(ours));
+        let relay = std::thread::spawn(move || {
+            relay(BufReader::new(theirs), probe, stage, fault).map_err(|error| error.to_string())
+        });
+        let seen = (|| {
+            let seen = [transport.measure(item)?.0, transport.measure(item)?.0];
+            transport.finish()?;
+            Ok(seen.into())
+        })();
+        drop(transport);
+        relay.join().map_err(|_| "the relay panicked")??;
+        seen
+    }
+
+    /// Hands on what the measurer asks and what its probe answers, until the measurer is done.
+    fn relay(
+        mut measurer: BufReader<UnixStream>,
+        mut probe: BufReader<UnixStream>,
+        stage: usize,
+        fault: Fault,
+    ) -> Result {
+        let mut stages = 0;
+        loop {
+            let mut line = String::new();
+            measurer.read_line(&mut line)?;
+            let mut request: Request = serde_json::from_str(&line)?;
+            let mut look = Vec::new();
+            let now = request.query && stages == stage;
+            stages += usize::from(request.query);
+            if now && let Fault::Drawn(bytes) = fault {
+                let bytes = bytes.replace('\x1b', "\x1b\x1b");
+                let drawn = format!("\x1bPtmux;{bytes}\x1b\\").into_bytes();
+                look = std::mem::replace(&mut request.then, drawn);
+            }
+            write_json(&request, probe.get_mut())?;
+            if request.stop {
+                return Ok(());
+            }
+            let mut answer = String::new();
+            probe.read_line(&mut answer)?;
+            if !look.is_empty() {
+                // tmux puts its cursor back behind the bytes it passed on, once nothing more to pass on follows at once.
+                std::thread::sleep(Duration::from_millis(100));
+                request.bytes = look;
+                request.query = false;
+                write_json(&request, probe.get_mut())?;
+                probe.read_line(&mut String::new())?;
+            }
+            measurer.get_mut().write_all(answer.as_bytes())?;
+        }
+    }
+
+    /// T07S4-R-200, the reviewer's repair on the real tmux: the row drawn once more in front of LOOK hides that tmux's own
+    /// drawing had shifted it. Without the fault the same item is found shifted.
+    #[test]
+    #[ignore = "starts a private tmux 3.6 server; run it in the machine test slot"]
+    fn t07s4_a_repaint_in_front_of_look_fails_its_stage() {
+        let pointing = [0x261d, 0xfe0f];
+        for observation in faulty(&pointing, 2, Fault::No).unwrap() {
+            assert_eq!(observation.unsafe_reasons, ["live-outer-drift"]);
+        }
+        let repaint = Fault::Drawn("\x1b[2;5HL\u{261d}\u{fe0f}");
+        let said = faulty(&pointing, 2, repaint).err().map(|e| e.to_string());
+        assert!(
+            said.as_ref()
+                .is_some_and(|e| e.contains("tmux drew by itself during a stage")),
+            "{said:?}"
+        );
+    }
 
     /// What tmux sends behind a marker it passed on, up to the address.
     const RESET: &str = "\x1b(B\x1b[m\x1b[?12l\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[1;1H\x1b[1;8r";
