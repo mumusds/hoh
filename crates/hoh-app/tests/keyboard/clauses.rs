@@ -5,6 +5,7 @@
 //! after ratatui's absolute MoveTo says where hoh put it, not how wide the cluster is.
 
 use super::corpus::Cell;
+use super::tmux::modes::{all_off, judge_stty, modes};
 use super::transport::OUTER_BEFORE;
 use super::{COLS, Client, Fixture, ROWS, WAIT, transport, world};
 use crate::pty::R;
@@ -214,6 +215,61 @@ impl Eyes {
         }
         self.parser.process(&stream[self.fed..]);
         self.fed = stream.len();
+    }
+
+    /// The screens once nothing came for the whole of [`QUIET`], also while the pane was read, and `there` holds for them. A
+    /// terminal that was given another size shows that size only once it was drawn anew ([`Eyes::redrawn`]). `there` is only
+    /// what is waited for; it says nothing of the rest, which is for the clause's judge: no look is had without one (S3-12).
+    /// At `end` it is an error, whatever the last look shows (S3-19).
+    fn rest(
+        &mut self,
+        read: &dyn Fn() -> Vec<u8>,
+        pane: &dyn Fn(Instant) -> R<Option<Vec<String>>>,
+        there: &dyn Fn(&Look) -> bool,
+        end: Instant,
+    ) -> R<Look> {
+        let (mut since, mut why) = (Instant::now(), "the output does not rest".to_owned());
+        while Instant::now() < end {
+            let stream = read();
+            if self.feed(&stream)? {
+                since = Instant::now();
+            }
+            if since.elapsed() >= QUIET {
+                let look = self.look(pane(end).map_err(|e| format!("{why}; {e}"))?);
+                let fresh = self.redrawn(&stream);
+                if fresh.is_ok() && there(&look) && read().len() == look.at {
+                    return Ok(look);
+                }
+                why = match fresh {
+                    Ok(()) => format!("it rests at another look:\n{look}"),
+                    Err(why) => why,
+                };
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(format!("not in time: {why}").into())
+    }
+
+    /// Behind the byte of the last size there is something, and it begins as a terminal is drawn anew (S3-21): with hoh's
+    /// clear, or on a tmux path with tmux's reset, its scroll region all the rows of that size, and hoh's clear behind it.
+    fn redrawn(&self, stream: &[u8]) -> Result<(), String> {
+        const RESET: &str =
+            "\x1b(B\x1b[m\x1b[?12l\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?1002l\x1b[?1003l";
+        let [_, .., (from, rows, _)] = self.sizes[..] else {
+            return Ok(());
+        };
+        let new = String::from_utf8_lossy(&stream[from..]);
+        let (first, clear) = match transport::active_kind().tmux() {
+            false => ("\x1b[2J".to_owned(), ""),
+            true => (format!("{RESET}\x1b[1;1H\x1b[1;{rows}r"), "\x1b[J"),
+        };
+        if new.starts_with(&first) && new.contains(clear) {
+            return Ok(());
+        }
+        let is: String = new.chars().take(100).collect();
+        Err(format!(
+            "behind byte {from}, where the size changed, {first:?} and {clear:?} are due, there is {is:?}"
+        ))
     }
 
     fn look(&self, pane: Option<Vec<String>>) -> Look {
@@ -498,34 +554,19 @@ impl Seat {
         Ok(Self { client, eyes })
     }
 
-    /// The screens once `there` holds for them and nothing came for [`QUIET`]. `there` is only what the look waits for; it
-    /// says nothing of the rest, which is for `judge`: no look is had without one (S3-12). The wait ends with the clause's
-    /// limit and shows the last look.
+    /// [`Eyes::rest`] at this client's terminal, and on a tmux path its pane.
     fn look(&mut self, what: &str, there: impl Fn(&Look) -> bool, judge: &Judge) -> R<Look> {
+        let client = &self.client;
+        let pane = |end| {
+            let pane = super::tmux::capture_pane(client, end)?;
+            judge_pane(transport::active_kind().tmux(), pane.as_deref())?;
+            Ok(pane)
+        };
         let end = Instant::now() + WAIT;
-        let mut since = Instant::now();
-        loop {
-            if self.eyes.feed(&self.client.pty.output())? {
-                since = Instant::now();
-            }
-            let late = Instant::now() >= end;
-            if late || since.elapsed() >= QUIET {
-                let pane = super::tmux::capture_pane(&self.client)?;
-                judge_pane(transport::active_kind().tmux(), pane.as_deref())?;
-                let look = self.eyes.look(pane);
-                let quiet = self.client.pty.output().len() == look.at;
-                if quiet && there(&look) {
-                    judge(&look).map_err(|e| format!("{what}: {e}"))?;
-                    return Ok(look);
-                }
-                if late {
-                    return Err(
-                        format!("{what}: not within {WAIT:?}; the last look:\n{look}").into(),
-                    );
-                }
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let look = self.eyes.rest(&|| client.pty.output(), &pane, &there, end);
+        let look = look.map_err(|e| format!("{what}: {e}"))?;
+        judge(&look).map_err(|e| format!("{what}: {e}"))?;
+        Ok(look)
     }
 
     /// The look at an empty composer once hoh shows everything the host has recorded by then.
@@ -545,8 +586,32 @@ impl Seat {
             // `latest` would give the pane its first size back with the client's next SIGWINCH.
             sup.tmux(&["set-option", "-w", "-t", "s3b:0", "window-size", "manual"])?;
         }
-        let from = self.client.pty.output().len();
-        self.client.pty.resize(rows, cols)?;
+        // Nothing comes for the whole of QUIET, all of it is read, and nothing comes while the size changes: else nobody knows
+        // for which size a byte was written (S3-21).
+        let (pty, end) = (&self.client.pty, Instant::now() + WAIT);
+        let (mut from, mut since) = (pty.output().len(), Instant::now());
+        loop {
+            if since.elapsed() >= QUIET {
+                pty.drained(WAIT)?;
+                if pty.output().len() == from {
+                    break;
+                }
+            }
+            if Instant::now() >= end {
+                return Err("the output does not rest before a resize".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            let now = pty.output().len();
+            if now != from {
+                (from, since) = (now, Instant::now());
+            }
+        }
+        pty.resize(rows, cols)?;
+        if pty.output().len() != from {
+            return Err(
+                "output came while the size was changed: a test error, run it again".into(),
+            );
+        }
         self.eyes.sizes.push((from, rows, cols));
         if let Some(sup) = &self.client.supervision {
             let (x, y) = (cols.to_string(), rows.to_string());
@@ -648,8 +713,8 @@ fn pieces(text: &str) -> Pieces {
 }
 
 fn text_of(pieces: &Pieces) -> String {
-    let text: String = pieces.iter().map(|(text, _)| text.as_str()).collect();
-    text.trim_end_matches(' ').to_owned()
+    let text = pieces.iter().map(|(text, _)| text.as_str());
+    text.collect::<String>().trim_end_matches(' ').to_owned()
 }
 
 /// A row the test computed.
@@ -733,7 +798,7 @@ fn placed<'a>(
     Ok(rows)
 }
 
-/// What the host knows of the one input sent: its card, before its turn ends without an answer and then, and the rows of the events since `seq`.
+/// What the host knows of the one input sent: its card, now and once its turn has ended unanswered, and the new events' rows.
 struct Sent {
     cards: [String; 2],
     events: Vec<String>,
@@ -838,7 +903,6 @@ impl Sent {
         let mut want: Vec<Row> = (0..here.start).map(|y| Row::As(before, y)).collect();
         want.extend(placed(rows, &here, card)?);
         want.extend((here.end..after.size().0).map(|y| Row::Counts(before.text(y))));
-        // The composer's row is where it was.
         want[usize::from(before.editor())] = words("> ");
         Ok(want)
     }
@@ -977,12 +1041,10 @@ fn scalars(items: &[&Item]) -> Vec<String> {
 fn docs() -> R {
     const SIZE: (u16, u16) = (100, 200);
     let paragraph = docs_paragraph()?;
-    let glyphs = ui_glyphs()?;
-    let body = format!("{paragraph}\n{}", glyphs.concat());
+    let body = format!("{paragraph}\n{}", ui_glyphs()?.concat());
     // hoh's own words have some of these characters too, but no four of them in this order.
     let chars: Vec<char> = body.chars().collect();
-    let runs = chars.windows(4);
-    let marks = runs.filter(|run| run.iter().all(|c| !c.is_ascii()));
+    let marks = (chars.windows(4)).filter(|run| run.iter().all(|c| !c.is_ascii()));
     let marks = marks.map(String::from_iter).collect();
     let fixture = Fixture::new()?;
     let mut seat = Seat::open(&fixture, "s3-docs", marks)?;
@@ -1004,8 +1066,7 @@ fn paste_two_crlf() -> R {
     let mut seat = Seat::open(&fixture, "s3-paste", marks)?;
     let before = seat.settled(&fixture, &bare)?;
     let editor = before.editor();
-    seat.client.no_bound_commands()?;
-    // CR LF inside a paste joins as LF.
+    seat.client.no_bound_commands()?; // CR LF inside a paste joins as LF.
     seat.key(b"\x1b[200~line1\r\nline2\x1b[201~", "line1\nline2")?;
     // The composer has one row and shows the line the cursor is on.
     let want = but(&before, editor, pieces("> line2"));
@@ -1027,10 +1088,12 @@ fn backspace_wide() -> R {
     let (glyph, span) = (cluster.text.as_str(), cluster.span);
     let fixture = Fixture::new()?;
     let mut seat = Seat::open(&fixture, "s3-bs", scalars(&[cluster]))?;
+    seat.eyes.watch = Some(cluster.clone());
     let empty = seat.settled(&fixture, &bare)?;
     let editor = empty.editor();
     let whole = format!("ab{glyph}");
     let typed = seat.edit(&empty, &whole, &whole, 4 + span)?;
+    typed.printed(&empty, cluster, (editor, 4))?;
     let deleted = seat.edit(&typed, "\x7f", "ab", 4)?;
     let want = || but(&typed, editor, pieces("> ab"));
     let left = |look: &Look| judge(look, &want(), Some((editor, 4)));
@@ -1079,24 +1142,23 @@ fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
     let before = seat.settled(&fixture, &opening)?;
     let editor = before.editor();
     let served = shown_seq(&before)?;
-
     let line = pieces(&format!("> {typed}"));
     let end = Some((editor, line.iter().map(|(_, span)| span).sum()));
     seat.key(typed.as_bytes(), &typed)?;
     seat.client.no_bound_commands()?;
     let want = but(&before, editor, line);
-    let full = |look: &Look| judge(look, &want, end);
-    seat.look("the typed line", |look| look.cursor() == end, &full)?;
+    seat.look("the typed line", |look| look.cursor() == end, &|look| {
+        judge(look, &want, end)
+    })?;
     let echo = echo_rows(&typed, COLS);
     let (_, sent) = send(&mut seat, &fixture, &typed, &before, &echo)?;
-
     // In the list the block's row has `mark`, and `under` stands below it.
     let last = "> 焦点 list";
     let list = |look: &Look, mark: &str, under: &[Row<'static>]| -> Result<(), String> {
         let mut known = sent.known(&before)?;
         let at = known.len() - sent.events.len() - 1;
-        let block = std::iter::once(Row::Is(title(mark, &served)));
-        known.splice(at..=at, block.chain(under.iter().cloned()));
+        let block = [&[Row::Is(title(mark, &served))], under].concat();
+        known.splice(at..=at, block);
         let mut shown = sent.shown(look, timeline(look)?);
         shown.truncate(shown.iter().position(|row| row == last).unwrap_or(0));
         let mut rows = sent.rows(&fixture, &shown, known, &echo)?;
@@ -1115,7 +1177,6 @@ fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
     let file = exports.join(format!("{sha}.txt")).display().to_string();
     let head = format!("  展开 message {block} · Space 折叠 · Esc 返回");
     let open = [&head, &format!("  {typed}"), &format!("  {COPY_TAIL}")].map(|row| words(row));
-    // The viewport breaks at the last blank that fits.
     let receipt = [
         format!("  copied to file {file}"),
         format!("  sha256 {sha}"),
@@ -1126,7 +1187,7 @@ fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
     seat.client.deliver(b"\r")?;
     let there = |look: &Look| look.has(|text| text == head);
     let opened = seat.look("the open block", there, &|look| list(look, "> ", &open))?;
-    // Known before the key: the block is selected and open, nothing says that it was copied, and there is no export.
+    // Known before the key: the block is open, nothing says that it was copied, and there is no export.
     exported(&exports, None)?;
     let key = Instant::now();
     if let Some(idle) = idle {
@@ -1154,7 +1215,6 @@ fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
     let there = |look: &Look| look.has(|text| text.starts_with("  bytes "));
     let done = seat.look("the receipt", there, &|look| list(look, "> ", &copied))?;
     let took = key.elapsed();
-    // And after it: the receipt, and one file with these bytes.
     exported(&exports, Some((&file, original.as_bytes())))?;
     if !copied_since(&opened, &seat.client.pty.output())? {
         return Err("a receipt is not found in the bytes".into());
@@ -1163,8 +1223,7 @@ fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
         return Err("the receipt makes no difference to the judge".into());
     }
     let path = transport::active_kind().id();
-    let bytes = original.len();
-    eprintln!("S3_CAPTURE submit {path} y {block} {bytes} bytes sha256 {sha} after {took:?}");
+    eprintln!("S3_CAPTURE submit {path} y {block} sha256 {sha} after {took:?}");
     seat.client.close()?;
     Ok(took)
 }
@@ -1264,8 +1323,7 @@ fn move_resize() -> R {
     let cluster = &picked()?.wide;
     let (glyph, span) = (cluster.text.as_str(), cluster.span);
     let line = format!("{}{glyph}", "a".repeat(60));
-    let mut marks = scalars(&[cluster]);
-    marks.push("a".repeat(9));
+    let marks = [scalars(&[cluster]), vec!["a".repeat(9)]].concat();
     let fixture = Fixture::new()?;
     let mut seat = Seat::open(&fixture, "s3-move", marks)?;
     seat.eyes.watch = Some(cluster.clone());
@@ -1459,7 +1517,7 @@ fn retained(panic: bool) -> R {
     seat.eyes.feed(&seat.client.pty.output())?;
     let last = seat.eyes.look(None);
     let left = |look: &Look| {
-        all_off(look)?;
+        all_off(&look.screen)?;
         match tmux {
             true => said_only(look, &[OUTER_BEFORE, "[exited]"]),
             false => shell(look),
@@ -1503,29 +1561,6 @@ fn said_only(look: &Look, lines: &[&str]) -> Result<(), String> {
     judge(look, &want, Some((end, 0)))
 }
 
-/// Every mode vt100 can be asked for is off, and the cursor is shown.
-fn all_off(look: &Look) -> Result<(), String> {
-    let screen = &look.screen;
-    let mouse = screen.mouse_protocol_mode();
-    let encoding = screen.mouse_protocol_encoding();
-    let plain = vt100::MouseProtocolEncoding::Default;
-    let on = [
-        ("the alternate screen", screen.alternate_screen()),
-        ("bracketed paste", screen.bracketed_paste()),
-        ("the mouse", mouse != vt100::MouseProtocolMode::None),
-        ("the mouse encoding", encoding != plain),
-        ("application cursor keys", screen.application_cursor()),
-        ("the application keypad", screen.application_keypad()),
-        ("a hidden cursor", screen.hide_cursor()),
-    ];
-    let on = on.iter().filter_map(|(name, on)| on.then_some(*name));
-    let on: Vec<&str> = on.collect();
-    if on.is_empty() {
-        return Ok(());
-    }
-    Err(format!("left on: {on:?}"))
-}
-
 /// What `read` gives once it gives something, within the clause's limit.
 fn until<T>(what: &str, read: impl Fn() -> R<Option<T>>) -> R<T> {
     let end = Instant::now() + WAIT;
@@ -1549,97 +1584,6 @@ fn to_the_end(what: &str, read: impl Fn() -> R<Vec<u8>>) -> R<Vec<u8>> {
         let said = String::from_utf8_lossy(&bytes).contains(SENTINEL_AFTER);
         Ok(said.then_some(bytes))
     })
-}
-
-/// The private modes hoh sets with the mouse on, in the order `terminal.rs` `open_with` sets them and `close` takes them back.
-const OPENED: [u16; 5] = [1049, 2004, 1000, 1002, 1006];
-const CLOSED: [u16; 5] = [1006, 1002, 1000, 2004, 1049];
-/// What `reset_private_modes` takes back before the first of them, whoever set it; then it shows the cursor.
-const RESET: [u16; 5] = [1000, 1002, 1003, 1006, 2004];
-const CURSOR: u16 = 25;
-
-/// The private modes set (`h`) and taken back (`l`) in `bytes`, in order. hoh sends no other kind of control sequence than
-/// these, `H`, `J` and `m`; one that is there would be a mode nobody looks at.
-fn private_modes(bytes: &[u8]) -> Result<Vec<(u16, bool)>, String> {
-    let mut modes = Vec::new();
-    for part in bytes.split(|b| *b == 0x1b).skip(1) {
-        let shown = String::from_utf8_lossy(&part[..part.len().min(12)]);
-        let other = || format!("ESC {shown:?} is no sequence of hoh's");
-        let rest = part.strip_prefix(b"[").ok_or_else(other)?;
-        let end = rest
-            .iter()
-            .position(|b| (0x40..0x7f).contains(b))
-            .ok_or_else(other)?;
-        let text = std::str::from_utf8(&rest[..end]).map_err(|_| other())?;
-        match (text.strip_prefix('?'), rest[end]) {
-            (Some(numbers), b'h' | b'l') => {
-                for n in numbers.split(';') {
-                    modes.push((n.parse().map_err(|_| other())?, rest[end] == b'h'));
-                }
-            }
-            (None, b'H' | b'J' | b'm')
-                if text
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || b";:".contains(&b)) => {}
-            _ => return Err(other()),
-        }
-    }
-    Ok(modes)
-}
-
-/// The modes over the whole session: the start's reset, each mode opened once while closed and closed once while open, all in
-/// the product's order, and nothing else is said of any; from the opening on every hidden cursor is shown again, the last one
-/// too; and a terminal that got these bytes has every mode off.
-fn modes(bytes: &[u8]) -> Result<(), String> {
-    let list = |modes: &[u16], on| modes.iter().map(|mode| (*mode, on)).collect::<Vec<_>>();
-    let due = [
-        list(&RESET, false),
-        list(&[CURSOR], true),
-        list(&OPENED, true),
-        list(&CLOSED, false),
-    ];
-    let mut due = due.concat().into_iter().peekable();
-    let mut open: Vec<u16> = Vec::new();
-    let (mut entered, mut hides, mut shows, mut cursor) = (false, 0, 0, false);
-    let name = |(mode, on): (u16, bool)| format!("{mode}{}", if on { 'h' } else { 'l' });
-    for (mode, on) in private_modes(bytes)? {
-        let next = due.peek().copied();
-        if mode == CURSOR && entered {
-            cursor = on;
-            hides += usize::from(!on);
-            shows += usize::from(on && hides > 0);
-        } else if next == Some((mode, on)) {
-            due.next();
-            entered |= mode == OPENED[0];
-            open.retain(|other| *other != mode);
-            if on && entered {
-                open.push(mode);
-            }
-        } else {
-            let next = next.map_or("nothing".to_owned(), name);
-            return Err(format!(
-                "{} where {next} is due; open are {open:?}",
-                name((mode, on))
-            ));
-        }
-    }
-    if let Some(next) = due.next() {
-        return Err(format!(
-            "it ends where {} is due; open are {open:?}",
-            name(next)
-        ));
-    }
-    if !cursor {
-        return Err("the cursor is not shown at the end".to_owned());
-    }
-    if hides != shows {
-        return Err(format!(
-            "the cursor is hidden {hides} times and shown {shows}"
-        ));
-    }
-    let mut eyes = Eyes::new(ROWS, COLS).map_err(|e| e.to_string())?;
-    eyes.feed(bytes).map_err(|e| e.to_string())?;
-    all_off(&eyes.look(None))
 }
 
 pub(crate) fn run(clause: &str) -> R {
@@ -1802,22 +1746,6 @@ fn t07s4b2c_judge_negative_a_cluster_in_two_prints() -> R {
     Ok(())
 }
 
-/// S3-18 (T07S3-R-206), and the others: one mode alone left on is named.
-#[test]
-fn t07s4b2c_judge_negative_a_mode_left_on() -> R {
-    all_off(&shown(3, 20, "x")?.1)?;
-    for (on, name) in [
-        ("\x1b[?1006h", "the mouse encoding"),
-        ("\x1b[?1000h", "the mouse"),
-        ("\x1b[?2004h", "bracketed paste"),
-        ("\x1b[?25l", "a hidden cursor"),
-    ] {
-        let err = all_off(&shown(3, 20, on)?.1).expect_err(name);
-        assert_eq!(err, format!("left on: [{name:?}]"));
-    }
-    Ok(())
-}
-
 /// S3-13 (T07S3-R-202): what the small frame must show is computed, a missing row and a card cut anywhere else are not it.
 #[test]
 fn t07s4b2c_judge_negative_a_narrow_timeline() -> R {
@@ -1846,60 +1774,6 @@ fn t07s4b2c_judge_negative_a_narrow_timeline() -> R {
     Ok(())
 }
 
-/// A session as hoh writes it, `old` replaced by `new`.
-#[cfg(test)]
-fn session(old: &str, new: &str) -> Vec<u8> {
-    let modes = |list: &[u16], end| -> String {
-        list.iter()
-            .map(|mode| format!("\x1b[?{mode}{end}"))
-            .collect()
-    };
-    let good = [
-        "BEFORE\r\n",
-        &modes(&RESET, 'l'),
-        "\x1b[?25h",
-        &modes(&OPENED, 'h'),
-        "\x1b[?25l\x1b[H\x1b[1;38;5;6mhoh\x1b[m",
-        &modes(&CLOSED, 'l'),
-        "\x1b[?25h\r\nAFTER\r\n",
-    ]
-    .concat();
-    assert_eq!(modes_text(&good), Ok(()));
-    assert_eq!(good.matches(old).count(), 1, "{old:?}");
-    good.replace(old, new).into_bytes()
-}
-
-#[cfg(test)]
-fn modes_text(text: &str) -> Result<(), String> {
-    modes(text.as_bytes())
-}
-
-#[test]
-fn t07s4b2c_judge_negative_unclosed_paste() {
-    let end = "\x1b[?2004l\x1b[?1049l";
-    let wrong = [
-        ("\x1b[?1049l", "1049l where 2004l is due"),
-        // R-103: a count of openings and closings finds these two in order.
-        (
-            "\x1b[?2004l\x1b[?2004l\x1b[?2004h\x1b[?1049l",
-            "2004l where 1049l is due",
-        ),
-        (
-            "\x1b[?2004l\x1b[?2004h\x1b[?2004l\x1b[?1049l",
-            "2004h where 1049l is due",
-        ),
-        (
-            "\x1b[?2004l\x1b[?1049l\x1b[?2004l",
-            "2004l where nothing is due",
-        ),
-        ("\x1b[?2004l", "it ends where 1049l is due"),
-    ];
-    for (new, why) in wrong {
-        let err = modes(&session(end, new)).expect_err(new);
-        assert!(err.contains(why), "{new:?}: {err}");
-    }
-}
-
 #[test]
 fn t07s4b2c_judge_negative_cut_span() -> R {
     let cluster = picked()?.wide;
@@ -1908,7 +1782,7 @@ fn t07s4b2c_judge_negative_cut_span() -> R {
     let want = || but(&before, 0, pieces(&format!("> {glyph}")));
     let (_, whole) = shown(3, 20, &format!("> {glyph}"))?;
     judge(&whole, &want(), Some((0, 2 + cluster.span)))?;
-    // Written over its second column, its last scalar gone, a column further right, in one column too many.
+    // Written over its second column, its last scalar gone, a column further right, one column too many.
     for wrong in [
         format!("> {glyph}\x1b[1;4Hx"),
         format!("> {}", glyph.chars().take(1).collect::<String>()),
@@ -1980,18 +1854,47 @@ fn t07s4b2c_a_look_resizes_at_its_byte() -> R {
     Ok(())
 }
 
-fn judge_stty(before: &str, after: &str) -> Result<(), String> {
-    let before = before.trim();
-    let after = after.trim();
-    if before.is_empty() || after.is_empty() {
-        return Err(format!(
-            "stty -g is empty:\nbefore {before:?}\nafter  {after:?}"
-        ));
-    }
-    if before != after {
-        return Err(format!(
-            "stty while the session is alive:\nbefore {before}\nafter  {after}"
-        ));
+/// S3-19 (T07S3-R-207): a terminal that never rests is no look, however good what it shows. S3-21 (T07S3-R-211): nor is one
+/// of another size that nobody has drawn since, or that got bytes of the old size.
+#[test]
+fn t07s4b2c_judge_negative_a_look_at_no_rest() -> R {
+    let from = Instant::now();
+    let ticks = || {
+        format!(
+            "good{}",
+            "\x1b[m".repeat(from.elapsed().as_millis() as usize / 40)
+        )
+    };
+    let good = |look: &Look| look.text(0) == "good";
+    let limit = || Instant::now() + QUIET * 6;
+    let mut eyes = Eyes::new(3, 20)?;
+    // Something comes while the pane is read: the look is taken again.
+    let said = std::cell::Cell::new("good");
+    let pane = |_| {
+        said.set("good\x1b[m");
+        Ok(None)
+    };
+    let still = eyes.rest(&|| said.get().into(), &pane, &good, limit())?;
+    assert_eq!(still.at, 7);
+    let mut eyes = Eyes::new(3, 20)?;
+    let moving = eyes.rest(&|| ticks().into_bytes(), &|_| Ok(None), &good, limit());
+    let said = moving.err().ok_or("a look without rest")?.to_string();
+    assert!(said.contains("does not rest"), "{said}");
+    for (after, ok) in [
+        ("\x1b[2J\x1b[Hgood", true),
+        ("", false),
+        ("x\x1b[2J\x1b[Hgood", false),
+    ] {
+        let mut eyes = Eyes::new(3, 20)?;
+        eyes.sizes.push((4, 3, 10));
+        let stream = format!("good{after}");
+        let look = eyes.rest(
+            &|| stream.clone().into_bytes(),
+            &|_| Ok(None),
+            &good,
+            limit(),
+        );
+        assert_eq!(look.is_ok(), ok, "{after:?}");
     }
     Ok(())
 }
@@ -2024,81 +1927,10 @@ fn t07s4b2c_judge_negative_copy_unproven() -> R {
 }
 
 #[test]
-fn t07s4b2c_judge_negative_nothing_opened() {
-    let reset = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h";
-    for (bytes, due) in [("", "1000l"), (reset, "1049h")] {
-        let err = modes_text(bytes).expect_err("a session that opened nothing must be refused");
-        assert!(
-            err.contains(&format!("it ends where {due} is due")),
-            "{err}"
-        );
-    }
-    // Opened twice, out of order; the start's reset with one twice, missing, in another order, without the cursor (S3-16); a
-    // cursor left hidden, hidden once more than shown; sequences hoh does not send.
-    for (old, new, why) in [
-        (
-            "\x1b[?1049h",
-            "\x1b[?1049h\x1b[?1049h",
-            "1049h where 2004h is due",
-        ),
-        ("\x1b[?1002h", "", "1006h where 1002h is due"),
-        (
-            "\x1b[?1003l",
-            "\x1b[?1003l\x1b[?1003l",
-            "1003l where 1006l is due",
-        ),
-        ("\x1b[?1003l", "", "1006l where 1003l is due"),
-        (
-            "\x1b[?1000l\x1b[?1002l",
-            "\x1b[?1002l\x1b[?1000l",
-            "1002l where 1000l is due",
-        ),
-        (
-            "\x1b[?25h\x1b[?1049h",
-            "\x1b[?1049h",
-            "1049h where 25h is due",
-        ),
-        (
-            "\x1b[?25l\x1b[H",
-            "\x1b[?25l\x1b[?25l\x1b[H",
-            "hidden 2 times and shown 1",
-        ),
-        (
-            "\x1b[?25h\r\nAFTER",
-            "\x1b[?25l\r\nAFTER",
-            "the cursor is not shown",
-        ),
-        ("\x1b[H", "\x1b[>1u", "no sequence of hoh's"),
-        ("\x1b[H", "\x1b=", "no sequence of hoh's"),
-    ] {
-        let err = modes(&session(old, new)).expect_err(new);
-        assert!(err.contains(why), "{new:?}: {err}");
-    }
-}
-
-#[test]
 fn t07s4b2c_judge_negative_missing_tap() {
     let none = Path::new("t07s3f1-no-tap-file");
     let missing = to_the_end("the pane's tap", || Ok(std::fs::read(none)?)).expect_err("no tap");
     assert!(missing.to_string().contains("tap"), "{missing}");
-}
-
-#[test]
-fn t07s4b2c_judge_negative_1003_opened() {
-    // 1003 is opened and later closed. Pairing alone must not accept it.
-    let opened = "\x1b[?1006h\x1b[?25l\x1b[H";
-    let wrong = session(opened, "\x1b[?1006h\x1b[?1003h\x1b[H\x1b[?1003l");
-    let err = modes(&wrong).expect_err("1003 opened must be refused");
-    assert!(err.contains("1003h where 1006l is due"), "{err}");
-}
-
-#[test]
-fn t07s4b2c_judge_negative_empty_stty() {
-    let err = judge_stty("", "").expect_err("empty stty -g must be refused");
-    assert!(err.contains("stty") || err.contains("empty"), "{err}");
-    let blank = judge_stty("  ", "  ").expect_err("blank stty -g must be refused");
-    assert!(blank.contains("empty"), "{blank}");
-    assert!(judge_stty("500", "500").is_ok());
 }
 
 #[test]
@@ -2115,7 +1947,7 @@ fn t07s4b2c_judge_negative_sentinel_count() -> R {
     let good = [OUTER_BEFORE, before, after];
     let (_, look) = shown(ROWS, COLS, &format!("{}\r\n", good.join("\r\n")))?;
     said_only(&look, &good)?;
-    all_off(&look)?;
+    all_off(&look.screen)?;
     for wrong in [
         vec![],
         vec![before, after],

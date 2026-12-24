@@ -964,6 +964,7 @@ class TestLogStreams(unittest.TestCase):
                 self.assertEqual([(x['path'],x['width_columns']) for x in records if 'width_columns' in x],
                                  [(p,c) for p in ('direct','ssh','tmux','ssh-tmux') for c in (80,120,180)])
                 self.assertEqual([x['path'] for x in records if 'corpus' in x],['direct','ssh','tmux','ssh-tmux'])
+                self.assertEqual([sum(part in x for x in records) for part in ('pane_reports','clause')],[6,28])
     GUARD='test t07s4b2b_every_draw_path_goes_through_the_canvas ... ok\n'
     def test_t07s4b2b_the_draw_path_guard_runs_first_in_tui_pty(self):
         """CR-048 decisions 2 and 3: proof 1 is in the same check as proof 2, before anything else, over the stand-in cargo."""

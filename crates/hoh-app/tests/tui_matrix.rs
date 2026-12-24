@@ -433,7 +433,8 @@ fn t07s4b2c_a_killed_ssh_clause_leaves_nothing_while_the_shell_waits() -> R {
     killed("test_015_01_stty_while_alive_ssh", "waiting", &want)
 }
 
-/// On the direct path the terminal's hangup ends the shell (S3-1: proved here, nothing changed for it).
+/// On the direct path the shell looks for its test itself (S3-1, corrected): the terminal's hangup, which ends it elsewhere, is
+/// ignored here, as under a runner started with `nohup`.
 #[test]
 fn t07s4b2c_a_killed_direct_clause_leaves_no_process_while_the_shell_waits() -> R {
     killed(

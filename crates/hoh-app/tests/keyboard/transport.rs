@@ -36,7 +36,7 @@ use hoh_terminal_width::TMUX_CONFIG;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -502,22 +502,56 @@ impl Supervision {
     #[allow(dead_code)]
     // only the matrix asks
     pub(super) fn tmux(&self, args: &[&str]) -> R<Option<String>> {
+        self.tmux_by(args, Instant::now() + WAIT)
+    }
+
+    /// [`Supervision::tmux`], which answers before `end` or fails.
+    pub(super) fn tmux_by(&self, args: &[&str], end: Instant) -> R<Option<String>> {
         let Some(sock) = &self.tmux_socket else {
             return Ok(None);
         };
-        let out = Command::new(tmux_bin()?)
-            .arg("-S")
-            .arg(sock)
-            .args(args)
-            .env_clear()
+        let mut command = Command::new(tmux_bin()?);
+        command.arg("-S").arg(sock).args(args).env_clear();
+        command
             .env("PATH", "/usr/bin:/bin")
-            .env("LC_ALL", "C.UTF-8")
-            .output()?;
+            .env("LC_ALL", "C.UTF-8");
+        let out = output_by(&mut command, end).map_err(|e| format!("tmux {args:?}: {e}"))?;
         if !out.status.success() {
             return Err(format!("tmux {args:?}: {}", String::from_utf8_lossy(&out.stderr)).into());
         }
         Ok(Some(String::from_utf8(out.stdout)?))
     }
+}
+
+/// What `command` wrote once it has ended. At `end` it is KILLed and reaped, and that is an error (S3-19). It writes to files:
+/// a pipe nobody empties would hold it.
+fn output_by(command: &mut Command, end: Instant) -> R<std::process::Output> {
+    let (mut out, mut err) = (tempfile::tempfile()?, tempfile::tempfile()?);
+    command.stdin(Stdio::null());
+    command.stdout(out.try_clone()?).stderr(err.try_clone()?);
+    let mut child = command.spawn()?;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= end {
+            child.kill()?;
+            child.wait()?;
+            return Err(format!("pid {} did not end in time and was killed", child.id()).into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let read = |file: &mut fs::File| -> R<Vec<u8>> {
+        let mut bytes = Vec::new();
+        file.rewind()?;
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: read(&mut out)?,
+        stderr: read(&mut err)?,
+    })
 }
 
 struct OwnedTemp {
@@ -626,24 +660,48 @@ fn foreman_state(dir: &Path) -> Foreman {
     let Some((pid, start)) = recorded else {
         return Foreman::Unknown(format!("foreman.ident not `<pid> <start>`: {text:?}"));
     };
-    let stat = match fs::read(format!("/proc/{pid}/stat")) {
+    match standing(Path::new("/proc"), pid, &start) {
+        Standing::There => Foreman::Alive(pid, start),
+        Standing::Gone | Standing::Another | Standing::Zombie => Foreman::Gone,
+        Standing::Unread(why) => Foreman::Unknown(why),
+    }
+}
+
+/// What `/proc` says of the process that had this pid and start time (S3-20). Three of the answers prove that it has ended.
+#[derive(Clone, Debug, PartialEq)]
+enum Standing {
+    There,
+    /// No process has its pid.
+    Gone,
+    /// Its pid is another process's.
+    Another,
+    /// It has ended and nobody has reaped it.
+    Zombie,
+    /// Nothing is proven: the process is there, or was, and its state or start time could not be read.
+    Unread(String),
+}
+
+/// `proc` is `/proc`, or a directory of a test's own in its place.
+fn standing(proc: &Path, pid: u32, start: &str) -> Standing {
+    let at = proc.join(pid.to_string()).join("stat");
+    let stat = match fs::read(&at) {
         Ok(stat) => stat,
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound
                 || e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
         {
-            return Foreman::Gone;
+            return Standing::Gone;
         }
-        Err(e) => return Foreman::Unknown(format!("/proc/{pid}/stat: {e}")),
+        Err(e) => return Standing::Unread(format!("{}: {e}", at.display())),
     };
     let fields: Vec<&str> = hoh_agents::identity::after_command_name(&stat)
         .map(|rest| rest.split_whitespace().collect())
         .unwrap_or_default();
     match (fields.first(), fields.get(19)) {
-        (Some(&("Z" | "X")), _) => Foreman::Gone,
-        (Some(_), Some(now)) if *now == start => Foreman::Alive(pid, start),
-        (Some(_), Some(_)) => Foreman::Gone,
-        _ => Foreman::Unknown(format!("/proc/{pid}/stat has no state or start time")),
+        (Some(_), Some(now)) if *now != start => Standing::Another,
+        (Some(&("Z" | "X")), _) => Standing::Zombie,
+        (Some(_), Some(_)) => Standing::There,
+        _ => Standing::Unread(format!("{} has no state or start time", at.display())),
     }
 }
 
@@ -1159,15 +1217,24 @@ fn hoh_body(project: &Path, foreman: &Path, foreman_env: &str, env: &[(String, S
 pub(crate) const FOREMAN_PY: &str = r#"import json, os, pathlib, shutil, signal, time
 def start_of(pid):
     try:
-        proc = os.environ.get("HOH_PROC", "/proc") if str(pid) == os.environ["HOH_OWNER_PID"] else "/proc"
-        stat = pathlib.Path(proc, str(pid), "stat").read_bytes()
+        stat = pathlib.Path(f"/proc/{pid}/stat").read_bytes()
     except OSError:
         return None
     fields = stat[stat.rfind(b")") + 1:].split()
-    if len(fields) < 20:
-        return None
     # A zombie has ended: its parent has not reaped it yet.
     return None if fields[0] in (b"Z", b"X") else fields[19].decode()
+def owner_gone():
+    # True: the test has ended. False: it is there. None: it is there or was, and could not be looked at; that ends
+    # nothing, the next turn looks again (S3-22). HOH_PROC is a test's own directory in place of /proc.
+    at = pathlib.Path(os.environ.get("HOH_PROC", "/proc"), str(owner))
+    try:
+        stat = (at / "stat").read_bytes()
+    except OSError:
+        return None if at.is_dir() else True
+    fields = stat[stat.rfind(b")") + 1:].split()
+    if len(fields) < 20:
+        return None
+    return fields[0] in (b"Z", b"X") or fields[19].decode() != owner_start
 stop = []
 for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
     signal.signal(s, lambda n, f: stop.append(n))
@@ -1182,7 +1249,10 @@ os.replace(staged, ident)
 def clean_up_after_the_test():
     # A hangup (SSH, the tmux client's terminal) often comes because the test died: decide by the test,
     # also when the hangup ended the application before the foreman saw anything (the SSH path).
-    if start_of(owner) == owner_start:
+    end = time.monotonic() + 3
+    while owner_gone() is None and time.monotonic() < end:
+        time.sleep(0.02)
+    if not owner_gone():
         return
     owned = os.environ["HOH_OWNED_DIR"]
     try:
@@ -1201,11 +1271,14 @@ def clean_up_after_the_test():
         except OSError:
             pass
 go = os.environ.get("HOH_GO")
-while go and not os.path.exists(go) and not stop and start_of(owner) == owner_start:
+# Started by the shell above to clean up, or after the application has ended: it never starts one (S3-22).
+clean = "HOH_CLEAN" in os.environ or os.path.exists(os.environ["HOH_STATUS"])
+while go and not clean and not os.path.exists(go) and not stop and not owner_gone():
     time.sleep(0.01)
-if stop or start_of(owner) != owner_start:
+if clean or stop or owner_gone():
     # The test is gone or a signal came before the application was started: start none.
-    pathlib.Path(os.environ["HOH_STATUS"] + ".ended").write_text(f"signal {stop[0]}" if stop else "owner gone")
+    why = f"signal {stop[0]}" if stop else "clean" if clean else "owner gone"
+    pathlib.Path(os.environ["HOH_STATUS"] + ".ended").write_text(why)
     clean_up_after_the_test()
     raise SystemExit(0)
 argv = json.loads(os.environ["HOH_CHILD_ARGV"])
@@ -1224,7 +1297,7 @@ while st is None:
         st = status
     elif stop:
         reason = f"signal {stop[0]}"
-    elif start_of(owner) != owner_start:
+    elif owner_gone():
         reason = "owner gone"
     if reason is not None and st is None:
         os.kill(child, signal.SIGCONT)
@@ -1302,32 +1375,50 @@ done
 exit "$status"
 "#;
 
-/// Whether the test is there, by pid and start time. It goes before every other part.
+/// Whether the test is there, by pid and start time: 0 it is, 1 it has ended, 2 it could not be looked at, which ends nothing
+/// (S3-22: the next turn looks again). It goes before every other part. `HOH_PROC` is a test's own directory in place of /proc.
 const RETAIN_OWNER: &str = r#"owner() {
-  { read -r stat < "${HOH_PROC:-/proc}/$HOH_OWNER_PID/stat"; } 2>/dev/null || return 1
+  at="${HOH_PROC:-/proc}/$HOH_OWNER_PID"
+  stat=
+  { read -r stat < "$at/stat"; } 2>/dev/null
   # Behind the command name: the state is the first field, the start time the twentieth. A zombie has ended.
   set -- ${stat##*")"}
+  if [ -z "${20:-}" ]; then
+    [ ! -d "$at" ] || return 2
+    return 1
+  fi
   [ "$1" != Z ] && [ "$1" != X ] && [ "${20}" = "$HOH_OWNER_START" ]
 }
 "#;
 
 /// On the direct path the test holds the terminal, and its end hangs that up. A runner may have the hangup ignored
 /// (`nohup`), so the shell looks for the test here too. The python child execs hoh, so `$?` is hoh's.
-const RETAIN_DIRECT: &str = r#"follow() { owner || exit 1; }
+const RETAIN_DIRECT: &str = r#"follow() {
+  owner
+  [ $? -ne 1 ] || exit 1
+}
 set -- /usr/bin/python3 -c "$HOH_DIRECT_PY"
 "#;
 
 /// On a wrapped path the shell stands above the foreman, which stands above hoh as everywhere (S3-1): `$?` is the
 /// foreman's exit code, hoh's status. The shell ends with the test too. In each of its two waits it looks for the test by
-/// pid and start time; once that is gone it becomes the foreman, which then starts nothing and removes what the test left
-/// ([`FOREMAN_PY`]). A hangup alone ends no wait: over SSH it comes with the test's death and before the look, and a test
-/// that lives writes `release` ([`Release`]).
+/// pid and start time; once that is gone it becomes a foreman that starts nothing (`HOH_CLEAN`) and removes what the test
+/// left ([`FOREMAN_PY`]). A hangup alone ends no wait: over SSH it comes with the test's death and before the look, and a
+/// test that lives writes `release` ([`Release`]). That ends the first wait too: the test's launch failed before it gave
+/// the word to start (S3-22).
 const RETAIN_WRAPPED: &str = r#"trap : HUP INT TERM
+clean() {
+  trap '' HUP INT TERM
+  export HOH_CLEAN=1
+  exec /usr/bin/python3 "$HOH_FOREMAN"
+}
 follow() {
-  owner || exec /usr/bin/python3 "$HOH_FOREMAN"
+  owner
+  [ $? -ne 1 ] || clean
 }
 while [ -n "${HOH_GO:-}" ] && [ ! -f "$HOH_GO" ]; do
   follow
+  [ ! -f "$HOH_RETAIN/release" ] || clean
   sleep 0.01
 done
 set -- /usr/bin/python3 "$HOH_FOREMAN"
@@ -1573,6 +1664,8 @@ fn launch_wrapped(
             .env("PATH", "/usr/bin:/bin")
             .output()?;
         if !out.status.success() {
+            // The shell waits for `go`, which does not come: it ends before its terminal does.
+            drop(release);
             kill_owned(&mut child);
             return Err(format!("pipe-pane: {}", String::from_utf8_lossy(&out.stderr)).into());
         }
@@ -2172,7 +2265,9 @@ fn running(pid: u32) -> Option<(u32, String)> {
 
 impl Noted {
     pub(crate) fn lives(&self) -> bool {
-        running(self.pid).is_some_and(|(_, start)| start == self.start)
+        // What could not be looked at is not known to have ended.
+        let now = standing(Path::new("/proc"), self.pid, &self.start);
+        matches!(now, Standing::There | Standing::Unread(_))
     }
 }
 
@@ -2222,22 +2317,36 @@ pub(crate) fn is_direct(name: &str) -> bool {
     name.ends_with("_direct")
 }
 
-/// The end of a key that ends the application (S3-10): its queue is empty, or the application, by pid and start time, is
-/// gone. It may read the key and be reaped between two looks; then there is no queue to read any more. Only here: every
-/// other key's wait ([`wait_app_queue_empty`]) fails on a process that is not there.
+/// The end of a key that ends the application (S3-10): its queue is empty, or the application, by pid and start time, has
+/// ended. It may read the key and be reaped between two looks; then there is no queue to read any more. That it could not be
+/// looked at says neither (S3-20). Only here: every other key's wait ([`wait_app_queue_empty`]) fails on a process that is
+/// not there.
 pub(super) fn wait_app_left(pid: u32, start: &str, timeout: Duration) -> R {
+    left_by(
+        &|| pty::queued_pid(pid),
+        &|| standing(Path::new("/proc"), pid, start),
+        timeout,
+    )
+}
+
+fn left_by(queued: &dyn Fn() -> R<u64>, now: &dyn Fn() -> Standing, timeout: Duration) -> R {
     let end = Instant::now() + timeout;
     loop {
-        let queued = pty::queued_pid(pid);
-        if matches!(queued, Ok(0)) || running(pid).is_none_or(|(_, now)| now != start) {
-            return Ok(());
+        let (queued, now) = (queued(), now());
+        match (&queued, &now) {
+            (Ok(0), _) | (_, Standing::Gone | Standing::Another | Standing::Zombie) => {
+                return Ok(());
+            }
+            _ if Instant::now() < end => std::thread::sleep(Duration::from_millis(2)),
+            (_, Standing::Unread(why)) => {
+                return Err(format!("the application could not be looked at: {why}").into());
+            }
+            (_, Standing::There) => {
+                return Err(
+                    format!("the application is there and still holds input ({queued:?})").into(),
+                );
+            }
         }
-        if Instant::now() >= end {
-            return Err(
-                format!("the application is there and still holds input ({queued:?})").into(),
-            );
-        }
-        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -2964,6 +3073,68 @@ mod retain_tests {
         let other = wait_app_queue_empty(pid, short).err().ok_or("no process")?;
         assert!(other.to_string().contains("fd/0"), "{other}");
         wait_app_left(pid, &start, short)
+    }
+
+    /// S3-20 (T07S3-R-208). A stat file of each kind, and one that is there and cannot be read: that is no answer, and the
+    /// wait for the key that ends the application does not take it for one.
+    #[test]
+    fn t07s4b2c_a_process_that_cannot_be_looked_at_has_not_left() -> R {
+        let proc = tempfile::tempdir()?;
+        let dir = proc.path().join("77");
+        fs::create_dir(&dir)?;
+        let stat = |state: &str, start: &str| {
+            format!("77 (a) b) {state} 1{} {start} 0\n", " 0".repeat(17))
+        };
+        let short = Duration::from_millis(30);
+        for (text, due, left) in [
+            (Some(stat("S", "9000")), Standing::There, false),
+            (Some(stat("Z", "9000")), Standing::Zombie, true),
+            (Some(stat("S", "9001")), Standing::Another, true),
+            (None, Standing::Gone, true),
+            (Some(String::new()), Standing::Unread(String::new()), false),
+            (
+                Some("77 (a) S 1".to_owned()),
+                Standing::Unread(String::new()),
+                false,
+            ),
+        ] {
+            let at = dir.join("stat");
+            match &text {
+                Some(text) => fs::write(&at, text)?,
+                None => fs::remove_file(&at)?,
+            }
+            let now = || standing(proc.path(), 77, "9000");
+            let got = now();
+            let same = std::mem::discriminant(&got) == std::mem::discriminant(&due);
+            assert!(same, "{text:?}: {got:?}, {due:?} is due");
+            let held = || Err("no queue".into());
+            let ended = left_by(&held, &now, short).map_err(|e| e.to_string());
+            assert_eq!(ended.is_ok(), left, "{text:?}: {ended:?}");
+            if let (Standing::Unread(why), Err(said)) = (&got, &ended) {
+                assert!(said.contains(why.as_str()), "{said}");
+            }
+            left_by(&|| Ok(0), &now, short)?;
+        }
+        Ok(())
+    }
+
+    /// S3-19 (T07S3-R-207). A command that does not end by the clause's limit is ended and reaped, and is an error.
+    #[test]
+    fn t07s4b2c_a_command_ends_within_the_clause_s_limit() -> R {
+        let began = Instant::now();
+        let mut slow = Command::new("/bin/sleep");
+        let late = output_by(slow.arg("30"), began + Duration::from_millis(100));
+        let said = late.err().ok_or("a command that hangs")?.to_string();
+        assert!(began.elapsed() < Duration::from_secs(5), "{said}");
+        let pid = said.split(' ').nth(1).ok_or("the pid")?;
+        assert!(!Path::new("/proc").join(pid).exists(), "{said}");
+        // More than a pipe holds, and both streams.
+        let mut much = Command::new("/bin/sh");
+        much.args(["-c", "head -c 300000 /dev/zero; echo why >&2; exit 3"]);
+        let out = output_by(&mut much, Instant::now() + WAIT)?;
+        assert_eq!((out.stdout.len(), out.status.code()), (300_000, Some(3)));
+        assert_eq!(out.stderr, b"why\n");
+        Ok(())
     }
 
     /// S3-22 (T07S3-R-251). The test's stat file cannot be read for a while, once under the foreman and once under the shell

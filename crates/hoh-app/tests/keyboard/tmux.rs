@@ -422,12 +422,12 @@ pub(crate) fn mouse_capture_exit_pairing() -> R {
 }
 
 /// The tmux pane's own rows (`capture-pane -p -N`), written blanks kept. `Ok(None)` when this
-/// path has no pane. A tmux path with no capture, or an empty one, is an error.
+/// path has no pane. A tmux path with no capture by `end`, or an empty one, is an error.
 ///
 /// Only the S3 clauses call this, and that module is itself behind `tui-acceptance`. `tui_pty`
 /// compiles this file without the feature, so the function is not there for that target.
 #[cfg(feature = "tui-acceptance")]
-pub(crate) fn capture_pane(client: &super::Client) -> R<Option<Vec<String>>> {
+pub(crate) fn capture_pane(client: &super::Client, end: Instant) -> R<Option<Vec<String>>> {
     if !super::transport::active_kind().tmux() {
         return Ok(None);
     }
@@ -436,11 +436,288 @@ pub(crate) fn capture_pane(client: &super::Client) -> R<Option<Vec<String>>> {
         .as_ref()
         .ok_or("a tmux path has no supervision")?;
     let text = sup
-        .tmux(&["capture-pane", "-p", "-N", "-t", "s3b:0.0"])?
+        .tmux_by(&["capture-pane", "-p", "-N", "-t", "s3b:0.0"], end)?
         .ok_or("capture-pane returned nothing on a tmux path")?;
     let rows: Vec<String> = text.lines().map(str::to_owned).collect();
     if rows.iter().all(|row| row.trim_end().is_empty()) {
         return Err("capture-pane rows are empty on a tmux path".into());
     }
     Ok(Some(rows))
+}
+
+/// How the S3 clauses judge what hoh leaves behind: what its own bytes say of the private modes, in order, that the terminal
+/// has none of them on at the end, and that its settings are the ones before. Beside [`capture_pane`], as the clauses read it from the pane's tap; behind the same feature.
+#[cfg(feature = "tui-acceptance")]
+pub(crate) mod modes {
+    /// Every mode vt100 can be asked for is off, and the cursor is shown.
+    pub(crate) fn all_off(screen: &vt100::Screen) -> Result<(), String> {
+        let mouse = screen.mouse_protocol_mode();
+        let encoding = screen.mouse_protocol_encoding();
+        let plain = vt100::MouseProtocolEncoding::Default;
+        let on = [
+            ("the alternate screen", screen.alternate_screen()),
+            ("bracketed paste", screen.bracketed_paste()),
+            ("the mouse", mouse != vt100::MouseProtocolMode::None),
+            ("the mouse encoding", encoding != plain),
+            ("application cursor keys", screen.application_cursor()),
+            ("the application keypad", screen.application_keypad()),
+            ("a hidden cursor", screen.hide_cursor()),
+        ];
+        let on = on.iter().filter_map(|(name, on)| on.then_some(*name));
+        let on: Vec<&str> = on.collect();
+        if on.is_empty() {
+            return Ok(());
+        }
+        Err(format!("left on: {on:?}"))
+    }
+
+    /// The terminal that got `bytes`.
+    fn shown(bytes: &[u8]) -> vt100::Screen {
+        let mut parser = vt100::Parser::default();
+        parser.process(bytes);
+        parser.screen().clone()
+    }
+
+    /// The private modes hoh sets with the mouse on, in the order `terminal.rs` `open_with` sets them and `close` takes them back.
+    const OPENED: [u16; 5] = [1049, 2004, 1000, 1002, 1006];
+    const CLOSED: [u16; 5] = [1006, 1002, 1000, 2004, 1049];
+    /// What `reset_private_modes` takes back before the first of them, whoever set it; then it shows the cursor.
+    const RESET: [u16; 5] = [1000, 1002, 1003, 1006, 2004];
+    const CURSOR: u16 = 25;
+
+    /// The private modes set (`h`) and taken back (`l`) in `bytes`, in order. hoh sends no other kind of control sequence than
+    /// these, `H`, `J` and `m`; one that is there would be a mode nobody looks at.
+    fn private_modes(bytes: &[u8]) -> Result<Vec<(u16, bool)>, String> {
+        let mut modes = Vec::new();
+        for part in bytes.split(|b| *b == 0x1b).skip(1) {
+            let shown = String::from_utf8_lossy(&part[..part.len().min(12)]);
+            let other = || format!("ESC {shown:?} is no sequence of hoh's");
+            let rest = part.strip_prefix(b"[").ok_or_else(other)?;
+            let end = rest
+                .iter()
+                .position(|b| (0x40..0x7f).contains(b))
+                .ok_or_else(other)?;
+            let text = std::str::from_utf8(&rest[..end]).map_err(|_| other())?;
+            match (text.strip_prefix('?'), rest[end]) {
+                (Some(numbers), b'h' | b'l') => {
+                    for n in numbers.split(';') {
+                        modes.push((n.parse().map_err(|_| other())?, rest[end] == b'h'));
+                    }
+                }
+                (None, b'H' | b'J' | b'm')
+                    if text
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || b";:".contains(&b)) => {}
+                _ => return Err(other()),
+            }
+        }
+        Ok(modes)
+    }
+
+    /// The modes over the whole session: the start's reset, each mode opened once while closed and closed once while open, all in
+    /// the product's order, and nothing else is said of any; from the opening on every hidden cursor is shown again, the last one
+    /// too; and a terminal that got these bytes has every mode off.
+    pub(crate) fn modes(bytes: &[u8]) -> Result<(), String> {
+        let list = |modes: &[u16], on| modes.iter().map(|mode| (*mode, on)).collect::<Vec<_>>();
+        let due = [
+            list(&RESET, false),
+            list(&[CURSOR], true),
+            list(&OPENED, true),
+            list(&CLOSED, false),
+        ];
+        let mut due = due.concat().into_iter().peekable();
+        let mut open: Vec<u16> = Vec::new();
+        let (mut entered, mut hides, mut shows, mut cursor) = (false, 0, 0, false);
+        let name = |(mode, on): (u16, bool)| format!("{mode}{}", if on { 'h' } else { 'l' });
+        for (mode, on) in private_modes(bytes)? {
+            let next = due.peek().copied();
+            if mode == CURSOR && entered {
+                cursor = on;
+                hides += usize::from(!on);
+                shows += usize::from(on && hides > 0);
+            } else if next == Some((mode, on)) {
+                due.next();
+                entered |= mode == OPENED[0];
+                open.retain(|other| *other != mode);
+                if on && entered {
+                    open.push(mode);
+                }
+            } else {
+                let next = next.map_or("nothing".to_owned(), name);
+                return Err(format!(
+                    "{} where {next} is due; open are {open:?}",
+                    name((mode, on))
+                ));
+            }
+        }
+        if let Some(next) = due.next() {
+            return Err(format!(
+                "it ends where {} is due; open are {open:?}",
+                name(next)
+            ));
+        }
+        if !cursor {
+            return Err("the cursor is not shown at the end".to_owned());
+        }
+        if hides != shows {
+            return Err(format!(
+                "the cursor is hidden {hides} times and shown {shows}"
+            ));
+        }
+        all_off(&shown(bytes))
+    }
+
+    /// S3-18 (T07S3-R-206), and the others: one mode alone left on is named.
+    #[test]
+    fn t07s4b2c_judge_negative_a_mode_left_on() {
+        assert_eq!(all_off(&shown(b"x")), Ok(()));
+        for (on, name) in [
+            ("\x1b[?1006h", "the mouse encoding"),
+            ("\x1b[?1000h", "the mouse"),
+            ("\x1b[?2004h", "bracketed paste"),
+            ("\x1b[?25l", "a hidden cursor"),
+        ] {
+            let err = all_off(&shown(on.as_bytes())).expect_err(name);
+            assert_eq!(err, format!("left on: [{name:?}]"));
+        }
+    }
+
+    /// A session as hoh writes it, `old` replaced by `new`.
+    fn session(old: &str, new: &str) -> Vec<u8> {
+        let modes = |list: &[u16], end| -> String {
+            list.iter()
+                .map(|mode| format!("\x1b[?{mode}{end}"))
+                .collect()
+        };
+        let good = [
+            "BEFORE\r\n",
+            &modes(&RESET, 'l'),
+            "\x1b[?25h",
+            &modes(&OPENED, 'h'),
+            "\x1b[?25l\x1b[H\x1b[1;38;5;6mhoh\x1b[m",
+            &modes(&CLOSED, 'l'),
+            "\x1b[?25h\r\nAFTER\r\n",
+        ]
+        .concat();
+        assert_eq!(modes_text(&good), Ok(()));
+        assert_eq!(good.matches(old).count(), 1, "{old:?}");
+        good.replace(old, new).into_bytes()
+    }
+
+    fn modes_text(text: &str) -> Result<(), String> {
+        modes(text.as_bytes())
+    }
+
+    #[test]
+    fn t07s4b2c_judge_negative_unclosed_paste() {
+        let end = "\x1b[?2004l\x1b[?1049l";
+        let wrong = [
+            ("\x1b[?1049l", "1049l where 2004l is due"),
+            // R-103: a count of openings and closings finds these two in order.
+            (
+                "\x1b[?2004l\x1b[?2004l\x1b[?2004h\x1b[?1049l",
+                "2004l where 1049l is due",
+            ),
+            (
+                "\x1b[?2004l\x1b[?2004h\x1b[?2004l\x1b[?1049l",
+                "2004h where 1049l is due",
+            ),
+            (
+                "\x1b[?2004l\x1b[?1049l\x1b[?2004l",
+                "2004l where nothing is due",
+            ),
+            ("\x1b[?2004l", "it ends where 1049l is due"),
+        ];
+        for (new, why) in wrong {
+            let err = modes(&session(end, new)).expect_err(new);
+            assert!(err.contains(why), "{new:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn t07s4b2c_judge_negative_nothing_opened() {
+        let reset = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h";
+        for (bytes, due) in [("", "1000l"), (reset, "1049h")] {
+            let err = modes_text(bytes).expect_err("a session that opened nothing must be refused");
+            assert!(
+                err.contains(&format!("it ends where {due} is due")),
+                "{err}"
+            );
+        }
+        // Opened twice, out of order; the start's reset with one twice, missing, in another order, without the cursor (S3-16); a
+        // cursor left hidden, hidden once more than shown; sequences hoh does not send.
+        for (old, new, why) in [
+            (
+                "\x1b[?1049h",
+                "\x1b[?1049h\x1b[?1049h",
+                "1049h where 2004h is due",
+            ),
+            ("\x1b[?1002h", "", "1006h where 1002h is due"),
+            (
+                "\x1b[?1003l",
+                "\x1b[?1003l\x1b[?1003l",
+                "1003l where 1006l is due",
+            ),
+            ("\x1b[?1003l", "", "1006l where 1003l is due"),
+            (
+                "\x1b[?1000l\x1b[?1002l",
+                "\x1b[?1002l\x1b[?1000l",
+                "1002l where 1000l is due",
+            ),
+            (
+                "\x1b[?25h\x1b[?1049h",
+                "\x1b[?1049h",
+                "1049h where 25h is due",
+            ),
+            (
+                "\x1b[?25l\x1b[H",
+                "\x1b[?25l\x1b[?25l\x1b[H",
+                "hidden 2 times and shown 1",
+            ),
+            (
+                "\x1b[?25h\r\nAFTER",
+                "\x1b[?25l\r\nAFTER",
+                "the cursor is not shown",
+            ),
+            ("\x1b[H", "\x1b[>1u", "no sequence of hoh's"),
+            ("\x1b[H", "\x1b=", "no sequence of hoh's"),
+        ] {
+            let err = modes(&session(old, new)).expect_err(new);
+            assert!(err.contains(why), "{new:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn t07s4b2c_judge_negative_1003_opened() {
+        // 1003 is opened and later closed. Pairing alone must not accept it.
+        let opened = "\x1b[?1006h\x1b[?25l\x1b[H";
+        let wrong = session(opened, "\x1b[?1006h\x1b[?1003h\x1b[H\x1b[?1003l");
+        let err = modes(&wrong).expect_err("1003 opened must be refused");
+        assert!(err.contains("1003h where 1006l is due"), "{err}");
+    }
+
+    pub(crate) fn judge_stty(before: &str, after: &str) -> Result<(), String> {
+        let before = before.trim();
+        let after = after.trim();
+        if before.is_empty() || after.is_empty() {
+            return Err(format!(
+                "stty -g is empty:\nbefore {before:?}\nafter  {after:?}"
+            ));
+        }
+        if before != after {
+            return Err(format!(
+                "stty while the session is alive:\nbefore {before}\nafter  {after}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn t07s4b2c_judge_negative_empty_stty() {
+        let err = judge_stty("", "").expect_err("empty stty -g must be refused");
+        assert!(err.contains("stty") || err.contains("empty"), "{err}");
+        let blank = judge_stty("  ", "  ").expect_err("blank stty -g must be refused");
+        assert!(blank.contains("empty"), "{blank}");
+        assert!(judge_stty("500", "500").is_ok());
+    }
 }
