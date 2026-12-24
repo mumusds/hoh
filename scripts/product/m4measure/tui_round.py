@@ -80,7 +80,7 @@ class Round:
             self.end = Deadline(self.over.end - CLEANUP_S)
             cgroup = priv.records['slice']['ControlGroup']
             self.slice = cgroup, lifecycle.cgroup_id(cgroup)
-            self.seen['children'] = dict(before=proc.children(), cut=0, after=None)     # the private manager is one
+            self.seen['children'] = dict(before=proc.all_children(), cut=0, after=None)     # the private manager is one
             if not Deadline(self.end.end - LEAST_S).remaining():
                 raise Refused('ROUND_BUDGET', f'{self.end.remaining():.0f} s left of the {LEAST_S} s it needs at least')
             # The last look before the first start: the end of every service, scope and T05 unit, whatever their rows say.
@@ -178,14 +178,21 @@ class Round:
 
     def children(self, ledger, bound):
         """A child that is neither from before the round nor the ledger's is a start that was cut before its handle came: ours
-        and not waited for, so its pid is no other process. It ends before the ledger stops by name what it can ask for."""
-        kin, rows = self.seen['children'], [r['identity'] for r in ledger.rows()]
+        and not waited for, so its pid is no other process. It ends before the ledger stops by name what it can ask for. A look
+        that is not whole ends those it knows and is repeated, for half of what is left at most: the stops need the rest."""
+        kin, rows, cut = self.seen['children'], [r['identity'] for r in ledger.rows()], set()
         handles = [row.get('pid') for row in rows if isinstance(row, dict)]
-        cut = [pid for pid, start in proc.children() if (pid, start) not in kin['before'] and pid not in handles]
-        kin['cut'] = len(cut)
-        for pid in cut:
-            os.kill(pid, signal.SIGKILL)
-            Deadline(bound.end).wait(lambda pid=pid: os.waitpid(pid, os.WNOHANG)[0], 0.01)
+
+        def none_left():
+            known, whole = proc.children()
+            left = [child for child in known if child not in kin['before'] and child[0] not in handles]
+            cut.update(left)
+            kin['cut'] = len(cut)
+            for pid, _ in left:
+                os.kill(pid, signal.SIGKILL)
+                Deadline(bound.end).wait(lambda pid=pid: os.waitpid(pid, os.WNOHANG)[0], 0.01)
+            return whole and not left
+        tui_setup.check('children', Deadline.after(bound.remaining(floor=1.0) / 2).wait(none_left).ok, 'not read whole')
 
     def ended_by(self, exc, struck):
         """The session's end as a failure: a signal that came in it, whatever was raised on the way out."""
@@ -215,7 +222,7 @@ class Round:
         rows = self.seen['resources'] = [
             {k: v.partition(':')[0] if k.endswith('_error') else v for k, v in r.items()} for r in ledger.rows()]
         after, failures, kin = self.seen['slice']['after'], len(self.failures), self.seen['children']
-        kin['after'] = proc.children()      # those before it alone: no command that was cut in the end itself either
+
         left = [str(r['identity'])[:120] for r in rows if r.get('ended') is not True]
         if not rows or left or after != 'empty':
             self.fail('RESOURCES_NOT_ENDED', f'the slice is {after}', left)
@@ -223,6 +230,9 @@ class Round:
         if any('stop' not in r or {'stop_error', 'restop_error'} & r.keys() or not all(
                 r[k]['ok'] is True for k in ('stop', 'restop') if k in r) for r in rows if r['kind'] == 'run'):
             self.fail('CANCEL_ERRORS')
+        # The first whole look, once the rest is said: those before it alone, no command that was cut in the end itself either.
+        whole = Deadline(bound.end).wait(lambda: [known for known, whole in [proc.children()] if whole]).value
+        kin['after'] = whole[0] if whole else None
         if bound.expired():
             self.fail('CLEANUP_LATE')
         return ran and len(self.failures) == failures and kin['after'] == kin['before']

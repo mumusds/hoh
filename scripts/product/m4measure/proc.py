@@ -67,18 +67,30 @@ def same_process(pid: int, start) -> bool | None:
     return fields[19] == start if start.isdigit() else None
 
 
-def children() -> list[tuple[int, int]]:
-    """(pid, start time) of this process's direct children, one not waited for included, by pid. One pass over /proc: a
-    process that lives through it is listed, which /proc/<pid>/task/<tid>/children does not promise while processes run
-    (proc(5)). A process that is no more is no child; one that was not read whole may be one: OSError, the answer is unknown."""
-    mine, out = str(os.getpid()).encode(), []
-    for pid in sorted(int(name) for name in os.listdir('/proc') if name.isdigit()):
+def children() -> tuple[list[tuple[int, int]], bool]:
+    """((pid, start time) of this process's direct children, one not waited for included, by pid; whether the look was whole).
+    One pass over /proc: a process that lives through it is listed, which /proc/<pid>/task/<tid>/children does not promise while
+    processes run (proc(5)). A process that is no more is no child. One that was not read whole may be one: those listed are
+    children all the same, but that there is no other is unknown."""
+    mine, out, whole = str(os.getpid()).encode(), [], True
+    try:
+        pids = sorted(int(name) for name in os.listdir('/proc') if name.isdigit())
+    except OSError:
+        return [], False
+    for pid in pids:
         fields = _whole_stat(pid)
-        if fields is None:
-            raise OSError(f'/proc/{pid}/stat is not read whole')
+        whole = whole and fields is not None
         if fields and fields[1] == mine:
             out.append((pid, int(fields[19])))
-    return out
+    return out, whole
+
+
+def all_children() -> list[tuple[int, int]]:
+    """`children` of a whole look; OSError for one that was not."""
+    known, whole = children()
+    if not whole:
+        raise OSError('the children of this process were not read whole')
+    return known
 
 
 def ancestors(pid: int | None = None) -> list[tuple[int, str]]:

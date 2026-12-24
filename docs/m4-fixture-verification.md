@@ -1287,7 +1287,7 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
 两个克隆与正常克隆的 backfill 以本次执行的已核验记录为准：每份阶段记录写的是它自己的阶段；fixture 记录的克隆恰好是 `backfill-normal` 与 `backfill-kill` 各一个；正常克隆是
 本次执行的 release root（设备号与 inode）下同名的真实目录；它的 backfill 记录由 `backfill/phase.json` 以摘要指名，且 `kill` 为 false、`resources_ended` 为 true、项目路径相同。
 记录之间也不得矛盾：`fixture_verify` 阶段记录的 `fixture_record`、`backfill` 阶段记录的 `backfill_record` 以路径与摘要指名的正是这里读的两个文件，`backfill/phase.json` 里正常克隆的那一项自己写着 `PASS`。
-最后在启动任何东西之前记下本进程此刻的直接子进程（`proc.children()`，每个是 pid 与 start_time；`/proc` 里任何一个进程读不完整就不启动），并读一次阶段的 slice：它必须是空的。任一条不满足就什么也不启动，五个子句为 `NOT_RUN` 并带原因：
+最后在启动任何东西之前记下本进程此刻的直接子进程（`proc.all_children()`，每个是 pid 与 start_time；`/proc` 里任何一个进程读不完整就不启动），并读一次阶段的 slice：它必须是空的。任一条不满足就什么也不启动，五个子句为 `NOT_RUN` 并带原因：
 
 | 原因 | 何时 | measure 是否因此失败 |
 | --- | --- | --- |
@@ -1328,8 +1328,11 @@ host 的结束有三个答案，只由 `CloneChain.process_ended` 给出：从�
 每一步是一次 `Guard.attempt`，抛出的异常成为 `CLEANUP_ERROR: <步骤>: <类型>`，下一步照常运行。会话的结局先只存下，账本关闭之后才写进 `failures`；失败的各行由写记录的那一步写进日志，所以没有一行日志先于停止。走到结尾的步骤按次序记为 `session.json` 的 `end_steps`。日志写不出不停止任何事，也不改变结论，只在 `session.json` 记为 `log`（异常的类型）。
 
 **没有主人的子进程（Amendment 6 L1）。** 一条命令可能正好在内核造出子进程之后、句柄返回之前被定时器或信号打断。它既不是启动前就有的，也没有句柄在账本里，但它是本进程没有等过的子进程，所以它的 pid 不会被别人用。
-`children` 在账本关闭之前结束它（SIGKILL 后 `waitpid`），免得它在账本按名字停止之后才让 systemd 启动什么；这样的一轮以 `START_CUT: <个数>` 失败。最后一步再读一次子进程，所以收尾自己的命令被打断也不会算作干净。
-`session.json` 的 `children` 记下 `before`、`cut`、`after`。读不出是未知，未知不算证明。
+`children` 在账本关闭之前结束它（SIGKILL 后 `waitpid`），免得它在账本按名字停止之后才让 systemd 启动什么；这样的一轮以 `START_CUT: <个数>` 失败。一遍扫描给出它所认得的子进程，以及它是否完整（`proc.children()`）。认得的先结束，不论别的进程读没读出来；不完整的一遍不是回答，会重来，直到完整的一遍里没有剩下的为止，最多用收尾剩余时间的一半，其余留给账本的停止（一直读不出：`CLEANUP_ERROR: children`）。
+最后一步取截止时刻之内第一遍完整的扫描，所以收尾自己的命令被打断也不会算作干净。`session.json` 的 `children` 记下 `before`、`cut`、`after`（没有一遍完整时是 null）。读不出是未知，未知不算证明。
+
+**保证到哪里为止（DC-T10S2C Amendment 7）。** (a) 结束没有得到证明时，没有一份记录不带 `END_NOT_PROVEN` 或另一条失败。(b) 有一次 `/proc` 读取失败、一阵信号和一个已过的截止时刻，不论怎样组合、落在哪条指令上，七个步骤都运行，写出一份记录，抛出的是第一个信号。
+(c) `/proc` 的读取一直失败，或某一步用完了它的时限时，可能有东西活过记录：那时记录写明了这一点，阶段失败，由阶段运行器结束这个 scope 并在下一阶段之前证明它为空（`phases.py`，`PHASE_RESIDUE`；它不依赖本轮）。
 
 驱动自己退出之后，host 的 socket 的两个名字都要对：`host.sock` 是原来的 inode，`m4px.sock` 不存在。其他结局下本轮已经失败，只把两个名字当时的内容记为 `socket_left`，不清理：这个克隆不再有人用。
 
