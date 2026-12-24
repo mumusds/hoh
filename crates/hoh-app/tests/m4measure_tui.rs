@@ -1055,6 +1055,11 @@ fn t10s2c_reaches_in_workspace_and_focus_on_a_real_pty() -> R {
     assert_eq!(out["states"][run], "CANCELLED", "{out}");
     // Nothing of the round is left where all of it lived; its cancellation went cleanly; the driver put the socket back.
     assert_eq!(out["slice"], json!(["empty", "empty"]), "{out}");
+    // The private manager is the one child of the round's process, before it and after: no command of its own is left.
+    let children = out["children"].as_array().ok_or("no children")?;
+    assert_eq!(children.len(), 2, "{out}");
+    assert_eq!(children[0].as_array().map(Vec::len), Some(1), "{out}");
+    assert_eq!(children[0], children[1], "{out}");
     // Every answer of its stops (a client that ended late has it stopped again), and no error of one.
     let cancelled = json!({"ok": true, "errors": 0, "states": {run: "CANCELLED"}});
     let cancel = out["cancel"].as_array().ok_or("no cancellation")?;

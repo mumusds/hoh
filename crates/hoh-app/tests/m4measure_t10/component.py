@@ -9,6 +9,7 @@ import uuid
 import lifecycle
 import owned
 import private
+import proc
 import setup
 import t10_chain
 import tui_judge
@@ -76,6 +77,7 @@ def component(root, hoh, exe, inputs, size, idle_s):
         cgroup = p.records['slice']['ControlGroup']
         measured = cgroup, lifecycle.cgroup_id(cgroup)
         out['slice'] = [tui_setup.slice_state(*measured)]
+        out['children'] = [proc.children()]
         seen, files = {}, {}
         with owned.Owned('t10') as ledger:
             chain = t10_chain.SmallChain(p, hoh, exe, root / 'no-helper', ledger=ledger, project=project, fixture_run=run,
@@ -99,6 +101,7 @@ def component(root, hoh, exe, inputs, size, idle_s):
                 chain.end = Deadline.after(90)
         Deadline.after(30).wait(lambda: tui_setup.slice_state(*measured) != 'populated')
         out['slice'].append(tui_setup.slice_state(*measured))
+        out['children'].append(proc.children())
         out['resources'] = [dict(kind=r['kind'], ended=r['ended']) for r in ledger.rows()]
         out.update(cancel=[{k: v for k, v in r.items() if 'stop' in k} for r in ledger.rows() if r['kind'] == 'run'], socket=seen['socket'])
         out['states'] = chain.run_state
