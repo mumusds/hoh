@@ -18,13 +18,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// The directory the measurer makes for this test, away with it.
+/// A directory this test made itself, away with it. The measurer makes its own beneath.
 struct Out(PathBuf);
 
 impl Out {
     fn new(name: &str) -> R<Self> {
         let dir = directory(name);
         std::fs::create_dir_all(dir.parent().ok_or("a parent")?)?;
+        // Not one that is there already: it is somebody else's, and nothing here may remove it.
+        std::fs::create_dir(&dir)?;
         Ok(Self(dir))
     }
 }
@@ -43,7 +45,7 @@ impl Drop for Out {
 /// The table of `items` on `path`, and the outer bytes of the first repetition, one string a stage.
 fn measured(name: &str, path: &str, items: &str) -> R<(Value, Vec<Vec<String>>)> {
     let own = Out::new(name)?;
-    let out = own.0.clone();
+    let out = own.0.join("measured");
     let run = Command::new(measurer()?)
         .args(["measure", "--path", path, "--items", items, "--out"])
         .arg(&out)
@@ -162,7 +164,7 @@ enum When {
 /// What the measurer says of a run on `tmux` whose private server gets the command `disturb` from outside.
 fn disturbed(name: &str, count: &str, when: When, disturb: &[&str]) -> R<String> {
     let own = Out::new(name)?;
-    let out = own.0.clone();
+    let out = own.0.join("measured");
     let mut run = Command::new(measurer()?)
         .args(["measure", "--path", "tmux", "--count", count, "--out"])
         .arg(&out)
