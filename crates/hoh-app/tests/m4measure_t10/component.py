@@ -103,6 +103,7 @@ def component(root, hoh, exe, inputs, size, idle_s):
         out['slice'].append(tui_setup.slice_state(*measured))
         out['children'].append(proc.all_children())
         out['resources'] = [dict(kind=r['kind'], ended=r['ended']) for r in ledger.rows()]
+        out['host_stops'] = [{k: r[k]['ok'] for k in ('stop', 'restop') if k in r} for r in ledger.rows() if r['kind'] == 'host']
         out.update(cancel=[{k: v for k, v in r.items() if 'stop' in k} for r in ledger.rows() if r['kind'] == 'run'], socket=seen['socket'])
         out['states'] = chain.run_state
         record = os.environ.get('HOH_M4T10_RECORD')

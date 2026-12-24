@@ -1070,6 +1070,14 @@ fn t10s2c_reaches_in_workspace_and_focus_on_a_real_pty() -> R {
         assert!(["stop", "restop"].contains(&stop.as_str()), "{stop}: {out}");
         assert_eq!(*said, cancelled, "{stop}: {out}");
     }
+    // The real host's stop says that it ended, each time it was asked: the round fails without it.
+    let hosts = out["host_stops"].as_array().ok_or("no host")?;
+    assert_eq!(hosts.len(), 1, "{out}");
+    let said = hosts[0].as_object().ok_or("no stop")?;
+    assert!(
+        said.contains_key("stop") && said.values().all(|ok| *ok == true),
+        "{out}"
+    );
     assert!(out["socket"]["host.sock"].is_array(), "{out}");
     assert_eq!(out["socket"]["m4px.sock"], Value::Null, "{out}");
     // Both clauses on the converters' facts, every view and way named.

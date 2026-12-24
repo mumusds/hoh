@@ -148,8 +148,7 @@ class Round:
         chain.look = self.guard.look
         self.started, self.standing, self.marked = True, ['END_NOT_PROVEN'], deadline.now()
         _, ended = self.guard.attempt(lambda: _session(self, chain, ledger), self.end, signals='first')
-        if ended is None and self.end.expired():        # whatever the timer did
-            ended = deadline.Late()
+        ended = deadline.Late() if ended is None and self.end.expired() else ended      # whatever the timer did
         self.finish(chain, ledger, ended)               # what ended it is said once the ledger is closed
         self.publish()
 
@@ -161,7 +160,7 @@ class Round:
         self.mark('other')          # of a step that did not end; next to nothing after the last one
         ran, slices = self.seen.setdefault('end_steps', []), self.seen['slice']
         steps = dict(children=lambda: self.children(ledger, bound), ledger=ledger.close,
-                     session=lambda: self.ended_by(ended, struck), files=lambda: _take(self.files),
+                     session=lambda: self.ended_by(ended, struck), files=lambda: _take(self.files, self.seen),
                      slice=lambda: Deadline(bound.end).wait(lambda: slices.update(
                          after=tui_setup.slice_state(*self.slice)) or slices['after'] != 'populated'),
                      diagnostics=lambda: self.diagnose(chain),
@@ -179,18 +178,16 @@ class Round:
     def children(self, ledger, bound):
         """A child that is neither from before the round nor the ledger's is a start that was cut before its handle came: ours
         and not waited for, so its pid is no other process. It ends before the ledger stops by name what it can ask for. A look
-        that is not whole ends those it knows and is repeated, for half of what is left at most: the stops need the rest."""
-        kin, rows, cut = self.seen['children'], [r['identity'] for r in ledger.rows()], set()
+        that is not whole is repeated once those it knows ended, for half of what is left at most: the stops need the rest."""
+        kin, rows = self.seen['children'], [r['identity'] for r in ledger.rows()]
         handles = [row.get('pid') for row in rows if isinstance(row, dict)]
 
         def none_left():
             known, whole = proc.children()
-            left = [child for child in known if child not in kin['before'] and child[0] not in handles]
-            cut.update(left)
-            kin['cut'] = len(cut)
-            for pid, _ in left:
+            left = [pid for pid, start in known if (pid, start) not in kin['before'] and pid not in handles]
+            for pid in left:
                 os.kill(pid, signal.SIGKILL)
-                Deadline(bound.end).wait(lambda pid=pid: os.waitpid(pid, os.WNOHANG)[0], 0.01)
+                kin['cut'] += Deadline(bound.end).wait(lambda pid=pid: os.waitpid(pid, os.WNOHANG)[0], 0.01).value == pid
             return whole and not left
         tui_setup.check('children', Deadline.after(bound.remaining(floor=1.0) / 2).wait(none_left).ok, 'not read whole')
 
@@ -211,6 +208,8 @@ class Round:
             self.fail('START_CUT', self.seen['children']['cut'])
 
     def diagnose(self, chain):
+        for name in self.seen.get('unread', ()):
+            self.fail('SAMPLE_UNREAD', name)
         self.seen.update(project=str(self.project), fixture_run=self.fixture_run, chain=chain.facts)
         self.seen['socket_left'] = tui_setup.socket_names(self.project)
         self.seen['load_runs'] = chain.load_runs()
@@ -218,18 +217,17 @@ class Round:
     def prove(self, ledger, bound, ran):
         """The one place that decides whether the end was clean (`ran`: every step before this one came to its end). The rows
         do not stand in for the slice nor the slice for them, and a clean end does not hide a cancellation that went wrong."""
-        # Of an error its type alone, as above.
-        rows = self.seen['resources'] = [
+        rows = self.seen['resources'] = [       # of an error its type alone, as above
             {k: v.partition(':')[0] if k.endswith('_error') else v for k, v in r.items()} for r in ledger.rows()]
         after, failures, kin = self.seen['slice']['after'], len(self.failures), self.seen['children']
-
         left = [str(r['identity'])[:120] for r in rows if r.get('ended') is not True]
         if not rows or left or after != 'empty':
             self.fail('RESOURCES_NOT_ENDED', f'the slice is {after}', left)
-        # Every answer of its stops, and there was one.
-        if any('stop' not in r or {'stop_error', 'restop_error'} & r.keys() or not all(
-                r[k]['ok'] is True for k in ('stop', 'restop') if k in r) for r in rows if r['kind'] == 'run'):
-            self.fail('CANCEL_ERRORS')
+        # Every answer of its stops, and there was one: no later good reading takes a bad one back.
+        for kind, reason in (('run', 'CANCEL_ERRORS'), ('host', 'HOST_STOP')):
+            if any('stop' not in r or {'stop_error', 'restop_error'} & r.keys() or not all(
+                    (r[k] or {}).get('ok') is True for k in ('stop', 'restop') if k in r) for r in rows if r['kind'] == kind):
+                self.fail(reason)
         # The first whole look, once the rest is said: those before it alone, no command that was cut in the end itself either.
         whole = Deadline(bound.end).wait(lambda: [known for known, whole in [proc.children()] if whole]).value
         kin['after'] = whole[0] if whole else None
@@ -402,7 +400,7 @@ def attach(chain, d, todo, ledger, seen, files, n=TUI_N, watch=None, **options):
     tui_setup.check('driver', Deadline(chain.end.end).wait(served, tui_setup.STEP_S).ok, 'the driver did not end in time')
     seen['driver_exit'] = int(done.read_text())
     sampler.close()
-    _take(files)
+    _take(files, seen)
     tui_setup.check('exit', all([tui_setup.gone(r) for r in seen['processes']]), 'a process of the driver outlived its exit')
     seen['socket'] = tui_setup.socket_names(chain.project)
     tui_setup.check('socket', seen['socket'] == {**original, 'm4px.sock': None}, 'the socket was not restored')
@@ -416,25 +414,27 @@ def _sample(chain, tui, ledger, seen, files, d):
     files.update({ticks.name: ticks, facts.name: facts})
     seen['host'] = _process(chain.host['pid'], chain.host['start_time'])
     sampler = ledger.child(f'{ROUND}-rss')
+    argv = [sys.executable, '-I', setup.PKG / 'rss_poll.py', chain.host['pid'], tui['pid'], ticks, facts, ready, os.getpid()]
+    quiet = dict.fromkeys(('stdin', 'stdout', 'stderr'), subprocess.DEVNULL)
     # No slice proves its end, its wait does: nothing raises until the ledger has its handle.
-    deadline.held(lambda: sampler.popen(
-        [sys.executable, '-I', str(setup.PKG / 'rss_poll.py'), str(chain.host['pid']), str(tui['pid']), str(ticks), str(facts),
-         str(ready), str(os.getpid())], kind='rss-sampler', stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL))
+    deadline.held(lambda: sampler.popen([*map(str, argv)], kind='rss-sampler', **quiet))
     chain.look()
     tui_setup.check('rss', Deadline.after(tui_setup.READY_S).earliest(chain.end).wait(ready.exists, 0.01).ok,
                     'the RSS sampler took no tick')
     return sampler
 
 
-def _take(files):
-    """The sampler's two files, read once, after its end: these bytes are judged, digested and published. Null for none."""
+def _take(files, seen):
+    """The sampler's two files, read once, after its end: these bytes are judged, digested and published. Null for none, and for
+    one that is there and was not read, which is named."""
     for name, held in files.items():
         if isinstance(held, Path):
             try:
                 files[name] = held.read_bytes()
-            except OSError:
+            except OSError as exc:
                 files[name] = None
+                if not isinstance(exc, FileNotFoundError):
+                    seen.setdefault('unread', []).append(name)
 
 
 def burst(chain, d, size, n, done, seen):
