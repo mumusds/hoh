@@ -309,12 +309,14 @@ jobs:
       - name: hoh-client tests (including ui_glyph_inventory)
         timeout-minutes: 90
         run: cargo test -p hoh-client --locked --no-fail-fast
-  product-core-agents:
-    # Parallel shard of the required `product` check (CI-SPLIT, REQ-062): hoh-core, hoh-agents, hoh-terminal-width
-    # tests plus the hoh-core fault-matrix item 7 self-test on a real mount.
-    # Measured on PR #180: ~19-20 min total (~1.6 min setup/linger, ~16-18 min cargo test [build + 3.31 min
-    # hoh-agents + ~10-11 min hoh-core + <0.5 min hoh-terminal-width], <1 min selftest).
-    # Timeouts: 55 min job (2.8x), 40 min cargo test (2.2x-2.5x), 10 min fault matrix selftest.
+  product-core:
+    # Parallel shard of the required `product` check (CI-SPLIT, CI-CORE-SHARD, REQ-062): hoh-core tests
+    # plus the hoh-core fault-matrix item 7 self-test on a real mount.
+    # Split out of product-core-agents after PR #339 job 158968286726 timed out at the step's 40 min
+    # limit (the same commit's other run finished in 37 min 46 s). Measured in job 158968286726:
+    # setup/linger 20 s, combined build 2m 21s, hoh-core 27.1 min (1625 s: lib alone 24.3 min / 1460 s,
+    # integration tests 2.7 min / 164 s), selftest <1 min.
+    # Timeouts stay the old job's hang guards: 55 min job, 40 min cargo test, 10 min fault matrix selftest.
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
@@ -334,9 +336,9 @@ jobs:
           for _ in $(seq 1 100); do [ -S "$runtime/systemd/private" ] && break; sleep 0.1; done
           [ -S "$runtime/systemd/private" ]
           echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
-      - name: hoh-core, hoh-agents and hoh-terminal-width tests
+      - name: hoh-core tests
         timeout-minutes: 40
-        run: cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked --no-fail-fast
+        run: cargo test -p hoh-core --locked --no-fail-fast
       # docs/09 fault matrix item 7 (hoh-core selftest on a small tmpfs mounted with sudo -n); fails, never skips.
       - name: fault matrix item 7 selftest (sudo -n)
         timeout-minutes: 10
@@ -344,9 +346,40 @@ jobs:
           sudo -n true
           cargo test -p hoh-core --locked --lib -- --ignored --exact \
             persistence::selftest::tests::a_file_system_that_fills_before_the_probes_commit_is_db_full
+  product-agents:
+    # Parallel shard of the required `product` check (CI-SPLIT, CI-CORE-SHARD, REQ-062): hoh-agents and
+    # hoh-terminal-width tests.
+    # Split out of product-core-agents after PR #339 job 158968286726 timed out at the step's 40 min
+    # limit (the same commit's other run finished in 37 min 46 s). Measured in job 158968286726:
+    # setup/linger 20 s, combined build 2m 21s, hoh-agents 9.9 min (594 s: lib 7.7 min / 463 s,
+    # integration tests 2.2 min / 130 s), hoh-terminal-width (cancelled 53 s into compare_dirs on the
+    # combined run).
+    # Timeouts stay the old job's hang guards: 55 min job, 40 min cargo test.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install  # installs the channel and components from rust-toolchain.toml
+      # The Rust tests cross-check shapes with Python's jsonschema, date-time formats included (requirements-dev.txt).
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-dev.txt
+      - name: user systemd manager
+        run: |
+          sudo loginctl enable-linger "$USER"
+          runtime="/run/user/$(id -u)"
+          for _ in $(seq 1 100); do [ -S "$runtime/systemd/private" ] && break; sleep 0.1; done
+          [ -S "$runtime/systemd/private" ]
+          echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
+      - name: hoh-agents and hoh-terminal-width tests
+        timeout-minutes: 40
+        run: cargo test -p hoh-agents -p hoh-terminal-width --locked --no-fail-fast
   product:
     # Required check aggregator (M0-T02, CI-SPLIT, REQ-062). Branch protection requires `bundle (3.11..3.14)` and
-    # `product` only. All heavy work runs in parallel across the five `product-*` shards on separate 4-vCPU runners;
+    # `product` only. All heavy work runs in parallel across the six `product-*` shards on separate 4-vCPU runners;
     # this light final job depends on every shard via `needs:` (no API calls, default `contents: read` permissions).
     # Dependent re-run guarantee: when a failed job or any single shard is re-run, GitHub automatically re-runs the
     # jobs that depend on it (`product`), so re-running a shard cannot leave a stale green `product` status:
@@ -355,7 +388,7 @@ jobs:
     # skipped (instead of being marked `skipped`, which branch protection treats as passing).
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    needs: [product-static, product-app, product-app-listed, product-client, product-core-agents]
+    needs: [product-static, product-app, product-app-listed, product-client, product-core, product-agents]
     if: always()
     steps:
       - name: verify all product shards succeeded
@@ -365,7 +398,8 @@ jobs:
           RESULT_PRODUCT_APP: ${{ needs.product-app.result }}
           RESULT_PRODUCT_APP_LISTED: ${{ needs.product-app-listed.result }}
           RESULT_PRODUCT_CLIENT: ${{ needs.product-client.result }}
-          RESULT_PRODUCT_CORE_AGENTS: ${{ needs.product-core-agents.result }}
+          RESULT_PRODUCT_CORE: ${{ needs.product-core.result }}
+          RESULT_PRODUCT_AGENTS: ${{ needs.product-agents.result }}
         run: |
           set -euo pipefail
           failed=0
@@ -381,7 +415,8 @@ jobs:
           check "product-app" "${RESULT_PRODUCT_APP:-}"
           check "product-app-listed" "${RESULT_PRODUCT_APP_LISTED:-}"
           check "product-client" "${RESULT_PRODUCT_CLIENT:-}"
-          check "product-core-agents" "${RESULT_PRODUCT_CORE_AGENTS:-}"
+          check "product-core" "${RESULT_PRODUCT_CORE:-}"
+          check "product-agents" "${RESULT_PRODUCT_AGENTS:-}"
           if [ "$failed" -ne 0 ]; then
             echo "One or more product shards did not succeed." >&2
             exit 1
