@@ -1159,10 +1159,13 @@ fn hoh_body(project: &Path, foreman: &Path, foreman_env: &str, env: &[(String, S
 pub(crate) const FOREMAN_PY: &str = r#"import json, os, pathlib, shutil, signal, time
 def start_of(pid):
     try:
-        stat = pathlib.Path(f"/proc/{pid}/stat").read_bytes()
+        proc = os.environ.get("HOH_PROC", "/proc") if str(pid) == os.environ["HOH_OWNER_PID"] else "/proc"
+        stat = pathlib.Path(proc, str(pid), "stat").read_bytes()
     except OSError:
         return None
     fields = stat[stat.rfind(b")") + 1:].split()
+    if len(fields) < 20:
+        return None
     # A zombie has ended: its parent has not reaped it yet.
     return None if fields[0] in (b"Z", b"X") else fields[19].decode()
 stop = []
@@ -1301,7 +1304,7 @@ exit "$status"
 
 /// Whether the test is there, by pid and start time. It goes before every other part.
 const RETAIN_OWNER: &str = r#"owner() {
-  { read -r stat < "/proc/$HOH_OWNER_PID/stat"; } 2>/dev/null || return 1
+  { read -r stat < "${HOH_PROC:-/proc}/$HOH_OWNER_PID/stat"; } 2>/dev/null || return 1
   # Behind the command name: the state is the first field, the start time the twentieth. A zombie has ended.
   set -- ${stat##*")"}
   [ "$1" != Z ] && [ "$1" != X ] && [ "${20}" = "$HOH_OWNER_START" ]
@@ -2961,6 +2964,142 @@ mod retain_tests {
         let other = wait_app_queue_empty(pid, short).err().ok_or("no process")?;
         assert!(other.to_string().contains("fd/0"), "{other}");
         wait_app_left(pid, &start, short)
+    }
+
+    /// S3-22 (T07S3-R-251). The test's stat file cannot be read for a while, once under the foreman and once under the shell
+    /// that waits for `release`: nothing ends of it, and the application is started once.
+    #[test]
+    fn t07s4b2c_an_owner_that_cannot_be_looked_at_ends_nothing() -> R {
+        let world = tempfile::Builder::new().prefix("t07s3-world-").tempdir()?;
+        let retain = world.path().join("retain");
+        let me = std::process::id();
+        let proc = world.path().join("proc").join(me.to_string());
+        fs::create_dir(&retain)?;
+        fs::create_dir_all(&proc)?;
+        let there = fs::read(format!("/proc/{me}/stat"))?;
+        let show = |stat: &[u8]| -> R {
+            fs::write(world.path().join("stat"), stat)?;
+            Ok(fs::rename(world.path().join("stat"), proc.join("stat"))?)
+        };
+        show(&there)?;
+        let mut sup = Supervision {
+            temp: OwnedTemp::new()?,
+            sshd: None,
+            sshd_start: None,
+            tmux_socket: None,
+            tmux_server: None,
+        };
+        let dir = sup.temp.path.clone();
+        let app = world.path().join("app.sh");
+        let at = world.path().display();
+        let body =
+            format!("echo x >> {at}/starts\nwhile [ ! -f {at}/end ]; do sleep 0.02; done\nexit 7");
+        fs::write(&app, body)?;
+        let app = ["/bin/sh", &app.display().to_string()];
+        let env = [("HOH_PROC".to_owned(), format!("{at}/proc"))];
+        let script = retained_script(&sup, world.path(), &retain, &app, None, &env)?;
+        fs::write(dir.join("pane.sh"), script)?;
+        // The shell is dropped before the directory it works in.
+        sup.temp.foreman = true;
+        let mut shell = Hoh(Command::new("/bin/sh")
+            .arg(dir.join("pane.sh"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?);
+        let starts = || fs::read_to_string(world.path().join("starts")).unwrap_or_default();
+        let unread = |what: &str, shell: &mut Hoh| -> R {
+            // Nothing in it, then no file, and the process's directory is there all along.
+            show(b"")?;
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(proc.is_dir(), "{what}: the living test's directory is gone");
+            fs::remove_file(proc.join("stat"))?;
+            std::thread::sleep(Duration::from_millis(300));
+            show(&there)?;
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(starts(), "x\n", "{what}: the application is started once");
+            assert!(shell.0.try_wait()?.is_none(), "{what}: the shell waits");
+            Ok(())
+        };
+        wait("the application", WAIT, || Ok(starts() == "x\n"))?;
+        unread("under the foreman", &mut shell)?;
+        assert!(
+            !dir.join("app.status").exists(),
+            "the application was ended"
+        );
+        fs::write(world.path().join("end"), b"")?;
+        let ready = retain.join("shell-ready");
+        wait("shell-ready", WAIT, || Ok(ready.exists()))?;
+        unread("under the shell", &mut shell)?;
+        fs::write(retain.join("release"), b"")?;
+        wait("the shell", WAIT, || Ok(shell.0.try_wait()?.is_some()))?;
+        assert_eq!(shell.0.wait()?.code(), Some(7));
+        assert!(world.path().exists() && dir.exists(), "the test is there");
+        // A foreman after the end starts nothing, whoever starts it: the status is there.
+        let again = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "{}exec /usr/bin/python3 {}",
+                foreman_exports(&sup, &app, &dir.join("app.pid"), &dir.join("app.status"))?,
+                sh_quote(&dir.join("foreman.py").display().to_string())
+            ))
+            .status()?;
+        assert!(again.success());
+        assert_eq!(starts(), "x\n", "a second foreman");
+        Ok(())
+    }
+
+    /// S3-22 (T07S3-R-251). A launch that fails between the shell's start and the word to start hoh (`pipe-pane` refuses a
+    /// command this long) ends its shell at once, starts nothing and leaves no directory.
+    #[test]
+    fn t07s4b2c_a_launch_that_fails_ends_its_shell() -> R {
+        let _scope = PathScope::enter();
+        enforce();
+        let own = || -> R<Vec<PathBuf>> {
+            let mut dirs = Vec::new();
+            for entry in fs::read_dir(std::env::temp_dir())? {
+                let at = entry?.path();
+                let owner = fs::read(at.join("owner.json")).unwrap_or_default();
+                let owner: Value = serde_json::from_slice(&owner).unwrap_or_default();
+                if owner["pid"] == json!(std::process::id()) {
+                    dirs.push(at);
+                }
+            }
+            Ok(dirs)
+        };
+        for kind in [Kind::Tmux { mouse: false }, Kind::SshTmux { mouse: false }] {
+            activate_committed(kind)?;
+            let fixture = super::super::Fixture::start("", false)?;
+            let retain = fixture.world.root().join("retain");
+            fs::create_dir(&retain)?;
+            let tap = fixture.world.root().join("x".repeat(20_000));
+            let guard = RetainGuard::enter(&retain);
+            let before = own()?;
+            let began = Instant::now();
+            let made = super::super::Client::launch_client(
+                &fixture.world,
+                &fixture.run,
+                "s3-fails",
+                Some(&tap),
+                super::super::ROWS,
+                super::super::COLS,
+                &[],
+            );
+            let took = began.elapsed();
+            drop(guard);
+            let said = made.err().ok_or("a tap nobody can make")?.to_string();
+            assert!(said.contains("pipe-pane"), "{said}");
+            assert_eq!(own()?, before, "{}: a directory is left", kind.id());
+            assert!(took < Duration::from_secs(4), "{}: {took:?}", kind.id());
+            assert!(!retain.join("shell-status").exists(), "hoh was started");
+            let left = belonging(std::process::id(), fixture.world.root())?;
+            let shell = |p: &&Noted| p.command.contains("pane.sh") || p.command.contains("foreman");
+            let left: Vec<_> = left.iter().filter(shell).collect();
+            assert!(left.is_empty(), "{}: {left:#?}", kind.id());
+        }
+        Ok(())
     }
 
     /// S3-1 (T07S3-R-150). The shell above hoh waits twice, for the tap (`HOH_GO`) and for `release`. In each wait it ends
