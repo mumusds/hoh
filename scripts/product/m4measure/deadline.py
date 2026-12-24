@@ -53,27 +53,29 @@ class Signals:
     """The one owner of SIGTERM, SIGINT and SIGHUP from `own` to `release`. Python runs a handler in the main thread whichever
     thread the kernel picked, so what a signal does is decided here, by no mask, and no child inherits one.
 
-    The first signal is noted. Each is given to the handler that was found, which raises; in the `session` only the first
-    one is (`struck`), and from then on, or once `holding` is set, a signal is noted and nothing more. `release` puts the
-    handlers back and gives the first signal to its own, once."""
+    The first signal is noted, and in the `session` that it was `struck`, as it arrives: whatever is raised before its turn
+    comes changes neither. Each is given to the handler that was found, which raises; in the session only the first one is,
+    and from then on, or once `holding` is set, a signal is noted and nothing more. `release` puts the handlers back and
+    gives the first signal to its own, once."""
 
     def __init__(self):
         self.found, self.first = {}, None
         self.session = self.struck = self.holding = False
 
     def own(self):
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            self.found[sig] = signal.getsignal(sig)
+        self.found = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+        for sig in self.found:
             signal.signal(sig, self._take)
 
     def _take(self, sig, _frame=None):
         self.first = self.first or sig
         if self.holding:
             return
+        self.struck = self.struck or self.session
         if _noted is not None:
             _noted.append(lambda: self._take(sig))
             return
-        self.struck = self.holding = self.session
+        self.holding = self.session
         try:
             self._give(sig)
         finally:
@@ -84,21 +86,31 @@ class Signals:
         signal.raise_signal(sig)
 
     def release(self):
+        """Python runs a handler after a call or at a jump, so each one is put back in a `finally` of its own, with neither
+        between two of them: a signal that comes there is raised by a handler already back, and the next one goes back too."""
         self.holding = True
+        if not self.found:
+            return
+        term, interrupt, hangup = self.found.values()
         try:
-            for sig, handler in self.found.items():
-                signal.signal(sig, handler)
+            signal.signal(signal.SIGTERM, term)
         finally:
-            first, self.first = self.first, None
-            if first is not None:
-                self._give(first)
+            try:
+                signal.signal(signal.SIGINT, interrupt)
+            finally:
+                try:
+                    signal.signal(signal.SIGHUP, hangup)
+                finally:
+                    first, self.first = self.first, None
+                    if first is not None:
+                        signal.raise_signal(first)
 
 
 @contextlib.contextmanager
 def ends(bound: 'Deadline', turn: float = 0.001):
     """Every step inside ends with `bound`, also one whose own waits are longer (another module's constants, a copy, an
     fsync): SIGALRM raises Late there, and again each second, so each later stop still gets its turn. A block entered after
-    its bound has `turn` seconds. Main thread only."""
+    its bound has `turn` seconds. Main thread only, and never where another timer runs: there is one, and it ends stopped."""
     def late(_sig, _frame):
         if _noted is None:
             raise Late(f'the bound ended ({bound!r})')
@@ -110,8 +122,10 @@ def ends(bound: 'Deadline', turn: float = 0.001):
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
     finally:   # again: an alarm that hit the line above left it armed, and the next one is a second away
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, before)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        finally:   # as in `Signals.release`
+            signal.signal(signal.SIGALRM, before)
 
 
 class Waited:

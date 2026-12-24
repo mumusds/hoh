@@ -164,7 +164,7 @@ class Round:
         try:
             self.finish(chain, ledger, ended)
         finally:
-            self.close()
+            self.publish()
 
     def finish(self, chain, ledger, ended):
         """The end, step by step, each in the same guard: what one raises is a failure, and the next one runs. After the
@@ -239,14 +239,6 @@ class Round:
             self.fail('CLEANUP_LATE')
         if ran and len(self.failures) == failures and kin['after'] == kin['before']:
             self.standing = []
-
-    def close(self):
-        """The end of measure.run and of the round itself: the one record, then the first signal to the handler it was for."""
-        self.signals.holding = True
-        try:
-            self.publish()
-        finally:
-            self.signals.release()
 
     def publish(self):
         """The one record, on every path. What cannot be written is said in the phase's log and fails the phase."""
