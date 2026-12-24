@@ -377,8 +377,8 @@ fn killed(clause: &str, moment: &str, want: &[&str]) -> R {
                 dirs.push(entry.file_name());
             }
         }
-        // On the direct path nothing follows the test but the terminal's hangup: that ends the processes, and the
-        // directory of a test that died stays, as with every other test of that path.
+        // On the direct path no foreman follows the test: the shell ends itself, and the directory of a test that died
+        // stays, as with every other test of that path.
         if transport::is_direct(clause) {
             dirs.clear();
         }
