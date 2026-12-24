@@ -471,12 +471,12 @@ class ClauseGateTests(unittest.TestCase):
         self.assertTrue(any("duplicate clause record" in problem for problem in problems), problems)
 
     def verdict(self, recs: list | None = None, doc: dict | None = None, edit=None) -> tuple[int, str]:
-        """`GATE.main` on a complete run of all four parts, but for what is given."""
+        """`GATE.main` on a complete run of all five parts, but for what is given."""
         doc = copy.deepcopy(COMMITTED) if doc is None else doc
         for entry in doc["paths"].values():
             entry["not_applicable"] = entry["mouse_on_not_applicable"] = []
-        rest = [dict(r, not_applicable=[]) for r in records()] + width_records() + corpus_records()
-        log = log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS, *clause_names())
+        rest = [dict(r, not_applicable=[]) for r in records()] + width_records() + corpus_records() + report_records()
+        log = log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS, *REPORT_TESTS, *clause_names())
         with tempfile.TemporaryDirectory(prefix="t07b2s3-gate-") as at:
             files = {name: Path(at) / name for name in ("log", "manifest", "record")}
             files["log"].write_text(edit(log) if edit else log, encoding="utf-8")
@@ -538,14 +538,15 @@ class ClauseGateTests(unittest.TestCase):
             (None, "a record of no part: None"),
             ({"path": "direct", "clauses": ["docs03"]}, "a record of no part"),
             ({"path": "direct", "clause": "docs03", "cases": ["docs03"], "tmux_mouse": False}, "keyboard and clause"),
+            ({**report_records()[0], "width_columns": 80}, "width and reports"),
             ({"path": "direct", "clause": "docs03", "cases": ["docs03"], "width_columns": 80}, "width and clause"),
             ({"path": "serial", "width_columns": 80, "cases": []}, "a width record of path 'serial'"),
         ):
             with self.subTest(extra=extra):
                 self.refused(why, recs=[*clause_records(), extra])
-        of, problems = GATE.parts(records() + width_records() + corpus_records() + clause_records())
+        of, problems = GATE.parts(records() + width_records() + corpus_records() + report_records() + clause_records())
         self.assertEqual(problems, [])
-        self.assertEqual({part: len(found) for part, found in of.items()}, {"keyboard": 6, "width": 12, "corpus": 4, "clause": 28})
+        self.assertEqual({part: len(found) for part, found in of.items()}, {"keyboard": 6, "width": 12, "corpus": 4, "reports": 6, "clause": 28})
 
     def test_t07s4b2c_the_manifest_names_the_clauses(self) -> None:
         for path_id in COMMITTED["paths"]:
@@ -570,8 +571,8 @@ class ClauseGateTests(unittest.TestCase):
         tests = ROOT / "crates/hoh-app/tests"
         named = re.compile(r"\btest_015_01_\w+")
         found = named.findall(re.sub(r"(?m)^\s*//.*$", "", (tests / "tui_matrix.rs").read_text(encoding="utf-8")))
-        real = {*WIDTH_TESTS, *CORPUS_TESTS, *clause_names()}
-        self.assertEqual(len(real), 36)
+        real = {*WIDTH_TESTS, *CORPUS_TESTS, *REPORT_TESTS, *clause_names()}
+        self.assertEqual(len(real), 38)
         self.assertEqual(set(found), real)
         inside = {path.name: re.findall(r"\bfn (test_015_01_\w+)", path.read_text(encoding="utf-8"))
                   for path in sorted((tests / "keyboard").rglob("*.rs"))}
