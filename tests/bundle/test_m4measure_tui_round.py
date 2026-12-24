@@ -438,6 +438,48 @@ class T10S2CCloneChain(unittest.TestCase):
                 self.assertEqual((rows['host']['stop']['host_ended'], rows['host']['stop']['ok']), (ended, ended is True))
                 self.assertIs(chain.record['host_stopped'], rows['host']['stop'])
 
+    def test_s2c_the_hosts_end_is_unknown_until_its_identity_was_confirmed(self):
+        # S2C2-R-301: a real host that outlives its stop, whatever its unit says. What was read of it when it was there decides
+        # whether its end can be known at all.
+        import proc
+        normal, eio = lambda _pid, _start: None, lambda _pid, _start: OSError(5, 'stat')  # noqa: E731
+        cut = lambda pid, start: stat_line(pid, start).partition(start.encode())[0] + start.encode()[:-1]  # noqa: E731
+        for why, answer, reads, kept, ended in (
+                ('whole', normal, 0, True, False), ('EIO at the first read', eio, 1, False, None),
+                ('a cut start time at the first read', cut, 1, False, None), ('cut at every read', cut, 99, False, None),
+                ('EIO at the second read', eio, 2, False, None), ('no client asked for it', None, 0, False, True)):
+            for unit in ('active', 'inactive'):
+                with self.subTest(why, unit=unit):
+                    ledger = owned.Owned('test-tui-block')
+                    chain, host, priv = chain_of(self, ledger)
+                    chain.prepare()
+                    seen, went_on = [], False
+
+                    def stat(pid):
+                        if pid != priv.host_pid:
+                            return None
+                        seen.append(pid)
+                        first = 2 if why == 'EIO at the second read' else 1
+                        with open(f'/proc/{pid}/stat', 'rb') as f:
+                            start = f.read().rpartition(b')')[2].split()[19].decode()
+                        return answer(pid, start) if first <= len(seen) <= reads else None
+                    with stat_of(stat), contextlib.suppress(setup.StepFailed, OSError):
+                        chain.own_host() if answer is None else chain.start_host()
+                        went_on = True
+                    show = priv.show
+                    timeout = subprocess.TimeoutExpired('systemctl stop', 1)
+                    with mock.patch.object(priv, 'systemctl', side_effect=None if answer is None else timeout, return_value=
+                                           types.SimpleNamespace(returncode=0)), \
+                            mock.patch.object(priv, 'show', lambda *a: dict(show(*a), ActiveState=unit)):
+                        rows = {r['kind']: r for r in ledger.close()}
+                    alive = priv.host_pid is not None and proc.alive_as(priv.host_pid, proc.start_time(priv.host_pid))
+                    self.assertEqual(alive, answer is not None)
+                    stop = rows['host']['stop']
+                    self.assertIs(stop['host_ended'], ended)
+                    self.assertIs(stop['ok'], answer is None and unit == 'inactive')
+                    self.assertIs(rows['host']['ended'], ended if unit == 'inactive' else False)
+                    self.assertEqual((went_on, chain.host is not None), (kept or answer is None, kept))
+
     def test_s2c_a_cgroup_is_empty_only_when_its_events_say_so_whole(self):
         import errno, lifecycle, tui_setup
         root = Path(tempfile.mkdtemp(prefix='m4t10c2-'))
@@ -1790,9 +1832,10 @@ class T10S2CBarriers(unittest.TestCase):
 class T10S2CAttach(unittest.TestCase):
     """What one attach reads back once its driver ended by itself: its processes and the two names of the host's socket."""
 
-    def attached(self, name, end=lambda *_a: None, stat=lambda _pid: ProcessLookupError(3, 'stat')):
+    def attached(self, name, end=lambda *_a: None, stat=lambda _pid: ProcessLookupError(3, 'stat'),
+                 first=lambda pid: stat_line(pid, 111)):
         """`attach` with every start faked; the driver exits 0, then `end(socket, side)` is what it left, and `stat(pid)`
-        what /proc has of its processes: the driver 2002, the proxy 2003, the TUI 2004."""
+        what /proc has of its processes: the driver 2002, the proxy 2003, the TUI 2004; `first(pid)` is what it had before."""
         import tui_path, tui_round
         project = clone(self)
         d, sock = project.parent / name, project / '.hoh/host.sock'
@@ -1816,7 +1859,7 @@ class T10S2CAttach(unittest.TestCase):
         chain = types.SimpleNamespace(p=priv, project=project, run_id=RUN, hoh='/b/hoh', m4_measure='/b/m4', host=one(2001),
                                       end=Deadline.after(60))
         seen = {}
-        with owned.Owned('test-attach') as ledger, stat_of(stat), \
+        with owned.Owned('test-attach') as ledger, stat_of(lambda pid: (stat if done.exists() else first)(pid)), \
                 mock.patch.object(tui_path, 'ready_readback', lambda *_a, **_k: dict(
                     ready=dict(driver=one(2002)), proxy=one(2003))), \
                 mock.patch.object(tui_path, 'tui_readback', lambda *_a, **_k: dict(tui=one(2004))), \
@@ -1850,6 +1893,20 @@ class T10S2CAttach(unittest.TestCase):
                   for one in (2002, 2003, 2004))):
             with self.subTest(why):
                 self.assertEqual(self.attached('driver', stat=stat)[0], step)
+
+
+    def test_s2c_a_process_of_the_driver_is_known_only_when_proc_confirmed_it(self):
+        # S2C2-R-301's rule at the other three: one that was never read whole would later read as gone.
+        there = lambda pid: stat_line(pid, 111)  # noqa: E731
+        for why, answer in (('EIO', lambda _p: OSError(5, 'stat')), ('ENOENT', lambda _p: FileNotFoundError(2, 'stat')),
+                            ('a cut start time', lambda pid: there(pid)[:-9]), ('another', lambda pid: stat_line(pid, 11))):
+            for one in (2002, 2003, 2004):
+                with self.subTest(why, process=one):
+                    step, seen = self.attached('driver', first=lambda pid, one=one, answer=answer: (
+                        answer if pid == one else there)(pid))
+                    self.assertEqual(step, 'confirm')
+                    self.assertNotIn(one, [r['pid'] for r in seen.get('processes', [])])
+                    self.assertIsNone(seen['driver_exit'])
 
 
 class T10S2CHandover(unittest.TestCase):
