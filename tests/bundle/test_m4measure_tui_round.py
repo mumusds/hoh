@@ -431,6 +431,43 @@ class T10S2CCloneChain(unittest.TestCase):
                 self.assertEqual((rows['host']['stop']['host_ended'], rows['host']['stop']['ok']), (ended, ended is True))
                 self.assertIs(chain.record['host_stopped'], rows['host']['stop'])
 
+    def test_s2c_a_cgroup_is_empty_only_when_its_events_say_so_whole(self):
+        import errno, lifecycle, tui_setup
+        root = Path(tempfile.mkdtemp(prefix='m4t10c2-'))
+        self.addCleanup(subprocess.run, ['rm', '-rf', '--', str(root)], check=True, timeout=60)
+        st, events = root.stat(), root / 'cgroup.events'
+        first = len('populated 0\n')
+        rows = [(f'{text!r} cut at {n}', text[:n], state if n in (first, len(text)) else None)
+                for state, text in (('empty', 'populated 0\nfrozen 0\n'), ('populated', 'populated 1\nfrozen 0\n'))
+                for n in range(len(text) + 1)]
+        rows += [('frozen first', 'frozen 0\npopulated 0\n', 'empty'), ('twice', 'populated 0\n' * 2, None),
+                 ('both', 'populated 0\npopulated 1\n', None), ('another value', 'populated 2\n', None),
+                 ('no value', 'populated \n', None), ('no such line', 'frozen 0\n', None), ('empty', '', None),
+                 ('no text', 'populated 0\n\udcff', None),
+                 ('EIO', OSError(errno.EIO, 'read'), None)]
+        for why, text, want in rows:
+            with self.subTest(why), mock.patch.object(lifecycle, 'cgroup_dir', lambda _path: root):
+                events.write_bytes(text.encode(errors='surrogateescape') if isinstance(text, str) else b'')
+                error = mock.patch.object(lifecycle.os, 'read', side_effect=text) if isinstance(text, OSError) \
+                    else contextlib.nullcontext()
+                with error:
+                    seen = lifecycle.caught_cgroup_state('/x', (st.st_dev, st.st_ino))
+                    self.assertEqual((seen.outcome, seen.confirmed), (want or 'unreadable', True))
+                    self.assertEqual(tui_setup.slice_state('/x', (st.st_dev, st.st_ino)), want or 'unknown')
+
+    def test_s2c_the_phase_runner_kills_a_group_whose_events_are_torn(self):
+        root = Path(tempfile.mkdtemp(prefix='m4t10c2-'))
+        self.addCleanup(subprocess.run, ['rm', '-rf', '--', str(root)], check=True, timeout=60)
+        (root / 'ready').write_text('')
+        done = subprocess.run([sys.executable, '-c', '''import sys; sys.path.insert(0, sys.argv[1])
+import test_m4measure_pk1 as k
+read = k.lifecycle._read_beneath
+k.lifecycle._read_beneath = lambda dfd, name, size: (read(dfd, name, size) or "").replace("populated 1\\n", "populated 1")
+k._p9_child(sys.argv[2], sys.argv[3], "residue")''', str(Path(__file__).parent), str(root), str(root / 'ready')],
+                              capture_output=True, text=True, timeout=120)
+        got = json.loads(done.stdout.splitlines()[-1])
+        self.assertEqual((got['rc'], got['killed']), (1, ['hoh-m4-prepare-first.scope']), got)
+
     def test_s2c_proc_says_of_a_process_what_a_whole_answer_does_and_else_nothing(self):
         import proc
         here, line = os.getpid(), stat_line(7, 4711)
