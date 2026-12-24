@@ -172,7 +172,8 @@ fn unhex(text: &str) -> R<Vec<u8>> {
         .collect()
 }
 
-/// While this guard is alive, [`launch`] keeps the shell that started hoh until `dir/release` exists.
+/// While this guard is alive, [`launch`] puts a shell above hoh that stays until `dir/release` exists. For the launch
+/// only: whoever launched then holds a [`Release`].
 #[cfg(feature = "tui-acceptance")]
 pub(crate) struct RetainGuard;
 
@@ -188,6 +189,35 @@ impl RetainGuard {
 impl Drop for RetainGuard {
     fn drop(&mut self) {
         RETAIN.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// Ends the shell that waits for `dir/release`, at the latest when it is dropped. It is dropped before the client whose
+/// session the shell is: a clause that fails in the middle then ends as fast as one that does not.
+pub(crate) struct Release(Option<PathBuf>);
+
+impl Release {
+    pub(crate) fn on_drop(dir: &Path) -> Self {
+        Release(Some(dir.join("release")))
+    }
+
+    pub(crate) fn now(&mut self) -> R {
+        match self.0.take() {
+            Some(at) => Ok(fs::write(at, b"")?),
+            None => Err("the shell was released before".into()),
+        }
+    }
+
+    fn keep(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            let _ = self.now();
+        }
     }
 }
 
@@ -1111,7 +1141,9 @@ fn hoh_body(project: &Path, foreman: &Path, foreman_env: &str, env: &[(String, S
 /// the owned temp dir, both only when their identity (start time; device and inode) still matches.
 /// A zombie counts as gone. When the test is gone or a signal came before the application was
 /// started (the `HOH_GO` wait of a tapped pane), it starts none: it says why, cleans up the same way
-/// and returns (T07S3B-R-300).
+/// and returns (T07S3B-R-300). Otherwise its own exit code is the one it wrote to `HOH_STATUS`. A pane that has a world
+/// (`HOH_WORLD_DIR` with its device and inode, [`launch_wrapped`]) loses that directory with the owned one: nobody else
+/// is left to remove it.
 pub(crate) const FOREMAN_PY: &str = r#"import json, os, pathlib, shutil, signal, time
 def start_of(pid):
     try:
@@ -1144,12 +1176,15 @@ def clean_up_after_the_test():
             os.kill(int(pid_s), signal.SIGTERM)
     except (OSError, ValueError):
         pass
-    try:
-        meta = os.lstat(owned)
-        if (meta.st_dev, meta.st_ino) == (int(os.environ["HOH_OWNED_DEV"]), int(os.environ["HOH_OWNED_INO"])):
-            shutil.rmtree(owned, ignore_errors=True)
-    except OSError:
-        pass
+    # The test's world first, where there is one: the foreman's own directory is the last to go.
+    for which in ("HOH_WORLD", "HOH_OWNED"):
+        at = os.environ.get(which + "_DIR")
+        try:
+            meta = os.lstat(at) if at else None
+            if meta and (meta.st_dev, meta.st_ino) == (int(os.environ[which + "_DEV"]), int(os.environ[which + "_INO"])):
+                shutil.rmtree(at, ignore_errors=True)
+        except OSError:
+            pass
 go = os.environ.get("HOH_GO")
 while go and not os.path.exists(go) and not stop and start_of(owner) == owner_start:
     time.sleep(0.01)
@@ -1196,6 +1231,8 @@ pathlib.Path(os.environ["HOH_STATUS"]).write_text(str(code))
 if reason is not None:
     pathlib.Path(os.environ["HOH_STATUS"] + ".ended").write_text(reason)
 clean_up_after_the_test()
+# A shell above this process reads the application's status as its own command's (S3-1).
+raise SystemExit(code)
 "#;
 
 /// The foreman's environment: the child it forks, where it reports, and whose life it follows.
@@ -1220,28 +1257,50 @@ fn foreman_exports(sup: &Supervision, argv: &[&str], pidfile: &Path, status: &Pa
 
 const DIRECT_PY: &str = "import os,pathlib\npid=os.getpid()\nstat=pathlib.Path(f'/proc/{pid}/stat').read_bytes()\ni=stat.rfind(b')')\nfields=stat[i+1:].split()\npathlib.Path(os.environ['HOH_PIDFILE']).write_text(f'{pid}\\n{fields[19].decode()}\\n')\nos.execv(os.environ['HOH_BIN'],[os.environ['HOH_BIN'],'attach',os.environ['HOH_RUN']])\n";
 
-/// The shell that starts hoh stays in the session after hoh ends, until `$HOH_RETAIN/release` exists.
-/// `$?` is hoh's status (the python child execs hoh). Sentinels and `stty -g` are this shell's own.
-const RETAIN_BODY: &str = r#"if [ -n "${HOH_GO:-}" ]; then
-  while [ ! -f "$HOH_GO" ]; do
-    sleep 0.01
-  done
-fi
-printf 'S3SENTINEL-BEFORE\n'
+/// The shell that starts hoh stays in the session after hoh ends, until `$HOH_RETAIN/release` exists. `$?` is hoh's status.
+/// Sentinels and `stty -g` are this shell's own. [`RETAIN_DIRECT`] or [`RETAIN_WRAPPED`] goes before it: they say what is
+/// run (`"$@"`) and what ends the wait when the test is gone (`follow`).
+const RETAIN_BODY: &str = r#"printf 'S3SENTINEL-BEFORE\n'
 stty -g > "$HOH_RETAIN/stty-before"
-/usr/bin/python3 -c "$HOH_DIRECT_PY"
+"$@"
 status=$?
 printf '%s\n' "$status" > "$HOH_RETAIN/shell-status"
-if [ -n "${HOH_STATUS:-}" ]; then
-  printf '%s\n' "$status" > "$HOH_STATUS"
-fi
 stty -g > "$HOH_RETAIN/stty-after"
 printf 'S3SENTINEL-AFTER\n'
 : > "$HOH_RETAIN/shell-ready"
 while [ ! -f "$HOH_RETAIN/release" ]; do
+  follow
   sleep 0.05
 done
 exit "$status"
+"#;
+
+/// On the direct path the test holds the terminal: its end hangs it up, and that ends this shell. The python child execs
+/// hoh, so `$?` is hoh's.
+const RETAIN_DIRECT: &str = r#"follow() { :; }
+set -- /usr/bin/python3 -c "$HOH_DIRECT_PY"
+"#;
+
+/// On a wrapped path the shell stands above the foreman, which stands above hoh as everywhere (S3-1): `$?` is the
+/// foreman's exit code, hoh's status. The shell ends with the test too. In each of its two waits it looks for the test by
+/// pid and start time; once that is gone it becomes the foreman, which then starts nothing and removes what the test left
+/// ([`FOREMAN_PY`]). A hangup alone ends no wait: over SSH it comes with the test's death and before the look, and a test
+/// that lives writes `release` ([`Release`]).
+const RETAIN_WRAPPED: &str = r#"trap : HUP INT TERM
+owner() {
+  { read -r stat < "/proc/$HOH_OWNER_PID/stat"; } 2>/dev/null || return 1
+  # Behind the command name: the state is the first field, the start time the twentieth. A zombie has ended.
+  set -- ${stat##*")"}
+  [ "$1" != Z ] && [ "$1" != X ] && [ "${20}" = "$HOH_OWNER_START" ]
+}
+follow() {
+  owner || exec /usr/bin/python3 "$HOH_FOREMAN"
+}
+while [ -n "${HOH_GO:-}" ] && [ ! -f "$HOH_GO" ]; do
+  follow
+  sleep 0.01
+done
+set -- /usr/bin/python3 "$HOH_FOREMAN"
 "#;
 
 /// The delivery recorder. It first writes what hoh writes at start (terminal.rs): the private-mode
@@ -1250,28 +1309,40 @@ exit "$status"
 /// (T07S3B-R-202), so the table records what hoh receives.
 const REC_PY: &str = "import os,pathlib,select,tty\ntty.setraw(0)\nos.write(1,b'\\x1b[?1000l\\x1b[?1002l\\x1b[?1003l\\x1b[?1006l\\x1b[?2004l\\x1b[?25h\\x1b[?1049h\\x1b[?2004h')\npid=os.getpid()\nstat=pathlib.Path(f'/proc/{pid}/stat').read_bytes()\ni=stat.rfind(b')')\nfields=stat[i+1:].split()\npathlib.Path(os.environ['HOH_PIDFILE']).write_text(f'{pid}\\n{fields[19].decode()}\\n')\nlog=open(os.environ['HOH_LOG'],'ab',buffering=0)\npoll=select.poll()\npoll.register(0, select.POLLIN)\nwhile True:\n    poll.poll()\n    data=os.read(0,65536)\n    if not data:\n        break\n    log.write(data)\n";
 
-/// The pane's script for a shell that outlives the application `app`: its environment, then [`RETAIN_BODY`].
+/// The pane's script for a shell that outlives the application `app`: its environment, then [`RETAIN_WRAPPED`] and
+/// [`RETAIN_BODY`]. `world` goes with the test, like the owned directory.
 fn retained_script(
     sup: &Supervision,
-    _world: &Path,
+    world: &Path,
     retain: &Path,
     app: &[&str],
     go: Option<&Path>,
     env: &[(String, String)],
 ) -> R<String> {
     let dir = &sup.temp.path;
+    let foreman = dir.join("foreman.py");
+    fs::write(&foreman, FOREMAN_PY)?;
     let mut out = foreman_exports(sup, app, &dir.join("app.pid"), &dir.join("app.status"))?;
     let mut export = |k: &str, v: &str| out.push_str(&format!("export {k}={}\n", sh_quote(v)));
-    for (k, v) in env {
-        export(k, v);
-    }
-    export("HOH_DIRECT_PY", DIRECT_PY);
+    export_world(world, &mut export)?;
+    export("HOH_FOREMAN", &foreman.display().to_string());
     export("HOH_RETAIN", &retain.display().to_string());
     if let Some(go) = go {
         export("HOH_GO", &go.display().to_string());
     }
-    out.push_str(RETAIN_BODY);
-    Ok(out)
+    for (k, v) in env {
+        export(k, v);
+    }
+    Ok(format!("{out}{RETAIN_WRAPPED}{RETAIN_BODY}"))
+}
+
+/// The directory of the test's world, for the foreman to remove once the test is gone.
+fn export_world(world: &Path, export: &mut impl FnMut(&str, &str)) -> R {
+    let meta = fs::symlink_metadata(world)?;
+    export("HOH_WORLD_DIR", &world.display().to_string());
+    export("HOH_WORLD_DEV", &meta.dev().to_string());
+    export("HOH_WORLD_INO", &meta.ino().to_string());
+    Ok(())
 }
 
 fn world_env_pairs(world: &World) -> Vec<(String, String)> {
@@ -1341,30 +1412,21 @@ fn launch_direct(
     for (k, v) in extra {
         more.push(((*k).to_owned(), std::ffi::OsString::from(*v)));
     }
-    let (program, args, status_file): (String, Vec<String>, Option<PathBuf>) =
-        if let Some(dir) = &retain {
-            fs::create_dir_all(dir)?;
-            let status = dir.join("app.status");
-            let script = dir.join("retain.sh");
-            fs::write(&script, format!("#!/bin/sh\n{RETAIN_BODY}"))?;
-            more.push(("HOH_DIRECT_PY".into(), std::ffi::OsString::from(DIRECT_PY)));
-            more.push((
-                "HOH_RETAIN".into(),
-                std::ffi::OsString::from(dir.as_os_str()),
-            ));
-            more.push(("HOH_STATUS".into(), status.as_os_str().to_owned()));
-            (
-                "/bin/sh".into(),
-                vec![script.display().to_string()],
-                Some(status),
-            )
-        } else {
-            (
-                "/usr/bin/python3".into(),
-                vec!["-c".into(), DIRECT_PY.into()],
-                None,
-            )
-        };
+    let (program, args): (String, Vec<String>) = if let Some(dir) = &retain {
+        let script = dir.join("retain.sh");
+        fs::write(
+            &script,
+            pane_script(&format!("{RETAIN_DIRECT}{RETAIN_BODY}")),
+        )?;
+        more.push(("HOH_DIRECT_PY".into(), DIRECT_PY.into()));
+        more.push(("HOH_RETAIN".into(), dir.as_os_str().to_owned()));
+        ("/bin/sh".into(), vec![script.display().to_string()])
+    } else {
+        (
+            "/usr/bin/python3".into(),
+            vec!["-c".into(), DIRECT_PY.into()],
+        )
+    };
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let refs: Vec<(&str, &std::ffi::OsStr)> = more
         .iter()
@@ -1377,7 +1439,8 @@ fn launch_direct(
             child,
             app_pid,
             start,
-            status_file,
+            // The outer child's own: hoh, or the shell that exits with hoh's status.
+            status_file: None,
             supervision: None,
         }),
         Err(e) => {
@@ -1426,34 +1489,27 @@ fn launch_wrapped(
     let script = dir.join("pane.sh");
     let foreman = dir.join("foreman.py");
     let retain = retain_dir();
-    let mut foreman_env = String::new();
     // With a tap, hoh starts only once the tap is in place.
     let go = dir.join("go");
-    if retain.is_some() {
-        // The shell is the pane's direct child and waits on hoh itself, so its `$?` is hoh's status.
-        // No foreman: the shell stays after hoh until the test writes `release`.
-        sup.temp.foreman = false;
-    } else {
-        fs::write(&foreman, FOREMAN_PY)?;
-        // From here a pane running the foreman may start: the owned dir then waits for it (`foreman_settled`).
-        sup.temp.foreman = true;
-        foreman_env = foreman_exports(&sup, &[world::HOH, "attach", run], &pidfile, &status)?;
-    }
-    if pane_tap.is_some() {
-        foreman_env.push_str(&format!(
-            "export HOH_GO={}\n",
-            sh_quote(&go.display().to_string())
-        ));
-    }
+    let app = [world::HOH, "attach", run];
+    // From here a pane running the foreman may start: the owned dir then waits for it (`foreman_settled`).
+    sup.temp.foreman = true;
+    // Dropped before `sup` by every early return: the shell of a launch that failed ends without a wait.
+    let mut release = retain.as_deref().map(Release::on_drop);
     let body = if let Some(retain_at) = &retain {
         let go = pane_tap.is_some().then_some(go.as_path());
-        let app = [world::HOH, "attach", run];
-        env.push(("HOH_BIN".into(), world::HOH.to_owned()));
-        env.push(("HOH_RUN".into(), run.to_owned()));
         let at = sh_quote(&world.project().display().to_string());
         let script = retained_script(&sup, world.root(), retain_at, &app, go, &env)?;
         format!("cd {at}\n{script}")
     } else {
+        fs::write(&foreman, FOREMAN_PY)?;
+        let mut foreman_env = foreman_exports(&sup, &app, &pidfile, &status)?;
+        let mut export =
+            |k: &str, v: &str| foreman_env.push_str(&format!("export {k}={}\n", sh_quote(v)));
+        export_world(world.root(), &mut export)?;
+        if pane_tap.is_some() {
+            export("HOH_GO", &go.display().to_string());
+        }
         hoh_body(&world.project(), &foreman, &foreman_env, &env)
     };
     fs::write(&script, pane_script(&body))?;
@@ -1475,13 +1531,19 @@ fn launch_wrapped(
         fs::write(&go, b"")?;
     }
     match wait_app(&pidfile, "hoh") {
-        Ok((app_pid, start)) => Ok(Launched {
-            child,
-            app_pid,
-            start,
-            status_file: Some(status),
-            supervision: Some(sup),
-        }),
+        Ok((app_pid, start)) => {
+            // Whoever launched holds the shell from here.
+            if let Some(release) = &mut release {
+                release.keep();
+            }
+            Ok(Launched {
+                child,
+                app_pid,
+                start,
+                status_file: Some(status),
+                supervision: Some(sup),
+            })
+        }
         Err(e) => {
             let _ = sup_note(&dir, e.as_ref());
             kill_owned(&mut child);
@@ -2112,9 +2174,23 @@ pub(crate) fn is_direct(name: &str) -> bool {
     name.ends_with("_direct")
 }
 
-/// The end of a key that ends the application: its queue is empty, or it is gone.
-pub(super) fn wait_app_left(pid: u32, _start: &str, timeout: Duration) -> R {
-    wait_app_queue_empty(pid, timeout)
+/// The end of a key that ends the application (S3-10): its queue is empty, or the application, by pid and start time, is
+/// gone. It may read the key and be reaped between two looks; then there is no queue to read any more. Only here: every
+/// other key's wait ([`wait_app_queue_empty`]) fails on a process that is not there.
+pub(super) fn wait_app_left(pid: u32, start: &str, timeout: Duration) -> R {
+    let end = Instant::now() + timeout;
+    loop {
+        let queued = pty::queued_pid(pid);
+        if matches!(queued, Ok(0)) || running(pid).is_none_or(|(_, now)| now != start) {
+            return Ok(());
+        }
+        if Instant::now() >= end {
+            return Err(
+                format!("the application is there and still holds input ({queued:?})").into(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 fn wait_log(path: &Path, before: usize, extra: usize, timeout: Duration) -> R<Vec<u8>> {

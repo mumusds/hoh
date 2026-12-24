@@ -1182,8 +1182,9 @@ fn stty_while_alive() -> R {
 
 /// The application's session on the active path under a shell that outlives it.
 struct Retained {
+    /// First: the shell is released before the client is waited for.
+    release: transport::Release,
     client: Client,
-    _guard: transport::RetainGuard,
     dir: PathBuf,
     tap: PathBuf,
     /// Last: the host outlives the client.
@@ -1212,9 +1213,10 @@ impl Retained {
             COLS,
             extra,
         )?;
+        drop(guard);
         Ok(Self {
+            release: transport::Release::on_drop(&dir),
             client,
-            _guard: guard,
             dir,
             tap,
             fixture,
@@ -1253,7 +1255,11 @@ fn retained(panic: bool) -> R {
     let mut session = Retained::open(panic)?;
     session.ended(panic)?;
     let Retained {
-        client, dir, tap, ..
+        release,
+        client,
+        dir,
+        tap,
+        ..
     } = &mut session;
     let code = if panic { 101 } else { 0 };
     let before = std::fs::read_to_string(dir.join("stty-before"))?;
@@ -1263,15 +1269,15 @@ fn retained(panic: bool) -> R {
     if status.trim() != code.to_string() {
         return Err(format!("the shell saw status {status:?}, expected {code}").into());
     }
-    // DIRECT_PY (transport.rs) execs hoh onto this pty, and launch_direct ignores paths.tap.
-    // On direct and ssh those bytes are the session; write them once. A tmux path already
-    // has the pipe-pane file and must not be overwritten with the outer client's bytes.
-    if !transport::active_kind().tmux() {
-        std::fs::write(&tap, client.pty.output())?;
-    }
-    let own = session_bytes(tap)?;
+    let outer = to_the_end("the outer terminal", || Ok(client.pty.output()))?;
+    // hoh's own bytes: on a tmux path what the pane was given, elsewhere what arrived at the terminal.
+    let own = if transport::active_kind().tmux() {
+        to_the_end("the pane's tap", || Ok(std::fs::read(&tap)?))?
+    } else {
+        outer.clone()
+    };
     let modes = modes_closed(&own)?;
-    let rows = screen_rows(&client.pty.output(), ROWS, COLS)?;
+    let rows = screen_rows(&outer, ROWS, COLS)?;
     let flat = joined_rows(&rows);
     judge_sentinels(&flat).map_err(|e| format!("{e}\n{}", rows.join("\n")))?;
     capture(
@@ -1288,7 +1294,7 @@ fn retained(panic: bool) -> R {
             "sentinels": true,
         }),
     );
-    std::fs::write(dir.join("release"), b"")?;
+    release.now()?;
     client.finish_exit(code)?;
     Ok(())
 }
@@ -1304,40 +1310,20 @@ fn wait_ready_file(path: &Path) -> R {
     Ok(())
 }
 
-/// The tap file only. A missing file is an error at once. A present file is read once it contains
-/// the alternate-screen leave (`terminal.rs` `close`, `?1049l`), or the wait ends with the size.
-fn missing_tap_error() -> Box<dyn std::error::Error> {
-    match judge_tap(false) {
-        Err(error) => error.into(),
-        Ok(()) => "a missing tap was accepted".into(),
-    }
-}
-
-fn session_bytes(path: &Path) -> R<Vec<u8>> {
-    if !path.is_file() {
-        return Err(missing_tap_error());
-    }
+/// What `read` gives once the shell's last word is in it (S3-11). The shell says it after hoh has ended, on the same
+/// terminal, so nothing of the session comes later; that hoh has left the screen, or that the shell is ready, does not say
+/// that the rest has arrived. A source that cannot be read is an error at once.
+fn to_the_end(what: &str, read: impl Fn() -> R<Vec<u8>>) -> R<Vec<u8>> {
     let end = Instant::now() + WAIT;
     loop {
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(missing_tap_error());
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if !bytes.is_empty() && !find_all(&bytes, b"\x1b[?1049l").is_empty() {
+        let bytes = read().map_err(|e| format!("{what}: {e}"))?;
+        if !find_all(&bytes, SENTINEL_AFTER.as_bytes()).is_empty() {
             return Ok(bytes);
         }
         if Instant::now() >= end {
-            return Err(format!(
-                "the pane tap never closed the alternate screen ({} bytes, {})",
-                bytes.len(),
-                path.display()
-            )
-            .into());
+            return Err(format!("{what} has no {SENTINEL_AFTER} in {} bytes", bytes.len()).into());
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -1589,14 +1575,6 @@ fn judge_export(original: &[u8], exported: Option<&[u8]>) -> Result<(), String> 
     Ok(())
 }
 
-fn judge_tap(present: bool) -> Result<(), String> {
-    if present {
-        Ok(())
-    } else {
-        Err("the pane tap is missing".into())
-    }
-}
-
 fn judge_stty(before: &str, after: &str) -> Result<(), String> {
     let before = before.trim();
     let after = after.trim();
@@ -1659,11 +1637,9 @@ fn test_015_01_judge_negative_nothing_opened() {
 
 #[test]
 fn test_015_01_judge_negative_missing_tap() {
-    let err = judge_tap(false).expect_err("a missing tap must be refused");
-    assert!(err.contains("tap"), "{err}");
-    let missing = session_bytes(Path::new("t07s3f1-no-tap-file")).expect_err("a missing tap file");
+    let none = Path::new("t07s3f1-no-tap-file");
+    let missing = to_the_end("the pane's tap", || Ok(std::fs::read(none)?)).expect_err("no tap");
     assert!(missing.to_string().contains("tap"), "{missing}");
-    assert!(judge_tap(true).is_ok());
 }
 
 #[test]
@@ -1720,7 +1696,7 @@ fn t07s4b2c_the_session_ends_with_the_shell_s_last_word() -> R {
             std::fs::write(&tap, format!("{left}{rest}"))
         })
     };
-    let got = session_bytes(&tap)?;
+    let got = to_the_end("the tap", || Ok(std::fs::read(&tap)?))?;
     late.join().map_err(|_| "the late writer")??;
     let said = String::from_utf8_lossy(&got);
     assert!(said.ends_with(&rest), "judged before the end: {said:?}");
