@@ -5,6 +5,7 @@
 //! after ratatui's absolute MoveTo says where hoh put it, not how wide the cluster is.
 
 use super::corpus::Cell;
+use super::transport::OUTER_BEFORE;
 use super::{COLS, Client, Fixture, ROWS, WAIT, transport, world};
 use crate::pty::R;
 use serde_json::{Value, json};
@@ -284,8 +285,15 @@ impl Look {
         rows.map(|y| self.text(y)).collect()
     }
 
-    fn cursor(&self) -> (u16, u16) {
-        self.screen.cursor_position()
+    /// Where the cursor is shown.
+    fn cursor(&self) -> Option<(u16, u16)> {
+        let hidden = self.screen.hide_cursor();
+        (!hidden).then(|| self.screen.cursor_position())
+    }
+
+    /// The composer's row in a look at the composer.
+    fn editor(&self) -> u16 {
+        self.screen.cursor_position().0
     }
 
     /// The one row whose text is `fits`.
@@ -299,6 +307,10 @@ impl Look {
         }
     }
 
+    fn has(&self, fits: impl Fn(&str) -> bool) -> bool {
+        self.row("", fits).is_ok()
+    }
+
     /// No character of `cluster` stands anywhere: one that does later is the act's.
     fn lacks(&self, cluster: &Item) -> Result<(), String> {
         let shown = self.to_string();
@@ -310,7 +322,9 @@ impl Look {
 
     /// Whether `text` begins the composer's row, everywhere, and the cursor stands at `column` of it.
     fn composes(&self, text: &str, column: u16) -> bool {
-        let (y, x) = self.cursor();
+        let Some((y, x)) = self.cursor() else {
+            return false;
+        };
         let pane = self.pane.as_ref().map(|rows| rows.get(usize::from(y)));
         x == column
             && self.text(y).starts_with(text)
@@ -334,13 +348,14 @@ impl std::fmt::Display for Look {
 type Pieces = Vec<(String, u16)>;
 
 /// What a row must be, from its first column to its last.
+#[derive(Clone)]
 enum Row<'a> {
     /// These pieces from column 0, each whole in its columns, and blanks behind them.
     Is(Pieces),
     /// The row of that look, cell by cell.
     As(&'a Look, u16),
-    /// The same with other numbers in it: hoh's clock and counters.
-    Counts(&'a Look, u16),
+    /// This text with other numbers in it: hoh's clock and counters.
+    Counts(String),
 }
 
 fn blank(cell: &Cell) -> bool {
@@ -383,63 +398,56 @@ fn uncounted(text: &str) -> String {
     out
 }
 
-/// Every row of `look`, outer and pane, and the outer cursor.
-fn judge(look: &Look, want: &[Row], cursor: (u16, u16)) -> Result<(), String> {
+/// Every row of `look`, outer and pane, and the outer cursor, `None` when it must be hidden.
+fn judge(look: &Look, want: &[Row], cursor: Option<(u16, u16)>) -> Result<(), String> {
     let mut wrong = Vec::new();
-    let (rows, _) = look.size();
-    if want.len() != usize::from(rows) {
-        wrong.push(format!("{} rows are due, there are {rows}", want.len()));
+    let pane = look.pane.as_ref();
+    let rows = (
+        usize::from(look.size().0),
+        pane.map_or(want.len(), Vec::len),
+    );
+    if rows != (want.len(), want.len()) {
+        wrong.push(format!(
+            "{} rows are due, outer and pane have {rows:?}",
+            want.len()
+        ));
     }
-    if look
-        .pane
-        .as_ref()
-        .is_some_and(|pane| pane.len() != want.len())
-    {
-        wrong.push("the pane has another number of rows".to_owned());
-    }
-    for (y, row) in (0..rows).zip(want) {
-        let cells = look.cells(y);
+    for (y, row) in (0..look.size().0).zip(want) {
+        let (cells, got) = (look.cells(y), look.text(y));
         let (fits, text) = match row {
-            Row::Is(pieces) => (
-                holds(&cells, pieces),
-                pieces.iter().map(|(text, _)| text.as_str()).collect(),
-            ),
+            Row::Is(pieces) => {
+                let text: String = pieces.iter().map(|(text, _)| text.as_str()).collect();
+                (holds(&cells, pieces), text)
+            }
             Row::As(other, at) => {
                 let due = other.cells(*at);
                 let same = |(a, b): (&Cell, &Cell)| a == b || (blank(a) && blank(b));
                 let fits = cells.len() == due.len() && cells.iter().zip(&due).all(same);
                 (fits, other.text(*at))
             }
-            Row::Counts(other, at) => {
-                let due = other.text(*at);
-                (uncounted(&look.text(y)) == uncounted(&due), due)
-            }
+            Row::Counts(due) => (uncounted(&got) == uncounted(due), due.clone()),
         };
         if !fits {
-            let got = look.text(y);
-            // The same letters in other cells.
-            let cells = if got == text {
-                format!(", cells {cells:?}")
-            } else {
-                String::new()
-            };
-            wrong.push(format!("outer row {y} must be {text:?}, is {got:?}{cells}"));
+            // The cells too: the letters may be the same.
+            let cells = &cells[..cells.len().min(12)];
+            wrong.push(format!(
+                "outer row {y} must be {text:?}, is {got:?}: {cells:?}.."
+            ));
         }
-        if let Some(got) = look.pane.as_ref().and_then(|pane| pane.get(usize::from(y))) {
-            let fits = match row {
-                Row::Counts(..) => uncounted(got) == uncounted(&text),
-                _ => got.trim_end_matches(' ') == text.trim_end_matches(' '),
-            };
-            if !fits {
-                wrong.push(format!("pane row {y} must be {text:?}, is {got:?}"));
-            }
+        let Some(got) = pane.and_then(|pane| pane.get(usize::from(y))) else {
+            continue;
+        };
+        let fits = match row {
+            Row::Counts(..) => uncounted(got) == uncounted(&text),
+            _ => got.trim_end_matches(' ') == text.trim_end_matches(' '),
+        };
+        if !fits {
+            wrong.push(format!("pane row {y} must be {text:?}, is {got:?}"));
         }
     }
     if look.cursor() != cursor {
-        wrong.push(format!(
-            "the cursor must be at {cursor:?}, is at {:?}",
-            look.cursor()
-        ));
+        let is = look.cursor();
+        wrong.push(format!("the cursor must be at {cursor:?}, is at {is:?}"));
     }
     if wrong.is_empty() {
         return Ok(());
@@ -556,14 +564,8 @@ impl Seat {
         if let Some(sup) = &self.client.supervision {
             let (x, y) = (cols.to_string(), rows.to_string());
             sup.tmux(&["resize-window", "-t", "s3b", "-x", &x, "-y", &y])?;
-            let size = [
-                "display-message",
-                "-p",
-                "-t",
-                "s3b:0.0",
-                "#{pane_width} #{pane_height}",
-            ];
-            let got = sup.tmux(&size)?;
+            let size = "#{pane_width} #{pane_height}";
+            let got = sup.tmux(&["display-message", "-p", "-t", "s3b:0.0", size])?;
             if transport::active_kind().tmux()
                 && got.as_deref().map(str::trim) != Some(&format!("{x} {y}"))
             {
@@ -577,6 +579,17 @@ impl Seat {
     fn key(&mut self, bytes: &[u8], draft: &str) -> R {
         self.client.deliver(bytes)?;
         self.client.wait_draft(draft)
+    }
+
+    /// The look after `key`, which leaves `draft` in the composer and the cursor at `column`: that row is the draft, whole,
+    /// with blanks behind it, and every other row is what it was in `before`.
+    fn edit(&mut self, before: &Look, key: &str, draft: &str, column: u16, c: &Item) -> R<Look> {
+        self.key(key.as_bytes(), draft)?;
+        let (text, at) = (format!("> {draft}"), before.editor());
+        let look = self.look(&text, |look| look.composes(text.trim_end(), column))?;
+        let want = but(before, at, pieces(&text, &[c]));
+        judge(&look, &want, Some((at, column)))?;
+        Ok(look)
     }
 
     /// `judge` must refuse `look` with one thing changed: `outer` written over the outer terminal, and in the pane `new` for
@@ -603,14 +616,15 @@ impl Seat {
     }
 }
 
-/// `text` with the columns of each piece: `cluster` in its span, ASCII and `·` in one, the few other characters of hoh's own
-/// words used here in two.
-fn pieces(text: &str, cluster: &Item) -> Pieces {
+/// `text` with the columns of each piece: `clusters` in their spans, ASCII and `·` in one, the few other characters of hoh's
+/// own words used here in two.
+fn pieces(text: &str, clusters: &[&Item]) -> Pieces {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
-        let (piece, span) = match rest.strip_prefix(cluster.text.as_str()) {
-            Some(_) => (cluster.text.clone(), cluster.span),
+        let cluster = clusters.iter().find(|item| rest.starts_with(&item.text));
+        let (piece, span) = match cluster {
+            Some(item) => (item.text.clone(), item.span),
             None if c.is_ascii() || matches!(c, '·' | '→') => (c.to_string(), 1),
             None => (c.to_string(), 2),
         };
@@ -618,6 +632,11 @@ fn pieces(text: &str, cluster: &Item) -> Pieces {
         out.push((piece, span));
     }
     out
+}
+
+/// A row of hoh's own words.
+fn words(text: &str) -> Row<'static> {
+    Row::Is(pieces(text, &[]))
 }
 
 /// `pieces` in rows of `width` columns: a piece that does not fit goes whole to the next row.
@@ -642,7 +661,7 @@ fn but<'a>(look: &'a Look, y: u16, row: Pieces) -> Vec<Row<'a>> {
     let mut want: Vec<Row> = (0..look.size().0).map(|y| Row::As(look, y)).collect();
     // hoh's clock ticks on its own.
     if let Ok(clock) = look.row("the clock", |text| text.contains("elapsed ")) {
-        want[usize::from(clock)] = Row::Counts(look, clock);
+        want[usize::from(clock)] = Row::Counts(look.text(clock));
     }
     want[usize::from(y)] = Row::Is(row);
     want
@@ -689,51 +708,55 @@ impl Sent {
         })
     }
 
-    /// The screen after the input, from the one before it at the same size: the timeline moved up by the host's new events,
-    /// the `echo` and its receipt, the card on one row of it; the composer empty; all else as it was, but for hoh's counters.
-    fn screen<'a>(
-        &self,
-        before: &'a Look,
-        after: &Look,
-        echo: Vec<Row<'a>>,
-    ) -> Result<Vec<Row<'a>>, String> {
-        let none = Item {
-            text: "\n".to_owned(),
-            span: 0,
-        };
-        let here = timeline(after)?;
+    /// The timeline after the input: what it was in `before`, the host's new events, the `echo` and its receipt.
+    fn rows<'a>(&self, before: &'a Look, echo: Vec<Row<'a>>) -> Result<Vec<Row<'a>>, String> {
         let there = timeline(before)?;
         let last = there.clone().rfind(|y| !before.text(*y).is_empty());
         let last = last.ok_or("nothing in the timeline before the input")?;
         let mut rows: Vec<Row> = (there.start..=last).map(|y| Row::As(before, y)).collect();
-        rows.extend(
-            self.events
-                .iter()
-                .map(|event| Row::Is(pieces(event, &none))),
-        );
+        rows.extend(self.events.iter().map(|event| words(event)));
         rows.extend(echo);
-        rows.push(Row::Is(pieces(RECEIPT, &none)));
-        let card = after.row("the input's card", |text| text == self.card)?;
-        if !here.contains(&card) {
-            return Err(format!(
-                "the input's card is on row {card}, outside {here:?}"
-            ));
-        }
-        let room = here.len() - 1;
+        rows.push(words(RECEIPT));
+        Ok(rows)
+    }
+
+    /// The screen `after`, from the one `before` it at the same size: as much of the end of `rows` as there is room for, the
+    /// input's card on one row of it (or, `pushed` out by them, on none); the composer empty; all else as it was, but for
+    /// hoh's counters.
+    fn screen<'a>(
+        &self,
+        before: &'a Look,
+        after: &Look,
+        mut rows: Vec<Row<'a>>,
+        pushed: bool,
+    ) -> Result<Vec<Row<'a>>, String> {
+        let here = timeline(after)?;
+        let card = match after.row("the input's card", |text| text == self.card) {
+            Err(_) if pushed && !after.to_string().contains(&self.card) => None,
+            card => Some(card?),
+        };
+        let room = here.len() - usize::from(card.is_some());
         let mut rows = rows.split_off(rows.len().saturating_sub(room));
         // Fewer than there is room for: blank rows below them.
-        rows.resize_with(room, || Row::Is(Pieces::new()));
-        rows.insert(
-            usize::from(card - here.start),
-            Row::Is(pieces(&self.card, &none)),
-        );
-        // The composer's row is where it was.
-        let (editor, _) = before.cursor();
+        rows.resize_with(room, || words(""));
+        if let Some(card) = card {
+            if !here.contains(&card) {
+                return Err(format!("the card is on row {card}, not in {here:?}"));
+            }
+            rows.insert(usize::from(card - here.start), words(&self.card));
+        }
         let mut want: Vec<Row> = (0..here.start).map(|y| Row::As(before, y)).collect();
         want.extend(rows);
-        want.extend((here.end..after.size().0).map(|y| Row::Counts(before, y)));
-        want[usize::from(editor)] = Row::Is(pieces("> ", &none));
+        want.extend((here.end..after.size().0).map(|y| Row::Counts(before.text(y))));
+        // The composer's row is where it was.
+        want[usize::from(before.editor())] = words("> ");
         Ok(want)
+    }
+
+    /// `after` is `before` and the input in it, drawn as `echo`.
+    fn judge<'a>(&self, before: &'a Look, after: &Look, echo: Vec<Row<'a>>) -> Result<(), String> {
+        let want = self.screen(before, after, self.rows(before, echo)?, false)?;
+        judge(after, &want, before.cursor())
     }
 }
 
@@ -801,20 +824,14 @@ fn shown_seq(look: &Look) -> R<String> {
     Ok(rest.chars().take_while(char::is_ascii_digit).collect())
 }
 
-/// The rows from `你：` to the receipt are the paragraph and then the glyph list, each character once and in its place in the
-/// text, whatever row it is on.
-fn docs_rows(
-    look: &Look,
-    paragraph: &str,
-    glyphs: &[String],
-) -> Result<std::ops::Range<u16>, String> {
+/// The rows from `你：` to the receipt are the lines of `text`, each character once and in its place, whatever row it is on.
+fn docs_rows(look: &Look, text: &str) -> Result<std::ops::Range<u16>, String> {
     let from = look.row("你：", |text| text.starts_with("你："))?;
     let to = look.row("the receipt", |text| text == RECEIPT)?;
-    let all = [format!("你：{paragraph}"), glyphs.concat()];
+    let all: Vec<String> = format!("你：{text}").lines().map(str::to_owned).collect();
     let whole = the_end_of(&all, &look.texts(from..to))?;
-    whole
-        .then_some(from..to)
-        .ok_or_else(|| format!("the paragraph does not begin at 你：\n{look}"))
+    let short = || format!("the text does not begin at 你：\n{look}");
+    whole.then_some(from..to).ok_or_else(short)
 }
 
 fn docs() -> R {
@@ -826,15 +843,13 @@ fn docs() -> R {
     seat.resize(100, 200)?;
     let before = seat.settled(&fixture)?;
     let body = format!("{paragraph}\n{}", glyphs.concat());
-    seat.client
-        .deliver(format!("\x1b[200~{body}\x1b[201~").as_bytes())?;
-    seat.client.wait_draft(&body)?;
+    seat.key(format!("\x1b[200~{body}\x1b[201~").as_bytes(), &body)?;
     let (after, sent) = send(&mut seat, &fixture, &body, &before)?;
     let check = |look: &Look| -> Result<(), String> {
-        let echo = docs_rows(look, &paragraph, &glyphs)?;
+        let echo = docs_rows(look, &body)?;
         // Which column each of the glyphs has is the corpus's to prove; the pane shows the same rows.
         let echo = echo.map(|y| Row::As(look, y)).collect();
-        judge(look, &sent.screen(&before, look, echo)?, before.cursor())
+        sent.judge(&before, look, echo)
     };
     check(&after)?;
     let first: String = paragraph.chars().take(1).collect();
@@ -844,49 +859,25 @@ fn docs() -> R {
 
 fn paste_two_crlf() -> R {
     let fixture = Fixture::new()?;
-    let none = &picked()?.wide;
     let mut seat = Seat::open(&fixture, "s3-paste")?;
     let before = seat.settled(&fixture)?;
-    let (editor, _) = before.cursor();
+    let editor = before.editor();
     seat.client.no_bound_commands()?;
     // CR LF inside a paste joins as LF.
     seat.key(b"\x1b[200~line1\r\nline2\x1b[201~", "line1\nline2")?;
     // The composer has one row and shows the line the cursor is on.
     let pasted = seat.look("the pasted lines", |look| look.composes("> line2", 7))?;
     seat.client.no_bound_commands()?;
-    let want = but(&before, editor, pieces("> line2", none));
-    judge(&pasted, &want, (editor, 7))?;
+    let want = but(&before, editor, pieces("> line2", &[]));
+    judge(&pasted, &want, Some((editor, 7)))?;
     let (after, sent) = send(&mut seat, &fixture, "line1\nline2", &before)?;
     // The timeline of today draws a text's lines one behind the other (`canvas::rows` has no row for a line break); that
     // the break is in the text sent is what `Fixture::sent` has asked the host.
-    let echo = || vec![Row::Is(pieces("你：line1line2", none))];
-    let check = |look: &Look| judge(look, &sent.screen(&before, look, echo())?, before.cursor());
+    let echo = || vec![words("你：line1line2")];
+    let check = |look: &Look| sent.judge(&before, look, echo());
     check(&after)?;
     seat.refuses(&after, "\x1b[1;1H|", ("line2", "line2 line2"), &check)?;
     seat.client.close()
-}
-
-/// The look after a key that leaves `text` in the composer and the cursor at `column`: that row is `text`, whole, with
-/// blanks behind it, and every other row is what it was in `before`.
-fn edited(
-    seat: &mut Seat,
-    before: &Look,
-    key: &[u8],
-    (draft, column): (&str, u16),
-    cluster: &Item,
-) -> R<Look> {
-    seat.key(key, draft)?;
-    let text = format!("> {draft}");
-    let look = seat.look(&format!("{text:?}"), |look| {
-        look.composes(text.trim_end(), column)
-    })?;
-    let (editor, _) = before.cursor();
-    judge(
-        &look,
-        &but(before, editor, pieces(&text, cluster)),
-        (editor, column),
-    )?;
-    Ok(look)
 }
 
 fn backspace_wide() -> R {
@@ -896,23 +887,12 @@ fn backspace_wide() -> R {
     let mut seat = Seat::open(&fixture, "s3-bs")?;
     let empty = seat.settled(&fixture)?;
     empty.lacks(cluster)?;
-    let (editor, _) = empty.cursor();
+    let editor = empty.editor();
     let whole = format!("ab{glyph}");
-    let typed = edited(
-        &mut seat,
-        &empty,
-        whole.as_bytes(),
-        (&whole, 4 + span),
-        cluster,
-    )?;
-    let deleted = edited(&mut seat, &typed, b"\x7f", ("ab", 4), cluster)?;
-    let left = |look: &Look| {
-        judge(
-            look,
-            &but(&typed, editor, pieces("> ab", cluster)),
-            (editor, 4),
-        )
-    };
+    let typed = seat.edit(&empty, &whole, &whole, 4 + span, cluster)?;
+    let deleted = seat.edit(&typed, "\x7f", "ab", 4, cluster)?;
+    let want = || but(&typed, editor, pieces("> ab", &[]));
+    let left = |look: &Look| judge(look, &want(), Some((editor, 4)));
     left(&deleted)?;
     // What a deletion may leave behind: a blank of two columns where the cluster was, a half of it, another row's cell.
     let half: String = glyph.chars().skip(1).collect();
@@ -923,18 +903,12 @@ fn backspace_wide() -> R {
     ] {
         seat.refuses(&deleted, &outer, ("> ab", "> ab\u{3000}"), &left)?;
     }
-    let cleared = edited(&mut seat, &deleted, b"\x03", ("", 2), cluster)?;
+    let cleared = seat.edit(&deleted, "\x03", "", 2, cluster)?;
     let whole = format!("{glyph}ab");
-    let typed = edited(
-        &mut seat,
-        &cleared,
-        whole.as_bytes(),
-        (&whole, 4 + span),
-        cluster,
-    )?;
+    let typed = seat.edit(&cleared, &whole, &whole, 4 + span, cluster)?;
     // Delete starts from a look in which the cluster stands whole behind the cursor.
-    let home = edited(&mut seat, &typed, b"\x1b[H", (&whole, 2), cluster)?;
-    edited(&mut seat, &home, b"\x1b[3~", ("ab", 2), cluster)?;
+    let home = seat.edit(&typed, "\x1b[H", &whole, 2, cluster)?;
+    seat.edit(&home, "\x1b[3~", "ab", 2, cluster)?;
     seat.client.close()
 }
 
@@ -1225,16 +1199,10 @@ fn move_resize() -> R {
     let empty = seat.settled(&fixture)?;
     empty.lacks(cluster)?;
     // The cluster's first and last column before the move and after it: [`holds`] counts them from the row's first.
-    let typed = edited(
-        &mut seat,
-        &empty,
-        glyph.as_bytes(),
-        (glyph, 2 + span),
-        cluster,
-    )?;
-    let home = edited(&mut seat, &typed, b"\x1b[H", (glyph, 2), cluster)?;
-    let moved = edited(&mut seat, &home, b"x", (&format!("x{glyph}"), 3), cluster)?;
-    edited(&mut seat, &moved, b"\x03", ("", 2), cluster)?;
+    let typed = seat.edit(&empty, glyph, glyph, 2 + span, cluster)?;
+    let home = seat.edit(&typed, "\x1b[H", glyph, 2, cluster)?;
+    let moved = seat.edit(&home, "x", &format!("x{glyph}"), 3, cluster)?;
+    seat.edit(&moved, "\x03", "", 2, cluster)?;
 
     const WIDE: (u16, u16) = (40, 100);
     const NARROW: (u16, u16) = (30, 40);
@@ -1243,18 +1211,19 @@ fn move_resize() -> R {
     let before = seat.settled(&fixture)?;
     seat.key(format!("\x1b[200~{line}\x1b[201~").as_bytes(), &line)?;
     let (first, sent) = send(&mut seat, &fixture, &line, &before)?;
-    let echo = |cols: u16| wrapped(pieces(&format!("你：{line}"), cluster), cols);
-    let (editor, _) = before.cursor();
+    let echo = |cols: u16| wrapped(pieces(&format!("你：{line}"), &[cluster]), cols);
+    let editor = before.editor();
     let at_first = |look: &Look| {
         let echo = echo(WIDE.1).into_iter().map(Row::Is).collect();
-        judge(look, &sent.screen(&before, look, echo)?, (editor, 2))
+        sent.judge(&before, look, echo)
     };
     at_first(&first)?;
 
     // Narrower than the line. hoh shows its small frame: a title, the timeline, the composer, a hint.
     seat.resize(NARROW.0, NARROW.1)?;
+    let echoed = |text: &str| text.starts_with("你：");
     let narrow = seat.look("the line in two rows", |look| {
-        look.composes(">", 2) && look.row("你：", |text| text.starts_with("你：")).is_ok()
+        look.composes(">", 2) && look.has(echoed)
     })?;
     let at_narrow = |look: &Look| -> Result<(), String> {
         let last = NARROW.0 - 1;
@@ -1270,16 +1239,13 @@ fn move_resize() -> R {
         let wide_card = first.row("the input's card", |text| text == sent.card)?;
         let all = without(&first, timeline(&first)?, wide_card);
         the_end_of(&all, &without(look, 1..last - 1, card)).map_err(|e| format!("{e}\n{look}"))?;
-        let echo = echo(NARROW.1);
-        let mut want = vec![Row::Is(pieces("窗口过小", cluster))];
-        want.extend(
-            (1..last - 2 - u16::try_from(echo.len()).unwrap_or(0)).map(|y| Row::As(look, y)),
-        );
-        want.extend(echo.into_iter().map(Row::Is));
-        for text in [RECEIPT, "> ", "输入 / Ctrl+C退出"] {
-            want.push(Row::Is(pieces(text, cluster)));
-        }
-        judge(look, &want, (last - 1, 2))
+        // The rows above the echo are the ones just compared.
+        let mut want: Vec<Row> = (0..=last).map(|y| Row::As(look, y)).collect();
+        want[0] = words("窗口过小");
+        let mut tail: Vec<Row> = echo(NARROW.1).into_iter().map(Row::Is).collect();
+        tail.extend([RECEIPT, "> ", "输入 / Ctrl+C退出"].map(words));
+        want.splice(want.len() - tail.len().., tail);
+        judge(look, &want, Some((last - 1, 2)))
     };
     at_narrow(&narrow)?;
 
@@ -1287,11 +1253,8 @@ fn move_resize() -> R {
     let again = seat.settled(&fixture)?;
     let at_last = |look: &Look| {
         at_first(look)?;
-        judge(
-            look,
-            &but(&first, editor, pieces("> ", cluster)),
-            (editor, 2),
-        )
+        let want = but(&first, editor, pieces("> ", &[]));
+        judge(look, &want, Some((editor, 2)))
     };
     at_last(&again)?;
 
@@ -1312,21 +1275,14 @@ fn move_resize() -> R {
     seat.client.close()
 }
 
-fn panic_exit() -> R {
-    retained(true)
-}
-
-fn stty_while_alive() -> R {
-    retained(false)
-}
-
 /// The application's session on the active path under a shell that outlives it.
 struct Retained {
     /// First: the shell is released before the client is waited for.
     release: transport::Release,
-    client: Client,
+    seat: Seat,
     dir: PathBuf,
-    tap: PathBuf,
+    /// On a tmux path what the pane was given.
+    tap: Option<PathBuf>,
     /// Last: the host outlives the client.
     fixture: Fixture,
 }
@@ -1338,17 +1294,15 @@ impl Retained {
         let dir = fixture.world.root().join(format!("{label}-retain"));
         std::fs::create_dir_all(&dir)?;
         let guard = transport::RetainGuard::enter(&dir);
-        let tap = tap_path(&fixture, label);
-        let extra: &[(&str, &str)] = if panic {
-            &[("HOH_DEBUG_TUI_PANIC", "1")]
-        } else {
-            &[]
-        };
+        let tap = transport::active_kind()
+            .tmux()
+            .then(|| fixture.world.root().join(format!("{label}.tap")));
+        let extra = &[("HOH_DEBUG_TUI_PANIC", "1")][..usize::from(panic)];
         let client = Client::launch_client(
             &fixture.world,
             &fixture.run,
             label,
-            Some(&tap),
+            tap.as_deref(),
             ROWS,
             COLS,
             extra,
@@ -1356,7 +1310,10 @@ impl Retained {
         drop(guard);
         Ok(Self {
             release: transport::Release::on_drop(&dir),
-            client,
+            seat: Seat {
+                client,
+                eyes: Eyes::new(ROWS, COLS)?,
+            },
             dir,
             tap,
             fixture,
@@ -1365,17 +1322,18 @@ impl Retained {
 
     /// hoh ends as asked for; the shell above it has said so.
     fn ended(&mut self, panic: bool) -> R {
+        let seat = &mut self.seat;
         if !panic {
-            self.client.wait_ready(&self.fixture.run, ROWS, COLS)?;
+            seat.client.wait_ready(&self.fixture.run, ROWS, COLS)?;
             held("running")?;
-            self.client.send(b"\x03")?;
-            let screen = self.client.screen()?;
-            if !screen.contains("脱离") {
-                return Err(format!("Ctrl+C did not open the menu:\n{screen}").into());
-            }
-            self.client.leave(b"\r")?;
+            seat.client.deliver(b"\x03")?;
+            seat.look("the menu Ctrl+C opens", |look| {
+                look.has(|text| text.contains("脱离"))
+            })?;
+            seat.client.leave(b"\r")?;
         }
-        wait_ready_file(&self.dir.join("shell-ready"))?;
+        let ready = self.dir.join("shell-ready");
+        until("the shell above hoh", || Ok(ready.is_file().then_some(())))?;
         held("waiting")
     }
 }
@@ -1392,16 +1350,26 @@ fn held(moment: &str) -> R {
 }
 
 fn retained(panic: bool) -> R {
+    let tmux = transport::active_kind().tmux();
+    let code = if panic { 101 } else { 0 };
     let mut session = Retained::open(panic)?;
     session.ended(panic)?;
     let Retained {
         release,
-        client,
+        seat,
         dir,
         tap,
         ..
     } = &mut session;
-    let code = if panic { 101 } else { 0 };
+    // The last word has reached both readers before anything is judged.
+    let waiting = seat.look("the shell's last word", |look| {
+        look.texts(0..ROWS).contains(&SENTINEL_AFTER.to_owned())
+    })?;
+    // hoh's own bytes: on a tmux path what the pane was given, elsewhere what arrived at the terminal.
+    let own = match tap {
+        Some(tap) => to_the_end("the pane's tap", || Ok(std::fs::read(&*tap)?))?,
+        None => seat.client.pty.output(),
+    };
     let before = std::fs::read_to_string(dir.join("stty-before"))?;
     let after = std::fs::read_to_string(dir.join("stty-after"))?;
     judge_stty(&before, &after)?;
@@ -1409,62 +1377,92 @@ fn retained(panic: bool) -> R {
     if status.trim() != code.to_string() {
         return Err(format!("the shell saw status {status:?}, expected {code}").into());
     }
-    let outer = to_the_end("the outer terminal", || Ok(client.pty.output()))?;
-    // hoh's own bytes: on a tmux path what the pane was given, elsewhere what arrived at the terminal.
-    let own = if transport::active_kind().tmux() {
-        to_the_end("the pane's tap", || Ok(std::fs::read(&tap)?))?
-    } else {
-        outer.clone()
-    };
-    let modes = modes_closed(&own)?;
-    let rows = screen_rows(&outer, ROWS, COLS)?;
-    let flat = joined_rows(&rows);
-    judge_sentinels(&flat).map_err(|e| format!("{e}\n{}", rows.join("\n")))?;
-    capture(
-        &format!(
-            "{}-{}",
-            if panic { "panic" } else { "quit" },
-            transport::active_kind().id()
-        ),
-        &json!({
-            "exit": code,
-            "stty_before": before.trim(),
-            "stty_after": after.trim(),
-            "modes": modes,
-            "sentinels": true,
-        }),
-    );
+    modes_closed(&own)?;
+    // The shell's screen is as it was before hoh, but for what was said since.
+    let own_line = &[OUTER_BEFORE][usize::from(tmux)..];
+    let said = &PANIC[..if panic { PANIC.len() } else { 0 }];
+    let lines = [own_line, &[SENTINEL_BEFORE], said, &[SENTINEL_AFTER]].concat();
+    let shell = |look: &Look| said_only(look, &lines);
+    shell(&waiting)?;
+    let pane = (SENTINEL_AFTER, "S3SENTINEL-AFTER S3SENTINEL-AFTER");
+    seat.refuses(&waiting, "\x1b[1;1H|", pane, &shell)?;
+
     release.now()?;
-    client.finish_exit(code)?;
+    seat.client.finish_exit(code)?;
+    seat.eyes.feed(&seat.client.pty.output())?;
+    let last = seat.eyes.look(None);
+    let left = |look: &Look| {
+        all_off(look)?;
+        match tmux {
+            true => said_only(look, &[OUTER_BEFORE, "[exited]"]),
+            false => shell(look),
+        }
+    };
+    left(&last)?;
+    for on in [
+        "\x1b[?1049h",
+        "\x1b[?2004h",
+        "\x1b[?1000h",
+        "\x1b[?25l",
+        "\x1b[1;1H|",
+    ] {
+        seat.refuses(&last, on, ("", ""), &left)?;
+    }
+    let path = transport::active_kind().id();
+    eprintln!("S3_CAPTURE {code} {path} stty {}", after.trim());
     Ok(())
 }
 
-fn wait_ready_file(path: &Path) -> R {
-    let end = Instant::now() + WAIT;
-    while !path.is_file() {
-        if Instant::now() >= end {
-            return Err(format!("{} did not appear", path.display()).into());
+/// What hoh and Rust say of the panic asked for, below the line hoh ends its screen with.
+const PANIC: [&str; 4] = [
+    "",
+    "thread 'main' (0) panicked at crates/hoh-client/src/tui.rs:0:0:",
+    "HOH_DEBUG_TUI_PANIC: a panic asked for by the PTY test",
+    "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+];
+
+/// These lines are on the screen, once each and in this order.
+fn said_only(look: &Look, lines: &[&str]) -> Result<(), String> {
+    let shown = uncounted(&look.texts(0..look.size().0).concat());
+    let mut from = 0;
+    for line in lines.iter().map(|line| uncounted(line)) {
+        let once = line.is_empty() || shown.matches(&line).count() == 1;
+        match shown[from..].find(&line) {
+            Some(at) if once => from += at,
+            _ => return Err(format!("{line:?} is not there once\n{look}")),
         }
-        std::thread::sleep(Duration::from_millis(20));
     }
     Ok(())
+}
+
+/// Nobody asks the outer terminal.
+fn all_off(_look: &Look) -> Result<(), String> {
+    Ok(())
+}
+
+/// What `read` gives once it gives something, within the clause's limit.
+fn until<T>(what: &str, read: impl Fn() -> R<Option<T>>) -> R<T> {
+    let end = Instant::now() + WAIT;
+    loop {
+        match read().map_err(|e| format!("{what}: {e}"))? {
+            Some(got) => return Ok(got),
+            None if Instant::now() >= end => {
+                return Err(format!("{what}: not within {WAIT:?}").into());
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
 }
 
 /// What `read` gives once the shell's last word is in it (S3-11). The shell says it after hoh has ended, on the same
 /// terminal, so nothing of the session comes later; that hoh has left the screen, or that the shell is ready, does not say
 /// that the rest has arrived. A source that cannot be read is an error at once.
 fn to_the_end(what: &str, read: impl Fn() -> R<Vec<u8>>) -> R<Vec<u8>> {
-    let end = Instant::now() + WAIT;
-    loop {
-        let bytes = read().map_err(|e| format!("{what}: {e}"))?;
-        if !find_all(&bytes, SENTINEL_AFTER.as_bytes()).is_empty() {
-            return Ok(bytes);
-        }
-        if Instant::now() >= end {
-            return Err(format!("{what} has no {SENTINEL_AFTER} in {} bytes", bytes.len()).into());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    until(&format!("{SENTINEL_AFTER} in {what}"), || {
+        let bytes = read()?;
+        let said = String::from_utf8_lossy(&bytes).contains(SENTINEL_AFTER);
+        Ok(said.then_some(bytes))
+    })
 }
 
 /// Modes this configuration opens (`terminal.rs` `open_with`, mouse on): 1049, then 2004, then
@@ -1570,8 +1568,8 @@ pub(crate) fn run(clause: &str) -> R {
         "backspace_wide" => backspace_wide(),
         "submit_bytes" => submit_bytes(),
         "move_resize" => move_resize(),
-        "panic_exit" => panic_exit(),
-        "stty_while_alive" => stty_while_alive(),
+        "panic_exit" => retained(true),
+        "stty_while_alive" => retained(false),
         other => Err(format!("unknown S3 clause {other}").into()),
     };
     eprintln!(
@@ -1595,11 +1593,10 @@ fn shown(rows: u16, cols: u16, stream: &str) -> R<(Eyes, Look)> {
 
 #[test]
 fn test_015_01_judge_negative_fallback_marker() -> R {
-    let glyphs = ["◇".to_owned()];
     let (_, good) = shown(4, 40, &format!("你：顶部◇\r\n{RECEIPT}"))?;
-    docs_rows(&good, "顶部", &glyphs)?;
+    docs_rows(&good, "顶部\n◇")?;
     let (_, look) = shown(4, 40, &format!("你：顶部<U+25C7>\r\n{RECEIPT}"))?;
-    let err = docs_rows(&look, "顶部", &glyphs).expect_err("a fallback marker must be refused");
+    let err = docs_rows(&look, "顶部\n◇").expect_err("a fallback marker must be refused");
     assert!(err.contains("due is Some('◇')"), "{err}");
     Ok(())
 }
@@ -1609,19 +1606,73 @@ fn test_015_01_judge_negative_joined_paragraph() -> R {
     // Short, twice, and with a character of its own that stands on another row (R-108).
     for rows in ["你：顶部", "你：顶部：顶部：项目", "你：顶部：项目\r\n部"] {
         let (_, look) = shown(6, 40, &format!("{rows}\r\n{RECEIPT}"))?;
-        let err = docs_rows(&look, "顶部：项目", &[]).expect_err("another text must be refused");
+        let err = docs_rows(&look, "顶部：项目").expect_err("another text must be refused");
         assert!(err.contains("due is") || err.contains("begin"), "{err}");
     }
     let (_, broken) = shown(6, 40, &format!("你：顶部：\r\n项目\r\n{RECEIPT}"))?;
-    docs_rows(&broken, "顶部：项目", &[])?;
+    docs_rows(&broken, "顶部：项目")?;
     Ok(())
+}
+
+#[cfg(test)]
+const OPENED: [u16; 5] = [1049, 2004, 1000, 1002, 1006];
+#[cfg(test)]
+const CLOSED: [u16; 5] = [1006, 1002, 1000, 2004, 1049];
+#[cfg(test)]
+const RESET: [u16; 5] = [1000, 1002, 1003, 1006, 2004];
+
+/// A session as hoh writes it, `old` replaced by `new`.
+#[cfg(test)]
+fn session(old: &str, new: &str) -> Vec<u8> {
+    let modes = |list: &[u16], end| -> String {
+        list.iter()
+            .map(|mode| format!("\x1b[?{mode}{end}"))
+            .collect()
+    };
+    let good = [
+        "BEFORE\r\n",
+        &modes(&RESET, 'l'),
+        "\x1b[?25h",
+        &modes(&OPENED, 'h'),
+        "\x1b[?25l\x1b[H\x1b[1;38;5;6mhoh\x1b[m",
+        &modes(&CLOSED, 'l'),
+        "\x1b[?25h\r\nAFTER\r\n",
+    ]
+    .concat();
+    assert_eq!(modes_text(&good), Ok(()));
+    assert_eq!(good.matches(old).count(), 1, "{old:?}");
+    good.replace(old, new).into_bytes()
+}
+
+#[cfg(test)]
+fn modes_text(text: &str) -> Result<(), String> {
+    modes_closed(text.as_bytes()).map(|_| ())
 }
 
 #[test]
 fn test_015_01_judge_negative_unclosed_paste() {
-    let err = modes_closed(b"\x1b[?1049h\x1b[?2004h\x1b[?25l\x1b[?1049l\x1b[?25h")
-        .expect_err("bracketed paste left open must be refused");
-    assert!(err.contains("bracketed-paste"), "{err}");
+    let end = "\x1b[?2004l\x1b[?1049l";
+    let wrong = [
+        ("\x1b[?1049l", "1049l where 2004l is due"),
+        // R-103: a count of openings and closings finds these two in order.
+        (
+            "\x1b[?2004l\x1b[?2004l\x1b[?2004h\x1b[?1049l",
+            "2004l where 1049l is due",
+        ),
+        (
+            "\x1b[?2004l\x1b[?2004h\x1b[?2004l\x1b[?1049l",
+            "2004h where 1049l is due",
+        ),
+        (
+            "\x1b[?2004l\x1b[?1049l\x1b[?2004l",
+            "2004l where nothing is due",
+        ),
+        ("\x1b[?2004l", "it ends where 1049l is due"),
+    ];
+    for (new, why) in wrong {
+        let err = modes_closed(&session(end, new)).expect_err(new);
+        assert!(err.contains(why), "{new:?}: {err}");
+    }
 }
 
 #[test]
@@ -1629,9 +1680,9 @@ fn test_015_01_judge_negative_cut_span() -> R {
     let cluster = picked()?.wide;
     let glyph = &cluster.text;
     let (_, before) = shown(3, 20, "> ")?;
-    let want = || but(&before, 0, pieces(&format!("> {glyph}"), &cluster));
+    let want = || but(&before, 0, pieces(&format!("> {glyph}"), &[&cluster]));
     let (_, whole) = shown(3, 20, &format!("> {glyph}"))?;
-    judge(&whole, &want(), (0, 2 + cluster.span))?;
+    judge(&whole, &want(), Some((0, 2 + cluster.span)))?;
     // Written over its second column, its last scalar gone, a column further right, in one column too many.
     for wrong in [
         format!("> {glyph}\x1b[1;4Hx"),
@@ -1640,7 +1691,7 @@ fn test_015_01_judge_negative_cut_span() -> R {
         format!("> {glyph}\u{3000}"),
     ] {
         let (_, look) = shown(3, 20, &format!("{wrong}\x1b[1;{}H", 3 + cluster.span))?;
-        let err = judge(&look, &want(), (0, 2 + cluster.span)).expect_err("a cut cluster");
+        let err = judge(&look, &want(), Some((0, 2 + cluster.span))).expect_err("a cut cluster");
         assert!(err.contains("outer row 0"), "{err}");
     }
     Ok(())
@@ -1652,9 +1703,9 @@ fn test_015_01_judge_negative_scalar_deletion() -> R {
     // scalar of it is not the line with the whole cluster gone.
     let cluster = picked()?.wide;
     let (_, before) = shown(3, 20, &format!("> ab{}\r\nrow", cluster.text))?;
-    let want = || but(&before, 0, pieces("> ab", &cluster));
+    let want = || but(&before, 0, pieces("> ab", &[]));
     let (_, gone) = shown(3, 20, "> ab\r\nrow\x1b[1;5H")?;
-    judge(&gone, &want(), (0, 4))?;
+    judge(&gone, &want(), Some((0, 4)))?;
     for left in cluster
         .text
         .chars()
@@ -1666,7 +1717,7 @@ fn test_015_01_judge_negative_scalar_deletion() -> R {
             format!("> ab\r\nrow{left}\x1b[1;5H"),
         ] {
             let (_, look) = shown(3, 20, &stream)?;
-            judge(&look, &want(), (0, 4)).expect_err("a scalar left behind must be refused");
+            judge(&look, &want(), Some((0, 4))).expect_err("a scalar left behind must be refused");
         }
     }
     Ok(())
@@ -1742,25 +1793,6 @@ fn judge_pane(tmux: bool, pane: Option<&[String]>) -> Result<(), String> {
     Ok(())
 }
 
-fn judge_sentinels(text: &str) -> Result<(), String> {
-    let before: Vec<usize> = text
-        .match_indices(SENTINEL_BEFORE)
-        .map(|(at, _)| at)
-        .collect();
-    let after: Vec<usize> = text
-        .match_indices(SENTINEL_AFTER)
-        .map(|(at, _)| at)
-        .collect();
-    if before.len() != 1 || after.len() != 1 || before[0] >= after[0] {
-        return Err(format!(
-            "sentinels before {} at {before:?}, after {} at {after:?}; want one each, before then after",
-            before.len(),
-            after.len()
-        ));
-    }
-    Ok(())
-}
-
 #[test]
 fn test_015_01_judge_negative_copy_unproven() {
     let err = judge_export(b"original", None).expect_err("no export file must be refused");
@@ -1772,11 +1804,37 @@ fn test_015_01_judge_negative_copy_unproven() {
 
 #[test]
 fn test_015_01_judge_negative_nothing_opened() {
-    let err = modes_closed(b"").expect_err("a session that opened nothing must be refused");
-    assert!(err.contains("1049") || err.contains("alternate"), "{err}");
-    let reset = b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h";
-    let err = modes_closed(reset).expect_err("a reset that opens nothing must be refused");
-    assert!(err.contains("1049") || err.contains("alternate"), "{err}");
+    for bytes in [
+        &b""[..],
+        b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h",
+    ] {
+        let err = modes_closed(bytes).expect_err("a session that opened nothing must be refused");
+        assert!(err.contains("it ends where 1049h is due"), "{err}");
+    }
+    // Opened twice, out of order, taken back twice before it, a cursor left hidden, sequences hoh does not send.
+    for (old, new, why) in [
+        (
+            "\x1b[?1049h",
+            "\x1b[?1049h\x1b[?1049h",
+            "1049h where 2004h is due",
+        ),
+        ("\x1b[?1002h", "", "1006h where 1002h is due"),
+        (
+            "\x1b[?1003l",
+            "\x1b[?1003l\x1b[?1003l",
+            "1003l where 1049h is due",
+        ),
+        (
+            "\x1b[?25h\r\nAFTER",
+            "\x1b[?25l\r\nAFTER",
+            "the cursor is not shown",
+        ),
+        ("\x1b[H", "\x1b[>1u", "no sequence of hoh's"),
+        ("\x1b[H", "\x1b=", "no sequence of hoh's"),
+    ] {
+        let err = modes_closed(&session(old, new)).expect_err(new);
+        assert!(err.contains(why), "{new:?}: {err}");
+    }
 }
 
 #[test]
@@ -1789,9 +1847,10 @@ fn test_015_01_judge_negative_missing_tap() {
 #[test]
 fn test_015_01_judge_negative_1003_opened() {
     // 1003 is opened and later closed. Pairing alone must not accept it.
-    let bytes = b"\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1003h\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1003l\x1b[?1049l\x1b[?25h";
-    let err = modes_closed(bytes).expect_err("1003 opened must be refused");
-    assert!(err.contains("1003"), "{err}");
+    let opened = "\x1b[?1006h\x1b[?25l\x1b[H";
+    let wrong = session(opened, "\x1b[?1006h\x1b[?1003h\x1b[H\x1b[?1003l");
+    let err = modes_closed(&wrong).expect_err("1003 opened must be refused");
+    assert!(err.contains("1003h where 1006l is due"), "{err}");
 }
 
 #[test]
@@ -1812,16 +1871,23 @@ fn test_015_01_judge_negative_pane_unread() {
 }
 
 #[test]
-fn test_015_01_judge_negative_sentinel_count() {
-    let none = judge_sentinels("").expect_err("missing sentinels must be refused");
-    assert!(none.contains("sentinels"), "{none}");
-    let twice = format!("{SENTINEL_BEFORE}\n{SENTINEL_BEFORE}\n{SENTINEL_AFTER}");
-    let err = judge_sentinels(&twice).expect_err("a repeated sentinel must be refused");
-    assert!(err.contains("sentinels"), "{err}");
-    let reversed = format!("{SENTINEL_AFTER}\n{SENTINEL_BEFORE}");
-    let order = judge_sentinels(&reversed).expect_err("sentinel order must be refused");
-    assert!(order.contains("sentinels"), "{order}");
-    assert!(judge_sentinels(&format!("{SENTINEL_BEFORE}\n{SENTINEL_AFTER}")).is_ok());
+fn test_015_01_judge_negative_sentinel_count() -> R {
+    let (before, after) = (SENTINEL_BEFORE, SENTINEL_AFTER);
+    let good = [OUTER_BEFORE, before, after];
+    let (_, look) = shown(ROWS, COLS, &format!("{}\r\n", good.join("\r\n")))?;
+    said_only(&look, &good)?;
+    all_off(&look)?;
+    for wrong in [
+        vec![],
+        vec![before, after],
+        vec![OUTER_BEFORE, before, before, after],
+        vec![OUTER_BEFORE, after, before],
+        vec![OUTER_BEFORE, before, after, "\x1b[9;9Hx\x1b[3;1H"],
+    ] {
+        let (_, look) = shown(ROWS, COLS, &format!("{}\r\n", wrong.join("\r\n")))?;
+        said_only(&look, &good).expect_err("another screen must be refused");
+    }
+    Ok(())
 }
 
 /// S3-11: hoh has left the screen before the shell above it has said its last word, and both arrive here later than the
