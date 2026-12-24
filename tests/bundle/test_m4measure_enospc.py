@@ -1377,14 +1377,14 @@ class Round(unittest.TestCase):
                     self.assertFalse(world.alive)
 
     def test_s2d_recovery_needs_both_commands_and_a_non_rejected_input(self):
-        for loss in ('SendInput', 'CancelRun', 'input', 'empty_answer', 'STALE_ROLE_EPOCH', None):
+        for loss in ('SendInput', 'CancelRun', 'input', 'empty_answer', 'STALE_ROLE_EPOCH', 'commander_unavailable', None):
             with self.subTest(loss=loss):
                 world = World(self)
 
                 def harm():
                     send, cancel = world.posts[-2:]
                     key = send['command_id'] + '/input'
-                    if loss in ('empty_answer', 'STALE_ROLE_EPOCH', None):
+                    if loss in ('empty_answer', 'STALE_ROLE_EPOCH', 'commander_unavailable', None):
                         world.inputs[key], world.reasons[key] = 'REJECTED', loss
                     elif loss == 'input':
                         del world.inputs[key]
@@ -1397,9 +1397,10 @@ class Round(unittest.TestCase):
                 self.assertIn(('input_queue', False), world.reads)
 
     def test_s2d_the_recovery_s_own_cancel_may_reject_its_waiting_input(self):
-        # The product (hoh-core inputs.rs, `sweep`): an input still waiting when its Run has ended is REJECTED, `run_ended`,
-        # or UNKNOWN_DELIVERY when a delivery had begun. The row is there: the accepted command was kept.
-        for reason in ('run_ended', 'UNKNOWN_DELIVERY'):
+        # The product (hoh-core): an input still waiting when its Run has ended is REJECTED, `run_ended` (inputs.rs, `sweep`) or
+        # `commander_wake_closed` (supervise.rs, `supersede_in`: seen on the million events, 2026-12-24), or UNKNOWN_DELIVERY
+        # when a delivery had begun. The row is there: the accepted command was kept.
+        for reason in ('run_ended', 'commander_wake_closed', 'UNKNOWN_DELIVERY'):
             with self.subTest(reason=reason):
                 world = World(self)
 
