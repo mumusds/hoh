@@ -1793,6 +1793,14 @@ impl Program {
     }
 }
 
+/// Whether the first row names the Run `run`, whole: a blank after the id, or the end of the row (at 80 columns an id can
+/// end in the last one).
+fn names_run(frame: &Frame, run: &str) -> bool {
+    let label = format!("run {run}");
+    let mut after = frame.rows[0].split(label.as_str()).skip(1);
+    after.any(|rest| rest.starts_with(' '))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2006,6 +2014,35 @@ mod tests {
     /// The end of a size: a quiet screen, then the chain's final check (it confirms the pending samples).
     fn end_size(d: &mut Section<'static, Live>) -> R {
         d.end_phase("end")
+    }
+
+    /// The first row of the million-event round (2026-12-24, project `project`, mode AUTO): 80 columns end with the Run's id.
+    #[test]
+    fn t10s2c_the_attach_row_may_end_with_the_run_id() {
+        let run = "2d83cf82-73e1-487d-87b6-4cc54da938d5";
+        let named = |row: String| {
+            let mut rows = vec![String::new(); 24];
+            rows[0] = row;
+            let frame = Frame {
+                index: 1,
+                size: size("80x24"),
+                rows,
+                cursor: (22, 2),
+                clears: 0,
+                end: crate::screen::End::ShowCup,
+            };
+            names_run(&frame, run)
+        };
+        let row = format!("布局 单区 │ HoH │ project │ 模式 AUTO │ run {run}");
+        assert_eq!(unicode_width::UnicodeWidthStr::width(row.as_str()), 80);
+        assert!(named(row.clone()));
+        assert!(named(format!(
+            "布局 单区 │ HoH │ p │ 模式 BUILD │ run {run} RUNN"
+        )));
+        assert!(!named(row[..row.len() - 1].to_owned()), "an id cut short");
+        assert!(!named(format!("{row}0")), "a longer id");
+        assert!(!named(row.replace("run ", "Run ")), "no label");
+        assert!(!named(String::new()));
     }
 
     /// The driver's log as the tests read it (DC-T10S2B-OBS r4: the log holds observations only; these views are the
