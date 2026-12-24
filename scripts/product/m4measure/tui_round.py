@@ -172,7 +172,7 @@ class Round:
         struck = self.signals.struck or not (ended is None or isinstance(ended, Exception))
         chain.end = bound = self.over.earliest(Deadline.after(INTERRUPTED_S)) if struck else self.over
         self.mark('other')          # of a step that did not end; next to nothing after the last one
-        ran, slices = [], self.seen['slice']
+        ran, slices = self.seen.setdefault('end_steps', []), self.seen['slice']
         steps = dict(children=lambda: self.children(ledger, bound), ledger=ledger.close,
                      session=lambda: self.ended_by(ended, struck), files=lambda: _take(self.files),
                      slice=lambda: Deadline(bound.end).wait(lambda: slices.update(
@@ -256,11 +256,11 @@ class Round:
             if problems:
                 self.blocked, none = True, Round(self.evidence, None)
                 record.update(clauses={c: result('NOT_RUN', 'RECORD_INVALID') for c in tui_judge.TUI_CLAUSES},
-                              identities=none.identities, clocks=none.clocks, seconds={}, failures=problems)
+                              identities=none.identities, clocks=none.clocks, seconds={}, failures=failures + problems)
             for failure in record['failures']:
                 self.say(f'{ROUND}: {failure}')
             out = self.evidence / 'm4' / ROUND
-            files = {name: held for name, held in self.files.items() if held is not None}
+            files = {name: held for name, held in self.files.items() if isinstance(held, bytes)}
             session = ['session.json'] * (self.started or 'log' in self.seen)
             if session:
                 self.seen['rss_files'] = {name: hashlib.sha256(held).hexdigest() for name, held in files.items()}
