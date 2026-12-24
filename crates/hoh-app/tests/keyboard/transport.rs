@@ -1250,6 +1250,30 @@ exit "$status"
 /// (T07S3B-R-202), so the table records what hoh receives.
 const REC_PY: &str = "import os,pathlib,select,tty\ntty.setraw(0)\nos.write(1,b'\\x1b[?1000l\\x1b[?1002l\\x1b[?1003l\\x1b[?1006l\\x1b[?2004l\\x1b[?25h\\x1b[?1049h\\x1b[?2004h')\npid=os.getpid()\nstat=pathlib.Path(f'/proc/{pid}/stat').read_bytes()\ni=stat.rfind(b')')\nfields=stat[i+1:].split()\npathlib.Path(os.environ['HOH_PIDFILE']).write_text(f'{pid}\\n{fields[19].decode()}\\n')\nlog=open(os.environ['HOH_LOG'],'ab',buffering=0)\npoll=select.poll()\npoll.register(0, select.POLLIN)\nwhile True:\n    poll.poll()\n    data=os.read(0,65536)\n    if not data:\n        break\n    log.write(data)\n";
 
+/// The pane's script for a shell that outlives the application `app`: its environment, then [`RETAIN_BODY`].
+fn retained_script(
+    sup: &Supervision,
+    _world: &Path,
+    retain: &Path,
+    app: &[&str],
+    go: Option<&Path>,
+    env: &[(String, String)],
+) -> R<String> {
+    let dir = &sup.temp.path;
+    let mut out = foreman_exports(sup, app, &dir.join("app.pid"), &dir.join("app.status"))?;
+    let mut export = |k: &str, v: &str| out.push_str(&format!("export {k}={}\n", sh_quote(v)));
+    for (k, v) in env {
+        export(k, v);
+    }
+    export("HOH_DIRECT_PY", DIRECT_PY);
+    export("HOH_RETAIN", &retain.display().to_string());
+    if let Some(go) = go {
+        export("HOH_GO", &go.display().to_string());
+    }
+    out.push_str(RETAIN_BODY);
+    Ok(out)
+}
+
 fn world_env_pairs(world: &World) -> Vec<(String, String)> {
     world
         .env()
@@ -1422,25 +1446,13 @@ fn launch_wrapped(
         ));
     }
     let body = if let Some(retain_at) = &retain {
-        let mut retained = env.clone();
-        retained.push(("HOH_DIRECT_PY".into(), DIRECT_PY.to_owned()));
-        retained.push(("HOH_RETAIN".into(), retain_at.display().to_string()));
-        retained.push(("HOH_BIN".into(), world::HOH.to_owned()));
-        retained.push(("HOH_RUN".into(), run.to_owned()));
-        retained.push(("HOH_PIDFILE".into(), pidfile.display().to_string()));
-        retained.push(("HOH_STATUS".into(), status.display().to_string()));
-        if pane_tap.is_some() {
-            retained.push(("HOH_GO".into(), go.display().to_string()));
-        }
-        let exports = retained
-            .iter()
-            .map(|(k, v)| format!("export {k}={}", sh_quote(v)))
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "{exports}\ncd {}\n{RETAIN_BODY}\n",
-            sh_quote(&world.project().display().to_string())
-        )
+        let go = pane_tap.is_some().then_some(go.as_path());
+        let app = [world::HOH, "attach", run];
+        env.push(("HOH_BIN".into(), world::HOH.to_owned()));
+        env.push(("HOH_RUN".into(), run.to_owned()));
+        let at = sh_quote(&world.project().display().to_string());
+        let script = retained_script(&sup, world.root(), retain_at, &app, go, &env)?;
+        format!("cd {at}\n{script}")
     } else {
         hoh_body(&world.project(), &foreman, &foreman_env, &env)
     };
@@ -2026,6 +2038,83 @@ pub(super) fn wait_app_queue_empty(pid: u32, timeout: Duration) -> R {
         std::thread::sleep(Duration::from_millis(2));
     }
     Err(format!("application PTY still holds input ({last})").into())
+}
+
+/// A process, noted by what names it: its pid and start time. Of its command line the first words only.
+#[derive(Clone, Debug)]
+pub(crate) struct Noted {
+    pub(crate) pid: u32,
+    pub(crate) start: String,
+    pub(crate) command: String,
+}
+
+/// State, parent and start time of `pid`, if it is there and has not ended (a zombie has).
+fn running(pid: u32) -> Option<(u32, String)> {
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let fields: Vec<&str> = hoh_agents::identity::after_command_name(&stat)?
+        .split_whitespace()
+        .collect();
+    if matches!(fields[0], "Z" | "X") {
+        return None;
+    }
+    Some((fields[1].parse().ok()?, (*fields.get(19)?).to_owned()))
+}
+
+impl Noted {
+    pub(crate) fn lives(&self) -> bool {
+        running(self.pid).is_some_and(|(_, start)| start == self.start)
+    }
+}
+
+/// What belongs to the test process `of` whose every temporary file is under `dir`: its descendants, and every process
+/// that names `dir` on its command line or works below it (a tmux server and a host leave their parent). Not `of`.
+pub(crate) fn belonging(of: u32, dir: &Path) -> R<Vec<Noted>> {
+    let mut all = Vec::new();
+    for entry in fs::read_dir("/proc")? {
+        let name = entry?.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some((parent, start)) = running(pid) else {
+            continue;
+        };
+        let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let line = String::from_utf8_lossy(&line).replace('\0', " ");
+        let here = fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|at| at.starts_with(dir));
+        let named = here || line.contains(&*dir.to_string_lossy());
+        all.push((pid, parent, start, line, named));
+    }
+    let mut own = std::collections::BTreeSet::from([of]);
+    loop {
+        let before = own.len();
+        for (pid, parent, _, _, named) in &all {
+            if *pid != std::process::id() && (*named || own.contains(parent)) {
+                own.insert(*pid);
+            }
+        }
+        if own.len() == before {
+            break;
+        }
+    }
+    Ok(all
+        .into_iter()
+        .filter(|(pid, ..)| *pid != of && own.contains(pid))
+        .map(|(pid, _, start, line, _)| Noted {
+            pid,
+            start,
+            command: line.chars().take(200).collect(),
+        })
+        .collect())
+}
+
+/// Whether the clause test `name` is the direct path's.
+pub(crate) fn is_direct(name: &str) -> bool {
+    name.ends_with("_direct")
+}
+
+/// The end of a key that ends the application: its queue is empty, or it is gone.
+pub(super) fn wait_app_left(pid: u32, _start: &str, timeout: Duration) -> R {
+    wait_app_queue_empty(pid, timeout)
 }
 
 fn wait_log(path: &Path, before: usize, extra: usize, timeout: Duration) -> R<Vec<u8>> {
@@ -2658,6 +2747,102 @@ try:\n    (d / 'rec.status').write_text('143')\nexcept OSError:\n    sys.exit(3)
             "the owned dir was removed before the foreman's last write"
         );
         assert!(!dir.exists(), "{} is left", dir.display());
+        Ok(())
+    }
+}
+
+/// S3-1 and S3-10 (T07S3-R-150, R-106): who ends whom around the shell that outlives hoh.
+#[cfg(feature = "tui-acceptance")]
+mod retain_tests {
+    use super::*;
+
+    fn wait(what: &str, bound: Duration, mut there: impl FnMut() -> R<bool>) -> R {
+        let end = Instant::now() + bound;
+        while !there()? {
+            if Instant::now() >= end {
+                return Err(format!("{what}: not within {bound:?}").into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    /// S3-10 (T07S3-R-106). hoh reads the Enter that ends it and is reaped before its queue is looked at: the key
+    /// arrived, and there is no queue left. Any other key's wait still fails on a process that is not there.
+    #[test]
+    fn t07s4b2c_a_key_that_ends_the_application_is_delivered_when_it_is_gone() -> R {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .spawn()?;
+        let pid = child.id();
+        let start = hoh_agents::identity::start_id(pid)?.ok_or("start time")?;
+        child.kill()?;
+        child.wait()?;
+        let short = Duration::from_millis(200);
+        let other = wait_app_queue_empty(pid, short).err().ok_or("no process")?;
+        assert!(other.to_string().contains("fd/0"), "{other}");
+        wait_app_left(pid, &start, short)
+    }
+
+    /// S3-1 (T07S3-R-150). The shell above hoh waits twice, for the tap (`HOH_GO`) and for `release`. In each wait it ends
+    /// with the test it belongs to, and both directories of that test go. The test here is a `sleep` of this one's.
+    #[test]
+    fn t07s4b2c_the_shell_ends_with_its_test_in_each_wait() -> R {
+        for waiting in ["go", "release"] {
+            let mut owner = Hoh(Command::new("/bin/sleep").arg("60").spawn()?);
+            let pid = owner.0.id();
+            let start = hoh_agents::identity::start_id(pid)?.ok_or("start time")?;
+            let world = tempfile::Builder::new().prefix("t07s3-world-").tempdir()?;
+            let retain = world.path().join("retain");
+            fs::create_dir(&retain)?;
+            let sup = Supervision {
+                temp: OwnedTemp::new()?,
+                sshd: None,
+                sshd_start: None,
+                tmux_socket: None,
+                tmux_server: None,
+            };
+            let dir = sup.temp.path.clone();
+            let go = dir.join("go");
+            if waiting == "release" {
+                fs::write(&go, b"")?;
+            }
+            let app = ["/bin/sh", "-c", "exit 7"];
+            // The exports of `env` come last: this shell belongs to `owner`.
+            let env = [
+                ("HOH_OWNER_PID".to_owned(), pid.to_string()),
+                ("HOH_OWNER_START".to_owned(), start),
+            ];
+            let script = retained_script(&sup, world.path(), &retain, &app, Some(&go), &env)?;
+            fs::write(dir.join("pane.sh"), script)?;
+            let mut shell = Hoh(Command::new("/bin/sh")
+                .arg(dir.join("pane.sh"))
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?);
+            if waiting == "release" {
+                wait("shell-ready", WAIT, || {
+                    Ok(retain.join("shell-ready").exists())
+                })?;
+                assert_eq!(fs::read_to_string(retain.join("shell-status"))?, "7\n");
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(shell.0.try_wait()?.is_none(), "{waiting}: the shell waits");
+            owner.0.kill()?;
+            owner.0.wait()?;
+            wait(waiting, Duration::from_secs(5), || {
+                Ok(shell.0.try_wait()?.is_some())
+            })?;
+            assert!(!dir.exists(), "{waiting}: {} is left", dir.display());
+            assert!(
+                !world.path().exists(),
+                "{waiting}: the test's world is left"
+            );
+        }
         Ok(())
     }
 }

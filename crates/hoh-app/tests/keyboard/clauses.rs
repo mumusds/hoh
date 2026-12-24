@@ -1180,40 +1180,82 @@ fn stty_while_alive() -> R {
     retained(false)
 }
 
-fn retained(panic: bool) -> R {
-    let fixture = Fixture::start("[ui]\nmouse = true\n", false)?;
-    let label = if panic { "s3-panic" } else { "s3-quit" };
-    let dir = fixture.world.root().join(format!("{label}-retain"));
-    std::fs::create_dir_all(&dir)?;
-    let _guard = transport::RetainGuard::enter(&dir);
-    let tap = tap_path(&fixture, label);
-    let extra: &[(&str, &str)] = if panic {
-        &[("HOH_DEBUG_TUI_PANIC", "1")]
-    } else {
-        &[]
-    };
-    let mut client = Client::launch_client(
-        &fixture.world,
-        &fixture.run,
-        label,
-        Some(&tap),
-        ROWS,
-        COLS,
-        extra,
-    )?;
-    let code = if panic {
-        101
-    } else {
-        client.wait_ready(&fixture.run, ROWS, COLS)?;
-        client.send(b"\x03")?;
-        let screen = client.screen()?;
-        if !screen.contains("脱离") {
-            return Err(format!("Ctrl+C did not open the menu:\n{screen}").into());
+/// The application's session on the active path under a shell that outlives it.
+struct Retained {
+    client: Client,
+    _guard: transport::RetainGuard,
+    dir: PathBuf,
+    tap: PathBuf,
+    /// Last: the host outlives the client.
+    fixture: Fixture,
+}
+
+impl Retained {
+    fn open(panic: bool) -> R<Self> {
+        let fixture = Fixture::start("[ui]\nmouse = true\n", false)?;
+        let label = if panic { "s3-panic" } else { "s3-quit" };
+        let dir = fixture.world.root().join(format!("{label}-retain"));
+        std::fs::create_dir_all(&dir)?;
+        let guard = transport::RetainGuard::enter(&dir);
+        let tap = tap_path(&fixture, label);
+        let extra: &[(&str, &str)] = if panic {
+            &[("HOH_DEBUG_TUI_PANIC", "1")]
+        } else {
+            &[]
+        };
+        let client = Client::launch_client(
+            &fixture.world,
+            &fixture.run,
+            label,
+            Some(&tap),
+            ROWS,
+            COLS,
+            extra,
+        )?;
+        Ok(Self {
+            client,
+            _guard: guard,
+            dir,
+            tap,
+            fixture,
+        })
+    }
+
+    /// hoh ends as asked for; the shell above it has said so.
+    fn ended(&mut self, panic: bool) -> R {
+        if !panic {
+            self.client.wait_ready(&self.fixture.run, ROWS, COLS)?;
+            held("running")?;
+            self.client.send(b"\x03")?;
+            let screen = self.client.screen()?;
+            if !screen.contains("脱离") {
+                return Err(format!("Ctrl+C did not open the menu:\n{screen}").into());
+            }
+            self.client.leave(b"\r")?;
         }
-        client.deliver(b"\r")?;
-        0
-    };
-    wait_ready_file(&dir.join("shell-ready"))?;
+        wait_ready_file(&self.dir.join("shell-ready"))?;
+        held("waiting")
+    }
+}
+
+/// For the tests that end this process from outside (`tui_matrix.rs`): at the moment they name the clause says that it is
+/// there and stays there. They end it; nobody else sets the variable.
+fn held(moment: &str) -> R {
+    if std::env::var_os("HOH_T07S3_HOLD").is_none_or(|at| at != moment) {
+        return Ok(());
+    }
+    std::fs::write(std::env::temp_dir().join("held"), moment)?;
+    std::thread::sleep(Duration::from_secs(60));
+    Err(format!("held at {moment:?} and nobody ended this test").into())
+}
+
+fn retained(panic: bool) -> R {
+    let mut session = Retained::open(panic)?;
+    session.ended(panic)?;
+    let Retained {
+        client, dir, tap, ..
+    } = &mut session;
+    let code = if panic { 101 } else { 0 };
     let before = std::fs::read_to_string(dir.join("stty-before"))?;
     let after = std::fs::read_to_string(dir.join("stty-after"))?;
     judge_stty(&before, &after)?;
@@ -1227,7 +1269,7 @@ fn retained(panic: bool) -> R {
     if !transport::active_kind().tmux() {
         std::fs::write(&tap, client.pty.output())?;
     }
-    let own = session_bytes(&tap)?;
+    let own = session_bytes(tap)?;
     let modes = modes_closed(&own)?;
     let rows = screen_rows(&client.pty.output(), ROWS, COLS)?;
     let flat = joined_rows(&rows);
@@ -1660,4 +1702,42 @@ fn test_015_01_judge_negative_sentinel_count() {
     let order = judge_sentinels(&reversed).expect_err("sentinel order must be refused");
     assert!(order.contains("sentinels"), "{order}");
     assert!(judge_sentinels(&format!("{SENTINEL_BEFORE}\n{SENTINEL_AFTER}")).is_ok());
+}
+
+/// S3-11: hoh has left the screen before the shell above it has said its last word, and both arrive here later than the
+/// shell's `shell-ready`. What is judged ends with that word.
+#[test]
+fn t07s4b2c_the_session_ends_with_the_shell_s_last_word() -> R {
+    let dir = tempfile::tempdir()?;
+    let tap = dir.path().join("late.tap");
+    let left = format!("{SENTINEL_BEFORE}\r\n\x1b[?1049h\x1b[?1049l");
+    std::fs::write(&tap, &left)?;
+    let rest = format!("\x1b[?2004h{SENTINEL_AFTER}\r\n");
+    let late = {
+        let (tap, rest) = (tap.clone(), rest.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::write(&tap, format!("{left}{rest}"))
+        })
+    };
+    let got = session_bytes(&tap)?;
+    late.join().map_err(|_| "the late writer")??;
+    let said = String::from_utf8_lossy(&got);
+    assert!(said.ends_with(&rest), "judged before the end: {said:?}");
+    Ok(())
+}
+
+/// S3-1: a clause that fails while the shell waits for `release` ends that shell itself. Without it the client's drop
+/// waits two seconds for a shell nobody releases, then KILLs the wrapper.
+pub(crate) fn failing_clause_ends_its_shell() -> R {
+    let mut session = Retained::open(false)?;
+    session.ended(false)?;
+    let began = Instant::now();
+    drop(session);
+    let took = began.elapsed();
+    eprintln!("S3_FAILING_CLAUSE {:.3}", took.as_secs_f64());
+    if took >= Duration::from_secs(2) {
+        return Err(format!("a clause that failed took {took:?} to end its session").into());
+    }
+    Ok(())
 }

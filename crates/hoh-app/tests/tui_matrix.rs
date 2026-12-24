@@ -304,3 +304,135 @@ clause_test!(
     Kind::SshTmux { mouse: false },
     "stty_while_alive"
 );
+
+/// What `world::Team::holding` starts for the keyboard fixture's one Attempt, and its child.
+const AGENT: [&str; 2] = ["sh -c read -r go || exit 1; sleep 600 ", "sleep 600 "];
+
+/// S3-1 (T07S3-R-150). One clause runs in a process of its own (this binary again) and is killed by SIGKILL at `moment`,
+/// so that nothing of it is dropped. What it had started is noted before the kill, each process by pid and start time,
+/// and is only looked at after it: within ten seconds none of them is left, nothing new of its project has come up, and
+/// neither is a directory of it. The clause's temporary files are all under one directory of this test's.
+fn killed(clause: &str, moment: &str, want: &[&str]) -> R {
+    use std::time::{Duration, Instant};
+    transport::enforce();
+    let temp = tempfile::Builder::new().prefix("t07s3k-").tempdir()?;
+    let said = temp.path().join("said");
+    let out = std::fs::File::create(&said)?;
+    let mut child = pty::Hoh(
+        std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", clause, "--nocapture", "--test-threads=1"])
+            .env("TMPDIR", temp.path())
+            .env("HOH_T07S3_HOLD", moment)
+            .env_remove("HOH_TUI_MATRIX_RECORD")
+            .stdin(std::process::Stdio::null())
+            .stdout(out.try_clone()?)
+            .stderr(out)
+            .spawn()?,
+    );
+    let end = Instant::now() + Duration::from_secs(60);
+    while !temp.path().join("held").exists() {
+        if child.0.try_wait()?.is_some() || Instant::now() >= end {
+            let said = std::fs::read_to_string(&said)?;
+            return Err(format!("{clause} never got to {moment:?}:\n{said}").into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let of = child.0.id();
+    let own = || -> R<Vec<transport::Noted>> {
+        let mut all = transport::belonging(of, temp.path())?;
+        all.retain(|p| !AGENT.contains(&p.command.as_str()));
+        Ok(all)
+    };
+    let noted = own()?;
+    eprintln!("S3_KILLED {clause} at {moment}, before: {noted:#?}");
+    for name in want {
+        if !noted.iter().any(|p| p.command.contains(name)) {
+            return Err(format!("no {name} at {moment:?}: {noted:#?}").into());
+        }
+    }
+    child.0.kill()?;
+    child.0.wait()?;
+    let end = Instant::now() + Duration::from_secs(10);
+    let left = loop {
+        let mut left = own()?;
+        left.extend(noted.iter().filter(|p| p.lives()).cloned());
+        let mut dirs = Vec::new();
+        for entry in std::fs::read_dir(temp.path())? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                dirs.push(entry.file_name());
+            }
+        }
+        // On the direct path nothing follows the test but the terminal's hangup: that ends the processes, and the
+        // directory of a test that died stays, as with every other test of that path.
+        if transport::is_direct(clause) {
+            dirs.clear();
+        }
+        if left.is_empty() && dirs.is_empty() {
+            break None;
+        }
+        if Instant::now() >= end {
+            break Some(format!("processes {left:#?}, directories {dirs:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if let Some(left) = left {
+        // Never ended from here: whoever reads this ends exactly these.
+        let kept = temp.keep();
+        return Err(format!(
+            "ten seconds after {clause} was killed at {moment:?}, under {}: {left}",
+            kept.display()
+        )
+        .into());
+    }
+    eprintln!("S3_KILLED {clause} at {moment}, after: nothing is left");
+    Ok(())
+}
+
+#[test]
+fn t07s4b2c_a_killed_ssh_tmux_clause_leaves_nothing_while_hoh_runs() -> R {
+    let want = [
+        "new-session",
+        "pane.sh",
+        "foreman.py",
+        "attach",
+        "sshd.conf",
+    ];
+    killed("test_015_01_stty_while_alive_ssh_tmux", "running", &want)
+}
+
+#[test]
+fn t07s4b2c_a_killed_ssh_tmux_clause_leaves_nothing_while_the_shell_waits() -> R {
+    let want = ["new-session", "pane.sh", "sshd.conf"];
+    killed("test_015_01_stty_while_alive_ssh_tmux", "waiting", &want)
+}
+
+#[test]
+fn t07s4b2c_a_killed_tmux_clause_leaves_nothing_while_the_shell_waits() -> R {
+    let want = ["new-session", "pane.sh"];
+    killed("test_015_01_stty_while_alive_tmux", "waiting", &want)
+}
+
+#[test]
+fn t07s4b2c_a_killed_ssh_clause_leaves_nothing_while_the_shell_waits() -> R {
+    let want = ["pane.sh", "sshd.conf"];
+    killed("test_015_01_stty_while_alive_ssh", "waiting", &want)
+}
+
+/// On the direct path the terminal's hangup ends the shell (S3-1: proved here, nothing changed for it).
+#[test]
+fn t07s4b2c_a_killed_direct_clause_leaves_no_process_while_the_shell_waits() -> R {
+    killed(
+        "test_015_01_stty_while_alive_direct",
+        "waiting",
+        &["retain.sh"],
+    )
+}
+
+#[test]
+fn t07s4b2c_a_failing_clause_ends_its_shell() -> R {
+    let _scope = transport::PathScope::enter();
+    transport::enforce();
+    transport::activate_committed(Kind::SshTmux { mouse: false })?;
+    keyboard::clauses::failing_clause_ends_its_shell()
+}
