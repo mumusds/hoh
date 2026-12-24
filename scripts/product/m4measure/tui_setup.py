@@ -61,6 +61,12 @@ def gone(process):
     return None if same is None else not same
 
 
+def confirmed(process):
+    """This identity, once /proc said that its process is there: a cut one would read as another process's, so as its end."""
+    check('confirm', gone(process) is False, 'a process was not confirmed')
+    return process
+
+
 def socket_names(project):
     """What the two names of the host's socket hold: [device, inode], null for none, else the error's name."""
     def held(name):
@@ -87,18 +93,26 @@ class CloneChain(setup.Chain):
         self.facts = {}                 # what each step saw, for the record: public values only
         self.record.update(path=ROUND, mode='component', gate=False)
 
+    def _take_host(self, seen):
+        self._host = None               # nothing of a host that was not confirmed is kept
+        self._host = seen and confirmed(seen)
+    host = property(lambda self: self._host, _take_host)
+
     # -- the resources: registered before their starts, stopped by the ledger ------------------------------------------
     def own_host(self):
         self.host_duty = self.ledger.register('host', private.host_unit(self.project), stop=self.stop_host,
                                               ended=self.host_ended, stop_s=setup.HOST_STOP_S)
 
+    def process_ended(self):
+        """The host's process: as /proc says once it was confirmed. Before that unknown, unless no client that can start it ran."""
+        return gone(self.host) if self.host else None if self.clients else True
+
     def host_ended(self):
-        return super().host_ended() and (self.host is None or gone(self.host))
+        return super().host_ended() and self.process_ended()
 
     def stop_host(self):
-        """The chain's stop, its process's end taken from `gone`: an unreadable one is unknown, and then the stop is not ok."""
-        said = super().stop_host()
-        ended = self.host is None or gone(self.host)
+        """The chain's stop, with this one word on the process's end: with an unknown one the stop is not ok."""
+        said, ended = super().stop_host(), self.process_ended()
         said.update(host_ended=ended, ok=said['ok'] and ended is True)
         return said
 
