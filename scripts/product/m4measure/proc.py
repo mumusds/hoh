@@ -46,19 +46,39 @@ def alive_as(pid: int, start: str) -> bool:
         return False
 
 
-def same_process(pid: int, start) -> bool | None:
-    """Whether the process `pid` that started at `start` is still there (a zombie is): False only when /proc has no such
-    process or a whole stat line shows another start time; None (unknown) for every other error or content. A stat line is
-    whole when its one newline ends it and it has fields after the start time."""
+def _whole_stat(pid: int) -> list[bytes] | bool | None:
+    """`stat_fields` of a whole stat line, one that its one newline ends and that has fields after a start time in digits;
+    False when /proc has no such process, None (unknown) for every other error or content."""
     try:
         with open(f'/proc/{pid}/stat', 'rb') as f:
             raw = f.read()
     except OSError as exc:
         return False if exc.errno in (errno.ENOENT, errno.ESRCH) else None
-    fields, start = raw.rpartition(b')')[2].split(), str(start).encode()
-    if raw.find(b'\n') != len(raw) - 1 or len(fields) <= 20 or not fields[19].isdigit() or not start.isdigit():
-        return None
-    return fields[19] == start
+    fields = raw.rpartition(b')')[2].split()
+    return fields if raw.find(b'\n') == len(raw) - 1 and len(fields) > 20 and fields[19].isdigit() else None
+
+
+def same_process(pid: int, start) -> bool | None:
+    """Whether the process `pid` that started at `start` is still there (a zombie is): False only when /proc has no such
+    process or a whole stat line shows another start time; None (unknown) for every other error or content."""
+    fields, start = _whole_stat(pid), str(start).encode()
+    if not fields:
+        return fields
+    return fields[19] == start if start.isdigit() else None
+
+
+def children() -> list[tuple[int, int]]:
+    """(pid, start time) of this process's direct children, one not waited for included, by pid. One pass over /proc: a
+    process that lives through it is listed, which /proc/<pid>/task/<tid>/children does not promise while processes run
+    (proc(5)). A process that is no more is no child; one that was not read whole may be one: OSError, the answer is unknown."""
+    mine, out = str(os.getpid()).encode(), []
+    for pid in sorted(int(name) for name in os.listdir('/proc') if name.isdigit()):
+        fields = _whole_stat(pid)
+        if fields is None:
+            raise OSError(f'/proc/{pid}/stat is not read whole')
+        if fields and fields[1] == mine:
+            out.append((pid, int(fields[19])))
+    return out
 
 
 def ancestors(pid: int | None = None) -> list[tuple[int, str]]:

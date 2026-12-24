@@ -17,6 +17,7 @@ each clause a decision, NOT_RUN with its reason when nothing was seen for it.
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -79,6 +80,7 @@ class Round:
             self.end = Deadline(self.over.end - CLEANUP_S)
             cgroup = priv.records['slice']['ControlGroup']
             self.slice = cgroup, lifecycle.cgroup_id(cgroup)
+            self.seen['children'] = dict(before=proc.children(), cut=0, after=None)     # the private manager is one
             if not Deadline(self.end.end - LEAST_S).remaining():
                 raise Refused('ROUND_BUDGET', f'{self.end.remaining():.0f} s left of the {LEAST_S} s it needs at least')
             # The last look before the first start: the end of every service, scope and T05 unit, whatever their rows say.
@@ -110,10 +112,9 @@ class Round:
             self.seen['log'] = type(exc).__name__
 
     def fail(self, reason, step=None, detail=None):
-        """The round proves nothing."""
+        """The round proves nothing. The phase's log has it from `publish`: no word comes before a stop."""
         self.blocked = True
         self.failures.append(': '.join(str(x) for x in (reason, step, detail) if x is not None)[:500])
-        self.say(f'{ROUND}: {self.failures[-1]}')
 
     def settled(self, failures):
         """The clauses as the round's failures leave them: what was not seen is NOT_RUN for the first one's reason, and none
@@ -172,7 +173,8 @@ class Round:
         chain.end = bound = self.over.earliest(Deadline.after(INTERRUPTED_S)) if struck else self.over
         self.mark('other')          # of a step that did not end; next to nothing after the last one
         ran, slices = [], self.seen['slice']
-        steps = dict(ledger=ledger.close, session=lambda: self.ended_by(ended, struck), files=lambda: _take(self.files),
+        steps = dict(children=lambda: self.children(ledger, bound), ledger=ledger.close,
+                     session=lambda: self.ended_by(ended, struck), files=lambda: _take(self.files),
                      slice=lambda: Deadline(bound.end).wait(lambda: slices.update(
                          after=tui_setup.slice_state(*self.slice)) or slices['after'] != 'populated'),
                      diagnostics=lambda: self.diagnose(chain),
@@ -185,6 +187,17 @@ class Round:
             except BaseException as exc:  # noqa: BLE001 -- its type alone: a stop's error may carry the host's token
                 self.fail('CLEANUP_ERROR', name, type(exc).__name__)
         self.mark('cleanup')
+
+    def children(self, ledger, bound):
+        """A child that is neither from before the round nor the ledger's is a start that was cut before its handle came: ours
+        and not waited for, so its pid is no other process. It ends before the ledger stops by name what it can ask for."""
+        kin, rows = self.seen['children'], [r['identity'] for r in ledger.rows()]
+        handles = [row.get('pid') for row in rows if isinstance(row, dict)]
+        cut = [pid for pid, start in proc.children() if (pid, start) not in kin['before'] and pid not in handles]
+        kin['cut'] = len(cut)
+        for pid in cut:
+            os.kill(pid, signal.SIGKILL)
+            Deadline(bound.end).wait(lambda pid=pid: os.waitpid(pid, os.WNOHANG)[0], 0.01)
 
     def ended_by(self, exc, struck):
         """The session's end as a failure: a signal that came in it, whatever was raised on the way out."""
@@ -199,6 +212,8 @@ class Round:
         elif exc is not None:
             self.say(f'{ROUND}: {type(exc).__name__}: {exc}'[:2000])
             self.fail('TUI_ROUND_ERROR', None, type(exc).__name__)
+        if self.seen['children']['cut']:
+            self.fail('START_CUT', self.seen['children']['cut'])
 
     def diagnose(self, chain):
         self.seen.update(project=str(self.project), fixture_run=self.fixture_run, chain=chain.facts)
@@ -211,7 +226,8 @@ class Round:
         # Of an error its type alone, as above.
         rows = self.seen['resources'] = [
             {k: v.partition(':')[0] if k.endswith('_error') else v for k, v in r.items()} for r in ledger.rows()]
-        after, failures = self.seen['slice']['after'], len(self.failures)
+        after, failures, kin = self.seen['slice']['after'], len(self.failures), self.seen['children']
+        kin['after'] = proc.children()      # those before it alone: no command that was cut in the end itself either
         left = [str(r['identity'])[:120] for r in rows if r.get('ended') is not True]
         if not rows or left or after != 'empty':
             self.fail('RESOURCES_NOT_ENDED', f'the slice is {after}', left)
@@ -221,7 +237,7 @@ class Round:
             self.fail('CANCEL_ERRORS')
         if bound.expired():
             self.fail('CLEANUP_LATE')
-        if ran and len(self.failures) == failures:
+        if ran and len(self.failures) == failures and kin['after'] == kin['before']:
             self.standing = []
 
     def close(self):
@@ -249,6 +265,8 @@ class Round:
                 self.blocked, none = True, Round(self.evidence, None)
                 record.update(clauses={c: result('NOT_RUN', 'RECORD_INVALID') for c in tui_judge.TUI_CLAUSES},
                               identities=none.identities, clocks=none.clocks, seconds={}, failures=problems)
+            for failure in record['failures']:
+                self.say(f'{ROUND}: {failure}')
             out = self.evidence / 'm4' / ROUND
             files = {name: held for name, held in self.files.items() if held is not None}
             session = ['session.json'] * (self.started or 'log' in self.seen)
