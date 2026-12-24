@@ -2,7 +2,7 @@
 //! `classify` predicates (CR-028 §4 rule 2, CR-048 decisions 1 and 2). No width oracle lives here.
 
 use super::classify::{
-    CANONICAL_CASES, Case, CaseResults, Cell, Observation, Pane, RULER, Screen, Stage,
+    CANONICAL_CASES, Case, CaseResults, Cell, Observation, Pane, RULER, Screen, Stage, by_position,
     classify_cases, live_differs,
 };
 use super::{Measure, PathTable, Range, TableError, TerminalPath};
@@ -65,6 +65,23 @@ fn has_required_layers(path: TerminalPath, cases: &[Case]) -> bool {
     })
 }
 
+/// A position holds one cell: a screen that names it twice says nothing certain about it.
+fn check_positions(cases: &[Case]) -> Result<(), TableError> {
+    for case in cases {
+        for stage in [&case.before_ruler, &case.after_ruler] {
+            for screen in [Some(&stage.outer), stage.live.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                if by_position(screen).len() != screen.cells.len() {
+                    return Err(invalid("a screen has one cell position twice"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A `live` screen stands only where tmux drew into a pane, and only where it is another one than `outer`: a stage has
 /// one spelling (DC-T07S4B2-STEP2 Amendment 7, L2).
 fn check_live(path: TerminalPath, cases: &[Case]) -> Result<(), TableError> {
@@ -105,6 +122,7 @@ struct PreparedObservation {
 impl PreparedObservation {
     fn new(path: TerminalPath, observation: Observation) -> Result<Self, TableError> {
         check_cases(&observation.cases)?;
+        check_positions(&observation.cases)?;
         check_live(path, &observation.cases)?;
         match (observation.cells, observation.unsafe_reasons.is_empty()) {
             (Some(cells), true) if cells > 0 => {}

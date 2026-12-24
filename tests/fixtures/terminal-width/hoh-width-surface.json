@@ -2474,6 +2474,82 @@
       "sig": {
         "inputs": [
           [
+            "screen",
+            {
+              "borrowed_ref": {
+                "is_mutable": false,
+                "lifetime": null,
+                "type": {
+                  "resolved_path": {
+                    "args": null,
+                    "path": "Screen"
+                  }
+                }
+              }
+            }
+          ]
+        ],
+        "is_c_variadic": false,
+        "output": {
+          "resolved_path": {
+            "args": {
+              "angle_bracketed": {
+                "args": [
+                  {
+                    "type": {
+                      "tuple": [
+                        {
+                          "primitive": "u16"
+                        },
+                        {
+                          "primitive": "u16"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "type": {
+                      "borrowed_ref": {
+                        "is_mutable": false,
+                        "lifetime": null,
+                        "type": {
+                          "resolved_path": {
+                            "args": null,
+                            "path": "Cell"
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "constraints": []
+              }
+            },
+            "path": "alloc::collections::BTreeMap"
+          }
+        }
+      }
+    },
+    "kind": "function",
+    "path": "hoh_width::classify::by_position"
+  },
+  {
+    "inner": {
+      "default_unstable": null,
+      "generics": {
+        "params": [],
+        "where_predicates": []
+      },
+      "has_body": true,
+      "header": {
+        "abi": "Rust",
+        "is_async": false,
+        "is_const": false,
+        "is_unsafe": false
+      },
+      "sig": {
+        "inputs": [
+          [
             "cases",
             {
               "borrowed_ref": {
@@ -3894,6 +3970,82 @@
           },
           "kind": "struct",
           "path": "hoh_width::classify::Stage"
+        },
+        {
+          "inner": {
+            "default_unstable": null,
+            "generics": {
+              "params": [],
+              "where_predicates": []
+            },
+            "has_body": true,
+            "header": {
+              "abi": "Rust",
+              "is_async": false,
+              "is_const": false,
+              "is_unsafe": false
+            },
+            "sig": {
+              "inputs": [
+                [
+                  "screen",
+                  {
+                    "borrowed_ref": {
+                      "is_mutable": false,
+                      "lifetime": null,
+                      "type": {
+                        "resolved_path": {
+                          "args": null,
+                          "path": "Screen"
+                        }
+                      }
+                    }
+                  }
+                ]
+              ],
+              "is_c_variadic": false,
+              "output": {
+                "resolved_path": {
+                  "args": {
+                    "angle_bracketed": {
+                      "args": [
+                        {
+                          "type": {
+                            "tuple": [
+                              {
+                                "primitive": "u16"
+                              },
+                              {
+                                "primitive": "u16"
+                              }
+                            ]
+                          }
+                        },
+                        {
+                          "type": {
+                            "borrowed_ref": {
+                              "is_mutable": false,
+                              "lifetime": null,
+                              "type": {
+                                "resolved_path": {
+                                  "args": null,
+                                  "path": "Cell"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      ],
+                      "constraints": []
+                    }
+                  },
+                  "path": "alloc::collections::BTreeMap"
+                }
+              }
+            }
+          },
+          "kind": "function",
+          "path": "hoh_width::classify::by_position"
         },
         {
           "inner": {
@@ -6960,6 +7112,71 @@
       "sig": {
         "inputs": [
           [
+            "cases",
+            {
+              "borrowed_ref": {
+                "is_mutable": false,
+                "lifetime": null,
+                "type": {
+                  "slice": {
+                    "resolved_path": {
+                      "args": null,
+                      "path": "super::classify::Case"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        ],
+        "is_c_variadic": false,
+        "output": {
+          "resolved_path": {
+            "args": {
+              "angle_bracketed": {
+                "args": [
+                  {
+                    "type": {
+                      "tuple": []
+                    }
+                  },
+                  {
+                    "type": {
+                      "resolved_path": {
+                        "args": null,
+                        "path": "super::TableError"
+                      }
+                    }
+                  }
+                ],
+                "constraints": []
+              }
+            },
+            "path": "Result"
+          }
+        }
+      }
+    },
+    "kind": "function",
+    "path": "hoh_width::observed::check_positions"
+  },
+  {
+    "inner": {
+      "default_unstable": null,
+      "generics": {
+        "params": [],
+        "where_predicates": []
+      },
+      "has_body": true,
+      "header": {
+        "abi": "Rust",
+        "is_async": false,
+        "is_const": false,
+        "is_unsafe": false
+      },
+      "sig": {
+        "inputs": [
+          [
             "obj",
             {
               "borrowed_ref": {
@@ -9230,6 +9447,71 @@
           },
           "kind": "function",
           "path": "hoh_width::observed::has_required_layers"
+        },
+        {
+          "inner": {
+            "default_unstable": null,
+            "generics": {
+              "params": [],
+              "where_predicates": []
+            },
+            "has_body": true,
+            "header": {
+              "abi": "Rust",
+              "is_async": false,
+              "is_const": false,
+              "is_unsafe": false
+            },
+            "sig": {
+              "inputs": [
+                [
+                  "cases",
+                  {
+                    "borrowed_ref": {
+                      "is_mutable": false,
+                      "lifetime": null,
+                      "type": {
+                        "slice": {
+                          "resolved_path": {
+                            "args": null,
+                            "path": "super::classify::Case"
+                          }
+                        }
+                      }
+                    }
+                  }
+                ]
+              ],
+              "is_c_variadic": false,
+              "output": {
+                "resolved_path": {
+                  "args": {
+                    "angle_bracketed": {
+                      "args": [
+                        {
+                          "type": {
+                            "tuple": []
+                          }
+                        },
+                        {
+                          "type": {
+                            "resolved_path": {
+                              "args": null,
+                              "path": "super::TableError"
+                            }
+                          }
+                        }
+                      ],
+                      "constraints": []
+                    }
+                  },
+                  "path": "Result"
+                }
+              }
+            }
+          },
+          "kind": "function",
+          "path": "hoh_width::observed::check_positions"
         },
         {
           "inner": {
@@ -13058,6 +13340,82 @@
                   "sig": {
                     "inputs": [
                       [
+                        "screen",
+                        {
+                          "borrowed_ref": {
+                            "is_mutable": false,
+                            "lifetime": null,
+                            "type": {
+                              "resolved_path": {
+                                "args": null,
+                                "path": "Screen"
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    ],
+                    "is_c_variadic": false,
+                    "output": {
+                      "resolved_path": {
+                        "args": {
+                          "angle_bracketed": {
+                            "args": [
+                              {
+                                "type": {
+                                  "tuple": [
+                                    {
+                                      "primitive": "u16"
+                                    },
+                                    {
+                                      "primitive": "u16"
+                                    }
+                                  ]
+                                }
+                              },
+                              {
+                                "type": {
+                                  "borrowed_ref": {
+                                    "is_mutable": false,
+                                    "lifetime": null,
+                                    "type": {
+                                      "resolved_path": {
+                                        "args": null,
+                                        "path": "Cell"
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            ],
+                            "constraints": []
+                          }
+                        },
+                        "path": "alloc::collections::BTreeMap"
+                      }
+                    }
+                  }
+                },
+                "kind": "function",
+                "path": "hoh_width::classify::by_position"
+              },
+              {
+                "inner": {
+                  "default_unstable": null,
+                  "generics": {
+                    "params": [],
+                    "where_predicates": []
+                  },
+                  "has_body": true,
+                  "header": {
+                    "abi": "Rust",
+                    "is_async": false,
+                    "is_const": false,
+                    "is_unsafe": false
+                  },
+                  "sig": {
+                    "inputs": [
+                      [
                         "live",
                         {
                           "borrowed_ref": {
@@ -14792,6 +15150,71 @@
                 },
                 "kind": "function",
                 "path": "hoh_width::observed::has_required_layers"
+              },
+              {
+                "inner": {
+                  "default_unstable": null,
+                  "generics": {
+                    "params": [],
+                    "where_predicates": []
+                  },
+                  "has_body": true,
+                  "header": {
+                    "abi": "Rust",
+                    "is_async": false,
+                    "is_const": false,
+                    "is_unsafe": false
+                  },
+                  "sig": {
+                    "inputs": [
+                      [
+                        "cases",
+                        {
+                          "borrowed_ref": {
+                            "is_mutable": false,
+                            "lifetime": null,
+                            "type": {
+                              "slice": {
+                                "resolved_path": {
+                                  "args": null,
+                                  "path": "super::classify::Case"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    ],
+                    "is_c_variadic": false,
+                    "output": {
+                      "resolved_path": {
+                        "args": {
+                          "angle_bracketed": {
+                            "args": [
+                              {
+                                "type": {
+                                  "tuple": []
+                                }
+                              },
+                              {
+                                "type": {
+                                  "resolved_path": {
+                                    "args": null,
+                                    "path": "super::TableError"
+                                  }
+                                }
+                              }
+                            ],
+                            "constraints": []
+                          }
+                        },
+                        "path": "Result"
+                      }
+                    }
+                  }
+                },
+                "kind": "function",
+                "path": "hoh_width::observed::check_positions"
               },
               {
                 "inner": {
