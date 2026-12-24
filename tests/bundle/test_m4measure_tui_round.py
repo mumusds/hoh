@@ -688,7 +688,66 @@ ENDS = {                                       # how the session can end: the fa
     **dict.fromkeys(SIGNALS, ['INTERRUPTED']), 'SIGTERM, SIGHUP in a finally': ['INTERRUPTED'],
     'SIGINT, SIGINT in a finally': ['INTERRUPTED'], 'SIGTERM, its bound in a finally': ['INTERRUPTED'],
     'SIGHUP, an error in a finally': ['INTERRUPTED'], 'SIGTERM that nobody let out': ['INTERRUPTED'],
-    'SIGTERM in a handover': ['INTERRUPTED'], 'its bound in a handover': ['ROUND_LATE']}
+    'SIGTERM in a handover': ['INTERRUPTED'], 'its bound in a handover': ['ROUND_LATE'],
+    'SIGTERM in a handover, its bound before it is raised': ['INTERRUPTED']}
+WRITES = ('private', 'units')                  # what measure.run writes between the round's end and the release
+OWNED = (*SIGNALS.values(), signal.SIGALRM)    # the handlers that are put back
+
+
+def restores():
+    """The body of a child of the test of the restoring: a signal the child sends itself right after each single call that puts
+    a handler back or stops the timer, for `Signals.release` with and without a first signal, and for a block of `ends` in the
+    session that comes to its end or raises. One line of JSON a cell."""
+    import deadline
+    given, call, arm = [], signal.signal, signal.setitimer
+
+    def old(sig, _frame):
+        given.append(signal.Signals(sig).name)
+        raise InterruptedError(signal.Signals(sig).name)
+
+    def cell(what, act, at):
+        given.clear()
+        calls, on, raised = [], [False], None
+        for sig in OWNED:
+            call(sig, old)
+
+        def after(original):
+            def wrapped(*args):
+                got = original(*args)
+                if on[0]:
+                    calls.append(args[0])
+                    if len(calls) == at + 1:
+                        os.kill(os.getpid(), getattr(signal, act))
+                return got
+            return wrapped
+        held = deadline.Signals()
+        with mock.patch.object(signal, 'signal', after(call)), mock.patch.object(signal, 'setitimer', after(arm)):
+            try:
+                held.own()
+                if what.startswith('release'):
+                    held.holding = True
+                    if what == 'release after SIGINT':
+                        os.kill(os.getpid(), signal.SIGINT)
+                    on[0] = True
+                    held.release()
+                else:
+                    held.session = True
+                    with deadline.ends(deadline.Deadline.after(60)):
+                        on[0] = True
+                        if what == 'a block that raises':
+                            raise RuntimeError('x')
+            except Exception as exc:  # noqa: BLE001 -- the cell's answer
+                raised = str(exc)
+        if not calls[at:]:
+            return False
+        print(json.dumps(dict(what=what, act=act, at=at, raised=raised, given=list(given), struck=held.struck, timer=signal.getitimer(
+            signal.ITIMER_REAL)[0], old=[s.name for s in OWNED if signal.getsignal(s) is old])), flush=True)
+        return True
+    for what in ('release', 'release after SIGINT', 'a block', 'a block that raises'):
+        for act in ('SIGTERM', 'SIGHUP'):
+            at = 0
+            while cell(what, act, at):
+                at += 1
 
 
 def life(table):
@@ -744,11 +803,11 @@ def life(table):
                 if where != 'that nobody let out':
                     raise
             finally:
-                if then.startswith('its bound'):
+                if then.startswith('its bound in'):
                     time.sleep(0.6)
                 elif then.startswith('an error'):
                     raise OSError(5, 'x')
-                elif then:
+                elif then and not where:
                     send(then.partition(' ')[0])
                     done.append('unwound')
 
@@ -800,9 +859,15 @@ def life(table):
         mine = lambda ledger, *_a: ledger.label == 'measure-tui-block'  # noqa: E731
         points = dict(children=(Kept, 'children'), ledger=(owned.Owned, 'close', mine, True), session=(Kept, 'ended_by'), files=(test.round, '_take'),
                       slice=(tui_setup, 'slice_state', lambda *_a: kept[0].started), diagnostics=(tui_setup, 'socket_names'),
-                      proofs=(Kept, 'prove'), publish=(tui_judge, 'record_problems'))
+                      proofs=(Kept, 'prove'), publish=(tui_judge, 'record_problems'), units=(test.measure, 'units_record'),
+                      private=(collect, 'bound_json', lambda _ev, path, _data: path.name == 'private.json'))
         ev, raised, code = test.evidence(), None, None
-        original = collect.subrecord
+        original, take = collect.subrecord, deadline.Signals._take
+
+        def alarmed(self, sig, frame=None):     # what a handover noted, about to be raised: the bound ends first
+            if frame is None:
+                os.kill(os.getpid(), signal.SIGALRM)
+            take(self, sig, frame)
 
         def subrecord(evidence, name, *args):
             got = original(evidence, name, *args)
@@ -814,6 +879,8 @@ def life(table):
             if at in points and not (at == 'ledger' and act in (*SIGNALS, 'log')):
                 owner, name, *more = points[at]
                 stack.enter_context(mock.patch.object(owner, name, acting(getattr(owner, name, None), *more), create=True))
+            if end.endswith('before it is raised'):
+                stack.enter_context(mock.patch.object(deadline.Signals, '_take', alarmed))
             if 'its bound in a' in end:
                 stack.enter_context(test.budget(0.3, 5))
             try:
@@ -829,7 +896,7 @@ def life(table):
             ran=[s for s, sign in dict(slice=(said.get('slice') or {}).get('after') == 'empty', diagnostics='socket_left' in said,
                                        proofs='resources' in said).items() if sign],
             raised=raised, code=code, given=list(given), done=done, log=said.get('log'), files=files,
-            private=(ev / 'm4/private.json').exists(),
+            private=(ev / 'm4/private.json').exists() and (ev / 'm4/units/record.json').exists(),
             restored=all(signal.getsignal(s) is interrupted for s in SIGNALS.values()) and signal.getsignal(
                 signal.SIGALRM) == signal.SIG_DFL and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0))), flush=True)
         for sig in SIGNALS.values():
@@ -844,6 +911,10 @@ def life(table):
         for end in ENDS:
             for act in (None, 'log'):
                 cell('session', act, end)
+        for end in ('well', 'SIGINT', 'a step'):
+            for at in WRITES:
+                for act in SIGNALS:
+                    cell(at, act, end)
     else:
         for act in (*SIGNALS, 'log'):
             cell('publish', act, end='refused', refused=True)
@@ -1538,15 +1609,27 @@ class T10S2CRound(unittest.TestCase):
 
     def test_s2c_every_end_of_the_session_is_stopped_recorded_and_no_success(self):
         cells = self.lives('ends')
-        self.assertEqual([(c['end'], c['act']) for c in cells], [(end, act) for end in ENDS for act in (None, 'log')])
-        for got in cells:
+        ends, writes = cells[:2 * len(ENDS)], cells[2 * len(ENDS):]
+        self.assertEqual([(c['end'], c['act']) for c in ends], [(end, act) for end in ENDS for act in (None, 'log')])
+        self.assertEqual([(c['end'], c['at'], c['act']) for c in writes], [
+            (end, at, act) for end in ('well', 'SIGINT', 'a step') for at in WRITES for act in SIGNALS])
+        for got in writes:
+            # S2C2-R-304: two more while measure.run writes its own records after the round. They wait too, each file is
+            # there, and the first signal of all is the one that is raised: once more after one that ended the session.
+            with self.subTest(end=got['end'], at=got['at'], act=got['act']):
+                self.lived(got)
+                first = got['end'] if got['end'] in SIGNALS else got['act']
+                self.assertEqual((got['failures'], got['raised']), (ENDS[got['end']], first))
+                self.assertEqual(got['given'], [first] * (2 if got['end'] in SIGNALS else 1))
+        for got in ends:
             with self.subTest(end=got['end'], log=got['act']):
                 self.lived(got)
                 self.assertEqual(got['failures'], ENDS[got['end']])
                 first = got['end'].replace(',', ' ').split()[0]
                 if first in SIGNALS:
                     # Raised in the session, once, and once more after the record. The phase runner gives its leader 5 s.
-                    self.assertEqual((got['raised'], got['given']), (first, [first, first]))
+                    late = got['end'].endswith('before it is raised')
+                    self.assertEqual((got['raised'], got['given']), (first, [first] if late else [first, first]))
                     self.assertLess(max(left for *_, left in got['stops']), 5)
                     # What was judged stays (`failures` makes it worthless); the rest is not run.
                     self.assertEqual(got['clauses'], {c: ['NOT_RUN', 'INTERRUPTED'] if c == 'rss' else ['PASS', None]
@@ -1558,6 +1641,24 @@ class T10S2CRound(unittest.TestCase):
                 self.assertEqual('unwound' in got['done'], 'in a finally' in got['end'] and first + ', SIG' in got['end'])
                 self.assertEqual('handed over' in got['done'], 'handover' in got['end'])
                 self.assertNotIn('went on', got['done'])
+
+    def test_s2c_a_signal_between_two_restores_keeps_no_handler_from_its_place(self):
+        # S2C2-R-303.
+        done = subprocess.run([sys.executable, '-B', '-c', 'import sys; sys.path.insert(0, sys.argv[1]); '
+                               'import test_m4measure_tui_round as t; t.restores()', str(Path(__file__).parent)],
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        cells = [json.loads(line) for line in done.stdout.splitlines()]
+        # Three handlers for the release; for a block its timer, stopped twice, and one handler.
+        self.assertEqual([(c['what'], c['act'], c['at']) for c in cells], [
+            (what, act, at) for what in ('release', 'release after SIGINT', 'a block', 'a block that raises')
+            for act in ('SIGTERM', 'SIGHUP') for at in range(3)])
+        for got in cells:
+            with self.subTest(got['what'], act=got['act'], after=got['at']):
+                block = got['what'].startswith('a block')
+                self.assertEqual((got['old'], got['timer']), (['SIGALRM'] if block else [s.name for s in OWNED], 0))
+                self.assertEqual(got['raised'], 'SIGINT' if 'SIGINT' in got['what'] else got['act'])
+                self.assertIs(got['struck'], block)
 
     def test_s2c_a_round_that_did_not_start_still_leaves_its_one_record(self):
         cells = self.lives('without')
