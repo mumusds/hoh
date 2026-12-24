@@ -1470,7 +1470,8 @@ class T10S2CRound(unittest.TestCase):
         with self.subTest('none in the last step'), self.budget(1, 1), self.unread(*range(2, 9999)):
             ev = self.evidence()
             code, record = self.measured(ev, well)
-            self.assertEqual((code, record['failures'], self.children(ev)[2]), (1, ['CLEANUP_LATE', 'END_NOT_PROVEN'], None))
+            self.assertEqual((code, record['failures'], self.children(ev)[2]), (1, ['CLEANUP_ERROR: proofs: Late', 'END_NOT_PROVEN'],
+                                                                                None))
 
     def test_s2c_a_known_child_ends_though_no_look_at_the_children_was_whole(self):
         # S2C2-R-400: the read that keeps failing is another's. The ledger's stops still have their turn.
@@ -1489,7 +1490,8 @@ class T10S2CRound(unittest.TestCase):
             code, record = self.measured(ev, session)
         self.assertEqual(turns, [False], 'it was not ended before the stops')
         self.assertEqual((code, self.children(ev)[1:]), (1, (1, None)))
-        self.assertEqual(record['failures'], ['CLEANUP_ERROR: children: StepFailed', 'START_CUT: 1', 'CLEANUP_LATE', 'END_NOT_PROVEN'])
+        self.assertEqual(record['failures'], ['CLEANUP_ERROR: children: StepFailed', 'START_CUT: 1', 'CLEANUP_ERROR: proofs: Late',
+                                              'END_NOT_PROVEN'])
 
     def test_s2c_a_child_from_before_the_round_and_the_ledgers_own_are_left_to_their_owners(self):
         import proc

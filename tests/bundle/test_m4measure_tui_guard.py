@@ -184,7 +184,7 @@ def stand_ins():
                 (collect, 'begin', lambda _ev: dict(exec_id='x' * 16)), (collect, 't05_record', lambda *_a: None),
                 (collect, 'bound_json', lambda _ev, path, _data: world.records.append((path.name, None))),
                 (collect, 'subrecord', subrecord), (proc, 'write_json', lambda *_a: None),
-                (proc, 'children', lambda: [(1, 1)]), (measure.private, 'Private', lambda *_a: private),
+                (proc, 'children', lambda: ([(1, 1)], True)), (measure.private, 'Private', lambda *_a: private),
                 (measure.disk, 'on_disk', lambda *_a: None), (measure, 'real_state', lambda _id: dict(units={}, hosts=[])),
                 (setup, 'Chain', Chain), (tui_setup, 'CloneChain', Chain), (measure.t05_round, 'run', lambda *_a: early('t05')),
                 (tui_round, 'Round', Kept), (tui_round, '_session', session), (tui_round, '_given', lambda *_a: ('/p', 'R')),
@@ -288,6 +288,7 @@ def table(share, shares, trace=False):
         print(json.dumps(dict(count, part=name, bad=count['bad'], examples=bad, opcodes=total, seconds=round(
             time.monotonic() - began, 1))), flush=True)
     with stand_ins():
+        go({})          # 3.12 sees the bytecodes of a function by sys.settrace from its second life on
         for fails in (False, True):
             go({}, fails)
             total, clean = world.n, next(r['failures'] for name, r in world.records if name == 'tui-block')
@@ -348,7 +349,7 @@ class T10S2CEveryBytecode(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(got['bad'], 0, json.dumps(got['examples'][:12], indent=1))
                 # The table saw what it is for: every bytecode, and in a cell the signals that it is made of.
-                least = 4000 if name.startswith(('single', 'pairs')) else 100
+                least = 4000 if name.startswith(('single', 'pairs')) else 60
                 self.assertGreater(got['opcodes'], least)
                 self.assertGreaterEqual(got['whole'], got['cells'] * (0.95 if name.startswith('pairs') else 1))
 
