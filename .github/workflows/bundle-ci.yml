@@ -313,9 +313,10 @@ jobs:
     # Parallel shard of the required `product` check (CI-SPLIT, CI-CORE-SHARD, REQ-062): hoh-core tests
     # plus the hoh-core fault-matrix item 7 self-test on a real mount.
     # Split out of product-core-agents after PR #339 job 158968286726 timed out at the step's 40 min
-    # limit (the same commit's other run finished in 37 min 46 s). Measured in job 158968286726:
-    # setup/linger 20 s, combined build 2m 21s, hoh-core 27.1 min (1625 s: lib alone 24.3 min / 1460 s,
-    # integration tests 2.7 min / 164 s), selftest <1 min.
+    # limit (the same commit's other run finished in 37 min 46 s). hoh-core is built alone now; measured in job
+    # 158968286726, still with the combined build: setup/linger 20 s, build 2m 21s, hoh-core 27.1 min (1625 s: its
+    # lib tests 24.3 min / 1460 s, its integration tests 2.7 min / 164 s). The selftest was skipped there; it took
+    # 61 s and 67 s in two other runs of that commit.
     # Timeouts stay the old job's hang guards: 55 min job, 40 min cargo test, 10 min fault matrix selftest.
     runs-on: ubuntu-24.04
     timeout-minutes: 55
