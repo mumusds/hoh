@@ -137,10 +137,14 @@ class FakeHost:
 
 
 class FakePrivate:
-    """The private manager's calls, in order; the host is a child of this test."""
+    """The private manager's calls, in order. The host is a child of the manager's stand-in, which was there before the round
+    begins, as the real one is: a child of this process that the round did not find there is one whose start was cut (L1)."""
+    MANAGER = """while read -r _; do sleep 600 & echo $!; read -r _; kill -9 $!; wait $!; echo ended; done 2>/dev/null"""
 
     def __init__(self, test, host):
-        self.test, self.host, self.calls, self.child = test, host, [], None
+        self.test, self.host, self.calls, self.host_pid = test, host, [], None
+        self.manager = subprocess.Popen(['/bin/sh', '-c', self.MANAGER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        test.addCleanup(lambda: (self.end_host(), self.manager.communicate(timeout=10)))
         self.exec_id, self.slice, self.runtime = 'x' * 16, 's.slice', Path('/nowhere')
         self.root = Path(tempfile.mkdtemp(prefix='m4t10c2-'))
         test.addCleanup(subprocess.run, ['rm', '-rf', '--', str(self.root)], check=True, timeout=60)
@@ -163,18 +167,22 @@ class FakePrivate:
         return dict(installed=str(self.root / 'home/hoh'))
 
     def show(self, unit, _props):
-        alive = self.child is not None and self.child.poll() is None
-        return dict(Id=unit, ControlGroup=self.group, InvocationID='i', ActiveState='active' if alive else 'inactive')
+        return dict(Id=unit, ControlGroup=self.group, InvocationID='i', ActiveState='active' if self.host_pid else 'inactive')
 
     def systemctl(self, *args, **_kw):
         self.calls.append(('systemctl', *args))
         self.end_host()
         return types.SimpleNamespace(returncode=0, stderr='')
 
+    def told(self):
+        """The manager's one line for this one: the host's pid, or that it ended."""
+        print(file=self.manager.stdin, flush=True)
+        return self.manager.stdout.readline().strip()
+
     def end_host(self):
-        if self.child is not None:
-            self.child.kill()
-            self.child.wait(10)
+        if self.host_pid is not None:
+            self.test.assertEqual(self.told(), 'ended')
+            self.host_pid = None
 
     def client(self, n, argv, cwd, *, ledger, path_env, poll, creates):
         words = [str(a) for a in argv]
@@ -182,10 +190,9 @@ class FakePrivate:
         made = [d.kind for d in creates]
         self.calls.append(('creates', *made))
         if words[1] == 'attach':
-            self.child = subprocess.Popen(['sleep', '600'])
-            self.test.addCleanup(self.end_host)
+            self.host_pid = int(self.told())
             (Path(cwd) / '.hoh/host.json').write_text(json.dumps(dict(
-                pid=self.child.pid, port=self.host.server.server_port, token='t' * 8)))
+                pid=self.host_pid, port=self.host.server.server_port, token='t' * 8)))
             (Path(cwd) / '.hoh/compat-manifest.json').write_text(json.dumps(dict(agents={
                 a: dict(suite=dict(status='PASS')) for a in ('claude', 'codex')})))
             poll()
@@ -485,6 +492,32 @@ k._p9_child(sys.argv[2], sys.argv[3], "residue")''', str(Path(__file__).parent),
                 self.assertIs(proc.same_process(7, '4711'), want)
                 self.assertIs(proc.same_process(7, 4711), want)
 
+    def test_s2c_the_children_of_this_process_are_read_whole_or_not_at_all(self):
+        import proc
+        before = proc.children()
+        held = subprocess.Popen(['/bin/sh', '-c', 'sleep 600 & echo $!; read -r _; kill -9 $!'], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: held.communicate('x', timeout=10))
+        other = int(held.stdout.readline())             # a child's child is none of this process's
+        ended = subprocess.Popen(['true'])
+        self.addCleanup(ended.wait, 10)
+        os.waitid(os.P_PID, ended.pid, os.WEXITED | os.WNOWAIT)         # not waited for: it is still there
+        mine = [(p.pid, int(proc.start_time(p.pid))) for p in (held, ended)]
+        self.assertEqual(proc.children(), sorted(before + mine))
+        whole = lambda pid: proc.Path(f'/proc/{pid}/stat').read_bytes()  # noqa: E731
+        for why, answer, want in (
+                ('ENOENT', FileNotFoundError(2, 'stat'), 'gone'), ('ESRCH', ProcessLookupError(3, 'stat'), 'gone'),
+                ('EIO', OSError(5, 'stat'), None), ('EACCES', PermissionError(13, 'stat'), None), ('empty', b'', None),
+                ('cut', whole(held.pid)[:-1], None), ('cut in its parent', whole(held.pid).rpartition(b')')[0] + b') S 1', None)):
+            with self.subTest(why), stat_of(lambda pid, answer=answer: answer if pid == held.pid else None):
+                if want == 'gone':
+                    self.assertEqual(proc.children(), sorted(before + mine[1:]))
+                else:
+                    self.assertRaises(OSError, proc.children)
+        # One that is not this process's at all is read by the same rule: whose it is stands in the line that is not whole.
+        with stat_of(lambda pid: OSError(5, 'stat') if pid == other else None):
+            self.assertRaises(OSError, proc.children)
+
     def test_s2c_the_run_is_not_ended_when_its_cancellation_was_not_seen(self):
         ledger = owned.Owned('test-tui-block')
         chain, host, priv = chain_of(self, ledger)
@@ -605,7 +638,7 @@ JUDGED = ('input', 'rss', 'markers', 'anchors', 'cache')
 DEFERRED = ('event', 'windows', 'start_identity')
 
 
-STEPS = ('ledger', 'session', 'files', 'slice', 'diagnostics', 'proofs')          # of the end, in order
+STEPS = ('children', 'ledger', 'session', 'files', 'slice', 'diagnostics', 'proofs')          # of the end, in order
 SIGNALS = {s.name: s for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
 ENDS = {                                       # how the session can end: the failures of the round after a clean end
     'well': [], 'a step': ['TUI_STEP_FAILED: block: not observed in time'], 'its bound': ['ROUND_LATE'],
@@ -723,7 +756,7 @@ def life(table):
                 ledger.register(kind, kind, stop=lambda kind=kind: stop(kind), ended=lambda: True)
             ended(end, done)
         mine = lambda ledger, *_a: ledger.label == 'measure-tui-block'  # noqa: E731
-        points = dict(ledger=(owned.Owned, 'close', mine, True), session=(Kept, 'ended_by'), files=(test.round, '_take'),
+        points = dict(children=(Kept, 'children'), ledger=(owned.Owned, 'close', mine, True), session=(Kept, 'ended_by'), files=(test.round, '_take'),
                       slice=(tui_setup, 'slice_state', lambda *_a: kept[0].started), diagnostics=(tui_setup, 'socket_names'),
                       proofs=(Kept, 'prove'), publish=(tui_judge, 'record_problems'))
         ev, raised, code = test.evidence(), None, None
@@ -1167,6 +1200,96 @@ class T10S2CRound(unittest.TestCase):
                 self.assertEqual(turns.pop(), 'host', 'a later stop had no turn')
                 self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
 
+    def children(self, ev):
+        """The round's own readings of this process's children: those before it, how many it ended, those after it."""
+        said = json.loads((ev / 'm4/tui-block/session.json').read_text())['children']
+        return said['before'], said['cut'], said['after']
+
+    def test_s2c_a_command_whose_start_was_cut_is_ended_before_the_ledger_stops_what_it_asks_for(self):
+        # S2C2-R-300, with real processes: private.py's own launcher, W's real timer, and in systemd-run's place a harmless
+        # program that would bring its "unit" up late. Its handle is on its way (Popen has not returned) when W ends.
+        import proc, tui_path
+        late, made, seen, launcher = self.root / 'appeared', [], [], private.Private.launcher     # measured() stands in for it
+        (self.root / 'systemd-run').write_text(f'#!{sys.executable}\nimport time\ntime.sleep(2.5)\nopen({str(late)!r}, "x")\n')
+        (self.root / 'systemd-run').chmod(0o755)
+        original = subprocess.Popen._execute_child
+
+        def forked(popen, *args, **kw):
+            original(popen, *args, **kw)
+            made.append((popen, popen.pid, proc.start_time(popen.pid)))
+            self.addCleanup(popen.wait, 10)
+            self.addCleanup(popen.kill)
+            time.sleep(5)
+
+        def session(this, ledger):
+            p = types.SimpleNamespace(exec_id='x' * 16, slice='s.slice', no_expansion=lambda: [], unit_ended=lambda _u: True,
+                                      env=lambda *_a: dict(PATH=str(self.root)), stop_unit=lambda u: seen.append(
+                                          (u.rpartition('.')[2], proc.same_process(*made[0][1:]))))
+            scope = tui_path.scope_duty(p, ledger, 'tui')
+            driver = ledger.child('driver')
+            owned.link(driver.place, scope)
+            with mock.patch.object(subprocess.Popen, '_execute_child', forked):
+                launcher(p, 'tui-block-2', ['stub'], self.root, self.root, driver)
+        ev = self.evidence()
+        with self.budget(1, 6):
+            code, record = self.measured(ev, session)
+        self.assertEqual(len(made), 1)
+        self.assertIs(proc.same_process(*made[0][1:]), False, 'the command outlived the record')
+        self.assertEqual(seen, [('service', False), ('scope', False), ('scope', False)], 'a stop came before its end')
+        before, cut, after = self.children(ev)
+        self.assertEqual((cut, after), (1, before))
+        # The end is proven, of the command too; what was cut is a failure of its own.
+        self.assertEqual((code, record['failures']), (1, ['ROUND_LATE', 'START_CUT: 1']))
+        time.sleep(max(0, 3 - (time.clock_gettime(time.CLOCK_BOOTTIME) - int(made[0][2]) / os.sysconf('SC_CLK_TCK'))))
+        self.assertFalse(late.exists(), 'its unit came after the record')
+
+    def test_s2c_a_child_that_is_left_or_not_read_keeps_the_end_unproven(self):
+        import proc
+
+        def drops(this, ledger):                        # a start of the end's own, whose handle is nobody's
+            def stop():
+                child = subprocess.Popen(['sleep', '600'])
+                self.addCleanup(child.wait, 10)
+                self.addCleanup(child.kill)
+                return dict(ok=True)
+            ledger.register('host', 'h', stop=stop, ended=lambda: True)
+            this.clauses['input'] = dict(status='PASS')
+
+        def well(this, ledger):
+            ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True)
+        ev = self.evidence()
+        code, record = self.measured(ev, drops)
+        self.assertEqual((code, record['failures']), (1, ['END_NOT_PROVEN']))
+        self.assertEqual(record['clauses']['input'], dict(status='FAIL', reason='END_NOT_PROVEN'))
+        before, cut, after = self.children(ev)
+        self.assertEqual((cut, len(after)), (0, len(before) + 1))
+        # The three readings, each unknown in its turn: nothing starts; the step fails; the end is not proven.
+        for at, failures in ((0, ['ROUND_INPUT: OSError']), (1, ['CLEANUP_ERROR: children: OSError', 'END_NOT_PROVEN']),
+                             (2, ['CLEANUP_ERROR: proofs: OSError', 'END_NOT_PROVEN'])):
+            answers, started = [proc.children()] * 3, len(self.order)
+            answers[at] = OSError('not read whole')
+            with self.subTest(unknown=at), mock.patch.object(proc, 'children', side_effect=answers):
+                code, record = self.measured(self.evidence(), well)
+                self.assertEqual((code, record['failures']), (1, failures))
+                self.assertEqual('tui-block' in self.order[started:], at > 0)
+
+    def test_s2c_a_child_from_before_the_round_and_the_ledgers_own_are_left_to_their_owners(self):
+        import proc
+        mine = subprocess.Popen(['sleep', '600'])
+        self.addCleanup(mine.wait, 10)
+        self.addCleanup(mine.kill)
+        ev = self.evidence()
+
+        def session(this, ledger):
+            ledger.popen(['sleep', '600'])
+            ledger.register('unit', 'a-pid.service', stop=lambda: None, ended=lambda: True)     # known by a name
+        code, record = self.measured(ev, session)
+        self.assertIsNone(mine.poll())
+        self.assertIn([mine.pid, int(proc.start_time(mine.pid))], self.children(ev)[0])
+        self.assertEqual((code, record['failures'], self.children(ev)[1]), (0, [], 0))
+        row, _ = json.loads((ev / 'm4/tui-block/session.json').read_text())['resources']
+        self.assertEqual((row['ended'], row['stop']), (True, dict(exit=-signal.SIGTERM)), 'not the ledger ended it')
+
     def test_s2c_a_step_that_swallows_its_end_is_ended_again(self):
         import deadline
         with self.assertRaises(deadline.Late):
@@ -1202,9 +1325,9 @@ class T10S2CRound(unittest.TestCase):
         original = tui_setup.slice_state
 
         def slow(*args):
-            time.sleep(0.4)
+            time.sleep(1.2)
             return original(*args)
-        with self.budget(0.2, 5), mock.patch.object(tui_setup, 'slice_state', slow):
+        with self.budget(1, 5), mock.patch.object(tui_setup, 'slice_state', slow):
             code, record = self.measured(self.evidence())
         self.assertNotIn('tui-block', self.order, 'the round started')
         self.assertEqual((code, record['failures'][0], self.reasons(record)), (1, 'ROUND_LATE', ('NOT_RUN', 'ROUND_LATE')))
@@ -1306,8 +1429,7 @@ class T10S2CRound(unittest.TestCase):
         project = clone(self)
         with mock.patch.object(setup, 'envelope', return_value=dict(problems=[])), \
                 mock.patch.object(tui_setup.lifecycle, 'CGROUP_ROOT', Path('/sys/fs/cgroup')), \
-                mock.patch.object(tui_setup, 'slice_state', lambda *_a: 'empty' if priv.child is None
-                                  or priv.child.poll() is not None else 'populated'), \
+                mock.patch.object(tui_setup, 'slice_state', lambda *_a: 'populated' if priv.host_pid else 'empty'), \
                 mock.patch.object(self.round, '_given', lambda *_a: (project, FIXTURE_RUN)), \
                 mock.patch.object(tui_setup.CloneChain, 'command', lambda _self, argv, **_k: said_by_tool20(argv)), \
                 mock.patch.object(tui_path, 'block_expectations', plan), mock.patch.object(self.round, 'drive', drive):
@@ -1448,10 +1570,11 @@ class T10S2CRound(unittest.TestCase):
             self.slice.rmdir()
         for why, change, after in (('a process', lambda: self.populated(True), 'populated'),
                                    ('another slice', replaced, 'unknown'), ('removed', removed, 'empty')):
-            with self.subTest(why), self.budget(0.2, 0.4):
+            with self.subTest(why), self.budget(1, 0.4):
                 def session(this, ledger):
                     this.clauses.update({c: dict(status='PASS') for c in JUDGED})
                     ledger.register('host', 'h', stop=change, ended=lambda: True)
+                    time.sleep(this.end.remaining(floor=0.2) - 0.2)      # the end has less than a step's turn left
                 ev = self.evidence()
                 code, record = self.measured(ev, session)
                 said = json.loads((ev / 'm4/tui-block/session.json').read_text())
