@@ -322,8 +322,18 @@ fn killed(clause: &str, moment: &str, want: &[&str]) -> R {
     let temp = tempfile::Builder::new().prefix("t07s3k-").tempdir()?;
     let said = temp.path().join("said");
     let out = std::fs::File::create(&said)?;
+    // A runner may have started the tests with SIGHUP ignored (`nohup`), and then the terminal's hangup ends nothing. A
+    // process passes that on, so on the direct path, where nothing else stands between the shell and the terminal, it is
+    // so here whoever runs this.
+    let ignored = if transport::is_direct(clause) {
+        "trap '' HUP; exec \"$@\""
+    } else {
+        "exec \"$@\""
+    };
     let mut child = pty::Hoh(
-        std::process::Command::new(std::env::current_exe()?)
+        std::process::Command::new("/bin/sh")
+            .args(["-c", ignored, "sh"])
+            .arg(std::env::current_exe()?)
             .args(["--exact", clause, "--nocapture", "--test-threads=1"])
             .env("TMPDIR", temp.path())
             .env("HOH_T07S3_HOLD", moment)
