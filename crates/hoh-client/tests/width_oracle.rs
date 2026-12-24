@@ -943,6 +943,109 @@ mod tests {
         assert!(refusal(&null).contains("invalid type: null"));
     }
 
+    /// The cases of `live-cases.json`, each put into a stage of what a tmux table holds for U+0041 and handed to `load`,
+    /// which says why it refuses the table: the answers one classifier gives, written on its own, and the file's.
+    fn answers(load: fn(&[u8]) -> Result<(), String>, same: &str, repeated: &str) {
+        let file = repo_root().join("tests/fixtures/terminal-width/live-cases.json");
+        let file: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let (table, at) = tmux_with_live("tmux", |_| ());
+        let with = |edit: &dyn Fn(&mut Value)| -> Result<(), String> {
+            let mut table = table.clone();
+            let mut only = table["observations"][at].clone();
+            edit(&mut only["cases"][1]["before_ruler"]);
+            table["observations"] = serde_json::json!([only]);
+            table["ranges"] = serde_json::json!([{"first": 0x41, "last": 0x41, "observation": 0}]);
+            table["sequences"] = serde_json::json!([]);
+            load(&serde_json::to_vec(&table).unwrap())
+        };
+        let mut wrong = Vec::new();
+        let mut check = |name: String, got: Result<(), String>, want: Option<&str>| {
+            let right = match (&got, want) {
+                (Ok(()), None) => true,
+                (Err(said), Some(reason)) => said.contains(reason),
+                _ => false,
+            };
+            if !right {
+                wrong.push(format!("{name}: {got:?}"));
+            }
+        };
+
+        let cursors = file["cursors"].as_array().unwrap();
+        for case in cursors {
+            let got = with(&|stage| {
+                let mut live = stage["outer"].clone();
+                live["cursor"][1] = case["live"].clone();
+                match case["cells"].as_str().unwrap() {
+                    "equal" => {}
+                    "one differs" => live["cells"][0][2] = serde_json::json!([88]),
+                    other => panic!("{other}"),
+                }
+                stage["outer"]["cursor"][1] = case["outer"].clone();
+                stage["pane"]["cursor"][1] = case["pane"].clone();
+                stage["dsr"][1] = case["pane"].clone();
+                stage["live"] = live;
+            });
+            let want = match case["answer"].as_str().unwrap() {
+                "refused: the same screen" => Some(same),
+                "a live screen" => None,
+                other => panic!("{other}"),
+            };
+            check(case.to_string(), got, want);
+        }
+
+        for case in file["repeated"].as_array().unwrap() {
+            let list = case["list"].as_str().unwrap();
+            let got = with(&|stage| {
+                if list == "live" {
+                    stage["live"] = drifted(stage, true, false);
+                }
+                let cells = stage[list]["cells"].as_array_mut().unwrap();
+                let adds = &case["adds"];
+                assert!(cells.iter().any(|c| c[0] == adds[0] && c[1] == adds[1]));
+                cells.push(adds.clone());
+            });
+            check(case.to_string(), got, Some(repeated));
+        }
+        // As many cells in both, one of `outer` missing in `live` behind the neighbour that stands there twice.
+        let got = with(&|stage| {
+            stage["live"] = stage["outer"].clone();
+            stage["live"]["cells"][1] = stage["live"]["cells"][0].clone();
+        });
+        check("one hidden behind another".to_owned(), got, Some(repeated));
+
+        assert_eq!(wrong, Vec::<String>::new(), "of {} and 5", cursors.len());
+        assert_eq!(cursors.len(), 2 * 9 * 2);
+    }
+
+    /// T07S4-R-150 and R-151 by the loader of the product.
+    #[test]
+    fn t07s4_the_table_loader_answers_the_live_cases() {
+        answers(
+            |bytes| {
+                let loaded = PathTable::from_measurements_json(bytes);
+                loaded.map(|_| ()).map_err(|e| format!("{e:?}"))
+            },
+            "live outer screen is the same as the outer one",
+            "a screen has one cell position twice",
+        );
+    }
+
+    /// T07S4-R-150 and R-151 by the independent reader.
+    #[test]
+    fn t07s4_the_independent_reader_answers_the_live_cases() {
+        answers(
+            |bytes| {
+                let read = std::panic::catch_unwind(|| RawCommittedTable::from_json_bytes(bytes));
+                read.map(|_| ()).map_err(|error| {
+                    let text = error.downcast_ref::<String>().cloned();
+                    text.unwrap_or_else(|| format!("{:?}", error.downcast_ref::<&str>()))
+                })
+            },
+            "live shows what outer shows",
+            "one position twice",
+        );
+    }
+
     fn direct_zhong_cases_with_extra(
         extra: Option<Value>,
     ) -> (Option<u16>, hoh_width_oracle::IndepCaseResults) {
