@@ -142,11 +142,22 @@ thread_local! {
 /// again would spend the budget on the recorder.
 #[cfg(feature = "tui-acceptance")]
 pub(crate) fn activate_committed(kind: Kind) -> R {
-    let path = manifest_path(&platform_id()?);
-    let doc: Value = serde_json::from_slice(&fs::read(&path)?)?;
-    let listed = doc["paths"][kind.id()]["delivery"]
+    let rows = committed_table(&manifest_path(&platform_id()?), kind)?;
+    TABLE.with(|t| t.borrow_mut().rows = rows);
+    ACTIVE.with(|k| k.set(kind));
+    Ok(())
+}
+
+/// The delivery table `path` records for `kind`, of this machine only: what was measured with another tmux, ssh, sshd,
+/// TERM or configuration is not this path's table (S3-4).
+#[cfg(feature = "tui-acceptance")]
+fn committed_table(path: &Path, kind: Kind) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
+    let doc: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let entry = &doc["paths"][kind.id()];
+    let key = "delivery";
+    let listed = entry[key]
         .as_array()
-        .ok_or_else(|| format!("{}: manifest has no delivery table", kind.id()))?;
+        .ok_or_else(|| format!("{}: manifest has no {key} table", kind.id()))?;
     let mut rows = Vec::with_capacity(listed.len());
     for row in listed {
         let sent = unhex(row["sent"].as_str().ok_or("delivery sent")?)?;
@@ -154,11 +165,9 @@ pub(crate) fn activate_committed(kind: Kind) -> R {
         rows.push((sent, received));
     }
     if rows.is_empty() {
-        return Err(format!("{}: empty committed delivery table", kind.id()).into());
+        return Err(format!("{}: empty committed {key} table", kind.id()).into());
     }
-    TABLE.with(|t| t.borrow_mut().rows = rows);
-    ACTIVE.with(|k| k.set(kind));
-    Ok(())
+    Ok(rows)
 }
 
 #[cfg(feature = "tui-acceptance")]
@@ -1463,6 +1472,11 @@ fn launch_direct(
     }
 }
 
+/// The file a pane is tapped to. Without a pane nothing would write it, and what is judged from it would be nothing.
+fn pane_tap(kind: Kind, tap: Option<&Path>) -> R<Option<&Path>> {
+    Ok(tap.filter(|_| kind.tmux()))
+}
+
 fn launch_wrapped(
     kind: Kind,
     world: &World,
@@ -1490,8 +1504,7 @@ fn launch_wrapped(
         tap,
         ..
     } = paths;
-    // Only a tmux path taps the pane. A path on direct or ssh is the test's own file.
-    let pane_tap = tap.filter(|_| kind.tmux());
+    let tap = pane_tap(kind, tap)?;
     env.extend(debug_env(draft, bound, keys, trace));
     for (k, v) in extra {
         env.push(((*k).to_owned(), (*v).to_owned()));
@@ -1510,7 +1523,7 @@ fn launch_wrapped(
     // Dropped before `sup` by every early return: the shell of a launch that failed ends without a wait.
     let mut release = retain.as_deref().map(Release::on_drop);
     let body = if let Some(retain_at) = &retain {
-        let go = pane_tap.is_some().then_some(go.as_path());
+        let go = tap.is_some().then_some(go.as_path());
         let at = sh_quote(&world.project().display().to_string());
         let script = retained_script(&sup, world.root(), retain_at, &app, go, &env)?;
         format!("cd {at}\n{script}")
@@ -1520,14 +1533,14 @@ fn launch_wrapped(
         let mut export =
             |k: &str, v: &str| foreman_env.push_str(&format!("export {k}={}\n", sh_quote(v)));
         export_world(world.root(), &mut export)?;
-        if pane_tap.is_some() {
+        if tap.is_some() {
             export("HOH_GO", &go.display().to_string());
         }
         hoh_body(&world.project(), &foreman, &foreman_env, &env)
     };
     fs::write(&script, pane_script(&body))?;
     let mut child = spawn_kind(kind, pty, world, &mut sup, &script)?;
-    if let Some(tap) = pane_tap {
+    if let Some(tap) = tap {
         let sock = sup.tmux_socket.clone().ok_or("tmux socket")?;
         let out = Command::new(tmux_bin()?)
             .arg("-S")
@@ -2858,6 +2871,63 @@ mod retain_tests {
 
     /// S3-10 (T07S3-R-106). hoh reads the Enter that ends it and is reaped before its queue is looked at: the key
     /// arrived, and there is no queue left. Any other key's wait still fails on a process that is not there.
+    #[test]
+    fn t07s4b2c_a_tap_needs_a_pane() {
+        let at = Path::new("s3.tap");
+        for mouse in [false, true] {
+            for kind in [Kind::Tmux { mouse }, Kind::SshTmux { mouse }] {
+                assert_eq!(pane_tap(kind, Some(at)).ok(), Some(Some(at)));
+            }
+        }
+        for kind in [Kind::Direct, Kind::Ssh] {
+            let refused = pane_tap(kind, Some(at)).expect_err("a tap without a pane");
+            assert!(refused.to_string().contains("needs a tmux path"));
+            assert_eq!(pane_tap(kind, None).ok(), Some(None));
+        }
+    }
+
+    /// S3-4 (T07S3-R-153): one field of the path's record that is not this machine's, and no clause runs with its table.
+    #[test]
+    fn t07s4b2c_a_clause_takes_only_this_machine_s_table() -> R {
+        let committed = manifest_path(&platform_id()?);
+        let doc: Value = serde_json::from_slice(&fs::read(&committed)?)?;
+        let dir = tempfile::tempdir()?;
+        let copy = dir.path().join("manifest.json");
+        let of = |doc: &Value, kind: Kind| -> R<_> {
+            fs::write(&copy, doc.to_string())?;
+            committed_table(&copy, kind)
+        };
+        let mouse = false;
+        for (kind, fields) in [
+            (Kind::Direct, &["term", "terminal"][..]),
+            (Kind::Ssh, &["term", "sshd", "wrapper"]),
+            (Kind::Tmux { mouse }, &["terminal", "tmux_config_sha256"]),
+            (
+                Kind::SshTmux { mouse },
+                &["terminal", "sshd", "wrapper", "tmux_config_sha256"],
+            ),
+        ] {
+            assert!(!of(&doc, kind)?.is_empty());
+            for field in fields {
+                let mut other = doc.clone();
+                let entry = &mut other["paths"][kind.id()][*field];
+                match entry.get("version").is_some() {
+                    true => entry["version"] = json!("another"),
+                    false => *entry = json!("another"),
+                }
+                let refused = of(&other, kind).expect_err(field).to_string();
+                assert!(refused.contains(&format!("{field} is ")), "{refused}");
+            }
+        }
+        // And the table of the variant asked for.
+        let mut other = doc;
+        other["paths"]["tmux"]["mouse_on_delivery"] = json!([{"sent": "0d", "received": "0a"}]);
+        let on = of(&other, Kind::Tmux { mouse: true })?;
+        assert_eq!(on, [(vec![0x0d], vec![0x0a])]);
+        assert_ne!(of(&other, Kind::Tmux { mouse })?, on);
+        Ok(())
+    }
+
     #[test]
     fn t07s4b2c_a_key_that_ends_the_application_is_delivered_when_it_is_gone() -> R {
         let mut child = Command::new("/bin/sleep")
