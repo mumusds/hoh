@@ -1336,7 +1336,8 @@ fn ask(
 }
 
 impl Asked {
-    /// The command with the scan's arguments where cargo put the mark.
+    /// The command with the scan's arguments where cargo put the mark. It runs without cargo's lock: cargo counted the mark
+    /// into the names of the files it writes, so none of them is one that cargo or another rustc reads.
     fn rustc(&self, scan_args: &[String]) -> Command {
         let mut c = Command::new(&self.args[0]);
         c.args(&self.args[1..self.mark])
