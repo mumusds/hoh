@@ -182,9 +182,10 @@ impl Plan {
         row(self.bytes, &self.nonce, i)
     }
 
-    /// The events of one burst: enough to cover the inputs' schedule with a tail.
+    /// The events of one burst: enough to cover the inputs' schedule with a tail. The component's 40 inputs get 10 s, not the
+    /// 1.2 s of their schedule: a debug build on a CI machine took up to 3.9 s for them.
     fn events(&self) -> u64 {
-        if self.inputs == 1000 { 1300 } else { 120 }
+        if self.inputs == 1000 { 1300 } else { 400 }
     }
 
     pub(super) fn validate_options(&self, opts: &Opts, project: &Path) -> R {
@@ -1314,7 +1315,7 @@ mod tests {
                 let ask: Value = serde_json::from_slice(&raw).unwrap();
                 assert_eq!(
                     ask,
-                    json!({"size": self.size.name(), "events": 120, "rate": 40})
+                    json!({"size": self.size.name(), "events": 400, "rate": 40})
                 );
                 if self.served.is_empty() {
                     let keys = self.seen.keys.load(Ordering::SeqCst);
