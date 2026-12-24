@@ -1,7 +1,7 @@
 # After m4measure_bound::BOUND. The loaded perturbation A/B (B7; plan section 6; tui_perturb.loaded_facts): argv after the
 # repository: root hoh exe pairs inputs design. Each arm has a private manager, a small prepared project and its own host.
-# Run t10-block first (it finds its block among the newest entries), then repeat the default inputs with a fresh attach
-# and a burst per size. The arms differ only by --no-capture. A numeric design collects facts only, "judge" requires B5.
+# Run t10-block first (it finds its block among the newest entries), then run unpaced pairs on the same host and
+# appender. Each half has a fresh attach and a burst per size. A numeric design collects facts only, "judge" requires B5.
 import shutil
 import time
 import uuid
@@ -66,10 +66,9 @@ def unpaced(chain, d, plan, first):
     return todo
 
 
-def arm(root, hoh, exe, capture, inputs, repeats):
-    """One arm: (its run directories, the watch of each)."""
+def arm(root, hoh, exe, settings, inputs):
+    """The session followed by the unpaced attaches in execution order: directories, watches and durations."""
     root.mkdir()
-    extra = ('--no-capture',) if capture == 'off' else ()
     p = private.Private(root, uuid.uuid4().hex[:16], register=[].append)
     dirs, watches, seconds = {}, {}, {}
     try:
@@ -94,7 +93,8 @@ def arm(root, hoh, exe, capture, inputs, repeats):
                 chain.produce()
                 block = chain.build()
                 chain.end_load = lambda: dict(state=None)       # keep the appender for all unpaced groups
-                for n in range(1, repeats + 2):
+                for n, capture in enumerate(settings, 1):
+                    extra = ('--no-capture',) if capture == 'off' else ()
                     name = 'session' if n == 1 else f'unpaced-{n - 1}'
                     started = time.monotonic()
                     seen = {}
@@ -113,6 +113,7 @@ def arm(root, hoh, exe, capture, inputs, repeats):
                                          extra=('--plan', d / 'plan.json', *extra), **watched(name))
                     setup.check(name, seen['driver_exit'] == 0, (seen['driver_exit'], (
                         dirs[name] / 'driver.stderr').read_text(errors='replace')[-1500:]))
+                    # Both producers' pidfds must be ready before the next attach, including after capture write-out.
                     watches[name] = watches[name].result()
                     seconds[name] = time.monotonic() - started
                     # The manager's end takes its directory: the run's files are read from a copy.
@@ -146,17 +147,26 @@ def refused(k, name, d, exe, capture, facts):
 def loaded(root, hoh, exe, pairs, inputs, design):
     arms, wrong = [], []
     repeats = tui_perturb.loaded_repeats() if design == 'judge' else int(design)
-    for k, capture in enumerate(tui_perturb.order(pairs)):
-        at = root / f'arm{k}'
-        dirs, watches, seconds = arm(at, hoh, exe, capture, inputs, repeats)
-        groups = [dirs[f'unpaced-{i}'] for i in range(1, repeats + 1)]
-        facts = tui_perturb.loaded_facts(groups, dirs['session'], capture, watches, inputs)
+    for index, capture in enumerate(tui_perturb.order(pairs), 1):
+        at = root / f'arm{index}'
+        settings = [capture, *tui_perturb.unpaced_order(index, repeats)]
+        dirs, watches, seconds = arm(at, hoh, exe, settings, inputs)
+        groups = [dirs[f'unpaced-{i}'] for i in range(1, 2 * repeats + 1)]
+        facts = tui_perturb.loaded_facts(groups, dirs['session'], capture, watches, inputs, arm=index)
         arms.append(dict(facts, seconds=seconds))
-        for name, d in dirs.items():
-            wrong += refused(k, name, d, exe, capture, facts)
+        for (name, d), setting in zip(dirs.items(), settings, strict=True):
+            wrong += refused(index, name, d, exe, setting, facts)
         shutil.rmtree(at)                        # the arm's own directory, made above
-    verdict = tui_perturb.loaded_verdict(arms, pairs) if design == 'judge' and not wrong else None
-    print(json.dumps(dict(pairs=pairs, inputs=inputs, repeats=repeats, arms=arms, wrong=wrong, verdict=verdict)))
+    study = verdict = None
+    if not wrong and design == 'judge':
+        try:
+            verdict = tui_perturb.loaded_verdict(arms, pairs)
+        except tui_perturb.Unusable as error:
+            wrong.append(str(error))  # Preserve the arms and the B5.3 diagnostic even on a stop.
+    elif not wrong and pairs == tui_perturb.PAIRS:
+        study = tui_perturb.loaded_study(arms, repeats)
+    print(json.dumps(dict(pairs=pairs, inputs=inputs, repeats=repeats, arms=arms, wrong=wrong,
+                          study=study, verdict=verdict)))
 
 
 try:

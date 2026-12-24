@@ -3,7 +3,9 @@
 tui_perturb reads both arms with one reader of their live journals, checks paired p95 and per-size rate bounds, and gives no
 Model: an off arm stays refused by every converter. The arms are run by crates/hoh-app/tests/m4measure_tui.rs."""
 import json, math, random, shutil, statistics, subprocess, sys, tempfile, time, unittest
+from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 from helpers import ROOT
 
 sys.path.insert(0, str(ROOT / 'scripts/product/m4measure'))
@@ -46,11 +48,12 @@ class B7Rate(unittest.TestCase):
         with self.assertRaises(tui_perturb.Unusable):
             tui_perturb.verdict(self.sample([0] * tui_perturb.QUIET_PAIRS, alternate=False))
 
-    def test_b5_no_loaded_judgment_on_dependent_repeats(self):
+    def test_b5_no_loaded_judgment_before_lead_study(self):
         # B5 stops before a formal arm can be launched, even if all its measurements would be good.
         self.assertIsNone(tui_perturb.LOADED_REPEATS)
-        with self.assertRaisesRegex(tui_perturb.Unusable, 'B5'):
-            tui_perturb.loaded_verdict([])
+        for operation in (tui_perturb.loaded_repeats, lambda: tui_perturb.loaded_verdict([])):
+            with self.assertRaisesRegex(tui_perturb.Unusable, 'B5.4.*lead'):
+                operation()
 
     def test_one_sided_t_and_sample_sd(self):
         # One-sided 95% Student critical values (df 11, 23, 35, 47), rounded to 6 decimals.
@@ -205,10 +208,10 @@ class T10S2BR6CPerturb(unittest.TestCase):
 
 
 class T10S2CPerturb(unittest.TestCase):
-    """The loaded A/B (S2-C): one session and one unpaced group read from their live journals. The logs
+    """The loaded A/B (S2-C): one session and one unpaced pair read from their live journals. The logs
     are test_m4measure_t10.py's: 40 inputs a size, 30 ms apart, each seen after 2 ms, under an event every 25 ms."""
 
-    def arm(self, capture='on', unpaced=None, session=None, inputs=40, logged=lambda at: at):
+    def arm(self, capture='on', unpaced=None, session=None, inputs=40, logged=lambda at: at, second=None):
         import test_m4measure_t10 as t10
 
         def before(_p, d):
@@ -217,30 +220,35 @@ class T10S2CPerturb(unittest.TestCase):
         loads = {size: t10.every_25_ms(size) for size in t10.SIZES}
         # The second size's first unpaced input is its resize, 190 ms before the others.
         early = {size: [t - 250 * MS for t in load] for size, load in loads.items()}
-        runs = dict(unpaced=t10.paced_run(unpaced or early, logged=logged),
-                    session=t10.paced_run(session or loads, before=before, logged=logged))
+        runs = {'session': t10.paced_run(session or loads, before=before, logged=logged),
+                'unpaced-1': t10.paced_run(unpaced or early, logged=logged),
+                'unpaced-2': t10.paced_run(second or early, logged=logged)}
         with tempfile.TemporaryDirectory(prefix='m4t10c2-') as parent:
             dirs, watches = {}, {}
             for name, (p, d) in runs.items():
+                setting = capture if name != 'unpaced-2' else ('off' if capture == 'on' else 'on')
                 dirs[name] = Path(parent) / name
                 dirs[name].mkdir()
                 for producer, lines in (('proxy', p), ('driver', d)):
                     (dirs[name] / f'{producer}.jsonl').write_text(''.join(
-                        json.dumps(line) + '\n' for line in edit(lines, 'begin', capture=capture)))
+                        json.dumps(line) + '\n' for line in edit(lines, 'begin', capture=setting)))
                 watches[name] = dict(ended_mono_ns=dict(proxy=nth(p, 'swap_back')['mono_ns'] + MS,
                                                         driver=nth(d, 'proxy_exit')['mono_ns'] + MS),
                                      memory_peak_bytes=1, rss_peak_bytes=dict(proxy=2, driver=3), loadavg={})
-            watches['unpaced-1'] = watches.pop('unpaced')
-            return tui_perturb.loaded_facts([dirs['unpaced']], dirs['session'], capture, watches, inputs)
+            return tui_perturb.loaded_facts([dirs['unpaced-1'], dirs['unpaced-2']], dirs['session'], capture,
+                                            watches, inputs, arm=1 if capture == 'on' else 2)
 
     def test_s2c_perturbation_facts_of_the_loaded_scenario(self):
         import test_m4measure_t10 as t10
         on, off = self.arm('on'), self.arm('off')
-        self.assertEqual(sorted(on), ['capture', 'event_p95', 'load', 'merge_windows', 'paced', 'paging', 'unpaced',
+        self.assertEqual(sorted(on), ['arm', 'capture', 'event_p95', 'load', 'merge_windows', 'paced', 'paging', 'unpaced',
                                       'watched'])
-        self.assertEqual({k: v for k, v in on.items() if k not in ('capture', 'watched', 'unpaced')},
-                         {k: v for k, v in off.items() if k not in ('capture', 'watched', 'unpaced')})
+        self.assertEqual({k: v for k, v in on.items() if k not in ('arm', 'capture', 'watched', 'unpaced')},
+                         {k: v for k, v in off.items() if k not in ('arm', 'capture', 'watched', 'unpaced')})
         self.assertEqual(on['unpaced'][0]['sizes'], off['unpaced'][0]['sizes'])
+        for arm, order in ((on, ['on', 'off']), (off, ['off', 'on'])):
+            self.assertEqual([h['watched']['capture'] for h in arm['unpaced']], order)
+            self.assertEqual([h['arm'] for h in arm['unpaced']], [arm['arm']] * 2)
         for size in judge.TERMINAL_SIZES:
             # 40 starts over 39 slots; the span of the unpaced figure ends at the last one's frame.
             self.assertEqual((on['paced'][size]['p95_ns'], on['paced'][size]['rate_hz']), (2 * MS, 33.333))
@@ -248,7 +256,7 @@ class T10S2CPerturb(unittest.TestCase):
         self.assertEqual((on['unpaced'][0]['sizes']['80x24']['inputs'], on['unpaced'][0]['sizes']['80x24']['p95_ns']), (40, 2 * MS))
         self.assertAlmostEqual(on['unpaced'][0]['sizes']['80x24']['rate_per_s'], 40 / 1.172)
         # A gap counts from the line before the earlier write (E7): one period longer than the 25 ms.
-        for item in (on, off, on['unpaced'][0], off['unpaced'][0]):
+        for item in (on, off, *on['unpaced'], *off['unpaced']):
             self.assertEqual(item['load'], dict.fromkeys(judge.TERMINAL_SIZES, 50 * MS))
         # The one page (30 ms) and the attach to the first screen, one p95 over both.
         self.assertEqual((on['paging']['pages'], on['paging']['p95_ns']), (1, max(30 * MS, on['paging']['first_screen_ns'])))
@@ -267,7 +275,7 @@ class T10S2CPerturb(unittest.TestCase):
         # lines come 1 us after it: by the lines' own times the load covers the inputs.
         import test_m4measure_t10 as t10
         answer = t10.FIRST_AT['180x40'] + 1172 * MS
-        for run, lead in (('unpaced', 250 * MS), ('session', 0)):
+        for run, lead in (('unpaced', 250 * MS), ('second', 250 * MS), ('session', 0)):
             whole = {size: [t - lead for t in t10.every_25_ms(size)] for size in t10.SIZES}
             late = lambda at: at + 65_508  # noqa: E731
             self.arm(**{run: dict(whole, **{'180x40': whole['180x40'] + [answer + 90 * MS]})}, logged=late)
@@ -276,25 +284,121 @@ class T10S2CPerturb(unittest.TestCase):
                 self.arm(**{run: whole}, logged=late)
 
 
+class LoadedPairing(unittest.TestCase):
+    """DC-B7-RATE B5.1-5.5. Six hosts, no capture cost. Pairing across hosts would add 14 points of noise."""
+
+    @staticmethod
+    def hosts(k):
+        speeds = (82., 100., 100., 96., 110., 100.)
+        arms = []
+        for i, (capture, speed) in enumerate(zip(('on', 'off', 'off', 'on', 'on', 'off'), speeds, strict=True), 1):
+            load = dict.fromkeys(judge.TERMINAL_SIZES, 50 * MS)
+            paced = {size: dict(rate_hz=33., p95_ns=MS) for size in judge.TERMINAL_SIZES}
+            runs = []
+            for j in range(1, k + 1):
+                for setting in (('off', 'on') if (i + j) % 2 else ('on', 'off')):
+                    sizes = {s: dict(rate_per_s=speed, p95_ns=MS) for s in judge.TERMINAL_SIZES}
+                    runs.append(dict(arm=i, repetition=j, watched=dict(capture=setting), sizes=sizes, load=load.copy()))
+            arms.append(dict(arm=i, capture=capture, paced=paced, paging=dict(p95_ns=MS), unpaced=runs, load=load))
+        return arms
+
+    def test_fourteen_points_between_hosts_no_capture_cost(self):
+        for k in (4, 8):
+            with self.subTest(k=k), patch.object(tui_perturb, 'LOADED_REPEATS', k):
+                arms = self.hosts(k)
+                speeds = [a['unpaced'][0]['sizes']['180x40']['rate_per_s'] for a in arms]
+                old = [(speeds[b] - speeds[a]) / speeds[b] for a, b in ((0, 1), (3, 2), (4, 5))]
+                self.assertAlmostEqual(statistics.stdev(old), .14)
+                self.assertEqual(tui_perturb.rate_bound(old * k)['status'], 'UNDECIDED')
+                got = tui_perturb.loaded_verdict(arms)
+                self.assertEqual(got['status'], 'WITHIN')
+                for size in judge.TERMINAL_SIZES:
+                    self.assertEqual(got['rates'][size]['n'], 6 * k)
+                    self.assertEqual(got['variance'][size]['means'], [0.] * 6)
+                    self.assertEqual([r['rate_drop'] for r in got['rows']
+                                      if r['scenario'] == 'unpaced' and r['size'] == size], [0.] * (6 * k))
+
+    def test_refuse_foreign_half_even_with_matching_capture_and_position(self):
+        with patch.object(tui_perturb, 'LOADED_REPEATS', 4):
+            arms = self.hosts(4)
+            arms[2]['unpaced'][3] = arms[0]['unpaced'][3]
+            with self.assertRaisesRegex(tui_perturb.Unusable, 'arm'):
+                tui_perturb.loaded_verdict(arms)
+
+    def test_order_alternates_by_arm_and_pair(self):
+        for i in range(1, 7):
+            expected = ['on', 'off', 'off', 'on'] if i % 2 else ['off', 'on', 'on', 'off']
+            self.assertEqual(tui_perturb.unpaced_order(i, 4), expected * 2)
+        with patch.object(tui_perturb, 'LOADED_REPEATS', 4):
+            for index, start in ((0, 2), (1, 0), (5, 6)):
+                arms = self.hosts(4)
+                runs = arms[index]['unpaced']
+                runs[start:start + 2] = reversed(runs[start:start + 2])
+                with self.subTest(index=index, start=start), self.assertRaisesRegex(tui_perturb.Unusable, 'order'):
+                    tui_perturb.loaded_verdict(arms)
+
+    def test_missing_half_or_wrong_k(self):
+        arms = self.hosts(4)
+        arms[-1]['unpaced'].pop()
+        with patch.object(tui_perturb, 'LOADED_REPEATS', 4):
+            for wrong in (arms, self.hosts(8)):
+                with self.assertRaises(tui_perturb.Unusable):
+                    tui_perturb.loaded_verdict(wrong)
+        for k in (True, 2, 4., 6, 12):
+            with self.subTest(k=k), patch.object(tui_perturb, 'LOADED_REPEATS', k):
+                with self.assertRaises(tui_perturb.Unusable):
+                    tui_perturb.loaded_repeats()
+
+    def test_between_component_subtracts_within_over_k(self):
+        # Six means 0, 0, 0, 0, 0, 6. Each sample variance is 2.
+        groups = [[m - 1., m - 1., m, m + 2.] for m in (0., 0., 0., 0., 0., 6.)]
+        got = tui_perturb.process_variance(groups)
+        self.assertEqual(got['means'], [0.] * 5 + [6.])
+        self.assertEqual((got['within'], got['between']), (2., 5.5))
+        self.assertTrue(got['clustered'])
+        self.assertEqual(tui_perturb.process_variance([groups[0]] * 6)['between'], 0.)
+        for wrong in (groups[:-1], [*groups[:-1], groups[-1][1:]], [[0.] * 6] * 6):
+            with self.assertRaises(tui_perturb.Unusable):
+                tui_perturb.process_variance(wrong)
+
+    def test_clustered_series_stops_even_with_good_rate(self):
+        arms = self.hosts(4)
+        for run in arms[-1]['unpaced']:
+            if run['watched']['capture'] == 'on':
+                run['sizes']['180x40']['rate_per_s'] = 99.
+        study = tui_perturb.loaded_study(arms, 4)
+        self.assertNotIn('rates', study)
+        self.assertFalse(study['variance']['80x24']['clustered'])
+        self.assertEqual(study['variance']['180x40']['means'], [0.] * 5 + [.01])
+        with patch.object(tui_perturb, 'LOADED_REPEATS', 4), self.assertRaisesRegex(tui_perturb.Unusable, 'B5.3.*180x40'):
+            tui_perturb.loaded_verdict(arms)
+
+    def test_check_gap_of_both_halves(self):
+        with patch.object(tui_perturb, 'LOADED_REPEATS', 4):
+            for half in range(8):
+                arms = self.hosts(4)
+                arms[4]['unpaced'][half]['load']['80x24'] = 250 * MS + 1
+                with self.subTest(half=half), self.assertRaisesRegex(tui_perturb.Unusable, 'load gap'):
+                    tui_perturb.loaded_verdict(arms)
+
+
 class LoadedBounds(unittest.TestCase):
     def setUp(self):
-        from copy import deepcopy
-        from unittest.mock import patch
-        # Synthetic independent groups exercise the arithmetic despite the B5 stop on the real machine.
+        # A synthetic design, independent of the lead's choice after the study.
         self.enterContext(patch.object(tui_perturb, 'LOADED_REPEATS', 8))
         self.good = [T10S2CPerturb().arm(capture) for capture in ('on', 'off')]
         self.arms = []
-        for arm in self.good + self.good[::-1] + self.good:
-            item = deepcopy(arm)
-            item['unpaced'] = [dict(deepcopy(arm['unpaced'][0]), repetition=i + 1)
-                                for i in range(tui_perturb.LOADED_REPEATS)]
+        for i, arm in enumerate(self.good + self.good[::-1] + self.good, 1):
+            item = dict(deepcopy(arm), arm=i)
+            item['unpaced'] = [dict(deepcopy(half), arm=i, repetition=j)
+                               for j in range(1, tui_perturb.LOADED_REPEATS + 1)
+                               for half in self.good[(i + j) % 2]['unpaced']]
             self.arms.append(item)
 
     def test_s2c_each_loaded_scenario_is_held_to_its_own_bounds(self):
-        from copy import deepcopy
         got = tui_perturb.loaded_verdict(self.arms)
         k = tui_perturb.LOADED_REPEATS
-        self.assertEqual((got['status'], len(got['rows'])), ('WITHIN', 3 * (3 + 2 * k)))
+        self.assertEqual((got['status'], len(got['rows'])), ('WITHIN', 3 * 3 + 6 * 2 * k))
         self.assertEqual(got['bounds'], dict(p95_diff_ns=10 * MS, rate_drop=0.05))
         self.assertEqual((got['event_p95']['status'], got['merge_windows']['status']), ('NOT_RUN', 'NOT_RUN'))
         half = {'rate_hz': self.good[0]['paced']['80x24']['rate_hz'] / 2}
@@ -314,7 +418,7 @@ class LoadedBounds(unittest.TestCase):
                 got = tui_perturb.loaded_verdict(arms)
                 self.assertEqual(got['status'], 'WITHIN' if ok else 'OUTSIDE')
                 out = [(r['pair'], r['scenario'], r['size']) for r in got['rows'] if not r['p95_within']]
-                self.assertEqual(out, [] if ok else [(2, scenario, size)])
+                self.assertEqual(out, [] if ok else [(4 if scenario == 'unpaced' else 2, scenario, size)])
 
     def test_s2c_matching_repeats_and_signed_drops(self):
         k = tui_perturb.LOADED_REPEATS
@@ -322,21 +426,20 @@ class LoadedBounds(unittest.TestCase):
             for arm in self.arms:
                 for item in arm['unpaced']:
                     speed = 100. + item['repetition']
-                    item['sizes']['180x40']['rate_per_s'] = speed * (1 - drop if arm['capture'] == 'on' else 1)
+                    item['sizes']['180x40']['rate_per_s'] = speed * (1 - drop if item['watched']['capture'] == 'on' else 1)
             got = tui_perturb.loaded_verdict(self.arms)
             self.assertEqual(got['status'], status)
             self.assertEqual(got['rates']['80x24']['status'], 'WITHIN')
-            self.assertEqual(got['rates']['180x40']['n'], 3 * k)
+            self.assertEqual(got['rates']['180x40']['n'], 6 * k)
             rows = [r for r in got['rows'] if r['scenario'] == 'unpaced' and r['size'] == '180x40']
             self.assertEqual([(r['pair'], r['repetition']) for r in rows],
-                             [(p, j) for p in (1, 2, 3) for j in range(1, k + 1)])
+                             [(p, j) for p in range(1, 7) for j in range(1, k + 1)])
             for r in rows:
                 self.assertAlmostEqual(r['rate_drop'], drop)
         self.arms[-1]['unpaced'][-1]['sizes']['180x40']['rate_per_s'] *= 2
         self.assertEqual(tui_perturb.loaded_verdict(self.arms)['status'], 'UNDECIDED')
 
     def test_s2c_refuse_incomplete_or_out_of_order(self):
-        from copy import deepcopy
         good = self.arms
         for arms in (good[:-2], good[::-1], good[:2] * 3, [None] * 6):
             with self.assertRaises(tui_perturb.Unusable):
@@ -369,7 +472,6 @@ class LoadedBounds(unittest.TestCase):
                 tui_perturb.loaded_verdict(arms, pairs=pairs)
 
     def test_s2c_check_every_load_gap(self):
-        from copy import deepcopy
         from tui_judge import MAX_LOAD_GAP_NS
         for gap, ok in ((MAX_LOAD_GAP_NS, True), (0, True), (MAX_LOAD_GAP_NS + 1, False), (-1, False), (None, False),
                         (True, False), (1.0, False)):
@@ -399,7 +501,6 @@ class T05Perturb(unittest.TestCase):
             return tui_perturb.facts(Path(parent), capture, watch, 100, blocks=plan)
 
     def test_012_01_t05_perturbation_never_pools_kinds_or_pairs(self):
-        from copy import deepcopy
         from test_m4measure_t05 import KINDS
 
         try:

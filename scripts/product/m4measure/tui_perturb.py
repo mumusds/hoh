@@ -9,7 +9,7 @@ by every converter (tui_rules R4 `run.capture`). Each p95 difference is bounded.
 95% bound. These bounds check the instrument. Only WITHIN passes, with no retry.
 
 `loaded_facts` and `loaded_verdict` hold the same two arms to the same bounds under the event load (S2-C): the scenario
-t10-block's paced inputs, repeated unpaced groups inside bursts, and the attach with its paging.
+t10-block's paced inputs and paging across arms, and unpaced pairs inside each arm on the same host and appender.
 T05 keeps its own three on-off pairs and its per-kind verdict.
 
 `Watch` is what the journals cannot say, read the same way in both arms: the slice's `memory.current`, each producer's peak
@@ -37,7 +37,7 @@ from deadline import Deadline
 ARMS = ('on', 'off')
 PAIRS = 3
 QUIET_PAIRS = 48  # DC-B7-RATE B3, docs/m4-fixture-verification.md
-LOADED_REPEATS = None  # B5 stop: the study found dependent repetitions at 180x40.
+LOADED_REPEATS = None  # B5.4: only the lead's quiet-machine study can fix k (4 or 8).
 _DEFAULT_PAIRS = object()
 # Student's t, one-sided 95%, keyed by sample size (df = n - 1). Fixed design choices only.
 T95 = {12: 1.795884819, 24: 1.713871528, 36: 1.689572458, 48: 1.677926722}
@@ -102,7 +102,12 @@ def _sizes(run, inputs: int) -> dict:
     return sizes
 
 
-def loaded_facts(unpaced: list[Path], session: Path, arm: str, watches: dict, inputs: int) -> dict:
+def unpaced_order(arm: int, repeats: int) -> list[str]:
+    """One-based arm in execution order. Flip the starting setting between arms and between neighbouring pairs."""
+    return [setting for i in range(repeats) for setting in (ARMS if (arm + i) % 2 else ARMS[::-1])]
+
+
+def loaded_facts(unpaced: list[Path], session: Path, capture: str, watches: dict, inputs: int, *, arm: int) -> dict:
     """The numbers of one arm of the loaded A/B (S2-C, plan section 6), from the live journals of all its runs, or Unusable:
 
     - `unpaced`: the default plan's inputs, `inputs` a size, each sent once the one before it was seen, inside one burst a
@@ -113,12 +118,24 @@ def loaded_facts(unpaced: list[Path], session: Path, arm: str, watches: dict, in
 
     All runs' inputs of a size lie inside their load by the proxy's event lines (tui_judge.pace_clause's own rule). What
     needs an event's marker on the screen is not run before S3-A."""
-    out = dict(capture=arm, unpaced=[])
-    for i, path in enumerate(unpaced, 1):
-        both, run, watch = _read(path, arm, watches[f'unpaced-{i}'])
+    def read(path, setting):
+        watch = watches[path.name]
+        both, run, measured = _read(path, setting, watch)
+        measured.update(begin_mono_ns=both.one('driver', 'begin').mono_ns, ended_mono_ns=watch['ended_mono_ns'])
+        return both, run, measured
+
+    if not unpaced or len(unpaced) % 2:
+        raise Unusable('incomplete unpaced pair')
+    out = dict(arm=arm, capture=capture, unpaced=[])
+    settings = unpaced_order(arm, len(unpaced) // 2)
+    for i, (path, setting) in enumerate(zip(unpaced, settings, strict=True), 1):
+        if path != session.with_name(f'unpaced-{i}'):
+            raise Unusable(f'arm {arm}: foreign or out-of-order attach')
+        both, run, watch = read(path, setting)
         spans = {size: (len(mine), mine[0].start, mine[-1].start, mine[-1].visible) for size, mine in run['samples'] if mine}
-        out['unpaced'].append(dict(repetition=i, sizes=_sizes(run, inputs), load=_covered(both, spans), watched=watch))
-    both, run, second = _read(session, arm, watches['session'])
+        out['unpaced'].append(dict(arm=arm, repetition=(i + 1) // 2, sizes=_sizes(run, inputs),
+                                   load=_covered(both, spans), watched=watch))
+    both, run, session_watch = read(session, capture)
     paced = dict(run['paced'])
     if set(paced) != set(judge.TERMINAL_SIZES) or any(len(rows) < inputs or None in [r[2] for r in rows]
                                                       for rows in paced.values()):
@@ -131,7 +148,7 @@ def loaded_facts(unpaced: list[Path], session: Path, arm: str, watches: dict, in
         raise Unusable('no page of the session')
     screen = run['attach'][1] - run['attach'][0]
     out['paging'] = dict(first_screen_ns=screen, pages=len(pages), p95_ns=judge.p95([screen, *pages]))
-    return dict(out, watched=second, event_p95=dict(NOT_YET), merge_windows=dict(NOT_YET))
+    return dict(out, watched=session_watch, event_p95=dict(NOT_YET), merge_windows=dict(NOT_YET))
 
 
 def _covered(both, spans: dict) -> dict:
@@ -219,39 +236,87 @@ def _check_load(run):
             raise Unusable(f'{size}: invalid load gap')
 
 
+def _checked_k(k):
+    if type(k) is not int or k not in (4, 8):
+        raise Unusable('DC-B7-RATE B5.2: expected 4 or 8 unpaced pairs per arm')
+    return k
+
+
 def loaded_repeats() -> int:
-    """Refuse the formal row before launch as well as at judgment when B5 has no independent design."""
+    """Refuse the formal row before launch as well as at judgment."""
     if LOADED_REPEATS is None:
-        raise Unusable('DC-B7-RATE B5: between-process variation exceeds within-process variation at 180x40')
-    return LOADED_REPEATS
+        raise Unusable("DC-B7-RATE B5.4: awaiting the lead's documented study on a quiet machine")
+    return _checked_k(LOADED_REPEATS)
 
 
-def loaded_verdict(arms: list, pairs: int = PAIRS) -> dict:
-    """One paced session per arm (scheduled rate reported only). Match unpaced repetition i to i in the other arm."""
-    repeats = loaded_repeats()
-    if type(pairs) is not int or pairs != PAIRS:
-        raise Unusable('expected three loaded pairs')
+def process_variance(groups: list[list[float]]) -> dict:
+    """B5.3: the paired drops of one size, grouped by host in execution order. Sample variances, including of the means."""
+    if len(groups) != 2 * PAIRS:
+        raise Unusable('expected six process series')
+    k = _checked_k(len(groups[0]))
+    if any(len(g) != k or any(type(x) is not float or not math.isfinite(x) for x in g) for g in groups):
+        raise Unusable('incomplete or invalid process series')
+    means = [statistics.mean(g) for g in groups]
+    within = statistics.mean(statistics.variance(g) for g in groups)
+    between = max(0., statistics.variance(means) - within / k)
+    return dict(means=means, within=within, between=between, clustered=between > within)
+
+
+def _unpaced_rows(arm, index, repeats):
+    runs = arm['unpaced']
+    if type(arm['arm']) is not int or arm['arm'] != index:
+        raise Unusable('loaded arms out of order')
+    if not isinstance(runs, list) or len(runs) != 2 * repeats:
+        raise Unusable('wrong number of unpaced attaches')
+    settings = unpaced_order(index, repeats)
+    for i, half in enumerate(runs):
+        if type(half['arm']) is not int or half['arm'] != index:
+            raise Unusable(f'arm {index}: foreign half')
+        if (type(half['repetition']) is not int or half['repetition'] != i // 2 + 1
+                or half['watched']['capture'] != settings[i]):
+            raise Unusable(f'arm {index}: unpaced attaches out of order')
+        _check_load(half)
+    for i in range(0, len(runs), 2):
+        first, second = runs[i:i + 2]
+        on, off = (first, second) if settings[i] == 'on' else (second, first)
+        for size in judge.TERMINAL_SIZES:
+            yield _row(index, 'unpaced', size, on['sizes'][size], off['sizes'][size], repetition=i // 2 + 1)
+
+
+def loaded_study(arms: list, repeats: int) -> dict:
+    """A complete six-host design. Report all pairs and the variance components without judging the rate."""
+    _checked_k(repeats)
     rows = []
     try:
         for pair, on, off in _paired(arms, PAIRS):
-            for arm in (on, off):
-                _check_load(arm)
-                runs = arm['unpaced']
-                if not isinstance(runs, list) or len(runs) != repeats:
-                    raise Unusable('wrong number of unpaced groups')
-                for i, run in enumerate(runs, 1):
-                    if type(run['repetition']) is not int or run['repetition'] != i:
-                        raise Unusable('unpaced groups out of order')
-                    _check_load(run)
+            _check_load(on)
+            _check_load(off)
             for size in judge.TERMINAL_SIZES:
                 rows.append(_row(pair, 'paced', size, on['paced'][size], off['paced'][size]))
             rows.append(_row(pair, 'paging', None, on['paging'], off['paging']))
-            for a, b in zip(on['unpaced'], off['unpaced'], strict=True):
-                for size in judge.TERMINAL_SIZES:
-                    rows.append(_row(pair, 'unpaced', size, a['sizes'][size], b['sizes'][size], repetition=a['repetition']))
+        for index, arm in enumerate(arms, 1):
+            rows.extend(_unpaced_rows(arm, index, repeats))
     except (KeyError, TypeError, ValueError) as exc:
         raise Unusable(f'incomplete loaded facts: {exc}') from None
-    return dict(_verdict(rows, 'unpaced', PAIRS * repeats), event_p95=dict(NOT_YET), merge_windows=dict(NOT_YET))
+    variance = {}
+    for size in judge.TERMINAL_SIZES:
+        groups = [[r['rate_drop'] for r in rows if r['scenario'] == 'unpaced' and r['size'] == size and r['pair'] == i]
+                  for i in range(1, len(arms) + 1)]
+        variance[size] = process_variance(groups)
+    return dict(rows=rows, variance=variance)
+
+
+def loaded_verdict(arms: list, pairs: int = PAIRS) -> dict:
+    """Paced inputs and paging across the three arm pairs, unpaced drops only between neighbours on one host."""
+    repeats = loaded_repeats()
+    if type(pairs) is not int or pairs != PAIRS:
+        raise Unusable('expected three loaded pairs')
+    study = loaded_study(arms, repeats)
+    for size, stats in study['variance'].items():
+        if stats['clustered']:
+            raise Unusable(f"DC-B7-RATE B5.3 STOP: {size} between exceeds within: {study['variance']}")
+    return dict(_verdict(study['rows'], 'unpaced', 2 * PAIRS * repeats), variance=study['variance'],
+                event_p95=dict(NOT_YET), merge_windows=dict(NOT_YET))
 
 
 def _block_facts(run, plan, inputs, measured):

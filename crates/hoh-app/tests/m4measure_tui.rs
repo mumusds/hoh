@@ -1439,7 +1439,7 @@ fn t10s2b_r6c_b7_the_capture_is_within_its_perturbation_bounds() -> R {
 const LOADED: &str = include_str!("m4measure_t10/loaded.py");
 
 /// B7 for S2-C (plan section 6): `pairs` pairs of arms in alternating order, each arm the paced inputs under their load, the
-/// unpaced ones inside a burst, and the attach with its paging, `inputs` inputs a size; written under `HOH_M4T10_RECORD`
+/// unpaced pairs on that same host, and the attach with its paging, `inputs` inputs a size; written under `HOH_M4T10_RECORD`
 /// when it is set.
 fn loaded(pairs: usize, inputs: usize, design: &str) -> R<Value> {
     let _one = SERIAL
@@ -1484,13 +1484,29 @@ fn loaded(pairs: usize, inputs: usize, design: &str) -> R<Value> {
 fn t10s2c_both_arms_of_the_loaded_perturbation_run() -> R {
     let got = loaded(1, 40, "1")?;
     assert!(got["verdict"].is_null());
-    for arm in [&got["arms"][0], &got["arms"][1]] {
-        for size in ["80x24", "180x40"] {
-            assert!(
-                int(&arm["unpaced"][0]["sizes"][size]["inputs"]) >= 40,
-                "{arm}"
-            );
-            assert_eq!(arm["paced"][size]["inputs"], 40, "{arm}");
+    assert!(got["study"].is_null());
+    for (i, order) in [["on", "off"], ["off", "on"]].iter().enumerate() {
+        let arm = &got["arms"][i];
+        assert_eq!(arm["capture"], order[0]);
+        let halves = arm["unpaced"].as_array().ok_or("no unpaced pair")?;
+        assert_eq!(halves.len(), 2);
+        let mut previous = &arm["watched"];
+        for (half, &capture) in halves.iter().zip(order) {
+            assert_eq!(half["arm"], i + 1);
+            assert_eq!(half["repetition"], 1);
+            let watch = &half["watched"];
+            assert_eq!(watch["capture"], capture);
+            for producer in ["driver", "proxy"] {
+                assert!(
+                    int(&previous["ended_mono_ns"][producer]) < int(&watch["begin_mono_ns"]),
+                    "overlapping producers: {previous}, {watch}"
+                );
+            }
+            for size in ["80x24", "180x40"] {
+                assert!(int(&half["sizes"][size]["inputs"]) >= 40, "{half}");
+                assert_eq!(arm["paced"][size]["inputs"], 40, "{arm}");
+            }
+            previous = watch;
         }
         assert!(int(&arm["paging"]["pages"]) >= 16, "{arm}");
         for not_yet in ["event_p95", "merge_windows"] {
@@ -1508,9 +1524,14 @@ fn t10s2c_b7_loaded_variance_study() -> R {
     let arms = got["arms"].as_array().ok_or("no arms")?;
     assert_eq!(arms.len(), 6);
     for arm in arms {
-        assert_eq!(arm["unpaced"].as_array().map(Vec::len), Some(8));
+        assert_eq!(arm["unpaced"].as_array().map(Vec::len), Some(16));
     }
     assert!(got["verdict"].is_null());
+    for size in ["80x24", "180x40"] {
+        let stats = &got["study"]["variance"][size];
+        assert_eq!(stats["means"].as_array().map(Vec::len), Some(6));
+        assert_eq!(stats["clustered"], false, "B5.3 STOP at {size}: {stats}");
+    }
     Ok(())
 }
 
