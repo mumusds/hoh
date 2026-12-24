@@ -829,6 +829,10 @@ mod tests {
         No,
         /// Bytes for the outer terminal between the pane's reply and LOOK.
         Drawn(&'static str),
+        /// A BARRIER directly behind LOOK, in front of tmux's redraw.
+        Early,
+        /// The window smaller and back, between LOOK and the redraw.
+        Resized,
     }
 
     /// The measurer as an executable, built beside the one that runs this test: a test executable is no probe.
@@ -863,8 +867,9 @@ mod tests {
         let mut transport = Transport::new("tmux", &exe, &root, &own.path, stop)?;
         let (ours, theirs) = UnixStream::pair()?;
         let probe = std::mem::replace(&mut transport.conn, BufReader::new(ours));
+        let tmux = transport.temp.path.join("tmux.sock");
         let relay = std::thread::spawn(move || {
-            relay(BufReader::new(theirs), probe, stage, fault).map_err(|error| error.to_string())
+            relay(BufReader::new(theirs), probe, &tmux, stage, fault).map_err(|e| e.to_string())
         });
         let seen = (|| {
             let seen = [transport.measure(item)?.0, transport.measure(item)?.0];
@@ -880,6 +885,7 @@ mod tests {
     fn relay(
         mut measurer: BufReader<UnixStream>,
         mut probe: BufReader<UnixStream>,
+        tmux: &Path,
         stage: usize,
         fault: Fault,
     ) -> Result {
@@ -896,6 +902,9 @@ mod tests {
                 let drawn = format!("\x1bPtmux;{bytes}\x1b\\").into_bytes();
                 look = std::mem::replace(&mut request.then, drawn);
             }
+            if now && let Fault::Early = fault {
+                request.then.extend(passthrough(BARRIER));
+            }
             write_json(&request, probe.get_mut())?;
             if request.stop {
                 return Ok(());
@@ -909,6 +918,14 @@ mod tests {
                 request.query = false;
                 write_json(&request, probe.get_mut())?;
                 probe.read_line(&mut String::new())?;
+            }
+            if now && let Fault::Resized = fault {
+                for [x, y] in [["126", "7"], ["128", "8"]] {
+                    let resize = ["resize-window", "-t", "width", "-x", x, "-y", y];
+                    isolation::output(Command::new("tmux").arg("-S").arg(tmux).args(resize))?;
+                    // Time for tmux to draw it: two sizes in one turn of its loop are none.
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
             measurer.get_mut().write_all(answer.as_bytes())?;
         }
@@ -930,6 +947,25 @@ mod tests {
                 .is_some_and(|e| e.contains("tmux drew by itself during a stage")),
             "{said:?}"
         );
+    }
+
+    /// T07S4-R-201 and R-203 on the real tmux: a marker in front of the redraw of the very last stage, behind which no other
+    /// stage would find the one that is left over, and a window that was smaller for a moment behind LOOK.
+    #[test]
+    #[ignore = "starts a private tmux 3.6 server; run it in the machine test slot"]
+    fn t07s4_anything_but_one_redraw_behind_look_fails_its_stage() {
+        let mut unseen = Vec::new();
+        for (name, stage, fault) in [
+            ("a marker too early", 15, Fault::Early),
+            ("a smaller window for a moment", 2, Fault::Resized),
+        ] {
+            let said = faulty(&[0x4e00], stage, fault).err().map(|e| e.to_string());
+            let noticed = "tmux drew by itself during a stage";
+            if !said.as_ref().is_some_and(|e| e.contains(noticed)) {
+                unseen.push(format!("{name}: {said:?}"));
+            }
+        }
+        assert_eq!(unseen, Vec::<String>::new());
     }
 
     /// What tmux sends behind a marker it passed on, up to the address.

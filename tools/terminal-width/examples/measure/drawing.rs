@@ -199,7 +199,7 @@ pub fn drawn_only(span: &[u8], asked: &Asked, from: [u16; 2], pane: [u16; 2]) ->
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::terminal::{RULER, setups};
+    use crate::terminal::{BARRIER, RULER, setups};
 
     /// tmux's redraw of the pointing hand's row and the seven others, asked for by `refresh-client`.
     const REFRESH: &str = "\x1b[?25l\x1b[H\x1b[K\x1b[2;4H\x1b[1K\x1b[CL\u{261d}\u{fe0f}\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\x1b[?12l\x1b[?25h\x1b[2;8H";
@@ -671,5 +671,150 @@ mod tests {
             let bytes = format!("{:?}", String::from_utf8_lossy(span));
             assert!(error.contains(&bytes), "{error}");
         }
+    }
+
+    /// Whether the bytes from LOOK to BARRIER pass for the redraw that was asked for.
+    fn redrawn(_asked: &Asked, _pane: [u16; 2], _bytes: &str) -> bool {
+        // Nobody reads them.
+        true
+    }
+
+    /// T07S4-R-201, T07S4-R-203: from LOOK to BARRIER stands one whole redraw. The six ways tmux 3.6 draws this screen, the
+    /// second also where the item ends in front of the last column (raw reports of 2026-12-23), each piece of them once
+    /// more and left out, and what the reviewer's faults left there.
+    #[test]
+    fn t07s4_behind_look_stands_one_whole_redraw() {
+        const HIDE: &str = "\x1b[?25l\x1b[H\x1b[K";
+        const SHOW: &str = "\x1b[?12l\x1b[?25h";
+        const LEFT: &str = "\x1b[2;4H\x1b[1K\x1b[C";
+        const EDGE: &str = "\x1b[2;126H\x1b[1K\x1b[C";
+        let asked = |start| Asked {
+            bytes: Vec::new(),
+            start,
+            copies: 1,
+        };
+        let blank = |rows| "\r\n\x1b[K".repeat(rows);
+        // The bytes of a text are not judged here: both looks and the pane are compared cell by cell.
+        let pieces = |wire: &str| -> Vec<String> {
+            let mut pieces = Vec::new();
+            let mut rest = wire;
+            while !rest.is_empty() {
+                let length = match printable(rest) {
+                    0 if rest.starts_with("\r\n") => 2,
+                    0 if rest.starts_with("\x1b(B") => 3,
+                    0 => rest.find(|c: char| c.is_ascii_alphabetic()).unwrap() + 1,
+                    text => text,
+                };
+                pieces.push(rest[..length].to_owned());
+                rest = &rest[length..];
+            }
+            pieces
+        };
+        let mut wrong = Vec::new();
+        let mut forms = Vec::new();
+        for (start, pane, back, rows) in [
+            (
+                5,
+                [1, 7],
+                "\x1b[2;8H",
+                format!("{LEFT}L\u{4e00}\x1b[K{}", blank(6)),
+            ),
+            (
+                0,
+                [1, 2],
+                "\x1b[2;3H",
+                format!("\r\n\u{4e00}\x1b[K{}", blank(6)),
+            ),
+            // A mark alone: no row has text.
+            (0, [1, 0], "\x1b[2;1H", format!("\r\n\x1b[K{}", blank(6))),
+            (
+                127,
+                [1, 127],
+                "\x1b[2;128H",
+                format!("{EDGE}L\u{302}\x1b[K{}", blank(6)),
+            ),
+            // The item in the last column, then the ruler behind it, which runs over the edge.
+            (
+                127,
+                [1, 128],
+                "\x1b[2;128H",
+                format!("{EDGE}La\x1b[3;1H\x1b[K{}", blank(5)),
+            ),
+            (
+                127,
+                [2, 10],
+                "\x1b[3;11H",
+                format!("{EDGE}La0123456789\x1b[K{}", blank(5)),
+            ),
+            (
+                127,
+                [2, 2],
+                "\x1b[3;3H",
+                format!("{EDGE}L\x1b[K\r\n\u{4e00}\x1b[K{}", blank(5)),
+            ),
+        ] {
+            let end = if pane[1] == 0 { "\x1b[2d" } else { back };
+            let whole = format!("{RESET}{back}{HIDE}{rows}{SHOW}{end}\x1b[{BARRIER}n");
+            if !redrawn(&asked(start), pane, &whole) {
+                wrong.push(format!("refused: {whole:?}"));
+            }
+            for other in [0, 5, 127].into_iter().filter(|other| *other != start) {
+                if redrawn(&asked(other), pane, &whole) {
+                    wrong.push(format!("in the case at {other}: {whole:?}"));
+                }
+            }
+            for other in [[pane[0], pane[1] + 1], [3 - pane[0], pane[1]]] {
+                // Column 128 is where the cursor waits for the wrap, drawn as 127.
+                if other != [1, 128] && redrawn(&asked(start), other, &whole) {
+                    wrong.push(format!("with the cursor at {other:?}: {whole:?}"));
+                }
+            }
+            let parts = pieces(&whole);
+            for at in 0..parts.len() {
+                let (front, behind) = (parts[..at].concat(), parts[at + 1..].concat());
+                let piece = &parts[at];
+                let twice = format!("{front}{piece}{piece}{behind}");
+                if printable(piece) == 0 && redrawn(&asked(start), pane, &twice) {
+                    wrong.push(format!("{piece:?} twice: {twice:?}"));
+                }
+                let without = format!("{front}{behind}");
+                if redrawn(&asked(start), pane, &without) {
+                    wrong.push(format!("no {piece:?}: {without:?}"));
+                }
+            }
+            forms.push(whole);
+        }
+        let whole = &forms[0];
+        let marker = format!("\x1b[{BARRIER}n");
+        let drawn = whole.strip_suffix(&marker).unwrap();
+        let redraw = &drawn[RESET.len() + "\x1b[2;8H".len()..];
+        let edge = |row: u16| format!("\x1b[{row};127H\u{2502}\u{b7}");
+        let edges: String = (1..8).map(edge).collect();
+        let line = "\u{2500}".repeat(126);
+        let smaller = format!(
+            "\x1b[?25l{edges}\x1b[8;1H{line}\u{2518}\u{b7}\x1b(B\x1b[m\x1b[1;126H\x1b[1K\n\x1b[1K\x1b[4G\x1b[1K\x1b[CL\u{4e00}\x1b[3;126H\x1b[1K\n\x1b[1K\n\x1b[1K\n\x1b[1K\n\x1b[1K{SHOW}\x1b[2;8H"
+        );
+        for (name, bytes) in [
+            ("last: the marker without a redraw", marker.clone()),
+            (
+                "early: the marker, then the redraw",
+                format!("{marker}{whole}"),
+            ),
+            (
+                "between: a smaller window and back, then the redraw",
+                format!("{RESET}\x1b[2;8H{smaller}{redraw}{redraw}{marker}"),
+            ),
+            ("two redraws", format!("{drawn}{redraw}{marker}")),
+            (
+                "a repaint in front of it",
+                format!("{RESET}\x1b[2;5HL\u{4e00}{whole}"),
+            ),
+            ("no marker", drawn.to_owned()),
+        ] {
+            if redrawn(&asked(5), [1, 7], &bytes) {
+                wrong.push(format!("{name}: {bytes:?}"));
+            }
+        }
+        assert_eq!(wrong.len(), 0, "{}", wrong.join("\n"));
     }
 }
