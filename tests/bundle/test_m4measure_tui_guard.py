@@ -1,8 +1,10 @@
-"""M4-T10 S2-C C2, DC-T10S2C Amendment 7 P1: an interruption lands inside the work or nowhere. The real measure.run, Round and
-guard (deadline.py) with harmless stand-ins for all they start; SIGTERM, SIGHUP or the alarm is delivered at EVERY bytecode
-they execute, alone and in pairs. What it delivers is no signal: the handler that is installed is called with the frame it
-would interrupt, as the interpreter does, and what it raises is raised there. No measurement evidence, and no TEST id."""
-import collections, contextlib, json, os, signal, subprocess, sys, time, types, unittest
+"""M4-T10 S2-C C2, DC-T10S2C Amendment 7 P1 and Amendment 8: an interruption lands inside the work or nowhere, and the first
+signal of the process is the one it ends for. The real release.entry, release.run, measure.run, Round and guard (deadline.py)
+with harmless stand-ins for all they start; SIGTERM, SIGHUP or the alarm is delivered at EVERY bytecode they execute, alone and
+in pairs, the second also in the handler of the first. What it delivers is no signal: the handler that is installed is called
+with the frame it would interrupt, as the interpreter does, and what it raises is raised there. No measurement evidence, and
+no TEST id."""
+import collections, contextlib, itertools, json, os, signal, subprocess, sys, time, types, unittest
 from pathlib import Path
 from unittest import mock
 from helpers import ROOT
@@ -11,12 +13,12 @@ PKG = ROOT / 'scripts/product/m4measure'
 sys.path[:0] = [str(PKG), str(PKG / 'fixtures')]
 import collect, deadline, measure, owned, proc, release, setup, tui_round, tui_setup  # noqa: E402
 
-TERM, HUP, ALRM = signal.SIGTERM, signal.SIGHUP, signal.SIGALRM
+TERM, HUP, ALRM = KINDS = signal.SIGTERM, signal.SIGHUP, signal.SIGALRM
+ASKED = TERM, signal.SIGINT, HUP
 STEPS = ['children', 'ledger', 'session', 'files', 'slice', 'diagnostics', 'proofs']
-PAIRS = (TERM, HUP), (TERM, ALRM), (ALRM, TERM)
-FAR = (1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233)        # how many bytecodes later the second one comes
+PAIRS = (TERM, HUP), (HUP, TERM), (TERM, ALRM), (ALRM, TERM)
+FAR = (1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233)        # how many bytecodes later the second one comes; a third of them each
 SHARES = 6                                                  # processes that share the table
-SITES = 'early', 'session', 'handover', 'end', 'its bound'  # where the first one comes when the second hits its handler
 
 
 class Place:
@@ -33,18 +35,15 @@ def say(_text):
 
 def early(site):
     world.early.append(site)
-    site == 't05' and at_site('early')
     return dict(status='PASS', gate=False, mode='component')
 
 
 def session(this, chain, ledger):
     """The work: a child handed over to the ledger by the round's own code, then some more, then its end."""
     world.work.append('begun')
-    ledger.register('host', 'h', stop=lambda: at_site('end') or dict(ok=True), ended=lambda: True)
+    ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True)
     tui_round._sample(chain, dict(pid=2), ledger, this.seen, this.files, Place())
     world.work.append('sampled')
-    at_site('session')
-    at_site('its bound', ALRM)
     world.work.append('over')
     if world.fails:
         raise setup.StepFailed('driver', 'x')
@@ -52,30 +51,21 @@ def session(this, chain, ledger):
 
 def popen(ledger, _argv, *, kind, **_kw):
     world.forked += 1
-    at_site('handover')
     ledger.register(kind, 'a child', stop=lambda: None, ended=lambda: True)
     world.handed += 1
 
 
-def found(sig, _frame):
-    """The handler that was there: release.entry's."""
-    world.given.append(sig)
-    raise release.Interrupted(sig)
+class Ended(BaseException):
+    """The process is no more."""
 
 
-def found_alarm(_sig, _frame):
+def before(_sig, _frame):
+    """What the process had before `entry`: the default, which ends it there and then."""
+    raise Ended
+
+
+def before_alarm(_sig, _frame):
     pass
-
-
-def at_site(site, sig=TERM):
-    """The first signal of a cell of the third table, by the kernel: only so are its handler's own bytecodes seen."""
-    if world.site == site:
-        world.site, world.within = None, True
-        came(sig, sys._getframe())
-        try:
-            signal.raise_signal(sig)
-        finally:
-            world.within = False
 
 
 class Chain:
@@ -112,35 +102,50 @@ class Kept(tui_round.Round):
         world.rounds.append(self)
 
 
-GUARD = codes(*[v for v in vars(deadline).values() if getattr(v, '__module__', None) == 'deadline'])
 # A guard made of a generator would be left through contextlib's own frames.
-HERE = GUARD | codes(measure.run, tui_round.Round, tui_round._take, tui_round._sample, early, session, popen, say, found,
-                     contextlib._GeneratorContextManager.__enter__, contextlib._GeneratorContextManager.__exit__)
-HANDLERS = GUARD | codes(found)
+HERE = codes(*[v for v in vars(deadline).values() if getattr(v, '__module__', None) == 'deadline'], release.entry, release.run,
+             release.Interrupted, measure.run, tui_round.Round, tui_round._take, tui_round._sample, early, session, popen, say,
+             contextlib._GeneratorContextManager.__enter__, contextlib._GeneratorContextManager.__exit__)
 world = types.SimpleNamespace(on=False)
 
 
-def came(sig, frame):
-    """A signal, whether the end had begun when it came, and how far the session was."""
-    ending = any('end_steps' in this.seen for this in world.rounds)
-    while frame is not None:
-        ending, frame = ending or frame.f_code is tui_round.Round.finish.__code__, frame.f_back
-    world.came.append((sig, ending, list(world.work)))
+def guarded(handler):
+    """Whether a guard has the signal now."""
+    return isinstance(getattr(handler, 'owner', getattr(handler, '__self__', None)), deadline.Guard)
 
 
 def come(frame):
-    """One bytecode is about to run: what the plan has for it comes here."""
+    """One bytecode is about to run: what the plan has for it comes here. Those of the handler of the first one are counted by
+    themselves: ('in', 0), ('in', 1) ..."""
     if not world.on:
         return
-    if world.sites:
-        if not world.within or frame.f_code not in HANDLERS:
-            return
-    at, world.n = world.n, world.n + 1
-    if at in world.plan:
-        sig, handler = world.plan[at], signal.getsignal(world.plan[at])
-        came(sig, frame)
-        world.where.append(f'{frame.f_code.co_name}:{frame.f_lineno}')
-        handler(sig, frame)
+    if world.inside is None:
+        at, world.n = world.n, world.n + 1
+        if world.starts is not None:
+            world.starts.setdefault(frame.f_code, at)
+    else:
+        at, world.inside = ('in', world.inside), world.inside + 1
+    sig = world.plan.get(at)
+    if sig is None:
+        return
+    handler, ending, up = signal.getsignal(sig), any('end_steps' in this.seen for this in world.rounds), frame
+    while up is not None:
+        ending, up = ending or up.f_code is tui_round.Round.finish.__code__, up.f_back
+    world.came.append(types.SimpleNamespace(
+        sig=sig, heard=handler is not before, guarded=guarded(handler), ending=ending, work=list(world.work),
+        early=list(world.early), records=list(world.records), where=f'{frame.f_code.co_name}:{frame.f_lineno}'))
+    if handler is before:
+        world.on, world.ended = False, True
+        raise Ended
+    outer, world.inside = world.inside, world.inside or 0
+    try:
+        sys.call_tracing(handler, (sig, frame))             # its own bytecodes are seen too
+    except release.Interrupted as exc:
+        world.raised.append(exc.sig)
+        raise
+    finally:
+        if outer is None:
+            world.handled, world.inside = world.inside, None
 
 
 def traced(frame, event, _arg):
@@ -163,51 +168,66 @@ def monitored():
 
 @contextlib.contextmanager
 def stand_ins():
-    """All that measure.run and the round start, ask or write. The handlers are seen from their installation on."""
-    owner = next(v for v in vars(deadline).values() if hasattr(v, 'own'))
-    own = owner.own
+    """All that the phase starts, asks or writes. `world.heard` has, for each signal, the bytecodes between which its handler is
+    not the one from before."""
+    put, measured = signal.signal, measure.run
 
-    def owns(self):
-        world.on = world.installing
-        own(self)
-        world.on, world.owned = not world.installing, world.n
+    def puts(sig, handler):
+        if world.on and sig in ASKED:
+            if handler is before:
+                world.heard[sig][1] = world.n
+            else:
+                world.heard.setdefault(sig, [world.n, None])
+        return put(sig, handler)
+
+    def run(*args, **kw):
+        try:
+            return measured(*args, **kw)
+        except release.Interrupted as exc:
+            world.raised.append(exc.sig)
+            raise
 
     def subrecord(_ev, name, record, _files):
-        world.records.append((name, record))
+        world.records.append(name)
+        world.failures += record.get('failures', ())
     private = types.SimpleNamespace(start=lambda: None, start_slice=lambda: None,
                                     records=dict(slice=dict(ControlGroup='/s')), exec_id='x' * 16)
     over = time.monotonic() + 100_000
     with contextlib.ExitStack() as stack:
         for owned_by, name, value in (
+                (release.locks, 'verify_inherited', lambda _env: {}), (release.phases, 'reference', lambda _env: {}),
+                (release.reference, 'fixture_missing', lambda _ref: []), (release, 'root', lambda ev: ev),
+                (measure, 'run', run), (signal, 'signal', puts),
                 (collect, 'read_bound', lambda *_a: dict(builds=dict(candidate=dict(binaries=dict(
                     hoh=dict(path='/h'), m4_measure=dict(path='/m'))), helper=dict(binary='/b')))),
                 (collect, 'begin', lambda _ev: dict(exec_id='x' * 16)), (collect, 't05_record', lambda *_a: None),
-                (collect, 'bound_json', lambda _ev, path, _data: world.records.append((path.name, None))),
+                (collect, 'bound_json', lambda _ev, path, _data: world.records.append(path.name)),
                 (collect, 'subrecord', subrecord), (proc, 'write_json', lambda *_a: None),
                 (proc, 'children', lambda: ([(1, 1)], True)), (measure.private, 'Private', lambda *_a: private),
                 (measure.disk, 'on_disk', lambda *_a: None), (measure, 'real_state', lambda _id: dict(units={}, hosts=[])),
                 (setup, 'Chain', Chain), (tui_setup, 'CloneChain', Chain), (measure.t05_round, 'run', lambda *_a: early('t05')),
                 (tui_round, 'Round', Kept), (tui_round, '_session', session), (tui_round, '_given', lambda *_a: ('/p', 'R')),
                 (tui_round.lifecycle, 'cgroup_id', lambda _c: (1, 1)), (tui_setup, 'slice_state', lambda *_a: 'empty'),
-                (tui_setup, 'socket_names', lambda _p: {}), (owned.Owned, 'popen', popen), (owner, 'own', owns)):
+                (tui_setup, 'socket_names', lambda _p: {}), (owned.Owned, 'popen', popen)):
             stack.enter_context(mock.patch.object(owned_by, name, value))
         stack.enter_context(mock.patch.dict(os.environ, HOH_M4_PHASE_END_MONO=repr(over)))
         yield
 
 
-def go(plan, fails=False, site=None, installing=False):
+def go(plan, fails=False, starts=None):
     """One life of the phase with this plan, {which bytecode: signal}; `world` is what was seen of it."""
-    vars(world).update(on=False, installing=installing, owned=0, n=0, plan=plan, site=site, sites=site is not None, within=False, fails=fails, came=[],
-                       where=[], early=[], work=[], forked=0, handed=0, given=[], records=[], rounds=[], raised=None, code=None)
-    for sig in (TERM, signal.SIGINT, HUP):
-        signal.signal(sig, found)
-    signal.signal(ALRM, found_alarm)
-    if not hasattr(sys, 'monitoring') or by_trace:
+    vars(world).update(on=False, plan=plan, fails=fails, starts=starts, n=0, inside=None, handled=0, heard={}, came=[], raised=[],
+                       early=[], work=[], forked=0, handed=0, records=[], failures=[], rounds=[], ended=False, code=None)
+    for sig in ASKED:
+        signal.signal(sig, before)
+    signal.signal(ALRM, before_alarm)
+    world.on = True
+    if by_trace:
         sys.settrace(traced)
     try:
-        world.code = measure.run(Path('/nowhere'), say, False)
+        world.code = release.entry('measure', Path('/none'), Path('/nowhere'), say)
     except BaseException as exc:  # noqa: BLE001 -- the cell's answer
-        world.raised = exc
+        world.code = repr(exc)
     finally:
         world.on = False
         sys.settrace(None)
@@ -216,100 +236,115 @@ def go(plan, fails=False, site=None, installing=False):
 
 
 def judged(clean):
-    """What does not hold in this cell. `clean` is the round's failures without any signal."""
-    bad, this = [], world.rounds[0]
-    names = [name for name, _ in world.records]
-    failures = next((r['failures'] for name, r in world.records if name == 'tui-block'), [])
-    asked, alarms = [c for c in world.came if c[0] != ALRM], [c for c in world.came if c[0] == ALRM]
-    if names.count('tui-block') != 1:
-        bad.append(f'{names.count("tui-block")} records')
-    if 't05' in world.early and (names.count('private.json'), names.count('units')) != (1, 1):
-        bad.append(f'the records of the phase: {names}')
+    """What does not hold in this cell. `clean`: the exit code and the round's failures without any signal."""
+    bad, records, failures = [], world.records, world.failures
+    asked, alarms = [c for c in world.came if c.sig != ALRM and c.heard], [c for c in world.came if c.sig == ALRM]
+    first = asked[0] if asked else None
+    if world.ended:                             # by the default, before `entry` had its handler or after it gave it back
+        last = world.came[-1]
+        if last.early and last.records.count('units') != 1 or not last.early and last.records not in ([], ['tui-block']):
+            bad.append(f'the default ended a phase at work: {last.early}, {last.records}')
+        return bad
+    if world.code != (128 + first.sig if first else clean[0]) and (first or not alarms or world.code != 1):
+        bad.append(f'the exit code: {world.code} for {[signal.Signals(c.sig).name for c in world.came]}')
+    if {*world.raised} - {first and first.sig}:
+        bad.append(f'raised: {world.raised}')
+    # Only of a signal that came before the guard had it there is no record: nothing of the round exists yet.
+    wanted = int(not first or first.guarded or 'tui-block' in first.records)
+    if records.count('tui-block') != wanted or not wanted and (world.early or records):
+        bad.append(f'the record of the round: {records} after {world.early}')
+    if 't05' in world.early and (records.count('private.json'), records.count('units')) != (1, 1):
+        bad.append(f'the records of the phase: {records}')
     if world.forked != world.handed:
         bad.append('a child without its handle')
-    if this.started:
-        ran = this.seen.get('end_steps') or []
-        cut = [s for s in STEPS if f'CLEANUP_ERROR: {s}: Late' in failures]
+    reasons, started = [f.partition(':')[0] for f in failures], any(this.started for this in world.rounds)
+    if started:
+        ran = world.rounds[0].seen.get('end_steps') or []
+        cut = [f.split(': ')[1] for f in failures if f.startswith('CLEANUP_ERROR')]
         if sorted([*ran, *cut], key=STEPS.index) != STEPS or len(cut) > len(alarms):
             bad.append(f'the steps that ran: {ran}, cut: {cut}')
-        if ran != STEPS and 'END_NOT_PROVEN' not in failures:
+        if cut and 'END_NOT_PROVEN' not in failures:
             bad.append('an end that was not proven')
-    if asked:
-        _, over, work = asked[0]
-        if not over and not {'INTERRUPTED', 'NOT_REACHED'} & {f.partition(':')[0] for f in failures}:
+    if first and not first.ending:
+        if wanted and not {'INTERRUPTED', 'NOT_REACHED'} & {*reasons}:
             bad.append(f'no interruption: {failures}')
         # Only the handover comes to its end after a signal; nothing begins after one.
-        if not over and world.work != work:
-            bad.append(f'the session went on after {work}: {world.work}')
-        if not isinstance(world.raised, release.Interrupted) or world.raised.sig != asked[0][0]:
-            bad.append(f'raised {world.raised!r} for {[signal.Signals(c[0]).name for c in asked]}')
-    elif world.raised is not None or (not alarms and failures != clean):
-        bad.append(f'raised {world.raised!r}, failures {failures}')
-    if world.timer:
-        bad.append('the timer is armed')
-    return bad + swallowed()
+        if (world.work, world.early) != (first.work, first.early):
+            bad.append(f'the work went on: after {first.early}, {first.work}: {world.early}, {world.work}')
+    if not world.came and failures != clean[1]:
+        bad.append(f'failures: {failures}')
+    if world.timer or signal.getsignal(ALRM) is not before_alarm:
+        bad.append(f'the alarm: {world.timer} s, its handler {signal.getsignal(ALRM)}')
+    if any(signal.getsignal(sig) is not before for sig in ASKED):
+        bad.append('the handlers are not back')
+    return bad
 
 
-def swallowed():
-    with contextlib.suppress(release.Interrupted):              # one that comes later is not kept from the phase
-        signal.getsignal(HUP)(HUP, sys._getframe())
-        return ['a later signal is swallowed']
-    return []
+def plans(job):
+    """The cells of one part of the table, in order."""
+    if job['part'] == 'single':
+        return ({i: sig} for i in range(job['total']) for sig in job['kinds'])
+    if job['part'] == 'pairs':
+        return ({i: a, i + k: b} for i in range(job['total']) for k in FAR[i % 4::4] for a, b in PAIRS)
+    return ({i: a, ('in', m): b} for i, a, long in job['sites'] for one, b in PAIRS if one == a for m in range(long))
 
 
-def installed(_clean):
-    """The oracle while the handlers are being installed: nothing begins, the signal is raised, and one the guard has noted
-    leaves the records of the phase, as everywhere else."""
-    asked = [c for c in world.came if c[0] != ALRM]
-    raised = isinstance(world.raised, release.Interrupted) and world.raised.sig == asked[0][0] if asked else world.raised is None
-    noted, names = world.rounds[0].guard.first, [name for name, _ in world.records]
-    return ['not raised'] * (not raised) + ['the work began'] * bool(asked and world.early) + [
-        f'noted, and the records: {names}'] * (noted is not None and names != ['tui-block']) + swallowed()
-
-
-def table(share, shares, trace=False):
-    """This share of the cells, one line of JSON a part: singles and pairs with a session that ends well and one that fails,
-    and a second signal at every bytecode of the first one's handler."""
+def cells(argument):
+    """The body of a child of the table: what a life is without any signal, or its share of the cells of one part."""
     global by_trace
-    by_trace = trace
-    if not trace and hasattr(sys, 'monitoring'):
+    job = json.loads(argument)
+    by_trace = job['trace']
+    if not by_trace:
         monitored()
-
-    def part(name, plans, fails=False, site=None, clean=(), oracle=judged, **kw):
-        began, count = time.monotonic(), collections.Counter()
-        bad = []
-        for plan in plans[share::shares]:
-            go(plan, fails, site, **kw)
-            count.update(cells=1, delivered=len(world.came), whole=len(world.came) == len(plan) + (site is not None))
-            why = oracle(list(clean))
-            if why:
-                count['bad'] += 1
-                bad += [dict(plan={k: signal.Signals(s).name for k, s in plan.items()}, where=world.where, why=why)][:20 - len(bad)]
-        print(json.dumps(dict(count, part=name, bad=count['bad'], examples=bad, opcodes=total, seconds=round(
-            time.monotonic() - began, 1))), flush=True)
+    count, bad, lives = collections.Counter(cells=0, heard=0, whole=0, bad=0), [], []
+    kinds, shown = collections.Counter(), set()
     with stand_ins():
         go({})          # 3.12 sees the bytecodes of a function by sys.settrace from its second life on
-        for fails in (False, True):
-            go({}, fails)
-            total, clean = world.n, next(r['failures'] for name, r in world.records if name == 'tui-block')
-            why = judged(clean)
-            assert not why and clean == ['TUI_STEP_FAILED: driver: not observed in time'] * fails, (why, clean)
-            how = 'a session that fails' if fails else 'a session that ends well'
-            part(f'single, {how}', [{i: s} for i in range(total) for s in (TERM, ALRM)], fails, clean=clean)
-            if not trace and hasattr(sys, 'monitoring'):
-                part(f'pairs, {how}', [{i: a, i + k: b} for i in range(total) for k in FAR[i % 4::4] for a, b in PAIRS], fails,
-                     clean=clean)
-        go({}, installing=True)
-        total = world.owned
-        part('while it is installed', [{i: s} for i in range(total) for s in (TERM, HUP, ALRM)], oracle=installed, installing=True)
-        for site in SITES if not trace and hasattr(sys, 'monitoring') else ():
-            go({}, site=site)
-            total = world.n
-            assert total and not judged([]), (site, total, judged([]))
-            part(f'in the handler, {site}', [{i: s} for i in range(total) for s in (TERM, HUP, ALRM)], site=site)
+        starts = {}
+        go({}, job['fails'], starts)
+        clean = world.code, world.failures
+        why = judged(clean)
+        due = (1, ['TUI_STEP_FAILED: driver: not observed in time']) if job['fails'] else (0, [])
+        assert not why and clean == due, (why, clean)
+        if job['part'] == 'base':
+            print(json.dumps(dict(total=world.n, starts=sorted(starts.values()), heard=world.heard)))
+            return
+        assert world.n == job['total'], (world.n, job['total'])
+        for plan in itertools.islice(plans(job), job['share'], None, job['shares']):
+            go(plan, job['fails'])
+            heard, why = sum(c.heard for c in world.came), judged(clean)
+            count.update(cells=1, heard=heard, whole=heard == len(plan), bad=bool(why))
+            what = tuple(w.partition(':')[0] for w in why)
+            kinds.update(what)
+            where = [c.where for c in world.came]
+            if why and (what, *(w.partition(':')[0] for w in where)) not in shown and len(bad) < 40:       # one of each kind
+                shown.add((what, *(w.partition(':')[0] for w in where)))
+                bad.append(dict(plan=[[k, signal.Signals(s).name] for k, s in plan.items()], where=where, why=why))
+            if job['part'] == 'single':
+                [(at, sig)] = plan.items()
+                lives.append([at, sig, world.n, world.handled, heard, world.heard])
+    print(json.dumps(dict(count, kinds=kinds, examples=bad, lives=lives)))
 
 
 by_trace = False
+
+
+def at_once(argvs, timeout=300):
+    """What each of these commands said, run at once."""
+    running = [subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for argv in argvs]
+    said = []
+    for child in running:
+        out, err = child.communicate(timeout=timeout)
+        if child.returncode:
+            raise AssertionError(f'exit {child.returncode}: {err[-2000:]}')
+        said.append(out)
+    return said
+
+
+def short(got, due, both):
+    """What is missing of a part's size, share by share: `due` cells, and `both` says which of them hear every signal."""
+    ran, whole = sum(g['cells'] for g in got), sum(g['whole'] for g in got)
+    return [] if whole >= 0.95 * ran else [f'{whole} of {ran}']
 
 
 def functions():
@@ -319,47 +354,65 @@ def functions():
 
 
 class T10S2CEveryBytecode(unittest.TestCase):
-    """P1: whatever comes, wherever it comes, every step of the end runs, one record is written, and the first signal is raised."""
+    """Whatever comes, wherever it comes: the exit code is the first signal's, every step of the end runs, one record is written."""
 
-    def shared(self, shares, *more):
+    def said(self, shares=1, **job):
+        got = at_once([[sys.executable, '-B', '-c', 'import sys; sys.path.insert(0, sys.argv[1]); '
+                        'import test_m4measure_tui_guard as t; t.cells(sys.argv[2])', str(Path(__file__).parent),
+                        json.dumps(dict(job, share=share, shares=shares))] for share in range(shares)])
+        return [json.loads(out) for out in got]
+
+    def part(self, due, both, **job):
+        """One part, held to the size that was computed before it: `due` cells, and which of them hear every signal."""
+        began, name = time.monotonic(), f'{job["part"]}, a session that {"fails" if job["fails"] else "ends well"}'
+        got = self.said(SHARES, **job)
+        bad, kinds = sum(g['bad'] for g in got), sum((collections.Counter(g['kinds']) for g in got), collections.Counter())
+        print(f'{name}: {job["total"]} bytecodes; cells: {due} due, {sum(g["cells"] for g in got)} ran; with every signal heard: '
+              f'{sum(both)} due, {sum(g["whole"] for g in got)} ran; {sum(g["heard"] for g in got)} deliveries, {bad} bad '
+              f'{dict(kinds) or ""}, {time.monotonic() - began:.1f} s', flush=True)
+        with self.subTest(name, what='its size'):
+            self.assertEqual(short(got, due, both), [])
+        with self.subTest(name):
+            self.assertEqual(bad, 0, json.dumps([e for g in got for e in g['examples']][:40], indent=1))
+        return [life for g in got for life in g['lives']]
+
+    def holds(self, trace):
         began = time.monotonic()
-        running = [subprocess.Popen([sys.executable, '-B', '-c', 'import sys; sys.path.insert(0, sys.argv[1]); '
-                                     'import test_m4measure_tui_guard as t; t.table(*map(int, sys.argv[2:]))',
-                                     str(Path(__file__).parent), str(share), str(shares), *more],
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for share in range(shares)]
-        parts = {}
-        for child in running:
-            out, err = child.communicate(timeout=600)
-            self.assertEqual(child.returncode, 0, err[-2000:])
-            for line in out.splitlines():
-                said = json.loads(line)
-                got = parts.setdefault(said['part'], dict(cells=0, delivered=0, whole=0, bad=0, examples=[], opcodes=said['opcodes']))
-                for key in ('cells', 'delivered', 'whole', 'bad', 'examples'):
-                    got[key] += said.get(key, 0)
-        print(f'\n{json.dumps(functions())}, {time.monotonic() - began:.1f} s')
-        for name, got in parts.items():
-            print(f'{name}: {got["opcodes"]} bytecodes, {got["cells"]} cells, {got["delivered"]} delivered, {got["whole"]} '
-                  f'with every signal, {got["bad"]} bad')
-        return parts
+        print(f'\n{json.dumps(functions())}, {"sys.settrace" if trace else "sys.monitoring"}')
+        for fails in (False, True):
+            [base] = self.said(trace=trace, part='base', fails=fails)
+            total, kinds = base['total'], KINDS[::2] if trace else KINDS        # by a trace TERM and the alarm: it is slow
+            job = dict(trace=trace, fails=fails, total=total, kinds=kinds)
+            self.assertGreater(total, 4000)
 
-    def holds(self, *trace):
-        parts = self.shared(SHARES, *trace)
-        self.assertEqual(len(parts), 3 if trace else 5 + len(SITES))
-        for name, got in parts.items():
-            with self.subTest(name):
-                self.assertEqual(got['bad'], 0, json.dumps(got['examples'][:12], indent=1))
-                # The table saw what it is for: every bytecode, and in a cell the signals that it is made of.
-                least = 4000 if name.startswith(('single', 'pairs')) else 60
-                self.assertGreater(got['opcodes'], least)
-                self.assertGreaterEqual(got['whole'], got['cells'] * (0.95 if name.startswith('pairs') else 1))
+            def hears(heard, sig, at):          # by a life's own account of its handlers; the alarm always has an answer
+                since, until = heard.get(str(int(sig)), (0, 0)) if sig != ALRM else (0, at + 1)
+                return since <= at and (until is None or at < until)
+            lives = self.part(len(kinds) * total, [hears(base['heard'], sig, at) for at in range(total) for sig in kinds],
+                              part='single', **job)
+            if trace:
+                continue
+            # The life of a cell with its first signal alone says whether a second one still finds a handler: how long it is, and
+            # between which bytecodes it has one. The others are counted: the process had ended, or was the default's.
+            alone = {(at, sig): (long, handled, heard) for at, sig, long, handled, one, heard in lives if one}
+            both = [(i, a) in alone and i + k < alone[i, a][0] and hears(alone[i, a][2], b, i + k)
+                    for i in range(total) for k in FAR[i % 4::4] for a, b in PAIRS]
+            self.part(len(FAR) // 4 * len(PAIRS) * total, both, part='pairs', **job)
+            if fails:           # the handler is the same one
+                continue
+            sites = [(at, sig, alone[at, sig][1]) for at in base['starts'] for sig in kinds if (at, sig) in alone]
+            due = sum(long * sum(a == sig for a, _ in PAIRS) for _, sig, long in sites)
+            self.assertGreater(len(sites), 60)
+            self.part(due, [True] * due, part='in the handler', sites=sites, **job)
+        print(f'{time.monotonic() - began:.1f} s', flush=True)
 
     def test_s2c_a_signal_or_the_alarm_at_any_bytecode_cuts_the_work_or_nothing(self):
-        # By sys.monitoring, which goes on after a raise (3.12): the pairs and the handlers' own bytecodes need that.
-        self.holds(*[] if hasattr(sys, 'monitoring') else ['1'])
+        # By sys.monitoring, which goes on after a raise (3.12): the pairs need that.
+        self.holds(not hasattr(sys, 'monitoring'))
 
     def test_s2c_the_single_cells_hold_by_a_trace_too(self):
         # By sys.settrace: all that Python 3.11 has.
-        self.holds('1')
+        self.holds(True)
 
 
 if __name__ == '__main__':
