@@ -61,6 +61,46 @@ struct Outer {
     parser: vt100::Parser<Replies>,
     wire: Vec<u8>,
     error: Option<String>,
+    redrawn: u64,
+}
+
+impl Outer {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            parser: terminal::parser()?,
+            wire: Vec::new(),
+            error: None,
+            redrawn: 0,
+        })
+    }
+
+    fn read(&mut self, bytes: &[u8]) {
+        self.wire.extend_from_slice(bytes);
+        self.parser.process(bytes);
+    }
+
+    /// The screen at `marker` and the bytes up to it, once the terminal has read it.
+    fn at(&mut self, marker: u16) -> Result<Option<(vt100::Screen, Vec<u8>)>> {
+        if marker == BARRIER {
+            if self.parser.callbacks().marker == self.redrawn {
+                return Ok(None);
+            }
+            self.redrawn = self.parser.callbacks().marker;
+            let wire = std::mem::take(&mut self.wire);
+            return Ok(Some((self.parser.screen().clone(), wire)));
+        }
+        let Some(screen) = self.parser.callbacks_mut().live.take() else {
+            return Ok(None);
+        };
+        let marker = format!("\x1b[{marker}n").into_bytes();
+        let at = self
+            .wire
+            .windows(marker.len())
+            .position(|bytes| bytes == marker)
+            .ok_or("the marker is not in the outer bytes")?;
+        let rest = self.wire.split_off(at + marker.len());
+        Ok(Some((screen, std::mem::replace(&mut self.wire, rest))))
+    }
 }
 
 struct Pty {
@@ -91,11 +131,7 @@ impl Pty {
             },
         )?;
         let mut master = File::from(master);
-        let state = Arc::new(Mutex::new(Outer {
-            parser: terminal::parser()?,
-            wire: Vec::new(),
-            error: None,
-        }));
+        let state = Arc::new(Mutex::new(Outer::new()?));
         let stop = Arc::new(AtomicBool::new(false));
         let read_state = state.clone();
         let read_stop = stop.clone();
@@ -111,8 +147,7 @@ impl Pty {
                         break;
                     }
                     let mut state = read_state.lock().map_err(|_| "outer lock poisoned")?;
-                    state.wire.extend_from_slice(&bytes[..n]);
-                    state.parser.process(&bytes[..n]);
+                    state.read(&bytes[..n]);
                     let reply = std::mem::take(&mut state.parser.callbacks_mut().bytes);
                     master.write_all(&reply)?;
                 }
@@ -144,7 +179,8 @@ impl Pty {
         Ok(cmd)
     }
 
-    fn snapshot(&self, item: &[u32]) -> Result<(terminal::Screen, Vec<u8>)> {
+    /// The outer screen as it is now, and the bytes that have not been taken yet.
+    fn snapshot(&self, item: &[u32]) -> Result<(Screen, Vec<u8>)> {
         let mut state = self.state.lock().map_err(|_| "outer lock poisoned")?;
         if let Some(error) = &state.error {
             return Err(format!("outer PTY: {error}").into());
@@ -155,9 +191,8 @@ impl Pty {
         ))
     }
 
-    /// The outer screen at the LOOK marker, and the bytes up to it.
-    fn look(&self, item: &[u32], stop: &Arc<AtomicBool>) -> Result<(Screen, Vec<u8>)> {
-        let marker = format!("\x1b[{LOOK}n").into_bytes();
+    /// [`Outer::at`] as soon as the terminal has read the marker.
+    fn look(&self, marker: u16, item: &[u32], stop: &Arc<AtomicBool>) -> Result<(Screen, Vec<u8>)> {
         let start = Instant::now();
         loop {
             isolation::interrupted(stop)?;
@@ -166,44 +201,15 @@ impl Pty {
                 if let Some(error) = &state.error {
                     return Err(format!("outer PTY: {error}").into());
                 }
-                if let Some(live) = state.parser.callbacks_mut().live.take() {
-                    let at = state
-                        .wire
-                        .windows(marker.len())
-                        .position(|bytes| bytes == marker)
-                        .ok_or("the live marker is not in the outer bytes")?;
-                    let rest = state.wire.split_off(at + marker.len());
-                    let wire = std::mem::replace(&mut state.wire, rest);
-                    return Ok((terminal::screen(&live, item), wire));
+                if let Some((screen, wire)) = state.at(marker)? {
+                    return Ok((terminal::screen(&screen, item), wire));
                 }
             }
             if start.elapsed() > DEADLINE {
-                return Err("outer tmux output did not reach the live marker".into());
+                return Err(format!("outer tmux output did not reach the marker {marker}").into());
             }
             std::thread::yield_now();
         }
-    }
-
-    fn marker(&self) -> Result<u64> {
-        Ok(self
-            .state
-            .lock()
-            .map_err(|_| "outer lock poisoned")?
-            .parser
-            .callbacks()
-            .marker)
-    }
-
-    fn wait_marker(&self, previous: u64, stop: &Arc<AtomicBool>) -> Result {
-        let start = Instant::now();
-        while self.marker()? == previous {
-            isolation::interrupted(stop)?;
-            if start.elapsed() > DEADLINE {
-                return Err("outer tmux output barrier timed out".into());
-            }
-            std::thread::yield_now();
-        }
-        Ok(())
     }
 }
 
@@ -692,10 +698,11 @@ impl Transport {
         let dsr = self.request(bytes, true, then)?;
         let mut live = None;
         let mut pane = None;
+        let mut redrawn = None;
         let mut wire = Vec::new();
         if let Some(control) = &mut self.control {
             // What a user sees while an application draws: nothing has asked tmux to draw anything again.
-            let (seen, raw) = self.pty.look(item, &self.stop)?;
+            let (seen, raw) = self.pty.look(LOOK, item, &self.stop)?;
             drawn_only(&raw)?;
             live = Some(seen);
             wire = raw;
@@ -721,11 +728,13 @@ impl Transport {
                 .command("list-clients -F '#{client_tty}' -f '#{!=:#{client_control_mode},1}'")?;
             let tty = clients.first().ok_or("no attached tmux terminal")?;
             control.command(&format!("refresh-client -t {}", isolation::quote(tty)))?;
-            let marker = self.pty.marker()?;
             self.request(passthrough(BARRIER), false, Vec::new())?;
-            self.pty.wait_marker(marker, &self.stop)?;
+            redrawn = Some(self.pty.look(BARRIER, item, &self.stop)?);
         }
-        let (outer, raw) = self.pty.snapshot(item)?;
+        let (outer, raw) = match redrawn {
+            Some(seen) => seen,
+            None => self.pty.snapshot(item)?,
+        };
         wire.extend(raw);
         let live = live
             .zip(pane.as_ref())
@@ -781,6 +790,53 @@ impl Drop for Transport {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// What tmux sends behind a marker it passed on, up to the address.
+    const RESET: &str = "\x1b(B\x1b[m\x1b[?12l\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[1;1H\x1b[1;8r";
+
+    /// T07S4-R-101, the reviewer's replay: the bytes of one stage behind the left neighbour as two raw reports of tmux 3.6
+    /// have them (2026-12-23), up to the cursor's return behind the second marker, in two reads that part at every byte.
+    /// Both looks are the screens at their markers, and what is behind the second marker is not of this stage.
+    #[test]
+    fn t07s4_both_looks_are_the_screens_at_their_markers_wherever_a_read_ends() {
+        let mut wrong = Vec::new();
+        for (drawn, item, live) in [
+            ("L\u{4e00}", &[0x4e00][..], [1, 7]),
+            (
+                "L\u{261d}\x08\x08\u{261d}\u{fe0f}",
+                &[0x261d, 0xfe0f][..],
+                [1, 6],
+            ),
+        ] {
+            let text = terminal::text(item).unwrap();
+            let first = format!("\x1b[H\x1b[J\x1b[2;5H{drawn}\x1b[998n");
+            let rows = "\x1b[K\r\n".repeat(6);
+            let second = format!(
+                "{RESET}\x1b[2;8H\x1b[?25l\x1b[H\x1b[K\x1b[2;4H\x1b[1K\x1b[CL{text}{rows}\x1b[K\x1b[?12l\x1b[?25h\x1b[2;8H\x1b[999n"
+            );
+            let behind = format!("{RESET}\x1b[2;8H");
+            let whole = format!("{first}{second}{behind}").into_bytes();
+            for end in 0..=whole.len() {
+                let mut outer = Outer::new().unwrap();
+                let mut looks = Vec::new();
+                for read in [&whole[..end], &whole[end..]] {
+                    outer.read(read);
+                    while let Some(marker) = [LOOK, BARRIER].get(looks.len())
+                        && let Some((screen, wire)) = outer.at(*marker).unwrap()
+                    {
+                        let cursor = terminal::screen(&screen, item).cursor;
+                        looks.push((cursor, String::from_utf8(wire).unwrap()));
+                    }
+                }
+                let want = [(live, first.clone()), ([1, 7], second.clone())];
+                if looks != want || outer.wire != behind.as_bytes() {
+                    let seen: Vec<_> = looks.iter().map(|(at, wire)| (at, wire.len())).collect();
+                    wrong.push(format!("{text} read to {end} of {}: {seen:?}", whole.len()));
+                }
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+    }
 
     /// The outer bytes of the ruler behind two U+0051 up to where the marker stands, from one raw report of tmux 3.6
     /// (2026-12-23): of its first repetition, and of the second, in which tmux's own redraw five seconds after the
