@@ -1,6 +1,6 @@
 //! Loopback SSH and a private tmux server. The probe emits bytes in its application PTY and reads DSR there.
 use crate::Result;
-use crate::drawing::{Asked, drawn_only};
+use crate::drawing::{Asked, drawn_only, redrawn_once};
 use crate::isolation::{self, Process, Temp};
 use crate::terminal::{
     self, BARRIER, COLS, LOOK, Observation, Pane, ROWS, RULER, Replies, Screen, Stage, live_differs,
@@ -755,7 +755,9 @@ impl Transport {
                 .command("list-clients -F '#{client_tty}' -f '#{!=:#{client_control_mode},1}'")?;
             let tty = clients.first().ok_or("no attached tmux terminal")?;
             control.command(&format!("refresh-client -t {}", isolation::quote(tty)))?;
-            redrawn = Some(self.barrier(item)?);
+            let (seen, raw) = self.barrier(item)?;
+            redrawn_once(&raw, asked, self.cursor)?;
+            redrawn = Some((seen, raw));
         }
         let (outer, raw) = match redrawn {
             Some(seen) => seen,

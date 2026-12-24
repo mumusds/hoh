@@ -40,11 +40,20 @@ sets its terminal again right behind a marker, with the cursor at home for a mom
 chance. The bytes of a stage end at its second marker; tmux's return to the pane's cursor behind it begins the next one.
 
 tmux also draws by itself: five seconds after a client attaches whose terminal does not say what it is (the first item
-starts after that), and when a size, an option or a client changes. Between the return and the first marker only the
-closed set of `examples/measure/drawing.rs` may stand: the probe's own clear, printable text, CR, LF, BS, an address in
-the item's row, `ESC [ 3 ; 1 H` for a cluster that goes on in the next row, and tmux's fixed reset with an address in the
-item's row. All 5,082,272 stages of both tmux paths are made of these. Anything else fails the measurement; it is never
-measured again silently. At the end of a run tmux is asked once for the sizes of its terminals and panes.
+starts after that), and when a size, an option or a client changes. So `examples/measure/drawing.rs` reads every byte of
+a stage, and what it does not know fails the measurement; it is never measured again silently.
+
+- Between the return and the first marker stand the probe's own clear and tmux's first drawing of what the probe wrote.
+  Every print there brings text of this stage that was not drawn yet, or it is a repaint. Between the prints CR, LF, BS
+  and addresses in the item's row may stand, in the last-column case also `ESC [ 3 ; 1 H`, and tmux's fixed reset behind a
+  cluster that became wider when it was drawn again. Behind the last print stands nothing but such a reset with the
+  address of the pane's cursor.
+- Between the two markers stands one whole redraw of the eight rows, in one of the six ways tmux writes it.
+
+All 5,082,272 stages of both tmux paths pass. At the end of a run tmux is asked once for the sizes of its terminals and
+panes. Not checked: a wrong drawing that brings new text of the probe with it (tmux has none that we know); a reset more
+behind a cluster that was two columns wide before it was drawn again from the start of a row (1,180 stages of a path could
+hide one); and the text of the redrawn rows, which both looks and the pane are compared for cell by cell.
 
 An owner-only Unix socket in the temporary directory carries probe commands and the received DSR coordinates. It
 is a control/observation channel on this loopback machine, not a substitute for either terminal transport: measured
