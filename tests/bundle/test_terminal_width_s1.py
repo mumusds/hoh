@@ -332,9 +332,14 @@ if 'hold' in plan:
     out.mkdir()
     signal.signal(signal.SIGTERM, stop)
     put(out / 'fake.owner.json', owner(os.getpid()))
+    # Blocked over the fork: a TERM that meets the child before its own disposition stays with the kernel until then.
+    # Python forgets a signal that its handler noted between the fork and the child's first line, and sshd would live on.
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
     sshd = os.fork()
     if sshd == 0:
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+    if sshd == 0:
         os.setsid()
         time.sleep(120)
         os._exit(0)
