@@ -11,7 +11,7 @@ use measurer::{R, measurer, root};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::{fs, io};
+use std::{fs, io, thread};
 
 const PATHS: [&str; 4] = ["direct", "ssh", "tmux", "ssh-tmux"];
 const PLATFORM: &str = "ubuntu-26.04-x86_64";
@@ -79,75 +79,128 @@ fn one_value(table: &mut Value) {
     }
 }
 
-#[test]
-fn t07s4b2c_the_real_compare_accepts_equal_tables_and_names_each_difference() -> R {
-    let measurer = measurer()?;
+/// One comparison reads up to eight tables of 158,821 items, so each difference is given once: every path has one (direct
+/// and ssh-tmux a value, ssh another path's table, tmux an item short), and both sides only where one argument read twice
+/// would pass (a value, a missing file, the identity).
+#[derive(Clone, Copy)]
+enum Side {
+    Expected,
+    Actual,
+}
+use Side::{Actual, Expected};
+
+/// The command refuses `changed` on each of `sides` and names the difference.
+fn refused(measurer: &Path, changed: &Copy, sides: &[Side], names: &str) -> R {
+    let outputs: Vec<io::Result<Output>> = thread::scope(|on| {
+        let running: Vec<_> = sides
+            .iter()
+            .map(|side| {
+                on.spawn(move || match side {
+                    Expected => compare(measurer, &changed.0, &committed()),
+                    Actual => compare(measurer, &committed(), &changed.0),
+                })
+            })
+            .collect();
+        running.into_iter().map(finished).collect()
+    });
+    for out in outputs {
+        let out = out?;
+        let said = String::from_utf8(out.stderr)?;
+        assert_eq!(out.status.code(), Some(1), "{names}: {said}");
+        assert!(said.contains(names), "{names}: {said}");
+        assert_eq!(out.stdout, b"", "{names}");
+    }
+    Ok(())
+}
+
+/// What a thread returned; its panic goes on in this one.
+fn finished<T>(thread: thread::ScopedJoinHandle<'_, T>) -> T {
+    thread
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn equal_tables_are_accepted(measurer: &Path) -> R {
     let equal = Copy::new("equal")?;
-    let out = compare(&measurer, &committed(), &equal.0)?;
+    let out = compare(measurer, &committed(), &equal.0)?;
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(
         String::from_utf8(out.stdout)?,
         "version/config/corpus and every expanded observation match\n"
     );
+    Ok(())
+}
 
-    // One comparison reads up to eight tables of 158,821 items, so each difference is given once: every path has one (direct
-    // and ssh-tmux a value, ssh another path's table, tmux an item short), and both sides only where one argument read twice
-    // would pass (a value, a missing file, the identity).
-    #[derive(Clone, Copy)]
-    enum Side {
-        Expected,
-        Actual,
-    }
-    use Side::{Actual, Expected};
-    let refused = |changed: &Copy, sides: &[Side], names: &str| -> R {
-        for side in sides {
-            let out = match side {
-                Expected => compare(&measurer, &changed.0, &committed())?,
-                Actual => compare(&measurer, &committed(), &changed.0)?,
-            };
-            let said = String::from_utf8(out.stderr)?;
-            assert_eq!(out.status.code(), Some(1), "{names}: {said}");
-            assert!(said.contains(names), "{names}: {said}");
-            assert_eq!(out.stdout, b"", "{names}");
-        }
-        Ok(())
-    };
-    for (path, sides) in [
-        ("direct", &[Expected, Actual][..]),
-        ("ssh-tmux", &[Expected]),
-    ] {
-        let changed = Copy::new(&format!("value-{path}"))?;
-        changed.edit(path, one_value)?;
-        refused(&changed, sides, &format!("terminal-width: {path}/"))?;
-    }
+fn a_value_of_direct(measurer: &Path) -> R {
+    let changed = Copy::new("value-direct")?;
+    changed.edit("direct", one_value)?;
+    refused(
+        measurer,
+        &changed,
+        &[Expected, Actual],
+        "terminal-width: direct/",
+    )
+}
+
+fn a_value_of_ssh_tmux(measurer: &Path) -> R {
+    let changed = Copy::new("value-ssh-tmux")?;
+    changed.edit("ssh-tmux", one_value)?;
+    refused(measurer, &changed, &[Expected], "terminal-width: ssh-tmux/")
+}
+
+fn another_raw_record(measurer: &Path) -> R {
     let changed = Copy::new("raw")?;
     changed.edit("direct", |table| {
         table["raw_file"] = json!("raw/other.jsonl.gz")
     })?;
-    refused(&changed, &[Actual], "direct: client rejects table")?;
+    refused(
+        measurer,
+        &changed,
+        &[Actual],
+        "direct: client rejects table",
+    )
+}
 
+fn a_missing_path(measurer: &Path) -> R {
     let changed = Copy::new("missing")?;
     fs::remove_file(changed.file("ssh-tmux"))?;
-    refused(&changed, &[Expected, Actual], "missing or extra path")?;
+    refused(
+        measurer,
+        &changed,
+        &[Expected, Actual],
+        "missing or extra path",
+    )
+}
 
+fn another_corpus(measurer: &Path) -> R {
     let changed = Copy::new("identity")?;
     changed.edit("identity", |identity| {
         identity["corpus_sha256"] = json!("0")
     })?;
-    refused(&changed, &[Expected, Actual], "identity.corpus_sha256")?;
+    refused(
+        measurer,
+        &changed,
+        &[Expected, Actual],
+        "identity.corpus_sha256",
+    )
+}
 
+fn another_paths_table(measurer: &Path) -> R {
     let changed = Copy::new("swapped")?;
     fs::write(
         changed.file("ssh"),
         fs::read(committed().join("direct.json"))?,
     )?;
     refused(
+        measurer,
         &changed,
         &[Actual],
         "table path/platform differs from identity",
-    )?;
+    )
+}
 
-    // The same item gone from both sides: nothing differs, and the corpus still says so.
+/// The same item gone from both sides: nothing differs, and the corpus still says so.
+fn an_item_short_on_both_sides(measurer: &Path) -> R {
     let (left, right) = (Copy::new("short-left")?, Copy::new("short-right")?);
     for side in [&left, &right] {
         side.edit("tmux", |table| {
@@ -156,7 +209,7 @@ fn t07s4b2c_the_real_compare_accepts_equal_tables_and_names_each_difference() ->
             }
         })?;
     }
-    let out = compare(&measurer, &left.0, &right.0)?;
+    let out = compare(measurer, &left.0, &right.0)?;
     let said = String::from_utf8(out.stderr)?;
     assert_eq!(out.status.code(), Some(1), "{said}");
     assert!(
@@ -164,4 +217,32 @@ fn t07s4b2c_the_real_compare_accepts_equal_tables_and_names_each_difference() ->
         "{said}"
     );
     Ok(())
+}
+
+#[test]
+fn t07s4b2c_the_real_compare_accepts_equal_tables_and_names_each_difference() -> R {
+    let measurer = &measurer()?;
+    // Each case has directories and processes of its own, so they run beside each other.
+    let cases: [fn(&Path) -> R; 8] = [
+        equal_tables_are_accepted,
+        a_value_of_direct,
+        a_value_of_ssh_tmux,
+        another_raw_record,
+        a_missing_path,
+        another_corpus,
+        another_paths_table,
+        an_item_short_on_both_sides,
+    ];
+    let failed: Vec<String> = thread::scope(|on| {
+        let running = cases.map(|case| on.spawn(move || case(measurer).map_err(|e| e.to_string())));
+        running
+            .into_iter()
+            .filter_map(|case| finished(case).err())
+            .collect()
+    });
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("\n").into())
+    }
 }
