@@ -105,6 +105,7 @@ class World:
         import scale_probe
         self.case, self.calls, self.sent, self.said = case, [], [], []
         self.commands, self.inputs, self.events, self.reads = [], {}, [(7, 'input.accepted', 'before')], []
+        self.reasons = {}                # input id: why it was rejected
         self.runs = {'run-1': ('FAILED', 36)}   # the prebuilt fixture
         self.initial = ('CREATED', 0)
         self.starts, self.posts, self.replies, self.http = [], [], [], []
@@ -283,7 +284,7 @@ class World:
         if table == 'artifacts':
             return [[name, *row] for name, row in self.artifacts.items()]
         if table == 'input_queue' and 'state' in sql:
-            return [[name, self.inputs[name]] for name in ids if name in self.inputs]
+            return [[name, self.inputs[name], self.reasons.get(name)] for name in ids if name in self.inputs]
         if table != 'events':
             return [[name] for name in {'commands': self.commands, 'input_queue': self.inputs}[table] if name in ids]
         if 'max(seq)' in sql:
@@ -1376,15 +1377,15 @@ class Round(unittest.TestCase):
                     self.assertFalse(world.alive)
 
     def test_s2d_recovery_needs_both_commands_and_a_non_rejected_input(self):
-        for loss in ('SendInput', 'CancelRun', 'input', 'REJECTED'):
+        for loss in ('SendInput', 'CancelRun', 'input', 'empty_answer', 'STALE_ROLE_EPOCH', None):
             with self.subTest(loss=loss):
                 world = World(self)
 
                 def harm():
                     send, cancel = world.posts[-2:]
                     key = send['command_id'] + '/input'
-                    if loss == 'REJECTED':
-                        world.inputs[key] = 'REJECTED'
+                    if loss in ('empty_answer', 'STALE_ROLE_EPOCH', None):
+                        world.inputs[key], world.reasons[key] = 'REJECTED', loss
                     elif loss == 'input':
                         del world.inputs[key]
                     else:
@@ -1394,6 +1395,22 @@ class Round(unittest.TestCase):
                 self.reason(rec, 'RECOVERY_NOT_PERSISTED')
                 self.assertEqual(rec['low_space']['status'], 'PASS')
                 self.assertIn(('input_queue', False), world.reads)
+
+    def test_s2d_the_recovery_s_own_cancel_may_reject_its_waiting_input(self):
+        # The product (hoh-core inputs.rs, `sweep`): an input still waiting when its Run has ended is REJECTED, `run_ended`,
+        # or UNKNOWN_DELIVERY when a delivery had begun. The row is there: the accepted command was kept.
+        for reason in ('run_ended', 'UNKNOWN_DELIVERY'):
+            with self.subTest(reason=reason):
+                world = World(self)
+
+                def swept():
+                    key = world.posts[-2]['command_id'] + '/input'
+                    world.inputs[key], world.reasons[key] = 'REJECTED', reason
+                world.stopped = swept
+                rec = world.round()
+                self.assertEqual((rec['status'], rec['failures']), ('PASS', []))
+                [[_, state, said]] = rec['rows']['recovery_input']
+                self.assertEqual((state, said), ('REJECTED', reason))
 
     def test_s2d_retried_send_leaves_no_row_or_event(self):
         for at in (1, 5, 6):  # low space, full disk, recovery
