@@ -115,45 +115,20 @@ fn walk_tables(tables: &[RawCommittedTable]) -> R<(Item, Item)> {
     ))
 }
 
-/// Unicode combining class > 0 for nonspacing marks. Not a width function and not a cluster list.
+/// Unicode combining class > 0 for nonspacing marks: first and last of each run. Not a width function and not a cluster list.
+const MARKS: [u32; 68] = [
+    0x0300, 0x036F, 0x0483, 0x0489, 0x0591, 0x05BD, 0x05BF, 0x05BF, 0x05C1, 0x05C2, 0x05C4, 0x05C5,
+    0x05C7, 0x05C7, 0x0610, 0x061A, 0x064B, 0x065F, 0x0670, 0x0670, 0x06D6, 0x06DC, 0x06DF, 0x06E4,
+    0x06E7, 0x06E8, 0x06EA, 0x06ED, 0x0711, 0x0711, 0x0730, 0x074A, 0x07A6, 0x07B0, 0x07EB, 0x07F3,
+    0x0816, 0x0819, 0x081B, 0x0823, 0x0825, 0x0827, 0x0829, 0x082D, 0x0859, 0x085B, 0x0898, 0x089F,
+    0x08CA, 0x08E1, 0x08E3, 0x0903, 0x093A, 0x093C, 0x094D, 0x094D, 0x0951, 0x0954, 0x0962, 0x0963,
+    0x1AB0, 0x1ACE, 0x1DC0, 0x1DFF, 0x20D0, 0x20F0, 0xFE20, 0xFE2F,
+];
+
 fn combining_mark(c: char) -> bool {
-    matches!(
-        c,
-        '\u{0300}'..='\u{036F}'
-            | '\u{0483}'..='\u{0489}'
-            | '\u{0591}'..='\u{05BD}'
-            | '\u{05BF}'
-            | '\u{05C1}'..='\u{05C2}'
-            | '\u{05C4}'..='\u{05C5}'
-            | '\u{05C7}'
-            | '\u{0610}'..='\u{061A}'
-            | '\u{064B}'..='\u{065F}'
-            | '\u{0670}'
-            | '\u{06D6}'..='\u{06DC}'
-            | '\u{06DF}'..='\u{06E4}'
-            | '\u{06E7}'..='\u{06E8}'
-            | '\u{06EA}'..='\u{06ED}'
-            | '\u{0711}'
-            | '\u{0730}'..='\u{074A}'
-            | '\u{07A6}'..='\u{07B0}'
-            | '\u{07EB}'..='\u{07F3}'
-            | '\u{0816}'..='\u{0819}'
-            | '\u{081B}'..='\u{0823}'
-            | '\u{0825}'..='\u{0827}'
-            | '\u{0829}'..='\u{082D}'
-            | '\u{0859}'..='\u{085B}'
-            | '\u{0898}'..='\u{089F}'
-            | '\u{08CA}'..='\u{08E1}'
-            | '\u{08E3}'..='\u{0903}'
-            | '\u{093A}'..='\u{093C}'
-            | '\u{094D}'
-            | '\u{0951}'..='\u{0954}'
-            | '\u{0962}'..='\u{0963}'
-            | '\u{1AB0}'..='\u{1ACE}'
-            | '\u{1DC0}'..='\u{1DFF}'
-            | '\u{20D0}'..='\u{20F0}'
-            | '\u{FE20}'..='\u{FE2F}'
-    )
+    MARKS
+        .chunks(2)
+        .any(|run| (run[0]..=run[1]).contains(&u32::from(c)))
 }
 
 // ---- What a clause sees. Every clause has one form: a look before (the whole state, known), the act, a look after, and
@@ -171,6 +146,8 @@ struct Look {
     sized: usize,
     /// What only the clause's own text has: it stands in no row but the ones the test computed.
     marks: Rc<[String]>,
+    /// The last whole print of the clause's cluster so far: the byte behind it, and the screen there.
+    print: Option<Rc<(usize, vt100::Screen)>>,
     /// The rows [`judge`] has found to be what the test computed.
     computed: RefCell<BTreeSet<u16>>,
 }
@@ -186,6 +163,9 @@ struct Eyes {
     sized: usize,
     /// The [`Look::marks`] of its looks.
     marks: Rc<[String]>,
+    /// The cluster whose prints are looked for.
+    watch: Option<Item>,
+    print: Option<Rc<(usize, vt100::Screen)>>,
 }
 
 fn cells_of(n: u16) -> R<std::num::NonZeroU16> {
@@ -200,6 +180,8 @@ impl Eyes {
             sizes: vec![(0, rows, cols)],
             sized: 1,
             marks: Rc::new([]),
+            watch: None,
+            print: None,
         })
     }
 
@@ -210,15 +192,28 @@ impl Eyes {
             if from > stream.len() {
                 break;
             }
-            self.parser.process(&stream[self.fed..from]);
-            self.fed = from;
+            self.show(&stream[..from]);
             let (rows, cols) = (cells_of(rows)?, cells_of(cols)?);
             self.parser.screen_mut().set_size(rows, cols);
             self.sized += 1;
         }
+        self.show(stream);
+        Ok(self.fed > before)
+    }
+
+    /// All of `stream` at the size of now, with a stop behind every print of the cluster and before the next byte.
+    fn show(&mut self, stream: &[u8]) {
+        if let Some(item) = &self.watch {
+            for end in self.fed + 1..=stream.len() {
+                if stream[..end].ends_with(item.text.as_bytes()) {
+                    self.parser.process(&stream[self.fed..end]);
+                    self.fed = end;
+                    self.print = Some(Rc::new((end, self.parser.screen().clone())));
+                }
+            }
+        }
         self.parser.process(&stream[self.fed..]);
         self.fed = stream.len();
-        Ok(self.fed > before)
     }
 
     fn look(&self, pane: Option<Vec<String>>) -> Look {
@@ -228,6 +223,7 @@ impl Eyes {
             at: self.fed,
             sized: self.sized,
             marks: self.marks.clone(),
+            print: self.print.clone(),
             computed: RefCell::default(),
         }
     }
@@ -253,6 +249,26 @@ impl Look {
     fn cells(&self, y: u16) -> Vec<Cell<'_>> {
         let columns = 0..self.size().1;
         columns.map(|x| Cell::at(&self.screen, y, x)).collect()
+    }
+
+    /// The cluster was printed whole since `before`, from column `x` of row `y`: right behind its last byte, before anything
+    /// can put the cursor elsewhere, that stands behind its columns, and wide cells with their second halves fill them
+    /// (S3-15). In the look alone a cluster in two prints and an absolute move behind it look the same.
+    fn printed(&self, before: &Look, item: &Item, (y, x): (u16, u16)) -> Result<(), String> {
+        let print = self.print.as_ref().filter(|print| print.0 > before.at);
+        let Some((_, screen)) = print.map(Rc::as_ref) else {
+            return Err(format!("{item:?} was not printed as itself"));
+        };
+        let (at, end) = (screen.cursor_position(), x + item.span);
+        let cells: Vec<Cell> = (x..end).map(|x| Cell::at(screen, y, x)).collect();
+        let wide = |two: &[Cell]| matches!(two, [Cell::Wide(_), Cell::Rest]);
+        if at != (y, end) || !cells.chunks(2).all(wide) || !holds(&cells, &pieces(&item.text)) {
+            return Err(format!(
+                "behind {item:?} printed at {:?} the cursor is at {at:?}, the cells are {cells:?}",
+                (y, x)
+            ));
+        }
+        Ok(())
     }
 
     /// The row's text: each cell's, a wide one's once.
@@ -1252,11 +1268,14 @@ fn move_resize() -> R {
     marks.push("a".repeat(9));
     let fixture = Fixture::new()?;
     let mut seat = Seat::open(&fixture, "s3-move", marks)?;
+    seat.eyes.watch = Some(cluster.clone());
     let empty = seat.settled(&fixture, &bare)?;
     // The cluster's first and last column before the move and after it: [`holds`] counts them from the row's first.
     let typed = seat.edit(&empty, glyph, glyph, 2 + span)?;
     let home = seat.edit(&typed, "\x1b[H", glyph, 2)?;
     let moved = seat.edit(&home, "x", &format!("x{glyph}"), 3)?;
+    typed.printed(&empty, cluster, (typed.editor(), 2))?;
+    moved.printed(&home, cluster, (typed.editor(), 3))?;
     seat.edit(&moved, "\x03", "", 2)?;
 
     const WIDE: (u16, u16) = (40, 100);
@@ -1266,6 +1285,8 @@ fn move_resize() -> R {
     seat.key(format!("\x1b[200~{line}\x1b[201~").as_bytes(), &line)?;
     let echo = echo_rows(&line, WIDE.1);
     let (first, sent) = send(&mut seat, &fixture, &line, &before, &echo)?;
+    let echoed = first.row("the echo", |text| text.starts_with("你："))?;
+    first.printed(&before, cluster, (echoed, 4 + 60))?;
     let editor = before.editor();
     let at_first = |look: &Look| sent.judge(&fixture, &before, look, &echo);
 
@@ -1449,6 +1470,7 @@ fn retained(panic: bool) -> R {
         "\x1b[?1049h",
         "\x1b[?2004h",
         "\x1b[?1000h",
+        "\x1b[?1006h",
         "\x1b[?25l",
         "\x1b[1;1H|",
     ] {
@@ -1485,10 +1507,13 @@ fn said_only(look: &Look, lines: &[&str]) -> Result<(), String> {
 fn all_off(look: &Look) -> Result<(), String> {
     let screen = &look.screen;
     let mouse = screen.mouse_protocol_mode();
+    let encoding = screen.mouse_protocol_encoding();
+    let plain = vt100::MouseProtocolEncoding::Default;
     let on = [
         ("the alternate screen", screen.alternate_screen()),
         ("bracketed paste", screen.bracketed_paste()),
         ("the mouse", mouse != vt100::MouseProtocolMode::None),
+        ("the mouse encoding", encoding != plain),
         ("application cursor keys", screen.application_cursor()),
         ("the application keypad", screen.application_keypad()),
         ("a hidden cursor", screen.hide_cursor()),
@@ -1529,7 +1554,7 @@ fn to_the_end(what: &str, read: impl Fn() -> R<Vec<u8>>) -> R<Vec<u8>> {
 /// The private modes hoh sets with the mouse on, in the order `terminal.rs` `open_with` sets them and `close` takes them back.
 const OPENED: [u16; 5] = [1049, 2004, 1000, 1002, 1006];
 const CLOSED: [u16; 5] = [1006, 1002, 1000, 2004, 1049];
-/// What `open_with` takes back before the first of them, once each, whoever set it.
+/// What `reset_private_modes` takes back before the first of them, whoever set it; then it shows the cursor.
 const RESET: [u16; 5] = [1000, 1002, 1003, 1006, 2004];
 const CURSOR: u16 = 25;
 
@@ -1562,31 +1587,32 @@ fn private_modes(bytes: &[u8]) -> Result<Vec<(u16, bool)>, String> {
     Ok(modes)
 }
 
-/// The modes over the whole session: each is opened once while closed and closed once while open, in the product's order, and
-/// nothing else is said of any; at the end the cursor is shown and a terminal that got these bytes has every mode off.
+/// The modes over the whole session: the start's reset, each mode opened once while closed and closed once while open, all in
+/// the product's order, and nothing else is said of any; from the opening on every hidden cursor is shown again, the last one
+/// too; and a terminal that got these bytes has every mode off.
 fn modes(bytes: &[u8]) -> Result<(), String> {
-    let mut resets = RESET.to_vec();
-    let opened = OPENED.iter().map(|mode| (*mode, true));
-    let mut due = opened
-        .chain(CLOSED.iter().map(|mode| (*mode, false)))
-        .peekable();
+    let list = |modes: &[u16], on| modes.iter().map(|mode| (*mode, on)).collect::<Vec<_>>();
+    let due = [
+        list(&RESET, false),
+        list(&[CURSOR], true),
+        list(&OPENED, true),
+        list(&CLOSED, false),
+    ];
+    let mut due = due.concat().into_iter().peekable();
     let mut open: Vec<u16> = Vec::new();
-    let mut cursor = false;
+    let (mut entered, mut hides, mut shows, mut cursor) = (false, 0, 0, false);
     let name = |(mode, on): (u16, bool)| format!("{mode}{}", if on { 'h' } else { 'l' });
     for (mode, on) in private_modes(bytes)? {
         let next = due.peek().copied();
-        if mode == CURSOR {
+        if mode == CURSOR && entered {
             cursor = on;
-        } else if let (true, false, Some(at)) = (
-            next == Some((OPENED[0], true)),
-            on,
-            resets.iter().position(|reset| *reset == mode),
-        ) {
-            resets.remove(at);
+            hides += usize::from(!on);
+            shows += usize::from(on && hides > 0);
         } else if next == Some((mode, on)) {
             due.next();
+            entered |= mode == OPENED[0];
             open.retain(|other| *other != mode);
-            if on {
+            if on && entered {
                 open.push(mode);
             }
         } else {
@@ -1605,6 +1631,11 @@ fn modes(bytes: &[u8]) -> Result<(), String> {
     }
     if !cursor {
         return Err("the cursor is not shown at the end".to_owned());
+    }
+    if hides != shows {
+        return Err(format!(
+            "the cursor is hidden {hides} times and shown {shows}"
+        ));
     }
     let mut eyes = Eyes::new(ROWS, COLS).map_err(|e| e.to_string())?;
     eyes.feed(bytes).map_err(|e| e.to_string())?;
@@ -1732,6 +1763,58 @@ fn t07s4b2c_judge_negative_a_fault_in_every_look() -> R {
     let rows = [&cluster.text, "#7 end", "> "].map(words);
     judge(&first, &rows, first.cursor())?;
     judge(&next, &as_it_was(), next.cursor())?;
+    Ok(())
+}
+
+/// S3-15 (T07S3-R-203): a look says nothing of how it was made. The cluster's two scalars in two prints, each put in its place.
+#[test]
+fn t07s4b2c_judge_negative_a_cluster_in_two_prints() -> R {
+    let cluster = picked()?.wide;
+    let (head, tail) = cluster
+        .text
+        .split_at(cluster.text.chars().next().map_or(0, char::len_utf8));
+    let look = |print: &str| -> R<(Look, Look)> {
+        let mut eyes = Eyes::new(3, 20)?;
+        eyes.watch = Some(cluster.clone());
+        let start = "> \x1b[1;3H";
+        eyes.feed(start.as_bytes())?;
+        let before = eyes.look(None);
+        eyes.feed(format!("{start}{print}\x1b[1;{}H", 3 + cluster.span).as_bytes())?;
+        Ok((before, eyes.look(None)))
+    };
+    let row = [words(&format!("> {}", cluster.text)), words(""), words("")];
+    let end = Some((0, 2 + cluster.span));
+    let (before, whole) = look(&cluster.text)?;
+    judge(&whole, &row, end)?;
+    whole.printed(&before, &cluster, (0, 2))?;
+    whole
+        .printed(&before, &cluster, (0, 3))
+        .expect_err("a column further left");
+    whole
+        .printed(&whole, &cluster, (0, 2))
+        .expect_err("nothing since");
+    let (before, split) = look(&format!("{head}\x1b[1;5H{tail}"))?;
+    judge(&split, &row, end)?;
+    let err = split
+        .printed(&before, &cluster, (0, 2))
+        .expect_err("in two prints");
+    assert!(err.contains("not printed as itself"), "{err}");
+    Ok(())
+}
+
+/// S3-18 (T07S3-R-206), and the others: one mode alone left on is named.
+#[test]
+fn t07s4b2c_judge_negative_a_mode_left_on() -> R {
+    all_off(&shown(3, 20, "x")?.1)?;
+    for (on, name) in [
+        ("\x1b[?1006h", "the mouse encoding"),
+        ("\x1b[?1000h", "the mouse"),
+        ("\x1b[?2004h", "bracketed paste"),
+        ("\x1b[?25l", "a hidden cursor"),
+    ] {
+        let err = all_off(&shown(3, 20, on)?.1).expect_err(name);
+        assert_eq!(err, format!("left on: [{name:?}]"));
+    }
     Ok(())
 }
 
@@ -1991,22 +2074,6 @@ fn t07s4b2c_judge_negative_nothing_opened() {
         let err = modes(&session(old, new)).expect_err(new);
         assert!(err.contains(why), "{new:?}: {err}");
     }
-}
-
-/// S3-18 (T07S3-R-206), and the others: one mode alone left on is named.
-#[test]
-fn t07s4b2c_judge_negative_a_mode_left_on() -> R {
-    all_off(&shown(3, 20, "x")?.1)?;
-    for (on, name) in [
-        ("\x1b[?1006h", "the mouse encoding"),
-        ("\x1b[?1000h", "the mouse"),
-        ("\x1b[?2004h", "bracketed paste"),
-        ("\x1b[?25l", "a hidden cursor"),
-    ] {
-        let err = all_off(&shown(3, 20, on)?.1).expect_err(name);
-        assert_eq!(err, format!("left on: [{name:?}]"));
-    }
-    Ok(())
 }
 
 #[test]
