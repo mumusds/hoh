@@ -818,3 +818,236 @@ impl Plan {
         script.check()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy_env::journal_line;
+    use crate::tui::{Wait, stopped};
+    use crate::tui_env::{Chunk, Decoder, Recv, Start};
+    use serde_json::Value;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    // A scripted terminal and reader on Section's recorded-call boundary. The TUI
+    // processes the press after the redraw, even if the reader is still behind.
+    // Only these synthetic frames are printed alongside the journal.
+    #[derive(Default)]
+    struct Terminal {
+        now: Cell<i64>,
+        seq: Cell<u64>,
+        queue: RefCell<VecDeque<(i64, Vec<u8>)>>,
+        clicks: RefCell<Vec<u64>>,
+        split: bool,
+    }
+
+    fn paint(top: u64, loaded: u64, picked: u64) -> Vec<u8> {
+        let mut text = format!("\x1b[2J\x1b[1;1H焦点 list 已载入事件 {loaded} · #463");
+        for y in 3..=8 {
+            let seq = top + y - 3;
+            let mark = if seq == picked { "> " } else { "  " };
+            text.push_str(&format!("\x1b[{y};1H{mark}#{seq} public.message"));
+        }
+        text.push_str(&format!("\x1b[119;1H{}\x1b[?25l", editor_text(DRAFT)));
+        text.into_bytes()
+    }
+
+    impl Terminal {
+        fn schedule(&self, ms: i64, bytes: Vec<u8>) {
+            self.queue
+                .borrow_mut()
+                .push_back((self.clock() + ms * MS, bytes));
+        }
+    }
+
+    impl Env for Terminal {
+        fn start(&self) -> Option<Start> {
+            Some(Start {
+                plan_len: 0,
+                plan_sha256: digest(&[]),
+                bound_ns: 12 * SECOND,
+                settle_ns: 100 * MS,
+                first_screen_ns: 10 * SECOND,
+                size: SIZE,
+            })
+        }
+        fn clock(&self) -> i64 {
+            self.now.get()
+        }
+        fn line(&self, kind: &str, of: Option<u64>, fields: Value) -> (u64, i64) {
+            let seq = self.seq.get();
+            self.seq.set(seq + 1);
+            let at = self.clock();
+            println!("{}", journal_line(seq, at, kind, of, fields));
+            (seq, at)
+        }
+        fn term(&self) -> bool {
+            // End at the M1/M2 boundary, once M1 has painted.
+            self.clicks.borrow().len() == 2 && self.queue.borrow().is_empty()
+        }
+        fn try_recv(&self) -> Recv {
+            self.recv(0)
+        }
+        fn recv(&self, wait: i64) -> Recv {
+            let until = self.clock() + wait;
+            let mut q = self.queue.borrow_mut();
+            if let Some((at, bytes)) = q.pop_front_if(|(at, _)| *at <= until) {
+                self.now.set(at);
+                Recv::Chunk(Chunk::Bytes(at, bytes))
+            } else {
+                self.now.set(until);
+                Recv::Nothing
+            }
+        }
+        fn write(&self, bytes: &[u8]) -> rustix::io::Result<usize> {
+            if bytes.starts_with(b"\x1b[<64;") {
+                // Either the local scroll paints before history, or history has
+                // painted but the next redraw straddles the reader's chunks.
+                let mut first = paint(218, if self.split { 284 } else { 200 }, 0);
+                let mut moved = paint(217, 284, 0);
+                if self.split {
+                    first.extend(moved.drain(..moved.len() - 6));
+                }
+                println!("wheel: 10ms #219 y=4 #220 y=5; redraw: 90ms #219 y=5 #220 y=6");
+                self.schedule(10, first);
+                self.schedule(90, moved);
+            } else {
+                let sgr = std::str::from_utf8(bytes).unwrap();
+                let y: u64 = sgr
+                    .strip_prefix("\x1b[<0;3;")
+                    .unwrap()
+                    .split_once('M')
+                    .unwrap()
+                    .0
+                    .parse()
+                    .unwrap();
+                let picked = 217 + y - 3;
+                println!(
+                    "press at {}ms y={y} handled on redrawn rows: > #{picked}",
+                    self.clock() / MS
+                );
+                self.clicks.borrow_mut().push(picked);
+                self.schedule(100, paint(217, 284, picked));
+            }
+            Ok(bytes.len())
+        }
+
+        fn scanning(&self) -> bool {
+            false
+        }
+        fn decoded(&self, _: Decoder, _: u64, _: &[u8]) {
+            unreachable!()
+        }
+        fn read_plan(&self) -> Result<Vec<u8>, String> {
+            unreachable!()
+        }
+        fn wait_file(&self, _: &str, _: i64) -> Result<Value, Wait> {
+            unreachable!()
+        }
+        fn write_file(&self, _: &str, _: &Value) -> Result<(), String> {
+            unreachable!()
+        }
+        fn start_reader(&self) -> Result<(), String> {
+            unreachable!()
+        }
+        fn spawn_tui(&self) -> Result<u32, String> {
+            unreachable!()
+        }
+        fn tui_identity(&self, _: u32) -> Result<(String, u64), String> {
+            unreachable!()
+        }
+        fn publish(&self) -> Result<(), String> {
+            unreachable!()
+        }
+        fn set_winsize(&self, _: Size, _: u64) -> rustix::io::Result<()> {
+            unreachable!()
+        }
+        fn stop_reader(&self) {
+            unreachable!()
+        }
+        fn join_reader(&self) {
+            unreachable!()
+        }
+        fn close(&self) -> bool {
+            unreachable!()
+        }
+        fn stop(&self) -> bool {
+            unreachable!()
+        }
+        fn poll(&self) -> rustix::io::Result<usize> {
+            unreachable!()
+        }
+        fn read(&self, _: &mut [u8]) -> rustix::io::Result<usize> {
+            unreachable!()
+        }
+        fn send(&self, _: Chunk) -> bool {
+            unreachable!()
+        }
+    }
+
+    fn prepare(split: bool) -> R {
+        let env = Terminal {
+            split,
+            ..Terminal::default()
+        };
+        let mut section = Section::new(&env)?;
+        section.phase(SIZE);
+        section.feed(0, &paint(353, 200, 0));
+        let plan = Plan {
+            scenario: NAME.into(),
+            exec_id: String::new(),
+            project: String::new(),
+            project_id: String::new(),
+            run_id: String::new(),
+            candidate_id: String::new(),
+            marker: String::new(),
+            watermark: 463,
+            openings: 2,
+            blocks: KINDS.map(|kind| Target {
+                kind: kind.into(),
+                seq: 220,
+                block_id: String::new(),
+                entity: String::new(),
+                sha256: String::new(),
+                bytes: 0,
+                x1: 0,
+                x2: 0,
+                head: Default::default(),
+                interior: vec![],
+                tail: vec![],
+                last: Default::default(),
+                first_hit: vec![],
+                last_hit: vec![],
+            }),
+        };
+        let mut script = Script {
+            plan: &plan,
+            section: &mut section,
+            last: None,
+            stamp: 0,
+        };
+        let error = script.mouse(&plan.blocks[0]).unwrap_err();
+        let (why, _) = stopped(&*error);
+        env.line("stop", None, json!({"why":why}));
+        let frame = script.frame()?;
+        println!(
+            "last frame {} selected {:?}",
+            frame.index,
+            frame.rows.iter().find(|r| selected(r))
+        );
+        assert_eq!(*env.clicks.borrow(), [219, 220], "{why}");
+        assert_eq!(why, "signal");
+        assert!(plan.blocks[0].chosen(frame));
+        Ok(())
+    }
+
+    #[test]
+    fn test_012_01_neighbor_waits_for_history_paint() -> R {
+        prepare(false)
+    }
+
+    #[test]
+    fn test_012_01_neighbor_rechecks_a_split_redraw() -> R {
+        prepare(true)
+    }
+}
