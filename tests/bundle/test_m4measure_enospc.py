@@ -1,4 +1,4 @@
-"""S2-D part 1 (S2D-R1, R2, R3, R4, R9). Component tests, not acceptance.
+"""S2-D parts 1 and 2 (S2D-R1, R2, R3, R4, R9). Component tests, not acceptance.
 
 Judges take hand-written facts. The round is the production one over a fake manager, host and disk (World): nothing is
 mounted, started or filled. Names are test_s2d_*: a test_064_NN name would mint a TEST row.
@@ -105,6 +105,10 @@ class World:
         import scale_probe
         self.case, self.calls, self.sent, self.said = case, [], [], []
         self.commands, self.inputs, self.events, self.reads = [], [], [(7, 'input.accepted', 'before')], []
+        self.runs = {'run-1': ('FAILED', 36)}   # the prebuilt fixture
+        self.starts, self.posts, self.replies, self.http = [], [], [], []
+        self.race, self.conflicts = 'CancelRun', 0
+        self.agent_events, self.agent_attempts = [], []
         self.leak = None            # what a refused SendInput leaves in the store, or 'control': a lost PauseRun row
         self.stopped = lambda: None   # what happens once the host has stopped
         self.alive = False          # the round's host process
@@ -263,6 +267,18 @@ class World:
         table = re.search(r'FROM (\w+)', sql).group(1)
         self.reads.append((table, self.alive))
         ids = re.findall(r"'([^']+)'", sql)
+        if table in ('runs', 'attempts'):
+            self.case.assertEqual(set(ids), {'new-1', 'new-2'})
+            if table == 'runs':
+                return [[run] for run in ids if run in self.runs]
+            self.case.assertIn('JOIN tasks', sql)
+            self.case.assertIn('pid', sql)
+            self.case.assertIn('process_start_id', sql)
+            return self.agent_attempts
+        if table == 'events' and 'session.native' in sql:
+            self.case.assertIn('seq > 7 ', sql)
+            self.case.assertIn('attempt.tracking', sql)
+            return self.agent_events
         if table == 'artifacts':
             return [[name, *row] for name, row in self.artifacts.items()]
         if table != 'events':
@@ -301,18 +317,71 @@ class World:
         (hoh / 'host.log').write_bytes(b'started\n')
 
     def exchange(self, host, method, path, bound, body=None):
-        del host, method, path, bound
-        low = self.disk.available() < enospc.MIN_FREE
-        self.sent.append((body['kind'], low))
-        got = {'status': 202, 'body': {'command_id': body['command_id']}, 'late': False}
-        if low and body['kind'] == 'SendInput':
-            got.update(status=503, body={'code': 'STORAGE_LOW_SPACE'})
+        """Like the release host: ended input, then revision, then space. A pause may settle between GET and POST."""
+        del host, bound
+        if method == 'GET':
+            run = path.removeprefix('/v1/runs/')
+            state, revision = self.runs[run]
+            self.http.append(('GET', run, revision))
+            return self.read({'status': 200, 'late': False,
+                              'body': {'run_id': run, 'state': state, 'revision': revision}})
+        self.case.assertEqual((method, path), ('POST', '/v1/commands'))
+        self.http.append(('POST', body['run_id'], body['expected_revision']))
+        kind, cid, run = body['kind'], body['command_id'], body['run_id']
+        free = self.disk.available()
+        low = free < enospc.MIN_FREE
+        if kind == 'StartRun':
+            self.starts.append((body, low))
+            run = f'new-{len(self.starts)}'
+            self.runs[run] = ('BLOCKED', 1)
+            (self.host_project / '.hoh/objects' / run).write_bytes(b'pinned')
+            self.stored(kind, cid)
+            return self.start_reply(self.accepted(cid, run, 1))
+
+        self.sent.append((kind, low))
+        self.posts.append(body)
+        state, rev = self.runs[run]
+        if kind == self.race and self.conflicts:
+            self.conflicts -= 1
+            rev += 1
+            self.runs[run] = state, rev
+        expected = body['expected_revision']
+        ended = state in ('CANCELLED', 'FAILED')
+        error = {'current_revision': rev, 'retryable': False}
+        if ended and kind == 'SendInput':
+            error.update(code='ILLEGAL_TRANSITION', details={'state': state},
+                         message=f'{state} -> input: Run 已结束（{state}），不再受理输入')
+        elif expected != rev:
+            error.update(code='STALE_REVISION', message=f'expected revision {expected}, the run is at revision {rev}')
+        elif ended or (kind == 'PauseRun' and state == 'PAUSED'):
+            to = 'PAUSE_REQUESTED' if kind == 'PauseRun' else 'CANCEL_REQUESTED'
+            error.update(code='ILLEGAL_TRANSITION', message=f'{state} -> {to}: not in the transition table')
+        elif low and kind == 'SendInput':
+            error.update(code='STORAGE_LOW_SPACE', message='input not accepted: storage space is insufficient',
+                         details={'reason': 'STORAGE_LOW_SPACE', 'available_bytes': free,
+                                  'min_free_bytes': enospc.MIN_FREE, 'required_bytes': enospc.MIN_FREE + len(body['payload']['text'])})
+        if 'code' in error:
+            got = {'status': 503 if error['code'] == 'STORAGE_LOW_SPACE' else 409, 'body': error, 'late': False}
+        else:
+            got = self.accepted(cid, run, rev + 1)
         got = self.answer(got, body)
+        self.replies.append(got)
         if got['status'] != 202:
-            self.stored(body['kind'], body['command_id'], self.leak or 'nothing')
-        elif self.leak != 'control' or body['kind'] != 'PauseRun':
-            self.stored(body['kind'], body['command_id'])
+            self.stored(kind, cid, self.leak or 'nothing')
+        else:
+            if self.leak != 'control' or kind != 'PauseRun':
+                self.stored(kind, cid)
+            # A control is acknowledged at the requested state and settles before the next read.
+            settled = {'PauseRun': 'PAUSED', 'CancelRun': 'CANCELLED'}
+            self.runs[run] = settled.get(kind, state), rev + 1 + (kind in settled)
         return got
+
+    @staticmethod
+    def accepted(cid, run, revision):
+        return {'status': 202, 'late': False, 'body': {
+            'command_id': cid, 'revision': revision, 'run_id': run, 'status': 'ACCEPTED'}}
+
+    read = start_reply = staticmethod(lambda got: got)
 
     answer = staticmethod(lambda got, body: got)
 
@@ -1202,6 +1271,139 @@ class Round(unittest.TestCase):
         self.assertEqual((sub['record']['gate'], sub['record']['mode']), (False, 'component'))
         self.assertEqual(world.field['record']['sha256'], collect.sha256_file(world.ev / 'm4/enospc/record.json'))
         self.assertEqual((world.field['name'], world.field['status']), ('enospc', 'PASS'))
+
+    def test_s2d_starts_two_runs_before_filling_and_checks_the_stopped_store(self):
+        world = World(self)
+        rec = world.round()
+        self.assertEqual([low for _, low in world.starts], [False, False], rec['failures'])
+        for post, _ in world.starts:
+            self.assertEqual((post['run_id'], post['expected_revision']), (None, 0))
+            self.assertEqual(post['payload'], {'goal': 'ENOSPC round', 'mode': 'BUILD', 'interactive': True})
+        self.assertEqual([s['body']['run_id'] for s in rec['starts']], ['new-1', 'new-2'])
+        self.assertEqual(rec['agent_activity'], {'runs': [['new-1'], ['new-2']], 'attempts': [], 'events': []})
+        self.assertIn(('attempts', False), world.reads)
+        self.assertEqual(rec['status'], 'PASS', rec['failures'])
+
+    def test_s2d_no_fill_without_two_confirmed_new_runs(self):
+        for change in ({'status': 409}, {'late': True}, {'body': {}}, {'body': {'run_id': 'run-1'}},
+                       {'body': {'run_id': 'new-1'}}):
+            with self.subTest(change=change):
+                world = World(self)
+                world.start_reply = lambda got: {**got, **change} if len(world.starts) == 2 else got
+                rec = world.round()
+                self.assertEqual(rec['status'], 'FAIL')
+                self.assertFalse('fills' in rec)
+                self.assertEqual(len(rec['starts']), 2)
+                self.assertFalse(world.alive)
+
+    def test_s2d_process_or_native_turn_fails_the_round(self):
+        for field, row in (('attempts', ['attempt-id', 1, 0, 0]), ('events', ['session.native', 1]),
+                           ('events', ['attempt.tracking', 1])):
+            with self.subTest(row=row):
+                world = World(self)
+                getattr(world, 'agent_' + field).append(row)
+                rec = world.round()
+                self.reason(rec, 'AGENT_ACTIVITY')
+                self.assertEqual(rec['agent_activity'][field], [row])
+
+    def test_s2d_every_post_reads_the_revision_again_including_recovery(self):
+        world = World(self)
+        rec = world.round()
+        self.assertEqual([p['expected_revision'] for p in world.posts], [1, 1, 3, 1, 1, 2])
+        self.assertEqual(world.http[2:], [(method, p['run_id'], p['expected_revision'])
+                                          for p in world.posts for method in ('GET', 'POST')])
+        self.assertEqual([a['expected_revision'] for a in rec['answers']], [1, 1, 3, 1, 1, 2])
+        self.assertEqual(rec['status'], 'PASS', rec['failures'])
+
+    def test_s2d_bad_or_late_read_sends_no_command(self):
+        for change in ({'status': 404}, {'late': True}, {'error': 'read'}, {'body': {'run_id': 'new-1'}},
+                       {'body': {'run_id': 'new-1', 'revision': True}}, {'body': {'run_id': 'other', 'revision': 1}}):
+            with self.subTest(change=change):
+                world = World(self)
+                world.read = lambda got: {**got, **change}
+                rec = world.round()
+                self.assertEqual(len(world.posts), 0)
+                self.assertEqual(rec['status'], 'FAIL')
+                self.assertEqual(len(rec['reads']), 1)
+                self.assertFalse(world.alive)
+
+    def test_s2d_stale_retries_keep_every_answer_and_use_fresh_ids(self):
+        world = World(self)
+        world.conflicts = 3
+        rec = world.round()
+        self.assertEqual([p['expected_revision'] for p in world.posts[2:6]], [3, 4, 5, 6])
+        self.assertEqual([a['status'] for a in rec['answers'][2:6]], [409, 409, 409, 202])
+        self.assertEqual([a['body'] for a in rec['answers']], [r['body'] for r in world.replies])
+        self.assertEqual(world.http[2:], [(method, p['run_id'], p['expected_revision'])
+                                          for p in world.posts for method in ('GET', 'POST')])
+        posts = [s for s, _ in world.starts] + world.posts
+        for key in ('command_id', 'idempotency_key'):
+            self.assertEqual(len({p[key] for p in posts}), len(posts))
+        self.assertEqual(rec['status'], 'PASS', rec['failures'])
+
+    def test_s2d_no_fourth_retry(self):
+        world = World(self)
+        world.conflicts = 4
+        rec = world.round()
+        self.assertEqual([a['status'] for a in rec['answers'] if a['step'] == 'low_space'
+                          and a['kind'] == 'CancelRun'], [409] * 4)
+        self.assertEqual(world.sent.count(('CancelRun', True)), 4)
+        self.reason(rec, 'CANCEL_NOT_ACCEPTED')
+
+    def test_s2d_no_retry_on_other_conflicts(self):
+        world = World(self)
+        world.answer = lambda got, body: (dict(got, status=409, body={'code': 'ILLEGAL_TRANSITION'})
+                                          if len(world.sent) == 1 else got)
+        rec = world.round()
+        self.assertEqual(world.sent.count(('SendInput', True)), 2)
+        self.reason(rec, 'LOW_SPACE_STATUS')
+        self.assertEqual(rec['answers'][0]['body']['code'], 'ILLEGAL_TRANSITION')
+
+    def test_s2d_full_disk_and_recovery_have_a_surviving_run(self):
+        world = World(self)
+        rec = world.round()
+        self.assertEqual([p['run_id'] for p in world.posts], ['new-1'] * 3 + ['new-2'] * 3)
+        self.assertEqual([a['status'] for a in rec['answers']], [503, 202, 202, 503, 202, 202])
+        self.assertEqual(rec['answers'][3]['body']['details']['reason'], 'STORAGE_LOW_SPACE')
+        self.assertEqual(rec['status'], 'PASS', rec['failures'])
+
+    def test_s2d_rotation_accepts_only_additions_to_the_seeded_trees(self):
+        world = World(self)
+
+        def add(got, body):
+            if len(world.sent) == 1:
+                (world.host_project / '.hoh/objects/extra').write_bytes(b'pinned')
+            return got
+        world.answer = add
+        rec = world.round()
+        self.assertEqual(rec['rotation']['failures'], [])
+        self.assertIn('extra', rec['added']['full']['objects'])
+
+    def test_s2d_additions_are_listed_at_rotation_and_after_recovery(self):
+        world = World(self)
+        world.stopped = lambda: (world.host_project / '.hoh/objects/recovered').write_bytes(b'x')
+        rec = world.round()
+        self.assertEqual(rec['status'], 'PASS', rec['failures'])
+        self.assertEqual(rec['added']['full'], {'attempts': [], 'objects': ['new-1', 'new-2']})
+        self.assertEqual(rec['added']['stopped'], {'attempts': [], 'objects': ['new-1', 'new-2', 'recovered']})
+
+    def test_s2d_new_files_do_not_hide_changed_or_removed_originals(self):
+        for name, code in (('attempts/a1/stderr', 'ATTEMPTS_CHANGED'), ('objects/aa/one', 'OBJECTS_CHANGED')):
+            for remove in (False, True):
+                with self.subTest(name=name, remove=remove):
+                    world = World(self)
+
+                    def harm(got, body):
+                        if len(world.sent) == 4:
+                            old = world.host_project / '.hoh' / name
+                            if remove:
+                                old.unlink()
+                            else:
+                                old.write_bytes(b'bad')
+                        return got
+                    world.answer = harm
+                    rec = world.round()
+                    self.assertIn(code, _codes(rec['rotation']))
 
     def test_s2d_unknown_pid_is_not_a_proof_or_permission_to_read(self):
         """R-200. Stop failed and the unit looks inactive. Only the start time can distinguish these outcomes."""
