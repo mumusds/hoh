@@ -757,14 +757,14 @@ def edges(_table):
             ledger.register('unit', 'u', stop=lambda: None, ended=lambda: True)
             sampler = test.round._sample(test.chain, me, ledger, this.seen, this.files, this.evidence / 'driver')
             held.append(sampler.duties[0].value)
-            time.sleep(this.end.remaining() - 0.02)
+            time.sleep(max(0.0, this.end.remaining() - 0.3))
             left.append(1)
             raise setup.StepFailed('driver', 'x')
 
         def marked(this, step):         # the end's first call: it is not at once that the end's first step begins
-            time.sleep(0.06 if late and step == 'other' else 0)
+            time.sleep(0.6 if late and step == 'other' else 0)
             mark(this, step)
-        with test.budget(1.5, 5), mock.patch.object(test.round.Round, 'mark', marked):
+        with test.budget(3, 8), mock.patch.object(test.round.Round, 'mark', marked):
             sys.settrace(traced)
             got = cell(session)
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -1444,17 +1444,24 @@ class T10S2CRound(unittest.TestCase):
         return said['before'], said['cut'], said['after']
 
     @contextlib.contextmanager
-    def unread(self, *looks):
-        """Which looks at the children of this process are not whole: one stat of the pass is an EIO, this process's own."""
-        seen = []
+    def unread(self, *looks, hangs=False):
+        """Which looks at the children of this process are not whole: one stat of the pass is an EIO, this process's own.
+        `hangs`: the third one of the last step does, so that its timer alone ends it, and says so (S2C2-R-550)."""
+        seen, last, prove = [], [], self.round.Round.prove
+
+        def proving(*args):
+            last.append(len(seen))
+            return prove(*args)
 
         def stat(pid):
             if pid == os.getpid():
                 seen.append(pid)
+                if hangs and last and len(seen) == last[0] + 3:
+                    time.sleep(20)
                 if len(seen) - 1 in looks:
                     return OSError(5, 'stat')
             return None
-        with stat_of(stat):
+        with stat_of(stat), mock.patch.object(self.round.Round, 'prove', proving):
             yield
 
     def test_s2c_a_command_whose_start_was_cut_is_ended_before_the_ledger_stops_what_it_asks_for(self):
@@ -1539,7 +1546,7 @@ class T10S2CRound(unittest.TestCase):
                 code, record = self.measured(self.evidence(), well)
                 self.assertEqual((code, record['failures']), (int(failures != []), failures))
                 self.assertEqual('tui-block' in self.order[started:], unread != (0,))
-        with self.subTest('none in the last step'), self.budget(1, 1), self.unread(*range(2, 9999)):
+        with self.subTest('none in the last step'), self.budget(1, 1), self.unread(*range(2, 9999), hangs=True):
             ev = self.evidence()
             code, record = self.measured(ev, well)
             self.assertEqual((code, record['failures'], self.children(ev)[2]), (1, ['CLEANUP_ERROR: proofs: Late', 'END_NOT_PROVEN'],
@@ -1558,7 +1565,7 @@ class T10S2CRound(unittest.TestCase):
             self.addCleanup(popen.wait, 10)
             self.addCleanup(popen.kill)
         ev = self.evidence()
-        with self.budget(1, 1.5), self.unread(*range(1, 9999)):
+        with self.budget(1, 1.5), self.unread(*range(1, 9999), hangs=True):
             code, record = self.measured(ev, session)
         self.assertEqual(turns, [False], 'it was not ended before the stops')
         self.assertEqual((code, self.children(ev)[1:]), (1, (1, None)))
