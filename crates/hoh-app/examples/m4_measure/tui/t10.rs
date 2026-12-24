@@ -1099,6 +1099,20 @@ mod tests {
         );
     }
 
+    /// The load of each class covers its inputs' schedule: the formal 1000 inputs need 30 s and get 32.5 s, the component's
+    /// 40 need 1.2 s and get 10 s.
+    #[test]
+    fn t10s2c_each_class_asks_for_its_own_load() {
+        for (inputs, events) in [(1000, 1300), (40, 400)] {
+            let mut p = plan();
+            p["inputs"] = json!(inputs);
+            let Ok(Program::Block(block)) = parsed(&p) else {
+                panic!("the plan of {inputs} inputs is refused");
+            };
+            assert_eq!(block.events(), events, "{inputs} inputs");
+        }
+    }
+
     /// The driver holds the plan to its own table and its own rows: neither the class of a key nor a marker's rows come
     /// from whoever wrote the plan.
     #[test]
@@ -1335,6 +1349,8 @@ mod tests {
                 return false;
             }
             self.events += due - n;
+            // Not the asked 400: this fake answers at once, so 3 s cover its inputs, and a short load keeps the bounds on an
+            // edit's events tight. The whole 10 s are the component row's (tests/m4measure_tui.rs).
             let events = self.way.events.unwrap_or(120);
             if n < events && due >= events {
                 self.write(&burst_file(size, "off"), &json!({"size": size.name()}));
@@ -1872,7 +1888,7 @@ mod tests {
         }
         assert_eq!(shown, want);
         // S2C1-R-103: the event each frame's own status row names. The fake draws 150 more than its count: 1 before the
-        // first load, 120 a load. An edit is some 150 ms inside its load, of 40 events a second.
+        // first load, 120 a load (`serve`). An edit is some 150 ms inside its load, of 40 events a second.
         let events: Vec<i64> = live
             .iter()
             .map(|s| s["event_seq"].as_i64().unwrap_or(-1))
