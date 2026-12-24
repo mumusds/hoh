@@ -104,8 +104,9 @@ class World:
         import private
         import scale_probe
         self.case, self.calls, self.sent, self.said = case, [], [], []
-        self.commands, self.inputs, self.events, self.reads = [], [], [(7, 'input.accepted', 'before')], []
+        self.commands, self.inputs, self.events, self.reads = [], {}, [(7, 'input.accepted', 'before')], []
         self.runs = {'run-1': ('FAILED', 36)}   # the prebuilt fixture
+        self.initial = ('CREATED', 0)
         self.starts, self.posts, self.replies, self.http = [], [], [], []
         self.race, self.conflicts = 'CancelRun', 0
         self.agent_events, self.agent_attempts = [], []
@@ -281,6 +282,8 @@ class World:
             return self.agent_events
         if table == 'artifacts':
             return [[name, *row] for name, row in self.artifacts.items()]
+        if table == 'input_queue' and 'state' in sql:
+            return [[name, self.inputs[name]] for name in ids if name in self.inputs]
         if table != 'events':
             return [[name] for name in {'commands': self.commands, 'input_queue': self.inputs}[table] if name in ids]
         if 'max(seq)' in sql:
@@ -295,7 +298,7 @@ class World:
             self.commands.append(command)
         if kind == 'SendInput':
             if leak in (None, 'input'):
-                self.inputs.append(f'{command}/input')
+                self.inputs[f'{command}/input'] = 'QUEUED'
             self.events += [(8, name, f'{{"command_id":"{command}"}}') for name in ('input.accepted', 'public.message')
                             if leak in (None, name)]
 
@@ -323,6 +326,11 @@ class World:
             run = path.removeprefix('/v1/runs/')
             state, revision = self.runs[run]
             self.http.append(('GET', run, revision))
+            # The read sees the request. The host settles it before the next command.
+            settled = {'PAUSE_REQUESTED': 'PAUSED', 'CANCEL_REQUESTED': 'CANCELLED'}
+            for name, (pending, rev) in self.runs.items():
+                if pending in settled:
+                    self.runs[name] = settled[pending], rev + 1
             return self.read({'status': 200, 'late': False,
                               'body': {'run_id': run, 'state': state, 'revision': revision}})
         self.case.assertEqual((method, path), ('POST', '/v1/commands'))
@@ -333,15 +341,15 @@ class World:
         if kind == 'StartRun':
             self.starts.append((body, low))
             run = f'new-{len(self.starts)}'
-            self.runs[run] = ('BLOCKED', 1)
+            self.runs[run] = self.initial
             (self.host_project / '.hoh/objects' / run).write_bytes(b'pinned')
             self.stored(kind, cid)
-            return self.start_reply(self.accepted(cid, run, 1))
+            return self.start_reply(self.accepted(cid, run, self.initial[1]))
 
         self.sent.append((kind, low))
         self.posts.append(body)
         state, rev = self.runs[run]
-        if kind == self.race and self.conflicts:
+        if kind == self.race and self.conflicts and rev == body['expected_revision']:
             self.conflicts -= 1
             rev += 1
             self.runs[run] = state, rev
@@ -371,9 +379,8 @@ class World:
         else:
             if self.leak != 'control' or kind != 'PauseRun':
                 self.stored(kind, cid)
-            # A control is acknowledged at the requested state and settles before the next read.
-            settled = {'PauseRun': 'PAUSED', 'CancelRun': 'CANCELLED'}
-            self.runs[run] = settled.get(kind, state), rev + 1 + (kind in settled)
+            requested = {'PauseRun': 'PAUSE_REQUESTED', 'CancelRun': 'CANCEL_REQUESTED'}
+            self.runs[run] = requested.get(kind, state), rev + 1
         return got
 
     @staticmethod
@@ -1248,11 +1255,23 @@ class Round(unittest.TestCase):
 
     def test_s2d_a_whole_round_ends_everything_it_started(self):
         """S2D1-R-106: each end is a readback. The host is stopped through its unit by the production stop."""
+        # Both rehearsals began CREATED/0. The empty project (fresh.log) began BLOCKED/1.
+        for initial in (('CREATED', 0), ('BLOCKED', 1)):
+            with self.subTest(initial=initial):
+                self.check_whole_round(initial)
+
+    def check_whole_round(self, initial):
         import collect
         import private
         world = World(self)
+        if initial[0] == 'BLOCKED':
+            world.initial = initial
         rec = world.round()
         self.assertEqual((rec['status'], rec['reason'], rec['failures']), ('PASS', None, []))
+        self.assertEqual([s['body']['revision'] for s in rec['starts']], [initial[1]] * 2)
+        self.assertEqual([(r['state'], r['revision']) for r in rec['reads']],
+                         [initial, initial, ('PAUSE_REQUESTED', initial[1] + 1), ('PAUSED', initial[1] + 2),
+                          initial, initial, (initial[0], initial[1] + 1)])
         self.assertEqual(self.ends(rec),
                          {'host': True, 'client': True, 'filler': True})
         self.assertIn(('stop', private.host_unit(world.host_project)), world.calls)
@@ -1260,7 +1279,7 @@ class Round(unittest.TestCase):
         self.assertTrue((world.host_project / '.hoh/state.db').is_file())
         self.assertFalse(list(world.mount.glob('*/filler-*')))
         self.assertNotIn('emptiness', rec)
-        self.assertEqual(world.sent, [('SendInput', True), ('PauseRun', True), ('CancelRun', True),
+        self.assertEqual(world.sent, [('SendInput', True), ('PauseRun', True), ('CancelRun', True), ('CancelRun', True),
                                       ('SendInput', True), ('SendInput', False), ('CancelRun', False)])
         self.assertEqual(rec['fills']['full']['errno'], errno.ENOSPC)
         self.assertLess(rec['fills']['low']['available_after'], enospc.MIN_FREE)
@@ -1306,13 +1325,150 @@ class Round(unittest.TestCase):
                 self.reason(rec, 'AGENT_ACTIVITY')
                 self.assertEqual(rec['agent_activity'][field], [row])
 
+    def test_s2d_start_ack_names_its_command_and_accepts_it(self):
+        for change in ({'command_id': 'other'}, {'status': 'REJECTED'}):
+            with self.subTest(change=change):
+                world = World(self)
+                world.start_reply = lambda got: dict(got, body={**got['body'], **change})
+                rec = world.round()
+                self.assertEqual(rec['status'], 'FAIL')
+                self.assertEqual(len(rec['starts']), 1)
+                start = rec['starts'][0]
+                expected = world.accepted(start['command_id'], 'new-1', 0)['body']
+                self.assertEqual(start['body'], {**expected, **change})
+                self.assertNotIn('fills', rec)
+
+    def test_s2d_start_ack_has_a_revision_and_a_new_run(self):
+        for change, reason in (({'revision': None}, 'INVALID_ACK'), ({'revision': True}, 'INVALID_ACK'),
+                               ({'revision': -1}, 'INVALID_ACK'), ({'run_id': 'run-1'}, 'START_RUN'),
+                               ({'run_id': 'new-1'}, 'START_RUN')):
+            with self.subTest(change=change):
+                world = World(self)
+                world.start_reply = lambda got: (dict(got, body={**got['body'], **change})
+                                                 if len(world.starts) == 2 else got)
+                rec = world.round()
+                self.reason(rec, reason)
+                self.assertNotIn('fills', rec)
+
+    def test_s2d_invalid_ack_stops_at_the_recorded_202(self):
+        for at in (1, 5):  # A 503 body under a 202 status is not an acknowledgement either.
+            with self.subTest(at=at):
+                world = World(self)
+                world.answer = lambda got, body: dict(got, status=202) if len(world.sent) == at else got
+                self.reason(world.round(), 'INVALID_ACK')
+        # Controls, then both recovery commands. A business refusal can still say ACCEPTED at the old revision.
+        for at in (2, 4, 6, 7):
+            for change in (None, {'command_id': 'other'}, {'run_id': 'other'}, {'status': 'REJECTED'},
+                           {'revision': None}, {'revision': True}, {'revision': 0}):
+                with self.subTest(at=at, change=change):
+                    world = World(self)
+
+                    def answer(got, body):
+                        if len(world.sent) != at:
+                            return got
+                        return dict(got, body=None if change is None else {**got['body'], **change})
+                    world.answer = answer
+                    rec = world.round()
+                    self.reason(rec, 'INVALID_ACK')
+                    self.assertEqual(len(rec['answers']), at)
+                    self.assertEqual(rec['answers'][-1]['status'], 202)
+                    self.assertEqual(rec['answers'][-1]['body'], world.replies[-1]['body'])
+                    self.assertFalse(world.alive)
+
+    def test_s2d_recovery_needs_both_commands_and_a_non_rejected_input(self):
+        for loss in ('SendInput', 'CancelRun', 'input', 'REJECTED'):
+            with self.subTest(loss=loss):
+                world = World(self)
+
+                def harm():
+                    send, cancel = world.posts[-2:]
+                    key = send['command_id'] + '/input'
+                    if loss == 'REJECTED':
+                        world.inputs[key] = 'REJECTED'
+                    elif loss == 'input':
+                        del world.inputs[key]
+                    else:
+                        world.commands.remove((send if loss == 'SendInput' else cancel)['command_id'])
+                world.stopped = harm
+                rec = world.round()
+                self.reason(rec, 'RECOVERY_NOT_PERSISTED')
+                self.assertEqual(rec['low_space']['status'], 'PASS')
+                self.assertIn(('input_queue', False), world.reads)
+
+    def test_s2d_retried_send_leaves_no_row_or_event(self):
+        for at in (1, 5, 6):  # low space, full disk, recovery
+            for leak, code in (('command', 'COMMAND_ROW'), ('input', 'INPUT_ROW'),
+                               ('input.accepted', 'INPUT_ACCEPTED'), ('public.message', 'PUBLIC_MESSAGE')):
+                with self.subTest(at=at, leak=leak):
+                    world = World(self)
+                    world.race = 'SendInput'
+
+                    def read(got):
+                        if len(world.posts) == at - 1:
+                            world.conflicts = 1
+                        return got
+                    world.read = read
+                    world.stopped = lambda: world.stored('SendInput', world.posts[at - 1]['command_id'], leak)
+                    rec = world.round()
+                    statuses = [a['status'] for a in rec['answers'][at - 1:at + 1]]
+                    self.assertEqual(statuses, [409, 202 if at == 6 else 503])
+                    self.reason(rec, code)
+
+    def test_s2d_inactivity_requires_both_runs_in_the_stopped_store(self):
+        for missing in ('new-1', 'new-2'):
+            with self.subTest(missing=missing):
+                world = World(self)
+                world.stopped = lambda: world.runs.pop(missing)
+                rec = world.round()
+                self.reason(rec, 'AGENT_ACTIVITY')
+                self.assertEqual(rec['agent_activity']['runs'], [[r] for r in ('new-1', 'new-2') if r != missing])
+
+    def test_s2d_activity_sql_finds_each_event_and_each_marker_alone(self):
+        """Execute the round's queries on the product schema, with just one sign of activity after the watermark."""
+        import candidate_readback
+        from test_sql import SQLContract
+        schema = SQLContract()
+        self.addCleanup(schema.doCleanups)
+        schema.setUp()
+        db = schema.c
+        for migration in sorted((ROOT / 'contracts/sql').glob('*.sql'))[1:]:  # SQLContract supplies 001
+            db.executescript(migration.read_text())
+
+        # Run each statement as-is, then add the test rows to the same tables for one read only.
+        rows = """
+            WITH tasks AS (SELECT task_id, run_id FROM main.tasks UNION ALL VALUES ('t','new-2')),
+            attempts AS (SELECT attempt_id, task_id, pid, process_start_id, session_id FROM main.attempts
+                         UNION ALL VALUES ('a','t',?,?,?)),
+            events AS (SELECT seq, kind FROM main.events UNION ALL VALUES (7,'adapter.turn'),(8,?))
+        """
+
+        def select(helper, path, sql, mode):
+            if 'FROM attempts' in sql or 'SELECT kind, count(*) FROM events' in sql:
+                self.assertEqual(db.execute(sql).fetchall(), [])
+                return [list(row) for row in db.execute(rows + sql, values)]
+            return world.select(helper, path, sql, mode)
+
+        markers = ('pid', 'process_start_id', 'session_id')
+        events = ('attempt.tracking', 'adapter.agent_start', 'adapter.turn', 'adapter.turn_failed', 'session.native')
+        for sign in markers + events:
+            with self.subTest(sign=sign):
+                world = World(self)
+                values = (42 if sign == 'pid' else None, 'start' if sign == 'process_start_id' else None,
+                          's' if sign == 'session_id' else None, sign if sign in events else 'run.created')
+                with mock.patch.object(candidate_readback, 'select', select):
+                    rec = world.round()
+                self.reason(rec, 'AGENT_ACTIVITY')
+                self.assertEqual(rec['agent_activity']['events'], [[sign, 1]] if sign in events else [])
+                attempt = ['a', *(int(m == sign) for m in markers)]
+                self.assertEqual(rec['agent_activity']['attempts'], [attempt] if sign in markers else [])
+
     def test_s2d_every_post_reads_the_revision_again_including_recovery(self):
         world = World(self)
         rec = world.round()
-        self.assertEqual([p['expected_revision'] for p in world.posts], [1, 1, 3, 1, 1, 2])
+        self.assertEqual([p['expected_revision'] for p in world.posts], [0, 0, 1, 2, 0, 0, 1])
         self.assertEqual(world.http[2:], [(method, p['run_id'], p['expected_revision'])
                                           for p in world.posts for method in ('GET', 'POST')])
-        self.assertEqual([a['expected_revision'] for a in rec['answers']], [1, 1, 3, 1, 1, 2])
+        self.assertEqual([a['expected_revision'] for a in rec['answers']], [0, 0, 1, 2, 0, 0, 1])
         self.assertEqual(rec['status'], 'PASS', rec['failures'])
 
     def test_s2d_bad_or_late_read_sends_no_command(self):
@@ -1329,9 +1485,9 @@ class Round(unittest.TestCase):
 
     def test_s2d_stale_retries_keep_every_answer_and_use_fresh_ids(self):
         world = World(self)
-        world.conflicts = 3
+        world.conflicts = 2  # two more after the host settles PauseRun
         rec = world.round()
-        self.assertEqual([p['expected_revision'] for p in world.posts[2:6]], [3, 4, 5, 6])
+        self.assertEqual([p['expected_revision'] for p in world.posts[2:6]], [1, 2, 3, 4])
         self.assertEqual([a['status'] for a in rec['answers'][2:6]], [409, 409, 409, 202])
         self.assertEqual([a['body'] for a in rec['answers']], [r['body'] for r in world.replies])
         self.assertEqual(world.http[2:], [(method, p['run_id'], p['expected_revision'])
@@ -1343,7 +1499,7 @@ class Round(unittest.TestCase):
 
     def test_s2d_no_fourth_retry(self):
         world = World(self)
-        world.conflicts = 4
+        world.conflicts = 3  # four in all, including the PAUSE_REQUESTED -> PAUSED race
         rec = world.round()
         self.assertEqual([a['status'] for a in rec['answers'] if a['step'] == 'low_space'
                           and a['kind'] == 'CancelRun'], [409] * 4)
@@ -1362,9 +1518,10 @@ class Round(unittest.TestCase):
     def test_s2d_full_disk_and_recovery_have_a_surviving_run(self):
         world = World(self)
         rec = world.round()
-        self.assertEqual([p['run_id'] for p in world.posts], ['new-1'] * 3 + ['new-2'] * 3)
-        self.assertEqual([a['status'] for a in rec['answers']], [503, 202, 202, 503, 202, 202])
-        self.assertEqual(rec['answers'][3]['body']['details']['reason'], 'STORAGE_LOW_SPACE')
+        self.assertEqual([p['run_id'] for p in world.posts], ['new-1'] * 4 + ['new-2'] * 3)
+        self.assertEqual([a['status'] for a in rec['answers']], [503, 202, 409, 202, 503, 202, 202])
+        self.assertEqual(rec['answers'][2]['body']['code'], 'STALE_REVISION')
+        self.assertEqual(rec['answers'][4]['body']['details']['reason'], 'STORAGE_LOW_SPACE')
         self.assertEqual(rec['status'], 'PASS', rec['failures'])
 
     def test_s2d_rotation_accepts_only_additions_to_the_seeded_trees(self):
@@ -1394,7 +1551,7 @@ class Round(unittest.TestCase):
                     world = World(self)
 
                     def harm(got, body):
-                        if len(world.sent) == 4:
+                        if len(world.sent) == 5:
                             old = world.host_project / '.hoh' / name
                             if remove:
                                 old.unlink()
@@ -1416,14 +1573,14 @@ class Round(unittest.TestCase):
                 world.stop_works = False
 
                 def read(pid):
-                    if len(world.sent) != 6:
+                    if len(world.sent) != 7:
                         return world.START
                     if type(answer) is int:
                         raise OSError(answer, 'pid read')
                     return answer
 
                 def exchange(got, body):
-                    if len(world.sent) == 6:
+                    if len(world.sent) == 7:
                         world.unit_active = False
                     return got
                 world.answer = exchange
@@ -1506,7 +1663,7 @@ class Round(unittest.TestCase):
                 self.assertTrue(rec['host_started'])
                 self.assertEqual(rec['not_observed'], missing)
                 self.assertIs(rec['ready'], method != 'wait_ready')
-                self.assertEqual(len(rec['answers']), {'wait_ready': 0, 'recover': 4, 'readback': 6}[method])
+                self.assertEqual(len(rec['answers']), {'wait_ready': 0, 'recover': 5, 'readback': 7}[method])
 
     def test_s2d_a_host_that_does_not_end_keeps_its_directory(self):
         """S2D1-R-106: no delete under a live host, no PASS, and the ledger's row says so."""
@@ -1560,7 +1717,8 @@ class Round(unittest.TestCase):
 
     def test_s2d_round_fails_a_202_under_low_space(self):
         world = World(self)
-        world.answer = lambda got, body: {**got, 'status': 202}   # the store then has the rows, too
+        world.answer = lambda got, body: (world.accepted(body['command_id'], body['run_id'], body['expected_revision'] + 1)
+                                          if got['status'] == 503 else got)
         rec = world.round()
         self.reason(rec, 'LOW_SPACE_ACCEPTED')
 
@@ -1609,7 +1767,7 @@ class Round(unittest.TestCase):
 
     def test_s2d_no_late_answer_reaches_a_judge_or_recovery(self):
         for at, change in ((1, {'late': True, 'error': 'late'}), (4, {'late': True}),
-                           (5, {'late': True}), (6, {'error': 'late'})):
+                           (5, {'late': True}), (6, {'late': True}), (7, {'error': 'late'})):
             with self.subTest(at=at):
                 world = World(self)
                 world.answer = lambda got, body: {**got, **change} if len(world.sent) == at else got
@@ -1918,9 +2076,35 @@ class Round(unittest.TestCase):
         for status, want in ((202, 'LOW_SPACE_ACCEPTED'), (500, 'FULL_DISK_STATUS')):
             with self.subTest(status=status):
                 world = World(self)
-                world.answer = lambda got, body, world=world: \
-                    {**got, 'status': status} if world.disk.available() < 4096 else got
+
+                def answer(got, body):
+                    if world.disk.available() >= 4096:
+                        return got
+                    if status == 202:
+                        return world.accepted(body['command_id'], body['run_id'], body['expected_revision'] + 1)
+                    return dict(got, status=status)
+                world.answer = answer
                 self.reason(world.round(), want)
+
+    def test_s2d_stopped_trees_keep_every_original_after_rotation(self):
+        for name, code in (('attempts/a1/stderr', 'ATTEMPTS_CHANGED'), ('objects/old', 'OBJECTS_CHANGED')):
+            for remove in (False, True):
+                with self.subTest(name=name, remove=remove):
+                    world = World(self)
+                    # An unregistered object isolates the tree comparison from the artifact judge.
+                    (world.project / '.hoh/objects/old').write_bytes(b'old')
+
+                    def harm():
+                        path = world.host_project / '.hoh' / name
+                        if remove:
+                            path.unlink()
+                        else:
+                            path.write_bytes(b'bad')
+                    world.stopped = harm
+                    rec = world.round()
+                    self.assertEqual(rec['rotation']['status'], 'PASS')
+                    self.reason(rec, code)
+                    self.assertEqual(rec['failures'], [{'code': code, 'detail': 'stopped'}])
 
     def test_s2d_the_readback_sees_a_changed_and_a_lost_object(self):
         """Every registered object's file against its row, after the stop."""
@@ -2030,7 +2214,7 @@ class Phase(unittest.TestCase):
         self.assertEqual(list((world.ev / 'm4/enospc').iterdir()), [])
         field = summary['enospc_round']
         self.assertEqual(field['reason'], 'RECORD_WRITE')
-        self.assertEqual(len(field['seen']['answers']), 6)
+        self.assertEqual(len(field['seen']['answers']), 7)
         self.assertEqual(Round.ends(field['seen']), {'client': True, 'host': True, 'filler': True})
 
     def test_s2d_the_round_never_changes_its_phase(self):
