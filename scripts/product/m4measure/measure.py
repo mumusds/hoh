@@ -183,11 +183,16 @@ def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = No
             block.run(failed, priv, hoh, m4, helper, Owned('measure-tui-block'))
     finally:
         try:
+            if block is not None:
+                block.signals.holding = True    # every record of this phase is written before a signal is raised
             if priv is not None:
                 collect.bound_json(evidence, evidence / 'm4/private.json', priv.records)
             if before is not None:
                 collect.subrecord(evidence, 'units', units_record(before, real_state(exec_id)), [])
         finally:
             if block is not None:
-                block.close()       # the record of a phase that did not come to the round
+                try:
+                    block.publish()     # the record of a phase that did not come to the round
+                finally:
+                    block.signals.release()
     return 1 if failed or (block is not None and block.blocked) else 0
