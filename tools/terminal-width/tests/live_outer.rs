@@ -13,11 +13,26 @@ mod measurer;
 use hoh_client::width::PathTable;
 use measurer::{R, measurer, root};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
-/// A fresh directory of this test's own, away with it.
+/// The directory the measurer makes for this test, away with it.
 struct Out(PathBuf);
+
+impl Out {
+    fn new(name: &str) -> R<Self> {
+        let dir = directory(name);
+        std::fs::create_dir_all(dir.parent().ok_or("a parent")?)?;
+        Ok(Self(dir))
+    }
+}
+
+fn directory(name: &str) -> PathBuf {
+    let own = format!("live-outer-{}-{name}", std::process::id());
+    root().join(".hoh-dev/self-tests").join(own)
+}
 
 impl Drop for Out {
     fn drop(&mut self) {
@@ -26,23 +41,22 @@ impl Drop for Out {
 }
 
 /// The table of `items` on `path`, and the outer bytes of the first repetition, one string a stage.
-fn measured(path: &str, items: &str) -> R<(Value, Vec<Vec<String>>)> {
-    let out = root().join(".hoh-dev/self-tests");
-    std::fs::create_dir_all(&out)?;
-    let out = Out(out.join(format!("live-outer-{}-{path}", std::process::id())));
+fn measured(name: &str, path: &str, items: &str) -> R<(Value, Vec<Vec<String>>)> {
+    let own = Out::new(name)?;
+    let out = own.0.clone();
     let run = Command::new(measurer()?)
         .args(["measure", "--path", path, "--items", items, "--out"])
-        .arg(&out.0)
+        .arg(&out)
         .current_dir(root())
         .stdin(Stdio::null())
         .output()?;
     if !run.status.success() {
         return Err(String::from_utf8_lossy(&run.stderr).into());
     }
-    let table = serde_json::from_slice(&std::fs::read(out.0.join(format!("{path}.json")))?)?;
+    let table = serde_json::from_slice(&std::fs::read(out.join(format!("{path}.json")))?)?;
     let raw = Command::new("gzip")
         .args(["-dc"])
-        .arg(out.0.join(format!("raw/{path}.jsonl.gz")))
+        .arg(out.join(format!("raw/{path}.jsonl.gz")))
         .output()?;
     let wires = String::from_utf8(raw.stdout)?
         .lines()
@@ -71,7 +85,7 @@ fn stages(observation: &Value) -> Vec<&Value> {
 #[ignore = "starts a private tmux 3.6 server and a loopback sshd; run it in the machine test slot"]
 fn t07s4_inside_tmux_261d_fe0f_shifts_the_outer_row_and_4e00_does_not() -> R {
     for path in ["tmux", "ssh-tmux"] {
-        let (table, wires) = measured(path, "4E00,261D-FE0F")?;
+        let (table, wires) = measured(path, path, "4E00,261D-FE0F")?;
         let of = |entry: &Value| -> R<Value> {
             let at = entry["observation"].as_u64().ok_or("an observation")?;
             Ok(table["observations"][usize::try_from(at)?].clone())
@@ -134,5 +148,104 @@ fn t07s4_inside_tmux_261d_fe0f_shifts_the_outer_row_and_4e00_does_not() -> R {
         let reasons: Vec<String> = results.union_reasons().into_iter().collect();
         assert_eq!(reasons, ["live-outer-drift"], "{path}");
     }
+    Ok(())
+}
+
+/// When `disturb` goes to the measurer's own tmux.
+enum When {
+    /// Between the attachment and the first item.
+    Before,
+    /// From the first item on.
+    During,
+}
+
+/// What the measurer says of a run on `tmux` whose private server gets the command `disturb` from outside.
+fn disturbed(name: &str, count: &str, when: When, disturb: &[&str]) -> R<String> {
+    let own = Out::new(name)?;
+    let out = own.0.clone();
+    let mut run = Command::new(measurer()?)
+        .args(["measure", "--path", "tmux", "--count", count, "--out"])
+        .arg(&out)
+        .current_dir(root())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut said = BufReader::new(run.stderr.take().ok_or("stderr")?);
+    let done = (|| -> R {
+        let mut line = String::new();
+        said.read_line(&mut line)?;
+        let infrastructure = line
+            .trim_end()
+            .strip_prefix("owned infrastructure directory: ")
+            .ok_or_else(|| line.clone())?;
+        let infrastructure = Path::new(infrastructure);
+        // The server is known once the measurer has registered it; the attachment's bytes are written when it is over.
+        let ready = match when {
+            When::Before => infrastructure.join("control.owner.json"),
+            When::During => out.join("attach.bytes"),
+        };
+        while !ready.is_file() {
+            if let Some(status) = run.try_wait()? {
+                return Err(format!("the measurer ended first: {status}").into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let told = Command::new("tmux")
+            .arg("-S")
+            .arg(infrastructure.join("tmux.sock"))
+            .args(disturb)
+            .output()?;
+        if !told.status.success() {
+            return Err(String::from_utf8_lossy(&told.stderr).into());
+        }
+        Ok(())
+    })();
+    // It ends by itself either way, and takes its server with it.
+    let mut error = String::new();
+    for line in said.lines() {
+        error.push_str(&line?);
+    }
+    let status = run.wait()?;
+    done?;
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "{disturb:?} was not noticed: {error}"
+    );
+    assert!(!out.join("tmux.json").exists(), "{disturb:?} left a table");
+    Ok(error)
+}
+
+/// T07S4-R-100: another window size and a status line make tmux draw by itself, each in its own way.
+#[test]
+#[ignore = "starts a private tmux 3.6 server; run it in the machine test slot"]
+fn t07s4_a_run_in_which_tmux_drew_by_itself_fails_at_that_stage() -> R {
+    let size = |x, y| ["resize-window", "-t", "width", "-x", x, "-y", y];
+    let status = ["set-option", "-g", "status", "on"];
+    for (name, when, disturb) in [
+        ("smaller", When::During, &size("126", "7")[..]),
+        ("taller", When::Before, &size("128", "9")),
+        ("status", When::During, &status),
+    ] {
+        let error = disturbed(name, "1000", when, disturb)?;
+        assert!(
+            error.contains("tmux drew by itself during a stage"),
+            "{name}: {error}"
+        );
+    }
+    Ok(())
+}
+
+/// T07S4-R-100: what changes no byte of a stage, here a window behind the measured one, is noticed at the end of the run by
+/// the sizes tmux gives.
+#[test]
+#[ignore = "starts a private tmux 3.6 server; run it in the machine test slot"]
+fn t07s4_a_run_that_ends_with_another_size_fails() -> R {
+    let mut behind = vec!["new-window", "-d", "-t", "width", "exec sleep 60", ";"];
+    behind.extend(["resize-window", "-t", "width:1", "-x", "100", "-y", "5"]);
+    let error = disturbed("behind", "2", When::Before, &behind)?;
+    let sizes = r#"at the end tmux has the terminals ["128x8"] and the panes ["128x8", "100x5"]"#;
+    assert!(error.contains(sizes), "{error}");
     Ok(())
 }

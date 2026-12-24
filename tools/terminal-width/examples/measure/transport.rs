@@ -1,5 +1,6 @@
 //! Loopback SSH and a private tmux server. The probe emits bytes in its application PTY and reads DSR there.
 use crate::Result;
+use crate::drawing::drawn_only;
 use crate::isolation::{self, Process, Temp};
 use crate::terminal::{
     self, BARRIER, COLS, LOOK, Observation, Pane, ROWS, RULER, Replies, Screen, Stage, live_differs,
@@ -24,24 +25,10 @@ const DEADLINE: Duration = Duration::from_secs(30);
 /// tmux asks the terminal it is on what it is and, unanswered for five seconds, draws its whole screen once more. That
 /// would hide what its own drawing of an item did, so the first item waits until it is over.
 const UNANSWERED: Duration = Duration::from_secs(6);
-/// What tmux's drawing of its whole screen has, and its drawing of what an application wrote never.
-const REDRAWN: &[u8] = b"\x1b[K";
 
 /// `marker` as a pane must write it for tmux to pass it on to the outer terminal.
 fn passthrough(marker: u16) -> Vec<u8> {
     format!("\x1bPtmux;\x1b\x1b[{marker}n\x1b\\").into_bytes()
-}
-
-/// The bytes up to a stage's LOOK are tmux's drawing of what the probe wrote, and nothing else.
-fn drawn_only(live: &[u8]) -> Result {
-    if live.windows(REDRAWN.len()).any(|bytes| bytes == REDRAWN) {
-        return Err(format!(
-            "tmux drew its whole screen by itself during a stage; the outer terminal got {:?}",
-            String::from_utf8_lossy(live)
-        )
-        .into());
-    }
-    Ok(())
 }
 
 fn poll(file: &impl std::os::fd::AsFd, timeout: Duration) -> Result<bool> {
@@ -426,6 +413,8 @@ pub struct Transport {
     pty: Pty,
     temp: Temp,
     stop: Arc<AtomicBool>,
+    /// The pane's cursor at the last BARRIER, to which tmux returns the outer one behind it.
+    cursor: [u16; 2],
 }
 
 impl Transport {
@@ -653,10 +642,8 @@ impl Transport {
                 isolation::interrupted(&stop)?;
                 std::thread::sleep(Duration::from_millis(20));
             }
-            // Bytes of the attachment, its own redraw among them, belong to no item.
-            fs::write(out.join("attach.bytes"), pty.snapshot(&[])?.1)?;
         }
-        Ok(Self {
+        let mut transport = Self {
             conn: BufReader::new(conn),
             control,
             server,
@@ -665,7 +652,21 @@ impl Transport {
             pty,
             temp,
             stop,
-        })
+            cursor: [0, 0],
+        };
+        if transport.control.is_some() {
+            // Bytes of the attachment, its own redraw among them, belong to no item: the first one begins behind a BARRIER
+            // like every other.
+            let (_, attachment) = transport.barrier(&[])?;
+            fs::write(out.join("attach.bytes"), attachment)?;
+        }
+        Ok(transport)
+    }
+
+    /// The outer screen once all that tmux had to draw is drawn, and the bytes up to there.
+    fn barrier(&mut self, item: &[u32]) -> Result<(Screen, Vec<u8>)> {
+        self.request(passthrough(BARRIER), false, Vec::new())?;
+        self.pty.look(BARRIER, item, &self.stop)
     }
 
     fn request(&mut self, bytes: Vec<u8>, query: bool, then: Vec<u8>) -> Result<Option<[u16; 2]>> {
@@ -688,7 +689,7 @@ impl Transport {
         Ok(response.cursor)
     }
 
-    fn stage(&mut self, item: &[u32], bytes: Vec<u8>) -> Result<(Stage, Vec<u8>)> {
+    fn stage(&mut self, item: &[u32], bytes: Vec<u8>, clears: bool) -> Result<(Stage, Vec<u8>)> {
         let then = match &self.control {
             Some(_) => passthrough(LOOK),
             None => Vec::new(),
@@ -701,7 +702,7 @@ impl Transport {
         if let Some(control) = &mut self.control {
             // What a user sees while an application draws: nothing has asked tmux to draw anything again.
             let (seen, raw) = self.pty.look(LOOK, item, &self.stop)?;
-            drawn_only(&raw)?;
+            drawn_only(&raw, self.cursor, clears)?;
             live = Some(seen);
             wire = raw;
             let coordinates = control.command("display-message -p -t width:0.0 '#{pane_top} #{pane_left} #{cursor_y} #{cursor_x}'")?;
@@ -720,14 +721,14 @@ impl Transport {
                 cursor: [coords[2], coords[3]],
                 rows: rows.iter().map(|row| terminal::encode(row, item)).collect(),
             });
+            self.cursor = [coords[0] + coords[2], coords[1] + coords[3]];
             // Control command completion happens before the next probe command reaches the pane. A full refresh
             // queued by the command is emitted before the subsequent passthrough marker; never wait for equality.
             let clients = control
                 .command("list-clients -F '#{client_tty}' -f '#{!=:#{client_control_mode},1}'")?;
             let tty = clients.first().ok_or("no attached tmux terminal")?;
             control.command(&format!("refresh-client -t {}", isolation::quote(tty)))?;
-            self.request(passthrough(BARRIER), false, Vec::new())?;
-            redrawn = Some(self.pty.look(BARRIER, item, &self.stop)?);
+            redrawn = Some(self.barrier(item)?);
         }
         let (outer, raw) = match redrawn {
             Some(seen) => seen,
@@ -752,9 +753,9 @@ impl Transport {
         let mut cases = Vec::new();
         let mut wire = Vec::new();
         for (start, copies, bytes) in terminal::setups(item)? {
-            let (before_ruler, raw) = self.stage(item, bytes)?;
+            let (before_ruler, raw) = self.stage(item, bytes, true)?;
             wire.push(raw);
-            let (after_ruler, raw) = self.stage(item, RULER.as_bytes().to_vec())?;
+            let (after_ruler, raw) = self.stage(item, RULER.as_bytes().to_vec(), false)?;
             wire.push(raw);
             cases.push(terminal::Case {
                 start,
@@ -834,17 +835,5 @@ mod tests {
             }
         }
         assert_eq!(wrong, Vec::<String>::new());
-    }
-
-    /// The outer bytes of the ruler behind two U+0051 up to where the marker stands, from one raw report of tmux 3.6
-    /// (2026-12-23): of its first repetition, and of the second, in which tmux's own redraw five seconds after the
-    /// attachment fell.
-    #[test]
-    fn t07s4_a_stage_in_which_tmux_redrew_its_screen_fails_the_measurement() {
-        assert!(drawn_only(b"0123456789\x1b[998n").is_ok());
-        let redrawn = b"0123456789\x1b[?7727h\x1b(B\x1b[m\x1b[?12l\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[1;1H\x1b[1;8r\x1b[2;18H\x1b[?25l\x1b[H\x1b[K\x1b[2;4H\x1b[1K\x1b[CLQQ0123456789\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\x1b[?12l\x1b[?25h\x1b[2;18H\x1b[998n";
-        let error = drawn_only(redrawn).unwrap_err().to_string();
-        assert!(error.contains("drew its whole screen by itself"), "{error}");
-        assert!(error.contains("0123456789"), "{error}");
     }
 }
