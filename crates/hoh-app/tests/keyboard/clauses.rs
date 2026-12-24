@@ -1036,7 +1036,9 @@ fn backspace_wide() -> R {
     seat.client.close()
 }
 
-fn submit_bytes() -> R {
+/// Text typed, sent, its bytes copied from the block the host has with `y`; the time from that key to the receipt.
+/// With `idle` there is no `y`: the block is folded instead, and hoh stays open that long and then ends (S3-14).
+fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
     let items = picked()?;
     let clusters = [&items.wide, &items.combining, &items.fallback];
     let typed: String = clusters.iter().map(|item| item.text.as_str()).collect();
@@ -1110,18 +1112,69 @@ fn submit_bytes() -> R {
     let opened = seat.look("the open block", there, &|look| list(look, "> ", &open))?;
     // Known before the key: the block is selected and open, nothing says that it was copied, and there is no export.
     exported(&exports, None)?;
+    let key = Instant::now();
+    if let Some(idle) = idle {
+        seat.client.deliver(b" ")?;
+        // The block is folded: its row alone, until the host's later events push it out.
+        let folded = |look: &Look| {
+            let alone = look.has(|text| text.starts_with("> 助手 developer"));
+            (alone || look.has(|text| text == UNANSWERED)) && !look.has(|text| text == head)
+        };
+        while key.elapsed() < idle {
+            seat.look("the folded block", folded, &|look| list(look, "> ", &[]))?;
+            exported(&exports, None)?;
+        }
+        seat.client.deliver(b"\x03")?;
+        seat.client.leave(b"\r")?;
+        seat.client.finish_exit(0)?;
+        exported(&exports, None)?;
+        // Nor was there a receipt between two looks.
+        if copied_since(&opened, &seat.client.pty.output())? {
+            return Err("a receipt without its key".into());
+        }
+        return Ok(idle);
+    }
     seat.client.deliver(b"y")?;
     let there = |look: &Look| look.has(|text| text.starts_with("  bytes "));
     let done = seat.look("the receipt", there, &|look| list(look, "> ", &copied))?;
+    let took = key.elapsed();
     // And after it: the receipt, and one file with these bytes.
     exported(&exports, Some((&file, original.as_bytes())))?;
+    if !copied_since(&opened, &seat.client.pty.output())? {
+        return Err("a receipt is not found in the bytes".into());
+    }
     if list(&done, "> ", &open).is_ok() || list(&opened, "> ", &copied).is_ok() {
         return Err("the receipt makes no difference to the judge".into());
     }
     let path = transport::active_kind().id();
     let bytes = original.len();
-    eprintln!("S3_CAPTURE submit {path} y {block} {bytes} bytes sha256 {sha}");
-    seat.client.close()
+    eprintln!("S3_CAPTURE submit {path} y {block} {bytes} bytes sha256 {sha} after {took:?}");
+    seat.client.close()?;
+    Ok(took)
+}
+
+/// Whether any screen `stream` made after `look`, at a terminal of the first size, had a receipt.
+fn copied_since(look: &Look, stream: &[u8]) -> R<bool> {
+    let mut eyes = Eyes::new(ROWS, COLS)?;
+    eyes.feed(&stream[..look.at])?;
+    let ends = (look.at..stream.len()).filter(|at| stream[*at] == 0x1b);
+    for end in ends.chain([stream.len()]) {
+        eyes.feed(&stream[..end])?;
+        if eyes.parser.screen().contents().contains("copied to file") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// S3-14: `y` is what copies. The same run without it, open three times as long as `y` needed, has no export and no receipt.
+/// A product that copies by itself later than that is not found out here (ADR-041).
+pub(crate) fn nothing_is_copied_without_its_key() -> R {
+    let took = submit_bytes(None)?;
+    let idle = (took * 3).max(Duration::from_secs(3));
+    submit_bytes(Some(idle))?;
+    eprintln!("S3_WITHOUT_Y {idle:?}, with it {took:?}");
+    Ok(())
 }
 
 /// The files in the project's `.hoh/exports` are this one with these bytes, or none. The product publishes by rename (CR-028
@@ -1564,7 +1617,7 @@ pub(crate) fn run(clause: &str) -> R {
         "docs03" => docs(),
         "paste_two_crlf" => paste_two_crlf(),
         "backspace_wide" => backspace_wide(),
-        "submit_bytes" => submit_bytes(),
+        "submit_bytes" => submit_bytes(None).map(drop),
         "move_resize" => move_resize(),
         "panic_exit" => retained(true),
         "stty_while_alive" => retained(false),

@@ -450,3 +450,12 @@ fn t07s4b2c_a_failing_clause_ends_its_shell() -> R {
     transport::activate_committed(Kind::SshTmux { mouse: false })?;
     keyboard::clauses::failing_clause_ends_its_shell()
 }
+
+/// Amendment 15, S3-14: no wait proves that nothing is under way; the same run without `y` does.
+#[test]
+fn t07s4b2c_nothing_is_copied_without_its_key() -> R {
+    let _scope = transport::PathScope::enter();
+    transport::enforce();
+    transport::activate_committed(Kind::Direct)?;
+    keyboard::clauses::nothing_is_copied_without_its_key()
+}
