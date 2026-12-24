@@ -261,12 +261,12 @@ def judged(clean):
     if started:
         ran = world.rounds[0].seen.get('end_steps') or []
         cut = [f.split(': ')[1] for f in failures if f.startswith('CLEANUP_ERROR')]
-        if sorted([*ran, *cut], key=STEPS.index) != STEPS or len(cut) > len(alarms):
+        if ran != [s for s in STEPS if s not in cut] or cut != [s for s in STEPS if s in cut] or len(cut) > len(alarms):
             bad.append(f'the steps that ran: {ran}, cut: {cut}')
         if cut and 'END_NOT_PROVEN' not in failures:
             bad.append('an end that was not proven')
     if first and not first.ending:
-        if wanted and not {'INTERRUPTED', 'NOT_REACHED'} & {*reasons}:
+        if wanted and ('INTERRUPTED' if started else 'NOT_REACHED') not in reasons:
             bad.append(f'no interruption: {failures}')
         # Only the handover comes to its end after a signal; nothing begins after one.
         if (world.work, world.early) != (first.work, first.early):
@@ -330,21 +330,30 @@ by_trace = False
 
 
 def at_once(argvs, timeout=300):
-    """What each of these commands said, run at once."""
-    running = [subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for argv in argvs]
-    said = []
-    for child in running:
-        out, err = child.communicate(timeout=timeout)
-        if child.returncode:
-            raise AssertionError(f'exit {child.returncode}: {err[-2000:]}')
-        said.append(out)
-    return said
+    """What each of these commands said, run at once. When one fails the others are ended, and all are waited for."""
+    running = []
+    try:
+        for argv in argvs:
+            running.append(subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+        said = []
+        for child in running:
+            out, err = child.communicate(timeout=timeout)
+            if child.returncode:
+                raise AssertionError(f'exit {child.returncode}: {err[-2000:]}')
+            said.append(out)
+        return said
+    finally:
+        for child in running:
+            if child.returncode is None:
+                child.kill()
+                child.communicate()
 
 
 def short(got, due, both):
     """What is missing of a part's size, share by share: `due` cells, and `both` says which of them hear every signal."""
-    ran, whole = sum(g['cells'] for g in got), sum(g['whole'] for g in got)
-    return [] if whole >= 0.95 * ran else [f'{whole} of {ran}']
+    asked = [(len(range(share, due, SHARES)), sum(both[share::SHARES])) for share in range(SHARES)]
+    ran = [(g['cells'], g['whole']) for g in got]
+    return [] if len(both) == due and ran == asked else [f'{asked} due (cells, with every signal heard), {ran} ran']
 
 
 def functions():
