@@ -10491,3 +10491,184 @@ fn t07s4b2b_every_draw_path_goes_through_the_canvas() {
         hits.join("\n")
     );
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// INT-SPEED, review round 1: the scan's rustc sees what cargo's would, and no unit writes over another's files.
+
+#[test]
+fn intspd_r100_a_variable_no_shell_would_take_reaches_the_code() {
+    // dash hands on no variable whose name is not a shell name; cargo and rustc do.
+    let got = scan_of(
+        &[
+            (
+                "a/build.rs",
+                "fn main() { println!(\"cargo::rustc-env=UI-CAPTION=鵄\"); }",
+            ),
+            (
+                "a/src/lib.rs",
+                "pub fn caption() -> &'static str { option_env!(\"UI-CAPTION\").unwrap_or(\"\") }",
+            ),
+        ],
+        &scratch_options(PROFILES),
+    )
+    .unwrap();
+    assert!(got.inv.glyphs.contains_key("鵄"), "{:?}", got.inv.glyphs);
+}
+
+#[test]
+fn intspd_r100_the_crates_under_a_target_are_built_with_it_too() {
+    // rustc leaves out the branch a constant of another crate rules out, so that crate's environment decides what the
+    // MIR of this one holds.
+    let got = scan_of(
+        &[
+            (
+                "a/Cargo.toml",
+                "[package]\nname = \"a\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nb = { path = \"../b\" }\n",
+            ),
+            (
+                "a/src/lib.rs",
+                "pub fn caption() -> &'static str { if b::CAPTION { \"鵄\" } else { \"\" } }",
+            ),
+            (
+                "b/build.rs",
+                "fn main() { println!(\"cargo::rustc-env=UI-CAPTION=1\"); }",
+            ),
+            (
+                "b/src/lib.rs",
+                "pub const CAPTION: bool = option_env!(\"UI-CAPTION\").is_some();",
+            ),
+        ],
+        &scratch_options(PROFILES),
+    )
+    .unwrap();
+    assert!(got.inv.glyphs.contains_key("鵄"), "{:?}", got.inv.glyphs);
+}
+
+#[test]
+fn intspd_r100_code_that_reads_what_the_scan_took_out_is_refused() {
+    let mut accepted = Vec::new();
+    for name in ["CARGO_MAKEFLAGS", "HOH_SCAN_MARK", "HOH_SCAN_ASKED"] {
+        let source = format!("pub fn f() -> bool {{ option_env!(\"{name}\").is_some() }}");
+        match scan_of(&[("a/src/lib.rs", &source)], &scratch_options(&["dev"])) {
+            Ok(_) => accepted.push(name),
+            Err(e) => assert!(e.contains(name) && e.contains("a --lib (dev)"), "{e}"),
+        }
+    }
+    assert_eq!(accepted, Vec::<&str>::new());
+}
+
+#[test]
+fn intspd_r100_a_value_other_than_cargos_is_refused_and_not_shown() {
+    use std::os::unix::fs::PermissionsExt as _;
+    // A rustc that is given one value and reads another.
+    let dir = tempfile::Builder::new()
+        .prefix("ui-glyph-intspd-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let rustc = dir.path().join("rustc");
+    let real = toolchain().unwrap().rustc;
+    let script = format!(
+        "#!/bin/sh\nUI_CAPTION=value-read exec '{}' \"$@\"\n",
+        real.display()
+    );
+    std::fs::write(&rustc, script).unwrap();
+    std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut opts = scratch_options(&["dev"]);
+    opts.rustc = Some(rustc);
+    let got = scan_of(
+        &[
+            (
+                "a/build.rs",
+                "fn main() { println!(\"cargo::rustc-env=UI_CAPTION=value-given\"); }",
+            ),
+            (
+                "a/src/lib.rs",
+                "pub fn caption() -> Option<&'static str> { option_env!(\"UI_CAPTION\") }",
+            ),
+        ],
+        &opts,
+    );
+    let e = got.map(|_| ()).unwrap_err();
+    assert!(
+        e.contains("UI_CAPTION") && e.contains("a --lib (dev)"),
+        "{e}"
+    );
+    assert!(!e.contains("value-"), "{e}");
+}
+
+#[test]
+fn intspd_r100_a_value_of_several_lines_is_cargos_too() {
+    // rustc writes a line break and a backslash of a value as two characters each; an unset variable has no value.
+    let got = glyphs_of(&[
+        (
+            "a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.0.0\"\nedition = \"2024\"\ndescription = \"↑=\\\\n\\n\\r↓\"\n",
+        ),
+        (
+            "a/src/lib.rs",
+            "pub fn f() -> (&'static str, bool) {\n    (env!(\"CARGO_PKG_DESCRIPTION\"), option_env!(\"HOH-NOT-SET\").is_some())\n}",
+        ),
+    ]);
+    assert_eq!(got, Ok(vec!["↑".to_owned(), "↓".to_owned()]));
+}
+
+#[test]
+fn intspd_r101_two_targets_whose_names_join_alike_are_each_read() {
+    // Package `a` with the binary `b---lib`, and package `a---bin-b` with a library: joined with `-`, one name.
+    let common: String = (0..2400)
+        .map(|i| format!("pub fn value{i}(n: u32) -> u32 {{ n + {i} }}\n"))
+        .collect();
+    let bin = format!("pub const BIN: &str = \"榕\";\nfn main() {{}}\n{common}");
+    let lib = format!("pub const LIB: &str = \"柏\";\n{common}");
+    let mut opts = scratch_options(&["dev"]);
+    opts.bootstrap = Some("b___lib,a___bin_b".to_owned());
+    let files = [
+        ("a/src/bin/b---lib.rs", bin.as_str()),
+        ("a---bin-b/src/lib.rs", lib.as_str()),
+    ];
+    let source = |s: &str| BTreeSet::from([s.to_owned()]);
+    let want = BTreeMap::from([
+        ("柏".to_owned(), source("literal:a---bin-b")),
+        ("榕".to_owned(), source("literal:a")),
+    ]);
+    let wrong: Vec<String> = (0..5)
+        .map(|_| scan_of(&files, &opts).map(|s| s.inv.glyphs))
+        .filter(|got| got.as_ref() != Ok(&want))
+        .map(|got| format!("{got:?}"))
+        .collect();
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[test]
+fn intspd_r101_units_that_would_share_a_file_refuse_the_scan() {
+    let got = scan_of(&[("a/src/lib.rs", "")], &scratch_options(&["dev", "dev"]));
+    let e = got.map(|_| ()).unwrap_err();
+    assert!(e.contains("two files of the scan have one path"), "{e}");
+}
+
+#[test]
+fn intspd_r103_a_scan_writes_where_only_its_user_reads_and_leaves_other_scans_alone() {
+    let opts = scratch_options(&["dev"]);
+    let scans = PathBuf::from(format!("{}-scans", opts.target_dir.display()));
+    std::fs::create_dir_all(&scans).unwrap();
+    let other = tempfile::Builder::new()
+        .prefix("ui-glyph-intspd-")
+        .tempdir_in(&scans)
+        .unwrap();
+    std::fs::write(other.path().join("0.env"), "").unwrap();
+    // The build script runs while the scan does, and looks at the directory the wrapper is told to write in.
+    let build = r#"
+        use std::os::unix::fs::PermissionsExt;
+        fn main() {
+            let asked = std::path::PathBuf::from(std::env::var_os("HOH_SCAN_ASKED").unwrap());
+            let own = asked.ancestors().find(|p| {
+                p.parent().and_then(|p| p.file_name()).is_some_and(|n| n.to_string_lossy().ends_with("-scans"))
+            });
+            let mode = own.expect("a directory of the scan's own").metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "the mode of the scan's own directory");
+        }
+    "#;
+    let got = scan_of(&[("a/build.rs", build), ("a/src/lib.rs", "")], &opts);
+    assert_eq!(got.map(|_| ()), Ok(()));
+    assert!(other.path().join("0.env").is_file());
+}
