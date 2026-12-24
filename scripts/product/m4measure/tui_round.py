@@ -155,7 +155,7 @@ class Round:
     def finish(self, chain, ledger, ended):
         """The end, step by step, each an attempt: what one raises is a failure, and the next one runs. After the bound a step
         has its turn of a second, no more. Only the last one can take END_NOT_PROVEN away."""
-        struck = self.guard.first is not None       # a signal that came by now, wherever it came
+        struck = self.guard.heard.first is not None       # a signal that came by now, wherever it came
         chain.end = bound = self.over.earliest(Deadline.after(INTERRUPTED_S)) if struck else self.over
         self.mark('other')          # of a step that did not end; next to nothing after the last one
         ran, slices = self.seen.setdefault('end_steps', []), self.seen['slice']

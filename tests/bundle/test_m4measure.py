@@ -9,7 +9,7 @@ from test_snapshot import sigkill_gone_ok
 
 PKG=ROOT/'scripts/product/m4measure'
 sys.path.insert(0,str(PKG))
-import admission, child_poll, lifecycle, locks, phases, proc  # noqa: E402
+import admission, child_poll, deadline, lifecycle, locks, phases, proc, release  # noqa: E402
 
 CLI=[sys.executable,str(PKG)]
 
@@ -8440,7 +8440,7 @@ class R23LifecycleEdges(unittest.TestCase):
         with mock.patch.object(collect,'read_bound',return_value={'builds':builds}),mock.patch.object(private,'Private',P),\
              mock.patch.object(setup,'Chain',Chain),mock.patch.object(measure.disk,'on_disk'),\
              mock.patch.object(measure,'real_state',return_value={'units':{},'hosts':[]}):
-            rc=measure.run(ev,lambda x:None,False)
+            with deadline.Handler(release.Interrupted):rc=measure.run(ev,lambda x:None,False)
         rec=json.loads((ev/'m4/setup/service.json').read_text())
         self.assertEqual(rc,1)
         self.assertEqual(calls,[['run_load','service'],['systemctl','stop','owned-dummy.service']])
@@ -8607,7 +8607,7 @@ class R23PatternSites(unittest.TestCase):
              mock.patch.object(setup,'Chain',Chain),mock.patch.object(measure.disk,'on_disk'),\
              mock.patch.object(measure,'real_state',return_value={'units':{},'hosts':[]}),\
              mock.patch.object(measure,'sse_record',return_value={'rows':[]}):
-            rc=measure.run(ev,lambda x:None,False)
+            with deadline.Handler(release.Interrupted):rc=measure.run(ev,lambda x:None,False)
         self.assertEqual(rc,1);self.assertNotIn(['run_load','scope'],calls)
         rec=json.loads((ev/'m4/setup/service.json').read_text())
         self.assertEqual(rec['reason'],'DRIVER_STOP')
@@ -8980,7 +8980,7 @@ class R23bDriver(unittest.TestCase):
                  mock.patch.object(setup,'Chain',Chain),mock.patch.object(measure.disk,'on_disk'),\
                  mock.patch.object(measure,'real_state',return_value={'units':{},'hosts':[]}),\
                  mock.patch.object(measure,'sse_record',return_value={'rows':[]}):
-                rc=measure.run(ev,lambda x:None,False)
+                with deadline.Handler(release.Interrupted):rc=measure.run(ev,lambda x:None,False)
             self.assertEqual((rc,calls),(1,['service']),driver)
             self.assertEqual(json.loads((ev/'m4/setup/service.json').read_text())['reason'],'DRIVER_STOP')
 
@@ -9237,7 +9237,7 @@ class R23cLedger(unittest.TestCase):
              mock.patch.object(setup,'Chain',C),mock.patch.object(measure.disk,'on_disk'),\
              mock.patch.object(measure,'real_state',return_value={'units':{},'hosts':[]}),\
              mock.patch.object(owned,'run',side_effect=partial):
-            rc=measure.run(d/'evidence',lambda x:None,False)
+            with deadline.Handler(release.Interrupted):rc=measure.run(d/'evidence',lambda x:None,False)
         self.assertEqual(rc,1)
         self.assertEqual(calls,[{'path':'service','prior_clients_alive':[]}],'the scope path started beside the client')
         rec=json.loads((d/'evidence/m4/setup/service.json').read_text())
@@ -9893,7 +9893,7 @@ class R23FinalHostCreates(unittest.TestCase):
              mock.patch.object(measure.disk,'on_disk'),\
              mock.patch.object(measure,'real_state',return_value={'units':{},'hosts':[]}),\
              mock.patch.object(owned,'run',return_value=types.SimpleNamespace(returncode=1,stderr='injected')):
-            rc=measure.run(d/'evidence',lambda x:None,False)
+            with deadline.Handler(release.Interrupted):rc=measure.run(d/'evidence',lambda x:None,False)
         rec=json.loads((d/'evidence/m4/setup/service.json').read_text())
         return rc,rec,state,d
 

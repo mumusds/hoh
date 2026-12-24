@@ -706,6 +706,19 @@ ENDS = {                                       # how the session can end: the fa
 WRITES = ('private', 'units')                  # what measure.run writes between the round's end and the release
 
 
+@contextlib.contextmanager
+def hearing(error=None):
+    """The phase's one handler, as release.entry installs it, where there is none yet."""
+    import deadline, release
+    heard = signal.getsignal(signal.SIGTERM)
+    if isinstance(heard, deadline.Handler):
+        yield heard
+    else:
+        heard = deadline.Handler(error or release.Interrupted)
+        with heard:
+            yield heard
+
+
 def edges(_table):
     """The body of a child of the test of the guard's own edges, real signals sent by the child to itself and W's real timer.
     `left`: SIGTERM at the first thing that runs once the session is left, W then ends before the first step of the end. The
@@ -713,29 +726,20 @@ def edges(_table):
     import deadline, proc, release
     test = T10S2CRound()
     test.setUp()
-    given, me = [], dict(pid=os.getpid(), start_time=proc.start_time(os.getpid()))
-    owner = next(v for v in vars(deadline).values() if hasattr(v, 'own'))
-    outside = {getattr(owner, 'attempt', print), contextlib._GeneratorContextManager.__exit__}
-    outside = {f.__code__ for f in outside if hasattr(f, '__code__')}
+    me = dict(pid=os.getpid(), start_time=proc.start_time(os.getpid()))
+    outside = {deadline.Guard.attempt.__code__, contextlib._GeneratorContextManager.__exit__.__code__}
 
-    def interrupted(sig, _frame):
-        given.append(signal.Signals(sig).name)
-        raise release.Interrupted(sig)
-
-    def cell(session, **kw):
-        for sig in SIGNALS.values():
-            signal.signal(sig, interrupted)
-        given.clear()
+    def cell(session):
         ev, raised = test.evidence(), None
         try:
-            test.measured(ev, session, **kw)
+            test.measured(ev, session)
         except release.Interrupted as exc:
             raised = signal.Signals(exc.sig).name
         finally:
             sys.settrace(None)
         base = ev / 'm4/tui-block'
         said = json.loads((base / 'session.json').read_text()) if (base / 'session.json').exists() else {}
-        return dict(raised=raised, given=given, steps=said.get('end_steps'), timer=signal.getitimer(signal.ITIMER_REAL)[0],
+        return dict(raised=raised, steps=said.get('end_steps'), timer=signal.getitimer(signal.ITIMER_REAL)[0],
                     failures=json.loads((base / 'record.json').read_text())['record']['failures'])
     for late in (False, True):
         left, sent, held, mark = [], [], [], test.round.Round.mark
@@ -861,18 +865,16 @@ def phases_life(_table):
 
 
 def life(table):
-    """The body of a child of the table tests: every cell is one whole measure.run, its signals sent by the child to itself,
-    the phase's own handler (release.entry's) there before; one line of JSON a cell."""
+    """The body of a child of the table tests: every cell is one whole measure.run in the work of the phase's handler, as
+    release.entry has it, its signals sent by the child to itself; one line of JSON a cell. `given`: what was raised."""
     import collect, deadline, release, tui_judge, tui_setup
     test = T10S2CRound()
     test.setUp()
     given = []
 
-    def interrupted(sig, _frame):
+    def interrupted(sig):
         given.append(signal.Signals(sig).name)
-        raise release.Interrupted(sig)
-    for sig in SIGNALS.values():
-        signal.signal(sig, interrupted)
+        return release.Interrupted(sig)
 
     # One more thread, as an earlier path's reader may be: whichever the kernel picks for a signal, nothing changes.
     threading.Thread(target=threading.Event().wait, daemon=True).start()
@@ -979,12 +981,22 @@ def life(table):
                 os.kill(os.getpid(), signal.SIGALRM)
             look(self)
 
-        def passed_on(sig):                     # after a signal the guard keeps the handlers: each later one is the phase's
+        def passed_on(name):                    # after the round each later signal is the phase's, and says the first one's name
             try:
-                signal.getsignal(sig)(sig, sys._getframe())
+                send(name)
             except release.Interrupted as exc:
                 return signal.Signals(exc.sig).name == raised
             return False
+
+        def phase():
+            """(what measure.run raised, its exit code, what was raised by then, whether all is as it was before the guard)"""
+            nonlocal raised, code
+            try:
+                code, _ = test.measured(ev, seen if session else None, **kw)
+            except BaseException as exc:  # noqa: BLE001 -- the cell's answer
+                raised = signal.Signals(exc.sig).name if isinstance(exc, release.Interrupted) else type(exc).__name__
+            return list(given), heard.owner is heard and signal.getsignal(signal.SIGALRM) == signal.SIG_DFL and all(
+                signal.getsignal(sig) is heard for sig in SIGNALS.values()) and (raised not in SIGNALS or all(map(passed_on, SIGNALS)))
 
         def subrecord(evidence, name, *args):
             got = original(evidence, name, *args)
@@ -1000,16 +1012,11 @@ def life(table):
                 stack.enter_context(mock.patch.object(deadline.Guard, 'look', alarmed))
             if 'its bound in a' in end:
                 stack.enter_context(test.budget(0.3, 5))
-            try:
-                code, _ = test.measured(ev, seen if session else None, **kw)
-            except BaseException as exc:  # noqa: BLE001 -- the cell's answer
-                raised = signal.Signals(exc.sig).name if isinstance(exc, release.Interrupted) else type(exc).__name__
+            heard = stack.enter_context(hearing(interrupted))
+            gave, restored = heard.work(phase)
         files = sorted(p.name for p in (ev / 'm4/tui-block').iterdir()) if (ev / 'm4/tui-block').exists() else []
         record = json.loads((ev / 'm4/tui-block/record.json').read_text())['record'] if 'record.json' in files else {}
         said = json.loads((ev / 'm4/tui-block/session.json').read_text()) if 'session.json' in files else {}
-        gave = list(given)
-        restored = all(signal.getsignal(s) is interrupted for s in SIGNALS.values()) and signal.getsignal(
-            signal.SIGALRM) == signal.SIG_DFL if raised not in SIGNALS else all(map(passed_on, SIGNALS.values()))
         print(json.dumps(dict(
             at=at, act=act, end=end, acted=acted, stops=stops, records=len(records), failures=record.get('failures'),
             clauses={c: [v['status'], v.get('reason')] for c, v in record.get('clauses', {}).items() if c in JUDGED},
@@ -1019,9 +1026,6 @@ def life(table):
             else None, raised=raised, code=code, given=gave, done=done, log=said.get('log'), files=files,
             private=(ev / 'm4/private.json').exists() and (ev / 'm4/units/record.json').exists(),
             restored=restored and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0))), flush=True)
-        for sig in SIGNALS.values():
-            signal.signal(sig, interrupted)
-        signal.signal(signal.SIGALRM, signal.SIG_DFL)
     if table == 'steps':
         for step in STEPS:
             for act in ('an exception', 'Late', *SIGNALS, 'log'):
@@ -1167,7 +1171,7 @@ class T10S2CRound(unittest.TestCase):
         with mock.patch.object(m.private, 'Private', return_value=priv), mock.patch.object(m.disk, 'on_disk'), \
                 mock.patch.object(m, 'real_state', return_value=dict(units={}, hosts=[])), \
                 mock.patch.object(m.setup, 'Chain', Chain), mock.patch.object(m.t05_round, 'run', t05_run), \
-                mock.patch.object(self.round, '_session', tui_session):
+                mock.patch.object(self.round, '_session', tui_session), hearing():
             code = m.run(ev, self.said.append, False)
         return code, self.record(ev, deferred)
 
@@ -1581,6 +1585,7 @@ class T10S2CRound(unittest.TestCase):
     def test_s2c_a_step_that_swallows_its_end_is_ended_again(self):
         import deadline
         guard, turns = deadline.Guard(), []
+        self.enterContext(hearing())
         guard.own()
         self.addCleanup(guard.release)
 
@@ -1595,11 +1600,26 @@ class T10S2CRound(unittest.TestCase):
         self.assertIsInstance(raised, deadline.Late)
         self.assertEqual(turns, [1], 'the second wait had no end')
 
+    def test_s2c_a_guard_that_would_hear_nothing_is_refused(self):
+        # Amendment 8 Q2: before anything is started.
+        import deadline
+        with mock.patch.object(self.round, 'Round', side_effect=lambda *a: mock.Mock(guard=deadline.Guard())):
+            with self.assertRaisesRegex(RuntimeError, 'no handler of the phase'):
+                self.measure.run(self.evidence(), self.said.append, False)
+        self.assertEqual(self.order, [])
+        for sig in SIGNALS.values():
+            with self.subTest(sig), hearing():
+                signal.signal(sig, signal.SIG_DFL)          # another took one of them; `hearing` puts them all back
+                with self.assertRaises(RuntimeError):
+                    deadline.Guard().own()
+        self.assertEqual(signal.getsignal(signal.SIGALRM), signal.SIG_DFL)
+
     def test_s2c_the_old_alarm_is_back_after_a_block_and_after_a_late_one(self):
         # S2C2-R-210, M3: the timer is disarmed after each attempt, the handler goes back with the others.
         import deadline
         mine = lambda *_a: None  # noqa: E731
         self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, mine))
+        self.enterContext(hearing())
         for left, late in ((60, False), (0.05, True)):
             with self.subTest(late=late):
                 guard = deadline.Guard()
@@ -1725,6 +1745,7 @@ class T10S2CRound(unittest.TestCase):
                 mock.patch.object(self.round, '_given', lambda *_a: (project, FIXTURE_RUN)), \
                 mock.patch.object(tui_setup.CloneChain, 'command', lambda _self, argv, **_k: said_by_tool20(argv)), \
                 mock.patch.object(tui_path, 'block_expectations', plan), mock.patch.object(self.round, 'drive', drive):
+            self.enterContext(hearing())
             this.guard.own()
             self.addCleanup(this.guard.release)
             this.run([], priv, '/b/hoh', '/b/m4', '/b/helper', owned.Owned('test-tui-block'))
@@ -1758,7 +1779,7 @@ class T10S2CRound(unittest.TestCase):
 
     def lived(self, got, stopped=True):
         """What holds in every cell: the injection came, all was stopped before a word was said, one record was written, the
-        phase's own files too, and the handlers are the phase's again, or after a signal give it each later one."""
+        phase's own files too, and the handler is the phase's again, which each later signal cuts for the first one's reason."""
         self.assertEqual((got['records'], got['private'], got['restored']), (1, True, True))
         self.assertEqual([s[:2] for s in got['stops']], [['run', 0], ['host', 0]] if stopped else [])
         self.assertEqual(got['acted'], [got['act']])
@@ -2308,6 +2329,7 @@ class T10S2CHandover(unittest.TestCase):
         guard = deadline.Guard()
         chain = types.SimpleNamespace(host=me, end=Deadline.after(60), look=guard.look)
         ledger = owned.Owned('test-sampler')
+        self.enterContext(hearing())
         guard.own()
         self.addCleanup(guard.release)
         with mock.patch.object(owned.subprocess, 'Popen', popen):
