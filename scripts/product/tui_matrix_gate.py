@@ -22,7 +22,8 @@ only case, with no width and no tmux mouse; the manifest names the same clauses 
 path. The log's one summary has every test of the matrix passed, none ignored and none
 filtered out. A missing path, test, variant, width, case or clause, a smaller count, an
 item judged twice, a skipped clause or a second record for the same path and clause is a
-non-zero exit. This is a diagnostic for the tui-pty check, not an acceptance seal.
+non-zero exit, and so is a record that is not one of the five kinds above (`parts`).
+This is a diagnostic for the tui-pty check, not an acceptance seal.
 """
 
 from __future__ import annotations
@@ -105,6 +106,10 @@ CLAUSE_PATHS = (
     ("tmux", "tmux"),
     ("ssh-tmux", "ssh_tmux"),
 )
+
+# The key that makes a record one of a part of this gate. Every record has exactly one of them (`parts`).
+KINDS = (("keyboard", "tmux_mouse"), ("width", "width_columns"), ("corpus", "corpus"), ("reports", "pane_reports"),
+         ("clause", "clause"))
 
 # (path, tmux mouse on) for every variant the matrix must finish.
 VARIANTS = (
@@ -296,28 +301,43 @@ def result_lines(log: str, name: str) -> list[str]:
     return re.findall(rf"^test {re.escape(name)} \.\.\. .*$", log, re.MULTILINE)
 
 
+def parts(records: list) -> tuple[dict[str, list[dict]], list[str]]:
+    """The records of each part, and a problem for each record that is of no part, of several, or of no path of the matrix.
+    The only place where a record is told to belong to a part."""
+    sorted_: dict[str, list[dict]] = {part: [] for part, _key in KINDS}
+    problems: list[str] = []
+    known = [path_id for path_id, _suffix in CLAUSE_PATHS]
+    for record in records:
+        kinds = [part for part, key in KINDS if isinstance(record, dict) and key in record]
+        if len(kinds) != 1:
+            problems.append(f"a record of {' and '.join(kinds) or 'no part'}: {record!r}"[:300])
+        elif record.get("path") not in known:
+            problems.append(f"a {kinds[0]} record of path {record.get('path')!r}, not of the matrix")
+        else:
+            sorted_[kinds[0]].append(record)
+    return sorted_, problems
+
+
 def missing_clauses(log: str, manifest: dict, records: list[dict] | None = None) -> list[str]:
-    """Clauses that did not pass, were skipped, or were recorded twice or not at all."""
+    """Clauses that did not pass, were skipped, or were recorded twice or not at all, and records of none."""
     problems: list[str] = []
     paths = manifest.get("paths")
     if not isinstance(paths, dict):
         return ["platform manifest has no paths object"]
     seen: dict[tuple[str, str], int] = {}
-    broken: list[str] = []
     for record in records or []:
-        clause = record.get("clause")
-        path_id = record.get("path")
-        if not isinstance(clause, str) or not isinstance(path_id, str):
-            continue
-        if "width_columns" in record or "tmux_mouse" in record:
+        path_id, clause = record.get("path"), record.get("clause")
+        if clause not in CLAUSES or path_id not in [known for known, _suffix in CLAUSE_PATHS]:
+            problems.append(f"{path_id!r} {clause!r}: a record of no clause of the matrix")
             continue
         seen[(path_id, clause)] = seen.get((path_id, clause), 0) + 1
-        if record.get("skipped") is True:
-            broken.append(f"{path_id} {clause}: skipped record")
-        cases = record.get("cases")
-        if not isinstance(cases, list) or clause not in cases:
-            broken.append(f"{path_id} {clause}: record does not list the clause")
-    problems.extend(broken)
+        if record.get("skipped", False) is not False:
+            problems.append(f"{path_id} {clause}: skipped record")
+        if record.get("cases") != [clause]:
+            problems.append(f"{path_id} {clause}: record cases {record.get('cases')!r}, required {[clause]!r}")
+        other = sorted(set(record) - {"path", "clause", "cases", "skipped"})
+        if other:
+            problems.append(f"{path_id} {clause}: record with {other}, no part of a clause record")
     want = list(CLAUSES)
     for path_id, suffix in CLAUSE_PATHS:
         entry = paths.get(path_id) if isinstance(paths.get(path_id), dict) else {}
@@ -332,7 +352,7 @@ def missing_clauses(log: str, manifest: dict, records: list[dict] | None = None)
                 problems.append(f"{name} duplicate result")
             elif "ignored" in hits[0]:
                 problems.append(f"{name} was skipped")
-            elif not hits[0].rstrip().endswith(" ok"):
+            elif hits[0] != f"test {name} ... ok":
                 problems.append(f"{name} did not pass")
             count = seen.get((path_id, clause), 0)
             if count == 0:
@@ -355,7 +375,7 @@ def not_applicable_lines(records: list[dict]) -> list[str]:
     return lines
 
 
-def read_records(path: Path | None) -> list[dict]:
+def read_records(path: Path | None) -> list:
     if path is None or not path.is_file():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -370,10 +390,15 @@ def main(argv: list[str] | None = None) -> int:
     log = args.log.read_text(encoding="utf-8", errors="replace")
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     records = read_records(args.record)
-    for line in not_applicable_lines(records):
+    of, problems = parts(records)
+    for line in not_applicable_lines(of["keyboard"]):
         print(f"tui_matrix: {line}", file=sys.stderr)
-    parts = (missing, missing_widths, missing_corpus, missing_reports, missing_clauses)
-    problems = incomplete(log) + [problem for part in parts for problem in part(log, manifest, records)]
+    problems += incomplete(log)
+    problems += missing(log, manifest, of["keyboard"])
+    problems += missing_widths(log, manifest, of["width"])
+    problems += missing_corpus(log, manifest, of["corpus"])
+    problems += missing_reports(log, manifest, of["reports"])
+    problems += missing_clauses(log, manifest, of["clause"])
     if problems:
         for problem in problems:
             print(f"tui_matrix: {problem}", file=sys.stderr)

@@ -14,9 +14,13 @@
 //! `test_015_01_<path>` (M4-T07 S4b-2 2b-1) is the last column and the exact fit at 80, 120 and 180 columns on that
 //! path (`keyboard/width.rs`; CR-048 decision 2 proof 2, CR048-001), one record per width for the same gate.
 //! `test_015_01_corpus_<path>` (2b-2 S2) is every item of the corpus drawn and judged on that path
-//! (`keyboard/corpus.rs`), one record for the same gate. Both are parts of AC-015-01, not the whole of it.
+//! (`keyboard/corpus.rs`), one record for the same gate.
 //! `test_015_01_reports_<path>` (2b-2 S4), on the two tmux paths, is what tmux itself reports directly behind the cluster
 //! of each last-column and exact-fit case (`keyboard/pane_report.rs`), one record per width.
+//! `test_015_01_<clause>_<path>` (2b-2 S3) is one of AC-015-01's seven other then-clauses on that path
+//! (`keyboard/clauses.rs`, `clause_test!` below), one record for the same gate. The four are parts of AC-015-01, each of
+//! them not the whole of it. A test that opens no terminal, or that is about the tests themselves, is a `t07s4b2c_` one:
+//! only what ran on a real path writes a TEST-015-01 row.
 
 #![cfg(feature = "tui-acceptance")]
 #![forbid(clippy::disallowed_methods)]

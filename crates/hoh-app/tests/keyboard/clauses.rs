@@ -1468,7 +1468,7 @@ fn shown(rows: u16, cols: u16, stream: &str) -> R<(Eyes, Look)> {
 }
 
 #[test]
-fn test_015_01_judge_negative_fallback_marker() -> R {
+fn t07s4b2c_judge_negative_fallback_marker() -> R {
     let (_, good) = shown(4, 40, &format!("你：顶部◇\r\n{RECEIPT}"))?;
     docs_rows(&good, "顶部\n◇")?;
     let (_, look) = shown(4, 40, &format!("你：顶部<U+25C7>\r\n{RECEIPT}"))?;
@@ -1478,7 +1478,7 @@ fn test_015_01_judge_negative_fallback_marker() -> R {
 }
 
 #[test]
-fn test_015_01_judge_negative_joined_paragraph() -> R {
+fn t07s4b2c_judge_negative_joined_paragraph() -> R {
     // Short, twice, and with a character of its own that stands on another row (R-108).
     for rows in ["你：顶部", "你：顶部：顶部：项目", "你：顶部：项目\r\n部"] {
         let (_, look) = shown(6, 40, &format!("{rows}\r\n{RECEIPT}"))?;
@@ -1519,7 +1519,7 @@ fn modes_text(text: &str) -> Result<(), String> {
 }
 
 #[test]
-fn test_015_01_judge_negative_unclosed_paste() {
+fn t07s4b2c_judge_negative_unclosed_paste() {
     let end = "\x1b[?2004l\x1b[?1049l";
     let wrong = [
         ("\x1b[?1049l", "1049l where 2004l is due"),
@@ -1545,7 +1545,7 @@ fn test_015_01_judge_negative_unclosed_paste() {
 }
 
 #[test]
-fn test_015_01_judge_negative_cut_span() -> R {
+fn t07s4b2c_judge_negative_cut_span() -> R {
     let cluster = picked()?.wide;
     let glyph = &cluster.text;
     let (_, before) = shown(3, 20, "> ")?;
@@ -1567,7 +1567,7 @@ fn test_015_01_judge_negative_cut_span() -> R {
 }
 
 #[test]
-fn test_015_01_judge_negative_scalar_deletion() -> R {
+fn t07s4b2c_judge_negative_scalar_deletion() -> R {
     // The cluster is the classifier's safe4, not a hand-written span. A deletion that keeps one
     // scalar of it is not the line with the whole cluster gone.
     let cluster = picked()?.wide;
@@ -1648,7 +1648,7 @@ fn judge_pane(tmux: bool, pane: Option<&[String]>) -> Result<(), String> {
 }
 
 #[test]
-fn test_015_01_judge_negative_copy_unproven() -> R {
+fn t07s4b2c_judge_negative_copy_unproven() -> R {
     let root = tempfile::tempdir()?;
     let dir = root.path().join("exports");
     let file = dir.join("sha.txt").display().to_string();
@@ -1668,7 +1668,7 @@ fn test_015_01_judge_negative_copy_unproven() -> R {
 }
 
 #[test]
-fn test_015_01_judge_negative_nothing_opened() {
+fn t07s4b2c_judge_negative_nothing_opened() {
     for bytes in [
         &b""[..],
         b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h",
@@ -1703,14 +1703,14 @@ fn test_015_01_judge_negative_nothing_opened() {
 }
 
 #[test]
-fn test_015_01_judge_negative_missing_tap() {
+fn t07s4b2c_judge_negative_missing_tap() {
     let none = Path::new("t07s3f1-no-tap-file");
     let missing = to_the_end("the pane's tap", || Ok(std::fs::read(none)?)).expect_err("no tap");
     assert!(missing.to_string().contains("tap"), "{missing}");
 }
 
 #[test]
-fn test_015_01_judge_negative_1003_opened() {
+fn t07s4b2c_judge_negative_1003_opened() {
     // 1003 is opened and later closed. Pairing alone must not accept it.
     let opened = "\x1b[?1006h\x1b[?25l\x1b[H";
     let wrong = session(opened, "\x1b[?1006h\x1b[?1003h\x1b[H\x1b[?1003l");
@@ -1719,7 +1719,7 @@ fn test_015_01_judge_negative_1003_opened() {
 }
 
 #[test]
-fn test_015_01_judge_negative_empty_stty() {
+fn t07s4b2c_judge_negative_empty_stty() {
     let err = judge_stty("", "").expect_err("empty stty -g must be refused");
     assert!(err.contains("stty") || err.contains("empty"), "{err}");
     let blank = judge_stty("  ", "  ").expect_err("blank stty -g must be refused");
@@ -1728,7 +1728,7 @@ fn test_015_01_judge_negative_empty_stty() {
 }
 
 #[test]
-fn test_015_01_judge_negative_pane_unread() {
+fn t07s4b2c_judge_negative_pane_unread() {
     let err = judge_pane(true, None).expect_err("a tmux path with no pane capture must be refused");
     assert!(err.contains("pane"), "{err}");
     assert!(judge_pane(false, None).is_ok());
@@ -1736,7 +1736,7 @@ fn test_015_01_judge_negative_pane_unread() {
 }
 
 #[test]
-fn test_015_01_judge_negative_sentinel_count() -> R {
+fn t07s4b2c_judge_negative_sentinel_count() -> R {
     let (before, after) = (SENTINEL_BEFORE, SENTINEL_AFTER);
     let good = [OUTER_BEFORE, before, after];
     let (_, look) = shown(ROWS, COLS, &format!("{}\r\n", good.join("\r\n")))?;

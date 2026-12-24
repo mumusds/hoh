@@ -154,7 +154,10 @@ pub(crate) fn activate_committed(kind: Kind) -> R {
 fn committed_table(path: &Path, kind: Kind) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
     let doc: Value = serde_json::from_slice(&fs::read(path)?)?;
     let entry = &doc["paths"][kind.id()];
-    let key = "delivery";
+    if let Some(drift) = meta_drift(entry, &path_meta(kind)?) {
+        return Err(format!("{} in {}: {drift}", kind.id(), path.display()).into());
+    }
+    let key = delivery_key(kind);
     let listed = entry[key]
         .as_array()
         .ok_or_else(|| format!("{}: manifest has no {key} table", kind.id()))?;
@@ -1474,7 +1477,10 @@ fn launch_direct(
 
 /// The file a pane is tapped to. Without a pane nothing would write it, and what is judged from it would be nothing.
 fn pane_tap(kind: Kind, tap: Option<&Path>) -> R<Option<&Path>> {
-    Ok(tap.filter(|_| kind.tmux()))
+    if tap.is_some() && !kind.tmux() {
+        return Err("a pane tap needs a tmux path".into());
+    }
+    Ok(tap)
 }
 
 fn launch_wrapped(
