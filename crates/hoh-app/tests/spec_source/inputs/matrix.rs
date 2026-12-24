@@ -259,8 +259,7 @@ async fn test_017_03_generated_input_kind_state_control_matrix() -> R {
     host.shutdown().await;
     let snapshot = template.project().join("matrix.db");
     template.exec(&format!("VACUUM INTO '{}'", snapshot.display()))?;
-    let mut failures = Vec::new();
-    let mut count = 0;
+    let mut cells = Vec::new();
     for &state in RunState::ALL {
         for (kind, target) in [
             ("REPLY", None),
@@ -271,13 +270,51 @@ async fn test_017_03_generated_input_kind_state_control_matrix() -> R {
             ("CONTROL", None),
         ] {
             for verb in ["pause", "resume", "cancel", "unknown"] {
-                count += 1;
-                if let Err(error) = cell(&snapshot, &run, state, kind, target, verb).await {
-                    failures.push(format!("{state:?}/{kind}/{target:?}/{verb}: {error}"));
-                }
+                cells.push((state, kind, target, verb));
             }
         }
     }
+    // A cell has a world and a database of its own and takes most of a second, so several run at a time: one for every
+    // four processors, because the other tests of this binary run beside them and some wait for a bounded time. A
+    // worker takes the next cell until none is left; what it ran comes back with the cell's place.
+    let workers = (std::thread::available_parallelism().map_or(1, usize::from) / 4).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || -> Result<Vec<(usize, Option<String>)>, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut ran = Vec::new();
+        loop {
+            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(&(state, kind, target, verb)) = cells.get(at) else {
+                return Ok(ran);
+            };
+            let got = runtime.block_on(cell(&snapshot, &run, state, kind, target, verb));
+            let failure = got
+                .err()
+                .map(|error| format!("{state:?}/{kind}/{target:?}/{verb}: {error}"));
+            ran.push((at, failure));
+        }
+    };
+    let mut ran = Vec::new();
+    std::thread::scope(|on| -> R {
+        let running: Vec<_> = (0..workers).map(|_| on.spawn(work)).collect();
+        for worker in running {
+            let part = worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+            ran.extend(part);
+        }
+        Ok(())
+    })?;
+    ran.sort();
+    let count = ran.len();
+    assert!(
+        ran.iter().map(|(at, _)| *at).eq(0..cells.len()),
+        "every cell once: {ran:?}"
+    );
+    let failures: Vec<String> = ran.into_iter().filter_map(|(_, failure)| failure).collect();
     println!("matrix: {count} cells, {} failures", failures.len());
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
