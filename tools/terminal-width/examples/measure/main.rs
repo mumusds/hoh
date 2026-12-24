@@ -416,6 +416,9 @@ fn measure(root: &Path, args: &[String]) -> Result {
             );
         }
     }
+    if let Some(transport) = &mut transport {
+        transport.finish()?;
+    }
     drop(transport);
     raw.finish()?;
     let table = builder.finish()?;

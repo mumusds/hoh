@@ -34,11 +34,17 @@ right margin; the raw value remains in the record.
 
 Inside tmux every stage takes the outer screen twice, because a user sees both. tmux draws an item as it reads it,
 code point by code point, and only a redraw shows its final idea of the screen. The first look (`live`) is at a
-passthrough marker the probe writes once the pane has replied, before anything asks tmux to draw again; the screen is
-taken at that very byte, since tmux puts its cursor back right behind it. The second (`outer`) is behind
-`refresh-client` and a second marker. tmux also redraws its screen by itself, five seconds after a client attaches whose
-terminal does not say what it is: the first item starts after that, and a stage whose live bytes hold a whole redraw
-(`ESC [ K`) fails the measurement. It is never measured again silently.
+passthrough marker the probe writes once the pane has replied, before anything asks tmux to draw again. The second
+(`outer`) is at a second marker, behind `refresh-client`. Each screen is copied at the marker's last byte, because tmux
+sets its terminal again right behind a marker, with the cursor at home for a moment, and where a read of the PTY ends is
+chance. The bytes of a stage end at its second marker; tmux's return to the pane's cursor behind it begins the next one.
+
+tmux also draws by itself: five seconds after a client attaches whose terminal does not say what it is (the first item
+starts after that), and when a size, an option or a client changes. Between the return and the first marker only the
+closed set of `examples/measure/drawing.rs` may stand: the probe's own clear, printable text, CR, LF, BS, an address in
+the item's row, `ESC [ 3 ; 1 H` for a cluster that goes on in the next row, and tmux's fixed reset with an address in the
+item's row. All 5,082,272 stages of both tmux paths are made of these. Anything else fails the measurement; it is never
+measured again silently. At the end of a run tmux is asked once for the sizes of its terminals and panes.
 
 An owner-only Unix socket in the temporary directory carries probe commands and the received DSR coordinates. It
 is a control/observation channel on this loopback machine, not a substitute for either terminal transport: measured

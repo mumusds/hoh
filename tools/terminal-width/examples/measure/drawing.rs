@@ -1,28 +1,81 @@
-//! What tmux sends the outer terminal while it draws what the probe wrote.
+//! What tmux sends the outer terminal while it draws what the probe wrote: a closed set of forms, counted over all
+//! 2,541,136 stages of each tmux path (DC-T07S4B2-STEP2 Amendment 11, L5). tmux has more ways to draw a screen by itself
+//! than a list of them would hold, so its ordinary drawing is listed and everything else fails the measurement.
 use crate::Result;
+use crate::terminal::{COLS, LOOK};
 
-/// What tmux's drawing of its whole screen has, and its drawing of what an application wrote never.
-const REDRAWN: &[u8] = b"\x1b[K";
+/// tmux knows neither the modes nor the cursor of its terminal behind a byte string it passed on, nor behind a cluster that
+/// became wider when it drew it again (a flag, a sign with U+FE0F). It sets them, and an absolute address always follows.
+const RESET: &str =
+    "\x1b(B\x1b[m\x1b[?12l\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[1;1H\x1b[1;8r";
+/// Where a cluster goes on that began in the last column: `0CC6-0CC2-0CD5` and ten other items, in that case alone.
+const NEXT_ROW: &str = "\x1b[3;1H";
+
+/// How long a cursor address in the item's row, the second, is at the start of `text`.
+fn address(text: &str) -> Option<usize> {
+    let (column, _) = text.strip_prefix("\x1b[2;")?.split_once('H')?;
+    let known = (1..=COLS).any(|c| c.to_string() == column);
+    known.then_some("\x1b[2;H".len() + column.len())
+}
+
+/// How long the form of the set is that `text` starts with.
+pub fn form(text: &str) -> Option<usize> {
+    let printable = text.find(char::is_control).unwrap_or(text.len());
+    if printable > 0 {
+        return Some(printable);
+    }
+    if text.starts_with(['\r', '\n', '\x08']) {
+        return Some(1);
+    }
+    if text.starts_with(NEXT_ROW) {
+        return Some(NEXT_ROW.len());
+    }
+    match text.strip_prefix(RESET) {
+        Some(rest) => Some(RESET.len() + address(rest)?),
+        None => address(text),
+    }
+}
+
+/// The bytes behind the previous stage's BARRIER up to this stage's LOOK, without what is not the item's drawing. In front
+/// is tmux's return from the marker it passed on, `RESET` and the address of the pane's cursor, `at`: its end is known by
+/// its form, as one follows every marker. Then the probe's own clear, in a stage that `clears`: home, unless the cursor is
+/// there, and erase. The marker is the end.
+pub fn drawing(span: &str, at: [u16; 2], clears: bool) -> Option<&str> {
+    let address = format!("\x1b[{};{}H", at[0] + 1, at[1].min(COLS - 1) + 1);
+    let mut rest = span
+        .strip_suffix(&format!("\x1b[{LOOK}n"))?
+        .strip_prefix(RESET)?
+        .strip_prefix(&address)?;
+    if clears {
+        if at != [0, 0] {
+            rest = rest.strip_prefix("\x1b[H")?;
+        }
+        rest = rest.strip_prefix("\x1b[J")?;
+    }
+    Some(rest)
+}
 
 /// The bytes up to a stage's LOOK are tmux's drawing of what the probe wrote, and nothing else.
-pub fn drawn_only(span: &[u8], _at: [u16; 2], _clears: bool) -> Result {
-    if span.windows(REDRAWN.len()).any(|bytes| bytes == REDRAWN) {
-        return Err(format!(
-            "tmux drew by itself during a stage; the outer terminal got {:?}",
-            String::from_utf8_lossy(span)
-        )
-        .into());
+pub fn drawn_only(span: &[u8], at: [u16; 2], clears: bool) -> Result {
+    let text = std::str::from_utf8(span).ok();
+    let mut rest = text.and_then(|text| drawing(text, at, clears));
+    while let Some(text) = rest {
+        if text.is_empty() {
+            return Ok(());
+        }
+        rest = form(text).map(|length| &text[length..]);
     }
-    Ok(())
+    Err(format!(
+        "tmux drew by itself during a stage; the outer terminal got {:?}",
+        String::from_utf8_lossy(span)
+    )
+    .into())
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::terminal::LOOK;
-
-    const RESET: &str = "\x1b(B\x1b[m\x1b[?12l\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[1;1H\x1b[1;8r";
 
     /// tmux's redraw of the pointing hand's row and the seven others, asked for by `refresh-client`.
     const REFRESH: &str = "\x1b[?25l\x1b[H\x1b[K\x1b[2;4H\x1b[1K\x1b[CL\u{261d}\u{fe0f}\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\x1b[?12l\x1b[?25h\x1b[2;8H";

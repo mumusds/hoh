@@ -669,6 +669,26 @@ impl Transport {
         self.pty.look(BARRIER, item, &self.stop)
     }
 
+    /// The end of a run: the terminal and the pane still have the size every stage was measured in. Asked once, as a stage
+    /// in which tmux drew them in another size has failed already.
+    pub fn finish(&mut self) -> Result {
+        if let Some(control) = &mut self.control {
+            let terminals = control.command(
+                "list-clients -F '#{client_width}x#{client_height}' -f '#{!=:#{client_control_mode},1}'",
+            )?;
+            let panes =
+                control.command("list-panes -s -t width -F '#{pane_width}x#{pane_height}'")?;
+            let size = [format!("{COLS}x{ROWS}")];
+            if terminals != size || panes != size {
+                return Err(format!(
+                    "one terminal and one pane of {size:?} were measured; at the end tmux has the terminals {terminals:?} and the panes {panes:?}"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     fn request(&mut self, bytes: Vec<u8>, query: bool, then: Vec<u8>) -> Result<Option<[u16; 2]>> {
         isolation::interrupted(&self.stop)?;
         write_json(
