@@ -14,9 +14,10 @@ import tui_rules
 
 
 def burst(chain, d, size, n, seen):
-    """Serve one burst of the driver: the appender's load, signalled when this reader's event stream shows its first event
-    and its last one. The signals say nothing of time: whether the load covered the inputs is the proxy's event lines'
-    to say (tui_judge.pace_clause)."""
+    """Serve one burst of the driver: the appender's load, signalled when this reader's event stream shows its third event
+    and its last one. The first is too early: the proxy has a stream of its own and may forward that event only after the
+    driver's first input, which then has no load before it (FLAKE-118). The signals say nothing of time: whether the load
+    covered the inputs is the proxy's event lines' to say (tui_judge.pace_clause)."""
     load = json.loads((d / f'burst-{size}.json').read_bytes())
     assert load['size'] == size and load['rate'] == 40, load
     before = len(loaded(chain))
@@ -25,7 +26,7 @@ def burst(chain, d, size, n, seen):
     first, count = None, 0
     while time.monotonic() < limit:
         at, count = time.monotonic_ns(), len(loaded(chain)) - before
-        if count and first is None:
+        if count >= 3 and first is None:
             first = time.monotonic_ns()
             proc.write_json(d / f'burst-{size}.on', {'size': size})
         if count >= load['events']:
