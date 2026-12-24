@@ -506,6 +506,21 @@ impl Client {
     /// Write `bytes` to the outer terminal and wait until the application PTY has them, then has read them.
     /// The application is stopped first: tmux restarts its own direct child, so the pid is the one the pane recorded.
     fn deliver(&mut self, bytes: &[u8]) -> R {
+        self.hand_over(bytes)?;
+        transport::wait_app_queue_empty(self.app_pid, WAIT)
+            .map_err(|e| format!("deliver drained: {e}").into())
+    }
+
+    /// [`Client::deliver`] of a key that ends hoh: it may be gone before its queue is looked at again.
+    #[allow(dead_code)] // only the matrix leaves hoh by a key
+    fn leave(&mut self, bytes: &[u8]) -> R {
+        self.hand_over(bytes)?;
+        transport::wait_app_left(self.app_pid, &self.start, WAIT)
+            .map_err(|e| format!("leave: {e}").into())
+    }
+
+    /// `bytes` are in the application PTY's queue, and the application runs again.
+    fn hand_over(&mut self, bytes: &[u8]) -> R {
         self.same_process()
             .map_err(|e| format!("deliver identity: {e}"))?;
         self.wait_for_input()
@@ -532,19 +547,12 @@ impl Client {
             return Err("nothing queued on the application PTY".into());
         }
         drop(stopped);
-        transport::wait_app_queue_empty(self.app_pid, WAIT)
-            .map_err(|e| format!("deliver drained: {e}").into())
+        Ok(())
     }
 
     pub(super) fn send(&mut self, bytes: &[u8]) -> R {
         self.deliver(bytes)?;
         self.fence()
-    }
-
-    /// [`Client::deliver`] of a key that ends hoh.
-    #[allow(dead_code)] // only the matrix leaves hoh by a key
-    fn leave(&mut self, bytes: &[u8]) -> R {
-        self.deliver(bytes)
     }
 
     /// A new resize frame after the input queue drains is the observation barrier. Unlike a
