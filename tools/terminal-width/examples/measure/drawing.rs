@@ -2,7 +2,7 @@
 //! to draw a screen by itself than a list of them would hold, so its ordinary drawing is what passes and everything else
 //! fails the measurement. Counted over all 2,541,136 stages of each tmux path.
 use crate::Result;
-use crate::terminal::{COLS, LOOK};
+use crate::terminal::{BARRIER, COLS, LOOK};
 
 /// tmux knows neither the modes nor the cursor of its terminal behind a byte string it passed on, nor behind a cluster that
 /// became wider when it drew it again (a flag, a sign with U+FE0F). It sets them, and an absolute address always follows.
@@ -195,11 +195,57 @@ pub fn drawn_only(span: &[u8], asked: &Asked, from: [u16; 2], pane: [u16; 2]) ->
     .into())
 }
 
+/// The bytes from LOOK to BARRIER are the redraw that was asked for: the cursor hidden, eight rows from the top, each one
+/// cleared behind its text, the cursor shown where the pane has it. Whatever tmux drew besides is one piece too many.
+fn whole_redraw(span: &str, asked: &Asked, pane: [u16; 2]) -> Option<bool> {
+    let at = cursor(pane)?;
+    let home = if pane == [1, 0] { "\x1b[2d" } else { &at };
+    let rows = span
+        .strip_prefix(RESET)?
+        .strip_prefix(&at)?
+        .strip_prefix("\x1b[?25l\x1b[H\x1b[K")?
+        .strip_suffix(&format!("\x1b[?12l\x1b[?25h{home}\x1b[{BARRIER}n"))?;
+    let rows = if asked.start == 0 {
+        rows.strip_prefix("\r\n")?
+    } else {
+        // The blank in front of the neighbour is erased, not written.
+        rows.strip_prefix(&format!("\x1b[2;{}H\x1b[1K\x1b[C", asked.start - 1))?
+    };
+    let (item, rest) = rows.split_at(printable(rows));
+    let blank = |rows| format!("\x1b[K{}", "\r\n\x1b[K".repeat(rows));
+    Some(match (item.is_empty(), asked.in_last_column(), pane[0]) {
+        (true, ..) => pane == [1, 0] && rest == blank(6),
+        // An item that fills the last column leaves nothing to clear behind it; the text of the next row follows it at once
+        // where it ran over the edge, and else begins that row.
+        (_, true, 1) if rest == format!("{NEXT_ROW}{}", blank(5)) => true,
+        (_, _, 1) => rest == blank(6),
+        (_, true, 2) => {
+            let next = rest.strip_prefix("\x1b[K\r\n");
+            let next = next.map(|next| next.split_at(printable(next)));
+            rest == blank(5) || next.is_some_and(|(row, rest)| !row.is_empty() && rest == blank(5))
+        }
+        _ => false,
+    })
+}
+
+/// tmux drew its screen once behind LOOK, because it was asked to, and nothing else; the pane's cursor is at `pane`.
+pub fn redrawn_once(span: &[u8], asked: &Asked, pane: [u16; 2]) -> Result {
+    let text = std::str::from_utf8(span).ok();
+    if text.and_then(|text| whole_redraw(text, asked, pane)) == Some(true) {
+        return Ok(());
+    }
+    Err(format!(
+        "tmux drew by itself during a stage, or not once and whole when it was asked to; the outer terminal got {:?}",
+        String::from_utf8_lossy(span)
+    )
+    .into())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::terminal::{BARRIER, RULER, setups};
+    use crate::terminal::{RULER, setups};
 
     /// tmux's redraw of the pointing hand's row and the seven others, asked for by `refresh-client`.
     const REFRESH: &str = "\x1b[?25l\x1b[H\x1b[K\x1b[2;4H\x1b[1K\x1b[CL\u{261d}\u{fe0f}\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\x1b[?12l\x1b[?25h\x1b[2;8H";
@@ -673,15 +719,12 @@ mod tests {
         }
     }
 
-    /// Whether the bytes from LOOK to BARRIER pass for the redraw that was asked for.
-    fn redrawn(_asked: &Asked, _pane: [u16; 2], _bytes: &str) -> bool {
-        // Nobody reads them.
-        true
+    fn redrawn(asked: &Asked, pane: [u16; 2], bytes: &str) -> bool {
+        redrawn_once(bytes.as_bytes(), asked, pane).is_ok()
     }
 
-    /// T07S4-R-201, T07S4-R-203: from LOOK to BARRIER stands one whole redraw. The six ways tmux 3.6 draws this screen, the
-    /// second also where the item ends in front of the last column (raw reports of 2026-12-23), each piece of them once
-    /// more and left out, and what the reviewer's faults left there.
+    /// T07S4-R-201, T07S4-R-203: from LOOK to BARRIER stands one whole redraw. Every way tmux 3.6 draws this screen (raw
+    /// reports of 2026-12-23), each piece of them once more and left out, and what the reviewer's faults left there.
     #[test]
     fn t07s4_behind_look_stands_one_whole_redraw() {
         const HIDE: &str = "\x1b[?25l\x1b[H\x1b[K";
