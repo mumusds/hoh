@@ -951,27 +951,12 @@ fn submit_bytes() -> R {
     seat.look("the served block", |look| look.has(selected))?;
     // `under` is what stands below the block's row.
     let list = |look: &Look, under: &[Row<'static>]| -> Result<(), String> {
-        let shown = look.texts(0..ROWS).concat();
-        let due = under.iter().chain([&words(last)]).all(|row| match row {
-            Row::Is(row) => shown.contains(
-                row.iter()
-                    .map(|(text, _)| text.as_str())
-                    .collect::<String>()
-                    .trim(),
-            ),
-            _ => false,
-        });
-        let block = pieces(
-            &title("> ")
-                .iter()
-                .map(|(text, _)| text.as_str())
-                .collect::<String>(),
-            &[],
-        );
-        match due && !block.is_empty() && !sent.events.is_empty() {
-            true => Ok(()),
-            false => Err(format!("the block is not drawn\n{look}")),
-        }
+        let mut rows = sent.rows(&before, echo())?;
+        let at = rows.len() - 2 - sent.events.len() - 1;
+        let block = std::iter::once(Row::Is(title("> ")));
+        rows.splice(at..=at, block.chain(under.iter().cloned()));
+        rows.push(words(last));
+        judge(look, &sent.screen(&before, look, rows, true)?, None)
     };
     let sha = world::sha256_hex(original.as_bytes());
     let exports = fixture.world.project().join(".hoh/exports");
@@ -1013,16 +998,15 @@ fn submit_bytes() -> R {
 /// The files in the project's `.hoh/exports` are this one with these bytes, or none. The product publishes by rename (CR-028
 /// D7): a temporary file left there is one too many.
 fn exported(dir: &Path, want: Option<(&str, &[u8])>) -> R {
-    let Some((name, bytes)) = want else {
-        return Ok(());
-    };
-    let due = vec![(PathBuf::from(name), bytes.to_vec())];
-    let mut found = if dir.exists() {
+    let found = if dir.exists() {
         crate::pty::tree(dir)?
     } else {
         Vec::new()
     };
-    found.retain(|(path, _)| *path == due[0].0);
+    let due: Vec<_> = want
+        .iter()
+        .map(|(name, bytes)| (name.into(), bytes.to_vec()))
+        .collect();
     if found != due {
         return Err(format!("the exports are {found:?}, due are {due:?}").into());
     }
