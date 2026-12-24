@@ -709,8 +709,7 @@ WRITES = ('private', 'units')                  # what measure.run writes between
 def edges(_table):
     """The body of a child of the test of the guard's own edges, real signals sent by the child to itself and W's real timer.
     `left`: SIGTERM at the first thing that runs once the session is left, W then ends before the first step of the end. The
-    session is the RSS sampler's real handover. `given back`: SIGTERM, then SIGHUP, each right after one more handler was put
-    back by the release. One line of JSON a cell."""
+    session is the RSS sampler's real handover. One line of JSON a cell."""
     import deadline, proc, release
     test = T10S2CRound()
     test.setUp()
@@ -768,27 +767,96 @@ def edges(_table):
         [child], ticks = held, test.root / f'ev{test.count}/driver-rss/rss-ticks.jsonl'
         alive, size = child.poll() is None, ticks.stat().st_size
         time.sleep(0.25)
-        print(json.dumps(dict(got, what='left', late=late, sent=len(sent), alive=alive, grew=ticks.stat().st_size - size)))
+        print(json.dumps(dict(got, late=late, sent=len(sent), alive=alive, grew=ticks.stat().st_size - size)))
         if child.poll() is None:
             child.kill()
         child.wait(10)
-    put, leave = signal.signal, owner.release
-    for way, kw in (('a round', {}), ('refused', dict(refused=True)), ('not reached', dict(broken=True))):
-        test.populated(kw.pop('refused', False))
-        todo = []
+    test.doCleanups()
 
-        def puts(sig, handler):
-            before = put(sig, handler)
-            if handler is interrupted and todo:
-                os.kill(me['pid'], todo.pop(0))
-            return before
 
-        def leaves(self):
-            todo[:] = signal.SIGTERM, signal.SIGHUP
-            leave(self)
-        with mock.patch.object(owner, 'release', leaves), mock.patch.object(signal, 'signal', puts):
-            got = cell(lambda _this, ledger: ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True), **kw)
-        print(json.dumps(dict(got, what='given back', way=way)))
+def phases_life(_table):
+    """The body of a child of the tests of a whole phase: the real release.entry, real signals the child sends to itself. `run` is
+    the real measure.run on each of its ways, TERM and then HUP sent at the first handler that `own` or `release` installs (the
+    HUP of `release` once the TERM is being raised); or it is a small one of the test's. One line of JSON a cell."""
+    import release
+    test = T10S2CRound()
+    test.setUp()
+    put, init, sent = signal.signal, release.Interrupted.__init__, []
+
+    def send(name):
+        sent.append(name)
+        os.kill(os.getpid(), SIGNALS[name])
+
+    def mine(*_a):
+        pass
+
+    def cell(run, **more):
+        sent.clear()
+        test.said = []
+        put(signal.SIGALRM, mine)
+        was, raised = [signal.getsignal(sig) for sig in SIGNALS.values()], None
+        with mock.patch.object(release, 'run', run):
+            try:
+                code = release.entry('measure', None, None, test.said.append)
+            except Exception as exc:  # noqa: BLE001 -- the cell's answer
+                code, raised = None, type(exc).__name__
+        print(json.dumps(dict(more, code=code, raised=raised, sent=list(sent), said=test.said, timer=signal.getitimer(signal.ITIMER_REAL)[0],
+                              back=[signal.getsignal(sig) for sig in SIGNALS.values()] == was, alarm=signal.getsignal(signal.SIGALRM) is mine)),
+              flush=True)
+    for way, kw in (('a round', {}), ('refused', {}), ('not reached', dict(broken=True))):
+        for at in ('own', 'release'):
+            test.populated(way == 'refused')
+            ev, todo = test.evidence(), ['SIGTERM', 'SIGHUP']
+
+            def puts(sig, handler):
+                before = put(sig, handler)
+                if sys._getframe(1).f_code.co_name == at and len(todo) == 2:
+                    send(todo.pop(0))
+                    if at == 'own':
+                        send(todo.pop(0))
+                return before
+
+            def made(self, sig):
+                init(self, sig)
+                if len(todo) == 1:
+                    send(todo.pop())
+
+            def run(*_a):
+                with mock.patch.object(signal, 'signal', puts), mock.patch.object(release.Interrupted, '__init__', made):
+                    return test.measured(ev, lambda _this, ledger: ledger.register(
+                        'host', 'h', stop=lambda: dict(ok=True), ended=lambda: True), **kw)[0]
+            cell(run, what='owner', way=way, at=at)
+            record = ev / 'm4/tui-block/record.json'
+            print(json.dumps(json.loads(record.read_text())['record']['failures'] if record.exists() else None))
+
+    def cut(*names, last=None):
+        """These signals, each caught; then `last` is raised, or 0 returned."""
+        def run(*_a):
+            for name in names:
+                try:
+                    send(name)
+                    test.said.append('not cut')
+                except release.Interrupted as exc:
+                    test.said.append(signal.Signals(exc.sig).name)
+            if last:
+                raise last
+            return 0
+
+        def unwinding(*_a):
+            try:
+                send(names[0])
+            finally:
+                if last:
+                    raise last
+                send(names[1])
+        cell(run, what='caught', signals=names, last=type(last).__name__)
+        if names:
+            cell(unwinding, what='unwinding', signals=names, last=type(last).__name__)
+    for last in (None, OSError(5, 'x'), RuntimeError('x')):
+        cut(last=last)
+        cut('SIGTERM', 'SIGHUP', last=last)
+        cut('SIGHUP', 'SIGTERM', last=last)
+    cut(last=release.Interrupted(signal.SIGHUP))        # raised by the work itself, no signal came
     test.doCleanups()
 
 
@@ -1763,7 +1831,7 @@ class T10S2CRound(unittest.TestCase):
 
     def test_s2c_a_signal_as_the_session_is_left_costs_no_step_of_the_end(self):
         # S2C2-R-401, with the real sampler, a real signal and W's real timer.
-        cells = [c for c in self.lives('', 'edges') if c['what'] == 'left']
+        cells = self.lives('', 'edges')
         self.assertEqual([(c['late'], c['sent']) for c in cells], [(False, 1), (True, 1)])
         for got in cells:
             with self.subTest(late=got['late']):
@@ -1771,13 +1839,43 @@ class T10S2CRound(unittest.TestCase):
                 self.assertEqual((got['alive'], got['grew']), (False, 0), 'the sampler outlived the record')
                 self.assertEqual((got['raised'], got['timer']), ('SIGTERM', 0))
 
-    def test_s2c_a_second_signal_while_the_handlers_go_back_does_not_displace_the_first(self):
-        # S2C2-R-403.
-        cells = [c for c in self.lives('', 'edges') if c['what'] == 'given back']
-        self.assertEqual([c['way'] for c in cells], ['a round', 'refused', 'not reached'])
+    def test_s2c_a_second_signal_while_the_handlers_are_taken_or_go_back_does_not_displace_the_first(self):
+        # S2C2-R-403, R-500, R-501, R-505.
+        cells = self.lives('', 'phases_life')
+        cells = [dict(got, failures=failures) for got, failures in zip(cells[:12:2], cells[1:12:2])]
+        self.assertEqual([(c['way'], c['at']) for c in cells], [
+            (way, at) for way in ('a round', 'refused', 'not reached') for at in ('own', 'release')])
+        reasons = {'a round': [], 'refused': ['EARLIER_NOT_ENDED'], 'not reached': ['NOT_REACHED']}
         for got in cells:
-            with self.subTest(got['way']):
-                self.assertEqual((got['raised'], got['given'][0], got['timer']), ('SIGTERM', 'SIGTERM', 0))
+            with self.subTest(got['way'], at=got['at']):
+                self.assertEqual(got['sent'], ['SIGTERM', 'SIGHUP'])
+                self.assertEqual((got['code'], got['raised'], got['timer']), (143, None, 0))
+                self.assertIn('RELEASE_INTERRUPTED: SIGTERM', got['said'][-1])
+                self.assertIsNotNone(got['failures'], 'the round has no record')
+                # Taken: nothing began, and the record says so. Given back: the round is what it was.
+                self.assertEqual([f.partition(':')[0] for f in got['failures']], ['NOT_REACHED'] if got['at'] == 'own' else
+                                 reasons[got['way']])
+                self.assertTrue(got['back'])
+            with self.subTest(got['way'], at=got['at'], what='the alarm'):
+                self.assertTrue(got['alarm'], 'the old alarm is not back')
+
+    def test_s2c_the_phase_ends_for_its_first_signal_whatever_its_work_made_of_it(self):
+        # S2C2-R-504: each later one cuts again, and says the name of the first.
+        cells = self.lives('', 'phases_life')[12:]
+        self.assertEqual(len(cells), 16)
+        for got in cells:
+            with self.subTest(got['what'], signals=got['signals'], last=got['last']):
+                self.assertEqual((got['sent'], got['back']), (got['signals'][:1 if got['what'] == 'unwinding' and got['last'] !=
+                                                                               'NoneType' else None], True))
+                if got['signals']:
+                    first = got['signals'][0]
+                    self.assertEqual((got['code'], got['raised']), (128 + SIGNALS[first], None))
+                    self.assertEqual(got['said'][-1], f'RELEASE_INTERRUPTED: {first}; registered objects go to teardown')
+                    self.assertEqual(got['said'][:2] if got['what'] == 'caught' else [first] * 2, [first] * 2)
+                else:
+                    self.assertEqual((got['code'], got['raised']), {
+                        'NoneType': (0, None), 'OSError': (1, None), 'RuntimeError': (None, 'RuntimeError'),
+                        'Interrupted': (129, None)}[got['last']])
 
     def test_s2c_a_round_that_did_not_start_still_leaves_its_one_record(self):
         cells = self.lives('without')
