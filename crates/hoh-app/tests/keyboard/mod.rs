@@ -541,6 +541,12 @@ impl Client {
         self.fence()
     }
 
+    /// [`Client::deliver`] of a key that ends hoh.
+    #[allow(dead_code)] // only the matrix leaves hoh by a key
+    fn leave(&mut self, bytes: &[u8]) -> R {
+        self.deliver(bytes)
+    }
+
     /// A new resize frame after the input queue drains is the observation barrier. Unlike a
     /// quiet screen or an empty queue sampled before a write, it cannot be the previous frame.
     /// SIGWINCH goes to the application itself (signal-hook), not through the wrapper.
