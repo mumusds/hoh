@@ -478,6 +478,16 @@ impl App {
 
     fn history_layout(&self) -> Option<Laid> {
         let (single, width, height) = self.pane.get()?;
+        // A known fullscreen block replaces the entire pane in frame_blocks. There are
+        // no transcript rows to locate: reading uses its resident tail fallback and
+        // reanchor has nothing to move. Do not lay out the block twice per live event.
+        if self
+            .blocks
+            .fullscreen()
+            .is_some_and(|id| self.blocks.knows(id))
+        {
+            return None;
+        }
         (width > 0 && height > 0 && !self.timeline_active())
             .then(|| self.pane_lines(single, width, height))
     }
