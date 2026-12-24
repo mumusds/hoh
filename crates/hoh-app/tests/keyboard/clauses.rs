@@ -1377,7 +1377,7 @@ fn retained(panic: bool) -> R {
     if status.trim() != code.to_string() {
         return Err(format!("the shell saw status {status:?}, expected {code}").into());
     }
-    modes_closed(&own)?;
+    modes(&own)?;
     // The shell's screen is as it was before hoh, but for what was said since.
     let own_line = &[OUTER_BEFORE][usize::from(tmux)..];
     let said = &PANIC[..if panic { PANIC.len() } else { 0 }];
@@ -1421,23 +1421,38 @@ const PANIC: [&str; 4] = [
     "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
 ];
 
-/// These lines are on the screen, once each and in this order.
+/// The screen is these lines from its first row and nothing below them; the cursor is behind the last.
 fn said_only(look: &Look, lines: &[&str]) -> Result<(), String> {
-    let shown = uncounted(&look.texts(0..look.size().0).concat());
-    let mut from = 0;
-    for line in lines.iter().map(|line| uncounted(line)) {
-        let once = line.is_empty() || shown.matches(&line).count() == 1;
-        match shown[from..].find(&line) {
-            Some(at) if once => from += at,
-            _ => return Err(format!("{line:?} is not there once\n{look}")),
-        }
-    }
-    Ok(())
+    let mut want: Vec<Row> = lines
+        .iter()
+        .map(|line| match line.contains("panicked at") {
+            true => Row::Counts((*line).to_owned()),
+            false => words(line),
+        })
+        .collect();
+    let end = u16::try_from(lines.len()).map_err(|e| e.to_string())?;
+    want.resize_with(usize::from(look.size().0), || words(""));
+    judge(look, &want, Some((end, 0)))
 }
 
-/// Nobody asks the outer terminal.
-fn all_off(_look: &Look) -> Result<(), String> {
-    Ok(())
+/// Every mode vt100 can be asked for is off, and the cursor is shown.
+fn all_off(look: &Look) -> Result<(), String> {
+    let screen = &look.screen;
+    let mouse = screen.mouse_protocol_mode();
+    let on = [
+        ("the alternate screen", screen.alternate_screen()),
+        ("bracketed paste", screen.bracketed_paste()),
+        ("the mouse", mouse != vt100::MouseProtocolMode::None),
+        ("application cursor keys", screen.application_cursor()),
+        ("the application keypad", screen.application_keypad()),
+        ("a hidden cursor", screen.hide_cursor()),
+    ];
+    let on = on.iter().filter_map(|(name, on)| on.then_some(*name));
+    let on: Vec<&str> = on.collect();
+    if on.is_empty() {
+        return Ok(());
+    }
+    Err(format!("left on: {on:?}"))
 }
 
 /// What `read` gives once it gives something, within the clause's limit.
@@ -1465,99 +1480,89 @@ fn to_the_end(what: &str, read: impl Fn() -> R<Vec<u8>>) -> R<Vec<u8>> {
     })
 }
 
-/// Modes this configuration opens (`terminal.rs` `open_with`, mouse on): 1049, then 2004, then
-/// 1000, 1002, 1006. Each is opened at least once and closed the same number of times after that
-/// open. 1003 is never opened. Nothing of those modes follows the last close. Bracketed paste is
-/// judged before the mouse modes so an unclosed 2004 is still that error.
-fn modes_closed(bytes: &[u8]) -> Result<Value, String> {
-    let opens_1003 = find_all(bytes, b"\x1b[?1003h");
-    if !opens_1003.is_empty() {
-        return Err(format!(
-            "1003 opened {} time(s); this configuration never opens it",
-            opens_1003.len()
-        ));
-    }
-    let required = [
-        ("alternate", "1049"),
-        ("bracketed-paste", "2004"),
-        ("mouse-1000", "1000"),
-        ("mouse-1002", "1002"),
-        ("mouse-1006", "1006"),
-    ];
-    let mut report = serde_json::Map::new();
-    let mut first_open = Vec::new();
-    let mut last_close_end = 0usize;
-    for (name, mode) in required {
-        let on = format!("\x1b[?{mode}h").into_bytes();
-        let off = format!("\x1b[?{mode}l").into_bytes();
-        let ons = find_all(bytes, &on);
-        if ons.is_empty() {
-            return Err(format!("{name} ({mode}) was not opened"));
-        }
-        let first = ons[0];
-        first_open.push(first);
-        let offs = find_all(&bytes[first + on.len()..], &off);
-        if offs.len() != ons.len() {
-            return Err(format!(
-                "{name} opened {} time(s) and closed {} time(s) after the first open",
-                ons.len(),
-                offs.len()
-            ));
-        }
-        let Some(last) = offs.last().copied() else {
-            return Err(format!("{name} opened and its close was not found"));
-        };
-        let end = first + on.len() + last + off.len();
-        last_close_end = last_close_end.max(end);
-        report.insert(
-            name.to_owned(),
-            json!({"opened": ons.len(), "closed_once_each": true}),
-        );
-    }
-    for pair in first_open.windows(2) {
-        if pair[0] >= pair[1] {
-            return Err(format!(
-                "modes opened out of order (1049, 2004, 1000, 1002, 1006): {first_open:?}"
-            ));
+/// The private modes hoh sets with the mouse on, in the order `terminal.rs` `open_with` sets them and `close` takes them back.
+const OPENED: [u16; 5] = [1049, 2004, 1000, 1002, 1006];
+const CLOSED: [u16; 5] = [1006, 1002, 1000, 2004, 1049];
+/// What `open_with` takes back before the first of them, once each, whoever set it.
+const RESET: [u16; 5] = [1000, 1002, 1003, 1006, 2004];
+const CURSOR: u16 = 25;
+
+/// The private modes set (`h`) and taken back (`l`) in `bytes`, in order. hoh sends no other kind of control sequence than
+/// these, `H`, `J` and `m`; one that is there would be a mode nobody looks at.
+fn private_modes(bytes: &[u8]) -> Result<Vec<(u16, bool)>, String> {
+    let mut modes = Vec::new();
+    for part in bytes.split(|b| *b == 0x1b).skip(1) {
+        let shown = String::from_utf8_lossy(&part[..part.len().min(12)]);
+        let other = || format!("ESC {shown:?} is no sequence of hoh's");
+        let rest = part.strip_prefix(b"[").ok_or_else(other)?;
+        let end = rest
+            .iter()
+            .position(|b| (0x40..0x7f).contains(b))
+            .ok_or_else(other)?;
+        let text = std::str::from_utf8(&rest[..end]).map_err(|_| other())?;
+        match (text.strip_prefix('?'), rest[end]) {
+            (Some(numbers), b'h' | b'l') => {
+                for n in numbers.split(';') {
+                    modes.push((n.parse().map_err(|_| other())?, rest[end] == b'h'));
+                }
+            }
+            (None, b'H' | b'J' | b'm')
+                if text
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b";:".contains(&b)) => {}
+            _ => return Err(other()),
         }
     }
-    let tail = &bytes[last_close_end..];
-    for mode in ["1049", "2004", "1000", "1002", "1006", "1003"] {
-        let on = format!("\x1b[?{mode}h").into_bytes();
-        let off = format!("\x1b[?{mode}l").into_bytes();
-        if !find_all(tail, &on).is_empty() || !find_all(tail, &off).is_empty() {
-            return Err(format!(
-                "session mode {mode} continues after the last close"
-            ));
-        }
-    }
-    let hides = find_all(bytes, b"\x1b[?25l");
-    if !hides.is_empty() {
-        let first = hides[0];
-        let shows = find_all(&bytes[first + b"\x1b[?25l".len()..], b"\x1b[?25h");
-        if shows.len() != hides.len() {
-            return Err(format!(
-                "cursor hidden {} time(s) and shown {} time(s) after the first hide",
-                hides.len(),
-                shows.len()
-            ));
-        }
-    }
-    report.insert("cursor_hides".to_owned(), json!(hides.len()));
-    if bytes.windows(3).any(|window| window == b"\x1b[>") {
-        return Err(
-            "a keyboard-protocol sequence was opened; its closing bytes were not identified".into(),
-        );
-    }
-    report.insert("keyboard".to_owned(), json!({"opened": "none"}));
-    Ok(Value::Object(report))
+    Ok(modes)
 }
 
-fn find_all(hay: &[u8], needle: &[u8]) -> Vec<usize> {
-    hay.windows(needle.len())
-        .enumerate()
-        .filter_map(|(index, window)| (window == needle).then_some(index))
-        .collect()
+/// The modes over the whole session: each is opened once while closed and closed once while open, in the product's order, and
+/// nothing else is said of any; at the end the cursor is shown and a terminal that got these bytes has every mode off.
+fn modes(bytes: &[u8]) -> Result<(), String> {
+    let mut resets = RESET.to_vec();
+    let opened = OPENED.iter().map(|mode| (*mode, true));
+    let mut due = opened
+        .chain(CLOSED.iter().map(|mode| (*mode, false)))
+        .peekable();
+    let mut open: Vec<u16> = Vec::new();
+    let mut cursor = false;
+    let name = |(mode, on): (u16, bool)| format!("{mode}{}", if on { 'h' } else { 'l' });
+    for (mode, on) in private_modes(bytes)? {
+        let next = due.peek().copied();
+        if mode == CURSOR {
+            cursor = on;
+        } else if let (true, false, Some(at)) = (
+            next == Some((OPENED[0], true)),
+            on,
+            resets.iter().position(|reset| *reset == mode),
+        ) {
+            resets.remove(at);
+        } else if next == Some((mode, on)) {
+            due.next();
+            open.retain(|other| *other != mode);
+            if on {
+                open.push(mode);
+            }
+        } else {
+            let next = next.map_or("nothing".to_owned(), name);
+            return Err(format!(
+                "{} where {next} is due; open are {open:?}",
+                name((mode, on))
+            ));
+        }
+    }
+    if let Some(next) = due.next() {
+        return Err(format!(
+            "it ends where {} is due; open are {open:?}",
+            name(next)
+        ));
+    }
+    if !cursor {
+        return Err("the cursor is not shown at the end".to_owned());
+    }
+    let mut eyes = Eyes::new(ROWS, COLS).map_err(|e| e.to_string())?;
+    eyes.feed(bytes).map_err(|e| e.to_string())?;
+    all_off(&eyes.look(None))
 }
 
 pub(crate) fn run(clause: &str) -> R {
@@ -1614,13 +1619,6 @@ fn test_015_01_judge_negative_joined_paragraph() -> R {
     Ok(())
 }
 
-#[cfg(test)]
-const OPENED: [u16; 5] = [1049, 2004, 1000, 1002, 1006];
-#[cfg(test)]
-const CLOSED: [u16; 5] = [1006, 1002, 1000, 2004, 1049];
-#[cfg(test)]
-const RESET: [u16; 5] = [1000, 1002, 1003, 1006, 2004];
-
 /// A session as hoh writes it, `old` replaced by `new`.
 #[cfg(test)]
 fn session(old: &str, new: &str) -> Vec<u8> {
@@ -1646,7 +1644,7 @@ fn session(old: &str, new: &str) -> Vec<u8> {
 
 #[cfg(test)]
 fn modes_text(text: &str) -> Result<(), String> {
-    modes_closed(text.as_bytes()).map(|_| ())
+    modes(text.as_bytes())
 }
 
 #[test]
@@ -1670,7 +1668,7 @@ fn test_015_01_judge_negative_unclosed_paste() {
         ("\x1b[?2004l", "it ends where 1049l is due"),
     ];
     for (new, why) in wrong {
-        let err = modes_closed(&session(end, new)).expect_err(new);
+        let err = modes(&session(end, new)).expect_err(new);
         assert!(err.contains(why), "{new:?}: {err}");
     }
 }
@@ -1808,7 +1806,7 @@ fn test_015_01_judge_negative_nothing_opened() {
         &b""[..],
         b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h",
     ] {
-        let err = modes_closed(bytes).expect_err("a session that opened nothing must be refused");
+        let err = modes(bytes).expect_err("a session that opened nothing must be refused");
         assert!(err.contains("it ends where 1049h is due"), "{err}");
     }
     // Opened twice, out of order, taken back twice before it, a cursor left hidden, sequences hoh does not send.
@@ -1832,7 +1830,7 @@ fn test_015_01_judge_negative_nothing_opened() {
         ("\x1b[H", "\x1b[>1u", "no sequence of hoh's"),
         ("\x1b[H", "\x1b=", "no sequence of hoh's"),
     ] {
-        let err = modes_closed(&session(old, new)).expect_err(new);
+        let err = modes(&session(old, new)).expect_err(new);
         assert!(err.contains(why), "{new:?}: {err}");
     }
 }
@@ -1849,7 +1847,7 @@ fn test_015_01_judge_negative_1003_opened() {
     // 1003 is opened and later closed. Pairing alone must not accept it.
     let opened = "\x1b[?1006h\x1b[?25l\x1b[H";
     let wrong = session(opened, "\x1b[?1006h\x1b[?1003h\x1b[H\x1b[?1003l");
-    let err = modes_closed(&wrong).expect_err("1003 opened must be refused");
+    let err = modes(&wrong).expect_err("1003 opened must be refused");
     assert!(err.contains("1003h where 1006l is due"), "{err}");
 }
 
