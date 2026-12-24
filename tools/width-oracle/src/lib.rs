@@ -61,6 +61,14 @@ fn a_screen<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<SnapScr
     Ok(Some(SnapScreen::deserialize(input)?))
 }
 
+impl SnapScreen {
+    /// Whether a position stands twice in the list of cells: the screen then does not say what is there.
+    fn repeats(&self) -> bool {
+        let mut seen = BTreeSet::new();
+        !self.cells.iter().all(|cell| seen.insert((cell.0, cell.1)))
+    }
+}
+
 impl SnapStage {
     /// Why this stage may not carry the `live` it has on `path` (Amendment 7, L2); `None` when it may, or has none.
     fn live_refused(&self, path: PathKind) -> Option<&'static str> {
@@ -73,19 +81,15 @@ impl SnapStage {
             return Some("live without a pane");
         };
         // The place a user sees the cursor in: where the pane says that it waits for the wrap behind the last column, a
-        // cursor that waits there with it is seen on the last column.
-        let last = pane.origin[1].saturating_add(COLUMNS).saturating_sub(1);
+        // cursor that waits there with it is seen on the last column, if that is where the redraw put it.
+        let last = [
+            pane.origin[0].saturating_add(pane.cursor[0]),
+            pane.origin[1].saturating_add(COLUMNS).saturating_sub(1),
+        ];
         let waits = pane.cursor[1] == COLUMNS
-            && live.cursor
-                == [
-                    pane.origin[0].saturating_add(pane.cursor[0]),
-                    last.saturating_add(1),
-                ];
-        let seen = if waits {
-            [live.cursor[0], last]
-        } else {
-            live.cursor
-        };
+            && live.cursor == [last[0], last[1].saturating_add(1)]
+            && self.outer.cursor == last;
+        let seen = if waits { last } else { live.cursor };
         let place = |screen: &SnapScreen| {
             let cells = screen.cells.iter().cloned();
             cells
@@ -205,7 +209,9 @@ impl RawCommittedTable {
             .collect();
         for case in observations.iter().flat_map(|o| &o.cases) {
             for stage in [&case.before_ruler, &case.after_ruler] {
-                if let Some(why) = stage.live_refused(path) {
+                let twice = stage.outer.repeats() || stage.live.iter().any(SnapScreen::repeats);
+                let why = twice.then_some("one position twice in a screen");
+                if let Some(why) = why.or_else(|| stage.live_refused(path)) {
                     panic!(
                         "committed table: {why}, case {:?}x{}",
                         case.start, case.copies

@@ -783,13 +783,13 @@ const COMPUTED_CHARS: &[(&str, &str, &str)] = &[
     ),
     (
         "hoh-width",
-        "observed::<impl at crates/hoh-width/src/observed.rs:245:1: 245:23>::push_unicode",
+        "observed::<impl at crates/hoh-width/src/observed.rs:263:1: 263:23>::push_unicode",
         "JSON \\uXXXX decoding while rejecting a duplicate key (width/observed.rs push_unicode): the key bytes \
          are compared, not drawn",
     ),
     (
         "hoh-width",
-        "observed::<impl at crates/hoh-width/src/observed.rs:765:1: 765:15>::from_measurements_json::{closure#1}",
+        "observed::<impl at crates/hoh-width/src/observed.rs:783:1: 783:15>::from_measurements_json::{closure#1}",
         "the checked scalar values of a measured table's sequence keys (width/observed.rs): runtime input from \
          the canonical table, not generated UI text; none is drawn by the loader",
     ),

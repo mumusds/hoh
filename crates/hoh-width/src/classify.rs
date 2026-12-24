@@ -6,7 +6,7 @@
 //! optional pane capture, and cursor/DSR coordinates.
 
 use alloc::borrow::{Cow, ToOwned};
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -106,7 +106,18 @@ pub struct Stage {
     pub dsr: Option<[u16; 2]>,
 }
 
-/// Whether tmux's own drawing left another screen (`live`) than its redraw did (`outer`): any cell, or the cursor.
+/// The cells of a screen by their position. A table in which one position stands twice in a screen is refused when it is
+/// loaded, and a screen that was read from a terminal has none.
+pub(crate) fn by_position(screen: &Screen) -> BTreeMap<(u16, u16), &Cell> {
+    let mut cells = BTreeMap::new();
+    for cell in &screen.cells {
+        cells.insert((cell.0, cell.1), cell);
+    }
+    cells
+}
+
+/// Whether tmux's own drawing left another screen (`live`) than its redraw did (`outer`): the cell at any position, or
+/// the cursor.
 ///
 /// One pair of cursors is the same place. After a glyph in the last column tmux's pane waits there for the wrap (column
 /// 128) and so does the outer terminal; a redraw puts the outer cursor back on column 127, where a user sees it in both.
@@ -117,9 +128,7 @@ pub fn live_differs(live: &Screen, outer: &Screen, pane: &Pane) -> bool {
     let waits = pane.cursor[1] == COLUMNS
         && live.cursor == [row, wrap]
         && outer.cursor == [row, wrap.saturating_sub(1)];
-    (live.cursor != outer.cursor && !waits)
-        || live.cells.len() != outer.cells.len()
-        || live.cells.iter().any(|cell| !outer.cells.contains(cell))
+    (live.cursor != outer.cursor && !waits) || by_position(live) != by_position(outer)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
