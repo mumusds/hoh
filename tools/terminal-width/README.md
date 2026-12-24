@@ -101,10 +101,11 @@ Because `crates/hoh-width/src/classify.rs` and `crates/hoh-width/src/width_serde
 measurer's `SOURCES` (`measurer.sources_sha256` in `identity.json` and `manifest.json`), any edit to those files
 produces measurer identity drift and requires a real four-path re-measurement via `regenerate.py --generate`
 (never hand-editing digests in `identity.json` or `manifest.json`).
-The committed `identity.json` is the provenance of the last complete run: the re-measurement of 2026-12-24 (832 s, four
-paths side by side) after the closed set of tmux's drawing, both looks at their markers and the sizes at the end (commit
-"S4b-2 2b-2 S4 fix 1"). All four tables came out byte-equal to the ones of 2026-12-23, the run that brought the second
-look at the outer screen: the two tmux tables carry `live` screens, and nine sequences became Unsafe on both.
+The committed `identity.json` is the provenance of the last complete run: the re-measurement of 2026-12-24 (783 s, four
+paths side by side) after every byte of a stage was read, tmux's first drawing before the first marker and one redraw
+behind it (commits "S4b-2 2b-2 S4 fix 2"). All four tables came out byte-equal to the ones of 2026-12-23, the run that
+brought the second look at the outer screen: the two tmux tables carry `live` screens, and nine sequences became Unsafe on
+both.
 The measurer executable's digest belongs only to `run.json`: rebuilding the same sources with the same toolchain
 in a different checkout must not create identity drift. The tool locates the repository at run time from its working
 directory (or an ancestor). `HOH_TEST_INFRA` can select an existing infrastructure registration; otherwise it reads
