@@ -392,13 +392,15 @@ def attach(chain, d, todo, ledger, seen, files, n=TUI_N, watch=None, **options):
     launch = p.launcher(f'{ROUND}-{n}', argv, chain.project, d, owner=driver)
     done = Path(launch['exit_file'])
     ready = tui_path.ready_readback(p, launch, d, until=done.exists)
+    seen['processes'] = [tui_setup.confirmed(_process(r['pid'], r['start_time'])) for r in (
+        ready['ready']['driver'], ready['proxy'])]
     tui_setup.check('proxy', tui_setup.socket_names(chain.project)['host.sock'] != original['host.sock'],
                     'the socket was not replaced')
     if watch is not None:
         watch(ready)
     proc.write_json(d / 'release', {'released_mono_ns': time.monotonic_ns()})
     tui = tui_path.tui_readback(p, d, chain.hoh, until=done.exists)['tui']
-    seen['processes'] = [_process(r['pid'], r['start_time']) for r in (ready['ready']['driver'], ready['proxy'], tui)]
+    seen['processes'].append(tui_setup.confirmed(_process(tui['pid'], tui['start_time'])))
     sampler = _sample(chain, tui, ledger, seen, files, d)
     todo = list(todo)
 
