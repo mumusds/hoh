@@ -1257,6 +1257,9 @@ fn foreman_exports(sup: &Supervision, argv: &[&str], pidfile: &Path, status: &Pa
 
 const DIRECT_PY: &str = "import os,pathlib\npid=os.getpid()\nstat=pathlib.Path(f'/proc/{pid}/stat').read_bytes()\ni=stat.rfind(b')')\nfields=stat[i+1:].split()\npathlib.Path(os.environ['HOH_PIDFILE']).write_text(f'{pid}\\n{fields[19].decode()}\\n')\nos.execv(os.environ['HOH_BIN'],[os.environ['HOH_BIN'],'attach',os.environ['HOH_RUN']])\n";
 
+/// The outer terminal's own line, printed there before a retained session starts (S3-9).
+pub(crate) const OUTER_BEFORE: &str = "S3OUTER-BEFORE";
+
 /// The shell that starts hoh stays in the session after hoh ends, until `$HOH_RETAIN/release` exists. `$?` is hoh's status.
 /// Sentinels and `stty -g` are this shell's own. [`RETAIN_DIRECT`] or [`RETAIN_WRAPPED`] goes before it: they say what is
 /// run (`"$@"`) and what ends the wait when the test is gone (`follow`).
@@ -1385,6 +1388,16 @@ pub(super) fn launch(
     extra: &[(&str, &str)],
 ) -> R<Launched> {
     let kind = ACTIVE.with(|k| k.get());
+    if retain_dir().is_some() {
+        // A line of the terminal's own, there before the session and after it (S3-9).
+        let said = Command::new("/usr/bin/printf")
+            .arg(format!("{OUTER_BEFORE}\\n"))
+            .stdout(pty.stdio()?)
+            .status()?;
+        if !said.success() {
+            return Err("the outer terminal's own line".into());
+        }
+    }
     if matches!(kind, Kind::Direct) {
         return launch_direct(world, pty, run, paths, extra);
     }
