@@ -298,6 +298,10 @@ enum Fault {
     Sent,
     Blanked,
     Received,
+    /// In hoh's record: the ruler in one run with the wide item before it, and no answer between the two.
+    Joined {
+        at: (u16, u16),
+    },
     /// With every answer right: the cell at `at` empty on the outer screen; `cell` there in the judge's copy, as vt100
     /// never lets one half of a wide cell stand; its cursor one further.
     Cell {
@@ -333,7 +337,7 @@ impl Fault {
             Fault::Garbled => "not a report",
             Fault::Claimed { .. } => "hoh's canvas",
             Fault::Late => "more than the reports asked for",
-            Fault::Sent => "hoh sent",
+            Fault::Sent | Fault::Joined { .. } => "hoh sent",
             Fault::Blanked => "hoh blanked the frame with",
             Fault::Received => "the terminal received other bytes",
             Fault::Cell { .. } | Fault::Copy { .. } => "the outer terminal's cells",
@@ -989,7 +993,8 @@ fn judge(frame: &[Placed], seen: &Seen) -> Judged {
     for run in &clear {
         due.push((Some(after(run, run.text.len())), slot_of(run)));
     }
-    // There is no text between the last question of the blanking and the first of the items.
+    // There is no text between the last question of the blanking and the first of the items: of these two, one answer missing
+    // and the other given twice are the same bytes as each given once.
     due.push((due[due.len() - 1].0, None));
     for run in &items {
         let slot = slot_of(run);
@@ -1074,10 +1079,16 @@ fn judge(frame: &[Placed], seen: &Seen) -> Judged {
         let sent: Vec<&Run> = items.iter().filter(|run| slot_of(run) == Some(i)).collect();
         let heads = heads(&seen.record.heads, placed);
         // (a), and the column hoh puts the ruler at when it sends a `MoveTo` to it. In one run the bytes do not say where
-        // hoh is; its canvas's columns below do.
+        // hoh is; its canvas's columns below do. Behind a wider head the ruler has a `MoveTo` of its own, and so the head
+        // an answer of its own.
         let expected = format!("{}{}", item.shown, if item.ruler { RULER } else { "" });
         let next = match &sent[..] {
-            [head] if head.text == expected => Some(None),
+            [head]
+                if head.text == expected
+                    && (!item.ruler || item.span == 1 || item.shown.is_ascii()) =>
+            {
+                Some(None)
+            }
             [head, ruler] if item.ruler && head.text == item.shown && ruler.text == RULER => {
                 Some(Some(ruler.column))
             }
@@ -1519,6 +1530,12 @@ fn reds(kind: Kind) -> R {
             Some(Fault::Sent),
         ),
         (
+            "the ruler sent in one run with a wide item, without the item's own report",
+            Some(&wide.key),
+            same(),
+            Some(Fault::Joined { at }),
+        ),
+        (
             "a letter where hoh blanks the frame before",
             Some(FRAME),
             same(),
@@ -1719,6 +1736,23 @@ fn reds(kind: Kind) -> R {
             }
             if faults[n] == Some(Fault::Sent) {
                 record.items = record.items.replacen(&wide.shown, "\u{4e2d}", 1);
+            }
+            if let Some(Fault::Joined { at }) = faults[n] {
+                let apart = format!(
+                    "{}\x1b[6n\x1b[{};{}H{RULER}",
+                    wide.shown,
+                    at.0 + 1,
+                    at.1 + 1
+                );
+                assert_eq!(
+                    record.items.matches(&apart).count(),
+                    1,
+                    "{:?}",
+                    record.items
+                );
+                let joined = format!("{}{RULER}", wide.shown);
+                record.items = record.items.replacen(&apart, &joined, 1);
+                record.reports = record.reports.replacen(&said(at), "", 1);
             }
             if faults[n] == Some(Fault::Blanked) {
                 record.clear = record.clear.replacen("H ", "Hx", 1);
