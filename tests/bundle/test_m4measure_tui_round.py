@@ -2,7 +2,7 @@
 its place, preconditions, cleanup and record (tui_round.py, measure.py) with every start faked. The product side of the same
 code runs in crates/hoh-app/tests/m4measure_tui.rs's component row; the million-event round itself is the lead's. Nothing
 here is measurement evidence, and no test name carries a TEST id."""
-import ast, contextlib, hashlib, http.server, io, json, os, re, signal, subprocess, sys, tempfile, threading, time, types, unittest
+import ast, contextlib, hashlib, http.server, io, itertools, json, os, re, signal, subprocess, sys, tempfile, threading, time, types, unittest
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
@@ -1835,7 +1835,7 @@ class T10S2CRound(unittest.TestCase):
             with self.subTest(why), self.budget(1, 0.4):
                 def session(this, ledger):
                     this.clauses.update({c: dict(status='PASS') for c in JUDGED})
-                    ledger.register('host', 'h', stop=change, ended=lambda: True)
+                    ledger.register('host', 'h', stop=lambda: dict(ok=change() is None), ended=lambda: True)
                     time.sleep(this.end.remaining(floor=0.2) - 0.2)      # the end has less than a step's turn left
                 ev = self.evidence()
                 code, record = self.measured(ev, session)
@@ -1850,29 +1850,86 @@ class T10S2CRound(unittest.TestCase):
                 self.slice.mkdir(exist_ok=True)
                 self.populated(False)
 
-    def test_s2c_a_run_whose_cancellation_went_wrong_fails_the_round_whatever_its_end(self):
+    def test_s2c_a_run_or_a_host_whose_stop_went_wrong_fails_the_round_whatever_its_end(self):
         good, bad = lambda: dict(ok=True, errors=0), lambda: dict(ok=False, errors=1)  # noqa: E731
-        for why, first, again, ok in (
+        for (kind, reason), (why, first, again, ok) in itertools.product((('run', 'CANCEL_ERRORS'), ('host', 'HOST_STOP')), (
                 ('well', good, None, True), ('errors', bad, None, False), ('raised', lambda: 1 / 0, None, False),
-                ('twice well', good, good, True),
+                ('unknown', lambda: dict(ok=None), None, False), ('no answer', lambda: None, None, False), ('twice well', good, good, True),
                 # Its creator ended late, so the ledger stopped it again (S2C2-R-204).
                 ('errors at the second stop', good, bad, False), ('the second stop raised', good, lambda: 1 / 0, False),
-                ('errors at the first of two', bad, good, False)):
-            with self.subTest(why):
+                ('errors at the first of two', bad, good, False))):
+            with self.subTest(why, kind=kind):
                 stops, asked = iter([first, again]), []
 
                 def session(this, ledger):
                     this.clauses.update({c: dict(status='PASS') for c in JUDGED})
-                    run = ledger.register('run', 'Run L', stop=lambda: next(stops)(), ended=lambda: True)
+                    made = ledger.register(kind, 'Run L', stop=lambda: next(stops)(), ended=lambda: True)
                     if again is not None:
-                        ledger.register('unit', 'the client', stop=lambda: dict(ok=True), stop_s=0.05, creates=(run,),
+                        ledger.register('unit', 'the client', stop=lambda: dict(ok=True), stop_s=0.05, creates=(made,),
                                         ended=lambda: asked.append(1) or len(asked) > 2)
                 ev = self.evidence()
                 code, record = self.measured(ev, session)
-                self.assertEqual((code, self.reasons(record)), (0, ('PASS', None)) if ok else (1, ('FAIL', 'CANCEL_ERRORS')))
-                self.assertEqual(record['failures'], [] if ok else ['CANCEL_ERRORS', 'END_NOT_PROVEN'])
+                self.assertEqual((code, self.reasons(record)), (0, ('PASS', None)) if ok else (1, ('FAIL', reason)))
+                self.assertEqual(record['failures'], [] if ok else [reason, 'END_NOT_PROVEN'])
                 rows = json.loads((ev / 'm4/tui-block/session.json').read_text())['resources']
                 self.assertEqual({'restop', 'restop_error'} & rows[0].keys() != set(), again is not None)
+
+    def test_s2c_a_host_whose_stop_did_not_say_that_it_ended_fails_the_round(self):
+        # S2C2-R-402, with a real host process that really ends: one read of /proc fails, in the stop's own answer or in the
+        # reading after it. A later good reading does not take the first one back. Each asks twice: setup.Chain, then this chain.
+        import lifecycle
+        for why, unread, host_ended, ok, ended, failures in (
+                ('whole', (), True, True, True, []), ('the stop', (1,), None, False, True, ['HOST_STOP']),
+                ('the reading', (3,), True, True, None, ['RESOURCES_NOT_ENDED']),
+                ('both', (1, 3), None, False, None, ['RESOURCES_NOT_ENDED', 'HOST_STOP'])):
+            with self.subTest(why):
+                ev, reads = self.evidence(), []
+                priv, project = FakePrivate(self, FakeHost(self)), self.clone_of(ev) / 'project'
+                (project / '.hoh').mkdir(parents=True, exist_ok=True)
+
+                def session(this, ledger):
+                    chain = self.chain
+                    chain.p, chain.search_path = priv, lambda: '/usr/bin:/bin'
+                    with mock.patch.object(lifecycle, 'CGROUP_ROOT', Path('/sys/fs/cgroup')), \
+                            mock.patch.object(chain, 'start_events'):
+                        chain.start_host()
+                    reads.append(chain.host['pid'])
+                    this.clauses.update({c: dict(status='PASS') for c in JUDGED})
+
+                def stat(pid):
+                    if reads and pid == reads[0] and priv.host_pid is None:
+                        reads.append(pid)
+                        return OSError(5, 'stat') if len(reads) - 2 in unread else None
+                    return None
+                with stat_of(stat):
+                    code, record = self.measured(ev, session)
+                [row] = json.loads((ev / 'm4/tui-block/session.json').read_text())['resources']
+                self.assertEqual((row['kind'], row['stop']['host_ended'], row['stop']['ok'], row['ended']),
+                                 ('host', host_ended, ok, ended))
+                self.assertEqual([f.partition(':')[0] for f in record['failures']], failures + ['END_NOT_PROVEN'] * bool(failures))
+                self.assertEqual((code, self.reasons(record)), (1, ('FAIL', failures[0])) if failures else (0, ('PASS', None)))
+
+    def test_s2c_a_sample_file_that_is_there_and_not_read_is_named(self):
+        # S2C2-R-450: none is null and no failure of its own (the clause refuses it); one that is there says which.
+        for at in ('the session', 'the end'):
+            for why, make, unread in (('none', lambda _f: None, False), ('a directory', Path.mkdir, True),
+                                      ('no right to it', lambda f: (f.write_bytes(b'x'), f.chmod(0)), True)):
+                with self.subTest(why, at=at):
+                    ev = self.evidence()
+                    ticks, facts = ev / 'rss-ticks.jsonl', ev / 'rss-facts.json'
+                    make(ticks)
+                    facts.write_bytes(b'the facts\n')
+
+                    def session(this, ledger):
+                        this.files.update({f.name: f for f in (ticks, facts)})
+                        ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True)
+                        if at == 'the session':
+                            self.round._take(this.files, this.seen)
+                    code, record = self.measured(ev, session)
+                    self.assertEqual((code, record['failures']), (
+                        1, ['SAMPLE_UNREAD: rss-ticks.jsonl']) if unread else (0, []))
+                    self.assertEqual([f['path'] for f in self.sub(ev)['files']],
+                                     ['m4/tui-block/session.json', 'm4/tui-block/rss-facts.json'])
 
     def test_s2c_the_samplers_files_are_read_once_and_published_as_they_were_judged(self):
         d = self.root / 'rss'
@@ -1882,7 +1939,7 @@ class T10S2CRound(unittest.TestCase):
             ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True)
             this.files.update({n: d / n for n in ('rss-ticks.jsonl', 'rss-facts.json')})
             (d / 'rss-ticks.jsonl').write_bytes(b'ticks\n')
-            self.round._take(this.files)
+            self.round._take(this.files, this.seen)
             (d / 'rss-ticks.jsonl').write_bytes(b'other ticks\n')
             (d / 'rss-facts.json').write_bytes(b'late\n')       # there was none when they were read
         ev = self.evidence()
