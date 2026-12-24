@@ -1,6 +1,6 @@
-//! What tmux sends the outer terminal while it draws what the probe wrote: a closed set of forms, counted over all
-//! 2,541,136 stages of each tmux path (DC-T07S4B2-STEP2 Amendment 11, L5). tmux has more ways to draw a screen by itself
-//! than a list of them would hold, so its ordinary drawing is listed and everything else fails the measurement.
+//! What tmux sends the outer terminal in a stage, read whole (DC-T07S4B2-STEP2 Amendments 11 and 14). tmux has more ways
+//! to draw a screen by itself than a list of them would hold, so its ordinary drawing is what passes and everything else
+//! fails the measurement. Counted over all 2,541,136 stages of each tmux path.
 use crate::Result;
 use crate::terminal::{COLS, LOOK};
 
@@ -10,6 +10,43 @@ const RESET: &str =
     "\x1b(B\x1b[m\x1b[?12l\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[1;1H\x1b[1;8r";
 /// Where a cluster goes on that began in the last column: `0CC6-0CC2-0CD5` and ten other items, in that case alone.
 const NEXT_ROW: &str = "\x1b[3;1H";
+/// Back to the last column from the wrap that waits behind it.
+const LAST_COLUMN: &str = "\x1b[2;128H";
+
+/// What a stage of a case asks for.
+pub struct Asked {
+    /// What the probe writes.
+    pub bytes: Vec<u8>,
+    /// The column in which the case has its item, and how often.
+    pub start: u16,
+    pub copies: u16,
+}
+
+impl Asked {
+    /// The printable text of the bytes: all that a print of tmux can bring in this stage.
+    fn text(&self) -> Option<String> {
+        let mut parts = std::str::from_utf8(&self.bytes).ok()?.split('\x1b');
+        let mut text = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            // The probe's sequences: `[`, parameters and one letter.
+            text.push_str(&part[part.find(|c: char| c.is_ascii_alphabetic())? + 1..]);
+        }
+        Some(text)
+    }
+
+    fn clears(&self) -> bool {
+        self.bytes.starts_with(b"\x1b")
+    }
+
+    fn in_last_column(&self) -> bool {
+        self.start == COLS - 1
+    }
+}
+
+/// tmux's address of the pane's cursor `at`; one that waits for the wrap is in the last column.
+fn cursor(at: [u16; 2]) -> Option<String> {
+    (at[1] <= COLS).then(|| format!("\x1b[{};{}H", at[0] + 1, at[1].min(COLS - 1) + 1))
+}
 
 /// How long a cursor address in the item's row, the second, is at the start of `text`.
 fn address(text: &str) -> Option<usize> {
@@ -18,16 +55,17 @@ fn address(text: &str) -> Option<usize> {
     known.then_some("\x1b[2;H".len() + column.len())
 }
 
-/// How long the form of the set is that `text` starts with.
-pub fn form(text: &str) -> Option<usize> {
-    let printable = text.find(char::is_control).unwrap_or(text.len());
-    if printable > 0 {
-        return Some(printable);
-    }
+/// How long the printable text is that `text` starts with.
+fn printable(text: &str) -> usize {
+    text.find(char::is_control).unwrap_or(text.len())
+}
+
+/// How long the control is that `text` starts with, of those that stand between two prints.
+fn control(text: &str, in_last_column: bool) -> Option<usize> {
     if text.starts_with(['\r', '\n', '\x08']) {
         return Some(1);
     }
-    if text.starts_with(NEXT_ROW) {
+    if in_last_column && text.starts_with(NEXT_ROW) {
         return Some(NEXT_ROW.len());
     }
     match text.strip_prefix(RESET) {
@@ -37,17 +75,16 @@ pub fn form(text: &str) -> Option<usize> {
 }
 
 /// The bytes behind the previous stage's BARRIER up to this stage's LOOK, without what is not the item's drawing. In front
-/// is tmux's return from the marker it passed on, `RESET` and the address of the pane's cursor, `at`: its end is known by
-/// its form, as one follows every marker. Then the probe's own clear, in a stage that `clears`: home, unless the cursor is
+/// is tmux's return from the marker it passed on, `RESET` and the address of the pane's cursor, `from`: its end is known by
+/// its form, as one follows every marker. Then the probe's own clear, in a stage that clears: home, unless the cursor is
 /// there, and erase. The marker is the end.
-pub fn drawing(span: &str, at: [u16; 2], clears: bool) -> Option<&str> {
-    let address = format!("\x1b[{};{}H", at[0] + 1, at[1].min(COLS - 1) + 1);
+fn drawing<'a>(span: &'a str, asked: &Asked, from: [u16; 2]) -> Option<&'a str> {
     let mut rest = span
         .strip_suffix(&format!("\x1b[{LOOK}n"))?
         .strip_prefix(RESET)?
-        .strip_prefix(&address)?;
-    if clears {
-        if at != [0, 0] {
+        .strip_prefix(&cursor(from)?)?;
+    if asked.clears() {
+        if from != [0, 0] {
             rest = rest.strip_prefix("\x1b[H")?;
         }
         rest = rest.strip_prefix("\x1b[J")?;
@@ -55,15 +92,101 @@ pub fn drawing(span: &str, at: [u16; 2], clears: bool) -> Option<&str> {
     Some(rest)
 }
 
-/// The bytes up to a stage's LOOK are tmux's drawing of what the probe wrote, and nothing else.
-pub fn drawn_only(span: &[u8], at: [u16; 2], clears: bool) -> Result {
-    let text = std::str::from_utf8(span).ok();
-    let mut rest = text.and_then(|text| drawing(text, at, clears));
-    while let Some(text) = rest {
-        if text.is_empty() {
-            return Ok(());
+/// Where `run` may stand in `text`, as start and end, behind runs that may stand at `before`: it starts no earlier than the
+/// last of them and ends beyond all of them, as tmux draws the text while it comes in and leaves out a mark that has
+/// nothing to stand on. A run that fits nowhere is a repaint. A text that repeats itself can fit in several places.
+/// With the wrap pending tmux hangs a new mark on the neighbour, which it then draws in front of it.
+fn places(text: &str, before: &[[usize; 2]], run: &str, neighbour: bool) -> Vec<[usize; 2]> {
+    let mark = run
+        .strip_prefix('L')
+        .filter(|mark| neighbour && !mark.is_empty());
+    let mut found = Vec::new();
+    for new in [Some(run), mark].into_iter().flatten() {
+        for &[start, end] in before {
+            for (at, _) in text.char_indices() {
+                let place = [at, at + new.len()];
+                if at >= start && place[1] > end && text[at..].starts_with(new) {
+                    found.push(place);
+                }
+            }
         }
-        rest = form(text).map(|length| &text[length..]);
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// tmux went back one column by `back` and drew the cluster at one of `places` again; it takes more columns than that in
+/// the pane, whose cursor is behind it now. From the start of a row the wire does not say how far tmux went back.
+fn wider(text: &str, asked: &Asked, back: &str, places: &[[usize; 2]], pane: [u16; 2]) -> bool {
+    // tmux leaves its own cursor on the last column where a cluster became too wide for it.
+    if back == LAST_COLUMN {
+        return pane == [1, COLS - 1];
+    }
+    let neighbour = usize::from(asked.start > 0);
+    let copy = (text.len() - neighbour) / usize::from(asked.copies);
+    pane[0] == 1
+        && places.iter().any(|&[at, _]| {
+            let column = if at < neighbour || asked.in_last_column() {
+                asked.start.saturating_sub(1)
+            } else if at < neighbour + copy {
+                asked.start
+            } else {
+                asked.start.midpoint(pane[1])
+            };
+            pane[1] >= column + 2
+        })
+}
+
+/// Every print of `drawing` brings text of this stage that was not drawn yet, and nothing behind the last one moves the
+/// cursor from where that print left it, unless tmux sets everything again behind a cluster that became wider.
+fn in_order(drawing: &str, asked: &Asked, pane: [u16; 2]) -> Option<bool> {
+    let text = asked.text()?;
+    let last = asked.in_last_column();
+    let mut found = vec![[0, 0]];
+    let mut printed = false;
+    // The controls in front of the last print and those behind it.
+    let (mut back, mut behind) = ("", "");
+    let mut rest = drawing;
+    while !rest.is_empty() {
+        let (print, more) = rest.split_at(printable(rest));
+        if !print.is_empty() {
+            found = places(&text, &found, print, last);
+            if found.is_empty() {
+                return Some(false);
+            }
+            (back, behind, printed, rest) = (behind, "", true, more);
+            continue;
+        }
+        if rest.starts_with(RESET) {
+            let one_column =
+                back == "\x08" || back == "\r" && asked.start == 0 || back == LAST_COLUMN && last;
+            if !(printed && behind.is_empty() && one_column) {
+                return Some(false);
+            }
+        }
+        let known = behind.len() + control(rest, last)?;
+        let from = drawing.len() - rest.len() - behind.len();
+        behind = &drawing[from..from + known];
+        rest = &drawing[from + known..];
+    }
+    Some(if !printed {
+        // A mark alone at the start of a row is not drawn: only the probe's way to that row is.
+        asked.clears() && asked.start == 0 && drawing == "\r\n"
+    } else {
+        behind.is_empty()
+            || behind == format!("{RESET}{}", cursor(pane)?)
+                && wider(&text, asked, back, &found, pane)
+    })
+}
+
+/// The bytes up to a stage's LOOK are tmux's first drawing of what the probe wrote, and nothing else. The pane's cursor was
+/// at `from` before the stage and is at `pane` behind it.
+pub fn drawn_only(span: &[u8], asked: &Asked, from: [u16; 2], pane: [u16; 2]) -> Result {
+    let text = std::str::from_utf8(span).ok();
+    let drawing = text.and_then(|text| drawing(text, asked, from));
+    if drawing.and_then(|drawing| in_order(drawing, asked, pane)) == Some(true) {
+        return Ok(());
     }
     Err(format!(
         "tmux drew by itself during a stage; the outer terminal got {:?}",
@@ -90,12 +213,18 @@ mod tests {
     /// Whether the drawing `bytes` passes for `item` in that case, or for the ruler behind it where `item` is `RULER`, with
     /// the pane's cursor at `from` before the stage and at `pane` behind it.
     fn accepted(item: &str, case: usize, [from, pane]: [[u16; 2]; 2], bytes: &str) -> bool {
-        let clears = item != RULER;
         let codes: Vec<u32> = item.chars().map(u32::from).collect();
-        let (_start, _copies, _bytes) = setups(&codes).unwrap().swap_remove(case);
-        let _ = pane;
+        let (start, copies, mut bytes_asked) = setups(&codes).unwrap().swap_remove(case);
+        if item == RULER {
+            bytes_asked = RULER.as_bytes().to_vec();
+        }
+        let asked = Asked {
+            bytes: bytes_asked,
+            start: start[1],
+            copies,
+        };
         let span = format!("{RESET}{bytes}\x1b[{LOOK}n");
-        drawn_only(span.as_bytes(), from, clears).is_ok()
+        drawn_only(span.as_bytes(), &asked, from, pane).is_ok()
     }
 
     /// [`accepted`] for the bytes behind the return from the marker and the probe's clear.
@@ -119,7 +248,7 @@ mod tests {
         assert!(accepted(RULER, LAST, cursors, behind_a_wait));
 
         let keycap = "4\u{fe0f}\u{20e3}";
-        let kiss = "\u{1f441}\u{fe0f}\u{200d}\u{1f5e8}\u{fe0f}";
+        let bubble = "\u{1f441}\u{fe0f}\u{200d}\u{1f5e8}\u{fe0f}";
         let cluster = "\u{cc6}\u{cc2}\u{cd5}";
         for (item, case, pane, bytes) in [
             ("\u{4e00}", BEHIND, [1, 7], "\x1b[2;5HL\u{4e00}"),
@@ -187,7 +316,7 @@ mod tests {
                 "\x1b[2;127HL4\x1b[2;128H4\u{fe0f}RESET\x1b[2;127HL\u{20e3}",
             ),
             (
-                kiss,
+                bubble,
                 LAST,
                 [1, 128],
                 "\x1b[2;127HL\u{1f441}\x1b[2;128H\u{1f441}\u{fe0f}RESET\x1b[2;127HL\u{200d}\x08L\u{200d}\u{1f5e8}\x08L\u{200d}\u{1f5e8}\u{fe0f}RESET\x1b[2;128H",
@@ -518,6 +647,12 @@ mod tests {
         assert!(!accepted(RULER, BEHIND, cursors, &uncalled), "{uncalled:?}");
         assert!(accepted(RULER, BEHIND, cursors, "\x1b[2;8H0123456789"));
         let good = format!("{RESET}\x1b[2;8H0123456789\x1b[{LOOK}n").into_bytes();
+        let ruler = Asked {
+            bytes: RULER.as_bytes().to_vec(),
+            start: 5,
+            copies: 1,
+        };
+        assert!(drawn_only(&good, &ruler, [1, 7], [1, 17]).is_ok());
         // One byte more or less than up to the marker, no RESET, and bytes that are no text.
         for span in [
             &good[..good.len() - 1],
@@ -530,7 +665,8 @@ mod tests {
             ]
             .concat(),
         ] {
-            let error = drawn_only(span, [1, 7], false).unwrap_err().to_string();
+            let error = drawn_only(span, &ruler, [1, 7], [1, 17]);
+            let error = error.unwrap_err().to_string();
             assert!(error.contains("tmux drew by itself during a stage"));
             let bytes = format!("{:?}", String::from_utf8_lossy(span));
             assert!(error.contains(&bytes), "{error}");

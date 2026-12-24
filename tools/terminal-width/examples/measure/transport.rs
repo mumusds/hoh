@@ -1,6 +1,6 @@
 //! Loopback SSH and a private tmux server. The probe emits bytes in its application PTY and reads DSR there.
 use crate::Result;
-use crate::drawing::drawn_only;
+use crate::drawing::{Asked, drawn_only};
 use crate::isolation::{self, Process, Temp};
 use crate::terminal::{
     self, BARRIER, COLS, LOOK, Observation, Pane, ROWS, RULER, Replies, Screen, Stage, live_differs,
@@ -715,12 +715,12 @@ impl Transport {
         Ok(response.cursor)
     }
 
-    fn stage(&mut self, item: &[u32], bytes: Vec<u8>, clears: bool) -> Result<(Stage, Vec<u8>)> {
+    fn stage(&mut self, item: &[u32], asked: &Asked) -> Result<(Stage, Vec<u8>)> {
         let then = match &self.control {
             Some(_) => passthrough(LOOK),
             None => Vec::new(),
         };
-        let dsr = self.request(bytes, true, then)?;
+        let dsr = self.request(asked.bytes.clone(), true, then)?;
         let mut live = None;
         let mut pane = None;
         let mut redrawn = None;
@@ -728,9 +728,7 @@ impl Transport {
         if let Some(control) = &mut self.control {
             // What a user sees while an application draws: nothing has asked tmux to draw anything again.
             let (seen, raw) = self.pty.look(LOOK, item, &self.stop)?;
-            drawn_only(&raw, self.cursor, clears)?;
             live = Some(seen);
-            wire = raw;
             let coordinates = control.command("display-message -p -t width:0.0 '#{pane_top} #{pane_left} #{cursor_y} #{cursor_x}'")?;
             let coords = coordinates
                 .first()
@@ -747,7 +745,10 @@ impl Transport {
                 cursor: [coords[2], coords[3]],
                 rows: rows.iter().map(|row| terminal::encode(row, item)).collect(),
             });
+            let from = self.cursor;
             self.cursor = [coords[0] + coords[2], coords[1] + coords[3]];
+            drawn_only(&raw, asked, from, self.cursor)?;
+            wire = raw;
             // Control command completion happens before the next probe command reaches the pane. A full refresh
             // queued by the command is emitted before the subsequent passthrough marker; never wait for equality.
             let clients = control
@@ -779,9 +780,15 @@ impl Transport {
         let mut cases = Vec::new();
         let mut wire = Vec::new();
         for (start, copies, bytes) in terminal::setups(item)? {
-            let (before_ruler, raw) = self.stage(item, bytes, true)?;
+            let mut asked = Asked {
+                bytes,
+                start: start[1],
+                copies,
+            };
+            let (before_ruler, raw) = self.stage(item, &asked)?;
             wire.push(raw);
-            let (after_ruler, raw) = self.stage(item, RULER.as_bytes().to_vec(), false)?;
+            asked.bytes = RULER.as_bytes().to_vec();
+            let (after_ruler, raw) = self.stage(item, &asked)?;
             wire.push(raw);
             cases.push(terminal::Case {
                 start,
