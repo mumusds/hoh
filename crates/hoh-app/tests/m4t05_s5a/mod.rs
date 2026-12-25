@@ -1567,11 +1567,15 @@ enum Seen {
 /// (the test asserts it), and the reader, whose connection is stale from then on, never looks again. From the test's
 /// reconnect step on ([`Proxy::release`]) every request is passed on. Only [`Proxy::start`] arms this hold;
 /// [`Proxy::forward`] holds nothing (FLAKE-79).
+///
+/// FLAKE-61: the first page of the window the reconnect opens with is written down and then held until
+/// [`Proxy::pass_window`], so that the test sees what the reconnect says before that window replaces it.
 struct Proxy {
     log: Arc<std::sync::Mutex<Vec<Seen>>>,
     open: Arc<std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     released: Arc<std::sync::atomic::AtomicBool>,
+    window: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1603,7 +1607,9 @@ impl Proxy {
         let released = Arc::new(std::sync::atomic::AtomicBool::new(!hold));
         let (log_in, open_in, stop_in, old) =
             (log.clone(), open.clone(), stop.clone(), old.to_owned());
-        let (refused_in, released_in) = (refused.clone(), released.clone());
+        let window = Arc::new(std::sync::atomic::AtomicBool::new(!hold));
+        let (refused_in, released_in, window_in) =
+            (refused.clone(), released.clone(), window.clone());
         let thread = std::thread::spawn(move || {
             let mut conn = 0usize;
             while !stop_in.load(Ordering::SeqCst) {
@@ -1619,6 +1625,7 @@ impl Proxy {
                             stop: stop_in.clone(),
                             refused: refused_in.clone(),
                             released: released_in.clone(),
+                            window: window_in.clone(),
                         };
                         std::thread::spawn(move || {
                             let _ = relay(conn, client, &shared);
@@ -1636,6 +1643,7 @@ impl Proxy {
             open,
             stop,
             released,
+            window,
             thread: Some(thread),
         })
     }
@@ -1644,6 +1652,11 @@ impl Proxy {
     fn release(&self) {
         self.released
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The reconnect's notice was seen: its window's pages are passed on from now on (FLAKE-61).
+    fn pass_window(&self) {
+        self.window.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn log(&self) -> Vec<Seen> {
@@ -1693,6 +1706,7 @@ struct Shared {
     stop: Arc<std::sync::atomic::AtomicBool>,
     refused: Arc<std::sync::atomic::AtomicBool>,
     released: Arc<std::sync::atomic::AtomicBool>,
+    window: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// One connection through the proxy: the request head (and a body by Content-Length) read and written down, sent to
@@ -1746,6 +1760,7 @@ fn relay(
     // A health check that arrives only after that 403, and before release, is not passed on either, and it is
     // written down so "nothing after the 403" fails (FL69-R-253).
     let seq = std::sync::atomic::Ordering::SeqCst;
+    let page = line.starts_with("GET /v1/runs/") && line.contains("/events?");
     if line == "GET /healthz" && !s.released.load(seq) {
         if s.refused.load(seq) {
             s.log
@@ -1763,6 +1778,11 @@ fn relay(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(Seen::Request { conn, line, token });
+    if page {
+        while !s.window.load(seq) && !s.stop.load(seq) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     let mut host = std::os::unix::net::UnixStream::connect(&s.upstream)?;
     {
         let mut open = s
@@ -1956,19 +1976,21 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
     let mark = stale.len();
     proxy.release();
     palette_before_last(&mut tui)?;
-    // The order a slow look gives (FLAKE-61): the reconnect's own window is installed before the screen is looked at.
-    proxy.until("the stream opened again", |log| {
-        log[mark..].iter().any(
-            |seen| matches!(seen, Seen::Request { line, .. } if line.starts_with("GET /v1/events")),
-        )
-    })?;
-    tui.screen_until("the window installed", |s| !s.contains("stale"))?;
+    // The notice is a row of the messages, and the window the reconnect opens with replaces them all: until the
+    // notice is seen, the proxy keeps that window's first page (FLAKE-61). What stays after the window is the state.
     tui.screen_until("reconnected", |s| {
         s.contains("已重新连接")
             && s.lines()
                 .next()
                 .is_some_and(|top| top.contains("host 已连接"))
             && !s.contains("认证失效 stale")
+    })?;
+    proxy.pass_window();
+    tui.screen_until("the window installed, connected", |s| {
+        s.lines()
+            .next()
+            .is_some_and(|top| top.contains("host 已连接"))
+            && !s.contains("stale")
     })?;
     proxy.until("the stream opened again", |log| {
         log[mark..].iter().any(
