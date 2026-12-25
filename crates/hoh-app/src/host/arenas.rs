@@ -7,8 +7,8 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::process::Command;
 
-/// How many arenas the host has: ADR-016 has the measurement.
-const ARENAS: &str = "8";
+/// How many arenas the host has. Fewer keep less memory, more keep fewer threads waiting: ADR-016 has the measurement.
+const ARENAS: &str = "4";
 
 /// Limit this host to [`ARENAS`]. glibc reads its limit only as a program starts, so the process executes its own
 /// program again in its own place, with the limit in its environment: the same pid, start time and arguments. It does so
