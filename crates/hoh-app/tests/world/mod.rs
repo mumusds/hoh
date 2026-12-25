@@ -2135,23 +2135,8 @@ impl World {
         // the same process, calls setsid(2), then with --ctty takes the terminal (TIOCSCTTY) a moment later, then execs
         // the program, so a session of its own does not yet mean a terminal. A program that has already ended (a
         // zombie, which /proc shows with no terminal) had both.
-        let pid = child.0.id();
         let end = Instant::now() + Duration::from_secs(10);
-        loop {
-            let (session, tty) = session_and_tty(pid)?;
-            if session == pid && (!ctty || tty != 0 || ended(pid)?) {
-                break;
-            }
-            if Instant::now() > end {
-                return Err(if session == pid {
-                    format!("{program:?} leads a session of its own but has no controlling terminal after 10 s")
-                } else {
-                    format!("{program:?} did not get a session of its own within 10 s")
-                }
-                .into());
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        leads_by(child.0.id(), program, ctty, end)?;
         Ok(child)
     }
 
@@ -3317,6 +3302,28 @@ pub fn rejected(mut payload: Value) -> Value {
 pub fn ask(question_id: &str, question: &str) -> Value {
     json!({"kind": "request_user_decision", "question_id": question_id, "question": question,
         "requires_user": true})
+}
+
+/// `pid`, started for `program`, leads its session and, with `ctty`, has its controlling terminal; seen behind `end` it is late.
+pub fn leads_by(pid: u32, program: &OsStr, ctty: bool, end: Instant) -> R {
+    loop {
+        let (session, tty) = session_and_tty(pid)?;
+        let there = session == pid && (!ctty || tty != 0 || ended(pid)?);
+        if Instant::now() > end {
+            return Err(if there || session != pid {
+                format!("{program:?} did not get a session of its own in time")
+            } else {
+                format!(
+                    "{program:?} leads a session of its own but has no controlling terminal in time"
+                )
+            }
+            .into());
+        }
+        if there {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// The session id and the controlling terminal (0: none) of process `pid` (`/proc/<pid>/stat` fields 6 and 7).
