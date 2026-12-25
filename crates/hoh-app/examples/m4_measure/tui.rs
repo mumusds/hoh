@@ -2106,7 +2106,7 @@ mod tests {
     /// and frame; a seen input confirmed by a later passing check of a one-line draft is a sample, retracted by a
     /// failing one.
     pub(super) struct View {
-        lines: Vec<Value>,
+        pub(super) lines: Vec<Value>,
     }
 
     impl View {

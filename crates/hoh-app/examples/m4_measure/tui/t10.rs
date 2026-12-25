@@ -1195,6 +1195,8 @@ mod tests {
         top: Option<[&'static str; 2]>,
         /// The answer to the idle hold in place of the right one; empty: none ever comes.
         idle: Option<&'static str>,
+        /// The orchestrator's answers `on` and `off` come so long after what they answer, the load's events going on.
+        held: Duration,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1237,8 +1239,9 @@ mod tests {
         load: Option<(Size, Instant, u64)>,
         asked: Option<u64>,
         served: Vec<String>,
-        /// The idle hold was answered.
+        /// The idle hold was answered; the load's `on` was.
         held: bool,
+        on: bool,
         /// The key whose answer waits ([`Way::moved`]), until when; whether the body stands where it moved.
         waiting: Option<(Instant, Vec<u8>)>,
         away: bool,
@@ -1279,6 +1282,7 @@ mod tests {
                 asked: None,
                 served: Vec::new(),
                 held: false,
+                on: false,
                 waiting: None,
                 away: false,
             };
@@ -1369,8 +1373,14 @@ mod tests {
                 self.asked = Some(self.seen.keys.load(Ordering::SeqCst));
                 self.served.push(self.size.name());
                 self.load = Some((self.size, Instant::now(), 0));
-                let size = json!({"size": self.size.name()});
-                self.write(&burst_file(self.size, "on"), &size);
+                self.on = false;
+            }
+            if !self.on
+                && let Some((size, began, _)) = self.load
+                && began.elapsed() >= self.way.held
+            {
+                self.on = true;
+                self.write(&burst_file(size, "on"), &json!({"size": size.name()}));
             }
             let hold = |ext| hold_file("180x40-1", ext);
             if !self.held && self.dir.join(hold("json")).exists() {
@@ -1395,7 +1405,8 @@ mod tests {
             self.events += due - n;
             // Not the asked 400: this fake answers at once, so 3 s cover its inputs, and a short load keeps the bounds on an
             // edit's events tight. The whole 10 s are the component row's (tests/m4measure_tui.rs).
-            let events = self.way.events.unwrap_or(120);
+            let held = 2 * self.way.held.as_nanos() / EVENT.as_nanos();
+            let events = self.way.events.unwrap_or(120) + u64::try_from(held).unwrap();
             if n < events && due >= events {
                 self.write(&burst_file(size, "off"), &json!({"size": size.name()}));
             }
@@ -1655,6 +1666,31 @@ mod tests {
         assert!(live.close(), "the master's last descriptor is open");
         fake.join().unwrap();
         (result, view, seen)
+    }
+
+    /// DC-S3A R1: the instrument must not make the number. The orchestrator holds `on` and `off` 2 s each while the load's events
+    /// go on: every frame is parsed as it comes, none of them only once the wait is over (the frames of the last 98 events
+    /// waited up to 2.45 s for their stamp, and that wait was the p95).
+    #[test]
+    fn t10s3a_a_barrier_does_not_delay_frame_parsing() {
+        let way = Way {
+            held: Duration::from_secs(2),
+            ..Way::default()
+        };
+        let (result, view, _) = burst(way, 5_000, true);
+        result.unwrap();
+        let mut read = 0;
+        let mut waits = Vec::new();
+        for line in &view.lines {
+            match line["kind"].as_str() {
+                Some("out") => read = line["read_ns"].as_i64().unwrap(),
+                Some("frame") => waits.push(line["mono_ns"].as_i64().unwrap() - read),
+                _ => {}
+            }
+        }
+        assert!(waits.len() >= 200, "{} frames", waits.len());
+        let longest = waits.iter().max().unwrap();
+        assert!(*longest < SECOND, "a frame waited {longest} ns for its parse");
     }
 
     /// The idle hold's one answer is exactly its id. Another one, one that brings anything more (a time would be evidence of
