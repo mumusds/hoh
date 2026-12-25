@@ -445,6 +445,40 @@ pub(crate) fn capture_pane(client: &super::Client, end: Instant) -> R<Option<Vec
     Ok(Some(rows))
 }
 
+/// What the S3 clauses know of the bytes behind a change of the terminal's size (S3-21); behind the same feature.
+#[cfg(feature = "tui-acceptance")]
+pub(crate) mod resized {
+    /// What a terminal of `rows` rows gets first then, and what is somewhere behind that: from hoh, or from tmux.
+    pub(crate) fn redraw(rows: u16) -> (String, &'static str) {
+        const RESET: &str =
+            "\x1b(B\x1b[m\x1b[?12l\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?1002l\x1b[?1003l";
+        match super::super::transport::active_kind().tmux() {
+            false => ("\x1b[2J".to_owned(), ""),
+            true => (format!("{RESET}\x1b[1;1H\x1b[1;{rows}r"), "\x1b[J"),
+        }
+    }
+
+    /// `new` came while the size changed to `rows` rows.
+    pub(crate) fn came(_rows: u16, new: &str) -> Result<(), String> {
+        if new.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "output came while the size was changed: a test error, run it again: {new:?}"
+        ))
+    }
+
+    #[test]
+    fn t07s4b2c_a_redraw_while_the_size_changes_is_not_old_output() {
+        for new in ["", "\x1b[", "\x1b[2J", "\x1b[2J\x1b[H> "] {
+            assert_eq!(came(30, new), Ok(()), "{new:?}");
+        }
+        for old in ["\x1b[29;1H60", "x\x1b[2J"] {
+            assert!(came(30, old).is_err(), "accepted: {old:?}");
+        }
+    }
+}
+
 /// How the S3 clauses judge what hoh leaves behind: what its own bytes say of the private modes, in order, that the terminal
 /// has none of them on at the end, and that its settings are the ones before. Beside [`capture_pane`], as the clauses read it from the pane's tap; behind the same feature.
 #[cfg(feature = "tui-acceptance")]

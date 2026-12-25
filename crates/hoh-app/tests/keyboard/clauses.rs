@@ -9,6 +9,7 @@ use super::tables::{
     Item, Pieces, cut, docs_paragraph, picked, pieces, scalars, text_of, ui_glyphs, wrapped,
 };
 use super::tmux::modes::{all_off, judge_stty, modes};
+use super::tmux::resized::{came, redraw};
 use super::transport::OUTER_BEFORE;
 use super::{COLS, Client, Fixture, ROWS, WAIT, transport, world};
 use crate::pty::R;
@@ -149,16 +150,11 @@ impl Eyes {
     /// Behind the byte of the last size there is something, and it begins as a terminal is drawn anew (S3-21): with hoh's
     /// clear, or on a tmux path with tmux's reset, its scroll region all the rows of that size, and hoh's clear behind it.
     fn redrawn(&self, stream: &[u8]) -> Result<(), String> {
-        const RESET: &str =
-            "\x1b(B\x1b[m\x1b[?12l\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?1002l\x1b[?1003l";
         let [_, .., (from, rows, _)] = self.sizes[..] else {
             return Ok(());
         };
         let new = String::from_utf8_lossy(&stream[from..]);
-        let (first, clear) = match transport::active_kind().tmux() {
-            false => ("\x1b[2J".to_owned(), ""),
-            true => (format!("{RESET}\x1b[1;1H\x1b[1;{rows}r"), "\x1b[J"),
-        };
+        let (first, clear) = redraw(rows);
         if new.starts_with(&first) && new.contains(clear) {
             return Ok(());
         }
@@ -586,11 +582,7 @@ impl Seat {
             }
         }
         pty.resize(rows, cols)?;
-        if pty.output().len() != from {
-            return Err(
-                "output came while the size was changed: a test error, run it again".into(),
-            );
-        }
+        came(rows, &String::from_utf8_lossy(&pty.output()[from..]))?;
         self.eyes.sizes.push((from, rows, cols));
         if let Some(sup) = &self.client.supervision {
             let (x, y) = (cols.to_string(), rows.to_string());
@@ -720,6 +712,9 @@ struct Sent {
     cards: [String; 2],
 }
 
+/// Whether the host has written the last event of the input's turn.
+const OVER: &str = "SELECT count(*) > 0 FROM events WHERE kind='supervisor.horizon' \
+     AND seq > (SELECT seq FROM events WHERE kind='input.rejected')";
 const RECEIPT: &str = "已排队 · 已接受";
 const UNANSWERED: &str = "输入未应用：empty_answer";
 
@@ -988,6 +983,9 @@ fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
     })?;
     let echo = echo_rows(&typed, COLS);
     let (_, sent) = send(&mut seat, &fixture, &typed, &before, &echo)?;
+    if fixture.world.query(OVER)? != "1" {
+        return Err("a block is selected before the host is done with the input".into());
+    }
     // In the list the block's row has `mark`, and `under` stands below it.
     let last = "> 焦点 list";
     let list = |look: &Look, mark: &str, under: &[Row<'static>]| -> Result<(), String> {
