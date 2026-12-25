@@ -22,6 +22,7 @@ TUI = {'pid': 4242, 'start_time': 777}
 HOST = {'pid': 4100, 'start_time': 700}
 CLOCK = {'boot_id': 'b', 'time_ns': 'time:[1]'}
 IDLE_KIB = 40_000
+HWM_KIB = 41_000   # the TUI's own peak before the paste
 ROW = 'm4_measure::test_015_03_paste_rss[direct]'
 REFUSAL = '输入超过 1 MiB，已整次拒绝，草稿未改变（UI_INPUT_TOO_LARGE）'
 
@@ -36,6 +37,8 @@ def observed():
             'idle': {'from_ns': T0, 'to_ns': T0 + 3 * S},
             'paste': {'from_ns': T0 + 3 * S + MS, 'to_ns': T0 + 4 * S + MS, 'marker_bytes': 6, 'body_bytes': 64 << 20},
             'settle': {'from_ns': T0 + 4 * S + 2 * MS, 'to_ns': T0 + 6 * S + 2 * MS},
+            'hwm': {'idle': dict(TUI, read_ns=T0 + 3 * S + MS // 2, vm_hwm_kib=HWM_KIB),
+                    'settle': dict(TUI, read_ns=end - MS // 2, vm_hwm_kib=HWM_KIB)},
             'end_marker_ns': end, 'key_ns': end + 3 * MS, 'before': frame(T0 - S, 'old draft'),
             'refused': frame(end + 2 * MS, 'old draft', REFUSAL), 'answered': frame(end + 5 * MS, 'old draftz', REFUSAL)}
 
@@ -103,6 +106,47 @@ class Judge(unittest.TestCase):
         self.refused('PASTE_RSS', rows=ticks(lambda t: 60_000 if t < 0 or t > 3 else IDLE_KIB))
         self.assertEqual(judge.paste_rss(ticks(lambda t: 90_000 if t > 6.05 else IDLE_KIB), observed())['delta_kib'], 0)
 
+    def high_water(self, idle, settle):
+        """The judgement of flat ticks with VmHWM `idle` before the paste and `settle` after its settle window."""
+        seen = observed()
+        for name, kib in (('idle', idle), ('settle', settle)):
+            seen['hwm'][name]['vm_hwm_kib'] = kib
+        return judge.paste_rss(ticks(), seen)
+
+    def test_s5b_n1_a_peak_between_two_ticks_is_in_the_high_water_mark(self):
+        # A TUI that holds the paste only while it reads it (0.16 s): every tick is flat, the kernel's peak is not.
+        got = self.high_water(HWM_KIB, IDLE_KIB + (64 << 10))
+        self.assertEqual((got['status'], got.get('reason'), got['delta_kib'], got['hwm_delta_kib']),
+                         ('FAIL', 'PASTE_HWM', 0, 64 << 10), got)
+        for over in (0, 1):   # exact to one KiB, from the idle window's largest VmRSS
+            with self.subTest(over=over):
+                got = self.high_water(HWM_KIB, IDLE_KIB + 16384 + over)
+                self.assertEqual((got['status'], got.get('reason'), got['hwm_delta_kib'], got['hwm_idle_kib']),
+                                 ('FAIL' if over else 'PASS', 'PASTE_HWM' if over else None, 16384 + over, HWM_KIB))
+
+    def test_s5b_n1_a_peak_of_the_start_is_not_the_pastes(self):
+        # The mark did not rise since the idle window: whatever it is, the paste is not above it. One KiB more is.
+        start = IDLE_KIB + 60_000
+        got = self.high_water(start, start)
+        self.assertEqual((got['status'], got['hwm_rise_kib'], got['hwm_delta_kib']), ('PASS', 0, 60_000), got)
+        got = self.high_water(start, start + 1)
+        self.assertEqual((got['status'], got.get('reason'), got['hwm_rise_kib']), ('FAIL', 'PASTE_HWM', 1), got)
+
+    def test_s5b_n1_a_forged_high_water_mark_is_refused(self):
+        self.refused('PASTE_HWM', 'fell', change=lambda s: s['hwm']['settle'].update(vm_hwm_kib=HWM_KIB - 1))
+        for name in ('idle', 'settle'):
+            with self.subTest(read=name):
+                self.refused('PASTE_IDENTITY', 'hwm', change=lambda s: s['hwm'][name].update(start_time=778))
+                self.refused('PASTE_IDENTITY', 'hwm', change=lambda s: s['hwm'][name].update(pid=4243))
+                self.refused('SAMPLE_INVALID', name, change=lambda s: s['hwm'][name].update(vm_hwm_kib='41000'))
+                self.refused('SAMPLE_INVALID', name, change=lambda s: s['hwm'][name].update(vm_hwm_kib=0))
+                self.refused('OBSERVATION_INVALID', change=lambda s: s['hwm'].pop(name))
+        # Read where it says: after the idle window and before the paste; after the settle window, the paste unfinished.
+        for name, at in (('idle', T0 + 3 * S - 1), ('idle', T0 + 3 * S + MS + 1), ('settle', T0 + 6 * S + 2 * MS - 1),
+                         ('settle', T0 + 6 * S + 3 * MS + 1)):
+            with self.subTest(read=name, at=at):
+                self.refused('PASTE_WINDOW', 'order', change=lambda s: s['hwm'][name].update(read_ns=at))
+
     def test_s5b_a_tick_gap_leaves_a_window_unobserved(self):
         for at in (5, 40, 60):   # in the idle window, in the paste, at the end of the settle window
             with self.subTest(tick=at):
@@ -154,7 +198,7 @@ class Judge(unittest.TestCase):
         self.refused('PASTE_WINDOW', 'order', change=lambda s: s.update(end_marker_ns=T0 + 6 * S))
 
     def test_s5b_a_malformed_observation_fails(self):
-        for key in ('idle', 'tui', 'draft', 'answered'):
+        for key in ('idle', 'tui', 'draft', 'answered', 'hwm'):
             with self.subTest(missing=key):
                 self.refused('OBSERVATION_INVALID', change=lambda s: s.pop(key))
         rows = ticks()
@@ -196,6 +240,13 @@ class Collector(unittest.TestCase):
         place(ev, rows=ticks(lambda t: IDLE_KIB + (16385 if t > 3 else 0)), decision={'status': 'PASS'})
         row, _ = self.row(ev)
         self.assertEqual((row['status'], row['reason'], row['delta_kib']), ('FAIL', 'PASTE_RSS', 16385))
+
+    def test_s5b_n1_the_raw_high_water_mark_decides_not_the_record(self):
+        ev, seen = self.begun(), observed()
+        seen['hwm']['settle']['vm_hwm_kib'] = IDLE_KIB + 16385
+        place(ev, seen=seen, status='PASS', reason=None, decision={'status': 'PASS', 'hwm_delta_kib': 0})
+        row, _ = self.row(ev)
+        self.assertEqual((row['status'], row['reason'], row['hwm_delta_kib']), ('FAIL', 'PASTE_HWM', 16385))
 
     def test_s5b_a_failed_round_keeps_its_reason(self):
         ev = self.begun()
