@@ -66,7 +66,7 @@ def unpaced(chain, d, plan, first):
     return todo
 
 
-def arm(root, hoh, exe, settings, inputs):
+def arm(root, hoh, exe, settings, inputs, unpaced_plan):
     """The session followed by the unpaced attaches in execution order: directories, watches and durations."""
     root.mkdir()
     p = private.Private(root, uuid.uuid4().hex[:16], register=[].append)
@@ -105,11 +105,10 @@ def arm(root, hoh, exe, settings, inputs):
                             served=chain.served)
                         tui_round.drive(chain, chain.base / name, plan, idle_s=0.1, n=n, extra=extra, **watched(name))
                     else:
-                        plan = plan_of(inputs)
                         d = chain.base / name
                         d.mkdir()
-                        (d / 'plan.json').write_text(json.dumps(plan))
-                        tui_round.attach(chain, d, unpaced(chain, d, plan, first=2 * n - 1), n=n,
+                        (d / 'plan.json').write_text(json.dumps(unpaced_plan))
+                        tui_round.attach(chain, d, unpaced(chain, d, unpaced_plan, first=2 * n - 1), n=n,
                                          extra=('--plan', d / 'plan.json', *extra), **watched(name))
                     setup.check(name, seen['driver_exit'] == 0, (seen['driver_exit'], (
                         dirs[name] / 'driver.stderr').read_text(errors='replace')[-1500:]))
@@ -148,10 +147,12 @@ def loaded(root, hoh, exe, pairs, inputs, design):
     arms, wrong = [], []
     repeats = tui_perturb.loaded_repeats() if design == 'judge' else int(design)
     design = 'judge' if design == 'judge' else 'study'
+    count = tui_perturb.unpaced_inputs(repeats, inputs)
+    unpaced_plan = plan_of(count)
     for index, capture in enumerate(tui_perturb.order(pairs), 1):
         at = root / f'arm{index}'
         settings = [capture, *tui_perturb.unpaced_order(index, repeats)]
-        dirs, watches, seconds = arm(at, hoh, exe, settings, inputs)
+        dirs, watches, seconds = arm(at, hoh, exe, settings, inputs, unpaced_plan)
         groups = [dirs[f'unpaced-{i}'] for i in range(1, 2 * repeats + 1)]
         facts = tui_perturb.loaded_facts(groups, dirs['session'], capture, watches, inputs, arm=index, design=design)
         arms.append(dict(facts, seconds=seconds))
@@ -166,8 +167,8 @@ def loaded(root, hoh, exe, pairs, inputs, design):
             wrong.append(str(error))  # Preserve the arms and the reason for refusal.
     elif not wrong and pairs == tui_perturb.PAIRS:
         study = tui_perturb.loaded_study(arms, repeats)
-    print(json.dumps(dict(design=design, pairs=pairs, inputs=inputs, repeats=repeats, arms=arms, wrong=wrong,
-                          study=study, verdict=verdict)))
+    print(json.dumps(dict(design=design, pairs=pairs, inputs=inputs, unpaced_inputs=count, repeats=repeats,
+                          arms=arms, wrong=wrong, study=study, verdict=verdict)))
 
 
 try:
