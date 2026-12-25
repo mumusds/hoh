@@ -40,12 +40,13 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// The most one read takes from a connection.
 const PART: usize = 64 << 10;
 
-/// The most the traffic may leave behind, in KiB (glibc 2.43). With glibc's defaults it left 113,852, 114,804, 115,968,
-/// 118,692 and 120,292 (110,816 to 117,848 in 5 runs before): this is under half of the least. With the host's own
-/// arenas and threads it left 38,880, 39,248, 39,504, 39,612, 39,780, 40,332, 41,008, 41,756, 41,928 and 43,344, with
-/// four busy processes beside it 39,164 and 41,284: this is 1.27 times the most. Six runs beside other builds and tests
-/// left 38,608 to 46,424, 1.19 times under it.
-const LEFT_BEHIND_KIB: u64 = 55_296;
+/// The most the traffic may leave behind, in KiB (glibc 2.43): at least 1.25 times the most it left with the host's own 4
+/// arenas and its short-lived threads, at most half of the least it left with glibc's defaults.
+/// - glibc's defaults: 112,020, 114,232, 115,996, 116,872 and 117,692; on the same code before, 113,852 to 120,292 in 5
+///   runs and 110,816 to 117,848 in 5. Half of the least of all is 55,408.
+/// - the host's own: 35,644, 36,132, 36,684, 37,004, 37,068, 37,516, 37,628, 37,696, 38,372 and 38,856, with four busy
+///   processes beside it 35,792 and 35,912. The most times 1.25 is 48,570.
+const LEFT_BEHIND_KIB: u64 = 53_248;
 
 /// How many more threads than before the traffic the idle host may have: far fewer than a burst's 80 to 160, more than
 /// the few blocking steps an idle host has under way.
