@@ -300,11 +300,23 @@ def cmd_reference(a):
 
 
 def cmd_release(a):
-    import release
+    import release, traceback
     if a.setup_only and a.phase != 'measure':
         say('--setup-only is a measure option')
         return 64
-    return release.entry(a.phase, Path(a.environment), evidence_path(a), say, a.setup_only)
+
+    def leave(ends, error):
+        """The process ends here, its handler still in place: `ends()` is read last of all. What cannot be written is no
+        success, and changes no other code."""
+        unsaid = 0
+        for write in (lambda: error is not None and traceback.print_exception(error),
+                      lambda: sys.stdout.flush(), lambda: sys.stderr.flush()):
+            try:
+                write()
+            except Exception:  # noqa: BLE001 -- of these writes alone
+                unsaid = 1
+        os._exit(ends() or unsaid)
+    return release.entry(a.phase, Path(a.environment), evidence_path(a), say, a.setup_only, leave)
 
 
 def cmd_begin(a):

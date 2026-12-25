@@ -143,24 +143,35 @@ def run(phase, environment, evidence, say, setup_only=False):
     raise ValueError(f'{phase}: release workload is not delivered by F2 (sibling slice required)')
 
 
-def entry(phase, environment, evidence, say, setup_only=False):
-    """The phase's exit code: 128 + the first signal once there is one, whatever `run` made of it. Its handler is installed and
-    given back outside the work, where nothing is raised (deadline.Handler; DC-T10S2C Amendment 8)."""
+def entry(phase, environment, evidence, say, setup_only=False, leave=None):
+    """The phase's exit code: 128 + the first signal once there is one, whatever `run` made of it. Its handler is installed outside
+    the work, where nothing is raised (deadline.Handler), and a word that cannot be said changes nothing. `leave(ends, error)` is
+    the command line's: it ends the process with the code of `ends()`, its handler still there. Any other caller has its own
+    handlers back when this returns; a signal that comes between those stores is that caller's (DC-T10S2C Amendment 9)."""
     code, raised, heard = 1, None, deadline.Handler(Interrupted)
+
+    def told(text, *of):
+        try:
+            say(text.format(*of))
+        except Exception:  # noqa: BLE001 -- of this write alone; the code is not 0 where something is said here
+            pass
+
+    def ends():
+        return code if heard.first is None else 128 + heard.first
     with heard:
         try:
             code = heard.work(lambda: run(phase, environment, evidence, say, setup_only))
         except Interrupted as exc:
             heard.first = heard.first or exc.sig
         except BaseException as exc:  # noqa: BLE001 -- raised again below, unless a signal is the reason of the end
-            raised = exc
-            say(f'RELEASE_FAILED: {exc}')
+            told('RELEASE_FAILED: {}', exc)
+            if not isinstance(exc, (OSError, ValueError, KeyError, build.BuildError, disk.DiskError, collect.CollectError,
+                                    client.GuardianError, locks.InheritError, phases.LimitsError, subprocess.SubprocessError)):
+                raised = exc
         if heard.first is not None:
-            say(f'RELEASE_INTERRUPTED: {signal.Signals(heard.first).name}; registered objects go to teardown')
-    if heard.first is not None:
-        return 128 + heard.first
-    if raised is not None and not isinstance(raised, (
-            OSError, ValueError, KeyError, build.BuildError, disk.DiskError, collect.CollectError, client.GuardianError,
-            locks.InheritError, phases.LimitsError, subprocess.SubprocessError)):
+            told('RELEASE_INTERRUPTED: {}; registered objects go to teardown', signal.Signals(heard.first).name)
+        if leave is not None:
+            leave(ends, raised)
+    if raised is not None and heard.first is None:
         raise raised
-    return code
+    return ends()
