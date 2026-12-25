@@ -1,0 +1,38 @@
+# Review record: M4 flake batches D (part 2) and E
+
+Tests, and one product change (FLKE-R-102). No bound, limit or assertion is loosened; no retry stands around a test. Each fix has a red commit in which the cause is forced, not waited for. Author: Claude (two developer sessions). Reviewer of both: Grok.
+
+| Id | Cause | Fix |
+|---|---|---|
+| FLAKE-45 | The fault hook counts Public jobs of all attempts. The Commander's own turn replays the same recorded frames, so its body could be the one refused, and the body under test was stored | DB_FULL meets the write that asks for an object (a body over 16 KiB), and the frames belong to the attempt FULL alone |
+| FLAKE-61 | The notice "已重新连接" was wiped by the reconnect's own window, so it stood on the screen for a moment only | The test's proxy keeps the first page of that window until the notice was seen; since FLKE-R-102 the test asks for it after the window too |
+| FLAKE-93 | The stand-in command hung 2 s from its own start; a late signal found it ended, and the intent file was removed as it should be | The command hangs until the tool has ended (a release file) |
+| FLKD-R-100-B1 | `flbr103` put its silent host up about 180 ms before the second attempt | The worker is parked at its first answer by a FIFO until the silent host is up |
+| FLAKE-107 | Enter on Detach ends hoh. Under tmux and ssh the pane reaps it at once, and `deliver` then opened `/proc/<pid>/fd/0` of a process that is gone | Choice 0 uses `Client::leave`; the other choices stay on `deliver`, so an unexpected exit there still fails. The order is forced in the test |
+| FLAKE-120 | As FLAKE-45: the diagnostics' commits were counted with the Commander's jobs among them | The frames are DIAG's alone, and every other attempt's public drain is held at the existing test gate |
+| FLKE-R-102 (product) | `install_window` clears the messages, and with them the notice of the reconnect that asked for the window | The Run remembers the notice's row until the reconnect's own window is in and writes it again as the newest row. The next window clears it as every other; a new refusal or another Run forgets it |
+| FLAKED2-OOS-2 | Two cases of `test_c5fix_400` and `test_c5fix_500` hung for 4 to 8 s from the command's start | Held by the release file, as FLAKE-93 |
+
+PK6A1-R-202 was answered without a change: the client asks for a history page only when the Run has an older one or its events have a gap, and that fixture has neither.
+
+## Batch D, round 1 (2026-12-25, up to the commit 'FLKD-R-100-B1: flbr103 parks the worker …')
+
+PASS: no critical, high or medium. Grok ran each fix green, its red, and one mutant of its own per fix; all four were killed.
+
+| Finding | Severity | Disposition |
+|---|---|---|
+| FLKD2-R-100 | low | Fixed in batch E: the second wait of FLAKE-61's test asks for the notice and for the refusal's row to be gone, which no frame from before the window meets |
+| FLKD2-R-101 | low | Backlog: a test killed before it writes the release file leaves the stand-in for at most 60 s |
+| FLKD2-R-102 | low | Backlog: a test process killed by SIGKILL leaves a TUI at the FIFO |
+
+## Batch E, round 1 (2026-12-25, up to the commit 'FLAKED2-OOS-2: the hanging commands …')
+
+PASS: no critical, high or medium. Again green, red and one mutant of the reviewer's own per item: detach that exits with 7, a public drain that takes nothing, a mark that is not taken by the window, a group judged as ended while it lives; all killed. For the product change the reviewer went through a second reconnect, a failed one, paging, a change of the workspace, another Run and a late window; none brings an old notice back or keeps another message.
+
+| Finding | Severity | Disposition |
+|---|---|---|
+| FLKE2-R-100 | low | Backlog, with FLKD2-R-101: `test_c5fix_500` writes the release file after an assertion, so a failure leaves the stand-in for at most 60 s |
+
+Found by the author outside the batch, in the backlog (low): FLAKEE-OOS-1 (four timed `test_live_adapter` tests over their limit by 4 to 9 ms on a loaded machine), FLAKEE-OOS-2 (the first case of `test_c5fix_400` still hangs for 2 s only).
+
+Self-tests on the final head of batch E: each changed test ten times (40 of 40 and 30 of 30), the ctrl-c case on the four matrix paths, `product` 128, `tui_pty` 232, hoh-client's lib 965, the glyph inventory 116. The bundle and pre-pr are the lead's; their result is in the PR description.
