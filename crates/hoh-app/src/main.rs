@@ -27,7 +27,10 @@ fn main() {
     let unclosed = if is_host { close_inherited() } else { None };
     // Then it runs itself again, once, with a limit on its malloc arenas; not when there is something to say of that.
     let unlimited = if is_host {
-        hoh_app::host::arenas::limit(unclosed.is_none())
+        hoh_app::host::arenas::limit(unclosed.is_none()).unwrap_or_else(|e| {
+            say!("hoh host: {e}");
+            std::process::exit(1)
+        })
     } else {
         None
     };

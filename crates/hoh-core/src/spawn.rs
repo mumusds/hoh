@@ -119,8 +119,8 @@ pub const OWN_ARENA_LIMIT_ENV: &str = "HOH_HOST_ARENAS";
 /// Set in a process that gave itself the arena limit in its environment.
 static ARENA_LIMIT_IS_OWN: OnceLock<()> = OnceLock::new();
 
-/// The arena limit in this process's environment is one it gave itself: from here on no child gets it. Only for the
-/// host's `arenas::limit`, which knows.
+/// The arena limit in this process's environment is one it gave itself, the mark too: from here on no child gets them.
+/// Only for the host's `arenas::limit`, which knows.
 pub fn arena_limit_is_own() {
     let _ = ARENA_LIMIT_IS_OWN.set(());
 }
@@ -164,14 +164,13 @@ fn spawn_there(command: Arc<Mutex<Command>>) -> io::Result<(Child, Registration)
 }
 
 /// Spawn `command` counted in flight and register the child at once, with the owner it starts with. An arena limit this
-/// process gave itself stays its own, one the user set is the child's too; no child gets a mark, whosever it is.
+/// process gave itself stays its own, with its mark; nothing else of the environment is touched, for std would put it
+/// together anew then, each name once. In a process with a limit of its own no name stands twice.
 fn spawn_here(command: &mut Command) -> io::Result<(Child, Registration)> {
     if ARENA_LIMIT_IS_OWN.get().is_some() {
-        command.env_remove(ARENA_LIMIT_ENV);
-    }
-    // Only where there is one: a command whose environment is not touched hands on this process's as it is.
-    if std::env::var_os(OWN_ARENA_LIMIT_ENV).is_some() {
-        command.env_remove(OWN_ARENA_LIMIT_ENV);
+        command
+            .env_remove(ARENA_LIMIT_ENV)
+            .env_remove(OWN_ARENA_LIMIT_ENV);
     }
     let owner = ledger::owner_of(command);
     let start = ledger::begin();

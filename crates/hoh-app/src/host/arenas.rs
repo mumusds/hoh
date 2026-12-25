@@ -18,9 +18,11 @@ const NAME: &str = "/proc/self/comm";
 /// program again in its own place, with the limit in its environment: the same pid, start time, arguments and name. It
 /// does so once; not where the user set a limit, nor when not `all_closed` (what it inherited is still open, and only
 /// this image knows why). Only for the very start of `main`, before anything there opens a descriptor or starts a thread.
-/// Returns what the host's log has to say of it, if anything: the host goes on.
-pub fn limit(all_closed: bool) -> Option<String> {
-    match own_mark() {
+/// Returns what the host's log has to say of it, if anything, where the host goes on; an error where it must not, for
+/// nobody can say whether a limit in its environment is the user's.
+pub fn limit(all_closed: bool) -> Result<Option<String>, String> {
+    let own = own_mark().map_err(|e| format!("its start time cannot be read: {e}"));
+    Ok(match own {
         Ok((_, Some(name))) => {
             if std::env::var_os(ARENA_LIMIT_ENV).is_some_and(|set| set == ARENAS) {
                 hoh_core::spawn::arena_limit_is_own();
@@ -34,8 +36,13 @@ pub fn limit(all_closed: bool) -> Option<String> {
         }
         Ok((mark, None)) if all_closed && !limited_by_the_user() => Some(run_again(mark)),
         Ok(_) => None,
-        Err(e) => Some(unlimited(&format!("its start time cannot be read: {e}"))),
-    }
+        Err(e) if std::env::var_os(OWN_ARENA_LIMIT_ENV).is_some() => {
+            return Err(format!(
+                "whose its limit on malloc arenas is cannot be said: {e}"
+            ));
+        }
+        Err(e) => Some(unlimited(&e)),
+    })
 }
 
 fn unlimited(why: &str) -> String {
@@ -46,8 +53,16 @@ fn unlimited(why: &str) -> String {
 /// here up to the name. And the name, if the process has that mark: then it ran itself again.
 fn own_mark() -> std::io::Result<(Vec<u8>, Option<Vec<u8>>)> {
     let pid = std::process::id();
-    let start = hoh_agents::identity::start_id(pid)?
-        .ok_or_else(|| std::io::Error::other("/proc has no entry for it"))?;
+    let start = || {
+        let start = hoh_agents::identity::start_id(pid)?;
+        start.ok_or_else(|| std::io::Error::other("/proc has no entry for it"))
+    };
+    // Twice more after a few ms: a read that failed once says nothing.
+    let again = |_| {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        start()
+    };
+    let start = start().or_else(again).or_else(again)?;
     let mark = format!("{pid} {start} {ARENAS} ").into_bytes();
     let set = std::env::var_os(OWN_ARENA_LIMIT_ENV).unwrap_or_default();
     let name = set.as_bytes().strip_prefix(&mark[..]).map(<[u8]>::to_vec);
