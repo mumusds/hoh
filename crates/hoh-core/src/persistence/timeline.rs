@@ -94,6 +94,8 @@ struct RawIndexRow {
     project_id: String,
     kind: String,
     payload_json: Option<String>,
+    /// An accepted text whose `attempt_id` and `session_id` are the delivery's, not its own event's (S5B-F1).
+    delivered: bool,
 }
 
 fn filter_digest(filter: &TimelineFilter) -> String {
@@ -262,7 +264,8 @@ fn query_in_tx(
     }
 
     // Cross-Run rejection for iteration_id and attempt_id (CR-028 §2).
-    validate_cross_run(conn, idx.generation, filter, &mut stats)?;
+    let attempt_run = validate_cross_run(conn, idx.generation, filter, &mut stats)?;
+    let delivery_run = delivery_run(conn, filter, attempt_run, &mut stats)?;
 
     if filter.before_seq == Some(0) || h == 0 {
         return Ok((
@@ -354,6 +357,7 @@ fn query_in_tx(
             filter,
             h,
             single_run_hidden,
+            delivery_run.as_deref(),
             window.after,
             window.through,
             i64::try_from(take).unwrap_or(TIMELINE_WINDOW_ENTRIES as i64),
@@ -480,7 +484,7 @@ fn validate_cross_run(
     generation: i64,
     filter: &TimelineFilter,
     stats: &mut QueryStats,
-) -> Result<(), QueryError> {
+) -> Result<Option<String>, QueryError> {
     let iter_run: Option<String> = match &filter.iteration_id {
         Some(iter_key) => {
             let from_ranges: Option<String> = stats.registered_row_optional(
@@ -532,7 +536,30 @@ fn validate_cross_run(
             message: "attempt_id and iteration_id belong to different runs".to_owned(),
         });
     }
-    Ok(())
+    Ok(att_run)
+}
+
+/// The Run whose accepted texts the Timeline of an Attempt or a session adds by their delivery (S5B-F1); `None` where
+/// neither is named, or the one named is of no Run.
+fn delivery_run(
+    conn: &Connection,
+    filter: &TimelineFilter,
+    attempt_run: Option<String>,
+    stats: &mut QueryStats,
+) -> Result<Option<String>, QueryError> {
+    if filter.attempt_id.is_some() {
+        return Ok(attempt_run);
+    }
+    match (&filter.session_id, &filter.run_id) {
+        (None, _) => Ok(None),
+        (Some(_), Some(run)) => Ok(Some(run.clone())),
+        (Some(session), None) => Ok(stats.registered_row_optional(
+            conn,
+            StmtId::SessionRun,
+            params![session],
+            |r| r.get(0),
+        )?),
+    }
 }
 
 /// SQL reads (after, through]. Move only the consumed edge so H still controls
@@ -561,6 +588,9 @@ impl SeqWindow {
 /// each limited to win_limit. After a sorted union, only the first win_limit distinct seqs
 /// are consumed. The common seq cursor is every branch's consumed frontier; prefetched
 /// entries beyond it are re-read next time. Thus overlapping members neither skip nor repeat.
+///
+/// `delivery_run` adds the Run's accepted texts by their delivery (S5B-F1) as one more such window; a text without a
+/// delivery that matches is an entry without a payload there, so an empty stretch still moves the frontier.
 #[allow(clippy::too_many_arguments)]
 fn fetch_window(
     conn: &Connection,
@@ -568,12 +598,13 @@ fn fetch_window(
     filter: &TimelineFilter,
     h: i64,
     single_run_hidden: Option<bool>,
+    delivery_run: Option<&str>,
     after_seq: i64,
     max_seq: i64,
     win_limit: i64,
     stats: &mut QueryStats,
 ) -> Result<Vec<RawIndexRow>, PersistError> {
-    let args: Vec<SqlValue> = vec![
+    let mut args: Vec<SqlValue> = vec![
         generation.into(),
         after_seq.into(),
         max_seq.into(),
@@ -623,8 +654,7 @@ fn fetch_window(
         &[(StmtId::TimelineProject, StmtId::TimelineProjectDesc)]
     };
     let mut rows = Vec::new();
-    for &(asc, desc) in ids {
-        let id = if filter.descending { desc } else { asc };
+    let mut read = |id: StmtId, args: &[SqlValue], delivered: bool| -> Result<(), PersistError> {
         let mut statement = stmt(conn, id)?;
         let branch = statement
             .query_map(params_from_iter(args.iter()), |row| {
@@ -640,6 +670,7 @@ fn fetch_window(
                     project_id: row.get(8)?,
                     kind: row.get(9)?,
                     payload_json: row.get(10)?,
+                    delivered,
                 })
             })
             .map_err(sqlite_error)?
@@ -647,8 +678,24 @@ fn fetch_window(
             .map_err(sqlite_error)?;
         stats.record_stmt(&statement);
         rows.extend(branch);
+        Ok(())
+    };
+    for &(asc, desc) in ids {
+        read(if filter.descending { desc } else { asc }, &args, false)?;
     }
-    rows.sort_unstable_by_key(|r| r.seq);
+    if let Some(run) = delivery_run {
+        args.push(run.to_owned().into());
+        let id = if filter.descending {
+            StmtId::DeliveredInputsDesc
+        } else {
+            StmtId::DeliveredInputs
+        };
+        read(id, &args, true)?;
+        // The branch reads one input past each edge of the window: its message can be on the other side.
+        rows.retain(|r| r.seq > after_seq && r.seq <= max_seq);
+    }
+    // Of two entries of one event the one with its payload counts: a Run's window has a delivered text without it.
+    rows.sort_unstable_by_key(|r| (r.seq, r.payload_json.is_none()));
     rows.dedup_by_key(|r| r.seq);
     if filter.descending {
         rows.reverse();
@@ -836,7 +883,7 @@ fn build_descriptor(
         payload,
         spec_id.as_deref(),
         candidate_id.as_deref(),
-        row.attempt_id.as_deref(),
+        row.attempt_id.as_deref().filter(|_| !row.delivered),
     );
 
     BlockDescriptor {

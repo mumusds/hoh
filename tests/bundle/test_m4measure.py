@@ -6090,8 +6090,8 @@ def cmd_collect(a):
         summary=json.loads((ev/'m4-measurements.json').read_text())
         self.assertEqual(summary['phases'][0]['status'],'PASS')
         self.assertEqual(summary['phases'][0]['selector'],['--test','*'])
-        # Every debug name of derive.REQUIRED: 11, and 20 since TEST-015-03 is delivered (M4-T07 S5b).
-        self.assertEqual(summary['phases'][0]['tests']['count'],31)
+        # Every debug name of derive.REQUIRED: 11, and 22 since TEST-015-03 is delivered (M4-T07 S5b).
+        self.assertEqual(summary['phases'][0]['tests']['count'],33)
         results=map(json.loads,(ev/'test-results.jsonl').read_text().splitlines())
         blocks=[r for r in results if r['name'].startswith('m4_measure::test_012_01_blocks_')]
         self.assertEqual([(r['status'],json.loads(r['detail'])['reason']) for r in blocks],
@@ -6799,6 +6799,8 @@ class S0DeriveUnchanged(unittest.TestCase):
         'a_prompt_text_that_would_overflow_its_frame_or_the_context_budget_is_carried_as_a_file',
         'a_refused_request_keeps_the_draft_and_writes_nothing',
         'an_8_mib_send_input_is_read_to_its_limit_and_one_byte_more_is_400',
+        'an_attempts_timeline_has_a_text_from_its_delivery_on_and_keeps_its_pages',
+        'an_open_focus_gets_each_delivered_text_once_as_a_reopened_one_shows_it',
         'an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_input_explicitly',
         'an_unreadable_file_or_a_digest_mismatch_rejects_the_input_explicitly',
         'each_adapter_sends_inline_up_to_256_kib_and_a_reference_for_1_mib',

@@ -1154,6 +1154,7 @@ fn test_013_04_h13_role_epoch_session_sets_equal_the_table() -> R {
         project_id: "p".to_owned(),
         kind: kind.to_owned(),
         payload_json: None,
+        delivered: false,
     };
     let matches = |kind: &str, payload: &Value, filter: &TimelineFilter| {
         matches_filters(&row(kind), Some("r1/iteration/1"), false, payload, filter)

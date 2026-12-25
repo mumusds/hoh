@@ -3396,8 +3396,12 @@ impl App {
             };
             self.receipt(command, &text);
         }
+        // S5B-F1: a text accepted earlier is a block of the pinned Attempt from its delivery on: a steer's own event, or
+        // the start of the Attempt whose prompt carries it.
+        let delivery = kind == "input.delivered"
+            || (kind == "attempt.moved" && event["payload"]["to"] == "RUNNING");
         if self.view == View::Focus
-            && is_focus_display_kind(kind)
+            && (is_focus_display_kind(kind) || delivery)
             && let Some(target) = &self.focus_target
         {
             let matches = if target.session_filter {

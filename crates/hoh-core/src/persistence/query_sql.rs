@@ -106,6 +106,9 @@ pub(super) enum StmtId {
     TimelineH13ToSessionDesc,
     TimelineH13FromEpochDesc,
     TimelineH13ToEpochDesc,
+    DeliveredInputs,
+    DeliveredInputsDesc,
+    SessionRun,
 
     GenerationInvalidate,
     UiRunSpec,
@@ -172,6 +175,7 @@ pub(super) static REGISTER: LazyLock<Vec<AccessPath>> = LazyLock::new(|| {
     paths.extend(event_paths(true));
     paths.extend(timeline_paths(false));
     paths.extend(timeline_paths(true));
+    paths.extend(delivered_paths());
     paths
 });
 
@@ -797,6 +801,111 @@ fn timeline_paths(descending: bool) -> Vec<AccessPath> {
             bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
         },
     ]
+}
+
+/// S5B-F1 (AC-015-03, CR-028's row for `public.message`): the accepted texts of one Run in the order of their own seq,
+/// each with the Attempt that got it at or below H (?13): the branch a Timeline of an Attempt or a session adds. An
+/// accepted text's own event has no Attempt: the input is first queued, its message follows in the same transaction, and
+/// the delivery comes later, or never.
+///
+/// - The Attempt: the one of the input's committed `input.delivered`; for a Commander's input, which is delivered to the
+///   role, each supervision turn allocated for it that started (`attempt.moved` to RUNNING).
+/// - The rows are the Run's queued inputs in the page's window, at most ?14 and the two at its edges. An input without a
+///   message or without such an Attempt keeps its place without a payload: the reader counts it and moves its frontier.
+/// - The window starts at the last input queued at or below ?2, whose message can be above it, and ends at the named
+///   Attempt's last event: nothing accepted after that was delivered to it.
+fn delivered_paths() -> Vec<AccessPath> {
+    let named = "(?6 IS NULL OR d.attempt_id=?6) AND (?10 IS NULL OR EXISTS( \
+        SELECT 1 FROM attempts a WHERE a.attempt_id=d.attempt_id AND a.session_id=?10))";
+    let of_input = |alias: &str, kind: &str| {
+        format!(
+            "FROM ui_event_index {alias} INDEXED BY ui_events_input_kind_h WHERE {alias}.generation=?1 \
+             AND {alias}.input_id=q.input_id AND {alias}.kind='{kind}' AND {alias}.seq<=?13"
+        )
+    };
+    let message = of_input("m", "public.message");
+    let delivered = of_input("d", "input.delivered");
+    let allocated = of_input("d", "supervisor.allocated");
+    let mut paths: Vec<AccessPath> = [
+        (StmtId::DeliveredInputs, ""),
+        (StmtId::DeliveredInputsDesc, " DESC"),
+    ]
+    .into_iter()
+    .map(|(id, order)| AccessPath {
+        id,
+        sql: format!(
+            "SELECT coalesce(i.seq,o.seq),i.run_id,i.iteration_key,r.close_seq,x.attempt_id,i.role,i.role_epoch,x.session_id,\
+             coalesce(e.project_id,''),coalesce(e.kind,''),CASE WHEN x.attempt_id IS NOT NULL THEN e.payload_json ELSE NULL END \
+             FROM events o INDEXED BY events_run_kind \
+             CROSS JOIN ui_event_index q INDEXED BY sqlite_autoindex_ui_event_index_1 ON q.generation=?1 AND q.seq=o.seq \
+             LEFT JOIN ui_event_index i INDEXED BY sqlite_autoindex_ui_event_index_1 ON i.generation=?1 \
+              AND i.seq=(SELECT m.seq {message} ORDER BY m.seq LIMIT 1) \
+             LEFT JOIN attempts x ON x.attempt_id=coalesce( \
+              (SELECT d.attempt_id {delivered} AND d.attempt_id IS NOT NULL AND {named} ORDER BY d.seq LIMIT 1), \
+              (SELECT d.attempt_id {allocated} AND {named} AND EXISTS( \
+               SELECT 1 FROM ui_event_index s INDEXED BY ui4_events_attempt_seq JOIN events v ON v.seq=s.seq \
+               WHERE s.generation=?1 AND s.attempt_id=d.attempt_id AND s.seq>d.seq AND s.seq<=?13 \
+               AND v.kind='attempt.moved' AND json_extract(v.payload_json,'$.to')='RUNNING') ORDER BY d.seq LIMIT 1)) \
+             LEFT JOIN events e ON e.seq=i.seq \
+             LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
+             WHERE o.run_id=?15 AND o.kind='input.queued' \
+             AND o.seq>=coalesce((SELECT max(b.seq) FROM events b INDEXED BY events_run_kind \
+              WHERE b.run_id=?15 AND b.kind='input.queued' AND b.seq<=?2),0) \
+             AND o.seq<=CASE WHEN ?6 IS NULL THEN ?3 ELSE min(?3,coalesce((SELECT max(l.seq) FROM ui_event_index l \
+              INDEXED BY ui4_events_attempt_seq WHERE l.generation=?1 AND l.attempt_id=?6 AND l.seq<=?13),0)) END \
+             ORDER BY o.seq{order} LIMIT ?14+2"
+        ),
+        purpose: "Accepted texts of a Run with the Attempt each was delivered to at H",
+        indexes: &[
+            "events_run_kind",
+            "sqlite_autoindex_ui_event_index_1",
+            "ui_events_input_kind_h",
+            "sqlite_autoindex_attempts_1",
+            "ui4_events_attempt_seq",
+            "INTEGER PRIMARY KEY",
+            "sqlite_autoindex_ui_iteration_ranges_2",
+        ],
+        equality_keys: &[
+            "run_id",
+            "kind",
+            "generation",
+            "seq",
+            "input_id",
+            "attempt_id",
+            "rowid",
+            "iteration_key",
+        ],
+        searches: &[
+            "SEARCH o USING COVERING INDEX events_run_kind (run_id=? AND kind=? AND seq>? AND seq<?)",
+            "SEARCH l USING COVERING INDEX ui4_events_attempt_seq (generation=? AND attempt_id=? AND seq<?)",
+            "SEARCH b USING COVERING INDEX events_run_kind (run_id=? AND kind=? AND seq<?)",
+            "SEARCH q USING INDEX sqlite_autoindex_ui_event_index_1 (generation=? AND seq=?)",
+            "SEARCH i USING INDEX sqlite_autoindex_ui_event_index_1 (generation=? AND seq=?) LEFT-JOIN",
+            "SEARCH m USING COVERING INDEX ui_events_input_kind_h (generation=? AND input_id=? AND kind=? AND seq<?)",
+            "SEARCH x USING INDEX sqlite_autoindex_attempts_1 (attempt_id=?) LEFT-JOIN",
+            "SEARCH d USING INDEX ui_events_input_kind_h (generation=? AND input_id=? AND kind=? AND seq<?)",
+            "SEARCH a USING INDEX sqlite_autoindex_attempts_1 (attempt_id=?)",
+            "SEARCH s USING COVERING INDEX ui4_events_attempt_seq (generation=? AND attempt_id=? AND seq>? AND seq<?)",
+            "SEARCH v USING INTEGER PRIMARY KEY (rowid=?)",
+            "SEARCH e USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+            "SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN",
+        ],
+        bound: "One Run's queued inputs in (last queued <= after, min(through, the Attempt's last event <= H)]; LIMIT the page's window + 2; per input one message, its one delivery, its supervision turns",
+    })
+    .collect();
+    paths.push(AccessPath {
+        id: StmtId::SessionRun,
+        sql: "SELECT t.run_id FROM attempts a INDEXED BY attempts_session JOIN tasks t USING(task_id) WHERE a.session_id=?1 LIMIT 1".into(),
+        purpose: "The Run of a session, by its first Attempt",
+        indexes: &["attempts_session", "sqlite_autoindex_tasks_1"],
+        equality_keys: &["session_id", "task_id"],
+        searches: &[
+            "SEARCH a USING INDEX attempts_session (session_id=?)",
+            "SEARCH t USING INDEX sqlite_autoindex_tasks_1 (task_id=?)",
+        ],
+        bound: "One Attempt of the exact session and its unique task",
+    });
+    paths
 }
 
 mod identities;
