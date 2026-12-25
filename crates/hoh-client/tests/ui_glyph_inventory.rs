@@ -10815,3 +10815,374 @@ fn intspd_r103_a_scan_writes_where_only_its_user_reads_and_leaves_other_scans_al
     assert_eq!(got.map(|_| ()), Ok(()));
     assert!(other.path().join("0.env").is_file());
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// INT-SPEED, review round 2: nothing stands between cargo and a rustc the scan does not take, nothing another wrapper
+// had built is used, and a dep-info file counts only when it is the unit's and not cut off.
+
+/// A wrapper that hands on a shell's environment, as the scan's first one did.
+const SHELL_ASK: &str = r#"#!/bin/sh
+for arg in "$@"; do
+    if [ "$arg" = "$HOH_SCAN_MARK" ]; then
+        umask 077
+        env -0 > "$HOH_SCAN_ASKED.env" && printf '%s\0' "$@" > "$HOH_SCAN_ASKED.args" && pwd > "$HOH_SCAN_ASKED.dir"
+        exit
+    fi
+done
+exec "$@"
+"#;
+
+fn intspd_dir() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("ui-glyph-intspd-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+}
+
+/// `text` as a program in `dir`. Another process writes it: this one, with threads that start processes, could find it
+/// "busy" when it runs it.
+fn program(dir: &Path, text: &str) -> Result<PathBuf, String> {
+    let (from, to) = (dir.join("program.txt"), dir.join("program"));
+    std::fs::write(&from, text).map_err(|e| e.to_string())?;
+    let mut c = Command::new("install");
+    c.args(["-m", "755"]).arg(&from).arg(&to);
+    run(c, "install")?;
+    Ok(to)
+}
+
+/// `command`, by way of the program `by` when there is one, with this environment and nothing else in it.
+fn started(by: Option<&Path>, command: &[&[u8]], env: &[(&[u8], &[u8])]) -> Command {
+    let mut all: Vec<&OsStr> = by.iter().map(|p| p.as_os_str()).collect();
+    all.extend(command.iter().map(|a| OsStr::from_bytes(a)));
+    let mut c = Command::new(all[0]);
+    c.args(&all[1..]).env_clear().envs(
+        env.iter()
+            .map(|(k, v)| (OsStr::from_bytes(k), OsStr::from_bytes(v))),
+    );
+    c
+}
+
+#[test]
+fn intspd_r150_what_another_wrapper_had_built_is_not_used() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let own = intspd_dir().unwrap();
+    let dir = scratch(&[
+        (
+            "a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nb = { path = \"../b\" }\n",
+        ),
+        (
+            "a/src/lib.rs",
+            "pub fn caption() -> &'static str { if b::CAPTION { \"鵄\" } else { \"\" } }",
+        ),
+        (
+            "b/build.rs",
+            "fn main() { println!(\"cargo::rustc-env=UI-CAPTION=1\"); }",
+        ),
+        (
+            "b/src/lib.rs",
+            "pub const CAPTION: bool = option_env!(\"UI-CAPTION\").is_some();",
+        ),
+    ])
+    .unwrap();
+    let mut opts = scratch_options(PROFILES);
+    opts.target_dir = own.path().join("target");
+    opts.clean = false;
+    // The library `b` as cargo has it in each profile: by name and inode.
+    let built = || -> Vec<BTreeSet<(String, u64)>> {
+        ["debug", "release"]
+            .iter()
+            .map(|profile| {
+                std::fs::read_dir(opts.target_dir.join(profile).join("deps"))
+                    .unwrap()
+                    .map(|e| e.unwrap())
+                    .map(|e| (e.file_name().into_string().unwrap(), e.metadata().unwrap()))
+                    .filter(|(name, _)| name.starts_with("libb-") && name.ends_with(".rlib"))
+                    .map(|(name, meta)| (name, meta.ino()))
+                    .collect()
+            })
+            .collect()
+    };
+    // The other wrapper stood where the scan's own did before its name told them apart.
+    let ask = own.path().join("target-ask");
+    std::fs::write(&ask, SHELL_ASK).unwrap();
+    std::fs::set_permissions(&ask, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tc = toolchain().unwrap();
+    for profile in PROFILES {
+        let mut c = Command::new(&tc.cargo);
+        c.current_dir(dir.path())
+            .args(["build", "--quiet", "--offline", "-p", "b", "--profile"])
+            .args([profile, "--target-dir"])
+            .arg(&opts.target_dir)
+            .args(["--config", "build.rustc-wrapper=\"\"", "--config"])
+            .arg(format!(
+                "build.rustc-workspace-wrapper={}",
+                json(&ask.display().to_string())
+            ))
+            .env("HOH_SCAN_MARK", "not asked")
+            .env("RUSTC", &tc.rustc)
+            .env("RUSTC_BOOTSTRAP", SCRATCH_CRATES)
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER");
+        run(c, "the other wrapper's build").unwrap();
+    }
+    let before = built();
+    let glyphs = || {
+        let (_, scan) = scan(dir.path(), &opts).unwrap();
+        scan.inv.glyphs.into_keys().collect::<Vec<_>>()
+    };
+    let (first, once) = (glyphs(), built());
+    let (second, twice) = (glyphs(), built());
+    assert_eq!([first, second], [["鵄"], ["鵄"]]);
+    for ((before, once), twice) in before.iter().zip(&once).zip(&twice) {
+        assert_eq!((before.len(), once.len()), (1, 2), "{before:?} {once:?}");
+        assert!(before.is_subset(once), "{before:?} {once:?}");
+        assert_eq!(once, twice, "one wrapper builds a dependency once");
+    }
+}
+
+#[test]
+fn intspd_r151_a_dep_info_that_is_not_the_units_or_is_cut_off_is_refused() {
+    let real = toolchain().unwrap().rustc;
+    let source = "pub fn f() -> (bool, bool) {\n    (option_env!(\"AAA\").is_some(), option_env!(\"CARGO_MAKEFLAGS\").is_some())\n}";
+    // What is done to the file once rustc has written it. The code reads a variable that is refused: an edit that hides
+    // it has to be refused itself.
+    let refusal = |edit: &str| {
+        let dir = intspd_dir().unwrap();
+        let script = format!(
+            "#!/bin/sh\n'{}' \"$@\" || exit\nfor a; do case $a in --emit=mir=*,dep-info=*) d=${{a##*,dep-info=}}; {edit};; esac; done\n",
+            real.display()
+        );
+        let mut opts = scratch_options(&["dev"]);
+        opts.rustc = Some(program(dir.path(), &script).unwrap());
+        let got = scan_of(&[("a/src/lib.rs", source)], &opts);
+        got.map(|_| ()).err().unwrap_or("accepted".to_owned())
+    };
+    let whole = refusal(":");
+    assert!(
+        whole.contains("a --lib (dev)") && whole.contains("CARGO_MAKEFLAGS"),
+        "{whole}"
+    );
+    let wrong: Vec<String> = [
+        ("empty", ": > \"$d\""),
+        ("cut before the rule", "sed -i 2q \"$d\""),
+        (
+            "another unit's output",
+            "sed -i 's,/0\\.mir: ,/1.mir: ,' \"$d\"",
+        ),
+        (
+            "another root",
+            "sed -i 's, a/src/lib\\.rs$, a/src/main.rs,' \"$d\"",
+        ),
+        (
+            "cut before the variables",
+            "sed -i '/^# env-dep:/,$d' \"$d\"",
+        ),
+        (
+            "cut between the variables",
+            "sed -i '/^# env-dep:CARGO_MAKEFLAGS/,$d' \"$d\"",
+        ),
+    ]
+    .into_iter()
+    .map(|(what, edit)| (what, refusal(edit)))
+    .filter(|(_, e)| !(e.contains("a --lib (dev)") && e.contains("dep-info")))
+    .map(|(what, e)| format!("{what}: {e}"))
+    .collect();
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[test]
+fn intspd_r152_a_command_without_the_mark_ends_as_it_would_alone() {
+    use std::io::Write as _;
+    use std::os::unix::process::ExitStatusExt as _;
+    let dir = intspd_dir().unwrap();
+    let by = program(dir.path(), ASK).unwrap();
+    let mut wrong = Vec::new();
+    // The status, the signal, what it reads and prints, and the signals it ignores.
+    for script in [
+        "exit 0",
+        "exit 1",
+        "exit 101",
+        "exit 255",
+        "kill -TERM $$",
+        "cat; echo e >&2",
+        "grep -E '^Sig(Blk|Ign):' /proc/$$/status",
+    ] {
+        let ended = |by: Option<&Path>| {
+            let mut child = started(
+                by,
+                &[b"/bin/sh", b"-c", script.as_bytes()],
+                &[
+                    (b"HOH_SCAN_MARK", b"mark"),
+                    (b"HOH_SCAN_ASKED", b"/absent/0"),
+                ],
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+            // One that does not read may be gone already.
+            let _ = child.stdin.take().unwrap().write_all(b"in\0put");
+            let out = child.wait_with_output().unwrap();
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            (
+                (out.status.code(), out.status.signal()),
+                (text(&out.stdout), text(&out.stderr)),
+            )
+        };
+        let (alone, wrapped) = (ended(None), ended(Some(&by)));
+        if alone != wrapped {
+            wrong.push(format!("{script}: {alone:?}, by the wrapper {wrapped:?}"));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[test]
+fn intspd_r152_the_wrapper_adds_nothing_and_loses_nothing() {
+    let dir = intspd_dir().unwrap();
+    let by = program(dir.path(), ASK).unwrap();
+    let long = vec![b'x'; 120_000];
+    let longs: Vec<Vec<u8>> = (0..9).map(|i| format!("LONG{i}").into_bytes()).collect();
+    let asked = dir.path().join("0");
+    // No locale: Python then adds one to the environment it shows a program.
+    let mut env: Vec<(&[u8], &[u8])> = vec![
+        (b"-NAME", b"--x"),
+        (b"9A B\n", b"=a\n=\\\r"),
+        (b"BYTES\xff", b"\xfe\xfd"),
+        (b"EMPTY", b""),
+        (b"HOH_SCAN_ASKED", asked.as_os_str().as_bytes()),
+        (b"HOH_SCAN_MARK", b"mark"),
+        (b"PYTHONHOME", b"/absent"),
+        (b"UI-CAPTION", b"1"),
+    ];
+    env.extend(longs.iter().map(|name| (name.as_slice(), long.as_slice())));
+    env.sort_unstable();
+    let ended = |list: &[&[u8]]| -> Vec<u8> {
+        list.iter().flat_map(|a| [a, &b"\0"[..]].concat()).collect()
+    };
+    let given: Vec<u8> = env
+        .iter()
+        .flat_map(|(k, v)| [k, &b"="[..], v, &b"\0"[..]].concat())
+        .collect();
+    let same = |what: &str, got: &[u8], want: &[u8]| {
+        // Not the bytes: a million of them.
+        assert!(
+            got == want,
+            "{what}: {} bytes, not {}",
+            got.len(),
+            want.len()
+        );
+    };
+    let out = started(Some(&by), &[b"/bin/cat", b"/proc/self/environ"], &env)
+        .output()
+        .unwrap();
+    same("the environment", &out.stdout, &given);
+    let odd: [&[u8]; 6] = [b"", b"a b\nc", b"\xff", b"'\"\\", b"-", b""];
+    let command = [&[&b"/usr/bin/printf"[..], b"%s\\0"], &odd[..]].concat();
+    let out = started(Some(&by), &command, &env).output().unwrap();
+    same("the arguments", &out.stdout, &ended(&odd));
+    assert!(!dir.path().join("0.env").exists());
+
+    let command = [&[&b"/absent/rustc"[..], b"mark"], &odd[..]].concat();
+    let out = started(Some(&by), &command, &env)
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.status);
+    let written = |ending: &str| std::fs::read(dir.path().join(format!("0.{ending}"))).unwrap();
+    same("the environment written down", &written("env"), &given);
+    same(
+        "the arguments written down",
+        &written("args"),
+        &ended(&command),
+    );
+    same(
+        "the directory",
+        &written("dir"),
+        &[dir.path().as_os_str().as_bytes(), b"\n"].concat(),
+    );
+}
+
+#[test]
+fn intspd_r152_what_the_wrapper_cannot_read_or_write_is_no_success() {
+    let dir = intspd_dir().unwrap();
+    let mut wrong = Vec::new();
+    let mut fails = |what: &str, c: &mut Command| {
+        let out = c.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        if out.status.success() || said.lines().count() != 1 || said.contains("value-") {
+            wrong.push(format!("{what}: {:?} {said:?}", out.status));
+        }
+    };
+    let blind = ASK.replace("environ\"", "no-environ\"");
+    assert_ne!(blind, ASK);
+    let blind = program(dir.path(), &blind).unwrap();
+    let value: &[u8] = b"value-1";
+    fails(
+        "an environment that cannot be read",
+        &mut started(Some(&blind), &[b"/bin/true"], &[(b"A", value)]),
+    );
+    let by = program(dir.path(), ASK).unwrap();
+    fails(
+        "a command that is not there",
+        &mut started(Some(&by), &[b"/absent/rustc"], &[(b"A", value)]),
+    );
+    // One of the three files cannot be written.
+    for ending in ["env", "args", "dir"] {
+        let asked = dir.path().join(format!("value-{ending}"));
+        std::fs::create_dir(format!("{}.{ending}", asked.display())).unwrap();
+        let env: [(&[u8], &[u8]); 2] = [
+            (b"HOH_SCAN_MARK", b"mark"),
+            (b"HOH_SCAN_ASKED", asked.as_os_str().as_bytes()),
+        ];
+        fails(
+            ending,
+            &mut started(Some(&by), &[b"/bin/true", b"mark"], &env),
+        );
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[test]
+fn intspd_r153_without_a_mark_no_argument_is_it() {
+    let dir = intspd_dir().unwrap();
+    let by = program(dir.path(), ASK).unwrap();
+    let cells: [&[(&[u8], &[u8])]; 3] = [
+        &[],
+        &[(b"HOH_SCAN_MARK", b""), (b"HOH_SCAN_ASKED", b"0")],
+        &[(b"HOH_SCAN_MARK", b"mark"), (b"HOH_SCAN_ASKED", b"")],
+    ];
+    let mut wrong = Vec::new();
+    for (number, env) in cells.into_iter().enumerate() {
+        let own = dir.path().join(format!("cwd-{number}"));
+        std::fs::create_dir(&own).unwrap();
+        let out = started(
+            Some(&by),
+            &[b"/usr/bin/printf", b"%s,", b"ran", b"", b"mark"],
+            env,
+        )
+        .current_dir(&own)
+        .output()
+        .unwrap();
+        let there: Vec<_> = std::fs::read_dir(&own)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        if out.stdout != b"ran,,mark," || !there.is_empty() {
+            wrong.push(format!("{number}: {:?} {there:?}", out.status));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[test]
+fn intspd_r154_a_name_with_an_equals_sign_is_refused_as_ambiguous() {
+    let source = "pub fn f() -> bool { option_env!(\"HOH-N=E-1\").is_some() }";
+    let e = glyphs_of(&[("a/src/lib.rs", source)]).unwrap_err();
+    assert!(
+        e.contains("a --lib (dev)") && e.contains("HOH-N") && e.contains("ambiguous"),
+        "{e}"
+    );
+    assert!(!e.contains("E-1"), "{e}");
+}
