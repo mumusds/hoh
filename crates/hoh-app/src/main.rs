@@ -25,9 +25,9 @@ fn main() {
     // The host a client starts lets go of what its starter had open, before anything here opens a descriptor.
     let is_host = args.first().map(OsString::as_os_str) == Some("__host".as_ref());
     let unclosed = if is_host { close_inherited() } else { None };
-    // Then it runs itself again, once, with a limit on its malloc arenas.
+    // Then it runs itself again, once, with a limit on its malloc arenas; not when there is something to say of that.
     let unlimited = if is_host {
-        hoh_app::host::arenas::limit()
+        hoh_app::host::arenas::limit(unclosed.is_none())
     } else {
         None
     };
@@ -110,7 +110,7 @@ fn close_inherited() -> Option<String> {
 
 /// `hoh __host <project>`: its own session before anything else (no terminal, so no shell's hang-up reaches it),
 /// stdin and stdout from its starter (`/dev/null`), stderr to its starter until it is ready, then to `.hoh/host.log`.
-/// `unclosed`: what [`close_inherited`] left open; `unlimited`: why its malloc arenas are not limited.
+/// `unclosed`: what [`close_inherited`] left open; `unlimited`: what [`hoh_app::host::arenas::limit`] has to say.
 fn host(args: &[OsString], unclosed: Option<String>, unlimited: Option<String>) -> u8 {
     let [project] = args else {
         return hoh_client::usage_code();
