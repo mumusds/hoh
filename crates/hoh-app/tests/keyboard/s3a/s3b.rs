@@ -183,7 +183,7 @@ pub(crate) fn test_016_01_palette_resume_keeps_the_draft_and_a_choice_only_attac
         quote(&fixture.run_b)
     );
     let (a8, b8) = (prefix(&fixture.run), prefix(&fixture.run_b));
-    let mut client = open_attached(&fixture, "s3b-palette-resume")?;
+    let (mut client, trace) = open_resume(&fixture, "s3b-palette-resume")?;
     client.send("甲".as_bytes())?;
     client.escaped()?;
     let draft = "甲".as_bytes();
@@ -263,7 +263,7 @@ pub(crate) fn test_016_01_palette_resume_keeps_the_draft_and_a_choice_only_attac
     }
     draft_is(&client, "before choosing B", &mut problems)?;
     nothing_sent(&client, "before choosing B", &mut problems)?;
-    client.send(b"\r")?;
+    choose_b(&fixture, &mut client, &trace)?;
     let attached = pty::screen_until(&client.pty, S3A_ROWS, S3A_COLS, WAIT, |screen| {
         screen.contains(&format!("run {b8}"))
             && screen.contains("run.result")
@@ -333,6 +333,7 @@ pub(crate) fn test_016_01_palette_resume_keeps_the_draft_and_a_choice_only_attac
         }
         Err(error) => problems.push(format!("A-only probe: {error}")),
     }
+    b_event(&fixture, &client, &trace)?;
     draft_is(&client, "at the end", &mut problems)?;
     client.close()?;
     if let Err(error) = stream_ok(&client) {
@@ -1899,11 +1900,31 @@ pub(crate) fn test_016_01_copy_conflict_refused_then_restore_defaults_y_copies()
     if std::fs::read_to_string(&prompt_path)? != prompt {
         problems.push("restore changed the Prompt file".to_owned());
     }
-    // c is unbound now: nothing is copied.
+    // The elapsed time alone can tick between frames. Compare all other screen text,
+    // including the list focus, and the entire draw record (anchor, offset and layers).
+    let list = |client: &Client| -> R<(String, Value)> {
+        let mut screen = shown(client)?;
+        assert!(screen.contains("焦点 list"), "{screen}");
+        if let Some((left, right)) = screen.split_once("elapsed ") {
+            let clock = right.split_whitespace().next().ok_or("elapsed time")?;
+            if clock.ends_with('s')
+                && clock
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, 'm' | 's'))
+            {
+                screen.replace_range(left.len() + 8..left.len() + 8 + clock.len(), "<clock>");
+            }
+        }
+        let record = debug_record(client)?;
+        assert_eq!(record["block"], block);
+        Ok((screen, record))
+    };
+    let original_list = list(&client)?;
     let before_c = settled(&client)?;
     client.send(b"c")?;
     client.fence()?;
     client.fence()?;
+    assert_eq!(list(&client)?, original_list, "unbound c changed the list");
     let after_c = settled(&client)?;
     if after_c != before_c {
         problems.push(format!(
