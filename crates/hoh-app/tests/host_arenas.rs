@@ -118,12 +118,13 @@ impl Env {
     /// Runs `command`, its stderr in the file `said`, until its host has announced itself.
     fn start(&self, command: &mut Command) -> R<Host> {
         let said = self.path("said");
-        let child = command.stderr(std::fs::File::create(&said)?).spawn()?;
+        // Its own from here on: whatever fails below, the drop stops it.
         let mut host = Host {
-            // Read before the host can have run itself again, or just after: it must be the same.
-            started: started(child.id())?,
-            child,
+            child: command.stderr(std::fs::File::create(&said)?).spawn()?,
+            started: String::new(),
         };
+        // Read before the host can have run itself again, or just after: it must be the same.
+        host.started = started(host.pid())?;
         let end = Instant::now() + PATIENCE;
         while self.announced() != Some(host.pid()) {
             if let Some(status) = host.child.try_wait()? {
@@ -179,6 +180,28 @@ impl Env {
         Ok(lines.map(str::to_owned).collect())
     }
 
+    /// The running hosts of the project, by their command lines, whatever path to it and to the program these name.
+    fn hosts(&self) -> Vec<(u32, String)> {
+        let Ok(project) = std::fs::canonicalize(&self.project) else {
+            return Vec::new();
+        };
+        let its = |line: &[u8]| {
+            let args: Vec<_> = line.split(|b| *b == 0).map(OsStr::from_bytes).collect();
+            matches!(args[..], [_, mode, of, _] if mode == "__host"
+                && std::fs::canonicalize(of).is_ok_and(|of| of == project))
+        };
+        let claimed = |pid: u32| {
+            world::bound_claim(pid, &mut hoh_agents::identity::start_id, &mut |pid| {
+                std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| its(&line))
+            })
+        };
+        let pids = hoh_agents::identity::running_with(its).unwrap_or_default();
+        let hosts = pids.into_iter();
+        hosts
+            .filter_map(|pid| Some((pid, claimed(pid).ok()??)))
+            .collect()
+    }
+
     /// `hoh __host` ran to its end: a start that is refused.
     fn refused(&self, command: &mut Command) -> R<Output> {
         let mut child = command.stderr(Stdio::piped()).spawn()?;
@@ -192,6 +215,21 @@ impl Env {
             std::thread::sleep(Duration::from_millis(10));
         }
         Ok(child.wait_with_output()?)
+    }
+}
+
+impl Drop for Env {
+    /// Stops the project's hosts, whoever started them and however far the test came: SIGTERM, and SIGKILL after 15 s.
+    fn drop(&mut self) {
+        for signal in [Signal::TERM, Signal::KILL] {
+            for (pid, start) in self.hosts() {
+                let _ = world::stop_signal(pid, &start, signal);
+            }
+            let end = Instant::now() + Duration::from_secs(15);
+            while !self.hosts().is_empty() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 }
 
@@ -447,21 +485,18 @@ fn t10rss_a_host_its_client_starts_has_few_arenas() -> R {
     let env = Env::new()?;
     env.refused(&mut env.by_client()?)?;
     let pid = env.announced().ok_or("no host")?;
-    // The host outlives its client: its stop is by the pid it announced, whose command line names this project.
     let line = std::fs::read(format!("/proc/{pid}/cmdline"))?;
-    let project = std::fs::canonicalize(&env.project)?;
-    assert_eq!(
-        line,
-        [
-            HOH.as_bytes(),
-            b"__host",
-            project.as_os_str().as_bytes(),
-            b""
-        ]
-        .join(&0)
+    let (program, project) = (
+        std::fs::canonicalize(HOH)?,
+        std::fs::canonicalize(&env.project)?,
     );
-    let id = i32::try_from(pid).ok().and_then(Pid::from_raw);
-    let _stops = Stops(id.ok_or("no pid")?, started(pid)?);
+    let line_of = [
+        program.as_os_str().as_bytes(),
+        b"__host",
+        project.as_os_str().as_bytes(),
+        b"",
+    ];
+    assert_eq!(line, line_of.join(&0));
     let limits = environment(pid)?;
     let limits = limits
         .iter()
@@ -469,24 +504,6 @@ fn t10rss_a_host_its_client_starts_has_few_arenas() -> R {
     assert_eq!(limits.count(), 1, "host {pid} has no limit");
     assert_eq!(env.starts(pid)?, 2);
     Ok(())
-}
-
-/// Stops the process it names, SIGTERM and SIGKILL after 15 s, each only while its start time is the one it had.
-struct Stops(Pid, String);
-
-impl Drop for Stops {
-    fn drop(&mut self) {
-        let runs = || started(self.0.as_raw_pid().unsigned_abs()).is_ok_and(|s| s == self.1);
-        for signal in [Signal::TERM, Signal::KILL] {
-            let end = Instant::now() + Duration::from_secs(15);
-            if runs() {
-                let _ = kill_process(self.0, signal);
-            }
-            while runs() && Instant::now() < end {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-    }
 }
 
 /// T10RSS-R-203: a host that a client started goes with its test, however early that one ends.
@@ -544,8 +561,6 @@ fn t10rss_r201_a_mark_of_another_process_says_nothing_of_a_limit() -> R {
     let env = Env::new()?;
     env.refused(env.by_client()?.env(LIMIT, "4").env(MARK, "1 1 4 hoh"))?;
     let pid = env.announced().ok_or("no host")?;
-    let id = i32::try_from(pid).ok().and_then(Pid::from_raw);
-    let _stops = Stops(id.ok_or("no pid")?, started(pid)?);
     let set = names(&environment(pid)?);
     assert_eq!(env.starts(pid)?, 1);
     assert!(set.iter().any(|name| name == LIMIT), "{set:?}");

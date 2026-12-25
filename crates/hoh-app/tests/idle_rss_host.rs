@@ -264,8 +264,11 @@ impl Running {
 }
 
 impl Drop for Running {
-    /// SIGTERM, then SIGKILL after 15 s; only this test's own child, by its handle.
+    /// SIGTERM, then SIGKILL after 15 s; only this test's own child, by its handle, while it was not waited for.
     fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return;
+        }
         if let Some(pid) = i32::try_from(self.child.id())
             .ok()
             .and_then(rustix::process::Pid::from_raw)
