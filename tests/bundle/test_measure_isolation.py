@@ -237,7 +237,7 @@ class MeasureIsolation(unittest.TestCase):
         # C5FIX-400: when the interrupted set's group is still not empty after the tool's bound, its restriction may still
         # land: the intent stays (with the group), the tool says so and exits non-zero; a later restore waits for that
         # group to be gone, then sets every unit back, reads it back and removes the intent.
-        rc,err=self.interrupt_while_root_command_hangs(4,group_s=1,stall_s=3.5)
+        rc,err=self.interrupt_while_root_command_hangs('hold',group_s=1,stall_s=3.5)
         self.assertNotEqual(rc,0,err);self.assertTrue(self.intent.exists(),f'the intent went with a group left: {err}')
         self.assertIn('not reaped',err)
         self.assertEqual(self.cpus()['session-3.scope'],'4-11','the late restriction landed')
@@ -250,7 +250,7 @@ class MeasureIsolation(unittest.TestCase):
     def test_c5fix_400_a_second_signal_during_the_rollback_leaves_the_unreaped_group_in_the_intent(self):
         # C5FIX-400: the group not reaped is written into the intent before the rollback starts: a second signal that
         # ends the tool during its rollback (default action there) still leaves a later restore waiting for that group.
-        (self.state/'fork').write_text('');(self.state/'hang-session-3.scope').write_text('5')
+        (self.state/'fork').write_text('');(self.state/'hang-session-3.scope').write_text('hold')
         p=self.tool('apply',wait=False,driver=True,env=dict(os.environ,GROUP_S='1'))
         self.addCleanup(lambda:p.poll() is None and (p.kill(),p.wait()))
         end=time.monotonic()+30
@@ -261,6 +261,7 @@ class MeasureIsolation(unittest.TestCase):
         while not any(x.startswith("set session-c1.scope '' ") for x in self.sets()):
             self.assertLess(time.monotonic(),end,'the rollback never started');time.sleep(0.02)
         p.send_signal(signal.SIGTERM);_,err=p.communicate(timeout=60)
+        (self.state/'release-session-3.scope').write_text('')
         self.assertEqual(p.returncode,-signal.SIGTERM,err)
         intent=json.loads(self.intent.read_text())
         self.assertTrue(intent.get('unreaped_groups'),f'a later restore would not wait for the group: {intent} {err}')
@@ -300,7 +301,7 @@ class MeasureIsolation(unittest.TestCase):
         # write (a pause before the rename) still leaves the group on disk: the next restore waits for it instead of
         # removing the intent before the late restriction lands.
         mark=self.dir/'in-write'
-        (self.state/'fork').write_text('');(self.state/'hang-session-3.scope').write_text('8')
+        (self.state/'fork').write_text('');(self.state/'hang-session-3.scope').write_text('hold')
         p=self.tool('apply',wait=False,driver=True,env=dict(os.environ,GROUP_S='0.4',RENAME_WAIT='1.5',RENAME_MARK=str(mark)))
         self.addCleanup(lambda:p.poll() is None and (p.kill(),p.wait()))
         end=time.monotonic()+30
@@ -315,6 +316,7 @@ class MeasureIsolation(unittest.TestCase):
         self.assertTrue(intent.get('unreaped_groups'),f'a later restore would not wait for the group: {intent} {err}')
         r=self.tool('restore',driver=True,env=dict(os.environ,GROUP_S='0.4'))
         self.assertEqual(r.returncode,1,r.stderr);self.assertTrue(self.intent.exists(),'restore waits for the group')
+        (self.state/'release-session-3.scope').write_text('')
         applied=lambda:self.applied.read_text().splitlines() if self.applied.exists() else []  # noqa: E731
         while "session-3.scope '4-11'" not in applied():
             self.assertLess(time.monotonic(),end+10,'the late set never landed');time.sleep(0.05)
