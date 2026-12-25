@@ -114,7 +114,7 @@ impl Eyes {
     /// The screens once nothing came for the whole of [`QUIET`], also while the pane was read, and `there` holds for them. A
     /// terminal that was given another size shows that size only once it was drawn anew ([`Eyes::redrawn`]). `there` is only
     /// what is waited for; it says nothing of the rest, which is for the clause's judge: no look is had without one (S3-12).
-    /// At `end` it is an error, whatever the last look shows (S3-19).
+    /// At `end` it is an error, whatever the last look shows (S3-19), also when that look took until then (S3-29).
     fn rest(
         &mut self,
         read: &dyn Fn() -> Vec<u8>,
@@ -131,10 +131,12 @@ impl Eyes {
             if since.elapsed() >= QUIET {
                 let look = self.look(pane(end).map_err(|e| format!("{why}; {e}"))?);
                 let fresh = self.redrawn(&stream);
-                if fresh.is_ok() && there(&look) && read().len() == look.at {
+                let good = fresh.is_ok() && there(&look) && read().len() == look.at;
+                if good && Instant::now() < end {
                     return Ok(look);
                 }
                 why = match fresh {
+                    Ok(()) if good => "the look took too long".to_owned(),
                     Ok(()) => format!("it rests at another look:\n{look}"),
                     Err(why) => why,
                 };
@@ -506,11 +508,11 @@ struct Seat {
 }
 
 impl Seat {
-    fn open(fixture: &Fixture, label: &str, marks: Vec<String>) -> R<Self> {
+    fn open(fixture: &Fixture, label: &str, rows: u16, marks: Vec<String>) -> R<Self> {
         let mut client =
-            Client::launch_client(&fixture.world, &fixture.run, label, None, ROWS, COLS, &[])?;
-        client.wait_ready(&fixture.run, ROWS, COLS)?;
-        let mut eyes = Eyes::new(ROWS, COLS)?;
+            Client::launch_client(&fixture.world, &fixture.run, label, None, rows, COLS, &[])?;
+        client.wait_ready(&fixture.run, rows, COLS)?;
+        let mut eyes = Eyes::new(rows, COLS)?;
         eyes.marks = marks.into();
         Ok(Self { client, eyes })
     }
@@ -566,14 +568,16 @@ impl Seat {
         let (pty, end) = (&self.client.pty, Instant::now() + WAIT);
         let (mut from, mut since) = (pty.output().len(), Instant::now());
         loop {
+            let mut rests = false;
             if since.elapsed() >= QUIET {
                 pty.drained(WAIT)?;
-                if pty.output().len() == from {
-                    break;
-                }
+                rests = pty.output().len() == from;
             }
             if Instant::now() >= end {
                 return Err("the output does not rest before a resize".into());
+            }
+            if rests {
+                break;
             }
             std::thread::sleep(Duration::from_millis(5));
             let now = pty.output().len();
@@ -876,7 +880,7 @@ fn docs() -> R {
     let marks = (chars.windows(4)).filter(|run| run.iter().any(|c| !c.is_ascii()));
     let marks = marks.map(String::from_iter).collect();
     let fixture = Fixture::new()?;
-    let mut seat = Seat::open(&fixture, "s3-docs", marks)?;
+    let mut seat = Seat::open(&fixture, "s3-docs", ROWS, marks)?;
     // Tall and wide enough for the paragraph and the whole glyph list on one screen.
     seat.resize(SIZE.0, SIZE.1)?;
     let before = seat.settled(&fixture, &bare)?;
@@ -892,7 +896,7 @@ fn docs() -> R {
 fn paste_two_crlf() -> R {
     let fixture = Fixture::new()?;
     let marks = ["line1", "line2"].map(str::to_owned).to_vec();
-    let mut seat = Seat::open(&fixture, "s3-paste", marks)?;
+    let mut seat = Seat::open(&fixture, "s3-paste", ROWS, marks)?;
     let before = seat.settled(&fixture, &bare)?;
     let editor = before.editor();
     seat.client.no_bound_commands()?; // CR LF inside a paste joins as LF.
@@ -916,7 +920,7 @@ fn backspace_wide() -> R {
     let cluster = &picked()?.wide;
     let (glyph, span) = (cluster.text.as_str(), cluster.span);
     let fixture = Fixture::new()?;
-    let mut seat = Seat::open(&fixture, "s3-bs", scalars(&[cluster]))?;
+    let mut seat = Seat::open(&fixture, "s3-bs", ROWS, scalars(&[cluster]))?;
     seat.eyes.watch = Some(cluster.clone());
     let empty = seat.settled(&fixture, &bare)?;
     let editor = empty.editor();
@@ -944,8 +948,11 @@ fn backspace_wide() -> R {
     seat.client.close()
 }
 
+/// Rows for the whole timeline of [`submit_bytes`], whatever the host still adds: the block stays in sight, open or folded.
+const TALL: u16 = 60;
+
 /// Text typed, sent, its bytes copied from the block the host has with `y`; the time from that key to the receipt.
-/// With `idle` there is no `y`: the block is folded instead, and hoh stays open that long and then ends (S3-14).
+/// With `idle` there is no `y`: the block stays open that long and no key comes at all, then it is folded and hoh ends (S3-27).
 fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
     let items = picked()?;
     let clusters = [&items.wide, &items.combining, &items.fallback];
@@ -956,7 +963,7 @@ fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
     let block = serve_assistant_block(&fixture, &original)?;
     let mut marks = scalars(&clusters);
     marks.push(COPY_TAIL.to_owned());
-    let mut seat = Seat::open(&fixture, "s3-submit", marks)?;
+    let mut seat = Seat::open(&fixture, "s3-submit", TALL, marks)?;
     // The block's row in the list, the last one of the timeline before anything is typed.
     let title = |mark: &str, served: &str| {
         let head = format!("{mark}助手 developer · #{served} public.message ");
@@ -1022,18 +1029,19 @@ fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
     exported(&exports, None)?;
     let key = Instant::now();
     if let Some(idle) = idle {
-        seat.client.deliver(b" ")?;
-        // The block is folded: its row alone, until the host's later events push it out.
-        let folded = |look: &Look| {
-            let alone = look.has(|text| text.starts_with("> 助手 developer"));
-            (alone || look.has(|text| text == UNANSWERED)) && !look.has(|text| text == head)
-        };
+        // Not a key, not even one that does nothing: whatever copies of itself while the block is open has its time.
         while key.elapsed() < idle {
-            seat.followed(&fixture, "the folded block", folded, &|look| {
-                list(look, "> ", &[])
+            seat.followed(&fixture, "still open", there, &|look| {
+                list(look, "> ", &open)
             })?;
             exported(&exports, None)?;
         }
+        seat.client.deliver(b" ")?;
+        let folded = |look: &Look| !look.has(|text| text == head);
+        seat.followed(&fixture, "the folded block", folded, &|look| {
+            list(look, "> ", &[])
+        })?;
+        exported(&exports, None)?;
         seat.client.deliver(b"\x03")?;
         seat.client.leave(b"\r")?;
         seat.client.finish_exit(0)?;
@@ -1063,9 +1071,10 @@ fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
     Ok(took)
 }
 
-/// Whether any screen `stream` made after `look`, at a terminal of the first size, had a receipt.
+/// Whether any screen `stream` made after `look`, at a terminal of its size, had a receipt.
 fn copied_since(look: &Look, stream: &[u8]) -> R<bool> {
-    let mut eyes = Eyes::new(ROWS, COLS)?;
+    let (rows, cols) = look.size();
+    let mut eyes = Eyes::new(rows, cols)?;
     eyes.feed(&stream[..look.at])?;
     let ends = (look.at..stream.len()).filter(|at| stream[*at] == 0x1b);
     for end in ends.chain([stream.len()]) {
@@ -1077,8 +1086,8 @@ fn copied_since(look: &Look, stream: &[u8]) -> R<bool> {
     Ok(false)
 }
 
-/// S3-14: `y` is what copies. The same run without it, open three times as long as `y` needed, has no export and no receipt.
-/// A product that copies by itself later than that is not found out here (ADR-041).
+/// S3-14, S3-27: `y` is what copies. The same run without it, open three times as long as `y` needed, then folded, then ended,
+/// has no export and no receipt. A copy for any other hidden reason, just when `y` is pressed, is not found out (ADR-041).
 pub(crate) fn nothing_is_copied_without_its_key() -> R {
     let took = submit_bytes(None)?;
     let idle = (took * 3).max(Duration::from_secs(3));
@@ -1161,7 +1170,7 @@ fn move_resize(late: bool) -> R {
     let line = format!("{}{glyph}", "a".repeat(60));
     let marks = [scalars(&[cluster]), vec!["a".repeat(9)]].concat();
     let fixture = Fixture::new()?;
-    let mut seat = Seat::open(&fixture, "s3-move", marks)?;
+    let mut seat = Seat::open(&fixture, "s3-move", ROWS, marks)?;
     seat.eyes.watch = Some(cluster.clone());
     let empty = seat.settled(&fixture, &bare)?;
     // The cluster's first and last column before the move and after it: [`holds`] counts them from the row's first.
@@ -1421,16 +1430,17 @@ fn said_only(look: &Look, lines: &[&str]) -> Result<(), String> {
     judge(look, &want, Some((end, 0)))
 }
 
-/// What `read` gives once it gives something, within the clause's limit.
+/// What `read` gives once it gives something, within the clause's limit; what it gives behind that is late (S3-29).
 fn until<T>(what: &str, read: impl Fn() -> R<Option<T>>) -> R<T> {
     until_by(Instant::now() + WAIT, what, read)
 }
 
 fn until_by<T>(end: Instant, what: &str, read: impl Fn() -> R<Option<T>>) -> R<T> {
     loop {
-        match read().map_err(|e| format!("{what}: {e}"))? {
+        let got = read().map_err(|e| format!("{what}: {e}"))?;
+        match got {
+            _ if Instant::now() >= end => return Err(format!("{what}: not in time").into()),
             Some(got) => return Ok(got),
-            None if Instant::now() >= end => return Err(format!("{what}: not in time").into()),
             None => std::thread::sleep(Duration::from_millis(10)),
         }
     }

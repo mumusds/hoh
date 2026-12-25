@@ -543,10 +543,17 @@ fn output_by(command: &mut Command, end: Instant) -> R<std::process::Output> {
     })
 }
 
+/// The end of `child`, which is reaped however this ends. One that is seen only behind `end` is late (S3-29).
 fn reaped_by(mut child: std::process::Child, end: Instant) -> R<std::process::ExitStatus> {
     loop {
-        if let Some(status) = child.try_wait()? {
+        let ended = child.try_wait()?;
+        if let Some(status) = ended
+            && Instant::now() < end
+        {
             return Ok(status);
+        }
+        if ended.is_some() {
+            return Err(format!("pid {} ended, but not in time", child.id()).into());
         }
         if Instant::now() >= end {
             child.kill()?;
@@ -2322,7 +2329,7 @@ pub(crate) fn is_direct(name: &str) -> bool {
 
 /// The end of a key that ends the application (S3-10): its queue is empty, or the application, by pid and start time, has
 /// ended. It may read the key and be reaped between two looks; then there is no queue to read any more. That it could not be
-/// looked at says neither (S3-20). Only here: every other key's wait ([`wait_app_queue_empty`]) fails on a process that is
+/// looked at says neither (S3-20), and what is seen behind the limit is late (S3-29). Only here: every other key's wait ([`wait_app_queue_empty`]) fails on a process that is
 /// not there.
 pub(super) fn wait_app_left(pid: u32, start: &str, timeout: Duration) -> R {
     left_by(
@@ -2336,11 +2343,15 @@ fn left_by(queued: &dyn Fn() -> R<u64>, now: &dyn Fn() -> Standing, timeout: Dur
     let end = Instant::now() + timeout;
     loop {
         let (queued, now) = (queued(), now());
+        let in_time = Instant::now() < end;
         match (&queued, &now) {
             (Ok(0), _) | (_, Standing::Gone | Standing::Another | Standing::Zombie) => {
-                return Ok(());
+                return match in_time {
+                    true => Ok(()),
+                    false => Err("the application left, but not in time".into()),
+                };
             }
-            _ if Instant::now() < end => std::thread::sleep(Duration::from_millis(2)),
+            _ if in_time => std::thread::sleep(Duration::from_millis(2)),
             (_, Standing::Unread(why)) => {
                 return Err(format!("the application could not be looked at: {why}").into());
             }
@@ -3110,13 +3121,15 @@ mod retain_tests {
             let got = now();
             let same = std::mem::discriminant(&got) == std::mem::discriminant(&due);
             assert!(same, "{text:?}: {got:?}, {due:?} is due");
+            // An end is looked for as long as it takes; only what never comes ends at a short limit.
+            let limit = if left { WAIT } else { short };
             let held = || Err("no queue".into());
-            let ended = left_by(&held, &now, short).map_err(|e| e.to_string());
+            let ended = left_by(&held, &now, limit).map_err(|e| e.to_string());
             assert_eq!(ended.is_ok(), left, "{text:?}: {ended:?}");
             if let (Standing::Unread(why), Err(said)) = (&got, &ended) {
                 assert!(said.contains(why.as_str()), "{said}");
             }
-            left_by(&|| Ok(0), &now, short)?;
+            left_by(&|| Ok(0), &now, WAIT)?;
         }
         Ok(())
     }
