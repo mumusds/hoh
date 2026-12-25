@@ -354,14 +354,10 @@ fn has_its_own_limit(pid: u32, given: &[OsString]) -> R {
         let set = set.as_encoded_bytes();
         set.starts_with(LIMIT.as_bytes()) || set.starts_with(MARK.as_bytes())
     });
-    let few = |set: &OsString| {
-        let set = set.to_str().and_then(|s| s.strip_prefix(LIMIT));
-        let set = set.and_then(|s| s.strip_prefix('='));
-        set.and_then(|n| n.parse().ok())
-            .is_some_and(|n: usize| (2..=8).contains(&n))
-    };
+    // Four, not only few: eight pass every other test, and leave three sessions of six too little memory (ADR-016).
+    let four = OsString::from(format!("{LIMIT}=4"));
     assert!(
-        matches!(&own[..], [marked, limit] if *marked == mark && few(limit)),
+        matches!(&own[..], [marked, limit] if *marked == mark && *limit == four),
         "host {pid} has other values or names of {:?}",
         names(&own)
     );
