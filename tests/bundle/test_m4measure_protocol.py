@@ -88,8 +88,9 @@ class T10S2BR6BFix2Protocol(unittest.TestCase):
                                                'hold_file(k, "on")'])
         # A scenario's own calls (tui/t10.rs): its size's burst files and its idle hold's alone, by their constructors.
         block = uncommented(shipped('tui/t10.rs'), 'burst_file(size, "off")')
-        called = re.findall(r'\.(?:write_file|wait_file)\( ?&?([^,]+, "\w+"\)|[^,]+?),', re.sub(r'\s+', ' ', block))
-        self.assertEqual(called, [f'burst_file(size, "{ext}")' for ext in ('json', 'on', 'off')]
+        called = re.findall(r'\.(?:write_file|wait_file|barrier)\( ?&?([^,]+, "\w+"\)|[^,]+?),', re.sub(r'\s+', ' ', block))
+        # `file`: the one look of its `barrier`, which reads on between two (S3-A R1); the barrier's callers are here too.
+        self.assertEqual(called, ['file'] + [f'burst_file(size, "{ext}")' for ext in ('json', 'on', 'off')]
                          + [f'hold_file(&k, "{ext}")' for ext in ('json', 'on')])
         # No file name is spelled in the driver's code beside the constants.
         env = re.sub(r'(?m)^pub const \w+: &str = .*$', '', self.env)
