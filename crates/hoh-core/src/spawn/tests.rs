@@ -1499,8 +1499,25 @@ fn child_a_start_without_its_thread_gives_the_command_back() -> R {
         assert_eq!(format!("{command:?}"), whole);
         assert!(registrations().is_empty());
     }
+    // So it does when what it panicked with panics again as it is dropped (T10RSS-R-400): that must not end the process.
+    hold::set(Some(Arc::new(|_| std::panic::panic_any(PanicsAgain))));
+    let refused = Direct::plain().child(&mut command).err();
+    hold::set(None);
+    assert_eq!(
+        refused.ok_or("it started")?.to_string(),
+        "its start panicked"
+    );
+    assert_eq!(format!("{command:?}"), whole);
     assert_eq!(Direct::plain().child(&mut command)?.wait()?.code(), Some(7));
     Ok(())
+}
+
+struct PanicsAgain;
+
+impl Drop for PanicsAgain {
+    fn drop(&mut self) {
+        panic!("dropped");
+    }
 }
 
 /// Executes its arguments up to `--` with exactly the environment after it: a name may stand there twice.

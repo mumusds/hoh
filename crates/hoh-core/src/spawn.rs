@@ -18,6 +18,7 @@ use std::fmt;
 use std::io;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -154,13 +155,18 @@ fn spawn_there(command: Arc<Mutex<Command>>) -> io::Result<(Child, Registration)
     let (done, started) = mpsc::channel();
     spawn_thread("hoh-child", move || {
         let (kept, let_go) = mpsc::channel();
-        let child = spawn_here(&mut command.lock().unwrap_or_else(PoisonError::into_inner));
+        let start = || spawn_here(&mut command.lock().unwrap_or_else(PoisonError::into_inner));
+        let child = catch_unwind(AssertUnwindSafe(start)).unwrap_or_else(|panicked| {
+            // Never dropped: it may panic again, which would end the process.
+            std::mem::forget(panicked);
+            Err(io::Error::other("its start panicked"))
+        });
         let _ = done.send(child.map(|(child, registration)| (child, registration.keeps(kept))));
         // Nothing is ever sent: this waits for the registration to go.
         let _ = let_go.recv();
     })?;
-    let panicked = |_| Err(io::Error::other("its start panicked"));
-    started.recv().unwrap_or_else(panicked)
+    let ended = |_| Err(io::Error::other("its thread ended before its start"));
+    started.recv().unwrap_or_else(ended)
 }
 
 /// Spawn `command` counted in flight and register the child at once, with the owner it starts with. An arena limit this
