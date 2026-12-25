@@ -1206,16 +1206,83 @@ struct Options {
 
 /// What stands between cargo and the pinned rustc for the workspace's own crates: the rustc command that has the mark
 /// `HOH_SCAN_MARK` in it is written down (arguments, environment, directory) and not run; every other one runs unchanged.
+/// The environment is the one the shell was started with, from the kernel, for both: what a shell hands on lacks the
+/// variables whose names are no shell names (`cargo::rustc-env=UI-CAPTION=..`) and has some of the shell's own. A command
+/// too long for `xargs` fails there.
+///
+/// It writes only in the scan's own directory, which no one else can enter (`scan`). A run that is killed may leave that
+/// directory, with the values of an environment in it; no later scan reads or removes it.
 const ASK: &str = r#"#!/bin/sh
 for arg in "$@"; do
     if [ "$arg" = "$HOH_SCAN_MARK" ]; then
         umask 077
-        env -0 > "$HOH_SCAN_ASKED.env" && printf '%s\0' "$@" > "$HOH_SCAN_ASKED.args" && pwd > "$HOH_SCAN_ASKED.dir"
+        cat "/proc/$$/environ" > "$HOH_SCAN_ASKED.env" &&
+            printf '%s\0' "$@" > "$HOH_SCAN_ASKED.args" && pwd > "$HOH_SCAN_ASKED.dir"
         exit
     fi
 done
-exec "$@"
+{ cat "/proc/$$/environ" && printf '%s\0' "$@"; } | xargs -0 -x -n 99999 -s 1000000 env -i --
 "#;
+
+/// The variables rustc does not get back when the scan runs it: the scan's own two, and cargo's job server, whose pipes
+/// ended with cargo. Code that reads one is refused (`env_as_cargo_gave`).
+const TAKEN_OUT: &[&str] = &["HOH_SCAN_MARK", "HOH_SCAN_ASKED", "CARGO_MAKEFLAGS"];
+
+/// The files of one unit of a scan (a target in a profile): what the wrapper writes down, and what rustc writes. They are
+/// named by the target's number in the list of targets, in a directory of the profile's: names joined together can be
+/// one name for two targets (package `a` with the binary `b---lib`, package `a---bin-b` with a library).
+struct Files {
+    /// What the wrapper puts its endings after.
+    asked: PathBuf,
+    env: PathBuf,
+    args: PathBuf,
+    dir: PathBuf,
+    mir: PathBuf,
+    dep_info: PathBuf,
+    hir_stderr: PathBuf,
+}
+
+impl Files {
+    fn of(out: &Path, profile: &str, number: usize) -> Files {
+        let asked = out.join(profile).join(number.to_string());
+        let ending = |e: &str| PathBuf::from(format!("{}.{e}", asked.display()));
+        Files {
+            env: ending("env"),
+            args: ending("args"),
+            dir: ending("dir"),
+            mir: ending("mir"),
+            dep_info: ending("d"),
+            hir_stderr: ending("hir-stderr"),
+            asked,
+        }
+    }
+
+    fn all(&self) -> [&PathBuf; 7] {
+        [
+            &self.asked,
+            &self.env,
+            &self.args,
+            &self.dir,
+            &self.mir,
+            &self.dep_info,
+            &self.hir_stderr,
+        ]
+    }
+}
+
+/// No two files of a scan have one path: its units run beside each other, and one would read what another wrote.
+fn apart<'a>(units: impl Iterator<Item = &'a Files>) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for path in units.flat_map(Files::all) {
+        if !seen.insert(path) {
+            return Err(format!(
+                "two files of the scan have one path: {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Writes [`ASK`] beside the target directory: cargo counts the path into what it builds of the workspace's crates, so
 /// it is the same for every scan. Written in `dir`, the caller's own, and moved there whole.
@@ -1240,6 +1307,7 @@ struct Asked {
     args: Vec<OsString>,
     /// Where cargo put the scan's own argument, the mark.
     mark: usize,
+    /// All that cargo gave, `TAKEN_OUT` too.
     env: Vec<(OsString, OsString)>,
     dir: PathBuf,
 }
@@ -1254,13 +1322,15 @@ fn ask(
     bootstrap: &str,
     t: &Target,
     profile: &str,
-    dir: &Path,
+    files: &Files,
 ) -> Result<Asked, String> {
-    let to = dir.join(format!("{}-{}", t.package, t.select.join("-")));
-    let of = |suffix: &str| PathBuf::from(format!("{}.{suffix}", to.display()));
     // This scan's own (see `scan`), so cargo never takes the target for fresh.
-    let mark = format!("--cfg=hoh_scan=\"{}\"", to.display());
-    let wrapper = json(&write_ask(opts, dir)?.display().to_string());
+    let mark = format!("--cfg=hoh_scan=\"{}\"", files.asked.display());
+    let wrapper = json(
+        &write_ask(opts, &parent(&files.asked))?
+            .display()
+            .to_string(),
+    );
     let mut c = Command::new(&tc.cargo);
     c.current_dir(&ws.root)
         .args(["rustc", "--quiet", "--offline", "--manifest-path"])
@@ -1277,7 +1347,7 @@ fn ask(
     }
     c.args(["--", &mark])
         .env("HOH_SCAN_MARK", &mark)
-        .env("HOH_SCAN_ASKED", &to)
+        .env("HOH_SCAN_ASKED", &files.asked)
         .env("RUSTC", &tc.rustc)
         .env("RUSTC_BOOTSTRAP", bootstrap)
         .env_remove("RUSTC_WRAPPER")
@@ -1289,9 +1359,9 @@ fn ask(
     );
     run(c, &what)?;
     // The environment's values are this user's alone, and no longer on the disk than it takes to read them.
-    let read = |suffix: &str| {
-        let there = std::fs::read(of(suffix));
-        let _ = std::fs::remove_file(of(suffix));
+    let read = |file: &Path| {
+        let there = std::fs::read(file);
+        let _ = std::fs::remove_file(file);
         there.map_err(|e| format!("{what}: cargo asked for no rustc: {e}"))
     };
     let list = |bytes: Vec<u8>| -> Vec<Vec<u8>> {
@@ -1299,7 +1369,7 @@ fn ask(
         whole.split(|b| *b == 0).map(<[u8]>::to_vec).collect()
     };
     // cargo reads rustc's messages as JSON; a refusal of the scan holds them as rustc writes them for people.
-    let args: Vec<OsString> = list(read("args")?)
+    let args: Vec<OsString> = list(read(&files.args)?)
         .into_iter()
         .filter(|a| !a.starts_with(b"--error-format=") && !a.starts_with(b"--json="))
         .map(OsString::from_vec)
@@ -1312,7 +1382,7 @@ fn ask(
         .position(|a| *a == *mark)
         .ok_or_else(|| format!("{what}: a rustc command without the scan's mark"))?;
     let mut env = Vec::new();
-    for entry in list(read("env")?) {
+    for entry in list(read(&files.env)?) {
         let eq = entry
             .iter()
             .position(|b| *b == b'=')
@@ -1320,13 +1390,7 @@ fn ask(
         let value = OsString::from_vec(entry[eq + 1..].to_vec());
         env.push((OsString::from_vec(entry[..eq].to_vec()), value));
     }
-    // The pipes of cargo's job server ended with it.
-    env.retain(|(name, _)| {
-        ["HOH_SCAN_MARK", "HOH_SCAN_ASKED", "CARGO_MAKEFLAGS"]
-            .iter()
-            .all(|own| name != own)
-    });
-    let cwd = read("dir")?;
+    let cwd = read(&files.dir)?;
     Ok(Asked {
         args,
         mark: at,
@@ -1345,9 +1409,58 @@ impl Asked {
             .args(scan_args)
             .args(&self.args[self.mark + 1..])
             .env_clear()
-            .envs(self.env.iter().map(|(name, value)| (name, value)))
+            .envs(
+                self.env
+                    .iter()
+                    .filter(|(name, _)| TAKEN_OUT.iter().all(|out| name != out))
+                    .map(|(name, value)| (name, value)),
+            )
             .current_dir(&self.dir);
         c
+    }
+
+    /// Whether every variable the code read at compile time was as cargo gave it. rustc names each in the dep-info
+    /// (`# env-dep:NAME=VALUE`, `# env-dep:NAME` for one that is not set; a backslash, a line feed and a carriage return
+    /// are written `\\`, `\n` and `\r`). A variable that a macro's own process reads is not among them. The refusal names
+    /// the variable and shows no value.
+    fn env_as_cargo_gave(&self, dep_info: &Path, what: &str) -> Result<(), String> {
+        let escaped = |text: &OsStr| -> Vec<u8> {
+            let mut out = Vec::new();
+            for b in text.as_bytes() {
+                match b {
+                    b'\\' => out.extend(b"\\\\"),
+                    b'\n' => out.extend(b"\\n"),
+                    b'\r' => out.extend(b"\\r"),
+                    other => out.push(*other),
+                }
+            }
+            out
+        };
+        let given: BTreeMap<Vec<u8>, Vec<u8>> = self
+            .env
+            .iter()
+            .map(|(name, value)| (escaped(name), escaped(value)))
+            .collect();
+        let text = std::fs::read(dep_info).map_err(|e| format!("{}: {e}", dep_info.display()))?;
+        for line in text.split(|b| *b == b'\n') {
+            let Some(read) = line.strip_prefix(b"# env-dep:") else {
+                continue;
+            };
+            let mut parts = read.splitn(2, |b| *b == b'=');
+            let (name, value) = (parts.next().unwrap_or_default(), parts.next());
+            let shown = String::from_utf8_lossy(name);
+            if TAKEN_OUT.iter().any(|out| name == out.as_bytes()) {
+                return Err(format!(
+                    "{what}: the code reads {shown} at compile time, which the scan's rustc does not get as cargo's does"
+                ));
+            }
+            if given.get(name).map(Vec::as_slice) != value {
+                return Err(format!(
+                    "{what}: the code read another value of {shown} at compile time than cargo gave"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -3906,9 +4019,18 @@ fn scan(root: &Path, opts: &Options) -> Result<(Workspace, Scan), String> {
     // Beside the target directory, not in it: cargo cleans only a directory it made (`CACHEDIR.TAG`).
     let out = PathBuf::from(format!("{}-scans", opts.target_dir.display()))
         .join(format!("{}-{nonce}", std::process::id()));
+    own_directory(&out)?;
     let result = scan_into(&ws, &tc, opts, &bootstrap, &out);
     let _ = std::fs::remove_dir_all(&out);
     result.map(|s| (ws, s))
+}
+
+/// Makes the directory of one scan: new, and open to this user only, for the wrapper writes environments in it.
+fn own_directory(out: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::create_dir_all(parent(out))
+        .and_then(|()| std::fs::DirBuilder::new().mode(0o700).create(out))
+        .map_err(|e| format!("{}: {e}", out.display()))
 }
 
 /// A path in a non-hoh-width body that names an `hoh_width` item, generics already stripped by `runs`.
@@ -4019,30 +4141,30 @@ fn scan_profile(
     tc: &Toolchain,
     opts: &Options,
     bootstrap: &str,
-    out: &Path,
     profile: &'static str,
+    units: &[Files],
 ) -> Result<Scan, String> {
     let start = std::time::Instant::now();
-    let dir = &out.join(profile);
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (read, hir) = std::thread::scope(|on| {
         // The last target first: cargo then builds the crates under it in one go, beside each other. Asked from the
         // front, it builds one of them at a time.
         let mut running: Vec<_> = ws
             .targets
             .iter()
+            .zip(units)
             .rev()
-            .map(|t| {
-                let asked = ask(ws, tc, opts, bootstrap, t, profile, dir).map(std::sync::Arc::new);
+            .map(|(t, files)| {
+                let asked =
+                    ask(ws, tc, opts, bootstrap, t, profile, files).map(std::sync::Arc::new);
                 let same = asked.clone();
                 let read = on.spawn(move || {
                     let (asked, _place) = (asked?, place());
-                    build_mir(&asked, t, profile, dir)?;
-                    read_target(ws, t, profile, dir)
+                    build_mir(&asked, t, profile, files)?;
+                    read_target(ws, t, profile, files)
                 });
                 let hir = on.spawn(move || {
                     let (asked, _place) = (same?, place());
-                    scan_hir(ws, &asked, t, profile, dir)
+                    scan_hir(ws, &asked, t, profile, files)
                 });
                 (read, hir)
             })
@@ -4083,23 +4205,13 @@ fn scan_profile(
     Ok(s)
 }
 
-/// Where the MIR and the dep-info of a target are written.
-fn mir_files(t: &Target, dir: &Path) -> (PathBuf, PathBuf) {
-    let name = format!("{}-{}", t.package, t.select.join("-"));
-    (
-        dir.join(format!("{name}.mir")),
-        dir.join(format!("{name}.d")),
-    )
-}
-
 /// Has rustc write the MIR and the dep-info of one target in one profile.
-fn build_mir(asked: &Asked, t: &Target, profile: &str, dir: &Path) -> Result<(), String> {
-    let (file, dep_file) = mir_files(t, dir);
+fn build_mir(asked: &Asked, t: &Target, profile: &str, files: &Files) -> Result<(), String> {
     let args = [
         format!(
             "--emit=mir={},dep-info={}",
-            file.display(),
-            dep_file.display()
+            files.mir.display(),
+            files.dep_info.display()
         ),
         "-Ztrim-diagnostic-paths=false".to_owned(),
         "-Zinline-mir=no".to_owned(),
@@ -4110,7 +4222,8 @@ fn build_mir(asked: &Asked, t: &Target, profile: &str, dir: &Path) -> Result<(),
         t.package,
         t.select.join(" ")
     );
-    run(asked.rustc(&args), &what)
+    run(asked.rustc(&args), &what)?;
+    asked.env_as_cargo_gave(&files.dep_info, &what)
 }
 
 /// What the MIR and the dep-info of one target in one profile hold.
@@ -4118,12 +4231,11 @@ fn read_target(
     ws: &Workspace,
     t: &Target,
     profile: &'static str,
-    dir: &Path,
+    files: &Files,
 ) -> Result<Scan, String> {
-    let (file, dep_file) = mir_files(t, dir);
     let mut s = Scan::default();
     if t.package == "hoh-client" {
-        check_hoh_client_dep_info(&dep_file, &ws.root, profile, &mut s)?;
+        check_hoh_client_dep_info(&files.dep_info, &ws.root, profile, &mut s)?;
     }
     // Include potential extern spellings defensively, even though Cargo renames are refused before building.
     let prefixes = ws.family.union(&ws.externs).cloned().collect();
@@ -4142,7 +4254,7 @@ fn read_target(
         referred: BTreeSet::new(),
         dumped: BTreeSet::new(),
     };
-    read_mir(&file, &mut r)?;
+    read_mir(&files.mir, &mut r)?;
     Ok(s)
 }
 
@@ -4152,7 +4264,7 @@ fn scan_hir(
     asked: &Asked,
     t: &Target,
     profile: &str,
-    dir: &Path,
+    files: &Files,
 ) -> Result<(String, usize, Vec<String>), String> {
     // The draw-path guard reads these by name too, so their names are kept as ratatui's are.
     let named = |of: &BTreeSet<String>| -> BTreeSet<String> {
@@ -4162,10 +4274,9 @@ fn scan_hir(
             .collect()
     };
     let place = format!("{} {} ({profile})", t.package, t.select.join(" "));
-    let stderr = dir.join(format!("{}-{}.hir-stderr", t.package, t.select.join("-")));
     // rustc stops after printing the tree.
     let mut c = asked.rustc(&["-Zunpretty=hir-tree".to_owned()]);
-    let err = std::fs::File::create(&stderr).map_err(|e| e.to_string())?;
+    let err = std::fs::File::create(&files.hir_stderr).map_err(|e| e.to_string())?;
     let mut child = c
         .stdout(Stdio::piped())
         .stderr(err)
@@ -4188,7 +4299,7 @@ fn scan_hir(
     if !status.success() {
         return Err(format!(
             "{place}: rustc -Zunpretty=hir-tree failed ({status}): {}",
-            std::fs::read_to_string(&stderr).unwrap_or_default()
+            std::fs::read_to_string(&files.hir_stderr).unwrap_or_default()
         ));
     }
     Ok((place, items, hits))
@@ -4201,13 +4312,30 @@ fn scan_into(
     bootstrap: &str,
     out: &Path,
 ) -> Result<Scan, String> {
+    let units: Vec<Vec<Files>> = opts
+        .profiles
+        .iter()
+        .map(|profile| {
+            (0..ws.targets.len())
+                .map(|number| Files::of(out, profile, number))
+                .collect()
+        })
+        .collect();
+    apart(units.iter().flatten())?;
+    for profile in opts.profiles {
+        let dir = out.join(profile);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
     // The profiles beside each other: cargo locks a target directory per profile. What they found is put together in the
     // order of `opts.profiles`, and of two refusals the first in that order is the scan's.
     let parts: Vec<Result<Scan, String>> = std::thread::scope(|on| {
         let running: Vec<_> = opts
             .profiles
             .iter()
-            .map(|profile| on.spawn(|| scan_profile(ws, tc, opts, bootstrap, out, profile)))
+            .zip(&units)
+            .map(|(profile, units)| {
+                on.spawn(|| scan_profile(ws, tc, opts, bootstrap, profile, units))
+            })
             .collect();
         running.into_iter().map(finished).collect()
     });
