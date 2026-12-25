@@ -14,6 +14,7 @@ use rustix::process::{Pid, WaitId, WaitIdOptions, getpid, pidfd_open, waitid};
 use std::io;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::process::Command;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -138,7 +139,10 @@ impl InFlight {
         self.done = true;
         drop(book);
         CHANGED.notify_all();
-        Registration { token }
+        Registration {
+            token,
+            _thread: None,
+        }
     }
 }
 
@@ -156,6 +160,17 @@ impl Drop for InFlight {
 #[derive(Debug)]
 pub struct Registration {
     token: u64,
+    /// The end of the thread the child has for its own, if it has one. Dropped after [`Registration::drop`] ran, so the
+    /// entry is gone first; an unreaped child is the main thread's then, where the reaper looks.
+    _thread: Option<Sender<()>>,
+}
+
+impl Registration {
+    /// This registration, which keeps the thread that waits for the drop of `thread`.
+    pub(super) fn keeps(mut self, thread: Sender<()>) -> Registration {
+        self._thread = Some(thread);
+        self
+    }
 }
 
 impl Drop for Registration {

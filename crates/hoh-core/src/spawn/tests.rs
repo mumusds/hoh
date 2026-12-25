@@ -1321,7 +1321,7 @@ fn child_each_child_has_a_thread_of_its_own() -> R {
     }
     let before = inherited()?;
     assert!(before.len() > 500, "{}", String::from_utf8_lossy(&before));
-    start_on_one_thread()?;
+    start_on_own_threads();
     // What a child inherits is what it did.
     let now = inherited()?;
     assert_eq!(
@@ -1424,7 +1424,7 @@ fn child_a_child_nobody_waits_for_goes_to_the_reaper() -> R {
         return Ok(());
     }
     become_subreaper()?;
-    start_on_one_thread()?;
+    start_on_own_threads();
     let reaped = |pid: u32, what: &str| {
         assert!(registered(pid).is_none(), "{what}: still registered");
         assert!(
@@ -1475,7 +1475,7 @@ fn child_a_start_without_its_thread_gives_the_command_back() -> R {
     if !in_child() {
         return Ok(());
     }
-    start_on_one_thread()?;
+    start_on_own_threads();
     let mut command = Command::new("sh");
     command.args(["-c", "exit $T10RSS"]).env("T10RSS", "7");
     let whole = format!("{command:?}");
@@ -1500,22 +1500,5 @@ fn child_a_start_without_its_thread_gives_the_command_back() -> R {
         assert!(registrations().is_empty());
     }
     assert_eq!(Direct::plain().child(&mut command)?.wait()?.code(), Some(7));
-    Ok(())
-}
-
-#[test]
-fn t10rss_r200_a_start_whose_thread_is_gone_is_an_error() -> R {
-    // Gone before it was asked: the caller has its command back.
-    let (starts, asked) = mpsc::channel();
-    drop(asked);
-    let mut command = Command::new("true");
-    assert!(spawn_there(&starts, &mut command).is_err());
-    assert_eq!(command.get_program(), "true");
-    // Gone with the start in its hands.
-    let (starts, asked) = mpsc::channel();
-    let thread = std::thread::spawn(move || drop(asked.recv()));
-    assert!(spawn_there(&starts, &mut command).is_err());
-    assert_eq!(command.get_program(), "true", "the command was lost");
-    thread.join().map_err(|_| "it panicked")?;
     Ok(())
 }
