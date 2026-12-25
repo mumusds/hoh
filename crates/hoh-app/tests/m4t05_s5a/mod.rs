@@ -1956,6 +1956,13 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
     let mark = stale.len();
     proxy.release();
     palette_before_last(&mut tui)?;
+    // The order a slow look gives (FLAKE-61): the reconnect's own window is installed before the screen is looked at.
+    proxy.until("the stream opened again", |log| {
+        log[mark..].iter().any(
+            |seen| matches!(seen, Seen::Request { line, .. } if line.starts_with("GET /v1/events")),
+        )
+    })?;
+    tui.screen_until("the window installed", |s| !s.contains("stale"))?;
     tui.screen_until("reconnected", |s| {
         s.contains("已重新连接")
             && s.lines()
