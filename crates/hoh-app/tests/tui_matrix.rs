@@ -344,10 +344,15 @@ fn killed(clause: &str, moment: &str, want: &[&str]) -> R {
             .spawn()?,
     );
     let end = Instant::now() + Duration::from_secs(60);
-    while !temp.path().join("held").exists() {
+    loop {
+        let held = temp.path().join("held").exists();
+        // Behind the limit it is late, however it looks then (S3-31).
         if child.0.try_wait()?.is_some() || Instant::now() >= end {
             let said = std::fs::read_to_string(&said)?;
             return Err(format!("{clause} never got to {moment:?}:\n{said}").into());
+        }
+        if held {
+            break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -382,10 +387,11 @@ fn killed(clause: &str, moment: &str, want: &[&str]) -> R {
         if transport::is_direct(clause) {
             dirs.clear();
         }
-        if left.is_empty() && dirs.is_empty() {
+        let in_time = Instant::now() < end;
+        if left.is_empty() && dirs.is_empty() && in_time {
             break None;
         }
-        if Instant::now() >= end {
+        if !in_time {
             break Some(format!("processes {left:#?}, directories {dirs:?}"));
         }
         std::thread::sleep(Duration::from_millis(50));

@@ -3005,13 +3005,17 @@ mod retain_tests {
 
     fn wait(what: &str, bound: Duration, mut there: impl FnMut() -> R<bool>) -> R {
         let end = Instant::now() + bound;
-        while !there()? {
+        loop {
+            let got = there()?;
+            // Also a yes: behind the limit it is late (S3-31).
             if Instant::now() >= end {
-                return Err(format!("{what}: not within {bound:?}").into());
+                return Err(format!("{what}: not within {bound:?}, now {got}").into());
+            }
+            if got {
+                return Ok(());
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        Ok(())
     }
 
     /// S3-10 (T07S3-R-106). hoh reads the Enter that ends it and is reaped before its queue is looked at: the key

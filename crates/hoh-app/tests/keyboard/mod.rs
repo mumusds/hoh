@@ -31,6 +31,9 @@ pub(crate) mod pane_report;
 pub(crate) mod clauses;
 #[cfg(feature = "tui-acceptance")]
 #[allow(dead_code)] // as above
+pub(crate) mod pictures;
+#[cfg(feature = "tui-acceptance")]
+#[allow(dead_code)] // as above
 mod tables;
 
 use super::pty::{self, Hoh, Pty, R};
