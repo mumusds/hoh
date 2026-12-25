@@ -522,7 +522,6 @@ impl Client {
     }
 
     /// [`Client::deliver`] of a key that ends hoh: it may be gone before its queue is looked at again.
-    #[allow(dead_code)] // only the matrix leaves hoh by a key
     fn leave(&mut self, bytes: &[u8]) -> R {
         self.hand_over(bytes)?;
         transport::wait_app_left(self.app_pid, &self.start, WAIT)
@@ -1287,7 +1286,11 @@ pub(crate) fn s1_keyboard_ctrl_c_clear_and_choices() -> R {
         c.no_bound_commands()?;
         // Detach exits; no frame barrier can follow it.
         c.reaped_first = choice == 0;
-        c.deliver(b"\r")?;
+        if choice == 0 {
+            c.leave(b"\r")?;
+        } else {
+            c.deliver(b"\r")?;
+        }
         let end = Instant::now() + WAIT;
         loop {
             if c.child.0.try_wait()?.is_some() || !c.command_log()?.is_empty() {
