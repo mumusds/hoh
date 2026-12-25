@@ -3572,13 +3572,16 @@ async fn a_host_the_worlds_hoh_starts_has_the_worlds_environment_and_runs_its_fa
     let hosts = world.hosts()?;
     assert_eq!(hosts.len(), 1, "{hosts:?}");
     let environ = std::fs::read(format!("/proc/{}/environ", hosts[0]))?;
-    // Besides what the client itself gives its host (`HOH_HOST_*`: why it was started without a scope of its own).
+    // Besides what the client itself gives its host (`HOH_HOST_*`: why it was started without a scope of its own) and the
+    // limit on its malloc arenas the host gives itself (docs/adr/ADR-016.md, 2026-12-25).
     let mut env: Vec<String> = environ
         .split(|b| *b == 0)
         .filter(|v| !v.is_empty() && !v.starts_with(b"HOH_HOST_"))
         .map(|v| String::from_utf8_lossy(v).into_owned())
         .collect();
     env.sort();
+    let own = env.iter().position(|v| v.starts_with("MALLOC_ARENA_MAX="));
+    env.remove(own.ok_or("the host has no limit of its own")?);
     let mut want: Vec<String> = world
         .env()
         .iter()
