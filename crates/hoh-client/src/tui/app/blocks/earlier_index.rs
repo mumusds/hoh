@@ -295,7 +295,8 @@ fn start_seq(block: &Block, needed: u64, version: u64) -> u64 {
     }
 }
 
-/// Events until the newest older mark that reaches the read's first byte, at most one page.
+/// Events until the newest older mark that reaches the read's first byte, at most one page. When no
+/// mark does, but a part that no mark was kept for, the known history's end is that point.
 fn limit_for(block: &Block, requested: u64, byte_start: u64) -> u32 {
     for mark in &block.marks {
         if mark.seq >= requested {
@@ -305,6 +306,10 @@ fn limit_for(block: &Block, requested: u64, byte_start: u64) -> u32 {
             let distance = requested - mark.seq;
             return u32::try_from(distance).unwrap_or(u32::MAX).min(PAGE);
         }
+    }
+    if block.known_low <= byte_start && block.known < requested {
+        let distance = requested - block.known;
+        return u32::try_from(distance).unwrap_or(u32::MAX).min(PAGE);
     }
     PAGE
 }

@@ -708,6 +708,35 @@ fn t10e_b2_a_warm_window_costs_less_than_a_step_at_each_end() {
     });
 }
 
+#[test]
+fn t10e_b6_a_window_read_twice_ends_where_the_known_history_ends() {
+    // 2,124 parts, of which the first read of a window in the middle learns 1025..=2124: it stops
+    // inside that window's oldest part, and the oldest mark (step 2) lies one above it. The second
+    // read asks for the way to the end of what is known, not for a whole page (T10E-R-350).
+    let (parts, part_len, per) = (2_124u64, 256usize, 1_024u64);
+    let window = MAX_PAGE_BYTES as u64;
+    let events = monotone(parts, part_len, "b", "run");
+    with_capture("run", events, parts, |dir, host, capture| {
+        let fetch = HostFetch::new(Connection::open(dir, host.clone()));
+        for turn in 0..3 {
+            lock(capture).asks.clear();
+            let got = fetch
+                .earlier(Some("run"), parts, "b", window, 2 * window)
+                .expect("window");
+            expect_parts(&got, per, part_len);
+            let asks = lock(capture).asks.clone();
+            let &(before, limit) = asks.last().expect("asked");
+            let lowest = before - u64::from(limit);
+            // The window's oldest event is 1,025.
+            let below = (per + 1) - lowest;
+            assert!(
+                turn == 0 || below < step_after(1_100),
+                "read {turn}: {below} older than its own: {asks:?}"
+            );
+        }
+    });
+}
+
 fn late_item(seq: u64) -> Value {
     match seq {
         1 => inline_part(seq, "b", 0, "ABxx"),
