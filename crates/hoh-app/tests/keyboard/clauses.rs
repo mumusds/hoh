@@ -520,9 +520,9 @@ struct Seat {
     tap: Option<PathBuf>,
     /// The host's last event in the last look at them.
     since: Option<u64>,
-    /// Where hoh's own bytes begin behind a change of size that no look has judged yet, and how many were judged.
+    /// Where hoh's own bytes begin behind a change of size that no look has judged yet, and the parts that were judged.
     changed: Option<usize>,
-    judged: usize,
+    judged: Vec<(usize, usize)>,
 }
 
 impl Seat {
@@ -547,7 +547,7 @@ impl Seat {
             tap,
             since: None,
             changed: None,
-            judged: 0,
+            judged: Vec::new(),
         })
     }
 
@@ -578,11 +578,12 @@ impl Seat {
     /// End hoh. What it drew first was judged at every size the terminal had but the first (S3-30).
     fn close(&mut self) -> R {
         let changes = self.eyes.sizes.len() - 1;
-        if self.judged != changes {
-            let judged = self.judged;
+        let judged = self.judged.len();
+        if judged != changes {
             return Err(format!("{changes} changes of size, {judged} judged").into());
         }
-        in_time("the end", WAIT, |_| self.client.close())
+        in_time("the end", WAIT, |_| self.client.close())?;
+        pictures::the_rest(&|| self.own(), &self.judged, Instant::now() + WAIT)
     }
 
     /// What hoh itself wrote so far: on a tmux path to the pane, elsewhere to the terminal.
@@ -609,8 +610,9 @@ impl Seat {
         if let Some(from) = self.changed.take() {
             let since = self.since.ok_or("no look before the change of size")?;
             let anew = pictures::judged(&|| self.own(), (from, since), &look, judge, end);
-            look.anew = Some(Rc::new(anew.map_err(|e| format!("{what}: {e}"))?));
-            self.judged += 1;
+            let anew = anew.map_err(|e| format!("{what}: {e}"))?;
+            self.judged.push((from, from + anew.bytes.len()));
+            look.anew = Some(Rc::new(anew));
         }
         Ok(look)
     }

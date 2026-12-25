@@ -77,8 +77,10 @@ fn whole(read: &dyn Fn() -> R<Vec<u8>>, from: usize, look: &Look, end: Instant) 
             return Ok(None);
         }
         seen.2 = look.made_of(new)?.to_string();
-        let (mut at, mut same) = (0, None);
-        while let (Some(end), _) = draw_end(&new[at..]) {
+        // Before the first clear the tap may begin in the middle of a draw.
+        let first = new.windows(CLEAR.len()).position(|some| some == CLEAR);
+        let (mut at, mut same) = (first.unwrap_or(new.len()), None);
+        while let (Some(end), _) = draw_end(&new[at..])? {
             at += end;
             let shown = look.made_of(&new[..at])?;
             if shown.texts(0..look.size().0) == pane && shown.cursor() == look.cursor() {
@@ -90,31 +92,64 @@ fn whole(read: &dyn Fn() -> R<Vec<u8>>, from: usize, look: &Look, end: Instant) 
     got.map_err(|e| format!("{e}; they show\n{}\nthe look is\n{look}", seen.borrow().2).into())
 }
 
+/// What ends the cells of every draw, also of one that changes none (ratatui-crossterm, the end of `draw`).
+const CELLS_END: &[u8] = b"\x1b[39m\x1b[49m\x1b[59m\x1b[0m";
 const CLEAR: &[u8] = b"\x1b[2J";
 const SHOW: &[u8] = b"\x1b[?25h";
 const HIDE: &[u8] = b"\x1b[?25l";
 
-/// Where the first draw in `bytes` ends, and whether anything is printed. ratatui (`apply_buffer_with_cursor`) writes the cells,
-/// then the cursor: shown, `ESC[?25h`, and put in its place, `ESC[<row>;<column>H`, or hidden, `ESC[?25l`; nothing comes behind it.
-fn draw_end(bytes: &[u8]) -> (Option<usize>, bool) {
-    let (mut at, mut shown, mut printed) = (0, false, false);
-    while let Some(byte) = bytes.get(at) {
-        let rest = &bytes[at..];
-        let last = rest.iter().skip(2).position(|b| (0x40..0x7f).contains(b));
-        let Some(length) = last.filter(|_| rest.starts_with(b"\x1b[")).map(|n| n + 3) else {
-            // Text, or a sequence that is cut off.
-            printed |= *byte != 0x1b;
-            (at, shown) = (at + 1, false);
-            continue;
-        };
-        let sequence = &rest[..length];
-        at += length;
-        if sequence == HIDE || (shown && sequence.ends_with(b"H")) {
-            return (Some(at), printed);
-        }
-        shown = sequence == SHOW;
+/// Where the first draw in `bytes` ends, if it does, and whether anything is printed. Its cells end with [`CELLS_END`]; at once
+/// behind that ratatui (`apply_buffer_with_cursor`) writes the cursor: shown and put in its place, `ESC[?25h ESC[<row>;<column>H`,
+/// or hidden, `ESC[?25l`. Anything else there is an error, and so is a cursor before it (S3-32): searched for, a missing end
+/// would be found in the next draw.
+fn draw_end(bytes: &[u8]) -> Result<(Option<usize>, bool), String> {
+    let find = |what: &[u8]| bytes.windows(what.len()).position(|some| some == what);
+    let cells = find(CELLS_END);
+    let said = |what: &str, at: usize| {
+        let from = String::from_utf8_lossy(&bytes[at..bytes.len().min(at + 40)]);
+        Err(format!("{what}: {from:?}"))
+    };
+    if let Some(at) = find(SHOW).into_iter().chain(find(HIDE)).min()
+        && cells.is_none_or(|cells| at < cells)
+    {
+        return said("the cursor before the end of a draw's cells", at);
     }
-    (None, printed)
+    let Some(at) = cells.map(|at| at + CELLS_END.len()) else {
+        return Ok((None, prints(bytes)));
+    };
+    let rest = &bytes[at..];
+    if rest.starts_with(HIDE) {
+        return Ok((Some(at + HIDE.len()), true));
+    }
+    let Some(place) = rest.strip_prefix(SHOW) else {
+        return match SHOW.starts_with(rest) || HIDE.starts_with(rest) {
+            true => Ok((None, true)),
+            false => said("a draw's end without the cursor", at),
+        };
+    };
+    let due = place.iter().enumerate().find(|(n, byte)| match n {
+        0 => **byte != 0x1b,
+        1 => **byte != b'[',
+        _ => !matches!(**byte, b'0'..=b'9' | b';'),
+    });
+    match due {
+        None => Ok((None, true)),
+        Some((n, b'H')) if n > 2 => Ok((Some(at + SHOW.len() + n + 1), true)),
+        Some(_) => said("the cursor is shown and not put in its place", at),
+    }
+}
+
+/// Whether there is text in `bytes`, or a sequence that is cut off.
+fn prints(bytes: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(rest) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
+        let last = rest.iter().skip(2).position(|b| (0x40..0x7f).contains(b));
+        match last.filter(|_| rest.starts_with(b"\x1b[")) {
+            Some(n) => at += n + 3,
+            None => return true,
+        }
+    }
+    false
 }
 
 /// The pictures in `bytes`, each from a clear to the end of the draw behind it. Behind a clear for which nothing was printed and
@@ -129,7 +164,7 @@ fn pictures(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
     let mut all = Vec::new();
     for two in at.windows(2) {
         let part = &bytes[two[0]..two[1]];
-        match draw_end(&part[CLEAR.len()..]) {
+        match draw_end(&part[CLEAR.len()..])? {
             (Some(end), _) => all.push(&part[..CLEAR.len() + end]),
             (None, false) => {}
             (None, true) => {
@@ -221,6 +256,31 @@ pub(super) fn judged(
     Ok(anew)
 }
 
+/// S3-33: hoh is gone, its last word is in its own bytes, and behind each judged part of them (from the change of size to its
+/// look) there is no clear before the next change, or the end: a picture that came into the tap behind the look was not judged.
+pub(super) fn the_rest(
+    read: &dyn Fn() -> R<Vec<u8>>,
+    judged: &[(usize, usize)],
+    end: Instant,
+) -> R {
+    if judged.is_empty() {
+        return Ok(());
+    }
+    let there = |bytes: &[u8], what: &[u8]| bytes.windows(what.len()).any(|some| some == what);
+    let all = until_by(end, "hoh's last word", || {
+        Ok(Some(read()?).filter(|bytes| there(bytes, b"\x1b[?1049l")))
+    })?;
+    for (n, (_, last)) in judged.iter().enumerate() {
+        let next = judged.get(n + 1).map_or(all.len(), |(from, _)| *from);
+        let rest = all.get(*last..next).ok_or("hoh's own bytes overlap")?;
+        if there(rest, CLEAR) {
+            let rest = String::from_utf8_lossy(rest);
+            return Err(format!("a picture behind the look that nobody judged: {rest:?}").into());
+        }
+    }
+    Ok(())
+}
+
 /// `look` as one draw of hoh's, from its clear on.
 fn drawn(look: &Look) -> Vec<u8> {
     let mut bytes = CLEAR.to_vec();
@@ -231,16 +291,45 @@ fn drawn(look: &Look) -> Vec<u8> {
     bytes
 }
 
+/// The end of a draw that leaves the cursor there; a draw that changes nothing is no more than this.
 fn end_at(cursor: Option<(u16, u16)>) -> Vec<u8> {
     match cursor {
-        Some((y, x)) => [SHOW, format!("\x1b[{};{}H", y + 1, x + 1).as_bytes()].concat(),
-        None => HIDE.to_vec(),
+        Some((y, x)) => {
+            let place = format!("\x1b[{};{}H", y + 1, x + 1);
+            [CELLS_END, SHOW, place.as_bytes()].concat()
+        }
+        None => [CELLS_END, HIDE].concat(),
     }
+}
+
+/// Draws with the cursor there that lack a part of their end, each with the next one behind it, which changes nothing and has it
+/// whole (S3-32).
+fn unended(cells: &[u8], cursor: Option<(u16, u16)>) -> Vec<(&'static str, Vec<u8>)> {
+    let end = end_at(cursor);
+    let word = &end[CELLS_END.len()..];
+    let mut all = vec![("its styles left on", [cells, word, &end].concat())];
+    if cursor.is_some() {
+        let place = &word[SHOW.len()..];
+        all.extend([
+            (
+                "the cursor not placed",
+                [cells, CELLS_END, SHOW, &end].concat(),
+            ),
+            (
+                "the cursor not shown",
+                [cells, CELLS_END, place, &end].concat(),
+            ),
+        ]);
+    } else {
+        all.push(("the cursor not hidden", [cells, CELLS_END, &end].concat()));
+    }
+    all
 }
 
 /// [`first`] refuses hoh's real bytes behind the change before `look` with one more picture before the right one, though the
 /// screen ends as it was: the last one of the size before, `old`; the right one, half; the right one with one wrong cell, which
-/// the next draw puts right. It accepts them with the clear twice.
+/// the next draw puts right; the right one without a part of its end, which the next draw has. It accepts them with the clear
+/// twice.
 pub(super) fn refuses(look: &Look, old: &Look, judge: &Judge) -> R {
     let anew = look.anew.as_ref().ok_or("not the first look of a size")?;
     let right = *pictures(&anew.bytes)?.last().ok_or("no picture")?;
@@ -258,6 +347,7 @@ pub(super) fn refuses(look: &Look, old: &Look, judge: &Judge) -> R {
         ("the old size", [&drawn(old), right].concat()),
         ("half of it", [&right[..cut], right].concat()),
     ];
+    wrong.extend(unended(cells, look.cursor()));
     for y in [0, look.size().0 - 1] {
         let at = format!("\x1b[{};1H", y + 1).into_bytes();
         let text = look.text(y);
@@ -438,6 +528,86 @@ mod tests {
             }
         }
         assert!(other.is_empty(), "not as due: {other:#?}");
+        Ok(())
+    }
+
+    /// S3-32 (T07S3-R-500): where a draw ends is asked, not searched: what is missing there is not taken from the next draw.
+    #[test]
+    fn t07s4b2c_judge_negative_an_end_of_a_draw_left_out() -> R {
+        let mut other = Vec::new();
+        for cursor in [Some((28, 2)), None] {
+            let cells = [CLEAR, b"\x1b[2;3Htext"].concat();
+            let right = [&cells[..], &end_at(cursor)].concat();
+            // Whole, and whole with a draw behind it that changes nothing: one picture, up to its own end.
+            for bytes in [right.clone(), [&right[..], &end_at(cursor)].concat()] {
+                if pictures(&bytes) != Ok(vec![&right[..]]) {
+                    other.push((cursor, "whole".to_owned()));
+                }
+            }
+            for (what, bytes) in unended(&cells, cursor) {
+                if pictures(&bytes).is_ok() {
+                    other.push((cursor, what.to_owned()));
+                }
+            }
+            // Cut off anywhere in its end: not finished, and never an end.
+            for cut in cells.len()..right.len() {
+                let part = &right[CLEAR.len()..cut];
+                if draw_end(part) != Ok((None, true)) || pictures(&right[..cut]).is_ok() {
+                    other.push((cursor, format!("cut at {cut}")));
+                }
+            }
+        }
+        assert!(other.is_empty(), "not as due: {other:?}");
+        Ok(())
+    }
+
+    /// S3-33 (T07S3-R-502): the tap looked whole at the look, and was not: a picture came into it later, up to the next change of
+    /// size or to the end of the session.
+    #[test]
+    fn t07s4b2c_judge_negative_a_picture_late_in_the_tap() -> R {
+        let (right, _) = made(16, 30, events(1..=3))?;
+        let old = made(16, 20, events(1..=3))?.0;
+        let line = [b"\x1b[3;1Ha line", &end_at(Some((15, 2)))[..]].concat();
+        let (n, left) = (right.len(), b"\x1b[?1049l");
+        let said = |parts: &[&[u8]], judged: &[(usize, usize)]| {
+            let bytes = parts.concat();
+            the_rest(&|| Ok(bytes.clone()), judged, Instant::now() + QUIET)
+        };
+        // Two changes of size, each with its picture and a line drawn later.
+        let two = [(1, 1 + n), (1 + n + line.len(), 1 + n + line.len() + n)];
+        said(&[b"0", &right, &line, &right, &line, left], &two)?;
+        said(&[b"0", &right, &old, left], &[])?;
+        for (what, parts, judged) in [
+            (
+                "before the end",
+                &[b"0", &right[..], &old, left][..],
+                &two[..1],
+            ),
+            (
+                "before the next change",
+                &[b"0", &right, &old, &right, left],
+                &[(1, 1 + n), (1 + n + old.len(), 1 + n + old.len() + n)],
+            ),
+            ("no last word", &[b"0", &right, &line], &two[..1]),
+        ] {
+            assert!(said(parts, judged).is_err(), "accepted: {what}");
+        }
+        Ok(())
+    }
+
+    /// S3-34 (T07S3-R-501): the child has its session, but it is looked at behind the limit.
+    #[test]
+    fn t07s4b2c_judge_negative_a_session_seen_behind_the_limit() -> R {
+        let mut child = std::process::Command::new("setsid")
+            .args(["sleep", "30"])
+            .spawn()?;
+        let what = std::ffi::OsStr::new("sleep");
+        let led = |left| world::leads_by(child.id(), what, false, Instant::now() + left);
+        let (there, late) = (led(WAIT), led(Duration::ZERO));
+        child.kill()?;
+        child.wait()?;
+        there?;
+        assert!(late.is_err(), "a yes behind the limit");
         Ok(())
     }
 
