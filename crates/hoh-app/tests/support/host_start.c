@@ -8,6 +8,8 @@
  *   T10RSS_CLOSE=<n>         in the host's image that has a mark (n = 2, where the descriptor is opened too) or has none
  *                            (n = 1) the first close of descriptor 9 closes it and fails with EIO.
  *   T10RSS_NO_NAME=<errno>   a process cannot write its own name: /proc/self/comm opens for reading only.
+ *   T10RSS_NO_START=<n> <k>  in the host's image that has a mark (n = 2) or has none (n = 1) the first k opens of its own
+ *                            /proc/<pid>/stat fail with EIO: it cannot read its start time.
  * Everything else goes to the kernel and libc as it is.
  */
 #define _GNU_SOURCE
@@ -20,7 +22,7 @@
 #include <string.h>
 #include <unistd.h>
 
-static int closes;
+static int closes, unread;
 
 __attribute__((constructor)) static void started(int argc, char **argv) {
     const char *new = getenv("T10RSS_NEW"), *old = getenv("T10RSS_OLD"), *starts = getenv("T10RSS_STARTS");
@@ -31,6 +33,10 @@ __attribute__((constructor)) static void started(int argc, char **argv) {
         if (mark) dup2(0, 9);
         closes = 1;
     }
+    const char *hidden = getenv("T10RSS_NO_START");
+    int image = 0, opens = 0;
+    if (hidden && strcmp(first, "__host") == 0 && sscanf(hidden, "%d %d", &image, &opens) == 2 && image == (mark ? 2 : 1))
+        unread = opens;
     if (!starts) return;
     char line[1024];
     int length = snprintf(line, sizeof line, "%d %s %s %s\n", (int)getpid(), first, limit ? limit : "unset",
@@ -57,6 +63,13 @@ int open64(const char *file, int flags, ...) {
     const char *with = getenv("T10RSS_NO_NAME");
     if (with && (flags & O_ACCMODE) != O_RDONLY && strcmp(file, "/proc/self/comm") == 0) {
         errno = atoi(with);
+        return -1;
+    }
+    char own[64];
+    snprintf(own, sizeof own, "/proc/%d/stat", (int)getpid());
+    if (unread > 0 && strcmp(file, own) == 0) {
+        unread--;
+        errno = EIO;
         return -1;
     }
     int (*real)(const char *, int, ...) = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open64");

@@ -155,8 +155,8 @@ impl Env {
     }
 
     /// Every process host `pid`, not started by a client, has started so far (its WAL self-test's probe at least) saw
-    /// `limit` and no mark.
-    fn children_saw(&self, pid: u32, limit: &str) -> R {
+    /// `limit` and `mark`.
+    fn children_saw(&self, pid: u32, limit: &str, mark: &str) -> R {
         let all = std::fs::read(self.path("starts"))?;
         let all = String::from_utf8_lossy(&all);
         let (host, image) = (format!("{pid} "), format!("{pid} __host "));
@@ -166,10 +166,10 @@ impl Env {
         assert!(!children.is_empty(), "host {pid} started nothing");
         let other: Vec<_> = children
             .iter()
-            .filter(|l| l.splitn(3, ' ').nth(2) != Some(&format!("{limit} unset")))
+            .filter(|l| l.splitn(3, ' ').nth(2) != Some(&format!("{limit} {mark}")))
             .map(|l| l.split(' ').nth(1))
             .collect();
-        assert!(other.is_empty(), "saw another limit or a mark: {other:?}");
+        assert!(other.is_empty(), "saw another limit or mark: {other:?}");
         Ok(())
     }
 
@@ -519,19 +519,18 @@ fn t10rss_r203_a_host_its_client_started_is_stopped_when_its_test_fails() -> R {
     Ok(())
 }
 
-/// T10RSS-R-201: only the process a mark names, by its pid and its start time, believes it. A mark of any other leaves
-/// the user's limit the user's, for the host and for what it starts, and is handed on to nobody.
+/// T10RSS-R-201, R-302: only the process a mark names, by its pid and its start time, believes it. A mark of any other
+/// leaves the user's limit the user's, for the host and for what it starts, and is a variable of the user's itself.
 #[test]
 fn t10rss_r201_a_mark_of_another_process_says_nothing_of_a_limit() -> R {
-    let its_start = "$(cut -d' ' -f22 /proc/$$/stat)";
     for (mark, limit) in [
         // This process: by its pid alone, at another time, and itself, but beside another limit.
-        ("$$".to_owned(), Some("4")),
-        ("$$ 1 4 hoh".to_owned(), Some("4")),
-        (format!("$$ {its_start} 4 hoh"), Some("7")),
-        ("1 1 4 hoh".to_owned(), Some("4")),
-        ("$$ 1 4 hoh".to_owned(), None),
-        ("1 1 4 hoh".to_owned(), None),
+        ("$$", Some("4")),
+        ("$$ 1 4 hoh", Some("4")),
+        ("$$ $(cut -d' ' -f22 /proc/$$/stat) 4 hoh", Some("7")),
+        ("1 1 4 hoh", Some("4")),
+        ("$$ 1 4 hoh", None),
+        ("1 1 4 hoh", None),
     ] {
         let env = Env::new()?;
         let mut command = env.through_sh(&format!("export {MARK}=\"{mark}\""), &env.by_hand());
@@ -539,10 +538,20 @@ fn t10rss_r201_a_mark_of_another_process_says_nothing_of_a_limit() -> R {
         let host = env.start(&mut command)?;
         let images = if limit.is_some() { 1 } else { 2 };
         assert_eq!(env.starts(host.pid())?, images, "{mark}, {limit:?}");
-        let own = format!("{LIMIT}={}", limit.unwrap_or("4"));
         let set = host.environment()?;
-        assert!(set.iter().any(|set| set == own.as_str()), "{mark}");
-        env.children_saw(host.pid(), limit.unwrap_or("unset"))?;
+        let own = |name: &str| {
+            let name = format!("{name}=");
+            let mut its = set
+                .iter()
+                .filter_map(|set| set.to_str()?.strip_prefix(&name));
+            its.next().unwrap_or("unset").to_owned()
+        };
+        assert_eq!(own(LIMIT), limit.unwrap_or("4"), "{mark}");
+        // One that ran itself again has a mark of its own by now, and keeps both to itself.
+        match limit {
+            Some(limit) => env.children_saw(host.pid(), limit, &own(MARK))?,
+            None => env.children_saw(host.pid(), "unset", "unset")?,
+        }
     }
     // The user's limit in glibc's other place.
     let env = Env::new()?;
@@ -552,15 +561,65 @@ fn t10rss_r201_a_mark_of_another_process_says_nothing_of_a_limit() -> R {
         .env(MARK, "1 1 4 hoh");
     let host = env.start(&mut command)?;
     assert_eq!(env.starts(host.pid())?, 1);
-    env.children_saw(host.pid(), "unset")?;
-    // A process that is no host hands no mark on either: the client, to the host it starts.
+    env.children_saw(host.pid(), "unset", "1 1 4 hoh")?;
+    // So it is for a process that is no host: the client, and the host it starts.
     let env = Env::new()?;
     env.refused(env.by_client()?.env(LIMIT, "4").env(MARK, "1 1 4 hoh"))?;
     let pid = env.announced().ok_or("no host")?;
-    let set = names(&environment(pid)?);
+    let set = environment(pid)?;
     assert_eq!(env.starts(pid)?, 1);
-    assert!(set.iter().any(|name| name == LIMIT), "{set:?}");
-    assert!(!set.iter().any(|name| name == MARK), "{set:?}");
+    for kept in [format!("{LIMIT}=4"), format!("{MARK}=1 1 4 hoh")] {
+        assert!(set.iter().any(|set| *set == *kept), "{:?}", names(&set));
+    }
+    Ok(())
+}
+
+/// T10RSS-R-303: a host that cannot read its own start time tries again. With a mark in its environment that it cannot
+/// judge, nobody knows whose the limit is: it does not start, and says so. Without one it goes on without a limit.
+#[test]
+fn t10rss_r303_a_host_that_cannot_judge_a_mark_does_not_start() -> R {
+    // Its first two reads fail: the third counts, in either image.
+    for image in [1, 2] {
+        let env = Env::new()?;
+        let mut command = env.by_hand();
+        let host = env.start(command.env("T10RSS_NO_START", format!("{image} 2")))?;
+        has_its_own_limit(host.pid(), &given(&command))?;
+        assert_eq!(env.starts(host.pid())?, 2);
+        env.children_saw(host.pid(), "unset", "unset")?;
+    }
+    // All of them: with its own mark, and with the user's stale one.
+    for (image, mark) in [(2, None), (2, Some("1 1 4 hoh"))] {
+        let env = Env::new()?;
+        let mut command = env.by_hand();
+        command.env("T10RSS_NO_START", format!("{image} 3"));
+        mark.map(|mark| command.env(MARK, mark).env(LIMIT, "4"));
+        let end = env.refused(&mut command)?;
+        let said = String::from_utf8_lossy(&end.stderr);
+        assert_eq!(end.status.code(), Some(1), "{mark:?}: {said}");
+        let line = said.strip_suffix('\n').unwrap_or_default();
+        assert!(
+            line.starts_with("hoh host: ") && line.contains("start time") && !line.contains('\n'),
+            "{mark:?}: {said:?}"
+        );
+        assert_eq!(env.announced(), None);
+        let starts = std::fs::read_to_string(env.path("starts"))?;
+        assert!(
+            starts.lines().all(|l| l.contains(" __host ")),
+            "it started something"
+        );
+    }
+    // Without a mark.
+    let env = Env::new()?;
+    let mut command = env.by_hand();
+    let host = env.start(command.env("T10RSS_NO_START", "1 3"))?;
+    same_environment(&host.environment()?, &given(&command));
+    assert_eq!(env.starts(host.pid())?, 1);
+    host.stop()?;
+    let said = env.logged("arenas")?;
+    assert!(
+        matches!(&said[..], [line] if line.contains("start time")),
+        "{said:?}"
+    );
     Ok(())
 }
 
@@ -646,7 +705,7 @@ fn t10rss_r204_what_the_first_close_met_is_said() -> R {
         assert_eq!(env.starts(host.pid())?, image, "images");
         let set = names(&host.environment()?);
         assert_eq!(set.iter().any(|name| name == LIMIT), limit.is_some());
-        env.children_saw(host.pid(), "unset")?;
+        env.children_saw(host.pid(), "unset", "unset")?;
         host.stop()?;
         let said = env.logged("descriptors inherited")?;
         assert!(
