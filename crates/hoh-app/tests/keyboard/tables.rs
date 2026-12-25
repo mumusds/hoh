@@ -146,11 +146,27 @@ fn committed() -> R<Vec<Vec<u8>>> {
     paths.map(read).collect()
 }
 
+/// The tables in `raw`, which have the same sequences in the same order: a [`RawCommittedTable`] has a map of them, and there
+/// the order is gone (S3-28).
 fn read(raw: &[Vec<u8>]) -> R<Vec<RawCommittedTable>> {
-    let tables = raw.iter();
-    Ok(tables
-        .map(|raw| RawCommittedTable::from_json_bytes(raw))
-        .collect())
+    #[derive(serde::Deserialize)]
+    struct Ordered {
+        sequences: Vec<Entry>,
+    }
+    #[derive(serde::Deserialize, PartialEq)]
+    struct Entry {
+        item: Vec<u32>,
+    }
+    let ordered = |raw: &Vec<u8>| serde_json::from_slice::<Ordered>(raw);
+    let mut all = raw.iter().map(ordered);
+    let first = all.next().ok_or("no width table")??.sequences;
+    for other in all {
+        if other?.sequences != first {
+            return Err("the width tables disagree on the sequences or their order".into());
+        }
+    }
+    let table = |raw: &Vec<u8>| RawCommittedTable::from_json_bytes(raw);
+    Ok(raw.iter().map(table).collect())
 }
 
 /// `text` as it must be drawn, each piece with its columns, by the independent classifier (`tools/width-oracle`): a grapheme
