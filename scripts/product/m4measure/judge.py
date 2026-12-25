@@ -223,9 +223,13 @@ def after_settle(times: list[int], seen: dict) -> list[int]:
 def paste_rss(ticks: list[dict], seen: dict) -> dict:
     """AC-015-03 "release 未完成 paste RSS 增量合格" from the sampler's raw ticks (rss_poll.py) and what the outer terminal
     recorded (`m4_measure paste`, paste.json): the largest VmRSS of the TUI from the paste's first byte to the end of the
-    settle window minus the largest of the idle window before it is at most 16 MiB.
+    settle window minus the largest of the idle window before it is at most 16 MiB; and so is the kernel's own peak.
 
     - Windows: idle, paste and settle in order, idle >= 3 s, settle >= 2 s, the end marker and the key after them.
+    - The high-water mark (S5B-N1): the whole paste takes less than two ticks to read, so a peak between them is in no
+      tick. The terminal reads the TUI's VmHWM between the idle window and the paste, and between the settle window and
+      the end marker. The second minus the idle window's largest VmRSS is at most 16 MiB too, unless the mark did not
+      rise between the two: then a peak of the TUI's start is above everything the paste took (PASTE_HWM).
     - The paste: its start marker and all 64 MiB written, the last byte included (PASTE_SHORT).
     - One TUI: every tick of the run is of the pid and start time the terminal read before and after (PASTE_IDENTITY).
     - Coverage, as rss_bounds judges it (R-101, R-102: a 100 ms schedule; adjacent gap <= 2 intervals, mean interval
@@ -243,7 +247,9 @@ def paste_rss(ticks: list[dict], seen: dict) -> dict:
 def _paste_rss(ticks, seen):
     stamps = [seen['idle']['from_ns'], seen['idle']['to_ns'], seen['paste']['from_ns'], seen['paste']['to_ns'],
               seen['settle']['from_ns'], seen['settle']['to_ns'], seen['end_marker_ns'], seen['key_ns']]
-    if not all(_int(s) for s in stamps) or stamps != sorted(stamps):
+    marks = [seen['hwm']['idle'], seen['hwm']['settle']]
+    order = [*stamps[:2], marks[0]['read_ns'], *stamps[2:6], marks[1]['read_ns'], *stamps[6:]]
+    if not all(_int(s) for s in order) or order != sorted(order):
         return result('FAIL', 'PASTE_WINDOW', part='order')
     for name, least in PASTE_WINDOW_NS.items():
         if seen[name]['to_ns'] - seen[name]['from_ns'] < least:
@@ -254,6 +260,14 @@ def _paste_rss(ticks, seen):
     own = _identity(seen['tui'])
     if own is None or _identity(seen['tui_after']) != own:
         return result('FAIL', 'PASTE_IDENTITY', part='terminal')
+    for name, mark in zip(('idle', 'settle'), marks):
+        if _identity(mark) != own:
+            return result('FAIL', 'PASTE_IDENTITY', part='hwm')
+        if not _int(mark['vm_hwm_kib']) or mark['vm_hwm_kib'] <= 0:
+            return result('FAIL', 'SAMPLE_INVALID', part=name)
+    hwm_idle, hwm_settle = (mark['vm_hwm_kib'] for mark in marks)
+    if hwm_settle < hwm_idle:
+        return result('FAIL', 'PASTE_HWM', part='fell', hwm_idle_kib=hwm_idle, hwm_settle_kib=hwm_settle)
     times = []
     for index, tick in enumerate(ticks):
         if tick['source'] != RSS_SOURCE:
@@ -291,9 +305,12 @@ def _paste_rss(ticks, seen):
     idle, during = max(rss['idle']), max(rss['paste'])
     facts = {'idle_max_kib': idle, 'paste_max_kib': during, 'delta_kib': during - idle, 'limit_kib': PASTE_LIMIT_KIB,
              'idle_ticks': len(rss['idle']), 'paste_ticks': len(rss['paste']), 'max_gap_ns': gap,
-             'paste_ns': stamps[3] - stamps[2]}
+             'paste_ns': stamps[3] - stamps[2], 'hwm_idle_kib': hwm_idle, 'hwm_settle_kib': hwm_settle,
+             'hwm_rise_kib': hwm_settle - hwm_idle, 'hwm_delta_kib': hwm_settle - idle}
     if during - idle > PASTE_LIMIT_KIB:
         return result('FAIL', 'PASTE_RSS', **facts)
+    if hwm_settle > hwm_idle and hwm_settle - idle > PASTE_LIMIT_KIB:
+        return result('FAIL', 'PASTE_HWM', **facts)
     return result('PASS', **facts)
 
 
