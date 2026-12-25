@@ -237,7 +237,7 @@ class MeasureIsolation(unittest.TestCase):
         # C5FIX-400: when the interrupted set's group is still not empty after the tool's bound, its restriction may still
         # land: the intent stays (with the group), the tool says so and exits non-zero; a later restore waits for that
         # group to be gone, then sets every unit back, reads it back and removes the intent.
-        rc,err=self.interrupt_while_root_command_hangs(4,group_s=1)
+        rc,err=self.interrupt_while_root_command_hangs(4,group_s=1,stall_s=3.5)
         self.assertNotEqual(rc,0,err);self.assertTrue(self.intent.exists(),f'the intent went with a group left: {err}')
         self.assertIn('not reaped',err)
         self.assertEqual(self.cpus()['session-3.scope'],'4-11','the late restriction landed')
@@ -256,6 +256,7 @@ class MeasureIsolation(unittest.TestCase):
         end=time.monotonic()+30
         while not any(x.startswith('hang ') for x in self.sets()):
             self.assertLess(time.monotonic(),end,'the set never started');time.sleep(0.05)
+        time.sleep(4.5)  # a loaded machine: the signal comes this long after the command began (FLAKED2-OOS-2)
         p.send_signal(signal.SIGTERM)
         while not any(x.startswith("set session-c1.scope '' ") for x in self.sets()):
             self.assertLess(time.monotonic(),end,'the rollback never started');time.sleep(0.02)
@@ -305,6 +306,7 @@ class MeasureIsolation(unittest.TestCase):
         end=time.monotonic()+30
         while not any(x.startswith('hang ') for x in self.sets()):
             self.assertLess(time.monotonic(),end,'the set never started');time.sleep(0.05)
+        time.sleep(6.5)  # a loaded machine: the signal comes this long after the command began (FLAKED2-OOS-2)
         p.send_signal(signal.SIGTERM)
         while not mark.exists():
             self.assertLess(time.monotonic(),end,'the groups were never written');time.sleep(0.02)
