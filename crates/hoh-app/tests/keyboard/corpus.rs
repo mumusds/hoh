@@ -3,7 +3,7 @@
 //! `test_015_01_corpus_<path>` in the tui-pty check only.
 //!
 //! The test writes the list of slots; a debug build of `hoh` started with `HOH_DEBUG_TUI_CORPUS` draws them, a frame of
-//! 48 slots at a time, through the product's canvas and backend (`tui/corpus.rs` in hoh-client), asking `CSI 6n` before
+//! 48 rows at a time, through the product's canvas and backend (`tui/corpus.rs` in hoh-client), asking `CSI 6n` before
 //! every `MoveTo` and at the end of a frame. The expected spans are the independent classifier's (`tools/width-oracle`)
 //! from the four committed raw tables, computed once per run; nothing here measures a text. Per item:
 //! - (a) the bytes hoh sent at the slot are the item's, or its ASCII fallback's, and the ruler's;
@@ -21,7 +21,9 @@
 //! On the direct and ssh paths the terminal is this test's vt100 and answers the reports, and the bytes are those that
 //! arrived at it. On the tmux paths tmux answers, and the bytes are hoh's own record of what it wrote to the pane.
 //!
-//! An item whose grapheme the ruler would join is drawn without one, found per item ([`Item::of`]).
+//! An item whose grapheme the ruler would join is drawn without one inside, found per item ([`Item::of`]).
+//! Every wide, verbatim item appears twice in its frame. Its second copy ends at the screen edge. Its ruler is a
+//! separate canvas slot at the beginning of the following row, before any interior slot (CR048-001).
 
 use super::WAIT;
 use super::transport::{self, Kind, Launched, Slave};
@@ -41,7 +43,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
-const ROWS: u16 = 24;
+const ROWS: u16 = 48;
 const COLUMNS: u16 = 180;
 /// Where the slots of a row start, never at column 0; each holds the longest fallback (76 columns) and the ruler.
 const STARTS: [u16; 2] = [4, 92];
@@ -102,6 +104,10 @@ impl Item {
             shown,
             span,
         })
+    }
+
+    fn needs_edge(&self) -> bool {
+        self.span >= 2 && !self.fallback()
     }
 
     fn fallback(&self) -> bool {
@@ -213,6 +219,24 @@ struct Placed {
     item: Item,
 }
 
+impl Placed {
+    fn edge(&self) -> bool {
+        self.column + self.item.span == COLUMNS
+    }
+
+    fn inside(&self) -> bool {
+        STARTS.contains(&self.column)
+    }
+
+    fn width(&self) -> u16 {
+        if self.inside() { SLOT } else { self.item.span }
+    }
+
+    fn contains(&self, row: u16, column: u16) -> bool {
+        row == self.row && (self.column..self.column + self.width()).contains(&column)
+    }
+}
+
 /// What hoh is told to draw: a slot, code points and whether the ruler follows.
 #[derive(Clone, Debug)]
 struct Slot {
@@ -228,8 +252,12 @@ impl Slot {
         Slot {
             row: placed.row,
             column: placed.column,
-            width: SLOT,
-            key: placed.item.key.clone(),
+            width: placed.width(),
+            key: if placed.column == 0 {
+                "007C".into()
+            } else {
+                placed.item.key.clone()
+            },
             ruler: placed.item.ruler,
         }
     }
@@ -249,6 +277,44 @@ fn place(items: &[Item]) -> Vec<Vec<Placed>> {
                 .collect()
         })
         .collect()
+}
+
+/// Keep the ordinary pair of interior slots for narrow items and fallbacks. For a wide item the second slot
+/// instead ends at C. Its ruler gets the first column of the next row to itself, including on the last row.
+fn with_edges(items: &[Item]) -> Vec<Vec<Placed>> {
+    let (wide, ordinary): (Vec<_>, _) = items.iter().cloned().partition(Item::needs_edge);
+    let mut frames = place(&ordinary);
+    for chunk in wide.chunks(usize::from(ROWS - 1)) {
+        let mut frame = Vec::with_capacity(chunk.len() * 3);
+        for (row, item) in (0..).zip(chunk) {
+            frame.push(Placed {
+                row,
+                column: STARTS[0],
+                item: item.clone(),
+            });
+            frame.push(Placed {
+                row,
+                column: COLUMNS - item.span,
+                item: Item {
+                    ruler: false,
+                    ..item.clone()
+                },
+            });
+            frame.push(Placed {
+                row: row + 1,
+                column: 0,
+                item: Item {
+                    key: item.key.clone(),
+                    text: RULER.into(),
+                    shown: RULER.into(),
+                    span: 1,
+                    ruler: false,
+                },
+            });
+        }
+        frames.push(frame);
+    }
+    frames
 }
 
 /// The list hoh reads: `frame row column width key ruler` a line.
@@ -392,11 +458,45 @@ impl vt100::Callbacks for Answers {
     }
 }
 
+/// On tmux paths it is the pane that answers hoh. Watch the outer cursor as the bytes arrive too, before
+/// tmux can move it away. A prefix at column C is insufficient: all the cluster's cells must already be there.
+struct AtEdge {
+    column: u16,
+    text: String,
+    pending: bool,
+    ruled: bool,
+}
+
+impl AtEdge {
+    fn whole(&self, screen: &vt100::Screen, row: u16) -> bool {
+        let mut rest = self.text.as_str();
+        let mut x = self.column;
+        while x < COLUMNS {
+            let (text, span) = match Cell::at(screen, row, x) {
+                Cell::One(text) => (text, 1),
+                Cell::Wide(text)
+                    if x + 1 < COLUMNS && Cell::at(screen, row, x + 1) == Cell::Rest =>
+                {
+                    (text, 2)
+                }
+                _ => return false,
+            };
+            let Some(tail) = rest.strip_prefix(text) else {
+                return false;
+            };
+            rest = tail;
+            x += span;
+        }
+        rest.is_empty()
+    }
+}
+
 /// The outer terminal: a PTY whose master this test reads itself, frame by frame, into a vt100 that answers.
 struct Wire {
     master: std::fs::File,
     slave: OwnedFd,
     parser: vt100::Parser<Answers>,
+    edges: Vec<AtEdge>,
     /// Bytes read since the last step, on the paths where hoh's own bytes arrive here.
     received: Vec<u8>,
 }
@@ -433,6 +533,7 @@ impl Wire {
                 Answers::default(),
             ),
             received: Vec::new(),
+            edges: Vec::new(),
         })
     }
 
@@ -447,7 +548,33 @@ impl Wire {
         }
         let mut chunk = [0u8; 16384];
         let n = self.master.read(&mut chunk)?;
-        self.parser.process(&chunk[..n]);
+        if self.edges.is_empty() {
+            self.parser.process(&chunk[..n]);
+        } else {
+            // A wide cluster ends in UTF-8, the mark in ASCII. Splitting here also works across read boundaries.
+            for part in chunk[..n].split_inclusive(|b| b & 0xc0 == 0x80 || *b == b'|') {
+                self.parser.process(part);
+                let screen = self.parser.screen();
+                let (row, column) = screen.cursor_position();
+                if column == COLUMNS
+                    && part.last().is_some_and(|b| b & 0xc0 == 0x80)
+                    && let Some(edge) = self.edges.get_mut(usize::from(row))
+                    && edge.whole(screen, row)
+                    && matches!(Cell::at(screen, row + 1, 0), Cell::Never | Cell::One(" "))
+                {
+                    edge.pending = true;
+                }
+                if column == 1
+                    && row > 0
+                    && part.ends_with(b"|")
+                    && let Some(edge) = self.edges.get_mut(usize::from(row - 1))
+                {
+                    edge.ruled = edge.pending
+                        && edge.whole(screen, row - 1)
+                        && Cell::at(screen, row, 0) == Cell::One(RULER);
+                }
+            }
+        }
         self.received.extend_from_slice(&chunk[..n]);
         let replies = std::mem::take(&mut self.parser.callbacks_mut().replies);
         self.master.write_all(&replies)?;
@@ -567,7 +694,7 @@ impl Session {
 
     /// Frame `n`, and what hoh read after the reports of the frame before.
     pub(super) fn frame(&mut self, n: usize) -> R<(Record, String)> {
-        let line = self.next_line()?;
+        let mut line = self.next_line()?;
         let text = |name: &str| -> R<String> {
             Ok(line[name]
                 .as_str()
@@ -582,13 +709,14 @@ impl Session {
             )
             .into());
         }
+        let late = text("late")?;
         let record = Record {
             clear: text("clear")?,
             items: text("items")?,
-            heads: serde_json::from_value(line["heads"].clone())?,
             reports: text("reports")?,
+            heads: serde_json::from_value(line["heads"].take())?,
         };
-        Ok((record, text("late")?))
+        Ok((record, late))
     }
 
     /// Everything of the frame was seen: hoh may draw the next one. Whatever hoh reads before this key is a report.
@@ -841,14 +969,17 @@ struct Seen<'a> {
     before: &'a Before,
     outer: &'a Outer<'a>,
     pane: Option<&'a [String]>,
+    edges: &'a [AtEdge],
 }
 
 /// The columns of a row whose blanks are the slot's at `column`.
 fn around(column: u16) -> std::ops::Range<u16> {
-    if column == STARTS[0] {
-        0..STARTS[1]
+    if column == 0 {
+        0..1
+    } else if column < STARTS[1] {
+        1..STARTS[1]
     } else {
-        column..COLUMNS
+        STARTS[1]..COLUMNS
     }
 }
 
@@ -869,8 +1000,7 @@ fn stray(seen: &Seen, row: u16, mut columns: impl Iterator<Item = u16>) -> Optio
 
 /// The heads hoh's canvas put into the slot, each with the columns it claimed.
 fn heads<'a>(claims: &'a [Claim], placed: &Placed) -> Vec<(&'a str, u16)> {
-    let Placed { row, column, .. } = placed;
-    let here = |claim: &&Claim| claim.0 == *row && (*column..column + SLOT).contains(&claim.1);
+    let here = |claim: &&Claim| placed.contains(claim.0, claim.1);
     let heads = claims.iter().filter(here).flat_map(|claim| &claim.2);
     heads.map(|(text, n)| (text.as_str(), *n)).collect()
 }
@@ -902,9 +1032,9 @@ fn outer_problem(seen: &Seen, placed: &Placed) -> Option<String> {
     let after = end + u16::from(item.ruler);
     let (mut x, mut held) = (*column, String::new());
     while x < end {
-        let (text, columns) = match (cell(x), cell(x + 1)) {
-            (Cell::One(text), _) => (text, 1),
-            (Cell::Wide(text), Cell::Rest) => (text, 2),
+        let (text, columns) = match cell(x) {
+            Cell::One(text) => (text, 1),
+            Cell::Wide(text) if x + 1 < end && cell(x + 1) == Cell::Rest => (text, 2),
             _ => break,
         };
         held.push_str(text);
@@ -915,7 +1045,7 @@ fn outer_problem(seen: &Seen, placed: &Placed) -> Option<String> {
     let blanks = around(*column).filter(|x| !(*column..after).contains(x));
     let stray = stray(seen, *row, blanks);
     (!whole || !ruler || stray.is_some()).then(|| {
-        let cells = &cells[usize::from(*column)..usize::from(after + 2)];
+        let cells = &cells[usize::from(*column)..usize::from((after + 2).min(COLUMNS))];
         format!("the outer terminal's cells from column {column}: {cells:?}, a stray at {stray:?}")
     })
 }
@@ -991,11 +1121,17 @@ fn judge(frame: &[Placed], seen: &Seen) -> Judged {
             };
         }
     };
-    let slot_of = |run: &Run| {
-        frame
-            .iter()
-            .position(|p| p.row == run.row && (p.column..p.column + SLOT).contains(&run.column))
+    // Index this frame once. Both the output runs and the canvas claims may be split within a slot.
+    let mut slots = [[None; 3]; ROWS as usize];
+    let region = |x| usize::from(x != 0) + usize::from(x >= STARTS[1]);
+    for (i, p) in frame.iter().enumerate() {
+        let old = slots[usize::from(p.row)][region(p.column)].replace(i);
+        assert!(old.is_none(), "overlapping slots at {p:?}");
+    }
+    let slot_at = |row: u16, col| {
+        slots.get(usize::from(row))?[region(col)].filter(|i| frame[*i].contains(row, col))
     };
+    let slot_of = |run: &Run| slot_at(run.row, run.column);
     // The first question comes before any text: the cursor is where the frame before left it. Blanks are one column each.
     let mut due: Vec<Due> = vec![(Some(seen.before.cursor), None)];
     let after = |run: &Run, columns: usize| (run.row, run.column + columns as u16);
@@ -1005,8 +1141,35 @@ fn judge(frame: &[Placed], seen: &Seen) -> Judged {
     // There is no text between the last question of the blanking and the first of the items: of these two, one answer missing
     // and the other given twice are the same bytes as each given once.
     due.push((due[due.len() - 1].0, None));
-    for run in &items {
+    // Assign each run once. In a packed frame, searching every slot again for every item would be cubic.
+    let mut by_slot = vec![Vec::new(); frame.len()];
+    let mut findings = Vec::new();
+    let mut claims = vec![Vec::new(); frame.len()];
+    for (y, x, heads) in &seen.record.heads {
+        if let Some(i) = slot_at(*y, *x) {
+            claims[i].extend(heads.iter().map(|(text, n)| (text.as_str(), *n)));
+        } else {
+            findings.extend(broken(format!(
+                "canvas claim outside every slot at ({y}, {x})"
+            )));
+        }
+    }
+    for (j, run) in items.iter().enumerate() {
         let slot = slot_of(run);
+        if let Some(i) = slot {
+            by_slot[i].push(run);
+            if frame[i].edge()
+                && !items
+                    .get(j + 1)
+                    .is_some_and(|r| r.row == run.row + 1 && r.column == 0 && r.text == RULER)
+            {
+                findings.extend(broken(format!(
+                    "no separate ruler immediately after {run:?}"
+                )));
+            }
+        } else {
+            findings.extend(broken(format!("hoh drew outside every slot: {run:?}")));
+        }
         let columns = slot.and_then(|i| {
             let Placed { column, item, .. } = &frame[i];
             let span = usize::from(item.span);
@@ -1020,7 +1183,6 @@ fn judge(frame: &[Placed], seen: &Seen) -> Judged {
         due.push((columns.map(|n| after(run, n)), slot));
     }
     let mut problems: Vec<Vec<String>> = vec![Vec::new(); frame.len()];
-    let mut findings = Vec::new();
     let counted = answers.len() == due.len();
     let wrong = due
         .iter()
@@ -1061,12 +1223,10 @@ fn judge(frame: &[Placed], seen: &Seen) -> Judged {
             findings.extend(broken(format!("hoh blanked the frame with {run:?}")));
         }
     }
-    for run in items.iter().filter(|run| slot_of(run).is_none()) {
-        findings.extend(broken(format!("hoh drew outside every slot: {run:?}")));
-    }
-    for (row, column) in (0..ROWS).flat_map(|row| STARTS.map(|column| (row, column))) {
-        let slot = |p: &Placed| (p.row, p.column) == (row, column);
-        if !frame.iter().any(slot)
+    for (row, column) in
+        (0..ROWS).flat_map(|row| [0, STARTS[0], STARTS[1]].map(|column| (row, column)))
+    {
+        if slots[usize::from(row)][region(column)].is_none()
             && let Some(x) = stray(seen, row, around(column))
         {
             let what =
@@ -1085,8 +1245,8 @@ fn judge(frame: &[Placed], seen: &Seen) -> Judged {
     }
     for (i, placed) in frame.iter().enumerate() {
         let Placed { column, item, .. } = placed;
-        let sent: Vec<&Run> = items.iter().filter(|run| slot_of(run) == Some(i)).collect();
-        let heads = heads(&seen.record.heads, placed);
+        let sent = &by_slot[i];
+        let heads = &claims[i];
         // (a), and the column hoh puts the ruler at when it sends a `MoveTo` to it. In one run the bytes do not say where
         // hoh is; its canvas's columns below do. Behind a wider head the ruler has a `MoveTo` of its own, and so the head
         // an answer of its own.
@@ -1115,9 +1275,17 @@ fn judge(frame: &[Placed], seen: &Seen) -> Judged {
             Some(_) => {}
         }
         // (b), hoh's part of it.
-        problems[i].extend(claim_problem(&heads, item));
+        problems[i].extend(claim_problem(heads, item));
         // (c)
         problems[i].extend(outer_problem(seen, placed));
+        if placed.edge()
+            && !seen
+                .edges
+                .get(usize::from(placed.row))
+                .is_some_and(|edge| edge.pending && edge.ruled)
+        {
+            problems[i].push("the outer cursor did not show the whole item at pending wrap followed by the ruler at column 1".into());
+        }
     }
     for (placed, problems) in frame.iter().zip(problems) {
         if !problems.is_empty() {
@@ -1149,15 +1317,15 @@ fn sample(placed: &Placed, seen: &Seen) -> Value {
     let sent: Vec<String> = runs(&seen.record.items)
         .unwrap_or_default()
         .iter()
-        .filter(|r| {
-            r.row == placed.row && (placed.column..placed.column + SLOT).contains(&r.column)
-        })
+        .filter(|r| placed.contains(r.row, r.column))
         .map(|r| format!("MoveTo({},{}) {:?}", r.row, r.column, r.text))
         .collect();
     let answers: Vec<(u16, u16)> = reports(&seen.record.reports)
         .unwrap_or_default()
         .into_iter()
-        .filter(|(y, x)| *y == placed.row && *x > placed.column && *x <= placed.column + SLOT)
+        .filter(|(y, x)| {
+            *y == placed.row && *x > placed.column && *x <= placed.column + placed.width()
+        })
         .collect();
     json!({
         "key": placed.item.key, "shown": placed.item.shown, "span": placed.item.span,
@@ -1173,8 +1341,11 @@ struct Outcome {
     findings: Vec<(usize, Finding)>,
     /// The items of the frames every comparison of which was made.
     judged: Vec<String>,
-    /// The slots hoh says it put something into.
+    /// Interior slots with actual canvas heads. Count exact fits and their rulers separately.
     drawn: usize,
+    edges: Vec<String>,
+    drawn_edges: usize,
+    drawn_rulers: usize,
     asked: usize,
     answered: usize,
     samples: Vec<Value>,
@@ -1204,6 +1375,16 @@ fn run(
         }
     };
     for (n, frame) in expected.iter().enumerate() {
+        session.wire.edges = frame
+            .iter()
+            .filter(|p| p.edge())
+            .map(|p| AtEdge {
+                column: p.column,
+                text: p.item.shown.clone(),
+                pending: false,
+                ruled: false,
+            })
+            .collect();
         let answers = session.wire.parser.callbacks_mut();
         (answers.fault, answers.asked) = (fault(n), 0);
         let (mut record, rest) = session.frame(n)?;
@@ -1237,7 +1418,15 @@ fn run(
             }
             _ => {}
         }
-        out.drawn += record.heads.iter().filter(|c| !c.2.is_empty()).count();
+        for (_, x, _) in record.heads.iter().filter(|c| !c.2.is_empty()) {
+            if *x == 0 {
+                out.drawn_rulers += 1;
+            } else if STARTS.contains(x) {
+                out.drawn += 1;
+            } else {
+                out.drawn_edges += 1;
+            }
+        }
         out.asked += own.matches(ASK).count();
         out.answered += record.reports.matches('R').count();
         before.blank(&record.clear);
@@ -1278,6 +1467,7 @@ fn run(
                 before: &before,
                 outer: &outer,
                 pane: pane.as_deref(),
+                edges: &session.wire.edges,
             };
             let Judged {
                 findings,
@@ -1316,7 +1506,18 @@ fn run(
         }
         before.cursor = cursor;
         if whole {
-            out.judged.extend(frame.iter().map(|p| p.item.key.clone()));
+            out.judged.extend(
+                frame
+                    .iter()
+                    .filter(|p| p.inside())
+                    .map(|p| p.item.key.clone()),
+            );
+            out.edges.extend(
+                frame
+                    .iter()
+                    .filter(|p| p.edge())
+                    .map(|p| p.item.key.clone()),
+            );
         }
         if !findings.is_empty() {
             session.repair()?;
@@ -1418,7 +1619,25 @@ pub(crate) fn run_corpus() -> R {
     let kinds = kinds()?;
     let samples: Vec<&str> = kinds.iter().map(|i| i.key.as_str()).collect();
     let started = Instant::now();
-    let expected = place(items);
+    let expected = with_edges(items);
+    let wide: Vec<_> = items.iter().filter(|i| i.needs_edge()).cloned().collect();
+    assert!(
+        !wide.is_empty(),
+        "the independent classifier found no wide item"
+    );
+    for frame in &expected {
+        for (i, p) in frame.iter().enumerate().filter(|(_, p)| p.edge()) {
+            let inside = &frame[i - 1];
+            assert!(inside.inside());
+            assert_eq!((inside.row, &inside.item.key), (p.row, &p.item.key));
+            let mark = &frame[i + 1];
+            assert_eq!(
+                (mark.row, mark.column, mark.item.shown.as_str()),
+                (p.row + 1, 0, RULER)
+            );
+            assert_eq!(p.item.key, mark.item.key);
+        }
+    }
     let drawn: Vec<Vec<Slot>> = expected
         .iter()
         .map(|frame| frame.iter().map(Slot::of).collect())
@@ -1438,12 +1657,16 @@ pub(crate) fn run_corpus() -> R {
         "path": path, "wrong_frames": out.wrong,
         "corpus": {
             "items": items.len(),
-            "planned": expected.iter().map(Vec::len).sum::<usize>(),
+            "planned": expected.iter().flatten().filter(|p| p.inside()).count(),
             "drawn": out.drawn,
             "judged": out.judged.len(),
             "unique": unique.len(),
             "findings": out.findings.len(),
             "seconds": started.elapsed().as_secs_f64(),
+        },
+        "exact_fit": {
+            "columns": COLUMNS, "planned": wide.len(), "drawn": out.drawn_edges,
+            "rulers": out.drawn_rulers, "judged": out.edges.len(),
         },
         "classifier_seconds": seconds,
         "frames": expected.len(),
@@ -1459,6 +1682,10 @@ pub(crate) fn run_corpus() -> R {
         return Err(say(path, &out.findings).into());
     }
     accounted(items, &out.judged)?;
+    accounted(&wide, &out.edges)?;
+    assert_eq!(out.drawn, items.len());
+    assert_eq!(out.drawn_edges, wide.len());
+    assert_eq!(out.drawn_rulers, wide.len());
     Ok(())
 }
 
