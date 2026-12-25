@@ -11,8 +11,8 @@
 //! Facts the scan relies on, each established on rustc 1.99.1 (58cf8f9c3 2026-10-13) by experiment:
 //! - The command. `cargo rustc --offline [--locked] -p <package> {--lib|--bin <name>} --profile {dev|release}
 //!   --target-dir <its own> -- --cap-lints=allow --emit=mir=<file> -Ztrim-diagnostic-paths=false -Zinline-mir=no
-//!   -Zno-codegen`, with
-//!   `RUSTC` set to the rustc beside the test's `CARGO` and `RUSTC_BOOTSTRAP=<the member crates>` (the three `-Z`
+//!   -Zno-codegen -Zchecksum-hash-algorithm=sha256`, with
+//!   `RUSTC` set to the rustc beside the test's `CARGO` and `RUSTC_BOOTSTRAP=<the member crates>` (the four `-Z`
 //!   options are unstable; the value names only the member crates, so no dependency or build script sees nightly).
 //!   `-Zno-codegen` stops rustc after MIR optimization and `--emit=mir=<file>`, skipping LLVM codegen and linking of
 //!   the target crate whose `.rlib`/binary is never read (byte-for-byte identical MIR across all 6 workspace targets in
@@ -1205,23 +1205,53 @@ struct Options {
 }
 
 /// What stands between cargo and the pinned rustc for the workspace's own crates: the rustc command that has the mark
-/// `HOH_SCAN_MARK` in it is written down (arguments, environment, directory) and not run; every other one runs unchanged.
-/// The environment is the one the shell was started with, from the kernel, for both: what a shell hands on lacks the
-/// variables whose names are no shell names (`cargo::rustc-env=UI-CAPTION=..`) and has some of the shell's own. A command
-/// too long for `xargs` fails there.
+/// `HOH_SCAN_MARK` in it is written down (arguments, environment, directory) and not run; every other one is run in the
+/// wrapper's place, so its status, its input and its signals are its own. The arguments and the environment are the bytes
+/// the kernel holds: Python adds a variable of its own (`LC_CTYPE`) to what it shows as the environment, and a shell
+/// leaves out the variables whose names are no shell names (`cargo::rustc-env=UI-CAPTION=..`). What goes wrong is named by
+/// its kind alone: a message of Python's could hold a value.
 ///
 /// It writes only in the scan's own directory, which no one else can enter (`scan`). A run that is killed may leave that
 /// directory, with the values of an environment in it; no later scan reads or removes it.
-const ASK: &str = r#"#!/bin/sh
-for arg in "$@"; do
-    if [ "$arg" = "$HOH_SCAN_MARK" ]; then
-        umask 077
-        cat "/proc/$$/environ" > "$HOH_SCAN_ASKED.env" &&
-            printf '%s\0' "$@" > "$HOH_SCAN_ASKED.args" && pwd > "$HOH_SCAN_ASKED.dir"
-        exit
-    fi
-done
-{ cat "/proc/$$/environ" && printf '%s\0' "$@"; } | xargs -0 -x -n 99999 -s 1000000 env -i --
+const ASK: &str = r#"#!/usr/bin/python3 -IB
+import os, signal, sys
+
+
+def kernel(what):
+    with open("/proc/self/" + what, "rb") as f:
+        text = f.read()
+    return text[:-1].split(b"\0") if text else []
+
+
+def ended(entries):
+    return b"".join(entry + b"\0" for entry in entries)
+
+
+try:
+    # The interpreter, its options and this file come first.
+    args = kernel("cmdline")[3:]
+    given = kernel("environ")
+    env = dict(entry.split(b"=", 1) for entry in given)
+    if len(env) != len(given):
+        raise ValueError
+    mark, asked = env.get(b"HOH_SCAN_MARK"), env.get(b"HOH_SCAN_ASKED")
+    if mark and asked and mark in args:
+        os.umask(0o077)
+        for ending, text in (
+            (b".env", ended(given)),
+            (b".args", ended(args)),
+            (b".dir", os.getcwdb() + b"\n"),
+        ):
+            with open(asked + ending, "wb") as f:
+                f.write(text)
+    else:
+        # Python ignores these two whatever it was started with, and what it runs would too. cargo starts a command with
+        # SIGPIPE at its default; a SIGXFSZ that was ignored before is not known here, and is at its default from here on.
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+        signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+        os.execvpe(args[0], args, env)
+except BaseException as e:
+    sys.exit("the wrapper of the scan: " + type(e).__name__)
 "#;
 
 /// The variables rustc does not get back when the scan runs it: the scan's own two, and cargo's job server, whose pipes
@@ -1285,10 +1315,18 @@ fn apart<'a>(units: impl Iterator<Item = &'a Files>) -> Result<(), String> {
 }
 
 /// Writes [`ASK`] beside the target directory: cargo counts the path into what it builds of the workspace's crates, so
-/// it is the same for every scan. Written in `dir`, the caller's own, and moved there whole.
+/// it is the same for every scan, and has a digest of the text in it: what another wrapper had built is not used. Written
+/// in `dir`, the caller's own, and moved there whole.
 fn write_ask(opts: &Options, dir: &Path) -> Result<PathBuf, String> {
+    use std::hash::Hasher as _;
     use std::os::unix::fs::PermissionsExt as _;
-    let ask = PathBuf::from(format!("{}-ask", opts.target_dir.display()));
+    let mut digest = std::hash::DefaultHasher::new();
+    digest.write(ASK.as_bytes());
+    let ask = PathBuf::from(format!(
+        "{}-ask-{:016x}",
+        opts.target_dir.display(),
+        digest.finish()
+    ));
     if std::fs::read(&ask).is_ok_and(|there| there == ASK.as_bytes()) {
         return Ok(ask);
     }
@@ -1423,7 +1461,13 @@ impl Asked {
     /// (`# env-dep:NAME=VALUE`, `# env-dep:NAME` for one that is not set; a backslash, a line feed and a carriage return
     /// are written `\\`, `\n` and `\r`). A variable that a macro's own process reads is not among them. The refusal names
     /// the variable and shows no value.
-    fn env_as_cargo_gave(&self, dep_info: &Path, what: &str) -> Result<(), String> {
+    ///
+    /// The dep-info counts only when it is this unit's and not cut off: it has the rule of the unit's MIR file, whose first
+    /// source is the root (`OUTPUT: ROOT MODULE ..`, a space in a source written `\ `), and the root's checksum. rustc
+    /// writes the rules, then the variables, then one checksum for each source (`# checksum:HASH file_len:N SOURCE`), so
+    /// a file cut off before the root's could lack a variable, and one cut off after it lacks no more than checksums. A line
+    /// taken out of the middle is not noticed.
+    fn env_as_cargo_gave(&self, files: &Files, what: &str) -> Result<(), String> {
         let escaped = |text: &OsStr| -> Vec<u8> {
             let mut out = Vec::new();
             for b in text.as_bytes() {
@@ -1441,8 +1485,30 @@ impl Asked {
             .iter()
             .map(|(name, value)| (escaped(name), escaped(value)))
             .collect();
-        let text = std::fs::read(dep_info).map_err(|e| format!("{}: {e}", dep_info.display()))?;
-        for line in text.split(|b| *b == b'\n') {
+        let text = std::fs::read(&files.dep_info)
+            .map_err(|e| format!("{}: {e}", files.dep_info.display()))?;
+        let lines = || text.split(|b| *b == b'\n');
+        let output = [files.mir.as_os_str().as_bytes(), b": "].concat();
+        let sources = lines().find_map(|line| line.strip_prefix(&output[..]));
+        let root = self.args[1..].iter().find_map(|arg| {
+            let source = arg.to_str()?.replace(' ', "\\ ").into_bytes();
+            let rest = sources?.strip_prefix(&source[..])?;
+            (!source.is_empty() && (rest.is_empty() || rest[0] == b' ')).then_some(source)
+        });
+        let Some(root) = root else {
+            return Err(format!(
+                "{what}: the dep-info has no rule for this target's output and root source file"
+            ));
+        };
+        let whole = lines().any(|line| {
+            line.starts_with(b"# checksum:") && line.splitn(4, |b| *b == b' ').nth(3) == Some(&root)
+        });
+        if !whole {
+            return Err(format!(
+                "{what}: the dep-info is cut off before the root source file's checksum"
+            ));
+        }
+        for line in lines() {
             let Some(read) = line.strip_prefix(b"# env-dep:") else {
                 continue;
             };
@@ -1455,8 +1521,13 @@ impl Asked {
                 ));
             }
             if given.get(name).map(Vec::as_slice) != value {
+                let or = if value.is_some() {
+                    ", or a name with `=` in it: the record is ambiguous"
+                } else {
+                    ""
+                };
                 return Err(format!(
-                    "{what}: the code read another value of {shown} at compile time than cargo gave"
+                    "{what}: the code read another value of {shown} at compile time than cargo gave{or}"
                 ));
             }
         }
@@ -4216,6 +4287,8 @@ fn build_mir(asked: &Asked, t: &Target, profile: &str, files: &Files) -> Result<
         "-Ztrim-diagnostic-paths=false".to_owned(),
         "-Zinline-mir=no".to_owned(),
         "-Zno-codegen".to_owned(),
+        // Only for the dep-info: see `env_as_cargo_gave`.
+        "-Zchecksum-hash-algorithm=sha256".to_owned(),
     ];
     let what = format!(
         "rustc of {} {} ({profile}) for MIR",
@@ -4223,7 +4296,7 @@ fn build_mir(asked: &Asked, t: &Target, profile: &str, files: &Files) -> Result<
         t.select.join(" ")
     );
     run(asked.rustc(&args), &what)?;
-    asked.env_as_cargo_gave(&files.dep_info, &what)
+    asked.env_as_cargo_gave(files, &what)
 }
 
 /// What the MIR and the dep-info of one target in one profile hold.
@@ -10887,25 +10960,14 @@ fn intspd_r150_what_another_wrapper_had_built_is_not_used() {
     let mut opts = scratch_options(PROFILES);
     opts.target_dir = own.path().join("target");
     opts.clean = false;
-    // The library `b` as cargo has it in each profile: by name and inode.
-    let built = || -> Vec<BTreeSet<(String, u64)>> {
-        ["debug", "release"]
-            .iter()
-            .map(|profile| {
-                std::fs::read_dir(opts.target_dir.join(profile).join("deps"))
-                    .unwrap()
-                    .map(|e| e.unwrap())
-                    .map(|e| (e.file_name().into_string().unwrap(), e.metadata().unwrap()))
-                    .filter(|(name, _)| name.starts_with("libb-") && name.ends_with(".rlib"))
-                    .map(|(name, meta)| (name, meta.ino()))
-                    .collect()
-            })
-            .collect()
+    let file = |path: PathBuf| {
+        let meta = std::fs::metadata(&path).unwrap();
+        (path, meta.ino(), meta.mtime(), meta.mtime_nsec())
     };
     // The other wrapper stood where the scan's own did before its name told them apart.
-    let ask = own.path().join("target-ask");
-    std::fs::write(&ask, SHELL_ASK).unwrap();
-    std::fs::set_permissions(&ask, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let other = own.path().join("target-ask");
+    std::fs::write(&other, SHELL_ASK).unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
     let tc = toolchain().unwrap();
     for profile in PROFILES {
         let mut c = Command::new(&tc.cargo);
@@ -10916,7 +10978,7 @@ fn intspd_r150_what_another_wrapper_had_built_is_not_used() {
             .args(["--config", "build.rustc-wrapper=\"\"", "--config"])
             .arg(format!(
                 "build.rustc-workspace-wrapper={}",
-                json(&ask.display().to_string())
+                json(&other.display().to_string())
             ))
             .env("HOH_SCAN_MARK", "not asked")
             .env("RUSTC", &tc.rustc)
@@ -10925,19 +10987,43 @@ fn intspd_r150_what_another_wrapper_had_built_is_not_used() {
             .env_remove("RUSTC_WORKSPACE_WRAPPER");
         run(c, "the other wrapper's build").unwrap();
     }
-    let before = built();
+    // The library as the other wrapper had it built, and the one cargo then has for `a`, in each profile.
+    let before = ["debug", "release"].map(|profile| {
+        let mut all = std::fs::read_dir(opts.target_dir.join(profile).join("deps"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "rlib"));
+        let one = all.next().unwrap();
+        assert_eq!(all.next(), None);
+        file(one)
+    });
+    let ws = workspace(dir.path(), &tc, false).unwrap();
+    let a = ws.targets.iter().find(|t| t.package == "a").unwrap();
+    let used = |scan: usize| {
+        [0, 1].map(|n| {
+            let files = Files::of(&own.path().join("asked"), PROFILES[n], scan);
+            std::fs::create_dir_all(parent(&files.asked)).unwrap();
+            let asked = ask(&ws, &tc, &opts, SCRATCH_CRATES, a, PROFILES[n], &files).unwrap();
+            let mut given = asked
+                .args
+                .iter()
+                .filter_map(|arg| arg.to_str()?.strip_prefix("b="));
+            file(PathBuf::from(given.next().unwrap()))
+        })
+    };
     let glyphs = || {
         let (_, scan) = scan(dir.path(), &opts).unwrap();
         scan.inv.glyphs.into_keys().collect::<Vec<_>>()
     };
-    let (first, once) = (glyphs(), built());
-    let (second, twice) = (glyphs(), built());
+    let (first, once) = (glyphs(), used(1));
+    let (second, twice) = (glyphs(), used(2));
     assert_eq!([first, second], [["鵄"], ["鵄"]]);
-    for ((before, once), twice) in before.iter().zip(&once).zip(&twice) {
-        assert_eq!((before.len(), once.len()), (1, 2), "{before:?} {once:?}");
-        assert!(before.is_subset(once), "{before:?} {once:?}");
-        assert_eq!(once, twice, "one wrapper builds a dependency once");
+    for (before, once) in before.iter().zip(&once) {
+        // By the stem: cargo gives `a` the metadata file.
+        assert_ne!(before.0.file_stem(), once.0.file_stem());
+        assert_eq!(&file(before.0.clone()), before);
     }
+    assert_eq!(once, twice, "one wrapper builds a dependency once");
 }
 
 #[test]
@@ -10997,7 +11083,8 @@ fn intspd_r152_a_command_without_the_mark_ends_as_it_would_alone() {
     let dir = intspd_dir().unwrap();
     let by = program(dir.path(), ASK).unwrap();
     let mut wrong = Vec::new();
-    // The status, the signal, what it reads and prints, and the signals it ignores.
+    // The status, the signal, what it reads and prints, and the signals it ignores. `env` starts it with none ignored: the
+    // wrapper does not hand on an ignored SIGXFSZ (see `ASK`), and what runs this test may ignore it.
     for script in [
         "exit 0",
         "exit 1",
@@ -11008,9 +11095,12 @@ fn intspd_r152_a_command_without_the_mark_ends_as_it_would_alone() {
         "grep -E '^Sig(Blk|Ign):' /proc/$$/status",
     ] {
         let ended = |by: Option<&Path>| {
+            let mut command: Vec<&[u8]> = vec![b"/usr/bin/env", b"--default-signal"];
+            command.extend(by.iter().map(|p| p.as_os_str().as_bytes()));
+            command.extend([&b"/bin/sh"[..], b"-c", script.as_bytes()]);
             let mut child = started(
-                by,
-                &[b"/bin/sh", b"-c", script.as_bytes()],
+                None,
+                &command,
                 &[
                     (b"HOH_SCAN_MARK", b"mark"),
                     (b"HOH_SCAN_ASKED", b"/absent/0"),
