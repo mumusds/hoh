@@ -458,9 +458,11 @@ pub(crate) mod resized {
         }
     }
 
-    /// `new` came while the size changed to `rows` rows.
-    pub(crate) fn came(_rows: u16, new: &str) -> Result<(), String> {
-        if new.is_empty() {
+    /// `new` came while the size changed to `rows` rows. If it is, so far, that redraw, it was written for the new size: whoever
+    /// writes there may be faster than the one who changed it. Anything else was written for the old one.
+    pub(crate) fn came(rows: u16, new: &str) -> Result<(), String> {
+        let (first, _) = redraw(rows);
+        if new.starts_with(&first) || first.starts_with(new) {
             return Ok(());
         }
         Err(format!(

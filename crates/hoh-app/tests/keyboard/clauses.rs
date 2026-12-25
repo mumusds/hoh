@@ -586,6 +586,13 @@ impl Seat {
         self.eyes.sizes.push((from, rows, cols));
         if let Some(sup) = &self.client.supervision {
             let (x, y) = (cols.to_string(), rows.to_string());
+            // The client first, which ssh may tell late: else its redraw comes behind the window's, for the old size.
+            let size = "#{client_width} #{client_height}";
+            until("the new size of tmux's client", || {
+                let got = sup.tmux(&["list-clients", "-t", "s3b", "-F", size])?;
+                let there = got.is_none_or(|got| got.trim() == format!("{x} {y}"));
+                Ok(there.then_some(()))
+            })?;
             sup.tmux(&["resize-window", "-t", "s3b", "-x", &x, "-y", &y])?;
             let size = "#{pane_width} #{pane_height}";
             let got = sup.tmux(&["display-message", "-p", "-t", "s3b:0.0", size])?;
@@ -983,9 +990,9 @@ fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
     })?;
     let echo = echo_rows(&typed, COLS);
     let (_, sent) = send(&mut seat, &fixture, &typed, &before, &echo)?;
-    if fixture.world.query(OVER)? != "1" {
-        return Err("a block is selected before the host is done with the input".into());
-    }
+    // While a block is selected the page stays where it is, and what the host adds then is not seen: it adds all of it before.
+    fixture.world.wait(OVER, "1", WAIT)?;
+    seat.settled(&fixture, &|look| sent.judge(&before, look, &echo))?;
     // In the list the block's row has `mark`, and `under` stands below it.
     let last = "> 焦点 list";
     let list = |look: &Look, mark: &str, under: &[Row<'static>]| -> Result<(), String> {
