@@ -1937,6 +1937,9 @@ struct InputPaging {
     in_flight: bool,
 }
 
+/// What a reconnect says once its credentials and snapshot are read ([`App::set_connection`]).
+const RENEWED: &str = "已重新连接：凭据已重新读取，快照已更新，事件流已恢复";
+
 /// The run a client is attached to, with how many of its events it received and the latest one's seq, its attempts
 /// tracked by the degraded /proc scan (docs/adr/ADR-021.md decision 8d, M2T06R-560), and how many processes hold each
 /// of its attempts' termination proof (DC-FLAKE35).
@@ -1973,6 +1976,8 @@ struct Attached {
     task_roles: std::collections::BTreeMap<String, String>,
     /// Attempt states and session/role links tracked from committed SSE events.
     attempts: std::collections::BTreeMap<String, AttemptTrack>,
+    /// The row that says the connection was renewed, until the window the reconnect asked for is in (FLKE-R-102).
+    renewed: Option<u64>,
 }
 
 /// A public block id is resolved. An event id is resolved only with a non-empty
@@ -2457,6 +2462,7 @@ impl App {
             return;
         };
         let run_id = run.run_id.clone();
+        let renewed = run.renewed.take();
         let h = snapshot["watermark"].as_i64().unwrap_or_default();
         if run.last != 0 {
             run.last = 0;
@@ -2511,6 +2517,11 @@ impl App {
         }
         self.tracking(&snapshot["projection"]["degraded_tracking"]);
         self.proof_held(&snapshot["projection"]["proof_held"]);
+        // The reconnect's own window: its notice is the newest row, not one the window replaced or put its events below.
+        if let Some(id) = renewed {
+            self.messages.retain(|row| row.id != id);
+            self.note(RENEWED.to_owned());
+        }
     }
 
     pub fn projection(&mut self, value: &Value) {
@@ -2780,6 +2791,7 @@ impl App {
             held: std::collections::BTreeMap::new(),
             task_roles: std::collections::BTreeMap::new(),
             attempts: std::collections::BTreeMap::new(),
+            renewed: None,
         });
         if self.timeline_active() {
             self.timeline_attach(run_id);
@@ -3858,11 +3870,15 @@ impl App {
         if self.auth.as_deref() == refused {
             return;
         }
+        let mut renewed = None;
         match refused {
             Some(why) => self.note(format!(
                 "{}：草稿与上次快照保留，不再发送任何请求；在命令面板中选「重新连接」（connection.reconnect）重新读取凭据", Status::Stale.text(&format!("连接认证失效（{why}）"))
             )),
-            None => self.note("已重新连接：凭据已重新读取，快照已更新，事件流已恢复".to_owned()),
+            None => renewed = Some(self.note_row(RENEWED.to_owned())),
+        }
+        if let Some(run) = self.run.as_mut() {
+            run.renewed = renewed;
         }
         self.auth = refused.map(str::to_owned);
     }
