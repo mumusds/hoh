@@ -441,9 +441,9 @@ fn one_pass() -> Pass {
     Pass::Reaped(reaped)
 }
 
-/// Debug builds only: hold points of the spawn path for the tests of the ledger and its reaper (DCF35R-600, -601),
-/// so each step of a race is reached deterministically. A test sets a hook, called at each point; release builds never
-/// call it.
+/// Debug builds and this crate's unit tests only: hold points of the spawn path for the tests of the ledger and its
+/// reaper (DCF35R-600, -601), so each step of a race is reached deterministically. A test sets a hook, called at each
+/// point; the product's release build never calls it.
 #[doc(hidden)]
 pub mod hold {
     use super::{Arc, Mutex, PoisonError};
@@ -466,20 +466,20 @@ pub mod hold {
 
     static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
 
-    /// Set (or clear) the hook: in debug builds only it is ever called.
+    /// Set (or clear) the hook: only debug builds and this crate's unit tests ever call it.
     pub fn set(hook: Option<Hook>) {
         *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = hook;
     }
 
     pub(crate) fn at(point: Point) {
-        #[cfg(debug_assertions)]
+        #[cfg(any(test, debug_assertions))]
         {
             let hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner).clone();
             if let Some(hook) = hook {
                 hook(point);
             }
         }
-        #[cfg(not(debug_assertions))]
+        #[cfg(not(any(test, debug_assertions)))]
         let _ = point;
     }
 }
