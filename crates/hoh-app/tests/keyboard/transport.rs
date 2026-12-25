@@ -529,18 +529,7 @@ fn output_by(command: &mut Command, end: Instant) -> R<std::process::Output> {
     let (mut out, mut err) = (tempfile::tempfile()?, tempfile::tempfile()?);
     command.stdin(Stdio::null());
     command.stdout(out.try_clone()?).stderr(err.try_clone()?);
-    let mut child = command.spawn()?;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= end {
-            child.kill()?;
-            child.wait()?;
-            return Err(format!("pid {} did not end in time and was killed", child.id()).into());
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    };
+    let status = reaped_by(command.spawn()?, end)?;
     let read = |file: &mut fs::File| -> R<Vec<u8>> {
         let mut bytes = Vec::new();
         file.rewind()?;
@@ -552,6 +541,20 @@ fn output_by(command: &mut Command, end: Instant) -> R<std::process::Output> {
         stdout: read(&mut out)?,
         stderr: read(&mut err)?,
     })
+}
+
+fn reaped_by(mut child: std::process::Child, end: Instant) -> R<std::process::ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= end {
+            child.kill()?;
+            child.wait()?;
+            return Err(format!("pid {} did not end in time and was killed", child.id()).into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 struct OwnedTemp {
@@ -3134,6 +3137,30 @@ mod retain_tests {
         let out = output_by(&mut much, Instant::now() + WAIT)?;
         assert_eq!((out.stdout.len(), out.status.code()), (300_000, Some(3)));
         assert_eq!(out.stderr, b"why\n");
+        Ok(())
+    }
+
+    /// S3-29 (T07S3-R-305). A command that has ended, looked at only behind the limit, is reaped, and is an error all the same;
+    /// so is an application that has left.
+    #[test]
+    fn t07s4b2c_an_end_seen_behind_the_limit_is_late() -> R {
+        let child = Command::new("/bin/true").spawn()?;
+        let pid = child.id();
+        let start = hoh_agents::identity::start_id(pid)?.ok_or("start time")?;
+        let end = Instant::now() + WAIT;
+        while standing(Path::new("/proc"), pid, &start) != Standing::Zombie {
+            assert!(Instant::now() < end, "the child does not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let status = reaped_by(child, Instant::now());
+        assert_eq!(standing(Path::new("/proc"), pid, &start), Standing::Gone);
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(30));
+            Standing::Gone
+        };
+        let left = left_by(&|| Ok(0), &slow, Duration::from_millis(10));
+        let late = [status.map(drop), left].map(|said| said.err().map(|e| e.to_string()));
+        assert!(late.iter().all(Option::is_some), "accepted: {late:?}");
         Ok(())
     }
 

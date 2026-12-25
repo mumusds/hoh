@@ -130,17 +130,27 @@ fn combining_mark(c: char) -> bool {
 /// The four committed raw tables, for the independent classifier.
 fn tables() -> &'static [RawCommittedTable] {
     static TABLES: OnceLock<Vec<RawCommittedTable>> = OnceLock::new();
-    let read = |path: &&str| -> R<RawCommittedTable> {
-        let dir = fixtures()
-            .join("terminal-width")
-            .join(transport::platform_id()?);
-        let raw = std::fs::read(dir.join(format!("{path}.json")))?;
-        Ok(RawCommittedTable::from_json_bytes(&raw))
-    };
     TABLES.get_or_init(|| {
-        let tables: R<Vec<_>> = hoh_terminal_width::PATHS.iter().map(read).collect();
+        let tables = committed().and_then(|raw| read(&raw));
         tables.unwrap_or_else(|e| panic!("the committed width tables: {e}"))
     })
+}
+
+/// The four tables' files.
+fn committed() -> R<Vec<Vec<u8>>> {
+    let dir = fixtures()
+        .join("terminal-width")
+        .join(transport::platform_id()?);
+    let paths = hoh_terminal_width::PATHS.iter();
+    let read = |path| Ok(std::fs::read(dir.join(format!("{path}.json")))?);
+    paths.map(read).collect()
+}
+
+fn read(raw: &[Vec<u8>]) -> R<Vec<RawCommittedTable>> {
+    let tables = raw.iter();
+    Ok(tables
+        .map(|raw| RawCommittedTable::from_json_bytes(raw))
+        .collect())
 }
 
 /// `text` as it must be drawn, each piece with its columns, by the independent classifier (`tools/width-oracle`): a grapheme
@@ -273,6 +283,24 @@ fn t07s4b2c_judge_negative_a_base_nobody_asks_for() -> R {
         assert!(item.text.chars().all(|c| !c.is_ascii()), "{item:?}");
         let chars: Vec<String> = item.text.chars().map(String::from).collect();
         assert_eq!(scalars(&[item]), chars, "{item:?}");
+    }
+    Ok(())
+}
+
+/// S3-28 (T07S3-R-302): the same entries in another order are another table.
+#[test]
+fn t07s4b2c_judge_negative_two_sequences_exchanged() -> R {
+    let mut raw = committed()?;
+    read(&raw)?;
+    for path in 0..raw.len() {
+        let whole = raw[path].clone();
+        let mut table: Value = serde_json::from_slice(&whole)?;
+        let sequences = table["sequences"].as_array_mut().ok_or("sequences")?;
+        sequences.swap(0, 1);
+        raw[path] = serde_json::to_vec(&table)?;
+        let said = read(&raw).err().ok_or("two sequences exchanged")?;
+        assert!(said.to_string().contains("order"), "{said}");
+        raw[path] = whole;
     }
     Ok(())
 }
