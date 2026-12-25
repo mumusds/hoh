@@ -7892,6 +7892,20 @@ fn flbr103_test_010_03_an_unanswered_last_attempt_is_an_unknown_result_that_keep
     let holder = hold_immediate(&a.project.join(".hoh/state.db"))?;
     a.session.pty.send(b"@developer first\rtail-text\r")?;
     s4_wait_writer_waiting(&a.probe, SEND_INPUT_JOB)?;
+    // The order a slow look gives (FLKD-R-100-B1): the second attempt is at the real host before the silent one is up.
+    let entered = format!("{SEND_INPUT_JOB}\n");
+    let end = std::time::Instant::now() + WAIT;
+    while probe_text(&a.probe)
+        .split_inclusive('\n')
+        .filter(|line| line.starts_with("entered ") && line.ends_with(&entered))
+        .count()
+        < 2
+    {
+        if std::time::Instant::now() >= end {
+            return Err("no second attempt at the real host".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let unanswering = Unanswering::start(dir.path(), &a.project)?;
     let said = ["结果未知", "未接受", "未受理", "已接受"];
     let screen = pty::screen_until(&a.session.pty, 30, 100, Duration::from_secs(30), |s| {
