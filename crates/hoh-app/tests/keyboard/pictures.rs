@@ -1,0 +1,590 @@
+//! What the S3 clauses ([`super::clauses`]) add to a settled look (Amendment 17): the pictures hoh itself drew behind a change of
+//! the terminal's size before the output came to rest (S3-30), and the one way they wait for anything (S3-31).
+
+use super::clauses::{Judge, Look, QUIET, SENTINEL_AFTER, timeline, uncounted};
+use super::{WAIT, world};
+use crate::pty::R;
+use serde_json::Value;
+use std::time::{Duration, Instant};
+
+/// Run `wait`, which gives up at `limit` by itself, and ask the clock when it comes back: a yes behind the limit is late (S3-31).
+/// Most of the waits the tests share ask it only before a no, and a clause calls none of them but through this. One that has
+/// several waits in it, each with that limit, has it for all of them together.
+pub(super) fn in_time<T>(what: &str, limit: Duration, wait: impl FnOnce(Duration) -> R<T>) -> R<T> {
+    wait(limit).map_err(|e| format!("{what}: {e}").into())
+}
+
+/// What `read` gives once it gives something, within the clause's limit; what it gives behind that is late (S3-29).
+pub(super) fn until<T>(what: &str, read: impl Fn() -> R<Option<T>>) -> R<T> {
+    until_by(Instant::now() + WAIT, what, read)
+}
+
+/// What `read` gives once the shell's last word is in it (S3-11). The shell says it after hoh has ended, on the same
+/// terminal, so nothing of the session comes later; that hoh has left the screen, or that the shell is ready, does not say
+/// that the rest has arrived. A source that cannot be read is an error at once.
+pub(super) fn to_the_end(what: &str, read: impl Fn() -> R<Vec<u8>>) -> R<Vec<u8>> {
+    until(&format!("{SENTINEL_AFTER} in {what}"), || {
+        let bytes = read()?;
+        let said = String::from_utf8_lossy(&bytes).contains(SENTINEL_AFTER);
+        Ok(said.then_some(bytes))
+    })
+}
+
+/// What `read` gives once it gives something; what it gives behind `end` is late (S3-29).
+pub(crate) fn until_by<T>(end: Instant, what: &str, read: impl Fn() -> R<Option<T>>) -> R<T> {
+    loop {
+        let got = read().map_err(|e| format!("{what}: {e}"))?;
+        match got {
+            _ if Instant::now() >= end => return Err(format!("{what}: not in time").into()),
+            Some(got) => return Ok(got),
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+/// What hoh wrote behind a change of size.
+pub(super) struct Anew {
+    /// Its own bytes, from the change to the first look behind it: on a tmux path the pane's, elsewhere the terminal's.
+    pub(super) bytes: Vec<u8>,
+    /// The host's last event in the last look before the change.
+    pub(super) since: u64,
+}
+
+/// hoh's own bytes from byte `from` on up to `look`, once `read` has all of them and nothing came for [`QUIET`]: a terminal of
+/// its size that got them shows what the pane showed, with the cursor in the same place. The tap is written by a process beside
+/// tmux: it may be behind the terminal the look was taken at, and hoh may have drawn more since. So it is the last end of a draw
+/// where that is so.
+fn whole(read: &dyn Fn() -> R<Vec<u8>>, from: usize, look: &Look, end: Instant) -> R<Vec<u8>> {
+    let (_, bytes) = (end, read()?);
+    let to = match look.pane {
+        Some(_) => bytes.len(),
+        None => look.at,
+    };
+    Ok(bytes[from..to].to_vec())
+}
+
+const CLEAR: &[u8] = b"\x1b[2J";
+const SHOW: &[u8] = b"\x1b[?25h";
+const HIDE: &[u8] = b"\x1b[?25l";
+
+/// Where the first draw in `bytes` ends, and whether anything is printed. ratatui (`apply_buffer_with_cursor`) writes the cells,
+/// then the cursor: shown, `ESC[?25h`, and put in its place, `ESC[<row>;<column>H`, or hidden, `ESC[?25l`; nothing comes behind it.
+fn draw_end(bytes: &[u8]) -> (Option<usize>, bool) {
+    let (mut at, mut shown, mut printed) = (0, false, false);
+    while let Some(byte) = bytes.get(at) {
+        let rest = &bytes[at..];
+        let last = rest.iter().skip(2).position(|b| (0x40..0x7f).contains(b));
+        let Some(length) = last.filter(|_| rest.starts_with(b"\x1b[")).map(|n| n + 3) else {
+            // Text, or a sequence that is cut off.
+            printed |= *byte != 0x1b;
+            (at, shown) = (at + 1, false);
+            continue;
+        };
+        let sequence = &rest[..length];
+        at += length;
+        if sequence == HIDE || (shown && sequence.ends_with(b"H")) {
+            return (Some(at), printed);
+        }
+        shown = sequence == SHOW;
+    }
+    (None, printed)
+}
+
+/// The pictures in `bytes`, each from a clear to the end of the draw behind it. Behind a clear for which nothing was printed and
+/// no draw ended before the next there is none: ratatui clears twice for a narrower terminal. What comes behind a draw's end
+/// without a clear is a later change, for which the settled look answers.
+fn pictures(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
+    let clears = bytes.windows(CLEAR.len()).enumerate();
+    let mut at: Vec<usize> = clears
+        .filter_map(|(at, four)| (four == CLEAR).then_some(at))
+        .collect();
+    at.push(bytes.len());
+    let mut all = Vec::new();
+    for two in at.windows(2) {
+        let part = &bytes[two[0]..two[1]];
+        match draw_end(&part[CLEAR.len()..]) {
+            (Some(end), _) => all.push(&part[..CLEAR.len() + end]),
+            (None, false) => {}
+            (None, true) => {
+                let part = String::from_utf8_lossy(part);
+                return Err(format!("a picture was not finished: {part:?}"));
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// S3-30: every picture behind the change of size was one of this size, whole and right when it was drawn. On an empty terminal
+/// of the size of `look`, the first that rests, it is what `judge`, who has judged that look, accepts with the host's events up
+/// to one of those between the look before the change and this one: hoh may have drawn it before the later ones came. What the
+/// judge leaves to hoh is what it is in `look` ([`beside`]). There is at least one. The same right picture twice is not found out.
+/// The last event that each shows.
+fn first(anew: &Anew, look: &Look, judge: &Judge) -> Result<Vec<u64>, String> {
+    judge(look)?;
+    let clear = anew.bytes.windows(CLEAR.len()).any(|four| four == CLEAR);
+    clear.then(Vec::new).ok_or("no clear".to_owned())
+}
+
+/// What the judge of a settled look cannot say of a picture before it, above all for the first look of a size, whose rows are all
+/// hoh's own: the cursor and the timeline are where they are in `look`; and if no event came since, so is every row that was not
+/// computed, but for the numbers of the clock and the counters outside the timeline.
+fn beside(picture: &Look, look: &Look) -> Result<(), String> {
+    let place = |look: &Look| (look.cursor(), timeline(look).ok());
+    let (is, due) = (place(picture), place(look));
+    if is != due {
+        return Err(format!(
+            "the cursor and the timeline are at {is:?}, in the settled look at {due:?}"
+        ));
+    }
+    if picture.events.borrow().len() < look.events.borrow().len() {
+        return Ok(());
+    }
+    let computed = picture.computed.borrow();
+    for y in (0..look.size().0).filter(|y| !computed.contains(y)) {
+        let (is, then) = (picture.text(y), look.text(y));
+        let counts = !due.1.as_ref().is_some_and(|rows| rows.contains(&y));
+        if is != then && !(counts && uncounted(&is) == uncounted(&then)) {
+            return Err(format!("row {y} is {is:?}, in the settled look {then:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// What hoh wrote behind the change of size at byte `from` of its own, whose [`first`] pictures `judge` accepts.
+pub(super) fn judged(
+    read: &dyn Fn() -> R<Vec<u8>>,
+    (from, since): (usize, u64),
+    look: &Look,
+    judge: &Judge,
+    end: Instant,
+) -> R<Anew> {
+    let bytes = whole(read, from, look, end)?;
+    let anew = Anew { bytes, since };
+    let shown = first(&anew, look, judge)?;
+    let (size, last) = (look.size(), look.events.borrow().last().cloned());
+    let last = last.map(|event| event["seq"].clone());
+    eprintln!("S3_PICTURES {size:?}, events {since} to {last:?}: {shown:?}");
+    Ok(anew)
+}
+
+/// `look` as one draw of hoh's, from its clear on.
+fn drawn(look: &Look) -> Vec<u8> {
+    let mut bytes = CLEAR.to_vec();
+    for y in 0..look.size().0 {
+        bytes.extend(format!("\x1b[{};1H{}", y + 1, look.text(y)).into_bytes());
+    }
+    bytes.extend(end_at(look.cursor()));
+    bytes
+}
+
+fn end_at(cursor: Option<(u16, u16)>) -> Vec<u8> {
+    match cursor {
+        Some((y, x)) => [SHOW, format!("\x1b[{};{}H", y + 1, x + 1).as_bytes()].concat(),
+        None => HIDE.to_vec(),
+    }
+}
+
+/// [`first`] refuses hoh's real bytes behind the change before `look` with one more picture before the right one, though the
+/// screen ends as it was: the last one of the size before, `old`; the right one, half; the right one with one wrong cell, which
+/// the next draw puts right. It accepts them with the clear twice.
+pub(super) fn refuses(look: &Look, old: &Look, judge: &Judge) -> R {
+    let anew = look.anew.as_ref().ok_or("not the first look of a size")?;
+    let right = *pictures(&anew.bytes)?.last().ok_or("no picture")?;
+    let with = |bytes: Vec<u8>| Anew {
+        bytes,
+        since: anew.since,
+    };
+    let end = end_at(look.cursor());
+    let cells = right
+        .strip_suffix(&*end)
+        .ok_or("the draw's end is another")?;
+    let cut = cells.len() / 2;
+    let cut = cut + cells[cut..].iter().position(|b| *b == 0x1b).unwrap_or(0);
+    let mut wrong = vec![
+        ("the old size", [&drawn(old), right].concat()),
+        ("half of it", [&right[..cut], right].concat()),
+    ];
+    for y in [0, look.size().0 - 1] {
+        let at = format!("\x1b[{};1H", y + 1).into_bytes();
+        let text = look.text(y);
+        let was = text.chars().next().unwrap_or(' ').to_string();
+        let twice = [cells, &at, b"|", &end, &at, was.as_bytes(), &end].concat();
+        wrong.push(("a wrong cell", twice));
+    }
+    first(&with([CLEAR, right].concat()), look, judge)?;
+    let due = look.made_of(right)?;
+    for (what, bytes) in wrong {
+        let screen = look.made_of(&bytes)?;
+        if screen.texts(0..look.size().0) != due.texts(0..look.size().0) {
+            return Err(format!("{what}: the screen does not end as it was:\n{screen}").into());
+        }
+        if first(&with(bytes), look, judge).is_ok() {
+            return Err(format!("accepted before the right picture: {what}").into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::clauses::{Eyes, SENTINEL_BEFORE, event_line, judge, over, words};
+    use super::super::tables::{pieces, wrapped};
+    use super::*;
+    use serde_json::json;
+    use std::path::Path;
+
+    /// S3-29 (T07S3-R-305): a look, or a file, that is good only behind the limit, because looking at it took longer than what was
+    /// left, is not in time.
+    #[test]
+    fn t07s4b2c_judge_negative_a_look_behind_the_limit() -> R {
+        let mut accepted = Vec::new();
+        for (took, ok) in [(QUIET / 10, true), (QUIET * 10, false)] {
+            let end = || Instant::now() + QUIET * 8;
+            let slow = |_: &Look| {
+                std::thread::sleep(took);
+                true
+            };
+            let mut eyes = Eyes::new(3, 20)?;
+            let look = eyes.rest(&|| b"good".to_vec(), &|_| Ok(None), &slow, end());
+            let file = until_by(end(), "a file", || {
+                std::thread::sleep(took);
+                Ok(Some(()))
+            });
+            if (look.is_ok(), file.is_ok()) != (ok, ok) {
+                accepted.push((took, look.is_ok(), file.is_ok()));
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "took, the look, the file: {accepted:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn t07s4b2c_judge_negative_missing_tap() {
+        let none = Path::new("t07s3f1-no-tap-file");
+        let missing =
+            to_the_end("the pane's tap", || Ok(std::fs::read(none)?)).expect_err("no tap");
+        assert!(missing.to_string().contains("tap"), "{missing}");
+    }
+
+    /// S3-11: hoh has left the screen before the shell above it has said its last word, and both arrive here later than the
+    /// shell's `shell-ready`. What is judged ends with that word.
+    #[test]
+    fn t07s4b2c_the_session_ends_with_the_shell_s_last_word() -> R {
+        let dir = tempfile::tempdir()?;
+        let tap = dir.path().join("late.tap");
+        let left = format!("{SENTINEL_BEFORE}\r\n\x1b[?1049h\x1b[?1049l");
+        std::fs::write(&tap, &left)?;
+        let rest = format!("\x1b[?2004h{SENTINEL_AFTER}\r\n");
+        let late = {
+            let (tap, rest) = (tap.clone(), rest.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                std::fs::write(&tap, format!("{left}{rest}"))
+            })
+        };
+        let got = to_the_end("the tap", || Ok(std::fs::read(&tap)?))?;
+        late.join().map_err(|_| "the late writer")??;
+        let said = String::from_utf8_lossy(&got);
+        assert!(said.ends_with(&rest), "judged before the end: {said:?}");
+        Ok(())
+    }
+
+    /// The host's events of these numbers.
+    fn events(seqs: std::ops::RangeInclusive<u64>) -> Vec<Value> {
+        let event = |seq| {
+            let payload =
+                json!({"tracking": "proc", "attempt_id": format!("dev/{seq}"), "reason": "none"});
+            json!({"seq": seq, "kind": "attempt.tracking", "payload_json": payload.to_string()})
+        };
+        seqs.map(event).collect()
+    }
+
+    /// The lines of its events from the first row, the composer at the bottom.
+    fn listed(look: &Look) -> Result<(), String> {
+        let (rows, cols) = look.size();
+        let events = look.events.borrow();
+        let lines = events.iter().filter_map(event_line);
+        let lines = lines.flat_map(|line| wrapped(pieces(&line), cols));
+        let mut want: Vec<_> = lines.map(super::super::clauses::Row::Is).collect();
+        want.resize_with(usize::from(rows - 1), || words(""));
+        want.push(words("> "));
+        judge(look, &want, Some((rows - 1, 2)))
+    }
+
+    /// One draw of [`listed`] for these events, and the look at a terminal of this size that got it.
+    fn made(rows: u16, cols: u16, events: Vec<Value>) -> R<(Vec<u8>, Look)> {
+        let mut at = 0;
+        let mut bytes = CLEAR.to_vec();
+        for row in events
+            .iter()
+            .filter_map(event_line)
+            .flat_map(|line| wrapped(pieces(&line), cols))
+        {
+            at += 1;
+            let text: String = row.iter().map(|(text, _)| text.as_str()).collect();
+            bytes.extend(format!("\x1b[{at};1H{text}").into_bytes());
+        }
+        bytes.extend(format!("\x1b[{rows};1H> ").into_bytes());
+        bytes.extend(end_at(Some((rows - 1, 2))));
+        let mut eyes = Eyes::new(rows, cols)?;
+        eyes.feed(&bytes)?;
+        let look = eyes.look(None);
+        look.events.replace(events);
+        listed(&look)?;
+        Ok((bytes, look))
+    }
+
+    /// S3-30 (T07S3-R-400): what hoh drew before it came to rest at a new size is judged, picture by picture.
+    #[test]
+    fn t07s4b2c_judge_negative_a_first_picture() -> R {
+        let (right, look) = made(16, 30, events(1..=3))?;
+        let (narrow, _) = made(16, 20, events(1..=3))?;
+        let (wide, _) = made(16, 60, events(1..=3))?;
+        let (low, _) = made(12, 30, events(1..=3))?;
+        let (earlier, _) = made(16, 30, events(1..=2))?;
+        let (older, _) = made(16, 30, events(1..=1))?;
+        let half = &right[..right.len() / 2];
+        let cells = right.strip_suffix(&*end_at(look.cursor())).ok_or("end")?;
+        let end = end_at(look.cursor());
+        let wrong = [cells, b"\x1b[1;1Hx", &end, b"\x1b[1;1H#", &end].concat();
+        let late = [&earlier[..], &right[CLEAR.len()..]].concat();
+        let blank = [CLEAR, b"\x1b[m", &end].concat();
+        let cases: [(&str, Vec<u8>, bool); 14] = [
+            ("the right one", right.clone(), true),
+            ("two clears", [CLEAR, &right].concat(), true),
+            ("the right one twice", [&right[..], &right].concat(), true),
+            ("an event came behind it", late.clone(), true),
+            (
+                "cleared for the event",
+                [&earlier[..], &right].concat(),
+                true,
+            ),
+            ("narrower", [&narrow[..], &right].concat(), false),
+            ("wider", [&wide[..], &right].concat(), false),
+            ("lower", [&low[..], &right].concat(), false),
+            ("half", [half, &right].concat(), false),
+            ("a wrong cell", wrong, false),
+            ("blank", [&blank[..], &right].concat(), false),
+            (
+                "older than the look before",
+                [&older[..], &right].concat(),
+                false,
+            ),
+            ("not finished", cells.to_vec(), false),
+            ("none", Vec::new(), false),
+        ];
+        let mut other = Vec::new();
+        for (what, bytes, ok) in cases {
+            let said = first(&Anew { bytes, since: 2 }, &look, &listed);
+            if said.is_ok() != ok {
+                other.push((what, said));
+            }
+        }
+        assert!(other.is_empty(), "not as due: {other:#?}");
+        Ok(())
+    }
+
+    /// S3-30: rows a settled look does not have to answer for, in the first look of a size: hoh's own, which the judge
+    /// accepts whatever they say.
+    #[test]
+    fn t07s4b2c_judge_negative_a_first_picture_of_hoh_s_own_rows() -> R {
+        let own = |look: &Look| {
+            let rows = (0..look.size().0).map(|y| match look.text(y).is_empty() {
+                true => words(""),
+                false => super::super::clauses::Row::Own,
+            });
+            judge(look, &rows.collect::<Vec<_>>(), look.cursor())
+        };
+        let (right, look) = made(16, 30, events(1..=3))?;
+        let (low, _) = made(12, 30, events(1..=3))?;
+        let end = end_at(look.cursor());
+        let cells = right.strip_suffix(&*end).ok_or("end")?;
+        let wrong = [cells, b"\x1b[1;1Hx", &end, b"\x1b[1;1H#", &end].concat();
+        let mut other = Vec::new();
+        for (what, bytes, ok) in [
+            ("the right one", right.clone(), true),
+            ("lower", [&low[..], &right].concat(), false),
+            ("a wrong cell", wrong, false),
+        ] {
+            if first(&Anew { bytes, since: 3 }, &look, &own).is_ok() != ok {
+                other.push(what);
+            }
+        }
+        assert!(other.is_empty(), "not as due: {other:?}");
+        Ok(())
+    }
+
+    /// S3-30 (a): the tap's writer is behind the terminal. What it has so far is not what is judged, not even where that shows
+    /// the same screen already; what never is all is an error at the limit.
+    #[test]
+    fn t07s4b2c_judge_negative_a_tap_read_too_early() -> R {
+        let (right, mut look) = made(16, 30, events(1..=3))?;
+        look.pane = Some(look.texts(0..16));
+        let old = made(16, 20, events(1..=3))?.0;
+        let all = [&right[..], &old, &right].concat();
+        let before = b"before the change";
+        let from = Instant::now();
+        let growing = |parts: Vec<(u64, usize)>| {
+            let all = &all;
+            move || -> R<Vec<u8>> {
+                let here = |(ms, _): &&(u64, usize)| from.elapsed() >= Duration::from_millis(*ms);
+                let part = parts.iter().rfind(here).map_or(0, |(_, part)| *part);
+                Ok([before, &all[..part]].concat())
+            }
+        };
+        let limit = |n: u32| Instant::now() + QUIET * n;
+        // Half of the first picture, then all of that, which looks like the end, then the rest.
+        let half = right.len() / 2;
+        let late = growing(vec![(0, half), (60, right.len()), (150, all.len())]);
+        let got = whole(&late, before.len(), &look, limit(20))?;
+        assert_eq!(got.len(), all.len(), "judged before it was whole");
+        first(
+            &Anew {
+                bytes: got,
+                since: 3,
+            },
+            &look,
+            &listed,
+        )
+        .expect_err("the old size in it");
+        // An event came, and was drawn, while the tap was read: that is behind the look.
+        let more = made(16, 30, events(1..=4))?.0;
+        let more = [&before[..], &all, &more[CLEAR.len()..]].concat();
+        let got = whole(&|| Ok(more.clone()), before.len(), &look, limit(20))?;
+        assert_eq!(got.len(), all.len(), "judged behind the look");
+        let never = whole(&growing(vec![(0, half)]), before.len(), &look, limit(4));
+        let said = never.err().ok_or("a tap that is never whole")?.to_string();
+        assert!(said.contains("not in time"), "{said}");
+        Ok(())
+    }
+
+    /// S3-31 (T07S3-R-401): a wait that says no until its limit and yes behind it, as [`world::World::wait`] does when the
+    /// clock runs out between two looks.
+    #[test]
+    fn t07s4b2c_judge_negative_a_yes_behind_the_limit() -> R {
+        let limit = Duration::from_millis(100);
+        let mut accepted = Vec::new();
+        for (took, ok) in [(limit / 10, true), (limit * 2, false)] {
+            let from = Instant::now();
+            let said = in_time("a wait", limit, |_| {
+                while from.elapsed() < took {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            });
+            if said.is_ok() != ok {
+                accepted.push(took);
+            }
+        }
+        assert!(accepted.is_empty(), "limit {limit:?}, took {accepted:?}");
+        Ok(())
+    }
+
+    /// The same through the clause's own call: the database says no, then it is held until behind the limit, then it says yes.
+    #[test]
+    fn t07s4b2c_judge_negative_the_host_is_done_behind_the_limit() -> R {
+        const HOST: &str = "import sqlite3,sys,time\n\
+            c=sqlite3.connect(sys.argv[1],isolation_level=None)\n\
+            c.execute('CREATE TABLE events(seq INTEGER, kind TEXT)')\n\
+            c.execute(\"INSERT INTO events VALUES(1,'input.rejected')\")\n\
+            print('there',flush=True)\n\
+            time.sleep(float(sys.argv[2]))\n\
+            c.execute('BEGIN EXCLUSIVE')\n\
+            time.sleep(float(sys.argv[3]))\n\
+            c.execute(\"INSERT INTO events VALUES(2,'supervisor.horizon')\")\n\
+            c.execute('COMMIT')\n";
+        let mut accepted = Vec::new();
+        for (held, limit, ok) in [("0", WAIT, true), ("1.5", Duration::from_secs(1), false)] {
+            let world = world::World::in_directory(tempfile::tempdir()?, "p")?;
+            let db = world.db();
+            std::fs::create_dir_all(db.parent().ok_or("a directory")?)?;
+            let mut host = std::process::Command::new("python3")
+                .args(["-c", HOST])
+                .arg(&db)
+                .args(["0.3", held])
+                .stdout(std::process::Stdio::piped())
+                .spawn()?;
+            let mut line = String::new();
+            let out = host.stdout.take().ok_or("stdout")?;
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut line)?;
+            let said = over(&world, limit);
+            assert!(host.wait()?.success() && line == "there\n");
+            if said.is_ok() != ok {
+                accepted.push((held, said.map_err(|e| e.to_string())));
+            }
+        }
+        assert!(accepted.is_empty(), "not as due: {accepted:?}");
+        Ok(())
+    }
+
+    /// What of `source` is outside every call of [`in_time`], and calls a wait with a limit by its name.
+    fn direct(source: &str) -> Vec<&'static str> {
+        const NAMES: [&str; 22] = [
+            "world.wait(",
+            "client.wait_ready(",
+            "client.wait_draft(",
+            "client.wait_for_input(",
+            "client.wait_decoded(",
+            "client.bound_count(",
+            "client.deliver(",
+            "client.leave(",
+            "client.send(",
+            "client.fence(",
+            "client.finish_exit(",
+            "client.close(",
+            "Client::launch_client(",
+            "Client::open",
+            "fixture.sent(",
+            "fixture.open",
+            "Fixture::new(",
+            "Fixture::start(",
+            ".drained(",
+            ".wait_for(",
+            "exit_within(",
+            ", WAIT)",
+        ];
+        let mut left = String::new();
+        let mut rest = source;
+        while let Some(at) = rest.find("in_time(") {
+            left.push_str(&rest[..at]);
+            let mut deep = 0;
+            let end = rest[at..].find(|c| {
+                deep += i32::from(c == '(') - i32::from(c == ')');
+                c == ')' && deep == 0
+            });
+            rest = &rest[at + end.map_or(0, |end| end + 1).max(1)..];
+        }
+        left.push_str(rest);
+        let flat: String = left.split_whitespace().collect::<Vec<_>>().join(" ");
+        // `over` has its limit from the clause and is one itself.
+        let flat = flat.replace(" .", ".").replace("( ", "(");
+        let flat = flat.replace("over(&fixture.world, WAIT)", "over");
+        NAMES
+            .into_iter()
+            .filter(|name| flat.contains(name))
+            .collect()
+    }
+
+    #[test]
+    fn t07s4b2c_no_clause_waits_but_in_time() {
+        let clauses = include_str!("clauses.rs");
+        let here = include_str!("pictures.rs");
+        let here = here.split("#[cfg(test)]").next().unwrap_or_default();
+        assert_eq!(direct(here), [""; 0]);
+        assert_eq!(direct(clauses), [""; 0]);
+        // It finds one, alone, over a line break and beside a call that is right.
+        for wrong in [
+            "fixture.world.wait(OVER, \"1\", WAIT)?;",
+            "in_time(\"a\", WAIT, |_| seat.client.close())?; fixture\n    .world\n    .wait(OVER, \"1\", limit)?;",
+        ] {
+            assert!(direct(wrong).contains(&"world.wait("), "{wrong}");
+        }
+        assert_eq!(
+            direct("in_time(\"a\", WAIT, |limit| world.wait(\"(1)\", \"1\", limit))"),
+            [""; 0]
+        );
+    }
+}
