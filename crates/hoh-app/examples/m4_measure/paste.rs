@@ -8,7 +8,8 @@
 //! 2. The first screen, a quiet screen, a short draft typed; `D/tui.json`, the wait for `D/tui-registered.json` (the
 //!    orchestrator's readback) and for `D/sampling.json` (its VmRSS sampler ticks: scripts/product/m4measure/rss_poll.py).
 //! 3. The idle window; then `ESC[200~` and [`BODY`] bytes without an end marker, written to the last byte while the TUI's
-//!    output is read; then the settle window.
+//!    output is read; then the settle window. The TUI's VmHWM is read after the idle window and after the settle window
+//!    (S5B-N1): the kernel's peak, for one that came and went between two of the sampler's ticks.
 //! 4. The end marker, the frame that shows the refusal, then one ordinary key and the frame that shows it.
 //! 5. `D/paste.json`, the wait for `D/sampled.json` (the sampler has ended: every tick is of the live TUI), the hang-up.
 //!
@@ -176,6 +177,18 @@ fn block() -> Vec<u8> {
     block
 }
 
+/// The kernel's peak of `pid`'s resident set so far (VmHWM, never reset here), with the identity it was read of.
+fn high_water(pid: u32) -> R<Value> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+    let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+    let kib = line.and_then(|l| l.trim().strip_suffix(" kB"));
+    let kib: u64 = kib.ok_or("status: VmHWM in kB")?.trim().parse()?;
+    let mut mark = identity(pid)?;
+    mark["read_ns"] = mono_ns().into();
+    mark["vm_hwm_kib"] = kib.into();
+    Ok(mark)
+}
+
 /// The measured part, from the release to the last screen.
 fn observe(t: &mut Terminal, opts: &Opts, dir: &std::path::Path, pid: u32) -> R {
     let first = Predicate::Frame {
@@ -199,6 +212,7 @@ fn observe(t: &mut Terminal, opts: &Opts, dir: &std::path::Path, pid: u32) -> R 
         wait_json(&dir.join(file), Duration::from_secs(60), &t.term)?;
     }
     let idle = t.window(IDLE_NS)?;
+    let hwm_idle = high_water(pid)?;
     let old = Predicate::Editor(DRAFT.to_owned());
     let before = t.frame("the old draft", 0, |f| old.holds_at(f))?;
 
@@ -213,6 +227,7 @@ fn observe(t: &mut Terminal, opts: &Opts, dir: &std::path::Path, pid: u32) -> R 
     let paste =
         json!({"from_ns": from, "to_ns": mono_ns(), "marker_bytes": marker, "body_bytes": body});
     let settle = t.window(SETTLE_NS)?;
+    let hwm_settle = high_water(pid)?;
 
     let ended = mono_ns();
     t.write(END_MARKER, ended + SCREEN_NS)?;
@@ -231,7 +246,8 @@ fn observe(t: &mut Terminal, opts: &Opts, dir: &std::path::Path, pid: u32) -> R 
             "tui": {"pid": tui["pid"], "start_time": tui["start_time"]},
             "tui_after": {"pid": after["pid"], "start_time": after["start_time"]},
             "size": SIZE, "prompt": PROMPT, "draft": DRAFT, "key": KEY,
-            "idle": idle, "paste": paste, "settle": settle, "end_marker_ns": ended, "key_ns": pressed,
+            "idle": idle, "paste": paste, "settle": settle,
+            "hwm": {"idle": hwm_idle, "settle": hwm_settle}, "end_marker_ns": ended, "key_ns": pressed,
             "before": before, "refused": refused, "answered": answered}),
     )?;
     wait_json(&dir.join("sampled.json"), Duration::from_secs(60), &t.term)?;
@@ -287,4 +303,34 @@ pub fn run(argv: &[String]) -> R<i32> {
         return Err(e);
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// S5B-N1: a buffer held only for a moment is in the high-water mark after it is gone, whatever the peak before.
+    #[test]
+    fn test_015_03_the_high_water_mark_keeps_a_peak_that_is_gone() -> R {
+        const MIB: u64 = 1 << 20;
+        let me = std::process::id();
+        let kib = |mark: &Value| mark["vm_hwm_kib"].as_u64().ok_or("no VmHWM");
+        let before = high_water(me)?;
+        assert_eq!(
+            (before["pid"].clone(), before["start_time"].clone()),
+            (me.into(), crate::tui::start_time(me)?.into())
+        );
+        let statm = std::fs::read_to_string("/proc/self/statm")?;
+        let rss: u64 = statm.split(' ').nth(1).ok_or("statm")?.parse()?;
+        let below = kib(&before)? * 1024 - (rss * rustix::param::page_size() as u64);
+        let size = usize::try_from(below + 32 * MIB)?;
+        drop(std::hint::black_box(vec![1u8; size]));
+        let after = high_water(me)?;
+        assert!(
+            kib(&after)? >= kib(&before)? + 24 * 1024,
+            "{before} {after} {size}"
+        );
+        assert!(after["read_ns"].as_i64() > before["read_ns"].as_i64());
+        Ok(())
+    }
 }
