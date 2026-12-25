@@ -111,8 +111,25 @@ impl Direct {
     }
 }
 
-/// Spawn `command` counted in flight and register the child at once, with the owner it starts with.
+/// glibc's limit on a process's malloc arenas, in its environment.
+pub const ARENA_LIMIT_ENV: &str = "MALLOC_ARENA_MAX";
+/// Beside a limit a host gave itself (docs/adr/ADR-016.md, 2026-12-25), not the user: that host's pid.
+pub const OWN_ARENA_LIMIT_ENV: &str = "HOH_HOST_ARENAS";
+
+/// Whether the arena limit in this process's environment is one it gave itself.
+pub fn own_arena_limit() -> bool {
+    std::env::var_os(OWN_ARENA_LIMIT_ENV)
+        .is_some_and(|pid| pid == std::process::id().to_string().as_str())
+}
+
+/// Spawn `command` counted in flight and register the child at once, with the owner it starts with. An arena limit this
+/// process gave itself stays its own: the child gets neither it nor its mark, but does get one the user set.
 fn registered_spawn(command: &mut Command) -> io::Result<(Child, Registration)> {
+    if own_arena_limit() {
+        command
+            .env_remove(ARENA_LIMIT_ENV)
+            .env_remove(OWN_ARENA_LIMIT_ENV);
+    }
     let owner = ledger::owner_of(command);
     let start = ledger::begin();
     let child = command.spawn()?;

@@ -1,7 +1,8 @@
 //! T10-RSS (REQ-064, AC-064-02): the host gives back what serving large answers took. Pages and body segments asked for
 //! by many connections at once are built and freed on many threads. With glibc's defaults each thread has a malloc arena
 //! of its own, and most of what was freed there stays resident for as long as the host lives; the host therefore runs
-//! with few arenas (docs/adr/ADR-016.md, 2026-12-25). The product's host, in its own process, over a project of its own.
+//! with few arenas, and a burst's threads end with it (docs/adr/ADR-016.md, 2026-12-25). The product's host, in its own
+//! process, over a project of its own.
 
 // No SQLite outside hoh-core::persistence (AC-062-05; see clippy.toml), and no unsafe code (no FFI way around it).
 #![forbid(clippy::disallowed_methods)]
@@ -39,9 +40,16 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// The most one read takes from a connection.
 const PART: usize = 64 << 10;
 
-/// The most the traffic may leave behind: under half of the least it left with glibc's defaults, 113,852 to 120,292 KiB
-/// in 5 runs (glibc 2.43).
+/// The most the traffic may leave behind, in KiB (glibc 2.43). With glibc's defaults it left 113,852, 114,804, 115,968,
+/// 118,692 and 120,292 (110,816 to 117,848 in 5 runs before): this is under half of the least. With the host's own
+/// arenas and threads it left 38,880, 39,248, 39,504, 39,612, 39,780, 40,332, 41,008, 41,756, 41,928 and 43,344, with
+/// four busy processes beside it 39,164 and 41,284: this is 1.27 times the most. Six runs beside other builds and tests
+/// left 38,608 to 46,424, 1.19 times under it.
 const LEFT_BEHIND_KIB: u64 = 55_296;
+
+/// How many more threads than before the traffic the idle host may have: far fewer than a burst's 80 to 160, more than
+/// the few blocking steps an idle host has under way.
+const THREADS_LEFT: u64 = 16;
 
 /// The reference machine has 4 CPUs (docs/cr/CR-028, §5.1). glibc makes up to 8 arenas for each and tokio one worker, so
 /// what is left behind depends on their number: what this thread starts from here on runs on 4 of the CPUs it may use.
@@ -236,20 +244,21 @@ impl Running {
         }
     }
 
-    /// The host's own anonymous resident memory once its clients are gone, in KiB: the least of 3 s.
-    fn idle_kib(&self) -> R<u64> {
-        let mut least = u64::MAX;
+    /// The host's own anonymous resident memory in KiB, and its threads, while no client is there: the least of 3 s.
+    fn idle(&self) -> R<(u64, u64)> {
+        let (mut kib, mut threads) = (u64::MAX, u64::MAX);
         for _ in 0..15 {
             std::thread::sleep(Duration::from_millis(200));
             let status = std::fs::read_to_string(format!("/proc/{}/status", self.child.id()))?;
-            let anon = status
-                .lines()
-                .find_map(|l| l.strip_prefix("RssAnon:"))
-                .and_then(|v| v.split_whitespace().next())
-                .ok_or("no RssAnon")?;
-            least = least.min(anon.parse()?);
+            let field = |name| -> R<u64> {
+                let mut lines = status.lines();
+                let value = lines.find_map(|l| l.strip_prefix(name)?.split_whitespace().next());
+                Ok(value.ok_or(name)?.parse()?)
+            };
+            kib = kib.min(field("RssAnon:")?);
+            threads = threads.min(field("Threads:")?);
         }
-        Ok(least)
+        Ok((kib, threads))
     }
 }
 
@@ -283,7 +292,7 @@ fn test_064_02_rss_a_host_gives_back_what_large_answers_took() -> R {
     let object = tokio::runtime::Runtime::new()?.block_on(history(&project))?;
     on_four_cpus()?;
     let host = Running::start(Running::product(&project, &home), &project)?;
-    let before = host.idle_kib()?;
+    let (before, few) = host.idle()?;
     let served = std::thread::scope(|scope| -> R<usize> {
         let followers = (0..FOLLOWERS).map(|_| {
             let host = &host;
@@ -329,9 +338,14 @@ fn test_064_02_rss_a_host_gives_back_what_large_answers_took() -> R {
         }
         Ok(served)
     })?;
-    let after = host.idle_kib()?;
+    let (after, threads) = host.idle()?;
     let left = after.saturating_sub(before);
     println!("RssAnon {before} -> {after} KiB, {left} KiB left by {served} bytes served");
+    println!("threads {few} -> {threads}");
+    assert!(
+        threads <= few + THREADS_LEFT,
+        "{few} threads before the answers, {threads} once the host is idle again"
+    );
     assert!(
         left <= LEFT_BEHIND_KIB,
         "{served} bytes of answers left {left} KiB behind in the host, over {LEFT_BEHIND_KIB}"

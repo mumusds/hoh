@@ -25,6 +25,12 @@ fn main() {
     // The host a client starts lets go of what its starter had open, before anything here opens a descriptor.
     let is_host = args.first().map(OsString::as_os_str) == Some("__host".as_ref());
     let unclosed = if is_host { close_inherited() } else { None };
+    // Then it runs itself again, once, with a limit on its malloc arenas.
+    let unlimited = if is_host {
+        hoh_app::host::arenas::limit()
+    } else {
+        None
+    };
     // An installed hoh holds its installation for its whole run, whatever it was asked; none runs while it is being
     // uninstalled (docs/adr/ADR-023.md design correction 2). Kept open until the process ends.
     let _installation =
@@ -64,7 +70,7 @@ fn main() {
     }
     // Internal mode: the host a client starts (docs/adr/ADR-021.md decision 1); not a user command and in no help text.
     if is_host {
-        std::process::exit(i32::from(host(&args[1..], unclosed)));
+        std::process::exit(i32::from(host(&args[1..], unclosed, unlimited)));
     }
     std::process::exit(i32::from(hoh_client::run(&args)));
 }
@@ -104,8 +110,8 @@ fn close_inherited() -> Option<String> {
 
 /// `hoh __host <project>`: its own session before anything else (no terminal, so no shell's hang-up reaches it),
 /// stdin and stdout from its starter (`/dev/null`), stderr to its starter until it is ready, then to `.hoh/host.log`.
-/// `unclosed`: what [`close_inherited`] left open.
-fn host(args: &[OsString], unclosed: Option<String>) -> u8 {
+/// `unclosed`: what [`close_inherited`] left open; `unlimited`: why its malloc arenas are not limited.
+fn host(args: &[OsString], unclosed: Option<String>, unlimited: Option<String>) -> u8 {
     let [project] = args else {
         return hoh_client::usage_code();
     };
@@ -127,6 +133,10 @@ fn host(args: &[OsString], unclosed: Option<String>) -> u8 {
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        // A thread without a blocking step ends after this, not after tokio's 10 s. An idle host still takes some 45
+        // steps a second, each on the thread that waited longest: with 10 s every thread of a burst would stay, with
+        // what malloc caches for it (docs/adr/ADR-016.md, 2026-12-25).
+        .thread_keep_alive(std::time::Duration::from_millis(100))
         .build()
     {
         Ok(runtime) => runtime,
@@ -161,6 +171,9 @@ fn host(args: &[OsString], unclosed: Option<String>) -> u8 {
         // Not before the log takes stderr: until then a line there is a start error to the client.
         if let Some(unclosed) = unclosed {
             say!("hoh host: descriptors inherited from its starter {unclosed}");
+        }
+        if let Some(unlimited) = unlimited {
+            say!("hoh host: {unlimited}");
         }
     }));
     // The runner ended its registry's probe before it stopped (docs/adr/ADR-022.md decision 10); whatever blocking work

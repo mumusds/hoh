@@ -10,6 +10,7 @@
 //! WAL self-test refuses.
 
 pub mod agents;
+pub mod arenas;
 mod artifact_search;
 mod artifacts;
 pub(crate) mod begun;

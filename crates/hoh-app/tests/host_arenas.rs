@@ -237,6 +237,22 @@ fn given(command: &Command) -> Vec<OsString> {
     given
 }
 
+/// The names of what `set` sets, for a test's message: never a value.
+fn names(set: &[OsString]) -> Vec<String> {
+    let name = |set: &OsString| set.to_string_lossy().split('=').next().map(str::to_owned);
+    set.iter().filter_map(name).collect()
+}
+
+/// The environment `is` is `wanted`; a message has the names only.
+fn same_environment(is: &[OsString], wanted: &[OsString]) {
+    let differs = |a: &[OsString], b: &[OsString]| {
+        let only: Vec<_> = a.iter().filter(|set| !b.contains(set)).cloned().collect();
+        names(&only)
+    };
+    let (more, less) = (differs(is, wanted), differs(wanted, is));
+    assert!(is == wanted, "set otherwise: {more:?}, wanted: {less:?}");
+}
+
 /// Host `pid` runs with a small limit of its own: its environment is `given`, the limit and its own mark.
 fn has_its_own_limit(pid: u32, given: &[OsString]) -> R {
     let mark = OsString::from(format!("{MARK}={pid}"));
@@ -252,9 +268,10 @@ fn has_its_own_limit(pid: u32, given: &[OsString]) -> R {
     };
     assert!(
         matches!(&own[..], [marked, limit] if *marked == mark && few(limit)),
-        "host {pid} has {own:?}"
+        "host {pid} has other values or names of {:?}",
+        names(&own)
     );
-    assert_eq!(rest, given);
+    same_environment(&rest, given);
     Ok(())
 }
 
@@ -282,14 +299,20 @@ fn t10rss_a_host_runs_itself_again_once_with_few_arenas_and_is_the_same_process(
         std::fs::read_link(host.proc("exe"))?,
         std::fs::canonicalize(HOH)?
     );
-    // No descriptor more than a host that does not run itself again, once both have settled.
+    // No descriptor more than a host that does not run itself again, once both have settled. The database's are left out:
+    // the store opens them later, and as many as the reads there were at once needed.
     let other = Env::new()?;
     let plain = other.start(other.by_hand().env(LIMIT, "7"))?;
     let end = Instant::now() + PATIENCE;
     let own = |env: &Env, host: &Host| -> R<Vec<String>> {
+        let dir = env.dir.path().to_string_lossy().into_owned();
         let project = env.project.to_string_lossy().into_owned();
-        let open = host.open()?.into_iter();
-        Ok(open.map(|on| on.replace(&project, "<project>")).collect())
+        let open = host
+            .open()?
+            .into_iter()
+            .map(|on| on.replace(&project, "<project>"));
+        let open = open.map(|on| on.replace(&dir, "<dir>"));
+        Ok(open.filter(|on| !on.contains("/state.db")).collect())
     };
     loop {
         let (host, plain) = (own(&env, &host)?, own(&other, &plain)?);
@@ -316,8 +339,8 @@ fn t10rss_a_limit_the_user_set_is_kept_and_nothing_runs_again() -> R {
         let env = Env::new()?;
         let mut command = env.by_hand();
         let host = env.start(command.env(name, value))?;
-        assert_eq!(host.environment()?, given(&command), "{name}={value}");
-        assert_eq!(env.starts(host.pid())?, 1, "{name}={value}");
+        same_environment(&host.environment()?, &given(&command));
+        assert_eq!(env.starts(host.pid())?, 1, "{name}");
     }
     // Another of glibc's settings, and a mark of another process, are no limit.
     for (name, value) in [
@@ -328,7 +351,7 @@ fn t10rss_a_limit_the_user_set_is_kept_and_nothing_runs_again() -> R {
         let mut command = env.by_hand();
         let host = env.start(command.env(name, value))?;
         has_its_own_limit(host.pid(), &given(command.env_remove(MARK)))?;
-        assert_eq!(env.starts(host.pid())?, 2, "{name}={value}");
+        assert_eq!(env.starts(host.pid())?, 2, "{name}");
     }
     Ok(())
 }
@@ -502,7 +525,7 @@ fn t10rss_a_host_that_cannot_run_itself_again_goes_on_and_says_so_once() -> R {
     let mut command = env.by_hand();
     let refused = rustix::io::Errno::ACCESS.raw_os_error().to_string();
     let host = env.start(command.env("T10RSS_NO_EXEC", refused))?;
-    assert_eq!(host.environment()?, given(&command));
+    same_environment(&host.environment()?, &given(&command));
     assert_eq!(env.starts(host.pid())?, 1);
     let log = env.project.join(".hoh/host.log");
     let end = Instant::now() + PATIENCE;
@@ -625,14 +648,15 @@ fn children_see(limit: Option<&str>) -> R {
     let hosts = world.hosts()?;
     world.stop();
     let seen = std::fs::read_to_string(&seen)?;
-    assert!(missing.is_empty(), "{missing:?} never ran: {seen}");
+    assert!(missing.is_empty(), "{missing:?} never ran");
     assert_eq!(hosts.len(), 1);
     let want = format!("{} unset", limit.unwrap_or("unset"));
     let other: Vec<_> = seen
         .lines()
         .filter(|l| l.split_once(' ').is_none_or(|(_, saw)| saw != want))
+        .map(|l| l.split(' ').next())
         .collect();
-    assert!(other.is_empty(), "not {want:?}: {other:?}");
+    assert!(other.is_empty(), "saw another limit or mark: {other:?}");
     Ok(())
 }
 
