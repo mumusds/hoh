@@ -1273,8 +1273,10 @@ fn child_a_pass_with_no_candidate() -> R {
     Ok(())
 }
 
-/// What a child sees of what it inherits from the thread that starts it, or from the process.
-const INHERITED: &str = "grep -E '^(Umask|Uid|Gid|Groups|Sig(Q|Blk|Ign)|Cap|NoNewPrivs|Seccomp|Speculation|Cpus|Mems)' \
+/// What a child sees of what it inherits from the thread that starts it, or from the process. Of the signals that wait
+/// only the limit (T10RSS-R-304): their count is that of every process of the user.
+const INHERITED: &str = "sed -n 's|^SigQ:.*/|SigQ: /|p' /proc/self/status; \
+    grep -E '^(Umask|Uid|Gid|Groups|Sig(Blk|Ign)|Cap|NoNewPrivs|Seccomp|Speculation|Cpus|Mems)' \
     /proc/self/status; cut -d' ' -f 18,19,40,41 /proc/self/stat; cat /proc/self/cgroup /proc/self/oom_score_adj \
     /proc/self/personality /proc/self/timerslack_ns /proc/self/attr/current; for n in /proc/self/ns/*; do \
     readlink $n; done; ulimit -a; pwd";
@@ -1292,20 +1294,33 @@ fn inherited() -> R<Vec<u8>> {
     Ok(said)
 }
 
+/// The thread of this process that has child `pid`, and its name.
+fn thread_of(pid: u32) -> R<Option<(std::path::PathBuf, String)>> {
+    for task in std::fs::read_dir("/proc/self/task")? {
+        let task = task?.path();
+        // One that ended since it was listed has no child.
+        let children = std::fs::read_to_string(task.join("children")).unwrap_or_default();
+        if children.split_whitespace().any(|p| p == pid.to_string()) {
+            let name = std::fs::read_to_string(task.join("comm"))?;
+            return Ok(Some((task, name.trim_end().to_owned())));
+        }
+    }
+    Ok(None)
+}
+
 #[test]
-fn t10rss_r200_one_thread_starts_every_child_and_outlives_who_asked() -> R {
-    in_a_child("spawn::tests::child_one_thread_starts_every_child")
+fn t10rss_r300_each_child_has_a_thread_of_its_own_for_as_long_as_it_is_waited_for() -> R {
+    in_a_child("spawn::tests::child_each_child_has_a_thread_of_its_own")
 }
 
 #[test]
 #[ignore = "run in a child process by its outer test"]
-fn child_one_thread_starts_every_child() -> R {
+fn child_each_child_has_a_thread_of_its_own() -> R {
     if !in_child() {
         return Ok(());
     }
     let before = inherited()?;
     assert!(before.len() > 500, "{}", String::from_utf8_lossy(&before));
-    start_on_one_thread()?;
     start_on_one_thread()?;
     // What a child inherits is what it did.
     let now = inherited()?;
@@ -1313,9 +1328,27 @@ fn child_one_thread_starts_every_child() -> R {
         String::from_utf8_lossy(&now),
         String::from_utf8_lossy(&before)
     );
+    // A start that hangs holds back no other.
+    let gate = Arc::new(Gate::default());
+    hold::set(Some(gate.hook(hold::Point::Counted)));
+    let hangs = std::thread::spawn(|| Direct::plain().child(&mut Command::new("true")));
+    let reached = gate.reached();
+    hold::set(None);
+    let (started, starts) = mpsc::channel();
+    std::thread::spawn(move || started.send(Direct::plain().child(&mut Command::new("true"))));
+    let other = starts.recv_timeout(Duration::from_secs(10));
+    gate.release();
+    assert!(reached, "no start came to its hold point");
+    assert!(
+        other
+            .map_err(|_| "a start waited for another that hangs")??
+            .wait()?
+            .success()
+    );
+    assert!(hangs.join().map_err(|_| "it panicked")??.wait()?.success());
     // Many callers at once, each ending as soon as it has its child: each gets its own, with its owner, and its command
     // back.
-    const CALLERS: usize = 24;
+    const CALLERS: usize = 32;
     let at_once = Arc::new(std::sync::Barrier::new(CALLERS));
     let callers: Vec<_> = (0..CALLERS)
         .map(|n| {
@@ -1340,24 +1373,15 @@ fn child_one_thread_starts_every_child() -> R {
         assert_eq!(args[2], n.to_string().as_str());
         children.push(child?);
     }
-    let tasks = std::fs::read_dir("/proc/self/task")?;
-    let starters: Vec<_> = tasks
-        .map(|task| Ok(task?.path()))
-        .filter(|task| {
-            let name = task.as_ref().map(|t| std::fs::read(t.join("comm")));
-            matches!(name, Ok(Ok(name)) if name == b"hoh-spawn\n")
-        })
-        .collect::<R<_>>()?;
-    let [starter] = &starters[..] else {
-        return Err(format!("threads that start: {starters:?}").into());
-    };
-    let its = std::fs::read_to_string(starter.join("children"))?;
+    let mut threads = Vec::new();
+    for child in &children {
+        let (thread, name) = thread_of(child.id())?.ok_or("a child of no thread")?;
+        assert_eq!(name, "hoh-child");
+        assert!(!threads.contains(&thread), "two children of one thread");
+        threads.push(thread);
+    }
     for (n, child) in children.iter_mut().enumerate() {
         let pid = child.id();
-        assert!(
-            its.split_whitespace().any(|p| p == pid.to_string()),
-            "caller {n}'s child is another thread's"
-        );
         let entry = registered(pid).ok_or("not registered")?;
         assert_eq!(entry.owner, Some(format!("p/caller-{n}")));
         assert_eq!(entry.start, start_ticks(pid));
@@ -1374,20 +1398,108 @@ fn child_one_thread_starts_every_child() -> R {
     assert_eq!(refused.kind(), io::ErrorKind::NotFound);
     assert_eq!(missing.get_program(), "/nonexistent/t10rss");
     assert!(failed_start_registers_nothing(&mut missing, || Ok(None))?);
-    // One that panics is that start's error too, and the next one starts.
+    // No thread stays when its child is waited for, or never came to be.
+    let end = Instant::now() + Duration::from_secs(10);
+    let left = || -> R<usize> {
+        let tasks = std::fs::read_dir("/proc/self/task")?;
+        let names = tasks.filter_map(|task| std::fs::read(task.ok()?.path().join("comm")).ok());
+        Ok(names.filter(|name| name == b"hoh-child\n").count())
+    };
+    while left()? > 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(left()?, 0, "threads without a child stayed");
+    Ok(())
+}
+
+#[test]
+fn t10rss_r301_a_child_nobody_waits_for_goes_to_the_reaper() -> R {
+    in_a_child("spawn::tests::child_a_child_nobody_waits_for_goes_to_the_reaper")
+}
+
+#[test]
+#[ignore = "run in a child process by its outer test"]
+fn child_a_child_nobody_waits_for_goes_to_the_reaper() -> R {
+    if !in_child() {
+        return Ok(());
+    }
+    become_subreaper()?;
+    start_on_one_thread()?;
+    let reaped = |pid: u32, what: &str| {
+        assert!(registered(pid).is_none(), "{what}: still registered");
+        assert!(
+            zombie_on_main_list(pid),
+            "{what}: no zombie on the main thread's list"
+        );
+        assert_eq!(reap(), Pass::Reaped(1), "{what}");
+        assert!(!is_zombie(pid), "{what}: left a zombie");
+    };
+    // Its handle dropped unwaited: once it ended, and while it runs.
+    for command in ["exit 0", "sleep 0.3"] {
+        let child = Direct::plain().child(Command::new("sh").args(["-c", command]))?;
+        let pid = child.id();
+        assert!(command != "exit 0" || ends(i32::try_from(pid)?));
+        drop(child);
+        reaped(pid, command);
+    }
+    // Its start panicked before it was registered.
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("pid");
     hold::set(Some(Arc::new(|at| {
-        assert!(at != hold::Point::Counted, "a start that panics")
+        assert!(at != hold::Point::Unregistered, "a start that panics")
     })));
-    let refused = Direct::plain().child(&mut Command::new("true")).err();
+    let refused = Direct::plain()
+        .child(
+            Command::new("sh")
+                .args(["-c", "echo $$ > \"$0.tmp\"; mv \"$0.tmp\" \"$0\""])
+                .arg(&file),
+        )
+        .err();
     hold::set(None);
-    let refused = refused.ok_or("it started")?;
-    assert_eq!(refused.to_string(), "its start panicked");
-    assert!(
-        Direct::plain()
-            .child(&mut Command::new("true"))?
-            .wait()?
-            .success()
+    assert_eq!(
+        refused.ok_or("it started")?.to_string(),
+        "its start panicked"
     );
+    reaped(u32::try_from(written_pid(&file)?)?, "a start that panicked");
+    Ok(())
+}
+
+#[test]
+fn t10rss_r306_a_start_without_its_thread_is_an_error_and_gives_the_command_back() -> R {
+    in_a_child("spawn::tests::child_a_start_without_its_thread_gives_the_command_back")
+}
+
+#[test]
+#[ignore = "run in a child process by its outer test"]
+fn child_a_start_without_its_thread_gives_the_command_back() -> R {
+    if !in_child() {
+        return Ok(());
+    }
+    start_on_one_thread()?;
+    let mut command = Command::new("sh");
+    command.args(["-c", "exit $T10RSS"]).env("T10RSS", "7");
+    let whole = format!("{command:?}");
+    // It cannot be made.
+    NO_THREAD.store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = Direct::plain().child(&mut command).err();
+    NO_THREAD.store(false, std::sync::atomic::Ordering::SeqCst);
+    refused.ok_or("it started without a thread")?;
+    assert_eq!(format!("{command:?}"), whole);
+    // It dies with the start in its hands.
+    for point in [hold::Point::Counted, hold::Point::Unregistered] {
+        hold::set(Some(Arc::new(move |at| {
+            assert!(at != point, "a start that panics")
+        })));
+        let refused = Direct::plain().child(&mut command).err();
+        hold::set(None);
+        assert_eq!(
+            refused.ok_or("it started")?.to_string(),
+            "its start panicked"
+        );
+        assert_eq!(format!("{command:?}"), whole);
+        assert!(registrations().is_empty());
+    }
+    assert_eq!(Direct::plain().child(&mut command)?.wait()?.code(), Some(7));
     Ok(())
 }
 
@@ -1403,6 +1515,7 @@ fn t10rss_r200_a_start_whose_thread_is_gone_is_an_error() -> R {
     let (starts, asked) = mpsc::channel();
     let thread = std::thread::spawn(move || drop(asked.recv()));
     assert!(spawn_there(&starts, &mut command).is_err());
+    assert_eq!(command.get_program(), "true", "the command was lost");
     thread.join().map_err(|_| "it panicked")?;
     Ok(())
 }
