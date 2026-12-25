@@ -5,6 +5,7 @@ Model: an off arm stays refused by every converter. The arms are run by crates/h
 import json, math, random, shutil, statistics, subprocess, sys, tempfile, time, unittest
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from helpers import ROOT
 
@@ -307,6 +308,45 @@ class T10S2CPerturb(unittest.TestCase):
             return tui_perturb.loaded_facts([dirs['unpaced-1'], dirs['unpaced-2']], dirs['session'], capture,
                                             watches, inputs, arm=1 if capture == 'on' else 2, design=design)
 
+    def test_unpaced_windows_only_in_the_study(self):
+        # Keep the real load and paced session. Give each unpaced journal two complete groups and a tail,
+        # with a different rate at each size, setting and position. Inter-group gaps belong only to the whole.
+        read = tui_perturb._read
+
+        def groups(path, setting, watch):
+            both, run, measured = read(path, setting, watch)
+            if path.name != 'session':
+                samples = []
+                for i, (size, mine) in enumerate(run['samples']):
+                    start = mine[0].start
+                    step = (1 + i + 2 * (setting == 'off')) * 100_000
+                    rows = [SimpleNamespace(start=start + j * step, visible=start + j * step + step // 2)
+                            for j in range(500)]
+                    start += 300 * MS
+                    rows.extend(SimpleNamespace(start=start + j * 2 * step, visible=start + j * 2 * step + step)
+                                for j in range(503))
+                    samples.append((size, rows))
+                run.update(samples=samples, sent=[(size, range(len(rows))) for size, rows in samples])
+            return both, run, measured
+
+        with patch.object(tui_perturb, '_read', groups):
+            study = self.arm(design='study')
+            formal = self.arm(design='judge')
+        self.assertEqual(study['paced'], formal['paced'])
+        for h, (half, judged) in enumerate(zip(study['unpaced'], formal['unpaced'], strict=True)):
+            for i, size in enumerate(judge.TERMINAL_SIZES):
+                step = (1 + i + 2 * h) * 100_000
+                facts = half['sizes'][size]
+                self.assertEqual(facts['inputs'], 1003)
+                self.assertAlmostEqual(facts['rate_per_s'], 1003e9 / (300 * MS + 1005 * step))
+                self.assertNotIn('rates_500_per_s', judged['sizes'][size])
+                self.assertIn('rates_500_per_s', facts)
+                rates = facts.pop('rates_500_per_s')
+                self.assertEqual(len(rates), 2)
+                self.assertAlmostEqual(rates[0], 500e9 / (499.5 * step))
+                self.assertAlmostEqual(rates[1], 500e9 / (999 * step))
+                self.assertEqual(facts, judged['sizes'][size])
+
     def test_wrong_path_order(self):
         with self.assertRaisesRegex(tui_perturb.Unusable, 'out-of-order attach'):
             self.arm(wrong_order=True)
@@ -357,6 +397,11 @@ class T10S2CPerturb(unittest.TestCase):
                 self.arm(**{run: whole}, logged=late)
 
 
+# D3, independent of the runner: the sign gives the first setting of each pair on an odd arm.
+def on_first(arm, pair):
+    return ('+--+-++-'[pair - 1] == '+') == (arm % 2 == 1)
+
+
 class LoadedPairing(unittest.TestCase):
     """DC-B7-RATE B5.1-5.5. Six hosts, no capture cost. Pairing across hosts would add 14 points of noise."""
 
@@ -368,10 +413,9 @@ class LoadedPairing(unittest.TestCase):
             load = dict.fromkeys(judge.TERMINAL_SIZES, 50 * MS)
             paced = {size: dict(rate_hz=33., p95_ns=MS) for size in judge.TERMINAL_SIZES}
             runs = []
-            for j in range(1, k + 1):
-                for setting in (('off', 'on') if (i + j) % 2 else ('on', 'off')):
-                    sizes = {s: dict(rate_per_s=speed, p95_ns=MS) for s in judge.TERMINAL_SIZES}
-                    runs.append(dict(arm=i, repetition=j, watched=dict(capture=setting), sizes=sizes, load=load.copy()))
+            for h, setting in enumerate(tui_perturb.unpaced_order(i, k)):
+                sizes = {s: dict(inputs=9500, rate_per_s=speed, p95_ns=MS) for s in judge.TERMINAL_SIZES}
+                runs.append(dict(arm=i, repetition=h // 2 + 1, watched=dict(capture=setting), sizes=sizes, load=load.copy()))
             arms.append(dict(arm=i, capture=capture, paced=paced, paging=dict(p95_ns=MS), unpaced=runs, load=load))
         return stamp_loaded(arms)
 
@@ -464,17 +508,60 @@ class LoadedPairing(unittest.TestCase):
             with self.assertRaisesRegex(tui_perturb.Unusable, 'arm'):
                 tui_perturb.loaded_verdict(arms)
 
-    def test_order_alternates_by_arm_and_pair(self):
-        for i in range(1, 7):
-            expected = ['on', 'off', 'off', 'on'] if i % 2 else ['off', 'on', 'on', 'off']
-            self.assertEqual(tui_perturb.unpaced_order(i, 4), expected * 2)
+    def test_unpaced_count_per_half_and_size(self):
         with patch.object(tui_perturb, 'LOADED_REPEATS', 4):
-            for index, start in ((0, 2), (1, 0), (5, 6)):
-                arms = self.hosts(4)
-                runs = arms[index]['unpaced']
-                runs[start:start + 2] = reversed(runs[start:start + 2])
-                with self.subTest(index=index, start=start), self.assertRaisesRegex(tui_perturb.Unusable, 'order'):
-                    tui_perturb.loaded_verdict(arms)
+            for size in judge.TERMINAL_SIZES:
+                for h in (0, 1):
+                    arms = self.hosts(4)
+                    arms[0]['unpaced'][h]['sizes'][size]['inputs'] = 9499
+                    with self.subTest(size=size, half=h), self.assertRaisesRegex(tui_perturb.Unusable, 'inputs'):
+                        tui_perturb.loaded_verdict(arms)
+
+    def test_thue_morse_order_and_refuse_any_reversed_pair(self):
+        for k in (4, 8):
+            with patch.object(tui_perturb, 'LOADED_REPEATS', k):
+                for i in range(1, 7):
+                    expected = [s for j in range(1, k + 1)
+                                for s in (('on', 'off') if on_first(i, j) else ('off', 'on'))]
+                    self.assertEqual(tui_perturb.unpaced_order(i, k), expected)
+                    for start in range(0, 2 * k, 2):
+                        arms = self.hosts(k)
+                        runs = arms[i - 1]['unpaced']
+                        # Change the settings alone: neither the path nor the clock check can catch this.
+                        for half in runs[start:start + 2]:
+                            half['watched']['capture'] = 'off' if half['watched']['capture'] == 'on' else 'on'
+                        with self.subTest(k=k, arm=i, start=start), self.assertRaisesRegex(tui_perturb.Unusable, 'order'):
+                            tui_perturb.loaded_verdict(arms)
+
+    def test_six_means_cancel_log_rate_trends_but_old_order_aliases_period_four(self):
+        period_four = (.017, -.032, -.017, .032)
+        cost = .02
+        with patch.object(tui_perturb, 'LOADED_REPEATS', 8):
+            for trend in ([.3] * 16, [.01 * j for j in range(16)], [.03, -.07] * 8, period_four * 4):
+                arms = self.hosts(8)
+                for arm in arms:
+                    for half, shift in zip(arm['unpaced'], trend, strict=True):
+                        effect = shift - (cost if half['watched']['capture'] == 'on' else 0.)
+                        for facts in half['sizes'].values():
+                            facts['rate_per_s'] *= math.exp(effect)
+                got = tui_perturb.loaded_verdict(arms)
+                for stats in got['variance'].values():
+                    self.assertEqual(len(stats['means']), 6)
+                    for mean in stats['means']:
+                        self.assertAlmostEqual(mean, cost)
+            # On the same period-four series the old alternating signs carry +/- 4.9 points into every mean.
+            rates = [math.exp(x) for x in period_four * 4]
+            for i, arm in enumerate(arms):
+                old = []
+                for j in range(8):
+                    a, b = rates[2 * j:2 * j + 2]
+                    on, off = (a, b) if (i + j) % 2 == 0 else (b, a)
+                    old.append(math.log(off / on))
+                    for h, half in enumerate(arm['unpaced'][2 * j:2 * j + 2]):
+                        half['watched']['capture'] = 'on' if (i + j + h) % 2 == 0 else 'off'
+                self.assertAlmostEqual(statistics.fmean(old), .049 if i % 2 else -.049)
+            with self.assertRaisesRegex(tui_perturb.Unusable, 'order'):
+                tui_perturb.loaded_verdict(arms)
 
     def test_missing_half_or_wrong_k(self):
         arms = self.hosts(4)
@@ -528,13 +615,14 @@ class LoadedBounds(unittest.TestCase):
     def setUp(self):
         # A synthetic design, independent of the lead's choice after the study.
         self.enterContext(patch.object(tui_perturb, 'LOADED_REPEATS', 8))
+        self.enterContext(patch.object(tui_perturb, 'UNPACED_INPUTS', 40, create=True))
         self.good = [T10S2CPerturb().arm(capture) for capture in ('on', 'off')]
         self.arms = []
         for i, arm in enumerate(self.good + self.good[::-1] + self.good, 1):
             item = dict(deepcopy(arm), arm=i)
             item['unpaced'] = [dict(deepcopy(half), arm=i, repetition=j)
                                for j in range(1, tui_perturb.LOADED_REPEATS + 1)
-                               for half in self.good[(i + j) % 2]['unpaced']]
+                               for half in self.good[0 if on_first(i, j) else 1]['unpaced']]
             self.arms.append(item)
         stamp_loaded(self.arms)
 
