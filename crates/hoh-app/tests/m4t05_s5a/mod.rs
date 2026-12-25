@@ -1976,20 +1976,24 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
     let mark = stale.len();
     proxy.release();
     palette_before_last(&mut tui)?;
-    // The notice is a row of the messages, and the window the reconnect opens with replaces them all: until the
-    // notice is seen, the proxy keeps that window's first page (FLAKE-61). What stays after the window is the state.
+    // The window the reconnect opens with replaces every message but the notice (FLKE-R-102). Until the notice is seen,
+    // the proxy keeps that window's first page (FLAKE-61); the refusal's own message is still there with it.
     tui.screen_until("reconnected", |s| {
         s.contains("已重新连接")
+            && s.contains("连接认证失效")
             && s.lines()
                 .next()
                 .is_some_and(|top| top.contains("host 已连接"))
             && !s.contains("认证失效 stale")
     })?;
     proxy.pass_window();
-    tui.screen_until("the window installed, connected", |s| {
-        s.lines()
-            .next()
-            .is_some_and(|top| top.contains("host 已连接"))
+    // The refusal's message goes with the window, so no frame from before it is taken for one after it (FLKD2-R-100).
+    tui.screen_until("the window installed, connected, the notice there", |s| {
+        s.contains("已重新连接")
+            && !s.contains("连接认证失效")
+            && s.lines()
+                .next()
+                .is_some_and(|top| top.contains("host 已连接"))
             && !s.contains("stale")
     })?;
     proxy.until("the stream opened again", |log| {
