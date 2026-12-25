@@ -756,6 +756,15 @@ async fn test_011_05_db_full_drops_body_retries_its_gap_and_reports_unrecorded_l
         let outcome = async {
             let project = world.project();
             let run = started(&host, &project, "db-full").await?;
+            // The Commander's own turn stores its public parts first (FLAKE-45): its attempt shares the writer, and
+            // its jobs are not FULL's.
+            until(
+                &project,
+                "SELECT count(*)>0 FROM attempts WHERE attempt_id LIKE '%/trigger/%' AND state='SETTLED'",
+                "1",
+                Duration::from_secs(30),
+            )
+            .await?;
             ready(&project, &run, &[("FULL", "developer")])?;
             until(
                 &project,
