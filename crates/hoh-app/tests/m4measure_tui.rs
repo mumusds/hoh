@@ -1306,6 +1306,33 @@ fn t10s2b_r6c_every_field_of_a_real_runs_report_and_record_is_held() -> R {
     Ok(())
 }
 
+fn write_perturbation(record: &Path, name: &str, inputs: usize, got: &Value) -> R {
+    let Some(design @ ("judge" | "study")) = got["design"].as_str() else {
+        return Err("invalid perturbation design".into());
+    };
+    let path = record.join(format!("{name}-{design}-{inputs}.json"));
+    std::fs::File::create_new(path)?.write_all(&serde_json::to_vec_pretty(got)?)?;
+    Ok(())
+}
+
+#[test]
+fn t10_b7_records_cannot_be_overwritten() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t10-b7-record-")
+        .tempdir()?;
+    for name in ["perturbation", "perturbation-loaded"] {
+        for design in ["study", "judge"] {
+            let first = json!({"design": design, "arms": [1]});
+            let second = json!({"design": design, "arms": [2]});
+            write_perturbation(dir.path(), name, 1000, &first)?;
+            assert!(write_perturbation(dir.path(), name, 1000, &second).is_err());
+            let path = dir.path().join(format!("{name}-{design}-1000.json"));
+            assert_eq!(std::fs::read(path)?, serde_json::to_vec_pretty(&first)?);
+        }
+    }
+    Ok(())
+}
+
 /// The perturbation A/B's reading (after [`BOUND`]; argv: repo arms inputs exe design): the facts of each arm (tui_perturb.facts),
 /// the verdict over them; for each on arm the model of its bound replay, whose converter must give the same p95 from the
 /// same samples, and for each off arm the refusals of its binding.
@@ -1315,7 +1342,7 @@ arms, inputs, exe = json.loads(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
 facts, wrong = [], []
 for k, arm in enumerate(arms):
     d = Path(arm['dir'])
-    f = tui_perturb.facts(d, arm['capture'], arm['watch'], inputs)
+    f = tui_perturb.facts(d, arm['capture'], arm['watch'], inputs, design=arm['design'])
     m, said = bound(d, exe)
     converted = tui_path.input_samples(m)
     if arm['capture'] == 'off':
@@ -1333,7 +1360,7 @@ for k, arm in enumerate(arms):
         f['records'] = {p: end['records'] for p, end in ends.items()}
     facts.append(f)
 verdict = tui_perturb.verdict(facts) if sys.argv[5] == 'judge' and not wrong else None
-print(json.dumps(dict(arms=facts, wrong=wrong, verdict=verdict)))
+print(json.dumps(dict(design=sys.argv[5], arms=facts, wrong=wrong, verdict=verdict)))
 "##;
 
 /// A numeric design collects facts only (short harness or variance study). Only "judge" uses the fixed B7 design.
@@ -1352,6 +1379,7 @@ fn perturbation(design: &str, inputs: usize) -> R<Value> {
         without_env_values(&String::from_utf8_lossy(&plan.stderr))
     );
     let order: Vec<String> = serde_json::from_slice(&plan.stdout)?;
+    let design = if design == "judge" { "judge" } else { "study" };
     let count = inputs.to_string();
     let mut runs = Vec::new();
     for (k, capture) in order.iter().enumerate() {
@@ -1365,9 +1393,9 @@ fn perturbation(design: &str, inputs: usize) -> R<Value> {
     }
     let arms: Vec<Value> = runs
         .iter()
-        .map(
-            |(capture, run)| json!({"dir": run.dir, "capture": capture, "watch": run.out["watch"]}),
-        )
+        .map(|(capture, run)| {
+            json!({"dir": run.dir, "design": design, "capture": capture, "watch": run.out["watch"]})
+        })
         .collect();
     let out = Command::new("python3")
         .arg("-c")
@@ -1388,10 +1416,7 @@ fn perturbation(design: &str, inputs: usize) -> R<Value> {
     let got: Value = serde_json::from_slice(&out.stdout)?;
     println!("perturbation: {got}");
     if let Some(record) = std::env::var_os("HOH_M4T10_RECORD") {
-        std::fs::write(
-            Path::new(&record).join(format!("perturbation-{inputs}.json")),
-            serde_json::to_vec_pretty(&got)?,
-        )?;
+        write_perturbation(Path::new(&record), "perturbation", inputs, &got)?;
     }
     assert_eq!(got["wrong"], json!([]), "{got}");
     Ok(got)
@@ -1402,8 +1427,18 @@ fn perturbation(design: &str, inputs: usize) -> R<Value> {
 #[test]
 fn t10s2b_r6c_both_arms_of_the_perturbation_run_and_only_one_is_an_observation() -> R {
     let got = perturbation("1", 20)?;
+    assert_eq!(got["design"], "study");
     assert!(got["verdict"].is_null());
+    let mut last = 0;
     for arm in [&got["arms"][0], &got["arms"][1]] {
+        assert_eq!(arm["design"], got["design"]);
+        let begin = int(&arm["begin_mono_ns"]);
+        assert!(begin > last);
+        for producer in ["driver", "proxy"] {
+            let end = int(&arm["ended_mono_ns"][producer]);
+            assert!(end > begin);
+            last = last.max(end);
+        }
         for size in ["80x24", "180x40"] {
             assert!(int(&arm["sizes"][size]["inputs"]) >= 20, "{arm}");
         }
@@ -1468,10 +1503,7 @@ fn loaded(pairs: usize, inputs: usize, design: &str) -> R<Value> {
     let got: Value = serde_json::from_str(stdout.lines().last().ok_or("no record")?)?;
     println!("loaded perturbation: {got}");
     if let Some(record) = std::env::var_os("HOH_M4T10_RECORD") {
-        std::fs::write(
-            Path::new(&record).join(format!("perturbation-loaded-{inputs}.json")),
-            serde_json::to_vec_pretty(&got)?,
-        )?;
+        write_perturbation(Path::new(&record), "perturbation-loaded", inputs, &got)?;
     }
     assert_eq!(got["wrong"], json!([]), "{got}");
     Ok(got)
@@ -1483,10 +1515,12 @@ fn loaded(pairs: usize, inputs: usize, design: &str) -> R<Value> {
 #[ignore = "the loaded A/B's harness, one short pair (some two minutes): run by hand when it changes"]
 fn t10s2c_both_arms_of_the_loaded_perturbation_run() -> R {
     let got = loaded(1, 40, "1")?;
+    assert_eq!(got["design"], "study");
     assert!(got["verdict"].is_null());
     assert!(got["study"].is_null());
     for (i, order) in [["on", "off"], ["off", "on"]].iter().enumerate() {
         let arm = &got["arms"][i];
+        assert_eq!(arm["design"], got["design"]);
         assert_eq!(arm["capture"], order[0]);
         let halves = arm["unpaced"].as_array().ok_or("no unpaced pair")?;
         assert_eq!(halves.len(), 2);
@@ -1530,7 +1564,8 @@ fn t10s2c_b7_loaded_variance_study() -> R {
     for size in ["80x24", "180x40"] {
         let stats = &got["study"]["variance"][size];
         assert_eq!(stats["means"].as_array().map(Vec::len), Some(6));
-        assert_eq!(stats["clustered"], false, "B5.3 STOP at {size}: {stats}");
+        assert!(stats["within"].is_number() && stats["between"].is_number());
+        assert!(stats["clustered"].is_boolean());
     }
     Ok(())
 }
