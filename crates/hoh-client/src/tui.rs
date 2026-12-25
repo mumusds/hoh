@@ -2490,7 +2490,7 @@ fn reconnect(app: &mut App, conn: &Conn, link: &mut Option<Link>) -> Result<(), 
 
 /// The content blocks' segment reads, from the connection's host.
 fn block_fetch(conn: &Conn) -> app::blocks::HostFetch {
-    app::blocks::HostFetch(conn.connection.clone())
+    app::blocks::HostFetch::new(conn.connection.clone())
 }
 
 fn load_focus_view(app: &mut App, conn: &Conn, query: &crate::focus::FocusQuery) {

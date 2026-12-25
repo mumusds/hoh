@@ -30,7 +30,11 @@ struct Block {
     known: u64,
     /// Smallest `first_offset` ever seen, including marks thinning dropped.
     known_low: u64,
-    /// Newest first.
+    /// Parts of this block considered for a mark, in the order they were learned.
+    seen: u64,
+    /// A mark is kept when `seen` is a multiple of this. It doubles when the list is full.
+    step: u64,
+    /// Newest first. Reserved for exactly `cap` marks; thinning reuses that allocation.
     marks: Vec<Mark>,
 }
 
@@ -89,8 +93,43 @@ impl Index {
         self.blocks.iter().map(|block| block.marks.len()).sum()
     }
 
+    /// `capacity * size_of::<Mark>()` over the blocks still held. The bound is the bytes the
+    /// vectors really reserve, not the number of marks (DC-T10E A2).
+    #[cfg(test)]
+    pub(crate) fn mark_store_bytes(&self) -> usize {
+        self.blocks
+            .iter()
+            .map(|block| block.marks.capacity() * std::mem::size_of::<Mark>())
+            .sum()
+    }
+
+    /// Reserved mark slots of each block, newest first.
+    #[cfg(test)]
+    pub(crate) fn mark_capacities(&self) -> Vec<usize> {
+        self.blocks
+            .iter()
+            .map(|block| block.marks.capacity())
+            .collect()
+    }
+
+    /// Block ids, newest first. A lookup or a failed page must not reorder these (DC-T10E A3).
+    #[cfg(test)]
+    pub(crate) fn block_ids(&self) -> Vec<String> {
+        self.blocks.iter().map(|block| block.id.clone()).collect()
+    }
+
+    /// `known` of the block with this id, if it is still held.
+    #[cfg(test)]
+    pub(crate) fn known_of(&self, id: &str) -> Option<u64> {
+        self.blocks
+            .iter()
+            .find(|block| block.id == id)
+            .map(|block| block.known)
+    }
+
     /// `(before_seq, limit)` for bytes still needed below `needed`. Never newer than `natural`.
-    /// Does not create a block: a failed read must leave the index unchanged.
+    /// Does not create a block and does not reorder: a lookup or a failed read leaves the index
+    /// unchanged (DC-T10E A3).
     pub(crate) fn advise(
         &mut self,
         run: Option<&str>,
@@ -103,8 +142,7 @@ impl Index {
         let Some(pos) = self.position(run, version, id) else {
             return (natural, PAGE);
         };
-        self.touch(pos);
-        let block = &self.blocks[0];
+        let block = &self.blocks[pos];
         let suggested = start_seq(block, needed, version);
         let request = if suggested < natural {
             suggested
@@ -115,7 +153,9 @@ impl Index {
     }
 
     /// Record one successful page. `parts` is this block only, newest seq first, `(seq, first_offset)`.
-    /// `asked` is the `before_seq` the page was requested with. A page asked from below `known` teaches nothing.
+    /// `asked` is the `before_seq` the page was requested with. A page asked from below `known`
+    /// teaches nothing, and the block still becomes the newest one. A page is recorded only after
+    /// it came back whole (DC-T10E A3).
     pub(crate) fn learn(
         &mut self,
         run: Option<&str>,
@@ -139,30 +179,39 @@ impl Index {
                 id: id.to_owned(),
                 known: version.saturating_add(1),
                 known_low: u64::MAX,
-                marks: Vec::new(),
+                seen: 0,
+                step: 1,
+                marks: Vec::with_capacity(self.cap),
             });
             while self.blocks.len() > BLOCKS {
                 self.blocks.pop_back();
             }
         }
+        let cap = self.cap;
         let block = &mut self.blocks[0];
         for &(seq, offset) in parts {
             if seq < block.known {
                 // Every part already stored is newer. `known_low` is their minimum offset,
                 // including marks thinning dropped. The last mark's own low is not that
-                // minimum: the dropped part may be the only one that held it (DC-T10E D2, D6).
+                // minimum: the dropped part may be the only one that held it (DC-T10E D2).
                 let newer = block.known_low;
-                block.marks.push(Mark {
-                    seq,
-                    low: offset.min(newer),
-                });
+                if block.seen.is_multiple_of(block.step) {
+                    if block.marks.len() == cap {
+                        thin_in_place(&mut block.marks);
+                        block.step = block.step.saturating_mul(2);
+                    }
+                    block.marks.push(Mark {
+                        seq,
+                        low: offset.min(newer),
+                    });
+                }
                 block.known_low = block.known_low.min(offset);
+                block.seen = block.seen.saturating_add(1);
             }
         }
         if last < block.known {
             block.known = last;
         }
-        thin(&mut block.marks, self.cap);
     }
 
     fn position(&self, run: Option<&str>, version: u64, id: &str) -> Option<usize> {
@@ -241,18 +290,15 @@ fn limit_for(block: &Block, requested: u64, byte_start: u64) -> u32 {
     PAGE
 }
 
-/// Drop every second mark. Keep the survivors' `low`; do not recompute it.
-fn thin(marks: &mut Vec<Mark>, cap: usize) {
-    while marks.len() > cap {
-        let mut kept = Vec::with_capacity(marks.len().div_ceil(2));
-        for (index, mark) in marks.iter().enumerate() {
-            if index % 2 == 0 {
-                kept.push(*mark);
-            }
-        }
-        if kept.len() >= marks.len() {
-            break;
-        }
-        *marks = kept;
+/// Drop every second mark in the same allocation. Keep the survivors' `low`; do not recompute it.
+/// Called only when the list is already at `cap`, and before the mark that would exceed it (DC-T10E A1, A2).
+fn thin_in_place(marks: &mut Vec<Mark>) {
+    let mut write = 0;
+    let mut read = 0;
+    while read < marks.len() {
+        marks[write] = marks[read];
+        write += 1;
+        read += 2;
     }
+    marks.truncate(write);
 }

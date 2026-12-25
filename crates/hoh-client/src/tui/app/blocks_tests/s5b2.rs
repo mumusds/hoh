@@ -952,7 +952,7 @@ impl Counted {
     /// The product's own sources, over the proxy's socket.
     fn fetch(&self) -> Arc<dyn SegmentFetch> {
         let host = self.host.as_ref().expect("host");
-        Arc::new(super::super::blocks::HostFetch(
+        Arc::new(super::super::blocks::HostFetch::new(
             crate::connection::Connection::open(
                 self.dir.path(),
                 crate::client::HostInfo {
