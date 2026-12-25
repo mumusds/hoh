@@ -4254,7 +4254,9 @@ fn read_target(
         referred: BTreeSet::new(),
         dumped: BTreeSet::new(),
     };
-    read_mir(&files.mir, &mut r)?;
+    // The file is named by a number and gone after the scan, so a refusal says whose it is.
+    read_mir(&files.mir, &mut r)
+        .map_err(|e| format!("{} {} ({profile}): {e}", t.package, t.select.join(" ")))?;
     Ok(s)
 }
 
@@ -10765,6 +10767,19 @@ fn intspd_r101_two_targets_whose_names_join_alike_are_each_read() {
         .map(|got| format!("{got:?}"))
         .collect();
     assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[test]
+fn intspd_r101_a_refusal_names_the_target_and_not_only_its_number() {
+    let e = glyphs_of(&[
+        ("a/src/lib.rs", "pub fn f() {}"),
+        ("b/src/lib.rs", "pub const I: &std::ffi::CStr = c\"é\";"),
+    ])
+    .unwrap_err();
+    assert!(
+        e.starts_with("b --lib (dev): ") && e.contains("constants refer to allocations"),
+        "{e}"
+    );
 }
 
 #[test]
