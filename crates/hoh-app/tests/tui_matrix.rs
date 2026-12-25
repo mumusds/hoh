@@ -460,3 +460,12 @@ fn t07s4b2c_nothing_is_copied_without_its_key() -> R {
     transport::activate_committed(Kind::Direct)?;
     keyboard::clauses::nothing_is_copied_without_its_key()
 }
+
+/// Amendment 16, S3-26: in the small frame every row of what the host records behind the input is due. On direct, once.
+#[test]
+fn t07s4b2c_a_late_row_is_missed_in_the_small_frame() -> R {
+    let _scope = transport::PathScope::enter();
+    transport::enforce();
+    transport::activate_committed(Kind::Direct)?;
+    keyboard::clauses::a_late_row_is_missed()
+}
