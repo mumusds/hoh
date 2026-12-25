@@ -990,3 +990,124 @@ fn t10rss_what_the_host_starts_never_sees_its_limit() -> R {
 fn t10rss_what_the_host_starts_sees_the_users_limit() -> R {
     children_see(Some("7"))
 }
+
+/// T10RSS-R-300: a start that hangs, one of a probe's here, holds back no other: meanwhile a Run is cancelled, and a host
+/// stops while it discovers. Each in a process of its own, whose starts the hold point is for. Debug builds only have one.
+#[cfg(debug_assertions)]
+#[test]
+fn t10rss_r300_a_start_that_hangs_holds_back_neither_a_cancel_nor_a_stop() -> R {
+    let mut failed = Vec::new();
+    for what in ["cancel", "stop"] {
+        let child = Command::new(std::env::current_exe()?)
+            .args(["--exact", "child_a_start_hangs", "--ignored"])
+            .env(HANGS, what)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let out = world::finish(child, Duration::from_secs(120))?;
+        let said = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() || !said.contains("1 passed") {
+            let why = String::from_utf8_lossy(&out.stderr);
+            failed.push(format!("{what}: {}: {said}{why}", out.status));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    Ok(())
+}
+
+/// What [`child_a_start_hangs`] does meanwhile; set for it alone.
+#[cfg(debug_assertions)]
+const HANGS: &str = "T10RSS_HANGS";
+
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "run in a child process by its outer test"]
+fn child_a_start_hangs() -> R {
+    let Some(what) = std::env::var_os(HANGS) else {
+        return Ok(());
+    };
+    hoh_core::spawn::start_on_one_thread()?;
+    tokio::runtime::Runtime::new()?.block_on(while_a_start_hangs(what == "stop"))
+}
+
+#[cfg(debug_assertions)]
+async fn while_a_start_hangs(stop: bool) -> R {
+    use hoh_core::spawn::hold;
+    use std::sync::{Arc, Mutex, PoisonError, mpsc};
+    /// Far more than either takes, far less than the start hangs.
+    const MEANWHILE: Duration = Duration::from_secs(10);
+    let world = world::World::new()?;
+    world.commit_project(&world::fixture_spec())?;
+    world.init_store().await?;
+    world.seed_spec()?;
+    let host = world.start_plain_host(None).await?;
+    let run = world::start_run(&host, "hangs", "fixture").await?;
+    world.staff(&run)?;
+    // The next start hangs: before the process is there, until this test lets it go or is gone.
+    let (hangs, hanging) = mpsc::channel();
+    let (go, going) = mpsc::channel::<()>();
+    let next = Mutex::new(Some((hangs, going)));
+    hold::set(Some(Arc::new(move |at| {
+        let mut next = next.lock().unwrap_or_else(PoisonError::into_inner);
+        let this = (at == hold::Point::Counted).then(|| next.take()).flatten();
+        drop(next);
+        if let Some((hangs, going)) = this {
+            let _ = hangs.send(());
+            let _ = going.recv_timeout(6 * MEANWHILE);
+        }
+    })));
+    let registry = Arc::new(world.registry());
+    registry.want([&"claude".to_owned()]);
+    let probes = registry.clone();
+    let probes = std::thread::spawn(move || probes.refresh());
+    hanging.recv_timeout(PATIENCE)?;
+    let sql = format!(
+        "SELECT r.revision, s.sha256, b.role_epoch FROM runs r JOIN specs s ON s.spec_id = r.spec_id \
+         JOIN role_bindings b ON b.run_id = r.run_id AND b.role = 'commander' WHERE r.run_id = '{run}'"
+    );
+    let is = &world.rows(&sql)?[0];
+    let (revision, epoch) = (is["revision"].as_u64(), is["role_epoch"].as_u64());
+    let (revision, epoch) = (revision.ok_or("revision")?, epoch.ok_or("epoch")?);
+    if stop {
+        let discover = hoh_core::decision::Proposal {
+            decision_id: "discover".into(),
+            run_id: run.clone(),
+            expected_revision: revision,
+            role_epoch: epoch,
+            spec_sha256: is["sha256"].as_str().ok_or("digest")?.into(),
+            candidate_id: None,
+            causation_id: None,
+            payload: hoh_core::protocol::decode(&world::transition("DISCOVERING"))?,
+        };
+        let context = hoh_core::decision::Context::default();
+        let decided = host.store().decide(discover, context).await?;
+        assert!(matches!(
+            decided,
+            hoh_core::persistence::Decided::Applied { .. }
+        ));
+        let baselines = "SELECT count(*) FROM events WHERE kind = 'run.baseline'";
+        let discovered = world.until(baselines, "1", MEANWHILE).await;
+        let stopped = tokio::time::timeout(MEANWHILE, host.shutdown()).await;
+        registry.stop();
+        drop(go);
+        assert_eq!(stopped, Ok(true), "the host's stop; before: {discovered:?}");
+        discovered?;
+    } else {
+        let cancel = json!({
+            "schema_version": "1.0", "command_id": "c-cancel", "idempotency_key": "cancel",
+            "expected_revision": revision, "run_id": run, "kind": "CancelRun",
+            "payload": {"reason": "fixture"},
+        });
+        let (status, _) = world::exchange(&host, "POST", "/v1/commands", Some(&cancel)).await?;
+        let state = format!("SELECT state FROM runs WHERE run_id = '{run}'");
+        let cancelled = world.until(&state, "CANCELLED", MEANWHILE).await;
+        registry.stop();
+        drop(go);
+        host.shutdown().await;
+        assert_eq!(status, 202);
+        cancelled?;
+    }
+    probes.join().map_err(|_| "the probes panicked")?;
+    Ok(())
+}
