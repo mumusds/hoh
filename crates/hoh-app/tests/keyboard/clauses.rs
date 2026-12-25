@@ -5,132 +5,23 @@
 //! after ratatui's absolute MoveTo says where hoh put it, not how wide the cluster is.
 
 use super::corpus::Cell;
+use super::tables::{Item, Pieces, fixtures, picked, pieces, scalars};
 use super::tmux::modes::{all_off, judge_stty, modes};
 use super::transport::OUTER_BEFORE;
 use super::{COLS, Client, Fixture, ROWS, WAIT, transport, world};
 use crate::pty::R;
-use hoh_width_oracle::{IndependentVerdict, RawCommittedTable, verdict};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use unicode_segmentation::UnicodeSegmentation;
 
 const DOCS_SHA256: &str = "4a430adc9db1c4475002487d4223139c36fc82309f7a2a925fef28b3335e3e6d";
 const SENTINEL_BEFORE: &str = "S3SENTINEL-BEFORE";
 const SENTINEL_AFTER: &str = "S3SENTINEL-AFTER";
 /// Second line of the served block. The typed composer line has no LF and is not this block.
 const COPY_TAIL: &str = "S3COPY2";
-
-#[derive(Clone, Debug)]
-struct Item {
-    text: String,
-    span: u16,
-}
-
-struct Picked {
-    wide: Item,
-    combining: Item,
-    fallback: Item,
-}
-
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")
-}
-
-fn picked() -> R<Picked> {
-    let platform = transport::platform_id()?;
-    let root = fixtures();
-    let file = root.join(format!("tui-matrix/{platform}.clusters.json"));
-    let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let doc: Value = serde_json::from_slice(&bytes)?;
-    for path in hoh_terminal_width::PATHS {
-        let name = format!("{path}.json");
-        let table = root.join("terminal-width").join(&platform).join(&name);
-        let raw = std::fs::read(&table).map_err(|e| format!("{}: {e}", table.display()))?;
-        if doc["tables_sha256"][&name] != json!(world::sha256_hex(&raw)) {
-            return Err(format!("{}: not made from this {name}", file.display()).into());
-        }
-    }
-    let wide_doc = &doc["clusters"]["safe4"];
-    let wide = Item {
-        text: wide_doc["text"].as_str().ok_or("safe4 text")?.to_owned(),
-        span: u16::try_from(wide_doc["span"].as_u64().ok_or("safe4 span")?)?,
-    };
-    let (combining, fallback) = walk_tables(tables())?;
-    for item in [&wide, &combining] {
-        if pieces(&item.text) != [(item.text.clone(), item.span)] {
-            return Err(format!("the classifier does not say {item:?}").into());
-        }
-    }
-    if pieces(&fallback.text)
-        .iter()
-        .any(|(text, _)| !text.is_ascii())
-    {
-        return Err(format!("the classifier draws {fallback:?} as itself").into());
-    }
-    Ok(Picked {
-        wide,
-        combining,
-        fallback,
-    })
-}
-
-/// The first one-grapheme sequence of the width tables that has a combining mark and is safe on every path, and the first
-/// that has the reason `neighbour-dependent-span` on one.
-fn walk_tables(tables: &[RawCommittedTable]) -> R<(Item, Item)> {
-    let (mut combining, mut fallback) = (None, None);
-    for item in tables[0].sequences.keys() {
-        let text: String = item.iter().copied().filter_map(char::from_u32).collect();
-        if text.graphemes(true).count() != 1 {
-            continue;
-        }
-        let seen = tables.iter().map(|table| {
-            let at = table.sequences.get(item)?;
-            table.observations.get(*at)
-        });
-        let seen: Option<Vec<_>> = seen.collect();
-        let seen = seen.ok_or("the width tables disagree on the sequences")?;
-        let made = || {
-            let span = seen.iter().find_map(|o| o.cells);
-            span.map(|span| Item {
-                text: text.clone(),
-                span,
-            })
-        };
-        let safe = seen.iter().all(|o| o.unsafe_reasons.is_empty());
-        if combining.is_none() && safe && text.chars().any(combining_mark) {
-            combining = made();
-        }
-        let reason = "neighbour-dependent-span";
-        if fallback.is_none() && seen.iter().any(|o| o.unsafe_reasons.contains(reason)) {
-            fallback = made();
-        }
-    }
-    Ok((
-        combining.ok_or("no all-paths-safe combining sequence")?,
-        fallback.ok_or("no neighbour-dependent-span sequence")?,
-    ))
-}
-
-/// Unicode combining class > 0 for nonspacing marks: first and last of each run. Not a width function and not a cluster list.
-const MARKS: [u32; 68] = [
-    0x0300, 0x036F, 0x0483, 0x0489, 0x0591, 0x05BD, 0x05BF, 0x05BF, 0x05C1, 0x05C2, 0x05C4, 0x05C5,
-    0x05C7, 0x05C7, 0x0610, 0x061A, 0x064B, 0x065F, 0x0670, 0x0670, 0x06D6, 0x06DC, 0x06DF, 0x06E4,
-    0x06E7, 0x06E8, 0x06EA, 0x06ED, 0x0711, 0x0711, 0x0730, 0x074A, 0x07A6, 0x07B0, 0x07EB, 0x07F3,
-    0x0816, 0x0819, 0x081B, 0x0823, 0x0825, 0x0827, 0x0829, 0x082D, 0x0859, 0x085B, 0x0898, 0x089F,
-    0x08CA, 0x08E1, 0x08E3, 0x0903, 0x093A, 0x093C, 0x094D, 0x094D, 0x0951, 0x0954, 0x0962, 0x0963,
-    0x1AB0, 0x1ACE, 0x1DC0, 0x1DFF, 0x20D0, 0x20F0, 0xFE20, 0xFE2F,
-];
-
-fn combining_mark(c: char) -> bool {
-    MARKS
-        .chunks(2)
-        .any(|run| (run[0]..=run[1]).contains(&u32::from(c)))
-}
 
 // ---- What a clause sees. Every clause has one form: a look before (the whole state, known), the act, a look after, and
 // every row of it compared with what the classifier's spans, the look before and the host's own rows say it must be.
@@ -398,9 +289,6 @@ impl std::fmt::Display for Look {
     }
 }
 
-/// Texts one behind the other, each with its columns.
-type Pieces = Vec<(String, u16)>;
-
 /// What a row must be, from its first column to its last.
 #[derive(Clone)]
 enum Row<'a> {
@@ -665,51 +553,6 @@ impl Seat {
         }
         Ok(())
     }
-}
-
-/// The four committed raw tables, for the independent classifier.
-fn tables() -> &'static [RawCommittedTable] {
-    static TABLES: OnceLock<Vec<RawCommittedTable>> = OnceLock::new();
-    let read = |path: &&str| -> R<RawCommittedTable> {
-        let dir = fixtures()
-            .join("terminal-width")
-            .join(transport::platform_id()?);
-        let raw = std::fs::read(dir.join(format!("{path}.json")))?;
-        Ok(RawCommittedTable::from_json_bytes(&raw))
-    };
-    TABLES.get_or_init(|| {
-        let tables: R<Vec<_>> = hoh_terminal_width::PATHS.iter().map(read).collect();
-        tables.unwrap_or_else(|e| panic!("the committed width tables: {e}"))
-    })
-}
-
-/// `text` as it must be drawn, each piece with its columns, by the independent classifier (`tools/width-oracle`): a grapheme
-/// whole, or its fallback (CR-028 section 4 rule 4) a character at a time. A line break has no column.
-fn pieces(text: &str) -> Pieces {
-    thread_local! {
-        static DRAWN: RefCell<BTreeMap<String, Pieces>> = RefCell::default();
-    }
-    let drawn = |g: &str| {
-        let points: Vec<u32> = g.chars().map(u32::from).collect();
-        match verdict(&points, tables()) {
-            _ if g == "\n" => vec![(g.to_owned(), 0)],
-            IndependentVerdict::Rule3Safe(n) | IndependentVerdict::Decision2Eligible(n) => {
-                vec![(g.to_owned(), n)]
-            }
-            IndependentVerdict::Fallback => {
-                let hex: Vec<String> = points.iter().map(|p| format!("U+{p:04X}")).collect();
-                let drawn = format!("<{}>", hex.join(" "));
-                drawn.chars().map(|c| (c.to_string(), 1)).collect()
-            }
-        }
-    };
-    let known = |g: &str| {
-        DRAWN.with_borrow_mut(|known| {
-            let pieces = known.entry(g.to_owned()).or_insert_with(|| drawn(g));
-            pieces.clone()
-        })
-    };
-    text.graphemes(true).flat_map(known).collect()
 }
 
 fn text_of(pieces: &Pieces) -> String {
@@ -1032,12 +875,6 @@ fn echo_rows(text: &str, cols: u16) -> Vec<Row<'static>> {
     rows.into_iter().map(Row::Is).collect()
 }
 
-/// The characters of `items` that hoh's own words do not have.
-fn scalars(items: &[&Item]) -> Vec<String> {
-    let chars = items.iter().flat_map(|item| item.text.chars());
-    chars.filter(|c| !c.is_ascii()).map(String::from).collect()
-}
-
 fn docs() -> R {
     const SIZE: (u16, u16) = (100, 200);
     let paragraph = docs_paragraph()?;
@@ -1319,7 +1156,8 @@ fn serve_assistant_block(fixture: &Fixture, text: &str) -> R<String> {
     ))
 }
 
-fn move_resize() -> R {
+/// With `late` it ends at the small frame, once the host's later events stand in it: each row blanked in turn is refused.
+fn move_resize(late: bool) -> R {
     let cluster = &picked()?.wide;
     let (glyph, span) = (cluster.text.as_str(), cluster.span);
     let line = format!("{}{glyph}", "a".repeat(60));
@@ -1371,6 +1209,26 @@ fn move_resize() -> R {
     seat.resize(NARROW.0, NARROW.1)?;
     let echoed = |look: &Look| look.composes(">", 2) && look.has(|text| text.starts_with("你："));
     let narrow = seat.look("the line in two rows", echoed, &at_narrow)?;
+    if late {
+        let there = |look: &Look| echoed(look) && look.has(|text| text == UNANSWERED);
+        let look = seat.look("the late rows", there, &at_narrow)?;
+        eprintln!("S3_LATE {look}");
+        let rows: Vec<u16> = (0..NARROW.0)
+            .filter(|y| !look.text(*y).is_empty())
+            .collect();
+        assert_eq!(rows.len(), usize::from(NARROW.0), "the frame is full");
+        let blank = |y: &u16| {
+            seat.refuses(
+                &look,
+                &format!("\x1b[{};1H\x1b[2K", y + 1),
+                ("", ""),
+                &at_narrow,
+            )
+        };
+        let left: Vec<u16> = rows.into_iter().filter(|y| blank(y).is_err()).collect();
+        assert!(left.is_empty(), "blank and accepted: rows {left:?}");
+        return seat.client.close();
+    }
 
     let at_last = |look: &Look| {
         at_first(look)?;
@@ -1401,6 +1259,11 @@ fn move_resize() -> R {
         }
     }
     seat.client.close()
+}
+
+/// S3-26 (T07S3-R-301): the rows of what the host records behind the input are due, each of them.
+pub(crate) fn a_late_row_is_missed() -> R {
+    move_resize(true)
 }
 
 /// The application's session on the active path under a shell that outlives it.
@@ -1593,7 +1456,7 @@ pub(crate) fn run(clause: &str) -> R {
         "paste_two_crlf" => paste_two_crlf(),
         "backspace_wide" => backspace_wide(),
         "submit_bytes" => submit_bytes(None).map(drop),
-        "move_resize" => move_resize(),
+        "move_resize" => move_resize(false),
         "panic_exit" => retained(true),
         "stty_while_alive" => retained(false),
         other => Err(format!("unknown S3 clause {other}").into()),
@@ -1707,6 +1570,86 @@ fn t07s4b2c_judge_negative_a_fault_in_every_look() -> R {
     let rows = [&cluster.text, "#7 end", "> "].map(words);
     judge(&first, &rows, first.cursor())?;
     judge(&next, &as_it_was(), next.cursor())?;
+    Ok(())
+}
+
+/// S3-24 (T07S3-R-301, R-303, R-304): the whole list of what a row is asked that the test did not compute, however it is
+/// wanted, in the first look and in every one after it. Below each fault, why.
+#[test]
+fn t07s4b2c_judge_negative_a_row_nobody_computed() -> R {
+    let combining = picked()?.combining;
+    let marks: Rc<[String]> = scalars(&[&combining]).into();
+    let base: String = combining.text.chars().take(1).collect();
+    let look = |rows: &[&str; 5], pane: &[&str; 5]| -> R<Look> {
+        let (_, mut look) = shown(5, 30, &rows.join("\r\n"))?;
+        look.marks = marks.clone();
+        look.pane = Some(pane.map(str::to_owned).to_vec());
+        Ok(look)
+    };
+    let good = ["top", "#7 one", "#8 two", "#9 three", "> "];
+    let with = |y: usize, row: &'static str| {
+        let mut rows = good;
+        rows[y] = row;
+        rows
+    };
+    let title = format!("top  {base}");
+    let mut titled = good;
+    titled[0] = &title;
+    let mut over = good;
+    (over[1], over[2]) = ("#7 one   <", "U+0041> two");
+    let mut late = good;
+    (late[1], late[2]) = ("#7 one <U", "  +0041> two");
+    let faults = [
+        (titled, titled, "outer row 0"),
+        (
+            with(1, "#7 <U+0041>"),
+            with(1, "#7 <U+0041>"),
+            "outer row 1",
+        ),
+        (over, over, "outer rows 1 and 2"),
+        (late, late, "outer rows 1 and 2"),
+        (with(2, ""), with(2, ""), "outer row 2"),
+        (good, with(2, "#6 two"), "pane row 2"),
+        (good, with(2, ""), "pane row 2"),
+    ];
+    let mut accepted = Vec::new();
+    for kind in ["own", "counts", "as"] {
+        let judged = |outer: &[&str; 5], pane: &[&str; 5]| -> R<Result<(), String>> {
+            let (first, now) = (look(outer, outer)?, look(outer, pane)?);
+            let want = (0..5).map(|y| match kind {
+                "own" => Row::Own,
+                "counts" => Row::Counts(first.text(y)),
+                _ => Row::As(&first, y),
+            });
+            Ok(judge(&now, &want.collect::<Vec<_>>(), now.cursor()))
+        };
+        judged(&good, &good)??;
+        for (n, (outer, pane, why)) in faults.iter().enumerate() {
+            match judged(outer, pane)? {
+                Err(err) => assert!(err.contains(why), "{why}: {err}"),
+                Ok(()) => accepted.push(format!("{kind}: fault {n}, {why}")),
+            }
+        }
+    }
+    assert!(accepted.is_empty(), "accepted: {accepted:#?}");
+    // Beside a row that is computed the break is asked too; between two of them it is the test's own.
+    let two = |computed: &[usize]| {
+        let rows = (0..5).map(|y| match computed.contains(&y) {
+            true => words(over[y]),
+            false => Row::Own,
+        });
+        rows.collect::<Vec<_>>()
+    };
+    let over = look(&over, &over)?;
+    judge(&over, &two(&[1]), over.cursor()).expect_err("behind a computed row");
+    judge(&over, &two(&[2]), over.cursor()).expect_err("before a computed row");
+    judge(&over, &two(&[1, 2]), over.cursor())?;
+    // A blank row that was computed is one, and so are those below the last.
+    let gap = look(&with(2, ""), &with(2, ""))?;
+    let rows = [Row::Own, Row::Own, words(""), Row::Own, Row::Own];
+    judge(&gap, &rows, gap.cursor())?;
+    let end = ["top", "#7 one", "", "", ""];
+    bare(&look(&end, &end)?)?;
     Ok(())
 }
 

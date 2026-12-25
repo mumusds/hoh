@@ -29,6 +29,9 @@ pub(crate) mod pane_report;
 #[cfg(feature = "tui-acceptance")]
 #[allow(dead_code)]
 pub(crate) mod clauses;
+#[cfg(feature = "tui-acceptance")]
+#[allow(dead_code)] // as above
+mod tables;
 
 use super::pty::{self, Hoh, Pty, R};
 use super::world::{self, Team, World};
