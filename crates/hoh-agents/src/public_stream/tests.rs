@@ -6115,3 +6115,62 @@ fn test_011_05_s2b5_fix1e_the_product_table_reviews_the_api_error_members_with_t
         "{sources}"
     );
 }
+
+// TEST-015-05. Drive the same Normalizer deadline and Tokio timer as process::read_stdout.
+// The two Instants bracket the take even before we have the host diagnostic.
+#[tokio::test]
+async fn test_015_05_real_timer() {
+    let delta = json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":"a\n"}});
+    let mut worst = Duration::ZERO;
+    for loaded in [false, true] {
+        let mut n = admitted_coalescing(Mode::CodexAppServer, "0.166.0");
+        let mut late = Vec::new();
+        let mut elapsed = Vec::new();
+        for i in 0..40 {
+            let opened = Instant::now();
+            assert!(n.feed_at(&delta, i * 2, opened).is_empty());
+            assert!(n.feed(&delta, i * 2 + 1).is_empty());
+            let deadline = n.next_flush_deadline().unwrap();
+            let timer = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+            // Competing 1 ms slices on the same executor, yielding between them.
+            let work = async {
+                for _ in 0..100 {
+                    let until = Instant::now() + Duration::from_millis(1);
+                    while Instant::now() < until {
+                        std::hint::spin_loop();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = timer => (),
+                () = work, if loaded => panic!("timer starved"),
+            }
+            let wake = Instant::now();
+            assert_eq!(n.flush_due(wake)[0].text, "a\na\n");
+            let closed = Instant::now();
+            worst = worst.max(closed - opened);
+            late.push((wake - deadline).as_nanos());
+            elapsed.push((closed - opened).as_nanos());
+        }
+        eprintln!("loaded={loaded} wake_late_ns={late:?} elapsed_ns={elapsed:?}");
+    }
+    assert!(worst <= Duration::from_millis(50), "last take at {worst:?}");
+}
+
+#[test]
+fn test_015_05_deadline_and_first_size_crossing() {
+    assert_eq!(COALESCE_WINDOW, Duration::from_millis(50));
+    assert_eq!(COALESCE_BYTES, 16384);
+    let mut n = admitted_coalescing(Mode::CodexAppServer, "0.166.0");
+    let delta = |text: &str| json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":text}});
+    let now = Instant::now();
+    assert!(n.feed_at(&delta(&"x".repeat(16383)), 0, now).is_empty());
+    assert_eq!(n.feed_at(&delta("y\n"), 1, now)[0].text.len(), 16385);
+    assert!(n.feed_at(&delta("z\n"), 2, now).is_empty());
+    let deadline = n.next_flush_deadline().unwrap();
+    assert!(n.flush_due(deadline - Duration::from_nanos(1)).is_empty());
+    assert_eq!(n.flush_due(deadline)[0].text, "z\n");
+    assert!(deadline < now + COALESCE_WINDOW, "no timer margin");
+}
