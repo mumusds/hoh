@@ -574,6 +574,16 @@ impl hoh_core::persistence::FaultHooks for PublicDiagnosticFault {
     }
 }
 
+/// No public drain but DIAG's receives anything. A fault hook is told a job's name, never its attempt, so
+/// [`PublicDiagnosticFault`]'s count holds only while every public job is DIAG's (FLAKE-120).
+#[derive(Debug, Default)]
+struct DiagDrainAlone(std::sync::Arc<tokio::sync::Notify>);
+impl hoh_app::host::HostHooks for DiagDrainAlone {
+    fn public_drain_gate(&self, attempt: &str) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        (attempt != "DIAG/attempt-1").then(|| self.0.clone())
+    }
+}
+
 #[tokio::test]
 async fn test_011_05_drain_survives_backpressure_diagnostic_busy_and_same_offset_parts() -> R {
     use std::sync::{Arc, atomic::Ordering};
@@ -596,7 +606,14 @@ async fn test_011_05_drain_survives_backpressure_diagnostic_busy_and_same_offset
             .join("\n")
                 + "\n",
         )?;
-        let body = body.replace("$f/success/stdout.jsonl", &frames.display().to_string());
+        // DIAG's turn alone; the Commander's replays the recorded one.
+        let body = body.replace(
+            "case \"$HOH_ATTEMPT_ID\" in",
+            &format!(
+                "case \"$HOH_ATTEMPT_ID\" in\n *DIAG/*) cat '{}'; exit 0 ;;",
+                frames.display()
+            ),
+        );
         world.script("claude", &body)?;
         world.bind_installed()?;
         let faults = Arc::new(PublicDiagnosticFault::default());
@@ -605,6 +622,7 @@ async fn test_011_05_drain_survives_backpressure_diagnostic_busy_and_same_offset
             .store(refuse_diag_commit, Ordering::SeqCst);
         let mut config = world.config();
         config.store.faults = faults.clone();
+        config.hooks = Arc::new(DiagDrainAlone::default());
         let host = start_when_free(config).await?;
         let outcome = async {
             let project = world.project();
