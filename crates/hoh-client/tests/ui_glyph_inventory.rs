@@ -11085,6 +11085,7 @@ fn intspd_r152_a_command_without_the_mark_ends_as_it_would_alone() {
     let mut wrong = Vec::new();
     // The status, the signal, what it reads and prints, and the signals it ignores. `env` starts it with none ignored: the
     // wrapper does not hand on an ignored SIGXFSZ (see `ASK`), and what runs this test may ignore it.
+    // `grep` looks at itself, in the shell's place: a shell blocks every signal for a moment when it starts a program.
     for script in [
         "exit 0",
         "exit 1",
@@ -11092,7 +11093,7 @@ fn intspd_r152_a_command_without_the_mark_ends_as_it_would_alone() {
         "exit 255",
         "kill -TERM $$",
         "cat; echo e >&2",
-        "grep -E '^Sig(Blk|Ign):' /proc/$$/status",
+        "exec grep -E '^Sig(Blk|Ign):' /proc/self/status",
     ] {
         let ended = |by: Option<&Path>| {
             let mut command: Vec<&[u8]> = vec![b"/usr/bin/env", b"--default-signal"];
