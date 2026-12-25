@@ -17,7 +17,7 @@ use super::{
 };
 use crate::screen::{End, Frame, editor_text};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -37,6 +37,8 @@ const RATE: u64 = 40;
 const REACH_NS: i64 = 60 * SECOND;
 /// After a late input in a burst: how long the state it leads to may still take. Nothing is sent meanwhile.
 const LATE_NS: i64 = 5 * SECOND;
+/// Between two looks at a file the orchestrator writes: what comes on the screen meanwhile is parsed as it comes.
+const LOOK_NS: i64 = 10 * MS;
 /// The bytes of a producer row (fixtures/tool20.py `_body`).
 const ROW: u64 = 64;
 /// One unit of the paced inputs: three characters, their three erasures, the list, a page there and back, the editor.
@@ -453,6 +455,31 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
                 c.stable &= (c.holds)(&frame);
             }
             self.seen.push((frame, seq));
+        }
+    }
+
+    /// The orchestrator's file, while the screen goes on (S3-A R1: a wait that parses nothing gives every frame drawn in it the
+    /// wait's end for its time): one look at it (`Env::wait_file` with no time to wait), then the frames of [`LOOK_NS`], until
+    /// it is there or `limit_ns` is over. The last input's state must hold on them as on any frame after it.
+    fn barrier(&mut self, file: &str, limit_ns: i64) -> R<Value> {
+        let end = self.section.env.clock().saturating_add(limit_ns);
+        loop {
+            match self.section.wait_file(file, 0) {
+                Ok(value) => return Ok(value),
+                Err(e) if e.is::<Stop>() => return Err(e),
+                Err(_) => {}
+            }
+            let now = self.section.env.clock();
+            if now >= end {
+                return Err(format!("{file} did not appear within {limit_ns} ns").into());
+            }
+            let next = now.saturating_add(LOOK_NS).min(end);
+            while let Some((read, bytes)) = self.section.next(next)? {
+                self.take(read, &bytes);
+            }
+            if self.section.ended_at.is_some() {
+                return Err(Stop::Invalid(format!("the TUI ended before {file}")).into());
+            }
         }
     }
 
@@ -886,8 +913,7 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         )?;
         // The two signals order the run, no more: that the load covered the inputs is the proxy's event lines' to say
         // (tui_judge.pace_clause; S2C1-R-100, R-101).
-        self.section
-            .wait_file(&burst_file(size, "on"), 30 * SECOND)?;
+        self.barrier(&burst_file(size, "on"), 30 * SECOND)?;
         self.loaded = true;
         let mut origin = None;
         for k in 0..self.plan.inputs {
@@ -904,7 +930,7 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         }
         self.check()?;
         self.loaded = false;
-        self.section.wait_file(
+        self.barrier(
             &burst_file(size, "off"),
             i64::try_from(self.plan.events() / RATE)?.saturating_mul(SECOND) + 30 * SECOND,
         )?;
@@ -981,7 +1007,7 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         self.section
             .env
             .write_file(&hold_file(&k, "json"), &json!({"id": IDLE, "hold_ms": 0}))?;
-        if self.section.wait_file(&hold_file(&k, "on"), IDLE_NS)? != json!({"id": IDLE}) {
+        if self.barrier(&hold_file(&k, "on"), IDLE_NS)? != json!({"id": IDLE}) {
             return Err(Stop::Invalid("wrong T10 idle answer".into()).into());
         }
         self.check()
@@ -1056,7 +1082,6 @@ mod tests {
     use super::super::{Expect, Program, R, hold_file};
     use super::*;
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    use serde_json::Value;
     use std::os::fd::OwnedFd;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1690,7 +1715,10 @@ mod tests {
         }
         assert!(waits.len() >= 200, "{} frames", waits.len());
         let longest = waits.iter().max().unwrap();
-        assert!(*longest < SECOND, "a frame waited {longest} ns for its parse");
+        assert!(
+            *longest < SECOND,
+            "a frame waited {longest} ns for its parse"
+        );
     }
 
     /// The idle hold's one answer is exactly its id. Another one, one that brings anything more (a time would be evidence of
