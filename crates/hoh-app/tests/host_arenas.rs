@@ -489,6 +489,23 @@ impl Drop for Stops {
     }
 }
 
+/// T10RSS-R-203: a host that a client started goes with its test, however early that one ends.
+#[test]
+fn t10rss_r203_a_host_its_client_started_is_stopped_when_its_test_fails() -> R {
+    let env = Env::new()?;
+    env.refused(&mut env.by_client()?)?;
+    let pid = env.announced().ok_or("no host")?;
+    let start = started(pid)?;
+    // What a test that fails here does.
+    drop(env);
+    let left = started(pid).is_ok_and(|now| now == start);
+    if left {
+        world::stop_signal(pid, &start, Signal::TERM)?;
+    }
+    assert!(!left, "host {pid} was left running");
+    Ok(())
+}
+
 /// T10RSS-R-201: only the process a mark names, by its pid and its start time, believes it. A mark of any other leaves
 /// the user's limit the user's, for the host and for what it starts, and is handed on to nobody.
 #[test]
