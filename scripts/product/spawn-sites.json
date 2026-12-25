@@ -64,6 +64,13 @@
       "reason": "`hoh __gate`, the agent start gate the host runs (ADR-022 decision 13), replaces itself with the agent; `hoh __check-gate`, a verifier's check command's (ADR-028 decision 7, M3B-201), with the check"
     },
     {
+      "file": "crates/hoh-app/src/host/arenas.rs",
+      "item": "std::os::unix::process::CommandExt::exec",
+      "count": 1,
+      "owner": "host-only",
+      "reason": "`hoh __host` runs itself again in its own place, once, before its first thread, with a limit on its malloc arenas (docs/adr/ADR-016.md, 2026-12-25)"
+    },
+    {
       "file": "crates/hoh-app/src/host/agents.rs",
       "item": "hoh_core::spawn::Direct",
       "count": 4,
