@@ -5,13 +5,19 @@ use super::clauses::{Judge, Look, QUIET, SENTINEL_AFTER, timeline, uncounted};
 use super::{WAIT, world};
 use crate::pty::R;
 use serde_json::Value;
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 /// Run `wait`, which gives up at `limit` by itself, and ask the clock when it comes back: a yes behind the limit is late (S3-31).
 /// Most of the waits the tests share ask it only before a no, and a clause calls none of them but through this. One that has
 /// several waits in it, each with that limit, has it for all of them together.
 pub(super) fn in_time<T>(what: &str, limit: Duration, wait: impl FnOnce(Duration) -> R<T>) -> R<T> {
-    wait(limit).map_err(|e| format!("{what}: {e}").into())
+    let end = Instant::now() + limit;
+    let got = wait(limit).map_err(|e| format!("{what}: {e}"))?;
+    if Instant::now() >= end {
+        return Err(format!("{what}: not in time").into());
+    }
+    Ok(got)
 }
 
 /// What `read` gives once it gives something, within the clause's limit; what it gives behind that is late (S3-29).
@@ -55,12 +61,33 @@ pub(super) struct Anew {
 /// tmux: it may be behind the terminal the look was taken at, and hoh may have drawn more since. So it is the last end of a draw
 /// where that is so.
 fn whole(read: &dyn Fn() -> R<Vec<u8>>, from: usize, look: &Look, end: Instant) -> R<Vec<u8>> {
-    let (_, bytes) = (end, read()?);
-    let to = match look.pane {
-        Some(_) => bytes.len(),
-        None => look.at,
+    let Some(pane) = &look.pane else {
+        return Ok(read()?[from..look.at].to_vec());
     };
-    Ok(bytes[from..to].to_vec())
+    let pane: Vec<&str> = pane.iter().map(|row| row.trim_end_matches(' ')).collect();
+    let seen = RefCell::new((0, Instant::now(), String::new()));
+    let got = until_by(end, "the pane's own bytes, all of them", || {
+        let bytes = read()?;
+        let new = bytes.get(from..).ok_or("the tap is shorter than it was")?;
+        let mut seen = seen.borrow_mut();
+        if bytes.len() != seen.0 {
+            (seen.0, seen.1) = (bytes.len(), Instant::now());
+        }
+        if seen.1.elapsed() < QUIET {
+            return Ok(None);
+        }
+        seen.2 = look.made_of(new)?.to_string();
+        let (mut at, mut same) = (0, None);
+        while let (Some(end), _) = draw_end(&new[at..]) {
+            at += end;
+            let shown = look.made_of(&new[..at])?;
+            if shown.texts(0..look.size().0) == pane && shown.cursor() == look.cursor() {
+                same = Some(new[..at].to_vec());
+            }
+        }
+        Ok(same)
+    });
+    got.map_err(|e| format!("{e}; they show\n{}\nthe look is\n{look}", seen.borrow().2).into())
 }
 
 const CLEAR: &[u8] = b"\x1b[2J";
@@ -120,9 +147,36 @@ fn pictures(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
 /// judge leaves to hoh is what it is in `look` ([`beside`]). There is at least one. The same right picture twice is not found out.
 /// The last event that each shows.
 fn first(anew: &Anew, look: &Look, judge: &Judge) -> Result<Vec<u64>, String> {
-    judge(look)?;
-    let clear = anew.bytes.windows(CLEAR.len()).any(|four| four == CLEAR);
-    clear.then(Vec::new).ok_or("no clear".to_owned())
+    let all = pictures(&anew.bytes)?;
+    if all.is_empty() {
+        return Err("no picture was drawn behind the change of size".to_owned());
+    }
+    let events = look.events.borrow();
+    let since = events
+        .iter()
+        .position(|e| e["seq"].as_u64() == Some(anew.since));
+    let since = since.ok_or("a look without the host's events before the change")?;
+    let mut shown = Vec::new();
+    for (n, bytes) in all.iter().enumerate() {
+        let picture = look.made_of(bytes).map_err(|e| e.to_string())?;
+        let mut why = "it shows the last of none of the events that may be in it".to_owned();
+        let good = (since..events.len()).rev().find(|last| {
+            picture.events.replace(events[..=*last].to_vec());
+            let said = match picture.follows() {
+                true => judge(&picture).and_then(|()| beside(&picture, look)),
+                false => return false,
+            };
+            said.map_err(|e| why = e).is_ok()
+        });
+        let Some(last) = good else {
+            let of = all.len();
+            return Err(format!(
+                "picture {n} of {of} behind the change of size: {why}\n{picture}"
+            ));
+        };
+        shown.extend(events[last]["seq"].as_u64());
+    }
+    Ok(shown)
 }
 
 /// What the judge of a settled look cannot say of a picture before it, above all for the first look of a size, whose rows are all

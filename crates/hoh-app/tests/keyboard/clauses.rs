@@ -821,7 +821,9 @@ const OVER: &str = "SELECT count(*) > 0 FROM events WHERE kind='supervisor.horiz
      AND seq > (SELECT seq FROM events WHERE kind='input.rejected')";
 /// Until then.
 pub(super) fn over(world: &world::World, limit: Duration) -> R {
-    world.wait(OVER, "1", limit)
+    in_time("the end of the input's turn", limit, |limit| {
+        world.wait(OVER, "1", limit)
+    })
 }
 
 const RECEIPT: &str = "已排队 · 已接受";
