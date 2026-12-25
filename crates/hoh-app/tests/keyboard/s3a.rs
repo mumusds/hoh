@@ -21,7 +21,10 @@ fn shown(client: &Client) -> R<String> {
 /// baseline (in particular the event count compared across /resume Esc).
 /// The last row carries run.last (app.rs:6694-6697), not the elapsed clock.
 fn open_attached(fixture: &Fixture, label: &str) -> R<Client> {
-    let mut client = fixture.open_s3a(label)?;
+    wait_attached(fixture, fixture.open_s3a(label)?)
+}
+
+fn wait_attached(fixture: &Fixture, mut client: Client) -> R<Client> {
     let last = fixture.world.query(&format!(
         "SELECT max(seq) FROM events WHERE run_id={}",
         quote(&fixture.run)
@@ -90,31 +93,33 @@ fn wait_kind(fixture: &Fixture, kind: &str, want: usize) -> R {
     }
 }
 
-fn posts_of(client: &Client, kind: &str) -> R<usize> {
-    Ok(client
-        .posts()?
-        .iter()
-        .filter(|line| line.as_str() == kind)
-        .count())
-}
-
-/// `client.posts()` of each kind stays at `want` for `limit`. A second trace of the same
-/// kind that lands in the window fails the count (DC-T08S3A-EFFECT E4).
-fn assert_posts_hold(client: &Client, pairs: &[(&str, usize)], limit: Duration) -> R {
+/// Compare every POST, including refusals, and the entire host delta in commit order.
+/// Keep observing through the late-duplicate window (DC-T08S3A-EFFECT E4).
+fn controls(
+    fixture: &Fixture,
+    client: &Client,
+    before: &[Value],
+    expected: &[&str],
+    limit: Duration,
+) -> R {
     let end = Instant::now() + limit;
     loop {
-        let posts = client.posts()?;
-        for (kind, want) in pairs {
-            let got = posts.iter().filter(|line| line.as_str() == *kind).count();
-            if got != *want {
-                return Err(format!("{kind} posts {got}, wanted {want}: {posts:?}").into());
-            }
-        }
+        assert_eq!(client.posts()?, expected, "all command POSTs");
         if Instant::now() >= end {
-            return Ok(());
+            break;
         }
         std::thread::yield_now();
     }
+    let rows = fixture.command_rows()?;
+    let added = rows
+        .strip_prefix(before)
+        .ok_or("existing commands changed")?;
+    let kinds = added
+        .iter()
+        .map(|row| row["kind"].as_str().unwrap_or(""))
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, expected, "all new commands: {added:?}");
+    Ok(())
 }
 
 /// Harness POST, not a TUI key. One REPLY on `run_id`. A 409 retries with the body's revision.
@@ -153,6 +158,104 @@ fn post_reply(fixture: &Fixture, run_id: &str, command_id: &str, text: &str) -> 
         return Err(format!("SendInput {status}: {body}").into());
     }
     Err("SendInput still conflicting".into())
+}
+
+/// Both /resume entry points use the same read-only request/sequence observer.
+fn open_resume(fixture: &Fixture, label: &str) -> R<(Client, PathBuf)> {
+    let trace = fixture.world.root().join(format!("{label}.transport"));
+    let client = Client::open_in(
+        &fixture.world,
+        &fixture.run,
+        label,
+        None,
+        S3A_ROWS,
+        S3A_COLS,
+        &[
+            ("NO_COLOR", "1"),
+            (
+                "HOH_DEBUG_TUI_TRANSPORT",
+                trace.to_str().ok_or("trace path")?,
+            ),
+        ],
+    )?;
+    Ok((wait_attached(fixture, client)?, trace))
+}
+
+fn choose_b(fixture: &Fixture, client: &mut Client, trace: &std::path::Path) -> R {
+    let snapshot = format!("GET /v1/runs/{}", fixture.run_b);
+    let stream = format!("GET /v1/events?run_id={}&after=", fixture.run_b);
+    let before = std::fs::read_to_string(trace)?;
+    assert!(
+        !before
+            .lines()
+            .any(|line| line.starts_with(&snapshot) || line.starts_with(&stream)),
+        "B read before selection: {before}"
+    );
+    assert_eq!(fixture.command_rows()?, fixture.commands);
+    client.no_bound_commands()?;
+    // getRun's H is project-wide, not B's last seq. No writes while the new snapshot loads.
+    let watermark = fixture.world.query("SELECT max(seq) FROM events")?;
+    client.send(b"\r")?;
+    let end = Instant::now() + WAIT;
+    loop {
+        let seen = std::fs::read_to_string(trace)?;
+        let after = seen
+            .strip_prefix(&before)
+            .ok_or("transport trace replaced")?;
+        if let Some((reads, rest)) = after.split_once(&stream) {
+            assert!(
+                reads.lines().any(|line| line == snapshot),
+                "B snapshot missing: {seen}"
+            );
+            assert_eq!(
+                rest.lines().next(),
+                Some(watermark.as_str()),
+                "first B cursor: {seen}"
+            );
+            break;
+        }
+        assert!(Instant::now() < end, "no stream for B: {seen}");
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        fixture.world.query("SELECT max(seq) FROM events")?,
+        watermark
+    );
+    Ok(())
+}
+
+/// Only after the negative A probe: the harness, never the client, queues a REPLY on
+/// stopped B. INCOMPLETE accepts input without resuming. Its new seq must arrive on SSE
+/// and be visible in B's view, beyond everything the initial window could contain.
+fn b_event(fixture: &Fixture, client: &Client, trace: &std::path::Path) -> R {
+    let run = &fixture.run_b;
+    let start: i64 = fixture
+        .world
+        .query("SELECT max(seq) FROM events")?
+        .parse()?;
+    post_reply(fixture, run, "S3ONLYB", "S3ONLYB")?;
+    let seq = fixture.world.query(&format!(
+        "SELECT seq FROM events WHERE run_id={} AND kind='input.queued' AND seq>{start}",
+        quote(run)
+    ))?;
+    let marker = format!("#{seq} input.queued");
+    let title = format!("run {}", prefix(run));
+    pty::screen_until(&client.pty, S3A_ROWS, S3A_COLS, WAIT, |screen| {
+        screen.contains(&title) && screen.contains(&marker)
+    })?;
+    let seen = std::fs::read_to_string(trace)?;
+    assert!(
+        seen.lines().any(|line| line == format!("sse {seq}")),
+        "B event missing on stream: {seen}"
+    );
+    assert_eq!(
+        fixture.world.query(&format!(
+            "SELECT state FROM runs WHERE run_id={}",
+            quote(run)
+        ))?,
+        "INCOMPLETE"
+    );
+    client.no_bound_commands()
 }
 
 pub(crate) fn test_016_01_ctrl_r_recalls_without_send_then_explicit_enter_submits() -> R {
@@ -230,7 +333,7 @@ pub(crate) fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_onl
         "SELECT state FROM runs WHERE run_id={}",
         quote(&fixture.run_b)
     );
-    let mut client = open_attached(&fixture, "s3a-resume")?;
+    let (mut client, trace) = open_resume(&fixture, "s3a-resume")?;
     client.send("甲".as_bytes())?;
     client.escaped()?;
     if client.draft()? != "甲" {
@@ -331,7 +434,7 @@ pub(crate) fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_onl
             "editor before choosing B is {before_choice:?}, expected empty"
         ));
     }
-    client.send(b"\r")?;
+    choose_b(&fixture, &mut client, &trace)?;
     let attached = pty::screen_until(&client.pty, S3A_ROWS, S3A_COLS, WAIT, |screen| {
         screen.contains(&format!("run {b8}"))
             && screen.contains("run.result")
@@ -417,6 +520,7 @@ pub(crate) fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_onl
             Err(error) => problems.push(format!("{kind} after the A-only probe: {error}")),
         }
     }
+    b_event(&fixture, &client, &trace)?;
     client.close()?;
     if let Err(error) = stream_ok(&client) {
         problems.push(error.to_string());
@@ -429,9 +533,11 @@ pub(crate) fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_onl
 
 pub(crate) fn test_016_01_each_explicit_control_is_one_command() -> R {
     let fixture = Fixture::s3a()?;
-    let resume_before = kind_count(&fixture, "ResumeRun")?;
+    let before = fixture.command_rows()?;
     let pause_before = kind_count(&fixture, "PauseRun")?;
     let cancel_before = kind_count(&fixture, "CancelRun")?;
+    let both = ["PauseRun", "CancelRun"];
+    let window = Duration::from_secs(2);
 
     let mut client = fixture.open_s3a("s3a-controls")?;
     client.send("甲".as_bytes())?;
@@ -448,8 +554,7 @@ pub(crate) fn test_016_01_each_explicit_control_is_one_command() -> R {
         shown(&client)?
     );
     client.no_bound_commands()?;
-    assert_eq!(kind_count(&fixture, "PauseRun")?, pause_before);
-    assert_eq!(kind_count(&fixture, "CancelRun")?, cancel_before);
+    assert_eq!(fixture.command_rows()?, before);
     client.send(b"\x03")?;
     let menu = shown(&client)?;
     for label in ["脱离", "暂停", "取消任务"] {
@@ -459,16 +564,8 @@ pub(crate) fn test_016_01_each_explicit_control_is_one_command() -> R {
     assert!(shown(&client)?.contains("> 暂停"), "{}", shown(&client)?);
     confirm_menu(&mut client)?;
     wait_kind(&fixture, "PauseRun", pause_before + 1)?;
-    assert_eq!(kind_count(&fixture, "CancelRun")?, cancel_before);
-    assert_eq!(kind_count(&fixture, "ResumeRun")?, resume_before);
     client.fence()?;
-    // The duplicate job traces after the accepted POST. Hold across that window.
-    assert_posts_hold(
-        &client,
-        &[("PauseRun", 1), ("CancelRun", 0), ("ResumeRun", 0)],
-        Duration::from_secs(2),
-    )?;
-    assert_eq!(kind_count(&fixture, "PauseRun")?, pause_before + 1);
+    controls(&fixture, &client, &before, &["PauseRun"], window)?;
     client.send(b"\x03")?;
     client.send(b"\x1b[B")?;
     client.send(b"\x1b[B")?;
@@ -479,27 +576,14 @@ pub(crate) fn test_016_01_each_explicit_control_is_one_command() -> R {
     );
     confirm_menu(&mut client)?;
     wait_kind(&fixture, "CancelRun", cancel_before + 1)?;
-    assert_eq!(kind_count(&fixture, "PauseRun")?, pause_before + 1);
-    assert_eq!(kind_count(&fixture, "ResumeRun")?, resume_before);
     client.fence()?;
     client.fence()?;
-    assert_posts_hold(
-        &client,
-        &[("PauseRun", 1), ("CancelRun", 1), ("ResumeRun", 0)],
-        Duration::from_secs(2),
-    )?;
-    assert_eq!(kind_count(&fixture, "PauseRun")?, pause_before + 1);
-    assert_eq!(kind_count(&fixture, "CancelRun")?, cancel_before + 1);
-    assert_eq!(kind_count(&fixture, "ResumeRun")?, resume_before);
+    controls(&fixture, &client, &before, &both, window)?;
     client.close()?;
     stream_ok(&client)?;
-    assert_eq!(posts_of(&client, "PauseRun")?, 1);
-    assert_eq!(posts_of(&client, "CancelRun")?, 1);
-    assert_eq!(posts_of(&client, "ResumeRun")?, 0);
-    assert_eq!(kind_count(&fixture, "PauseRun")?, pause_before + 1);
-    assert_eq!(kind_count(&fixture, "CancelRun")?, cancel_before + 1);
-    assert_eq!(kind_count(&fixture, "ResumeRun")?, resume_before);
+    controls(&fixture, &client, &before, &both, Duration::ZERO)?;
 
+    let before_detach = fixture.command_rows()?;
     let mut detach = fixture.open_s3a("s3a-detach")?;
     detach.send("甲".as_bytes())?;
     detach.escaped()?;
@@ -509,12 +593,7 @@ pub(crate) fn test_016_01_each_explicit_control_is_one_command() -> R {
     confirm_menu(&mut detach)?;
     detach.no_bound_commands()?;
     detach.finish_exit(0)?;
-    assert_eq!(posts_of(&detach, "PauseRun")?, 0);
-    assert_eq!(posts_of(&detach, "CancelRun")?, 0);
-    assert_eq!(posts_of(&detach, "ResumeRun")?, 0);
-    assert_eq!(kind_count(&fixture, "PauseRun")?, pause_before + 1);
-    assert_eq!(kind_count(&fixture, "CancelRun")?, cancel_before + 1);
-    assert_eq!(kind_count(&fixture, "ResumeRun")?, resume_before);
+    controls(&fixture, &detach, &before_detach, &[], window)?;
     stream_ok(&detach)?;
     Ok(())
 }

@@ -27,6 +27,23 @@ fn choose(app: &mut App, id: &str) {
 }
 
 #[test]
+fn test_016_01_restore_leaves_c_unbound_in_the_effective_list_map() {
+    let dir = project("[ui]\nkeybindings = [{action='list.copy',scope='list',key='c'}]\n");
+    let mut app = App::open(dir.path());
+    app.key(key(KeyCode::Tab));
+    let c = key(KeyCode::Char('c'));
+    assert_eq!(app.active_scope(), crate::keymap::Scope::List);
+    assert_eq!(app.bound_action(c), Some(Action::BlockCopy));
+    choose(&mut app, "keybindings.reset");
+    assert_eq!(app.active_scope(), crate::keymap::Scope::List);
+    assert_eq!(app.bound_action(c), None);
+    assert_eq!(
+        app.bound_action(key(KeyCode::Char('y'))),
+        Some(Action::BlockCopy)
+    );
+}
+
+#[test]
 fn test_016_03_dispatch_rebinds_palette_and_keeps_reserved_keys_and_draft() {
     let dir =
         project("[ui]\nkeybindings = [{action='palette.open',scope='global',key='Ctrl+O'}]\n");
