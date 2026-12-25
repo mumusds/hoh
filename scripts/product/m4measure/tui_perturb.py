@@ -5,7 +5,7 @@ call (capture=on) change what the instrument measures, against the arm that keep
 DC-B7-RATE: alternating on-off and off-on pairs. Each quiet arm runs AC-015-05's input scenario once.
 `facts` gives one arm's numbers with ONE reader for both arms: their live journals, the only record the off arm has.
 They are a diagnostic of the instrument: no Model is built here, no converter reads them, and an off arm's run stays refused
-by every converter (tui_rules R4 `run.capture`). Each p95 difference is bounded. Each size's mean rate drop has a one-sided
+by every converter (tui_rules R4 `run.capture`). Each p95 difference is bounded. Each size's mean log rate ratio has a one-sided
 95% bound. These bounds check the instrument. Only WITHIN passes, with no retry.
 
 `loaded_facts` and `loaded_verdict` hold the same two arms to the same bounds under the event load (S2-C): the scenario
@@ -40,10 +40,11 @@ QUIET_PAIRS = 48  # DC-B7-RATE B3, docs/m4-fixture-verification.md
 LOADED_REPEATS = None  # B5.4: only the lead's quiet-machine study can fix k (4 or 8).
 _DEFAULT_PAIRS = object()
 # Student's t, one-sided 95%, keyed by sample size (df = n - 1). Fixed design choices only.
-T95 = {12: 1.795884819, 24: 1.713871528, 36: 1.689572458, 48: 1.677926722}
+T95 = {6: 2.015048373, 12: 1.795884819, 24: 1.713871528, 36: 1.689572458, 48: 1.677926722}
 BLOCK_DIFF_NS = 50_000_000  # Q13: the event bound on first-screen p95 for each kind, in both directions
 P95_DIFF_NS = 10_000_000     # the input p95 difference at most, either way (A1.8: 10% of AC-015-05's 100 ms)
 RATE_DROP = 0.05             # the input rate's drop at most (A1.8)
+LOG_LIMIT = -math.log(1 - RATE_DROP)
 EVERY_S = 0.02               # the watch's period
 ENDED_S = 60                 # both producers' end after the driver's exit file, at most
 LOGS = {'proxy': 'proxy.jsonl', 'driver': 'driver.jsonl'}
@@ -55,11 +56,28 @@ class Unusable(Exception):
     """An arm whose journals are not a whole run of the scenario."""
 
 
-def facts(d: Path, arm: str, watch: dict, inputs: int, *, blocks=None) -> dict:
+def _check_design(design):
+    if design not in ('study', 'judge'):
+        raise Unusable('expected study or judge design')
+
+
+def facts(d: Path, arm: str, watch: dict, inputs: int, *, blocks=None, design=None) -> dict:
     """The numbers of the arm in `d` (module docstring), or Unusable: a journal `load`, R4 (but for the row that refuses the
     off arm) or the driver's one pass refuses, another arm's `capture`, a size without `inputs` confirmed inputs."""
-    _, run, measured = _read(d, arm, watch)
-    return _block_facts(run, blocks, inputs, measured) if blocks is not None else dict(measured, sizes=_sizes(run, inputs))
+    if blocks is None:
+        _check_design(design)
+    both, run, measured = _read(d, arm, watch)
+    if blocks is not None:
+        return _block_facts(run, blocks, inputs, measured)
+    return dict(measured, design=design, sizes=_sizes(run, inputs), **_interval(both, watch))
+
+
+def _interval(both, watch):
+    """R4 run.boot already matched both producers. Keep their earliest start and both pidfd ends."""
+    begin = both.one('driver', 'begin')
+    return dict(boot_id=begin['boot_id'], time_ns=begin['time_ns'],
+                begin_mono_ns=min(begin.mono_ns, both.one('proxy', 'begin').mono_ns),
+                ended_mono_ns=watch['ended_mono_ns'])
 
 
 def _read(d: Path, arm: str, watch: dict) -> tuple:
@@ -107,7 +125,7 @@ def unpaced_order(arm: int, repeats: int) -> list[str]:
     return [setting for i in range(repeats) for setting in (ARMS if (arm + i) % 2 else ARMS[::-1])]
 
 
-def loaded_facts(unpaced: list[Path], session: Path, capture: str, watches: dict, inputs: int, *, arm: int) -> dict:
+def loaded_facts(unpaced: list[Path], session: Path, capture: str, watches: dict, inputs: int, *, arm: int, design: str) -> dict:
     """The numbers of one arm of the loaded A/B (S2-C, plan section 6), from the live journals of all its runs, or Unusable:
 
     - `unpaced`: the default plan's inputs, `inputs` a size, each sent once the one before it was seen, inside one burst a
@@ -121,12 +139,13 @@ def loaded_facts(unpaced: list[Path], session: Path, capture: str, watches: dict
     def read(path, setting):
         watch = watches[path.name]
         both, run, measured = _read(path, setting, watch)
-        measured.update(begin_mono_ns=both.one('driver', 'begin').mono_ns, ended_mono_ns=watch['ended_mono_ns'])
+        measured.update(_interval(both, watch))
         return both, run, measured
 
+    _check_design(design)
     if not unpaced or len(unpaced) % 2:
         raise Unusable('incomplete unpaced pair')
-    out = dict(arm=arm, capture=capture, unpaced=[])
+    out = dict(arm=arm, design=design, capture=capture, unpaced=[])
     settings = unpaced_order(arm, len(unpaced) // 2)
     for i, (path, setting) in enumerate(zip(unpaced, settings, strict=True), 1):
         if path != session.with_name(f'unpaced-{i}'):
@@ -173,25 +192,55 @@ def order(pairs: int) -> list[str]:
     return [capture for i in range(pairs) for capture in (ARMS[::-1] if i % 2 else ARMS)]
 
 
-def rate_bound(drops: list[float]) -> dict:
-    """One size in one scenario. The caller checks the complete, predeclared series before reduction."""
-    n = len(drops)
-    if n not in T95 or any(type(x) is not float or not math.isfinite(x) for x in drops):
+def _drop(x):
+    try:
+        return -math.expm1(-x)
+    except OverflowError:
+        raise Unusable('non-finite drop') from None
+
+
+def _sample_variance(values, mean):
+    return math.fsum((x - mean) ** 2 for x in values) / (len(values) - 1)
+
+
+def rate_bound(values: list[float]) -> dict:
+    """One size. Units are log ratios for quiet pairs, means of log ratios for loaded processes."""
+    n = len(values)
+    if n not in T95 or any(type(x) is not float or not math.isfinite(x) for x in values):
         raise Unusable('incomplete or invalid rate series')
-    mean = statistics.mean(drops)
-    sd = statistics.stdev(drops)
+    # Avoid rounding the sum before dividing at the inclusive 5% boundary.
+    mean = statistics.mean(values)
+    sd = math.sqrt(_sample_variance(values, mean))
     t = T95[n]
     half = t * sd / math.sqrt(n)
     lower, upper = mean - half, mean + half
     if not math.isfinite(lower) or not math.isfinite(upper):
         raise Unusable('non-finite rate bound')
-    status = 'WITHIN' if upper <= RATE_DROP else 'OUTSIDE' if lower > RATE_DROP else 'UNDECIDED'
-    return dict(n=n, mean=mean, sd=sd, t=t, half=half, lower=lower, upper=upper, status=status)
+    status = 'WITHIN' if upper <= LOG_LIMIT else 'OUTSIDE' if lower > LOG_LIMIT else 'UNDECIDED'
+    return dict(n=n, mean=mean, sd=sd, t=t, half=half, lower=lower, upper=upper, status=status,
+                mean_drop=_drop(mean), lower_drop=_drop(lower), upper_drop=_drop(upper))
 
 
-def _paired(arms, count):
-    if (not isinstance(arms, list) or not all(isinstance(a, dict) for a in arms)
-            or [a.get('capture') for a in arms] != order(count)):
+def _check_times(watches):
+    clock = None
+    previous = 0
+    for watch in watches:
+        current = (watch['boot_id'], watch['time_ns'])
+        if not all(isinstance(v, str) and v for v in current) or (clock is not None and current != clock):
+            raise Unusable('different boot or time namespace')
+        clock = current
+        start = watch['begin_mono_ns']
+        ends = [watch['ended_mono_ns'][name] for name in LOGS]
+        if (type(start) is not int or start <= previous
+                or any(type(end) is not int or end <= start for end in ends)):
+            raise Unusable('arm or attach time out of order')
+        previous = max(ends)
+
+
+def _paired(arms, count, design):
+    if not isinstance(arms, list) or any(not isinstance(a, dict) or a.get('design') != design for a in arms):
+        raise Unusable(f'expected {design} design on every arm')
+    if [a.get('capture') for a in arms] != order(count):
         raise Unusable(f'expected {count} alternating pairs starting on-off')
     for i in range(count):
         a, b = arms[2 * i:2 * i + 2]
@@ -208,25 +257,22 @@ def _row(pair, scenario, size, on, off, **extra):
         key = 'rate_hz' if scenario == 'paced' else 'rate_per_s'
         if any(type(x[key]) is not float or not math.isfinite(x[key]) or x[key] <= 0 for x in (on, off)):
             raise Unusable(f'{scenario}: invalid {key}')
-        row['rate_drop'] = (off[key] - on[key]) / off[key]
-        if not math.isfinite(row['rate_drop']):
-            raise Unusable(f'{scenario}: non-finite drop')
+        ratio = on[key] / off[key]
+        if not math.isfinite(ratio) or ratio == 0:
+            raise Unusable(f'{scenario}: invalid rate ratio')
+        row['log_ratio'] = -math.log(ratio)
+        row['rate_drop'] = _drop(row['log_ratio'])
     return row
 
 
-def _verdict(rows, scenario, n):
-    rates = {}
-    for size in judge.TERMINAL_SIZES:
-        drops = [r['rate_drop'] for r in rows if r['scenario'] == scenario and r['size'] == size]
-        if len(drops) != n:
-            raise Unusable(f'{scenario} {size}: expected {n} drops')
-        rates[size] = rate_bound(drops)
+def _verdict(rows, rates):
     statuses = {rate['status'] for rate in rates.values()}
     if 'OUTSIDE' in statuses or not all(r['p95_within'] for r in rows):
         status = 'OUTSIDE'
     else:
         status = 'UNDECIDED' if 'UNDECIDED' in statuses else 'WITHIN'
-    return dict(status=status, rows=rows, rates=rates, bounds=dict(p95_diff_ns=P95_DIFF_NS, rate_drop=RATE_DROP))
+    return dict(status=status, rows=rows, rates=rates,
+                bounds=dict(p95_diff_ns=P95_DIFF_NS, rate_drop=RATE_DROP, log_ratio=LOG_LIMIT))
 
 
 def _check_load(run):
@@ -250,15 +296,15 @@ def loaded_repeats() -> int:
 
 
 def process_variance(groups: list[list[float]]) -> dict:
-    """B5.3: the paired drops of one size, grouped by host in execution order. Sample variances, including of the means."""
+    """C2: log ratios of one size, grouped by host in execution order. Both variance components are diagnostic."""
     if len(groups) != 2 * PAIRS:
         raise Unusable('expected six process series')
     k = _checked_k(len(groups[0]))
     if any(len(g) != k or any(type(x) is not float or not math.isfinite(x) for x in g) for g in groups):
         raise Unusable('incomplete or invalid process series')
-    means = [statistics.mean(g) for g in groups]
-    within = statistics.mean(statistics.variance(g) for g in groups)
-    between = max(0., statistics.variance(means) - within / k)
+    means = [statistics.fmean(g) for g in groups]
+    within = statistics.fmean(_sample_variance(g, m) for g, m in zip(groups, means, strict=True))
+    between = max(0., _sample_variance(means, statistics.fmean(means)) - within / k)
     return dict(means=means, within=within, between=between, clustered=between > within)
 
 
@@ -283,12 +329,12 @@ def _unpaced_rows(arm, index, repeats):
             yield _row(index, 'unpaced', size, on['sizes'][size], off['sizes'][size], repetition=i // 2 + 1)
 
 
-def loaded_study(arms: list, repeats: int) -> dict:
+def _loaded(arms: list, repeats: int, design: str) -> dict:
     """A complete six-host design. Report all pairs and the variance components without judging the rate."""
     _checked_k(repeats)
     rows = []
     try:
-        for pair, on, off in _paired(arms, PAIRS):
+        for pair, on, off in _paired(arms, PAIRS, design):
             _check_load(on)
             _check_load(off)
             for size in judge.TERMINAL_SIZES:
@@ -296,14 +342,19 @@ def loaded_study(arms: list, repeats: int) -> dict:
             rows.append(_row(pair, 'paging', None, on['paging'], off['paging']))
         for index, arm in enumerate(arms, 1):
             rows.extend(_unpaced_rows(arm, index, repeats))
+        _check_times(item['watched'] for arm in arms for item in [arm, *arm['unpaced']])
     except (KeyError, TypeError, ValueError) as exc:
         raise Unusable(f'incomplete loaded facts: {exc}') from None
     variance = {}
     for size in judge.TERMINAL_SIZES:
-        groups = [[r['rate_drop'] for r in rows if r['scenario'] == 'unpaced' and r['size'] == size and r['pair'] == i]
+        groups = [[r['log_ratio'] for r in rows if r['scenario'] == 'unpaced' and r['size'] == size and r['pair'] == i]
                   for i in range(1, len(arms) + 1)]
         variance[size] = process_variance(groups)
     return dict(rows=rows, variance=variance)
+
+
+def loaded_study(arms: list, repeats: int) -> dict:
+    return _loaded(arms, repeats, 'study')
 
 
 def loaded_verdict(arms: list, pairs: int = PAIRS) -> dict:
@@ -311,11 +362,9 @@ def loaded_verdict(arms: list, pairs: int = PAIRS) -> dict:
     repeats = loaded_repeats()
     if type(pairs) is not int or pairs != PAIRS:
         raise Unusable('expected three loaded pairs')
-    study = loaded_study(arms, repeats)
-    for size, stats in study['variance'].items():
-        if stats['clustered']:
-            raise Unusable(f"DC-B7-RATE B5.3 STOP: {size} between exceeds within: {study['variance']}")
-    return dict(_verdict(study['rows'], 'unpaced', 2 * PAIRS * repeats), variance=study['variance'],
+    data = _loaded(arms, repeats, 'judge')
+    rates = {size: rate_bound(data['variance'][size]['means']) for size in judge.TERMINAL_SIZES}
+    return dict(_verdict(data['rows'], rates), variance=data['variance'],
                 event_p95=dict(NOT_YET), merge_windows=dict(NOT_YET))
 
 
@@ -391,10 +440,13 @@ def verdict(arms: list, pairs=_DEFAULT_PAIRS) -> dict:
         raise Unusable('wrong number of quiet pairs')
     try:
         rows = [_row(pair, 'quiet', size, on['sizes'][size], off['sizes'][size])
-                for pair, on, off in _paired(arms, QUIET_PAIRS) for size in judge.TERMINAL_SIZES]
+                for pair, on, off in _paired(arms, QUIET_PAIRS, 'judge') for size in judge.TERMINAL_SIZES]
+        _check_times(arms)
     except (KeyError, TypeError) as exc:
         raise Unusable(f'incomplete quiet facts: {exc}') from None
-    return _verdict(rows, 'quiet', QUIET_PAIRS)
+    rates = {size: rate_bound([row['log_ratio'] for row in rows if row['size'] == size])
+             for size in judge.TERMINAL_SIZES}
+    return _verdict(rows, rates)
 
 
 def _rss_peak(pid: int) -> int:

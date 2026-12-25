@@ -147,12 +147,13 @@ def refused(k, name, d, exe, capture, facts):
 def loaded(root, hoh, exe, pairs, inputs, design):
     arms, wrong = [], []
     repeats = tui_perturb.loaded_repeats() if design == 'judge' else int(design)
+    design = 'judge' if design == 'judge' else 'study'
     for index, capture in enumerate(tui_perturb.order(pairs), 1):
         at = root / f'arm{index}'
         settings = [capture, *tui_perturb.unpaced_order(index, repeats)]
         dirs, watches, seconds = arm(at, hoh, exe, settings, inputs)
         groups = [dirs[f'unpaced-{i}'] for i in range(1, 2 * repeats + 1)]
-        facts = tui_perturb.loaded_facts(groups, dirs['session'], capture, watches, inputs, arm=index)
+        facts = tui_perturb.loaded_facts(groups, dirs['session'], capture, watches, inputs, arm=index, design=design)
         arms.append(dict(facts, seconds=seconds))
         for (name, d), setting in zip(dirs.items(), settings, strict=True):
             wrong += refused(index, name, d, exe, setting, facts)
@@ -162,10 +163,10 @@ def loaded(root, hoh, exe, pairs, inputs, design):
         try:
             verdict = tui_perturb.loaded_verdict(arms, pairs)
         except tui_perturb.Unusable as error:
-            wrong.append(str(error))  # Preserve the arms and the B5.3 diagnostic even on a stop.
+            wrong.append(str(error))  # Preserve the arms and the reason for refusal.
     elif not wrong and pairs == tui_perturb.PAIRS:
         study = tui_perturb.loaded_study(arms, repeats)
-    print(json.dumps(dict(pairs=pairs, inputs=inputs, repeats=repeats, arms=arms, wrong=wrong,
+    print(json.dumps(dict(design=design, pairs=pairs, inputs=inputs, repeats=repeats, arms=arms, wrong=wrong,
                           study=study, verdict=verdict)))
 
 
