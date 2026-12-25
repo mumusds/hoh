@@ -5083,7 +5083,7 @@ class NoiseGone01Anchor(unittest.TestCase):
                 if not a:return self.dressed('R',ystart)  # proc's own stat read of the process (start_time)
                 phase[0]='gone'  # Y read runnable once, then gone before the closing reads
                 return self.dressed('R',ystart)
-            w=self.sample({pid},on,in_proc=True)
+            w=self.sample({pid},on,in_proc=True,listing=[pid])  # another process may have started at ystart (FLAKE-112)
             if phase[0]!='X':break
         else:
             self.fail('the child\'s task list was never read')
@@ -5221,7 +5221,8 @@ class NoiseGone01Anchor(unittest.TestCase):
                 out=read()
                 if kind=='state' and not reaped and a and a[0]==p and self.runnable(out,cpus):self.reap(child,reaped)
                 return out
-            w=self.sample({pid},on,fakes=[(admission.os,'pidfd_open',pidfd_open),*fakes])
+            # Only the child is sampled: another process reaped meanwhile asks its own exit record (FLAKE-119).
+            w=self.sample({pid},on,fakes=[(admission.os,'pidfd_open',pidfd_open),*fakes],listing=[pid])
             if reaped:return [t for t in w['tasks'] if t['pid']==pid],w,cg
             child.kill();child.wait()
         self.fail('the busy child was never read runnable')
@@ -5405,7 +5406,8 @@ class NoiseGone01Lead2(unittest.TestCase):
                     real_exit=admission.exit_cgroup
                     def exit_cgroup(fd,asked=asked,real_exit=real_exit):
                         asked.append(fd);return real_exit(fd)
-                    w=self.sample({pid},on,fakes=[(admission,'exit_cgroup',exit_cgroup)])
+                    # Only the child is sampled: another process reaped meanwhile asks its own (FLAKE-119).
+                    w=self.sample({pid},on,fakes=[(admission,'exit_cgroup',exit_cgroup)],listing=[pid])
                     mine=[t for t in w['tasks'] if t['pid']==pid]
                     if mine and count[0]>=nth:break
                     child.kill();child.wait()
