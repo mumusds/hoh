@@ -11,7 +11,8 @@ UNITS=('system.slice','session-3.scope','session-c1.scope')
 SYSTEMCTL='''#!/usr/bin/env python3
 """systemctl stand-in: AllowedCPUs per unit in STATE/<unit>; STATE/gone-<unit> makes a unit not loaded; STATE/fail-<unit>
 makes its sets fail: 'always' every one without effect, 'restore' those back to '' without effect, 'after' a restricting
-one after it took effect; STATE/hang-<unit> makes a restricting set of it wait (its content the seconds, else 60);
+one after it took effect; STATE/hang-<unit> makes a restricting set of it wait (its content the seconds, else 60;
+'hold': until STATE/release-<unit> exists, 60 s at most);
 STATE/showfail-<unit> makes a show of it fail; STATE/spaced makes show print a CPU list as systemd does, space-separated
 ('0 4-11'). Each set-property logs whether the intent file held the unit at that moment, and every value written to a unit
 goes to APPLIED in order."""
@@ -44,7 +45,13 @@ if a[:2] == ['set-property', '--runtime']:
     hang = os.path.join(STATE, 'hang-' + unit)
     if value and os.path.exists(hang):
         log(f'hang {{unit}}')
-        time.sleep(float(open(hang).read() or 60))
+        held = open(hang).read()
+        if held == 'hold':
+            end = time.monotonic() + 60
+            while not os.path.exists(os.path.join(STATE, 'release-' + unit)) and time.monotonic() < end:
+                time.sleep(0.02)
+        else:
+            time.sleep(float(held or 60))
     fail = os.path.join(STATE, 'fail-' + unit)
     mode = open(fail).read() if os.path.exists(fail) else None
     if mode == 'always' or (mode == 'restore' and not value):
@@ -200,7 +207,8 @@ class MeasureIsolation(unittest.TestCase):
     def interrupt_while_root_command_hangs(self,hang_s,group_s=None,stall_s=0):
         """C5FIX-400: apply interrupted (SIGTERM) while a restricting set-property of session-3.scope runs as the command of
         a sudo that leaves it behind (the stand-in cannot be signalled, like root's systemctl): the command applies the
-        restriction `hang_s` seconds later. Returns the tool's exit code and stderr once that late set landed."""
+        restriction `hang_s` seconds later, or, 'hold', once the tool has ended, however long that took: its group then
+        outlives any bound of the tool (FLAKE-93). Returns the tool's exit code and stderr once that late set landed."""
         (self.state/'fork').write_text('');(self.state/'hang-session-3.scope').write_text(str(hang_s))
         env=dict(os.environ,**({'GROUP_S':str(group_s)} if group_s else {}))
         p=self.tool('apply',wait=False,driver=True,env=env)
@@ -210,6 +218,7 @@ class MeasureIsolation(unittest.TestCase):
             self.assertLess(time.monotonic(),end,'the set never started');time.sleep(0.05)
         time.sleep(stall_s)  # a loaded machine: the signal comes this long after the command began (FLAKE-93)
         p.send_signal(signal.SIGTERM);_,err=p.communicate(timeout=90)
+        if hang_s=='hold':(self.state/'release-session-3.scope').write_text('');hang_s=0
         late="session-3.scope '4-11'"
         applied=lambda:self.applied.read_text().splitlines() if self.applied.exists() else []  # noqa: E731
         while late not in applied():
@@ -314,7 +323,7 @@ class MeasureIsolation(unittest.TestCase):
         # C5FIX-501: a recorded group is known by more than its pgid. Once that pgid belongs only to processes started
         # after the record (an unrelated group that reused the number in this boot), restore decides by the units'
         # readback alone and never signals that group.
-        rc,err=self.interrupt_while_root_command_hangs(2,group_s=0.5,stall_s=1.8)
+        rc,err=self.interrupt_while_root_command_hangs('hold',group_s=0.5,stall_s=1.8)
         intent=json.loads(self.intent.read_text());self.assertTrue(intent.get('unreaped_groups'),err)
         other=subprocess.Popen(['sleep','60'],start_new_session=True)  # leads its own group: pgid == pid
         self.addCleanup(lambda:(other.kill(),other.wait()))
