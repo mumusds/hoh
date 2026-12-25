@@ -1272,3 +1272,137 @@ fn child_a_pass_with_no_candidate() -> R {
     );
     Ok(())
 }
+
+/// What a child sees of what it inherits from the thread that starts it, or from the process.
+const INHERITED: &str = "grep -E '^(Umask|Uid|Gid|Groups|Sig(Q|Blk|Ign)|Cap|NoNewPrivs|Seccomp|Speculation|Cpus|Mems)' \
+    /proc/self/status; cut -d' ' -f 18,19,40,41 /proc/self/stat; cat /proc/self/cgroup /proc/self/oom_score_adj \
+    /proc/self/personality /proc/self/timerslack_ns /proc/self/attr/current; for n in /proc/self/ns/*; do \
+    readlink $n; done; ulimit -a; pwd";
+
+fn inherited() -> R<Vec<u8>> {
+    let mut child = Direct::plain().child(
+        Command::new("sh")
+            .args(["-c", INHERITED])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null()),
+    )?;
+    let mut said = Vec::new();
+    io::Read::read_to_end(&mut child.stdout.take().ok_or("no stdout")?, &mut said)?;
+    child.wait()?;
+    Ok(said)
+}
+
+#[test]
+fn t10rss_r200_one_thread_starts_every_child_and_outlives_who_asked() -> R {
+    in_a_child("spawn::tests::child_one_thread_starts_every_child")
+}
+
+#[test]
+#[ignore = "run in a child process by its outer test"]
+fn child_one_thread_starts_every_child() -> R {
+    if !in_child() {
+        return Ok(());
+    }
+    let before = inherited()?;
+    assert!(before.len() > 500, "{}", String::from_utf8_lossy(&before));
+    start_on_one_thread()?;
+    start_on_one_thread()?;
+    // What a child inherits is what it did.
+    let now = inherited()?;
+    assert_eq!(
+        String::from_utf8_lossy(&now),
+        String::from_utf8_lossy(&before)
+    );
+    // Many callers at once, each ending as soon as it has its child: each gets its own, with its owner, and its command
+    // back.
+    const CALLERS: usize = 24;
+    let at_once = Arc::new(std::sync::Barrier::new(CALLERS));
+    let callers: Vec<_> = (0..CALLERS)
+        .map(|n| {
+            let at_once = at_once.clone();
+            std::thread::spawn(move || {
+                let mut command = Command::new("sh");
+                command
+                    .args(["-c", "read x; exit $0", &n.to_string()])
+                    .env(OWNER_ENV, format!("p/caller-{n}"))
+                    .stdin(std::process::Stdio::piped());
+                at_once.wait();
+                let child = Direct::plain().child(&mut command);
+                (child, command)
+            })
+        })
+        .collect();
+    let mut children = Vec::new();
+    for (n, caller) in callers.into_iter().enumerate() {
+        let (child, command) = caller.join().map_err(|_| "a caller panicked")?;
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(command.get_program(), "sh");
+        assert_eq!(args[2], n.to_string().as_str());
+        children.push(child?);
+    }
+    let tasks = std::fs::read_dir("/proc/self/task")?;
+    let starters: Vec<_> = tasks
+        .map(|task| Ok(task?.path()))
+        .filter(|task| {
+            let name = task.as_ref().map(|t| std::fs::read(t.join("comm")));
+            matches!(name, Ok(Ok(name)) if name == b"hoh-spawn\n")
+        })
+        .collect::<R<_>>()?;
+    let [starter] = &starters[..] else {
+        return Err(format!("threads that start: {starters:?}").into());
+    };
+    let its = std::fs::read_to_string(starter.join("children"))?;
+    for (n, child) in children.iter_mut().enumerate() {
+        let pid = child.id();
+        assert!(
+            its.split_whitespace().any(|p| p == pid.to_string()),
+            "caller {n}'s child is another thread's"
+        );
+        let entry = registered(pid).ok_or("not registered")?;
+        assert_eq!(entry.owner, Some(format!("p/caller-{n}")));
+        assert_eq!(entry.start, start_ticks(pid));
+        drop(child.stdin.take());
+        assert_eq!(child.wait()?.code(), Some(i32::try_from(n)?));
+        assert!(registered(pid).is_none());
+    }
+    // A program that is not there is that start's error, as without the thread, and nothing is registered.
+    let mut missing = Command::new("/nonexistent/t10rss");
+    let refused = Direct::plain()
+        .helper(&mut missing, HelperStderr::Null)
+        .err()
+        .ok_or("it started")?;
+    assert_eq!(refused.kind(), io::ErrorKind::NotFound);
+    assert_eq!(missing.get_program(), "/nonexistent/t10rss");
+    assert!(failed_start_registers_nothing(&mut missing, || Ok(None))?);
+    // One that panics is that start's error too, and the next one starts.
+    hold::set(Some(Arc::new(|at| {
+        assert!(at != hold::Point::Counted, "a start that panics")
+    })));
+    let refused = Direct::plain().child(&mut Command::new("true")).err();
+    hold::set(None);
+    let refused = refused.ok_or("it started")?;
+    assert_eq!(refused.to_string(), "its start panicked");
+    assert!(
+        Direct::plain()
+            .child(&mut Command::new("true"))?
+            .wait()?
+            .success()
+    );
+    Ok(())
+}
+
+#[test]
+fn t10rss_r200_a_start_whose_thread_is_gone_is_an_error() -> R {
+    // Gone before it was asked: the caller has its command back.
+    let (starts, asked) = mpsc::channel();
+    drop(asked);
+    let mut command = Command::new("true");
+    assert!(spawn_there(&starts, &mut command).is_err());
+    assert_eq!(command.get_program(), "true");
+    // Gone with the start in its hands.
+    let (starts, asked) = mpsc::channel();
+    let thread = std::thread::spawn(move || drop(asked.recv()));
+    assert!(spawn_there(&starts, &mut command).is_err());
+    thread.join().map_err(|_| "it panicked")?;
+    Ok(())
+}

@@ -18,8 +18,9 @@ use std::fmt;
 use std::io;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 mod ledger;
@@ -122,9 +123,18 @@ pub fn own_arena_limit() -> bool {
         .is_some_and(|pid| pid == std::process::id().to_string().as_str())
 }
 
+/// Start `command` and register the child: on this process's one thread for it if it has one ([`start_on_one_thread`]),
+/// else on the caller's.
+fn registered_spawn(command: &mut Command) -> io::Result<(Child, Registration)> {
+    match STARTS.get() {
+        Some(starts) => spawn_there(starts, command),
+        None => spawn_here(command),
+    }
+}
+
 /// Spawn `command` counted in flight and register the child at once, with the owner it starts with. An arena limit this
 /// process gave itself stays its own: the child gets neither it nor its mark, but does get one the user set.
-fn registered_spawn(command: &mut Command) -> io::Result<(Child, Registration)> {
+fn spawn_here(command: &mut Command) -> io::Result<(Child, Registration)> {
     if own_arena_limit() {
         command
             .env_remove(ARENA_LIMIT_ENV)
@@ -135,6 +145,55 @@ fn registered_spawn(command: &mut Command) -> io::Result<(Child, Registration)> 
     let child = command.spawn()?;
     let registration = start.register(child.id(), owner);
     Ok((child, registration))
+}
+
+/// A start asked of the one thread, and where its outcome goes, the caller's command with it.
+struct Start {
+    command: Command,
+    done: mpsc::Sender<(Command, io::Result<(Child, Registration)>)>,
+}
+
+/// What the one thread takes, once [`start_on_one_thread`] made it.
+static STARTS: OnceLock<mpsc::Sender<Start>> = OnceLock::new();
+
+/// From here on one thread starts every child of this process, whoever asks, and lives as long as the process. Linux
+/// sends a child the signal it asked for at its parent's death (`PR_SET_PDEATHSIG`) when the THREAD that started it ends,
+/// and a host's threads come and go (docs/adr/ADR-016.md, 2026-12-25). For the start of a host, before its first child.
+pub fn start_on_one_thread() -> io::Result<()> {
+    let (starts, asked) = mpsc::channel::<Start>();
+    std::thread::Builder::new()
+        .name("hoh-spawn".to_owned())
+        .spawn(move || {
+            for Start { mut command, done } in asked {
+                let child = catch_unwind(AssertUnwindSafe(|| spawn_here(&mut command)));
+                let child = child.unwrap_or_else(|_| Err(io::Error::other("its start panicked")));
+                let _ = done.send((command, child));
+            }
+        })?;
+    // The thread of a second call ends with the sender dropped here.
+    let _ = STARTS.set(starts);
+    Ok(())
+}
+
+/// [`spawn_here`] on the thread that takes `starts`, waited for; an error when it is gone. The caller holds no lock that
+/// thread takes: those of the ledger, its hold points and std's environment are held by nobody across a start.
+fn spawn_there(
+    starts: &mpsc::Sender<Start>,
+    command: &mut Command,
+) -> io::Result<(Child, Registration)> {
+    let gone = || io::Error::other("the thread that starts processes is gone");
+    let (done, outcome) = mpsc::channel();
+    let start = Start {
+        command: std::mem::replace(command, Command::new("")),
+        done,
+    };
+    if let Err(mpsc::SendError(start)) = starts.send(start) {
+        *command = start.command;
+        return Err(gone());
+    }
+    let (own, child) = outcome.recv().map_err(|_| gone())?;
+    *command = own;
+    child
 }
 
 /// A child of the host its caller waits for ([`Direct::child`]): its standard streams, taken, and the std handle,
