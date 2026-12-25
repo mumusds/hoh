@@ -2,7 +2,7 @@
 call (capture=on) change what the instrument measures, against the arm that keeps the live journals alone
 (`m4_measure tui --no-capture`, capture=off)?
 
-DC-B7-RATE: alternating on-off and off-on pairs. Each quiet arm runs AC-015-05's input scenario once.
+DC-B7-RATE: alternating on-off and off-on arm pairs. Each quiet arm runs AC-015-05's input scenario once.
 `facts` gives one arm's numbers with ONE reader for both arms: their live journals, the only record the off arm has.
 They are a diagnostic of the instrument: no Model is built here, no converter reads them, and an off arm's run stays refused
 by every converter (tui_rules R4 `run.capture`). Each p95 difference is bounded. Each size's mean log rate ratio has a one-sided
@@ -37,7 +37,9 @@ from deadline import Deadline
 ARMS = ('on', 'off')
 PAIRS = 3
 QUIET_PAIRS = 48  # DC-B7-RATE B3, docs/m4-fixture-verification.md
-LOADED_REPEATS = None  # B5.4: only the lead's quiet-machine study can fix k (4 or 8).
+LOADED_REPEATS = None  # D4: await the lead's new quiet-machine study before fixing k (4 or 8).
+UNPACED_INPUTS = 9500  # D1: per size, rounded up to whole edit units (budget in m4-fixture-verification.md).
+RATE_WINDOW = 500      # D2: non-overlapping groups, diagnostic only.
 _DEFAULT_PAIRS = object()
 # Student's t, one-sided 95%, keyed by sample size (df = n - 1). Fixed design choices only.
 T95 = {6: 2.015048373, 12: 1.795884819, 24: 1.713871528, 36: 1.689572458, 48: 1.677926722}
@@ -106,7 +108,7 @@ def _read(d: Path, arm: str, watch: dict) -> tuple:
                            rss_peak_bytes=watch['rss_peak_bytes'], loadavg=watch['loadavg'])
 
 
-def _sizes(run, inputs: int) -> dict:
+def _sizes(run, inputs: int, *, study=False) -> dict:
     """Per size the confirmed inputs' number, p95 and rate; Unusable without `inputs` of them at each."""
     sizes = {}
     for (size, ids), (_, samples) in zip(run['sent'], run['samples']):
@@ -115,21 +117,31 @@ def _sizes(run, inputs: int) -> dict:
         span = samples[-1].visible - samples[0].start
         sizes[size] = {'inputs': len(ids), 'p95_ns': judge.p95([s.visible - s.start for s in samples]),
                        'rate_per_s': len(ids) / (span / 1e9)}
+        if study:
+            # Same endpoints as the whole attach. A partial tail counts only in the whole.
+            sizes[size]['rates_500_per_s'] = [
+                RATE_WINDOW * 1e9 / (samples[end - 1].visible - samples[end - RATE_WINDOW].start)
+                for end in range(RATE_WINDOW, len(samples) + 1, RATE_WINDOW)]
     if set(sizes) != set(judge.TERMINAL_SIZES):
         raise Unusable(f'the sizes {sorted(sizes)}')
     return sizes
 
 
+def unpaced_inputs(repeats: int, inputs: int) -> int:
+    """Only the one-pair harness smoke test uses the short paced count for both scenarios."""
+    return inputs if repeats == 1 else UNPACED_INPUTS
+
+
 def unpaced_order(arm: int, repeats: int) -> list[str]:
-    """One-based arm in execution order. Flip the starting setting between arms and between neighbouring pairs."""
-    return [setting for i in range(repeats) for setting in (ARMS if (arm + i) % 2 else ARMS[::-1])]
+    """D3: Thue-Morse by parity of the zero-based pair's set bits, inverted on even (one-based) arms."""
+    return [setting for i in range(repeats) for setting in (ARMS if (arm + i.bit_count()) % 2 else ARMS[::-1])]
 
 
 def loaded_facts(unpaced: list[Path], session: Path, capture: str, watches: dict, inputs: int, *, arm: int, design: str) -> dict:
     """The numbers of one arm of the loaded A/B (S2-C, plan section 6), from the live journals of all its runs, or Unusable:
 
-    - `unpaced`: the default plan's inputs, `inputs` a size, each sent once the one before it was seen, inside one burst a
-      size: p95 and rate, as `facts` gives them;
+    - `unpaced`: whole edit units, each input sent once the one before it was seen, inside one burst a size:
+      p95 and rate, as `facts` gives them, and in a study the rates of complete 500-input groups;
     - `paced`: the scenario t10-block's inputs on their schedule under its bursts: p95, lateness and real rate;
     - `paging`: the same run's attach to its first screen, its Home and End before the load, its page keys under it: one p95
       over all of them.
@@ -146,13 +158,15 @@ def loaded_facts(unpaced: list[Path], session: Path, capture: str, watches: dict
     if not unpaced or len(unpaced) % 2:
         raise Unusable('incomplete unpaced pair')
     out = dict(arm=arm, design=design, capture=capture, unpaced=[])
-    settings = unpaced_order(arm, len(unpaced) // 2)
+    repeats = len(unpaced) // 2
+    settings = unpaced_order(arm, repeats)
+    count = unpaced_inputs(repeats, inputs)
     for i, (path, setting) in enumerate(zip(unpaced, settings, strict=True), 1):
         if path != session.with_name(f'unpaced-{i}'):
             raise Unusable(f'arm {arm}: foreign or out-of-order attach')
         both, run, watch = read(path, setting)
         spans = {size: (len(mine), mine[0].start, mine[-1].start, mine[-1].visible) for size, mine in run['samples'] if mine}
-        out['unpaced'].append(dict(arm=arm, repetition=(i + 1) // 2, sizes=_sizes(run, inputs),
+        out['unpaced'].append(dict(arm=arm, repetition=(i + 1) // 2, sizes=_sizes(run, count, study=design == 'study'),
                                    load=_covered(both, spans), watched=watch))
     both, run, session_watch = read(session, capture)
     paced = dict(run['paced'])
@@ -321,6 +335,10 @@ def _unpaced_rows(arm, index, repeats):
         if (type(half['repetition']) is not int or half['repetition'] != i // 2 + 1
                 or half['watched']['capture'] != settings[i]):
             raise Unusable(f'arm {index}: unpaced attaches out of order')
+        for size in judge.TERMINAL_SIZES:
+            count = half['sizes'][size]['inputs']
+            if type(count) is not int or count < UNPACED_INPUTS:
+                raise Unusable(f'arm {index}: {size}: expected at least {UNPACED_INPUTS} unpaced inputs')
         _check_load(half)
     for i in range(0, len(runs), 2):
         first, second = runs[i:i + 2]

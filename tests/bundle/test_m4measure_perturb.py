@@ -309,7 +309,7 @@ class T10S2CPerturb(unittest.TestCase):
                                             watches, inputs, arm=1 if capture == 'on' else 2, design=design)
 
     def test_unpaced_windows_only_in_the_study(self):
-        # Keep the real load and paced session. Give each unpaced journal two complete groups and a tail,
+        # Keep the fixture's load and paced session. Give each unpaced journal two complete groups,
         # with a different rate at each size, setting and position. Inter-group gaps belong only to the whole.
         read = tui_perturb._read
 
@@ -324,7 +324,7 @@ class T10S2CPerturb(unittest.TestCase):
                             for j in range(500)]
                     start += 300 * MS
                     rows.extend(SimpleNamespace(start=start + j * 2 * step, visible=start + j * 2 * step + step)
-                                for j in range(503))
+                                for j in range(500 + 3 * i))  # exact boundary at 80x24, partial tail at 180x40
                     samples.append((size, rows))
                 run.update(samples=samples, sent=[(size, range(len(rows))) for size, rows in samples])
             return both, run, measured
@@ -337,8 +337,9 @@ class T10S2CPerturb(unittest.TestCase):
             for i, size in enumerate(judge.TERMINAL_SIZES):
                 step = (1 + i + 2 * h) * 100_000
                 facts = half['sizes'][size]
-                self.assertEqual(facts['inputs'], 1003)
-                self.assertAlmostEqual(facts['rate_per_s'], 1003e9 / (300 * MS + 1005 * step))
+                count = 1000 + 3 * i
+                self.assertEqual(facts['inputs'], count)
+                self.assertAlmostEqual(facts['rate_per_s'], count * 1e9 / (300 * MS + (999 + 6 * i) * step))
                 self.assertNotIn('rates_500_per_s', judged['sizes'][size])
                 self.assertIn('rates_500_per_s', facts)
                 rates = facts.pop('rates_500_per_s')
@@ -509,6 +510,9 @@ class LoadedPairing(unittest.TestCase):
                 tui_perturb.loaded_verdict(arms)
 
     def test_unpaced_count_per_half_and_size(self):
+        self.assertEqual(tui_perturb.unpaced_inputs(1, 40), 40)
+        for k in (4, 8):
+            self.assertEqual(tui_perturb.unpaced_inputs(k, 1000), 9500)
         with patch.object(tui_perturb, 'LOADED_REPEATS', 4):
             for size in judge.TERMINAL_SIZES:
                 for h in (0, 1):
@@ -615,7 +619,7 @@ class LoadedBounds(unittest.TestCase):
     def setUp(self):
         # A synthetic design, independent of the lead's choice after the study.
         self.enterContext(patch.object(tui_perturb, 'LOADED_REPEATS', 8))
-        self.enterContext(patch.object(tui_perturb, 'UNPACED_INPUTS', 40, create=True))
+        self.enterContext(patch.object(tui_perturb, 'UNPACED_INPUTS', 40))
         self.good = [T10S2CPerturb().arm(capture) for capture in ('on', 'off')]
         self.arms = []
         for i, arm in enumerate(self.good + self.good[::-1] + self.good, 1):
