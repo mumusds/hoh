@@ -1040,10 +1040,22 @@ fn check_escape_guard(f: &Fixture, c: &mut Client) -> R {
     Ok(())
 }
 
+/// AC-015-02: Team has editor scope. Tab into the Workspace body and identify a real, folded block.
+fn focus_list(c: &mut Client) -> R<String> {
+    c.send(b"\t")?;
+    pty::screen_until(&c.pty, ROWS, COLS, WAIT, |screen| {
+        screen.contains("焦点 list")
+    })?;
+    let selected = s3a::s3b::select_block(c, "entity:task:")?;
+    assert_eq!(s3a::s3b::debug_record(c)?["block_layers"], json!([]));
+    assert!(c.screen()?.contains("焦点 list"));
+    Ok(selected)
+}
+
 pub(crate) fn s1_keyboard_escape_timing_all_scopes() -> R {
     transport::began("escape-timing");
     let mut f = Fixture::new()?;
-    for scope in ["editor", "list", "palette"] {
+    for scope in ["editor", "list", "team", "palette"] {
         for millis in [50, 100, 500, 0, 10, 20] {
             let label = format!("esc-{scope}-{millis}");
             retry_escape_enter(&label, |number| {
@@ -1054,17 +1066,38 @@ pub(crate) fn s1_keyboard_escape_timing_all_scopes() -> R {
                 let mut c = f.open(&label)?;
                 c.send("甲".as_bytes())?;
                 if scope == "list" {
+                    focus_list(&mut c)?;
+                }
+                if scope == "team" {
                     c.palette(1)?;
+                    assert!(c.screen()?.contains("团队 ·"));
                 }
                 if scope == "palette" {
                     c.send(b"\x10")?;
                 }
                 c.escape_enter(millis, number, Duration::ZERO, |c| {
+                    if scope == "list" {
+                        assert_eq!(s3a::s3b::debug_record(c)?["block_layers"], json!([]));
+                        assert!(c.screen()?.contains("焦点 editor"), "{}", c.screen()?);
+                    }
                     check_escape_guard(&f, c)
                 })
             })?;
         }
     }
+    // Plain Enter with an armed draft has only the selected block as its target.
+    let mut c = f.open("list-enter")?;
+    c.send("甲".as_bytes())?;
+    let selected = focus_list(&mut c)?;
+    c.send(b"\r")?;
+    let after = s3a::s3b::debug_record(&c)?;
+    assert_eq!(after["block"], selected);
+    assert_eq!(after["block_layers"], json!(["expand"]));
+    assert!(c.screen()?.contains("焦点 list"), "{}", c.screen()?);
+    assert_eq!(c.draft()?, "甲");
+    c.no_bound_commands()?;
+    f.untouched()?;
+    c.close()?;
     transport::finished("escape-timing");
     Ok(())
 }
@@ -1182,16 +1215,13 @@ pub(crate) fn s1_keyboard_noops_and_history_preview_stay_disarmed() -> R {
 pub(crate) fn s1_keyboard_confirmed_edits_rearm() -> R {
     transport::began("rearm");
     for (label, keys, expected) in [
-        ("insert", "乙\r".as_bytes(), "甲乙"),
-        ("delete", b"\x1b[H\x1b[3~\r", "乙"),
-        ("backspace", b"\x7f\r", "甲"),
-        ("newline", "\n丙\r".as_bytes(), "甲乙\n丙"),
-        (
-            "paste",
-            "\u{1b}[200~\n丙\u{1b}[201~\r".as_bytes(),
-            "甲乙\n丙",
-        ),
-        ("up-history", b"\x1b[A\r", "旧稿乙"),
+        ("insert", "乙".as_bytes(), "甲乙"),
+        ("delete", b"\x1b[H\x1b[3~", "乙"),
+        ("backspace", b"\x7f", "甲"),
+        ("newline-alone", b"\n", "甲乙\n"),
+        ("newline", "\n丙".as_bytes(), "甲乙\n丙"),
+        ("paste", "\u{1b}[200~\n丙\u{1b}[201~".as_bytes(), "甲乙\n丙"),
+        ("up-history", b"\x1b[A", "旧稿乙"),
     ] {
         let f = Fixture::new()?;
         std::fs::write(
@@ -1201,7 +1231,13 @@ pub(crate) fn s1_keyboard_confirmed_edits_rearm() -> R {
         let mut c = f.open(label)?;
         c.send(if label == "insert" { "甲" } else { "甲乙" }.as_bytes())?;
         c.escaped()?;
+        c.no_bound_commands()?;
+        f.untouched()?;
         c.send(keys)?;
+        assert_eq!(c.draft()?, expected, "{label} before Enter");
+        c.no_bound_commands()?;
+        f.untouched()?;
+        c.send(b"\r")?;
         c.bound_count(1)?;
         f.sent(expected, 1)?;
         c.close()?;
