@@ -5,7 +5,9 @@
 //! after ratatui's absolute MoveTo says where hoh put it, not how wide the cluster is.
 
 use super::corpus::Cell;
-use super::tables::{Item, Pieces, fixtures, picked, pieces, scalars};
+use super::tables::{
+    Item, Pieces, cut, docs_paragraph, picked, pieces, scalars, text_of, ui_glyphs, wrapped,
+};
 use super::tmux::modes::{all_off, judge_stty, modes};
 use super::transport::OUTER_BEFORE;
 use super::{COLS, Client, Fixture, ROWS, WAIT, transport, world};
@@ -17,7 +19,6 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-const DOCS_SHA256: &str = "4a430adc9db1c4475002487d4223139c36fc82309f7a2a925fef28b3335e3e6d";
 const SENTINEL_BEFORE: &str = "S3SENTINEL-BEFORE";
 const SENTINEL_AFTER: &str = "S3SENTINEL-AFTER";
 /// Second line of the served block. The typed composer line has no LF and is not this block.
@@ -42,6 +43,8 @@ struct Look {
     print: Option<Rc<(usize, vt100::Screen)>>,
     /// The rows [`judge`] has found to be what the test computed.
     computed: RefCell<BTreeSet<u16>>,
+    /// What the host had recorded when this was looked at, and all of it is shown here ([`Seat::followed`]).
+    events: RefCell<Vec<Value>>,
 }
 
 /// The outer terminal of one client. It gets the bytes that arrived there once, in their order, and has at each of them
@@ -172,6 +175,7 @@ impl Eyes {
             marks: self.marks.clone(),
             print: self.print.clone(),
             computed: RefCell::default(),
+            events: RefCell::default(),
         }
     }
 
@@ -183,7 +187,9 @@ impl Eyes {
         other.marks = self.marks.clone();
         other.feed(&stream[..look.at])?;
         other.parser.process(more.as_bytes());
-        Ok(other.look(look.pane.clone()))
+        let other = other.look(look.pane.clone());
+        other.events.replace(look.events.borrow().clone());
+        Ok(other)
     }
 }
 
@@ -265,6 +271,25 @@ impl Look {
         marks.chain(["<U+"]).find(|mark| text.contains(mark))
     }
 
+    /// Whether the last of [`Look::events`] is shown: the status bar says so, or in the small frame, which has none, the last
+    /// that has a line has it in the timeline.
+    fn follows(&self) -> bool {
+        let events = self.events.borrow();
+        let bar = |text: &str| text.contains("已跟到 ");
+        if self.has(bar) {
+            let last = events
+                .last()
+                .map(|event| format!("已跟到 {} ", event["seq"]));
+            return last.is_some_and(|last| self.has(|text| text.contains(&last)));
+        }
+        let line = events.iter().rev().find_map(event_line);
+        let first = line.and_then(|line| {
+            let rows = wrapped(pieces(&line), self.size().1);
+            rows.first().map(text_of)
+        });
+        first.is_some_and(|first| self.has(|text| text == first))
+    }
+
     /// Whether `text` begins the composer's row, everywhere, and the cursor stands at `column` of it.
     fn composes(&self, text: &str, column: u16) -> bool {
         let Some((y, x)) = self.cursor() else {
@@ -294,11 +319,11 @@ impl std::fmt::Display for Look {
 enum Row<'a> {
     /// These pieces from column 0, each whole in its columns, and blanks behind them.
     Is(Pieces),
-    /// The row of an earlier look, cell by cell: one the test computed there, or one with nothing of the clause in it.
+    /// The row of an earlier look, cell by cell. One the test did not compute there either is [`asked`] more.
     As(&'a Look, u16),
-    /// This text with other numbers in it: hoh's clock and counters. Nothing of the clause.
+    /// This text with other numbers in it: hoh's clock and counters. It is [`asked`] more.
     Counts(String),
-    /// A row of hoh's own in the first look of a size: nothing of the clause, and the pane shows the same.
+    /// A row of hoh's own in the first look of a size: it is only [`asked`].
     Own,
 }
 
@@ -342,6 +367,62 @@ fn uncounted(text: &str) -> String {
     out
 }
 
+/// What every row of `look` is asked that the test did not compute (`computed` has the others), and nothing else is (S3-24):
+/// - no scalar of the clause's items, no other text of its own, and no `<U+` stand in it;
+/// - nor does a `<U+` stand over its break to a row beside it: the last two characters of the one, the first two of the next;
+/// - it is not blank above a row of the timeline that is not: hoh fills the timeline from its first row;
+/// - the pane says the same as the outer terminal.
+///
+/// A wrong word of hoh's own in such a row is not seen (ADR-041).
+fn asked(look: &Look, computed: &BTreeSet<u16>) -> Vec<String> {
+    let rows = look.size().0;
+    let outer = look.texts(0..rows);
+    let mut wrong = Vec::new();
+    for (name, texts) in [("outer", Some(&outer)), ("pane", look.pane.as_ref())] {
+        let texts = texts.map_or(&[][..], Vec::as_slice);
+        for (y, text) in (0..rows).zip(texts) {
+            if let (false, Some(mark)) = (computed.contains(&y), look.own(text)) {
+                wrong.push(format!(
+                    "{name} row {y} is none the test computed and has {mark:?}: {text:?}"
+                ));
+            }
+        }
+        for (y, two) in (0..rows).zip(texts.windows(2)) {
+            let ours = computed.contains(&y) && computed.contains(&(y + 1));
+            if !ours && over_the_break(&two[0], &two[1]) {
+                wrong.push(format!(
+                    "{name} rows {y} and {} have a fallback over their break: {two:?}",
+                    y + 1
+                ));
+            }
+        }
+    }
+    let here = timeline(look).unwrap_or(0..rows);
+    let last = here.clone().rfind(|y| !look.text(*y).is_empty());
+    for y in here.start..last.unwrap_or(here.start) {
+        if !computed.contains(&y) && outer[usize::from(y)].is_empty() {
+            wrong.push(format!("outer row {y} is blank inside the timeline"));
+        }
+    }
+    let pane = look.pane.iter().flatten();
+    for ((y, got), due) in (0..rows).zip(pane).zip(&outer) {
+        if !computed.contains(&y) && got.trim_end_matches(' ') != due {
+            wrong.push(format!("pane row {y} must be {due:?}, is {got:?}"));
+        }
+    }
+    wrong
+}
+
+/// Whether a fallback's `<U+` stands over the break between these two rows. A blank, hoh's bar and, before the second, the
+/// mark of the selected row are not text.
+fn over_the_break(above: &str, below: &str) -> bool {
+    let text = |c: &char| !c.is_whitespace() && !['│', '|'].contains(c);
+    let end: Vec<char> = above.chars().rev().filter(text).take(2).collect();
+    let begin = below.trim_start_matches(['>', ' ']).chars().filter(text);
+    let over: String = end.into_iter().rev().chain(begin.take(2)).collect();
+    over.contains("<U+")
+}
+
 /// Every row of `look`, outer and pane, and the outer cursor, `None` when it must be hidden.
 fn judge(look: &Look, want: &[Row], cursor: Option<(u16, u16)>) -> Result<(), String> {
     let (mut wrong, mut known) = (Vec::new(), BTreeSet::new());
@@ -379,10 +460,6 @@ fn judge(look: &Look, want: &[Row], cursor: Option<(u16, u16)>) -> Result<(), St
         };
         if computed {
             known.insert(y);
-        } else if let Some(mark) = look.own(&got) {
-            wrong.push(format!(
-                "outer row {y} is none the test computed and has {mark:?}: {got:?}"
-            ));
         }
         if !fits {
             // The cells too: the letters may be the same.
@@ -401,12 +478,8 @@ fn judge(look: &Look, want: &[Row], cursor: Option<(u16, u16)>) -> Result<(), St
         if !fits {
             wrong.push(format!("pane row {y} must be {text:?}, is {got:?}"));
         }
-        if let (false, Some(mark)) = (computed, look.own(got)) {
-            wrong.push(format!(
-                "pane row {y} is none the test computed and has {mark:?}: {got:?}"
-            ));
-        }
     }
+    wrong.extend(asked(look, &known));
     if look.cursor() != cursor {
         let is = look.cursor();
         wrong.push(format!("the cursor must be at {cursor:?}, is at {is:?}"));
@@ -457,15 +530,29 @@ impl Seat {
         Ok(look)
     }
 
-    /// The look at an empty composer once hoh shows everything the host has recorded by then.
-    fn settled(&mut self, fixture: &Fixture, judge: &Judge) -> R<Look> {
+    /// [`Seat::look`] once hoh shows everything the host has recorded by then, which the look holds for the judge (S3-26).
+    fn followed(
+        &mut self,
+        fixture: &Fixture,
+        what: &str,
+        there: impl Fn(&Look) -> bool,
+        judge: &Judge,
+    ) -> R<Look> {
         let there = |look: &Look| {
-            let last = fixture.world.query("SELECT max(seq) FROM events");
-            let followed = last.map(|seq| format!("已跟到 {seq} "));
-            let rows = look.texts(0..look.size().0).join("\n");
-            look.composes(">", 2) && followed.is_ok_and(|followed| rows.contains(&followed))
+            let sql = "SELECT seq, kind, payload_json FROM events ORDER BY seq";
+            let Ok(events) = fixture.world.rows(sql) else {
+                return false;
+            };
+            look.events.replace(events);
+            there(look) && look.follows()
         };
-        self.look("every event of the host", there, judge)
+        self.look(what, there, judge)
+    }
+
+    /// [`Seat::followed`] at an empty composer.
+    fn settled(&mut self, fixture: &Fixture, judge: &Judge) -> R<Look> {
+        let there = |look: &Look| look.composes(">", 2);
+        self.followed(fixture, "every event of the host", there, judge)
     }
 
     /// Give the terminal, and on a tmux path the pane, another size from the next byte on.
@@ -555,53 +642,9 @@ impl Seat {
     }
 }
 
-fn text_of(pieces: &Pieces) -> String {
-    let text = pieces.iter().map(|(text, _)| text.as_str());
-    text.collect::<String>().trim_end_matches(' ').to_owned()
-}
-
 /// A row the test computed.
 fn words(text: &str) -> Row<'static> {
     Row::Is(pieces(text))
-}
-
-/// `pieces` in rows of `width` columns, as hoh breaks them: before a word that does not fit, and in a word longer than a
-/// row where the row is full. A blank that no longer fits is gone.
-fn wrapped(pieces: Pieces, width: u16) -> Vec<Pieces> {
-    let blank = |(text, _): &(String, u16)| text == " " || text == "\n";
-    let (mut rows, mut x) = (vec![Pieces::new()], 0);
-    for (i, piece) in pieces.iter().enumerate() {
-        let begins = !blank(piece) && (i == 0 || blank(&pieces[i - 1]));
-        let word = pieces[i..].iter().take_while(|piece| !blank(piece));
-        let due: u16 = match begins {
-            true => word.map(|(_, span)| span).sum(),
-            false => piece.1,
-        };
-        if x > 0 && x + due > width {
-            rows.push(Pieces::new());
-            x = 0;
-            if blank(piece) {
-                continue;
-            }
-        }
-        if let (1.., Some(row)) = (piece.1, rows.last_mut()) {
-            row.push(piece.clone());
-            x += piece.1;
-        }
-    }
-    rows
-}
-
-/// `text` in one row of `width` columns: whole, or the longest beginning that leaves room for the `…` behind it.
-fn cut(text: &str, width: u16) -> Pieces {
-    let (all, mark) = (pieces(text), pieces("…"));
-    let columns = |pieces: &[(String, u16)]| pieces.iter().map(|(_, span)| span).sum::<u16>();
-    if columns(&all) <= width {
-        return all;
-    }
-    let fits = |n: &usize| columns(&all[..*n]) + columns(&mark) <= width;
-    let kept = (0..all.len()).rev().find(fits).unwrap_or(0);
-    [&all[..kept], &mark].concat()
 }
 
 /// `look`, but for the row at `y`.
@@ -641,90 +684,98 @@ fn placed<'a>(
     Ok(rows)
 }
 
-/// What the host knows of the one input sent: its card, now and once its turn has ended unanswered, and the new events' rows.
+/// The line hoh draws for an event of the host in the timeline: its number, its kind, and what an attempt's says beside. An
+/// input's move is its card, and the text sent is the echo: they have none.
+fn event_line(event: &Value) -> Option<String> {
+    let payload: Value = serde_json::from_str(event["payload_json"].as_str()?).ok()?;
+    let (kind, of) = (event["kind"].as_str()?, |field: &str| {
+        payload[field].as_str().unwrap_or("?").to_owned()
+    });
+    let head = format!("#{} {kind}", event["seq"]);
+    match kind {
+        "input.moved" => None,
+        "public.message" if payload["speaker"] == "user" => None,
+        "attempt.moved" => Some(format!(
+            "{head} {} {}→{} task {}",
+            of("attempt_id"),
+            of("from"),
+            of("to"),
+            of("task_id")
+        )),
+        "attempt.tracking" if payload["tracking"] == "proc" => Some(format!(
+            "{head}：{} 的进程跟踪降级为 proc（{}）",
+            of("attempt_id"),
+            of("reason")
+        )),
+        _ => Some(head),
+    }
+}
+
+/// What the host knows of the one input sent: its card, now and once its turn has ended unanswered.
 struct Sent {
     cards: [String; 2],
-    events: Vec<String>,
-    /// The last of them.
-    seq: String,
 }
 
 const RECEIPT: &str = "已排队 · 已接受";
 const UNANSWERED: &str = "输入未应用：empty_answer";
 
 impl Sent {
-    /// Once the host has recorded the last of it.
-    fn of(fixture: &Fixture, since: &str) -> R<Self> {
+    /// Once the host has delivered it.
+    fn of(fixture: &Fixture) -> R<Self> {
         let delivered = "SELECT count(*) FROM events WHERE kind='input.delivered'";
         fixture.world.wait(delivered, "1", WAIT)?;
         let id = fixture.world.query("SELECT input_id FROM input_queue")?;
-        let sql =
-            format!("SELECT seq, kind, payload_json FROM events WHERE seq > {since} ORDER BY seq");
-        let rows = fixture.world.rows(&sql)?;
-        // The input's move is its card, and its own text the echo.
-        let own = |row: &&Value| {
-            let payload = row["payload_json"].as_str().unwrap_or_default();
-            let text = row["kind"] == "public.message" && payload.contains(&id);
-            row["kind"] != "input.moved" && !text
-        };
-        let seq = rows.last().ok_or("no event of the input")?["seq"].to_string();
-        let rows = rows.iter().filter(own);
-        let events = rows.map(|row| {
-            let kind = row["kind"].as_str().ok_or("an event's kind")?;
-            Ok(format!("#{} {kind}", row["seq"]))
-        });
         Ok(Self {
             cards: [("DELIVERED", ""), ("REJECTED", " reason=empty_answer")].map(|(now, why)| {
                 format!("输入 {id} QUEUED→{now} role=commander epoch=1 boundary=无{why}")
             }),
-            events: events.collect::<R<_>>()?,
-            seq,
         })
+    }
+
+    /// Whether the input's turn had ended, without an answer, when `look` was taken.
+    fn ended(look: &Look) -> bool {
+        let events = look.events.borrow();
+        events.iter().any(|event| event["kind"] == "input.rejected")
     }
 
     /// The card as `look` must show it, whole or cut to its row.
     fn card(&self, look: &Look) -> Pieces {
-        let ended = look.has(|text| text == UNANSWERED);
-        cut(&self.cards[usize::from(ended)], look.size().1)
+        cut(&self.cards[usize::from(Self::ended(look))], look.size().1)
     }
 
-    /// The timeline up to the input: what it was in `before`, and the host's new events.
-    fn known<'a>(&self, before: &'a Look) -> Result<Vec<Row<'a>>, String> {
+    /// The timeline before the input, as it was in `before`.
+    fn known(before: &Look) -> Result<Vec<Row<'_>>, String> {
         let there = timeline(before)?;
         let last = there.clone().rfind(|y| !before.text(*y).is_empty());
         let last = last.ok_or("nothing in the timeline before the input")?;
-        let mut rows: Vec<Row> = (there.start..=last).map(|y| Row::As(before, y)).collect();
-        rows.extend(self.events.iter().map(|event| words(event)));
-        Ok(rows)
+        Ok((there.start..=last).map(|y| Row::As(before, y)).collect())
     }
 
-    /// The whole timeline: the `known` rows, the `echo` and the receipt. Two seconds after the input the host gives its
-    /// Commander a turn (`supervise::QUIET`), which the scripted one leaves without an answer. Only once the host has
-    /// recorded more, rows of hoh's own stand in between, as many as `shown` has there, and it says that there was no answer.
+    /// The whole timeline of `look`: the `known` rows, which `since` has all of; the lines of what the host has recorded
+    /// after it, by the host's own list and not by the look (S3-26); the `echo`; and what hoh says of the input. Two seconds
+    /// after the input the host gives its Commander a turn (`supervise::QUIET`), which the scripted one leaves unanswered.
     fn rows<'a>(
-        &self,
-        fixture: &Fixture,
-        shown: &[String],
+        look: &Look,
         mut known: Vec<Row<'a>>,
+        since: &Look,
         echo: &[Row<'a>],
     ) -> Result<Vec<Row<'a>>, String> {
-        let mut tail = echo.to_vec();
-        let last = fixture.world.query("SELECT max(seq) FROM events");
-        if last.map_err(|e| e.to_string())? != self.seq {
-            if shown.iter().any(|row| row == UNANSWERED) {
-                tail.push(words(UNANSWERED));
-            }
-            let used = shown.iter().rposition(|row| !row.is_empty());
-            let end = used.unwrap_or(0).saturating_sub(tail.len());
-            let last = match known.last() {
-                Some(Row::Is(pieces)) => text_of(pieces),
-                _ => return Err("no known row before the echo".to_owned()),
-            };
-            let from = shown[..end].iter().rposition(|row| *row == last);
-            known.resize(known.len() + end - from.map_or(0, |at| at + 1), Row::Own);
+        let last = since.events.borrow().last().and_then(|e| e["seq"].as_u64());
+        let last = last.ok_or("a look without the host's events")?;
+        let events = look.events.borrow();
+        let new = events.iter().filter(|e| e["seq"].as_u64() > Some(last));
+        let lines = new.filter_map(event_line);
+        known.extend(
+            lines
+                .flat_map(|line| wrapped(pieces(&line), look.size().1))
+                .map(Row::Is),
+        );
+        known.extend_from_slice(echo);
+        if Self::ended(look) {
+            known.push(words(UNANSWERED));
         }
-        tail.push(words(RECEIPT));
-        Ok([known, tail].concat())
+        known.push(words(RECEIPT));
+        Ok(known)
     }
 
     /// The screen `after`, from the one `before` it at the same size: as much of the end of `rows` as there is room for, the
@@ -751,15 +802,8 @@ impl Sent {
     }
 
     /// `after` is `before` and the input in it, drawn as `echo`.
-    fn judge<'a>(
-        &self,
-        fixture: &Fixture,
-        before: &'a Look,
-        after: &Look,
-        echo: &[Row<'a>],
-    ) -> Result<(), String> {
-        let shown = self.shown(after, timeline(after)?);
-        let rows = self.rows(fixture, &shown, self.known(before)?, echo)?;
+    fn judge<'a>(&self, before: &'a Look, after: &Look, echo: &[Row<'a>]) -> Result<(), String> {
+        let rows = Self::rows(after, Self::known(before)?, before, echo)?;
         judge(
             after,
             &self.screen(before, after, rows, false)?,
@@ -767,18 +811,12 @@ impl Sent {
         )
     }
 
-    /// The timeline's `rows` in `look`, without the card.
-    fn shown(&self, look: &Look, rows: std::ops::Range<u16>) -> Vec<String> {
-        let mut rows = look.texts(rows);
-        let card = text_of(&self.card(look));
-        rows.retain(|row| *row != card);
-        rows
-    }
-
     /// The lines that stand broken into the timeline's rows of `look`, without the card. A row that does not begin as a line
     /// of hoh's does goes on the one above it; breaking the lines again must give the same rows.
     fn lines(&self, look: &Look) -> Result<Vec<String>, String> {
-        let rows = self.shown(look, timeline(look)?);
+        let mut rows = look.texts(timeline(look)?);
+        let card = text_of(&self.card(look));
+        rows.retain(|row| *row != card);
         let begins =
             |row: &str| row.starts_with(['#', ' ', '你']) || [RECEIPT, UNANSWERED].contains(&row);
         let mut lines: Vec<String> = Vec::new();
@@ -798,51 +836,6 @@ impl Sent {
     }
 }
 
-fn docs_paragraph() -> R<String> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/03-ux.md");
-    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let digest = world::sha256_hex(&bytes);
-    if digest != DOCS_SHA256 {
-        return Err(format!("docs/03-ux.md sha256 {digest}, the literal is {DOCS_SHA256}").into());
-    }
-    let text = String::from_utf8(bytes)?;
-    let mut lines = text.lines();
-    if !lines.any(|line| line == "## 默认 Workspace") {
-        return Err("docs/03-ux.md has no heading 默认 Workspace".into());
-    }
-    lines
-        .find(|line| !line.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| "no body paragraph under 默认 Workspace".into())
-}
-
-fn ui_glyphs() -> R<Vec<String>> {
-    let path = fixtures().join("terminal-width/ui-glyphs.json");
-    let doc: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-    let list = doc["glyphs"].as_array().ok_or("glyphs")?;
-    let mut glyphs = Vec::with_capacity(list.len());
-    for glyph in list {
-        let text = glyph["glyph"].as_str().ok_or("glyph")?.to_owned();
-        if text.is_ascii() {
-            return Err(format!("ui glyph {text:?} is ASCII").into());
-        }
-        // U+FEFF is a BOM in hoh-core literals, not a drawn UI or border glyph. The width oracle
-        // excludes that one source and still requires every other glyph to be drawn as itself.
-        if text == "\u{feff}" {
-            let sources = glyph["sources"].as_array().ok_or("FEFF sources")?;
-            if sources.len() != 1 || sources[0] != "literal:hoh-core" {
-                return Err(format!("U+FEFF sources changed: {sources:?}").into());
-            }
-            continue;
-        }
-        glyphs.push(text);
-    }
-    if glyphs.is_empty() {
-        return Err("ui-glyphs list is empty".into());
-    }
-    Ok(glyphs)
-}
-
 /// Send the draft and look once the host has it and hoh shows it: `before`, and the input in it, drawn as `echo`.
 fn send(
     seat: &mut Seat,
@@ -851,13 +844,12 @@ fn send(
     before: &Look,
     echo: &[Row<'static>],
 ) -> R<(Look, Sent)> {
-    let since = shown_seq(before)?;
     seat.client.deliver(b"\r")?;
     seat.client.wait_draft("")?;
     seat.client.bound_count(1)?;
     fixture.sent(text, 1)?;
-    let sent = Sent::of(fixture, &since)?;
-    let after = seat.settled(fixture, &|look| sent.judge(fixture, before, look, echo))?;
+    let sent = Sent::of(fixture)?;
+    let after = seat.settled(fixture, &|look| sent.judge(before, look, echo))?;
     Ok((after, sent))
 }
 
@@ -879,9 +871,9 @@ fn docs() -> R {
     const SIZE: (u16, u16) = (100, 200);
     let paragraph = docs_paragraph()?;
     let body = format!("{paragraph}\n{}", ui_glyphs()?.concat());
-    // hoh's own words have some of these characters too, but no four of them in this order.
+    // hoh's own words have these characters too, but no four of them in this order, but for words like `mode`.
     let chars: Vec<char> = body.chars().collect();
-    let marks = (chars.windows(4)).filter(|run| run.iter().all(|c| !c.is_ascii()));
+    let marks = (chars.windows(4)).filter(|run| run.iter().any(|c| !c.is_ascii()));
     let marks = marks.map(String::from_iter).collect();
     let fixture = Fixture::new()?;
     let mut seat = Seat::open(&fixture, "s3-docs", marks)?;
@@ -891,7 +883,7 @@ fn docs() -> R {
     seat.key(format!("\x1b[200~{body}\x1b[201~").as_bytes(), &body)?;
     let echo = echo_rows(&body, SIZE.1);
     let (after, sent) = send(&mut seat, &fixture, &body, &before, &echo)?;
-    let check = |look: &Look| sent.judge(&fixture, &before, look, &echo);
+    let check = |look: &Look| sent.judge(&before, look, &echo);
     let first: String = paragraph.chars().take(1).collect();
     seat.refuses(&after, "\x1b[1;1H|", (&first, "|"), &check)?;
     seat.client.close()
@@ -915,7 +907,7 @@ fn paste_two_crlf() -> R {
     // the break is in the text sent is what `Fixture::sent` has asked the host.
     let echo = echo_rows("line1\nline2", COLS);
     let (after, sent) = send(&mut seat, &fixture, "line1\nline2", &before, &echo)?;
-    let check = |look: &Look| sent.judge(&fixture, &before, look, &echo);
+    let check = |look: &Look| sent.judge(&before, look, &echo);
     seat.refuses(&after, "\x1b[1;1H|", ("line2", "line2 line2"), &check)?;
     seat.client.close()
 }
@@ -992,23 +984,23 @@ fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
     // In the list the block's row has `mark`, and `under` stands below it.
     let last = "> 焦点 list";
     let list = |look: &Look, mark: &str, under: &[Row<'static>]| -> Result<(), String> {
-        let mut known = sent.known(&before)?;
-        let at = known.len() - sent.events.len() - 1;
-        let block = [&[Row::Is(title(mark, &served))], under].concat();
-        known.splice(at..=at, block);
-        let mut shown = sent.shown(look, timeline(look)?);
-        shown.truncate(shown.iter().position(|row| row == last).unwrap_or(0));
-        let mut rows = sent.rows(&fixture, &shown, known, &echo)?;
+        let mut known = Sent::known(&before)?;
+        known.pop();
+        known.push(Row::Is(title(mark, &served)));
+        known.extend_from_slice(under);
+        let mut rows = Sent::rows(look, known, &before, &echo)?;
         rows.push(words(last));
         judge(look, &sent.screen(&before, look, rows, true)?, None)
     };
     // The served block selected in the list, then open: the two states before the key.
     seat.client.deliver(b"\t")?;
     let there = |look: &Look| look.has(|text| text == last);
-    seat.look("the list", there, &|look| list(look, "", &[]))?;
+    seat.followed(&fixture, "the list", there, &|look| list(look, "", &[]))?;
     seat.client.deliver(b"\x1b[A")?;
     let there = |look: &Look| look.has(|text| text.starts_with("> 助手 developer"));
-    seat.look("the served block", there, &|look| list(look, "> ", &[]))?;
+    seat.followed(&fixture, "the served block", there, &|look| {
+        list(look, "> ", &[])
+    })?;
     let sha = world::sha256_hex(original.as_bytes());
     let exports = fixture.world.project().join(".hoh/exports");
     let file = exports.join(format!("{sha}.txt")).display().to_string();
@@ -1023,7 +1015,9 @@ fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
     let copied = [&open[..], &receipt.map(Row::Is).collect::<Vec<_>>()].concat();
     seat.client.deliver(b"\r")?;
     let there = |look: &Look| look.has(|text| text == head);
-    let opened = seat.look("the open block", there, &|look| list(look, "> ", &open))?;
+    let opened = seat.followed(&fixture, "the open block", there, &|look| {
+        list(look, "> ", &open)
+    })?;
     // Known before the key: the block is open, nothing says that it was copied, and there is no export.
     exported(&exports, None)?;
     let key = Instant::now();
@@ -1035,7 +1029,9 @@ fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
             (alone || look.has(|text| text == UNANSWERED)) && !look.has(|text| text == head)
         };
         while key.elapsed() < idle {
-            seat.look("the folded block", folded, &|look| list(look, "> ", &[]))?;
+            seat.followed(&fixture, "the folded block", folded, &|look| {
+                list(look, "> ", &[])
+            })?;
             exported(&exports, None)?;
         }
         seat.client.deliver(b"\x03")?;
@@ -1050,7 +1046,9 @@ fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
     }
     seat.client.deliver(b"y")?;
     let there = |look: &Look| look.has(|text| text.starts_with("  bytes "));
-    let done = seat.look("the receipt", there, &|look| list(look, "> ", &copied))?;
+    let done = seat.followed(&fixture, "the receipt", there, &|look| {
+        list(look, "> ", &copied)
+    })?;
     let took = key.elapsed();
     exported(&exports, Some((&file, original.as_bytes())))?;
     if !copied_since(&opened, &seat.client.pty.output())? {
@@ -1184,7 +1182,7 @@ fn move_resize(late: bool) -> R {
     let echoed = first.row("the echo", |text| text.starts_with("你："))?;
     first.printed(&before, cluster, (echoed, 4 + 60))?;
     let editor = before.editor();
-    let at_first = |look: &Look| sent.judge(&fixture, &before, look, &echo);
+    let at_first = |look: &Look| sent.judge(&before, look, &echo);
 
     // Narrower than the line. hoh shows its small frame: a title, the timeline, the composer, a hint. The timeline is the
     // end of the lines of the wide one, broken anew, and the input's card, which alone is cut to its row.
@@ -1200,18 +1198,17 @@ fn move_resize(late: bool) -> R {
         let at = look.row("the input's card", |text| text == text_of(&card))?;
         let mut want = vec![words("窗口过小")];
         let here = 1..last - 1;
-        let shown = sent.shown(look, here.clone());
-        let rows = sent.rows(&fixture, &shown, known.clone(), &broken)?;
+        let rows = Sent::rows(look, known.clone(), &first, &broken)?;
         want.extend(placed(rows, &here, Some((at, card)))?);
         want.extend(["> ", "输入 / Ctrl+C退出"].map(words));
         judge(look, &want, Some((last - 1, 2)))
     };
     seat.resize(NARROW.0, NARROW.1)?;
     let echoed = |look: &Look| look.composes(">", 2) && look.has(|text| text.starts_with("你："));
-    let narrow = seat.look("the line in two rows", echoed, &at_narrow)?;
+    let narrow = seat.followed(&fixture, "the line in two rows", echoed, &at_narrow)?;
     if late {
         let there = |look: &Look| echoed(look) && look.has(|text| text == UNANSWERED);
-        let look = seat.look("the late rows", there, &at_narrow)?;
+        let look = seat.followed(&fixture, "the late rows", there, &at_narrow)?;
         eprintln!("S3_LATE {look}");
         let rows: Vec<u16> = (0..NARROW.0)
             .filter(|y| !look.text(*y).is_empty())
