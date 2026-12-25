@@ -660,6 +660,74 @@ fn children_see(limit: Option<&str>) -> R {
     Ok(())
 }
 
+/// T10RSS-R-200: Linux tells a process that asked for it (`PR_SET_PDEATHSIG`) when the THREAD that started it ends. An
+/// agent that asked is left alone for as long as its host only idles, and is told when the host dies.
+#[test]
+fn t10rss_r200_an_agent_lives_as_long_as_its_host_not_as_the_thread_that_started_it() -> R {
+    /// More than the 10 s a blocking thread waits for work by tokio's default.
+    const IDLE: Duration = Duration::from_secs(13);
+    let world = world::World::new()?;
+    let said = world.fakes().join("starter");
+    // The first turn: it asks, and only waits then.
+    let anchor = "append('turns.jsonl', dict(record, event='start', at_ns=time.time_ns()))";
+    let asks = format!(
+        "import ctypes, signal
+    said = os.path.join(WORLD, 'starter')
+    def say(what):
+        with open(said, 'a') as f:
+            f.write(what + '\\n')
+    def told(*_):
+        say('told')
+        os._exit(1)
+    if not os.path.exists(said):
+        signal.signal(signal.SIGTERM, told)
+        assert ctypes.CDLL(None).prctl(1, int(signal.SIGTERM), 0, 0, 0) == 0
+        say('asked')
+        time.sleep(120)
+    {anchor}"
+    );
+    let agent = world.fake_agent_text()?;
+    world.write_fake_agent(&agent.splice(anchor, &asks, "turn")?)?;
+    world.commit_project(&world::fixture_spec())?;
+    world.register()?;
+    tokio::runtime::Runtime::new()?.block_on(world.init_store())?;
+    world.seed_spec()?;
+    let out = world.hoh(&["-p", "完成fixture目标", "--detach", "--output", "json"])?;
+    assert!(out.status.success(), "the client: {}", out.status);
+    let says = |what: &str, within: Duration| {
+        let end = Instant::now() + within;
+        loop {
+            let said = std::fs::read_to_string(&said).unwrap_or_default();
+            if said.lines().any(|l| l == what) {
+                return true;
+            }
+            if Instant::now() > end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert!(says("asked", PATIENCE), "no agent's turn began");
+    let hosts = world.hosts()?;
+    let [host] = hosts[..] else {
+        return Err(format!("hosts: {hosts:?}").into());
+    };
+    let start = started(host)?;
+    let asked = Instant::now();
+    assert!(
+        !says("told", IDLE),
+        "the agent was told after {:?}, its host still runs: {}",
+        asked.elapsed(),
+        started(host).is_ok_and(|now| now == start)
+    );
+    assert!(world::stop_signal(host, &start, Signal::KILL)?);
+    assert!(
+        says("told", PATIENCE),
+        "the host died, the agent was not told"
+    );
+    Ok(())
+}
+
 #[test]
 fn t10rss_what_the_host_starts_never_sees_its_limit() -> R {
     children_see(None)
