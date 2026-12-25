@@ -2,9 +2,8 @@
 //! covers: the exact 1 MiB final body and one byte more, a paste split at UTF-8, CRLF and marker
 //! boundaries, an unfinished paste ended by a signal, a 64 MiB paste without its end marker, and
 //! Ctrl+C and a slash command inside a complete paste. Product client/host with the scripted Team,
-//! not live agents. No `test_015_03_*` name until the whole AC is proven (block expansion, M4A-001
-//! and the release RSS sub-case are part B); states are reached by queue handshakes, decoder
-//! records and frame barriers, never by sleeps.
+//! not live agents. m4t07_s5h.rs runs these bodies under their `test_015_03_*` names (integration
+//! only); states are reached by queue handshakes, decoder records and frame barriers, never by sleeps.
 
 use super::*;
 use hoh_client::input_model::multiline::BODY_LIMIT;
@@ -376,7 +375,7 @@ pub(crate) fn s5_unfinished_paste_then_signal_exits_without_sending() -> R {
     Ok(())
 }
 
-#[allow(dead_code)] // Registered by tui_pty through direct_names; the module also compiles in tui_matrix.
+#[allow(dead_code)] // Registered by m4t07_s5h alone: one 64 MiB paste per check.
 pub(crate) fn s5_unfinished_64_mib_paste_holds_at_most_the_limit() -> R {
     let f = Fixture::new()?;
     let mut c = f.open("s5-paste-64-mib")?;
