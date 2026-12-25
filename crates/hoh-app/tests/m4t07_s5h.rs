@@ -2231,6 +2231,182 @@ fn test_015_03_workspace_expands_the_accepted_text_of_a_file_delivery_for_each_a
 }
 
 #[test]
+fn test_015_03_focus_expands_the_accepted_text_of_a_file_delivery_for_each_adapter() -> R {
+    for agent in ["claude", "codex", "pi"] {
+        let runtime = runtime()?;
+        let (world, mut host, recording, text) = delivered_by_file(&runtime, "s5b-focus", agent)?;
+        let _cleanup = Cleanup(recording);
+        let mut reader = terminal(Reader::open(&world, "R", "s5b-focus"))?;
+        terminal(reader.focus("developer"))?;
+        shows(&mut reader, &user_block("file"), &text, agent)?;
+        terminal(reader.close())?;
+        assert!(host.stop(), "the host stopped");
+    }
+    Ok(())
+}
+
+/// Every page of `attempt`'s timeline at `h` as the client's Focus asks for it, `limit` blocks a page, newest first: the
+/// answers' items.
+fn attempt_pages(
+    runtime: &tokio::runtime::Runtime,
+    host: &Host,
+    attempt: &str,
+    h: i64,
+    limit: usize,
+) -> R<Vec<Value>> {
+    let mut query = hoh_client::focus::FocusQuery::for_attempt(
+        "R",
+        "developer",
+        1,
+        attempt,
+        Some("sd".to_owned()),
+    );
+    query.limit = limit;
+    let (mut cursor, mut pages): (Option<String>, Vec<Value>) = (None, Vec::new());
+    loop {
+        let path = format!("{}&order=desc", query.path(Some(h), cursor.as_deref()));
+        let (status, page) = runtime.block_on(world::exchange(host, "GET", &path, None))?;
+        assert_eq!(status, 200, "{path}: {page}");
+        assert_eq!(page["watermark"], h, "{path}");
+        pages.push(page["items"].clone());
+        assert!(pages.len() < 200, "no end: {path}");
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            return Ok(pages);
+        }
+    }
+}
+
+/// The block ids of the user's texts in [`attempt_pages`]' answer, in the order of their seq.
+fn texts_of(pages: &[Value]) -> Vec<String> {
+    let mut rows: Vec<(i64, String)> = pages
+        .iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter(|b| b["kind"] == "public.message")
+        .filter_map(|b| Some((b["seq"].as_i64()?, b["block_id"].as_str()?.to_owned())))
+        .collect();
+    rows.sort_unstable();
+    rows.into_iter().map(|(_, id)| id).collect()
+}
+
+/// S5B-F1: at an H below its delivery a text is in the role's timeline only; from its delivery on it is in its
+/// Attempt's, once, and every page at an H is the same after a later delivery, and after a rebuild of the index.
+#[cfg(debug_assertions)] // the rebuild is a debug seam
+#[test]
+fn test_015_03_an_attempts_timeline_has_a_text_from_its_delivery_on_and_keeps_its_pages() -> R {
+    let runtime = runtime()?;
+    let hold = Arc::new(HoldDelivery::default());
+    let (world, mut host, recording) =
+        running_attempt(&runtime, "s5b2-h", "claude", None, Some(hold.clone()))?;
+    let _cleanup = Cleanup(recording);
+    let _release = ReleaseOnDrop(hold.clone());
+    let attempt = world.query("SELECT attempt_id FROM attempts WHERE task_id='T1'")?;
+    // The developer's serial delivery loop stays behind the first text's committed delivery, so the second is QUEUED.
+    hold.arm(hoh_core::ids::child_id("c-a", "input"));
+    for key in ["a", "b"] {
+        let (status, body) = post_input(&runtime, &world, host.host(), |rev| {
+            send_input(key, "the same text", Some("developer"), rev)
+        })?;
+        assert_eq!(status, 202, "{body}");
+        if key == "a" {
+            hold.wait_entered(WAIT)?;
+        }
+    }
+    let max = || -> R<i64> { Ok(world.query("SELECT max(seq) FROM events")?.parse()?) };
+    let seq = |kind: &str, key: &str| -> R<i64> {
+        let input = hoh_core::ids::child_id(&format!("c-{key}"), "input");
+        Ok(world
+            .query(&format!(
+                "SELECT seq FROM events WHERE kind='{kind}' AND json_extract(payload_json,'$.input_id')='{input}'"
+            ))?
+            .parse()?)
+    };
+    let delivered_a = seq("input.delivered", "a")?;
+    let queued_b = max()?;
+    assert_eq!(
+        world.query("SELECT count(*) FROM input_queue WHERE state='QUEUED'")?,
+        "1"
+    );
+    let at = |h: i64| attempt_pages(&runtime, host.host(), &attempt, h, 1);
+    assert_eq!(texts_of(&at(delivered_a - 1)?), [] as [String; 0]);
+    let first = at(queued_b)?;
+    assert_eq!(texts_of(&first), [user_block("a")], "b is queued");
+    hold.release();
+    world.wait(
+        "SELECT count(*) FROM input_queue WHERE state='DELIVERED'",
+        "2",
+        WAIT,
+    )?;
+    let delivered_b = seq("input.delivered", "b")?;
+    let both = at(delivered_b)?;
+    assert_eq!(texts_of(&both), [user_block("a"), user_block("b")]);
+    for item in both.iter().filter_map(Value::as_array).flatten() {
+        assert_eq!(item["attempt_id"], attempt.as_str(), "{item}");
+    }
+    assert_eq!(at(queued_b)?, first, "the same H after a later delivery");
+    let rebuilt = runtime.block_on(host.host().store().debug_rebuild_ui_index(true))?;
+    assert!(rebuilt.index_ready, "{rebuilt:?}");
+    assert_eq!(at(queued_b)?, first, "the same H after a rebuild");
+    assert_eq!(at(delivered_b)?, both, "the same H after a rebuild");
+    assert!(host.stop(), "the host stopped");
+    Ok(())
+}
+
+/// S5B-F1: an open Focus gets each text when it is delivered to its Attempt, once, as a reopened one shows it. The
+/// recording agent writes nothing, so no other event of the Attempt can bring the block.
+#[test]
+fn test_015_03_an_open_focus_gets_each_delivered_text_once_as_a_reopened_one_shows_it() -> R {
+    let runtime = runtime()?;
+    let (world, mut host, recording) =
+        running_attempt(&runtime, "s5b2-live", "claude", None, None)?;
+    let _cleanup = Cleanup(recording);
+    ignore_state(&world)?;
+    let mut reader = terminal(Reader::open(&world, "R", "s5b2-live"))?;
+    terminal(reader.focus("developer"))?;
+    // Two inputs of one text, over the inline limit of the public copy: a block's row names its kind until it is
+    // expanded.
+    let text = numbered(20 * KIB);
+    let shown = |rows: &[String]| -> Vec<String> {
+        rows.iter()
+            .filter(|row| row.contains("public.message"))
+            .map(|row| row.trim_start_matches("> ").to_owned())
+            .collect()
+    };
+    let (mut want, mut live) = (Vec::new(), Vec::new());
+    for (n, key) in ["one", "two"].into_iter().enumerate() {
+        let (status, body) = post_input(&runtime, &world, host.host(), |rev| {
+            send_input(key, &text, Some("developer"), rev)
+        })?;
+        assert_eq!(status, 202, "{body}");
+        world.wait(
+            "SELECT count(*) FROM input_queue WHERE state='DELIVERED'",
+            &(n + 1).to_string(),
+            WAIT,
+        )?;
+        want.push(user_block(key));
+        live = shown(&terminal(
+            reader.until(&format!("the live block of {key}"), |rows| {
+                shown(rows).len() == n + 1
+            }),
+        )?);
+        assert_eq!(terminal(reader.blocks())?, want, "live, after {key}");
+    }
+    for key in ["one", "two"] {
+        shows(&mut reader, &user_block(key), &text, "live")?;
+    }
+    terminal(reader.close())?;
+    let mut reader = terminal(Reader::open(&world, "R", "s5b2-reopened"))?;
+    terminal(reader.focus("developer"))?;
+    let rows = terminal(reader.until("the reopened blocks", |rows| shown(rows).len() == 2))?;
+    assert_eq!(shown(&rows), live, "the live Focus's own rows");
+    assert_eq!(terminal(reader.blocks())?, want, "reopened");
+    terminal(reader.close())?;
+    assert!(host.stop(), "the host stopped");
+    Ok(())
+}
+
+#[test]
 fn test_015_03_the_same_text_twice_is_two_blocks_in_workspace_and_focus_and_a_replay_adds_none() -> R
 {
     let runtime = runtime()?;

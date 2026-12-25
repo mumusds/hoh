@@ -839,6 +839,79 @@ fn focus_open(app: &mut App) -> R {
     Ok(())
 }
 
+/// S5B-F1: the Focus pinned to A1 reads its slice again when a text is delivered to A1 (a steer's `input.delivered`, a
+/// prompt's or a Commander turn's start), with the session filter too, and for no other step of an input.
+#[test]
+fn s5b_f1_an_open_focus_reads_again_when_a_text_is_delivered_to_its_attempt() -> R {
+    let (dir, _project) = project()?;
+    let mut app = app_in(dir.path());
+    app.attach("R", "RUNNING");
+    focus_open(&mut app)?;
+    let mut seq = 60;
+    let mut reads = |app: &mut App, kind: &str, payload: Value| {
+        seq += 1;
+        app.event(
+            &json!({"seq": seq, "project_id": "p1", "run_id": "R", "kind": kind, "payload": payload}),
+        );
+        app.take_pending_focus_read()
+    };
+    for filter in ["the attempt", "its session"] {
+        if filter == "its session" {
+            let row = super::actions::ACTIONS
+                .iter()
+                .position(|a| *a == super::actions::Action::FocusSession)
+                .ok_or("the session filter's row")?;
+            app.key(ctrl('p'));
+            for _ in 0..row {
+                app.key(key(KeyCode::Down));
+            }
+            app.key(key(KeyCode::Enter));
+            assert!(app.take_pending_focus_read().is_some());
+        }
+        let delivered =
+            json!({"input_id": "I1", "from": "QUEUED", "to": "DELIVERED", "attempt_id": "A1"});
+        let query = reads(&mut app, "input.delivered", delivered).ok_or(filter)?;
+        assert_eq!(
+            (query.attempt_id.as_deref(), query.session_id.as_deref()),
+            ((filter == "the attempt").then_some("A1"), Some("S1")),
+            "{filter}"
+        );
+        let running = json!({"attempt_id": "A1", "from": "STARTING", "to": "RUNNING"});
+        assert!(
+            reads(&mut app, "attempt.moved", running).is_some(),
+            "{filter}: a start delivers what its prompt carries"
+        );
+        for (kind, payload) in [
+            (
+                "input.delivered",
+                json!({"input_id": "I2", "to": "DELIVERED", "attempt_id": "A2"}),
+            ),
+            (
+                "input.delivered",
+                json!({"input_id": "I3", "to": "DELIVERED", "attempt_id": null}),
+            ),
+            (
+                "input.reserved",
+                json!({"input_id": "I1", "attempt_id": "A1"}),
+            ),
+            (
+                "input.applied",
+                json!({"input_id": "I1", "to": "APPLIED", "attempt_id": "A1"}),
+            ),
+            (
+                "attempt.moved",
+                json!({"attempt_id": "A1", "from": "RUNNING", "to": "SETTLED"}),
+            ),
+        ] {
+            assert!(
+                reads(&mut app, kind, payload.clone()).is_none(),
+                "{filter}: {kind} {payload} is no delivery to it"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn s5a_fix3_r202_agy_m05_a_failed_reconnect_with_the_focus_open_reads_no_slice() -> R {
     // S5AF2-R-202, mutant AGY-M05 (a failed reconnect still schedules the Focus's read): the snapshot is refused, the
