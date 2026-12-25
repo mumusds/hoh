@@ -154,12 +154,13 @@ pub(crate) struct HostFetch {
     index: Mutex<Index>,
 }
 
-/// Same call shape as the old tuple struct, so the shell's `block_fetch` stays unchanged (DC-T10E D7).
-#[allow(non_snake_case)]
-pub(crate) fn HostFetch(conn: Arc<crate::connection::Connection>) -> HostFetch {
-    HostFetch {
-        conn,
-        index: Mutex::new(Index::new()),
+impl HostFetch {
+    /// One fetch for the shell's connection. The index stays with that fetch (DC-T10E A5).
+    pub(crate) fn new(conn: Arc<crate::connection::Connection>) -> HostFetch {
+        HostFetch {
+            conn,
+            index: Mutex::new(Index::new()),
+        }
     }
 }
 

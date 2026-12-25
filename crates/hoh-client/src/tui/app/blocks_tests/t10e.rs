@@ -26,10 +26,15 @@ const UNINDEXED_EVENTS: usize = 4_900;
 /// (4 + 5 + 4), and the export of the whole body still reads five pages because it starts at offset 0.
 const INDEXED_REQUESTS: usize = 23;
 const INDEXED_EVENTS: usize = 2_300;
+/// Sum of the indexed walk's event-page bodies, from the P1 run on this fixture
+/// (`.hoh-dev/self-tests/earlier/fix2/p1.log`).
+const INDEXED_BYTES: usize = 275_963;
 
 struct Asked {
     requests: usize,
     events: usize,
+    /// Bytes of event-page bodies, not the block text (DC-T10E A4, R-204).
+    bytes: usize,
 }
 
 fn text_of(index: u64) -> String {
@@ -130,6 +135,7 @@ fn reply_one(stream: &mut UnixStream, asked: &mut Asked) {
     asked.requests += 1;
     asked.events += items.len();
     let body = json!({"items": items, "watermark": VERSION, "next_cursor": null}).to_string();
+    asked.bytes += body.len();
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -170,10 +176,11 @@ fn t10e_p1_dense_fixture_counts_event_requests() {
     let dir = project_dir();
     std::fs::create_dir_all(dir.path().join(".hoh/exports")).expect("exports");
     let (listener, host) = listen(dir.path());
-    let fetch = HostFetch(Connection::open(dir.path(), host));
+    let fetch = HostFetch::new(Connection::open(dir.path(), host));
     let mut asked = Asked {
         requests: 0,
         events: 0,
+        bytes: 0,
     };
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
@@ -226,6 +233,14 @@ fn t10e_p1_dense_fixture_counts_event_requests() {
         "dense fixture got {} requests and {} events; an unindexed walk is {UNINDEXED_REQUESTS} requests and {UNINDEXED_EVENTS} events",
         asked.requests,
         asked.events
+    );
+    eprintln!(
+        "P1 indexed reply bytes {} (requests {}, events {})",
+        asked.bytes, asked.requests, asked.events
+    );
+    assert_eq!(
+        asked.bytes, INDEXED_BYTES,
+        "dense fixture reply bytes; an unindexed walk moves more of the same pages"
     );
 }
 fn bad(reason: &str) -> ReaderError {
@@ -372,14 +387,15 @@ fn generate(seed: u64) -> Case {
 }
 
 impl Case {
-    fn page(&self, before: u64) -> Result<Value, ReaderError> {
+    /// At most `limit` events, and never more than this case's own page cap (DC-T10E A4).
+    fn page(&self, before: u64, limit: u32) -> Result<Value, ReaderError> {
         let end = self.events.len().min(before.saturating_sub(1) as usize);
         let mut p = json!({"watermark": self.events.len()});
         p["items"] = Value::Array(
             self.wire[..end]
                 .iter()
                 .rev()
-                .take(self.limit)
+                .take(self.limit.min(limit as usize))
                 .cloned()
                 .collect(),
         );
@@ -484,7 +500,7 @@ fn t10e_p2_indexed_walk_matches_the_stateless_walk_and_the_oracle() {
             for &(s, e) in &case.reads {
                 let expected = case.oracle(s, e);
                 let stateless = earlier_with(
-                    &mut |before, _| case.page(before),
+                    &mut |before, limit| case.page(before, limit),
                     &mut |a, b, c, d| case.range(a, b, c, d),
                     Some("r"),
                     version,
@@ -497,7 +513,7 @@ fn t10e_p2_indexed_walk_matches_the_stateless_walk_and_the_oracle() {
                     "stateless cap {cap} seed {seed} {s}..{e}"
                 );
                 let indexed = earlier_with(
-                    &mut |before, _| case.page(before),
+                    &mut |before, limit| case.page(before, limit),
                     &mut |a, b, c, d| case.range(a, b, c, d),
                     Some("r"),
                     version,
@@ -559,8 +575,9 @@ fn read_parts(
 
 #[test]
 fn t10e_p3_one_byte_under_a_long_history_is_one_page_the_second_time() {
-    // 16_400 pages of 100 events. The byte is seq 1. Thinning drops that mark;
-    // known_low still forces the second read to include it, in one page.
+    // 16_400 pages of 100 events. The byte is seq 1. The cold walk still reads every page.
+    // A warm read adds at most one mark-step of events (DC-T10E A1). `step_after` is that step
+    // for this many parts, and the page bound is `(1 + step)` divided by the page size, rounded up.
     const N: u64 = 1_640_000;
     let index = Mutex::new(Index::new());
     let mut pages = 0u64;
@@ -597,7 +614,12 @@ fn t10e_p3_one_byte_under_a_long_history_is_one_page_the_second_time() {
     pages = 0;
     let second = once(&mut pages).expect("second");
     assert_eq!(second, b"Y");
-    assert_eq!(pages, 1, "a warm read of this byte is one page");
+    let step = super::t10e_fix2::step_after(N);
+    let bound = (1 + step).div_ceil(100);
+    assert!(
+        (1..=bound).contains(&pages),
+        "a warm read of this byte stays within one step ({pages} pages, step {step}, bound {bound})"
+    );
 }
 
 #[test]
@@ -773,7 +795,7 @@ fn t10e_p4_a_new_host_pid_drops_the_index() {
         .expect("host.json");
     };
     write_host(11);
-    let fetch = HostFetch(Connection::open(dir.path(), host));
+    let fetch = HostFetch::new(Connection::open(dir.path(), host));
     let generation = Arc::new(AtomicU8::new(0));
     let shown = Arc::clone(&generation);
     std::thread::scope(|scope| {
