@@ -87,6 +87,34 @@ impl Env {
         command
     }
 
+    /// A client in the project that starts a host for a Run and goes. An agent installed on this machine is never the one
+    /// that host looks at.
+    fn by_client(&self) -> R<Command> {
+        std::fs::create_dir(self.path("agents"))?;
+        for agent in ["codex", "claude", "pi"] {
+            installed::script(
+                &self.path("agents").join(agent),
+                "#!/bin/sh\necho 'fake agent 0.0.0'\n",
+            )?;
+        }
+        let mut path = self.path("agents").into_os_string();
+        path.push(":/usr/bin:/bin");
+        let mut client = self.command(HOH);
+        client
+            .args(["-p", "x", "--detach", "--output", "json"])
+            .current_dir(&self.project)
+            .env("PATH", path);
+        Ok(client)
+    }
+
+    /// `command` as sh starts it in its own place, once it did `first`.
+    fn through_sh(&self, first: &str, command: &Command) -> Command {
+        let mut sh = self.command("/bin/sh");
+        sh.arg("-c").arg(format!("{first}; exec \"$@\"")).arg("sh");
+        sh.arg(command.get_program()).args(command.get_args());
+        sh
+    }
+
     /// Runs `command`, its stderr in the file `said`, until its host has announced itself.
     fn start(&self, command: &mut Command) -> R<Host> {
         let said = self.path("said");
@@ -117,10 +145,38 @@ impl Env {
         said["pid"].as_u64()?.try_into().ok()
     }
 
-    /// How many program images started as process `pid`.
+    /// How many of the host's program images started as process `pid`.
     fn starts(&self, pid: u32) -> R<usize> {
-        let all = std::fs::read_to_string(self.path("starts"))?;
-        Ok(all.lines().filter(|l| *l == pid.to_string()).count())
+        let all = std::fs::read(self.path("starts"))?;
+        let all = String::from_utf8_lossy(&all);
+        let host = format!("{pid} __host ");
+        Ok(all.lines().filter(|l| l.starts_with(&host)).count())
+    }
+
+    /// Every process host `pid`, not started by a client, has started so far (its WAL self-test's probe at least) saw
+    /// `limit` and no mark.
+    fn children_saw(&self, pid: u32, limit: &str) -> R {
+        let all = std::fs::read(self.path("starts"))?;
+        let all = String::from_utf8_lossy(&all);
+        let (host, image) = (format!("{pid} "), format!("{pid} __host "));
+        // What a shell ran before it became the host is not the host's.
+        let since = all.lines().skip_while(|l| !l.starts_with(&image));
+        let children: Vec<_> = since.filter(|l| !l.starts_with(&host)).collect();
+        assert!(!children.is_empty(), "host {pid} started nothing");
+        let other: Vec<_> = children
+            .iter()
+            .filter(|l| l.splitn(3, ' ').nth(2) != Some(&format!("{limit} unset")))
+            .map(|l| l.split(' ').nth(1))
+            .collect();
+        assert!(other.is_empty(), "saw another limit or a mark: {other:?}");
+        Ok(())
+    }
+
+    /// The lines of the ended host's log that say `what`.
+    fn logged(&self, what: &str) -> R<Vec<String>> {
+        let log = std::fs::read_to_string(self.project.join(".hoh/host.log"))?;
+        let lines = log.lines().filter(|l| l.contains(what));
+        Ok(lines.map(str::to_owned).collect())
     }
 
     /// `hoh __host` ran to its end: a start that is refused.
@@ -255,7 +311,7 @@ fn same_environment(is: &[OsString], wanted: &[OsString]) {
 
 /// Host `pid` runs with a small limit of its own: its environment is `given`, the limit and its own mark.
 fn has_its_own_limit(pid: u32, given: &[OsString]) -> R {
-    let mark = OsString::from(format!("{MARK}={pid}"));
+    let mark = OsString::from(format!("{MARK}={pid} {} 4 hoh", started(pid)?));
     let (own, rest): (Vec<_>, Vec<_>) = environment(pid)?.into_iter().partition(|set| {
         let set = set.as_encoded_bytes();
         set.starts_with(LIMIT.as_bytes()) || set.starts_with(MARK.as_bytes())
@@ -389,22 +445,7 @@ fn t10rss_a_refused_start_ends_as_one_that_does_not_run_again() -> R {
 #[test]
 fn t10rss_a_host_its_client_starts_has_few_arenas() -> R {
     let env = Env::new()?;
-    // An agent installed on this machine is never the one looked at.
-    std::fs::create_dir(env.path("agents"))?;
-    for agent in ["codex", "claude", "pi"] {
-        installed::script(
-            &env.path("agents").join(agent),
-            "#!/bin/sh\necho 'fake agent 0.0.0'\n",
-        )?;
-    }
-    let mut path = env.path("agents").into_os_string();
-    path.push(":/usr/bin:/bin");
-    let mut client = env.command(HOH);
-    client
-        .args(["-p", "x", "--detach", "--output", "json"])
-        .current_dir(&env.project)
-        .env("PATH", path);
-    env.refused(&mut client)?;
+    env.refused(&mut env.by_client()?)?;
     let pid = env.announced().ok_or("no host")?;
     // The host outlives its client: its stop is by the pid it announced, whose command line names this project.
     let line = std::fs::read(format!("/proc/{pid}/cmdline"))?;
@@ -446,6 +487,190 @@ impl Drop for Stops {
             }
         }
     }
+}
+
+/// T10RSS-R-201: only the process a mark names, by its pid and its start time, believes it. A mark of any other leaves
+/// the user's limit the user's, for the host and for what it starts, and is handed on to nobody.
+#[test]
+fn t10rss_r201_a_mark_of_another_process_says_nothing_of_a_limit() -> R {
+    let its_start = "$(cut -d' ' -f22 /proc/$$/stat)";
+    for (mark, limit) in [
+        // This process: by its pid alone, at another time, and itself, but beside another limit.
+        ("$$".to_owned(), Some("4")),
+        ("$$ 1 4 hoh".to_owned(), Some("4")),
+        (format!("$$ {its_start} 4 hoh"), Some("7")),
+        ("1 1 4 hoh".to_owned(), Some("4")),
+        ("$$ 1 4 hoh".to_owned(), None),
+        ("1 1 4 hoh".to_owned(), None),
+    ] {
+        let env = Env::new()?;
+        let mut command = env.through_sh(&format!("export {MARK}=\"{mark}\""), &env.by_hand());
+        limit.map(|limit| command.env(LIMIT, limit));
+        let host = env.start(&mut command)?;
+        let images = if limit.is_some() { 1 } else { 2 };
+        assert_eq!(env.starts(host.pid())?, images, "{mark}, {limit:?}");
+        let own = format!("{LIMIT}={}", limit.unwrap_or("4"));
+        let set = host.environment()?;
+        assert!(set.iter().any(|set| set == own.as_str()), "{mark}");
+        env.children_saw(host.pid(), limit.unwrap_or("unset"))?;
+    }
+    // The user's limit in glibc's other place.
+    let env = Env::new()?;
+    let mut command = env.by_hand();
+    command
+        .env("GLIBC_TUNABLES", "glibc.malloc.arena_max=5")
+        .env(MARK, "1 1 4 hoh");
+    let host = env.start(&mut command)?;
+    assert_eq!(env.starts(host.pid())?, 1);
+    env.children_saw(host.pid(), "unset")?;
+    // A process that is no host hands no mark on either: the client, to the host it starts.
+    let env = Env::new()?;
+    env.refused(env.by_client()?.env(LIMIT, "4").env(MARK, "1 1 4 hoh"))?;
+    let pid = env.announced().ok_or("no host")?;
+    let id = i32::try_from(pid).ok().and_then(Pid::from_raw);
+    let _stops = Stops(id.ok_or("no pid")?, started(pid)?);
+    let set = names(&environment(pid)?);
+    assert_eq!(env.starts(pid)?, 1);
+    assert!(set.iter().any(|name| name == LIMIT), "{set:?}");
+    assert!(!set.iter().any(|name| name == MARK), "{set:?}");
+    Ok(())
+}
+
+/// T10RSS-R-202: a host whose environment would come out of its own exec another than it went in does not run itself
+/// again, and says why once, by name, never by value; and a limit the user set counts wherever it stands.
+#[test]
+fn t10rss_r202_an_environment_that_exec_would_change_is_left_as_it_is() -> R {
+    /// Executes its arguments up to `--` with exactly the environment after it.
+    const RAW: &str = "import ctypes, os, sys
+cut = sys.argv.index('--')
+array = lambda all: (ctypes.c_char_p * (len(all) + 1))(*map(os.fsencode, all), None)
+ctypes.CDLL(None).execve(os.fsencode(sys.argv[1]), array(sys.argv[1:cut]), array(sys.argv[cut + 1:]))
+sys.exit('not executed')";
+    let tuned = |set: &str| format!("GLIBC_TUNABLES=glibc.malloc.{set}").into_bytes();
+    type Case = (Vec<Vec<u8>>, Option<&'static str>);
+    let cases: [Case; 6] = [
+        (
+            vec![b"TWICE=a-value".into(), b"TWICE=another-value".into()],
+            Some("\"TWICE\""),
+        ),
+        (
+            vec![b"T\xff=a-value".into(), b"T\xff=a-value".into()],
+            Some("\"T\\xFF\""),
+        ),
+        (
+            vec![tuned("tcache_count=3"), tuned("trim_threshold=65536")],
+            Some("\"GLIBC_TUNABLES\""),
+        ),
+        (vec![b"a-value".into()], Some("no name")),
+        (
+            vec![
+                tuned("tcache_count=3"),
+                tuned("arena_max=5"),
+                tuned("trim_threshold=65536"),
+            ],
+            None,
+        ),
+        (
+            vec![b"MALLOC_ARENA_MAX=".into(), b"MALLOC_ARENA_MAX=7".into()],
+            None,
+        ),
+    ];
+    for (more, why) in cases {
+        let env = Env::new()?;
+        let mut set = given(&env.by_hand());
+        set.extend(more.iter().map(|set| OsStr::from_bytes(set).to_owned()));
+        let mut command = Command::new("python3");
+        command
+            .args(["-c", RAW, HOH, "__host"])
+            .arg(&env.project)
+            .arg("--")
+            .args(&set)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        let host = env.start(&mut command)?;
+        set.sort();
+        same_environment(&host.environment()?, &set);
+        assert_eq!(env.starts(host.pid())?, 1, "{why:?}");
+        host.stop()?;
+        let said = env.logged("arenas")?;
+        match why {
+            Some(why) => assert!(
+                matches!(&said[..], [line] if line.contains(why) && !line.contains("value")),
+                "not said once, by the name {why}: {} lines",
+                said.len()
+            ),
+            None => assert!(said.is_empty(), "{} lines", said.len()),
+        }
+    }
+    Ok(())
+}
+
+/// T10RSS-R-204: a host that could not close what it inherited says so, also when only its first image met the failure:
+/// it does not run itself again then.
+#[test]
+fn t10rss_r204_what_the_first_close_met_is_said() -> R {
+    for (image, limit) in [(1, None), (2, Some("4"))] {
+        let env = Env::new()?;
+        let mut command = env.through_sh("exec 9</dev/null", &env.by_hand());
+        let host = env.start(command.env("T10RSS_CLOSE", image.to_string()))?;
+        assert_eq!(env.starts(host.pid())?, image, "images");
+        let set = names(&host.environment()?);
+        assert_eq!(set.iter().any(|name| name == LIMIT), limit.is_some());
+        env.children_saw(host.pid(), "unset")?;
+        host.stop()?;
+        let said = env.logged("descriptors inherited")?;
+        assert!(
+            matches!(&said[..], [line] if line.contains("may stay open: 9 (EIO")),
+            "image {image}: {said:?}"
+        );
+    }
+    Ok(())
+}
+
+/// T10RSS-R-205: a host is called what the kernel called it when it was started, by its file's name, whatever its first
+/// argument says.
+#[test]
+fn t10rss_r205_a_host_keeps_the_name_the_kernel_gave_it() -> R {
+    let env = Env::new()?;
+    for (file, called, name) in [
+        (&b"hoh"[..], &b"/other/othername"[..], &b"hoh"[..]),
+        (b"hoh", b"", b"hoh"),
+        (b"another", b"hoh", b"another"),
+        (b"n\xff m\n", b"hoh", b"n\xff m\n"),
+        (b"longer-than-the-kernel-keeps", b"hoh", b"longer-than-the"),
+    ] {
+        let program = env.dir.path().join(OsStr::from_bytes(file));
+        std::os::unix::fs::symlink(HOH, &program)?;
+        let mut command = env.command(&program);
+        command
+            .arg0(OsStr::from_bytes(called))
+            .arg("__host")
+            .arg(&env.project);
+        let host = env.start(&mut command)?;
+        assert_eq!(env.starts(host.pid())?, 2);
+        let is = std::fs::read(host.proc("comm"))?;
+        assert_eq!(
+            is.strip_suffix(b"\n").map(OsStr::from_bytes),
+            Some(OsStr::from_bytes(name))
+        );
+        host.stop()?;
+        std::fs::remove_file(&program)?;
+    }
+    assert!(env.logged("name")?.is_empty());
+    // One that cannot be written back is said.
+    let mut command = env.by_hand();
+    let refused = rustix::io::Errno::ACCESS.raw_os_error().to_string();
+    let host = env.start(command.env("T10RSS_NO_NAME", refused))?;
+    assert_eq!(std::fs::read(host.proc("comm"))?, b"exe\n");
+    host.stop()?;
+    let said = env.logged("name")?;
+    assert!(
+        matches!(&said[..], [line] if line.starts_with("hoh host: ") && line.contains("os error 13")),
+        "{said:?}"
+    );
+    Ok(())
 }
 
 /// The installed host as its unit runs it (`ExecStart=` of the template), while an upgrade puts another version in the
