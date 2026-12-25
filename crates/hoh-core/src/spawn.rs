@@ -114,13 +114,16 @@ impl Direct {
 
 /// glibc's limit on a process's malloc arenas, in its environment.
 pub const ARENA_LIMIT_ENV: &str = "MALLOC_ARENA_MAX";
-/// Beside a limit a host gave itself (docs/adr/ADR-016.md, 2026-12-25), not the user: that host's pid.
+/// Beside a limit a host gave itself (docs/adr/ADR-016.md, 2026-12-25), not the user: which process did.
 pub const OWN_ARENA_LIMIT_ENV: &str = "HOH_HOST_ARENAS";
 
-/// Whether the arena limit in this process's environment is one it gave itself.
-pub fn own_arena_limit() -> bool {
-    std::env::var_os(OWN_ARENA_LIMIT_ENV)
-        .is_some_and(|pid| pid == std::process::id().to_string().as_str())
+/// Set in a process that gave itself the arena limit in its environment.
+static ARENA_LIMIT_IS_OWN: OnceLock<()> = OnceLock::new();
+
+/// The arena limit in this process's environment is one it gave itself: from here on no child gets it. Only for the
+/// host's `arenas::limit`, which knows.
+pub fn arena_limit_is_own() {
+    let _ = ARENA_LIMIT_IS_OWN.set(());
 }
 
 /// Start `command` and register the child: on this process's one thread for it if it has one ([`start_on_one_thread`]),
@@ -133,12 +136,14 @@ fn registered_spawn(command: &mut Command) -> io::Result<(Child, Registration)> 
 }
 
 /// Spawn `command` counted in flight and register the child at once, with the owner it starts with. An arena limit this
-/// process gave itself stays its own: the child gets neither it nor its mark, but does get one the user set.
+/// process gave itself stays its own, one the user set is the child's too; no child gets a mark, whosever it is.
 fn spawn_here(command: &mut Command) -> io::Result<(Child, Registration)> {
-    if own_arena_limit() {
-        command
-            .env_remove(ARENA_LIMIT_ENV)
-            .env_remove(OWN_ARENA_LIMIT_ENV);
+    if ARENA_LIMIT_IS_OWN.get().is_some() {
+        command.env_remove(ARENA_LIMIT_ENV);
+    }
+    // Only where there is one: a command whose environment is not touched hands on this process's as it is.
+    if std::env::var_os(OWN_ARENA_LIMIT_ENV).is_some() {
+        command.env_remove(OWN_ARENA_LIMIT_ENV);
     }
     let owner = ledger::owner_of(command);
     let start = ledger::begin();
