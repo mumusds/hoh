@@ -345,6 +345,52 @@ fn t10e_a2_four_blocks_mark_capacity_stays_within_64kib() {
 }
 
 #[test]
+fn t10e_b1_a_fifth_block_takes_the_vector_of_the_one_it_pushes_out() {
+    // The bound of A2 holds while a block is replaced as well: the four vectors that were there
+    // before the fifth and the sixth block are the four that are there after them.
+    let mut index = Index::new();
+    index.note_host(42, Path::new("s"));
+    let add = |index: &mut Index, version: u64| {
+        index.learn(
+            Some("r"),
+            version,
+            &format!("b{version}"),
+            version + 1,
+            version,
+            &[(version, 0)],
+        );
+    };
+    for version in 1..=4 {
+        add(&mut index, version);
+    }
+    let four = index.mark_addresses();
+    assert_eq!(four.len(), 4);
+    for version in 5..=6 {
+        add(&mut index, version);
+        assert_eq!(index.mark_addresses(), four, "block {version}");
+        assert_eq!(index.mark_capacities(), [1024; 4], "block {version}");
+        // Nothing of the block before is left in the vector.
+        assert_eq!(index.mark_count(), 4, "block {version}");
+        assert_eq!(index.known_of(&format!("b{version}")), Some(version));
+    }
+    assert_eq!(index.block_ids(), ["b6", "b5", "b4", "b3"]);
+}
+
+#[test]
+fn t10e_b4_only_an_even_cap_of_two_or_more_is_taken() {
+    // With an odd cap the mark that is due after a thinning does not lie on the new step.
+    for cap in [2, 4, 6, 1024] {
+        let _ = Index::with_cap(cap);
+    }
+    for cap in [0, 1, 3, 1023] {
+        assert!(
+            std::panic::catch_unwind(|| Index::with_cap(cap)).is_err(),
+            "cap {cap} was taken"
+        );
+    }
+}
+
+#[test]
 fn t10e_a3_a_failed_page_does_not_change_block_order() {
     // A, B, C, D, then E. A failed event page or Range on A must leave the same order as
     // the read that never failed (DC-T10E A3). A whole page that teaches nothing still
@@ -602,6 +648,66 @@ fn t10e_a1_warm_window_costs_at_most_one_step() {
     assert_eq!(violations, 0, "warm windows over the step bound:\n{report}");
 }
 
+#[test]
+fn t10e_b2_a_warm_window_costs_less_than_a_step_at_each_end() {
+    // 6,400 parts, step 8. Twenty parts to a window of 256 bytes (sixteen of 12, four of 16), so
+    // the windows' ends lie on no mark but now and then. What is asked beside the window's own
+    // twenty events is looked at for each end by itself (DC-T10E B2).
+    const PER: u64 = 20;
+    const WINDOW: u64 = 256;
+    let parts = 6_400u64;
+    let step = step_after(parts);
+    assert_eq!(step, 8);
+    let mut whole = String::new();
+    let mut events = Vec::new();
+    for k in 0..parts {
+        let text = padded(k, if k % PER < 16 { 12 } else { 16 });
+        events.push(event_json(k + 1, "b", whole.len() as u64, &text, "run"));
+        whole.push_str(&text);
+    }
+    assert_eq!(whole.len() as u64, parts / PER * WINDOW);
+    with_capture("run", events, parts, |dir, host, capture| {
+        let fetch = HostFetch::new(Connection::open(dir, host.clone()));
+        let windows = parts / PER;
+        let (mut newest, mut oldest) = (0, 0);
+        for (n, w) in (0..windows).chain((0..windows).rev()).enumerate() {
+            lock(capture).asks.clear();
+            let start = w * WINDOW;
+            let got = fetch
+                .earlier(Some("run"), parts, "b", start, start + WINDOW)
+                .expect("window");
+            assert_eq!(
+                got,
+                &whole.as_bytes()[start as usize..(start + WINDOW) as usize]
+            );
+            if n == 0 {
+                // The first read of all walks the history.
+                continue;
+            }
+            // The window's own events are `first..=last`.
+            let (first, last) = (w * PER + 1, (w + 1) * PER);
+            let asks = lock(capture).asks.clone();
+            let [(before, limit)] = asks[..] else {
+                panic!("window {w}: {asks:?}")
+            };
+            let above = (before - 1).checked_sub(last).expect("newer end");
+            let lowest = before.saturating_sub(u64::from(limit)).max(1);
+            let below = first.checked_sub(lowest).expect("older end");
+            assert!(
+                above < step && below < step,
+                "window {w}: {above} newer and {below} older than its own, step {step}: {asks:?}"
+            );
+            newest = newest.max(above);
+            oldest = oldest.max(below);
+        }
+        // Both ends do cost something here: windows that lie on the marks would prove nothing.
+        assert!(
+            newest + oldest > step,
+            "newer {newest}, older {oldest}, step {step}"
+        );
+    });
+}
+
 fn late_item(seq: u64) -> Value {
     match seq {
         1 => inline_part(seq, "b", 0, "ABxx"),
@@ -749,6 +855,70 @@ fn t10e_a4_copy_job_counts_requests_across_real_windows() {
         );
         assert_eq!(guard.requests, 20, "asks {:?}", guard.asks);
         assert_eq!(guard.events, 1_792);
+    });
+}
+
+#[test]
+fn t10e_b3_a_copy_job_over_a_thinned_index_counts_its_requests() {
+    // 8,192 parts of 256 bytes: eight real windows of 1,024 parts through `run_job`, step 8.
+    let parts = 8_192u64;
+    let part_len = 256usize;
+    let per = (MAX_PAGE_BYTES / part_len) as u64;
+    let windows = parts / per;
+    let end = parts * part_len as u64;
+    assert_eq!((per, windows, step_after(parts)), (1_024, 8, 8));
+    let events = monotone(parts, part_len, "b", "run");
+    with_capture("run", events, parts, |dir, host, capture| {
+        let source = CopySource::new(
+            "b",
+            vec![Piece::Earlier {
+                run: Some("run".to_owned()),
+                version: parts,
+                end,
+            }],
+            end,
+        );
+        let tag = Tag {
+            generation: 1,
+            run_id: Some("run".to_owned()),
+            block_id: "b".to_owned(),
+            seq: parts,
+        };
+        let done = run_job(
+            Job::Copy { tag, source },
+            host,
+            Some(dir),
+            hoh_core::spawn::Direct::shared(),
+        );
+        let JobDone::Copied { lines, .. } = done else {
+            panic!("copy was not a copy");
+        };
+        let path = lines
+            .iter()
+            .find_map(|line| line.strip_prefix("copied to file "))
+            .unwrap_or_else(|| panic!("export did not write a file: {lines:?}"));
+        let copied = std::fs::read(path).expect("export file");
+        assert_eq!(copied.len() as u64, end);
+        expect_parts(&copied, 0, part_len);
+        let guard = lock(capture);
+        eprintln!(
+            "B3 copy requests {} events {}",
+            guard.requests, guard.events
+        );
+        // The first window walks the whole history; each later one asks its own events only, and
+        // here seven of them above it (its next mark) and one below. Nothing lies above the last.
+        let cold = parts.div_ceil(100);
+        let warm = per.div_ceil(100);
+        assert_eq!(
+            guard.requests as u64,
+            cold + (windows - 1) * warm,
+            "asks {:?}",
+            guard.asks
+        );
+        assert_eq!(
+            guard.events as u64,
+            parts + (windows - 1) * (per + 1) + (windows - 2) * 7
+        );
     });
 }
 

@@ -574,7 +574,7 @@ fn read_parts(
 }
 
 #[test]
-fn t10e_p3_one_byte_under_a_long_history_is_one_page_the_second_time() {
+fn t10e_p3_one_byte_under_a_long_history_costs_less_than_a_step_the_second_time() {
     // 16_400 pages of 100 events. The byte is seq 1. The cold walk still reads every page.
     // A warm read adds at most one mark-step of events (DC-T10E A1). `step_after` is that step
     // for this many parts, and the page bound is `(1 + step)` divided by the page size, rounded up.

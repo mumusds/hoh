@@ -66,8 +66,10 @@ impl Index {
         Self::with_cap(MARKS)
     }
 
-    /// `cap` is the mark limit. Production uses [`new`]; tests pass 2, 4 and 1024.
+    /// `cap` is the mark limit. Production uses [`new`]; tests pass 2, 4 and 1024. It is even: only
+    /// then does the mark that is due after a thinning lie on the doubled step (DC-T10E B4).
     pub(crate) fn with_cap(cap: usize) -> Self {
+        assert!(cap >= 2 && cap.is_multiple_of(2), "cap {cap}");
         Self {
             pid: 0,
             socket: PathBuf::new(),
@@ -110,6 +112,19 @@ impl Index {
             .iter()
             .map(|block| block.marks.capacity())
             .collect()
+    }
+
+    /// Where each block's mark vector lies, in order of address. Five vectors that exist beside each
+    /// other have five addresses (DC-T10E B1).
+    #[cfg(test)]
+    pub(crate) fn mark_addresses(&self) -> Vec<usize> {
+        let mut all: Vec<usize> = self
+            .blocks
+            .iter()
+            .map(|block| block.marks.as_ptr() as usize)
+            .collect();
+        all.sort_unstable();
+        all
     }
 
     /// Block ids, newest first. A lookup or a failed page must not reorder these (DC-T10E A3).
@@ -173,6 +188,13 @@ impl Index {
         } else if asked < version.saturating_add(1) {
             return;
         } else {
+            // A new block takes over the vector of the one it pushes out: no more than `BLOCKS`
+            // vectors exist at any moment (DC-T10E B1).
+            let full = self.blocks.len() >= BLOCKS;
+            let old = if full { self.blocks.pop_back() } else { None };
+            let mut marks = old.map_or_else(Vec::new, |block| block.marks);
+            marks.clear();
+            marks.reserve_exact(self.cap);
             self.blocks.push_front(Block {
                 run: run.map(str::to_owned),
                 version,
@@ -181,11 +203,8 @@ impl Index {
                 known_low: u64::MAX,
                 seen: 0,
                 step: 1,
-                marks: Vec::with_capacity(self.cap),
+                marks,
             });
-            while self.blocks.len() > BLOCKS {
-                self.blocks.pop_back();
-            }
         }
         let cap = self.cap;
         let block = &mut self.blocks[0];
