@@ -12,6 +12,7 @@ from pathlib import Path
 from proc import now, sha256_file, write_json
 
 NAME = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,63}$')
+PASTE = 'paste-rss'   # paste_round.ROUND: TEST-015-03's release sub-case
 
 
 class CollectError(Exception):
@@ -120,10 +121,10 @@ def _read_subcase(evidence, rec_path):
 
 def _subcases(evidence, *, deriving=False, require_gate=True):
     """Strict for sealing. During derivation also publish explicit failures
-    for refused T05 inputs and missing proofs, without merging refused data.
+    for refused T05 or paste inputs and missing proofs, without merging refused data.
     """
     subcases = {}
-    evaluation = None
+    evaluation = paste = None
     for path in sorted((evidence / 'm4').glob('*/record.json')):
         name = path.parent.name
         try:
@@ -131,17 +132,22 @@ def _subcases(evidence, *, deriving=False, require_gate=True):
             if name == 't05':
                 import t05_round
                 evaluation = t05_round.validate(evidence, rec, require_gate=require_gate)
+            elif name == PASTE:
+                import paste_round
+                paste = paste_round.validate(evidence, rec, require_gate=require_gate)
             subcases[name] = rec
         except (CollectError, KeyError, TypeError, ValueError, OSError, AttributeError, RecursionError) as exc:
             if not deriving:
-                if name in ('t05', 't05-replay') and not isinstance(exc, CollectError):
+                if name in ('t05', 't05-replay', PASTE) and not isinstance(exc, CollectError):
                     raise CollectError(f'invalid {name} subcase') from exc
                 raise
             if name in ('t05', 't05-replay'):
                 evaluation = dict(status='FAIL', reason='OBSERVATION_INVALID')
+            elif name == PASTE:
+                paste = dict(status='FAIL', reason='OBSERVATION_INVALID')
             elif name not in ('reference', 'admission', 'teardown'):
                 raise
-    return subcases, evaluation
+    return subcases, evaluation, paste
 
 
 def read_subcases(evidence: Path) -> dict:
@@ -151,15 +157,35 @@ def read_subcases(evidence: Path) -> dict:
 
 def t05_record(evidence: Path, record: dict, resources: list) -> None:
     """One block round, after the ledger closes. No driver claims and no SSE sample names."""
+    directory = evidence / 'm4/t05/expected'
+    _round_record(evidence, 't05', record, resources, directory)
+
+
+def paste_record(evidence: Path, record: dict, resources: list) -> None:
+    """The paste round, after its ledger closes, with the raw files it was judged from (paste_round.FILES)."""
+    _round_record(evidence, PASTE, record, resources, evidence / 'm4' / PASTE)
+
+
+def paste_rows(evidence: Path, subcases: dict, decision: dict | None) -> tuple[list, list]:
+    """TEST-015-03's release row and its sample descriptors: none without a record (derive: SUBSCENARIO_MISSING)."""
+    if decision is None:
+        return [], []
+    import judge, paste_round
+    files = [dict(ref, lines=len((evidence / ref['path']).read_bytes().splitlines()))
+             for ref in subcases.get(PASTE, {}).get('files', [])]
+    row = judge.measured_row('TEST-015-03', paste_round.SUB, paste_round.PATH, decision, files)
+    return [row], judge.descriptors(row)
+
+
+def _round_record(evidence: Path, name: str, record: dict, resources: list, directory: Path) -> None:
     from owned import all_ended
     record['resources'] = resources
     if not resources or not all_ended(resources):
         record.update(status='FAIL', reason='PATH_STOP', cause=record.get('reason'))
     elif any((row.get('stop') or {}).get('ok') is not True for row in resources if row['kind'] == 'host'):
         record.update(status='FAIL', reason='HOST_STOP', cause=record.get('reason'))
-    directory = evidence / 'm4/t05/expected'
     files = sorted(directory.iterdir()) if directory.exists() else []
-    subrecord(evidence, 't05', record, files)
+    subrecord(evidence, name, record, files)
 
 
 def checked_file(evidence: Path, ref: dict) -> Path:
@@ -207,7 +233,7 @@ def release_data(evidence: Path):
 
 def inputs(evidence: Path, *, deriving=False, require_gate=True):
     run = begin(evidence)
-    subs, t05 = _subcases(evidence, deriving=deriving, require_gate=require_gate)
+    subs, t05, paste = _subcases(evidence, deriving=deriving, require_gate=require_gate)
     phases = [read_bound(evidence, p) for p in sorted((evidence / 'm4/phases').glob('*.json'))]
     for phase in phases:
         if phase.get('fixture_record'):
@@ -218,6 +244,8 @@ def inputs(evidence: Path, *, deriving=False, require_gate=True):
     import phases as phase_module
     phases.sort(key=lambda p: phase_module.PHASES.index(p['phase']))
     release, samples, raw = release_data(evidence)
+    rows, descriptors = paste_rows(evidence, subs, paste)
+    release, samples = release + rows, samples + descriptors
     return run, subs, phases, release, samples, raw, t05
 
 

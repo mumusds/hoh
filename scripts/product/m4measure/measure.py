@@ -29,6 +29,7 @@ from pathlib import Path
 
 import collect
 import owned
+import paste_round
 import private
 from owned import Owned, all_ended
 import setup
@@ -110,6 +111,7 @@ def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = No
         disk.on_disk(disk.DISK_PARENT)
         before = None if setup_only else real_state(exec_id)
         priv = private.Private(disk.DISK_PARENT, exec_id)
+        gated = (lock_context or {}).get('gate') is True and os.environ.get('HOH_M4_FEASIBILITY') != '1'
         try:
             priv.start()
             priv.start_slice()
@@ -173,12 +175,22 @@ def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = No
                 rec = t05_round.run(evidence, priv, hoh, m4, helper, ledger, say)
             # Keep the round's component identity unless the dispatcher has a verified
             # machine lock pair for a run that compares the reference (DC-S5B4-GATE).
-            if (lock_context or {}).get('gate') is True and os.environ.get('HOH_M4_FEASIBILITY') != '1':
+            if gated:
                 rec.update(mode='gate', gate=True, measure_exec_id=exec_id)
             collect.t05_record(evidence, rec, ledger.rows())
             if rec['status'] != 'PASS':
                 failed.append('t05')
                 say(f"t05: {rec['reason']} step={rec.get('step')}")
+        if not setup_only and not failed:
+            # TEST-015-03's paste RSS (M4-T07 S5b): a round of its own, after T05's host was proven stopped.
+            with Owned('measure-paste') as ledger:
+                rec = paste_round.run(evidence, priv, hoh, m4, helper, ledger, say)
+            if gated:
+                rec.update(mode='gate', gate=True, measure_exec_id=exec_id)
+            collect.paste_record(evidence, rec, ledger.rows())
+            if rec['status'] != 'PASS':
+                failed.append('paste')
+                say(f"paste: {rec['reason']} step={rec.get('step')}")
         return True
 
     def own_records():

@@ -6090,7 +6090,8 @@ def cmd_collect(a):
         summary=json.loads((ev/'m4-measurements.json').read_text())
         self.assertEqual(summary['phases'][0]['status'],'PASS')
         self.assertEqual(summary['phases'][0]['selector'],['--test','*'])
-        self.assertEqual(summary['phases'][0]['tests']['count'],11)
+        # Every debug name of derive.REQUIRED: 11, and 20 since TEST-015-03 is delivered (M4-T07 S5b).
+        self.assertEqual(summary['phases'][0]['tests']['count'],31)
         results=map(json.loads,(ev/'test-results.jsonl').read_text().splitlines())
         blocks=[r for r in results if r['name'].startswith('m4_measure::test_012_01_blocks_')]
         self.assertEqual([(r['status'],json.loads(r['detail'])['reason']) for r in blocks],

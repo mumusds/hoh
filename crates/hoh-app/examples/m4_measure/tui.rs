@@ -1747,7 +1747,7 @@ impl Driver {
 
 /// The TUI's command in its own scope, the slave its stdin, stdout and stderr (it holds the driver's only slave
 /// descriptors until the spawn, R-200: once the TUI ends, no slave is open and the master reads EIO at once).
-fn tui_command(opts: &Opts, project: &Path, unit: &str, slave: OwnedFd) -> R<Command> {
+pub fn tui_command(opts: &Opts, project: &Path, unit: &str, slave: OwnedFd) -> R<Command> {
     let mut c = Command::new("setsid");
     c.args([
         "--ctty",
@@ -1779,7 +1779,7 @@ fn tui_command(opts: &Opts, project: &Path, unit: &str, slave: OwnedFd) -> R<Com
 
 /// Wait for a child of the driver for `seconds`, then SIGKILL it (its pid is the driver's own child) and reap it: its
 /// exit code or signal and whether it was killed.
-fn end_child(child: &mut Child, seconds: i64) -> Value {
+pub fn end_child(child: &mut Child, seconds: i64) -> Value {
     use std::os::unix::process::ExitStatusExt as _;
     let end = parts::mono_ns() + seconds * SECOND;
     loop {

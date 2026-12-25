@@ -8,9 +8,10 @@ descriptors returns sample descriptors. Limits the AC states (100 ms, 500 ms, 10
 16 KiB) are module constants, not parameters, so a driver cannot lower them. RSS coverage is not one of those
 sentences: it is derived from CR-028's table "活动60s、idle10s，100ms采样" (lead ruling 2026-12-09). Span must reach
 duration - interval, every adjacent gap must be <= two intervals (a wider gap leaves a peak unobserved), and the mean
-interval must be <= 1.05 intervals. Nothing here registers an obligation: derive.REQUIRED still lists TEST-012-01,
-TEST-015-03, TEST-015-05, TEST-064-01 and TEST-064-02 as not delivered, so no row built here can become a release PASS
-until a later slice adds its sub-case to REQUIRED.
+interval must be <= 1.05 intervals. Nothing here registers an obligation: derive.REQUIRED still lists TEST-015-05,
+TEST-064-01 and TEST-064-02 as not delivered, so no row built here for them can become a release PASS until a later slice
+adds its sub-case to REQUIRED. TEST-015-03's is there (M4-T07 S5b: paste_rss, rowed by collect.paste_rows); TEST-012-01's
+rows come from t05_judge.
 """
 from __future__ import annotations
 import re
@@ -39,7 +40,8 @@ WINDOW_NS = 50_000_000
 WINDOW_BYTES = 16 * 1024
 KEY_EVENTS = ('tool', 'decision', 'acceptance')
 
-# The obligations still marked not delivered in derive.REQUIRED; TEST-064-05 is T03's and has its own evaluate().
+# The obligations measured_row makes a row of: those still marked not delivered in derive.REQUIRED, TEST-015-03 and
+# TEST-012-01; TEST-064-05 is T03's and has its own evaluate().
 OWNED = ('TEST-012-01', 'TEST-015-03', 'TEST-015-05', 'TEST-064-01', 'TEST-064-02')
 SHA256 = re.compile(r'^[0-9a-f]{64}$')
 _INVALID = (KeyError, TypeError, ValueError, AttributeError, IndexError)
@@ -203,6 +205,96 @@ def _rss_bounds(ticks):
         if peak > RSS_ACTIVE_EACH_KIB:
             return result('FAIL', 'RSS_ACTIVE', role=role, max_kib=peak, limit_kib=RSS_ACTIVE_EACH_KIB)
     return result('PASS', **detail, identities=identities)
+
+
+# TEST-015-03's paste RSS sub-case (AC-015-03, CR-028 §4 and §5.1; ADR-042's budget row: 粘贴 RSS 增量 <= 16 MiB).
+PASTE_BODY_BYTES = 64 << 20
+PASTE_MARKER_BYTES = 6                    # ESC [ 2 0 0 ~
+PASTE_LIMIT_KIB = 16 * 1024
+PASTE_WINDOW_NS = {'idle': 3 * 10**9, 'settle': 2 * 10**9}   # the least each window lasts
+PASTE_REFUSED = 'UI_INPUT_TOO_LARGE'
+
+
+def after_settle(times: list[int], seen: dict) -> list[int]:
+    """The sampler's times past the settle window: with one of them the window's last interval is observed whole."""
+    return [t for t in times if t > seen['settle']['to_ns']]
+
+
+def paste_rss(ticks: list[dict], seen: dict) -> dict:
+    """AC-015-03 "release 未完成 paste RSS 增量合格" from the sampler's raw ticks (rss_poll.py) and what the outer terminal
+    recorded (`m4_measure paste`, paste.json): the largest VmRSS of the TUI from the paste's first byte to the end of the
+    settle window minus the largest of the idle window before it is at most 16 MiB.
+
+    - Windows: idle, paste and settle in order, idle >= 3 s, settle >= 2 s, the end marker and the key after them.
+    - The paste: its start marker and all 64 MiB written, the last byte included (PASTE_SHORT).
+    - One TUI: every tick of the run is of the pid and start time the terminal read before and after (PASTE_IDENTITY).
+    - Coverage, as rss_bounds judges it (R-101, R-102: a 100 ms schedule; adjacent gap <= 2 intervals, mean interval
+      <= 1.05): over the whole range from the tick before the idle window to the tick after the settle window, both of
+      which exist, so no part of a window is unobserved (RSS_COVERAGE).
+    - The answer (PASTE_ANSWER): the old draft before the paste; after the end marker the refusal with the old draft
+      unchanged; after the key the old draft with that key. The terminal is one FIFO, so the TUI has then read every
+      byte of the paste."""
+    try:
+        return _paste_rss(ticks, seen)
+    except _INVALID as exc:
+        return result('FAIL', 'OBSERVATION_INVALID', error=str(exc)[:500])
+
+
+def _paste_rss(ticks, seen):
+    stamps = [seen['idle']['from_ns'], seen['idle']['to_ns'], seen['paste']['from_ns'], seen['paste']['to_ns'],
+              seen['settle']['from_ns'], seen['settle']['to_ns'], seen['end_marker_ns'], seen['key_ns']]
+    if not all(_int(s) for s in stamps) or stamps != sorted(stamps):
+        return result('FAIL', 'PASTE_WINDOW', part='order')
+    for name, least in PASTE_WINDOW_NS.items():
+        if seen[name]['to_ns'] - seen[name]['from_ns'] < least:
+            return result('FAIL', 'PASTE_WINDOW', part=name, minimum_ns=least)
+    written = seen['paste']['marker_bytes'], seen['paste']['body_bytes']
+    if written != (PASTE_MARKER_BYTES, PASTE_BODY_BYTES):
+        return result('FAIL', 'PASTE_SHORT', written=list(written), expected=[PASTE_MARKER_BYTES, PASTE_BODY_BYTES])
+    own = _identity(seen['tui'])
+    if own is None or _identity(seen['tui_after']) != own:
+        return result('FAIL', 'PASTE_IDENTITY', part='terminal')
+    times = []
+    for index, tick in enumerate(ticks):
+        if tick['source'] != RSS_SOURCE:
+            return result('FAIL', 'RSS_SOURCE', tick=index)
+        if _identity(tick['tui']) != own:
+            return result('FAIL', 'PASTE_IDENTITY', part='tick', tick=index)
+        if not _int(tick['t_mono_ns']) or not _int(tick['tui']['vm_rss_kib']) or tick['tui']['vm_rss_kib'] <= 0 \
+                or (times and tick['t_mono_ns'] <= times[-1]):
+            return result('FAIL', 'SAMPLE_INVALID', tick=index)
+        times.append(tick['t_mono_ns'])
+    first, last = stamps[0], stamps[5]
+    before = [t for t in times if t < first]
+    after = after_settle(times, seen)
+    if not before or not after:
+        return result('FAIL', 'RSS_COVERAGE', part='range', count=len(times))
+    covered = [t for t in times if before[-1] <= t <= after[0]]
+    gap = max(b - a for a, b in zip(covered, covered[1:]))
+    if gap > 2 * RSS_INTERVAL_NS:
+        return result('FAIL', 'RSS_COVERAGE', part='gap', max_gap_ns=gap, limit_gap_ns=2 * RSS_INTERVAL_NS)
+    if (len(covered) - 1) * 21 * RSS_INTERVAL_NS < (covered[-1] - covered[0]) * 20:
+        return result('FAIL', 'RSS_COVERAGE', part='rate', count=len(covered), max_gap_ns=gap)
+    draft, key = seen['draft'], seen['key']
+    if not draft.strip() or len(key) != 1:
+        raise ValueError('a draft and one key')
+    for name, since, line in (('before', None, draft), ('refused', stamps[6], draft), ('answered', stamps[7], draft + key)):
+        shown = seen[name]
+        if shown['rows'][-2] != seen['prompt'] + line or (since is not None and shown['read_ns'] < since) \
+                or (name == 'refused' and not any(PASTE_REFUSED in row for row in shown['rows'])):
+            return result('FAIL', 'PASTE_ANSWER', part=name)
+    rss = {'idle': [], 'paste': []}
+    for tick in ticks:
+        for name, low, high in (('idle', first, stamps[1]), ('paste', stamps[2], last)):
+            if low <= tick['t_mono_ns'] <= high:
+                rss[name].append(tick['tui']['vm_rss_kib'])
+    idle, during = max(rss['idle']), max(rss['paste'])
+    facts = {'idle_max_kib': idle, 'paste_max_kib': during, 'delta_kib': during - idle, 'limit_kib': PASTE_LIMIT_KIB,
+             'idle_ticks': len(rss['idle']), 'paste_ticks': len(rss['paste']), 'max_gap_ns': gap,
+             'paste_ns': stamps[3] - stamps[2]}
+    if during - idle > PASTE_LIMIT_KIB:
+        return result('FAIL', 'PASTE_RSS', **facts)
+    return result('PASS', **facts)
 
 
 def coalesce_windows(windows: list[dict], facts: dict) -> dict:
