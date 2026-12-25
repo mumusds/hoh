@@ -197,7 +197,7 @@ class MeasureIsolation(unittest.TestCase):
         self.assertEqual(r.returncode,0,r.stderr)
         self.assertEqual(json.loads(r.stdout)['intent_file'],str(self.dir/'xdg/hoh-dev/measure-isolation.json'))
 
-    def interrupt_while_root_command_hangs(self,hang_s,group_s=None):
+    def interrupt_while_root_command_hangs(self,hang_s,group_s=None,stall_s=0):
         """C5FIX-400: apply interrupted (SIGTERM) while a restricting set-property of session-3.scope runs as the command of
         a sudo that leaves it behind (the stand-in cannot be signalled, like root's systemctl): the command applies the
         restriction `hang_s` seconds later. Returns the tool's exit code and stderr once that late set landed."""
@@ -208,6 +208,7 @@ class MeasureIsolation(unittest.TestCase):
         end=time.monotonic()+30
         while not any(x.startswith('hang ') for x in self.sets()):
             self.assertLess(time.monotonic(),end,'the set never started');time.sleep(0.05)
+        time.sleep(stall_s)  # a loaded machine: the signal comes this long after the command began (FLAKE-93)
         p.send_signal(signal.SIGTERM);_,err=p.communicate(timeout=90)
         late="session-3.scope '4-11'"
         applied=lambda:self.applied.read_text().splitlines() if self.applied.exists() else []  # noqa: E731
@@ -313,7 +314,7 @@ class MeasureIsolation(unittest.TestCase):
         # C5FIX-501: a recorded group is known by more than its pgid. Once that pgid belongs only to processes started
         # after the record (an unrelated group that reused the number in this boot), restore decides by the units'
         # readback alone and never signals that group.
-        rc,err=self.interrupt_while_root_command_hangs(2,group_s=0.5)
+        rc,err=self.interrupt_while_root_command_hangs(2,group_s=0.5,stall_s=1.8)
         intent=json.loads(self.intent.read_text());self.assertTrue(intent.get('unreaped_groups'),err)
         other=subprocess.Popen(['sleep','60'],start_new_session=True)  # leads its own group: pgid == pid
         self.addCleanup(lambda:(other.kill(),other.wait()))
