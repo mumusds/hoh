@@ -349,7 +349,14 @@ fn logical_stream_offsets(blocks: &Blocks, host: &Host) -> Vec<u64> {
     });
     let events = host.events.lock().expect("committed events");
     for start in (0..end).step_by(MAX_PAGE_BYTES) {
-        let mut before = version + 1;
+        let stop = end.min(start + MAX_PAGE_BYTES as u64);
+        // The first window is cold, so it still starts at version + 1. A later window of this monotone
+        // prefix starts at the oldest mark whose low is at least `stop` (DC-T10E D3): seq = stop / PART + 1.
+        let mut before = if start == 0 {
+            version + 1
+        } else {
+            stop / PART as u64 + 1
+        };
         loop {
             let (mut socket, path) = peer.accept().expect("older part query");
             assert!(

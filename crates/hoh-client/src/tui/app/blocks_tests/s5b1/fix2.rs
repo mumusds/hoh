@@ -178,13 +178,13 @@ fn s5b12_fix2_r100_a_nul_in_an_earlier_segment_of_a_focus_block_is_refused() {
             "bytes": BINARY.len(), "mime": "text/plain; charset=utf-8", "text_kind": "text"}]}});
     let read = |end: u64| {
         crate::tui::app::blocks::earlier_with(
-            &mut |_| Ok(json!({"watermark": 9, "items": [part.clone()]})),
+            &mut |_, _| Ok(json!({"watermark": 9, "items": [part.clone()]})),
             &mut |_, _, first, last| Ok(BINARY[first as usize..=last as usize].to_vec()),
             Some("R"),
             9,
             "t1",
-            0,
-            end,
+            0..end,
+            None,
         )
     };
     assert_eq!(
