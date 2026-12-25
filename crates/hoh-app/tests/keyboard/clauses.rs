@@ -983,7 +983,14 @@ fn echo_rows(text: &str, cols: u16) -> Vec<Row<'static>> {
 fn docs() -> R {
     const SIZE: (u16, u16) = (100, 200);
     let paragraph = docs_paragraph()?;
-    let body = format!("{paragraph}\n{}", ui_glyphs()?.concat());
+    let glyphs = ui_glyphs()?.concat();
+    // A fallback would otherwise become its own expected echo. Require both sources verbatim
+    // before opening a terminal, including any trailing spaces in the paragraph.
+    for source in [&paragraph, &glyphs] {
+        let drawn: String = pieces(source).into_iter().map(|(text, _)| text).collect();
+        assert_eq!(&drawn, source, "docs03 must not contain a fallback");
+    }
+    let body = format!("{paragraph}\n{glyphs}");
     // hoh's own words have these characters too, but no four of them in this order, but for words like `mode`.
     let chars: Vec<char> = body.chars().collect();
     let marks = (chars.windows(4)).filter(|run| run.iter().any(|c| !c.is_ascii()));

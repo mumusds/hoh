@@ -1217,9 +1217,11 @@ mod tests {
         d.feed(b"\x1b[<0;3");
         assert_eq!(d.next(false), None);
         let deadline = d.deadline().expect("an unfinished sequence has a deadline");
-        assert!(deadline <= std::time::Instant::now() + SEQUENCE_LIMIT);
+        // CR-028 §4, independent of the decoder's own constant and of scheduler delay.
+        let limit = Duration::from_millis(500);
+        assert_eq!(deadline, d.since.expect("sequence start") + limit);
         assert_eq!(d.pending(), Pending::Sequence);
-        d.age(SEQUENCE_LIMIT);
+        d.age(limit);
         d.feed(b"00;5Mx");
         let mut events = Vec::new();
         while let Some(event) = d.next(false) {

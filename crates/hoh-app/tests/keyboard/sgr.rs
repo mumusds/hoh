@@ -219,6 +219,20 @@ pub(crate) fn s3_malformed_sgr_is_bounded_in_bytes_and_time() -> R {
     c.no_bound_commands()?;
     f.untouched_but_sent(1)?;
     c.close()?;
+    // A complete SGR except for the final M. Start the test clock only after a draw
+    // fence past the read. Scheduling delays can only make the 5 ms margin larger.
+    let mut c = f.open("sgr-next-key")?;
+    c.mouse_enabled()?;
+    let at = c.decoded()?.len();
+    c.send(b"\x1b[<0;300;5")?;
+    let read = Instant::now();
+    super::until(read + Duration::from_millis(505));
+    c.send(b"M")?;
+    assert_eq!(c.events_since(at)?, typed("M"));
+    assert_eq!(c.draft()?, "M");
+    c.no_bound_commands()?;
+    f.untouched_but_sent(1)?;
+    c.close()?;
     super::transport::finished("sgr-bounded");
     Ok(())
 }

@@ -72,7 +72,7 @@ fn screen_at(client: &Client, cols: u16) -> R<String> {
 }
 
 /// The debug record the client rewrites after each draw (`HOH_DEBUG_TUI_DRAFT`): draft, block anchor, layers, load.
-fn debug_record(client: &Client) -> R<Value> {
+pub(in crate::keyboard) fn debug_record(client: &Client) -> R<Value> {
     Ok(serde_json::from_slice(&std::fs::read(&client.draft)?)?)
 }
 
@@ -346,7 +346,7 @@ pub(crate) fn test_016_01_palette_resume_keeps_the_draft_and_a_choice_only_attac
 
 /// The list focus moved Down, then Up, one key at a time until the selected block's id (the debug record's `block`)
 /// starts with `prefix`; its id. The editor is not touched.
-fn select_block(client: &mut Client, prefix: &str) -> R<String> {
+pub(in crate::keyboard) fn select_block(client: &mut Client, prefix: &str) -> R<String> {
     for direction in [DOWN, UP] {
         for _ in 0..120 {
             let now = debug_record(client)?["block"]
