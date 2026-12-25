@@ -4,7 +4,8 @@ with harmless stand-ins for all they start; SIGTERM, SIGHUP or the alarm is deli
 in pairs, the second also in the handler of the first. What it delivers is no signal: the handler that is installed is called
 with the frame it would interrupt, as the interpreter does, and what it raises is raised there. No measurement evidence, and
 no TEST id."""
-import collections, contextlib, itertools, json, os, signal, subprocess, sys, time, types, unittest
+import atexit, collections, contextlib, itertools, json, os, runpy, signal, subprocess, sys, tempfile, threading, time
+import types, unittest
 from pathlib import Path
 from unittest import mock
 from helpers import ROOT
@@ -454,6 +455,121 @@ class T10S2CEveryBytecode(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, 'exit 3'):
                 at_once([[sys.executable, '-c', f'import time; time.sleep({long}); raise SystemExit(3)'] for long in (0, 600)])
         self.assertEqual([child.returncode for child in made], [3, -signal.SIGKILL])
+
+
+def command(argument):
+    """The body of a child of the test below: the real command line, `release <phase>`, on its real streams, and real signals the
+    child sends to itself. The first comes at the first thing that the real `release.run` asks, or in the flush of a stream; the
+    second as late as this process lets it: once TERM and INT have their old handlers again, or when the process ends itself.
+    With a `code`, `run` is a small one that leaves a word in both streams and returns the code, or raises when it is null."""
+    job, put, gone, registered = json.loads(argument), signal.signal, os._exit, atexit._ncallbacks()
+    todo, asks = [signal.Signals[name] for name in job['signals']], release.locks.verify_inherited
+
+    def tell(**what):
+        with open(job['told'], 'a') as told:
+            told.write(json.dumps(what) + '\n')
+
+    def send(where):
+        sig = todo.pop(0)
+        tell(sent=sig.name, where=where)
+        signal.raise_signal(sig)
+
+    def verify(env):
+        if todo and job['at'] == 'run':
+            send('run')
+        return asks(env)
+
+    def puts(sig, handler):
+        before = put(sig, handler)
+        if len(todo) == 1 < len(job['signals']) and signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+            send('the handlers go back')
+        return before
+
+    def ends(code):
+        if todo:
+            send('the end')
+        tell(code=code, handler=type(signal.getsignal(TERM)).__name__, atexit=atexit._ncallbacks() - registered,
+             children=proc.children()[0],
+             threads=[t.name for t in threading.enumerate() if not t.daemon and t is not threading.main_thread()])
+        gone(code)
+
+    def run(*_a):
+        for stream in (sys.stdout, sys.stderr):
+            print('a word', end='', file=stream)
+        if job['code'] is None:
+            raise RuntimeError('of the work')
+        return job['code']
+    import backfill, fixture_verify  # noqa: F401 -- with measure, all that a phase has loaded when it ends
+    release.locks.verify_inherited, signal.signal, os._exit = verify, puts, ends
+    if 'code' in job:
+        release.run = run
+    if job['at'] in ('stdout', 'stderr'):
+        stream = getattr(sys, job['at'])
+        setattr(sys, job['at'], types.SimpleNamespace(
+            write=stream.write, flush=lambda: todo and send(job['at']) or stream.flush()))
+    if job['at'] == 'no stderr':            # what Python makes of a descriptor that was closed when it began
+        sys.stderr = None
+    sys.argv = [str(PKG), 'release', job['phase'], '--environment', '/none', '--evidence', '/nowhere']
+    runpy.run_path(str(PKG), run_name='__main__')
+
+
+class T10S2CCommandLine(unittest.TestCase):
+    """DC-T10S2C Amendment 9 V1, V2: on the command line the handler is there until the process is gone, and no write that fails
+    changes how it ends."""
+
+    def ended(self, out=None, err=None, **job):
+        """(the exit code, what the child told, its stderr). `out`, `err`: where the stream goes, if not to a pipe that is read."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith('HOH_M4_')}
+        with contextlib.ExitStack() as stack:
+            told = Path(stack.enter_context(tempfile.TemporaryDirectory()), 'told')
+            def stream(where):
+                if where == 'closed':
+                    ends = os.pipe()
+                    os.close(ends[0])
+                    stack.callback(os.close, ends[1])
+                    return ends[1]
+                return stack.enter_context(open(where, 'wb')) if where else subprocess.PIPE
+            got = subprocess.run([sys.executable, '-B', '-c', 'import sys; sys.path.insert(0, sys.argv[1]); '
+                                  'import test_m4measure_tui_guard as t; t.command(sys.argv[2])', str(Path(__file__).parent),
+                                  json.dumps(dict(dict(signals=[], at='run', phase='measure'), told=str(told), **job))],
+                                 stdout=stream(out), stderr=stream(err), text=True, timeout=60, env=env)
+            return got.returncode, [json.loads(line) for line in told.read_text().splitlines()] if told.exists() else [], got
+
+    def test_s2c_the_command_line_ends_for_its_first_signal_however_late_the_next_one_comes(self):
+        # S2C2-R-600: HUP is noted, then TERM or INT found its old handler while the three went back one by one (143, 130).
+        for phase in release.phases.PHASES[1:]:
+            for second in (None, 'SIGHUP', 'SIGINT', 'SIGTERM'):
+                signals = ['SIGHUP', *[second] * (second is not None)]
+                with self.subTest(phase=phase, second=second):
+                    code, told, got = self.ended(phase=phase, signals=signals)
+                    self.assertEqual([t['sent'] for t in told if 'sent' in t], signals)
+                    self.assertEqual(code, 128 + HUP, (told, got.stderr[-600:]))
+                    self.assertIn('RELEASE_INTERRUPTED: SIGHUP', got.stderr)
+                    self.assertEqual(told[-1], dict(code=128 + HUP, handler='Handler', atexit=0, children=[], threads=[]))
+        # `os._exit` leaves nothing out: no thread, child or callback of the run is there, nor one of the modules a phase has.
+        loads = ('import atexit, sys; sys.path.insert(0, sys.argv[1]); import release, measure, backfill, fixture_verify; '
+                 'print(atexit._ncallbacks())')
+        self.assertEqual(at_once([[sys.executable, '-c', loads, str(PKG)]]), ['0\n'])
+        for at in ('stdout', 'stderr'):     # the first one comes when all is said, and is still the reason of the end
+            for run in (0, 3, None):
+                with self.subTest(at=at, run=run):
+                    self.assertEqual(self.ended(at=at, signals=['SIGHUP', 'SIGTERM'], code=run)[0], 128 + HUP)
+
+    def test_s2c_a_write_that_fails_changes_no_code_and_is_no_success(self):
+        # S2C2-R-605: the interpreter's own flush, or the message of `entry`, made 120 or a traceback of it.
+        for streams in ({}, dict(err='closed'), dict(err='/dev/full'), dict(out='/dev/full', err='/dev/full'), dict(out='closed')):
+            for job, code in ((dict(signals=['SIGHUP']), 128 + HUP), (dict(signals=['SIGHUP', 'SIGTERM']), 128 + HUP), ({}, 1),
+                              (dict(code=0), int(streams != {})), (dict(code=3), 3), (dict(code=None), 1)):
+                with self.subTest(**streams, **job):
+                    got, told, said = self.ended(**streams, **job)
+                    self.assertEqual(got, code, (told, (said.stderr or '')[-600:]))
+                    if 'code' in job:                       # what could be written was, and an error of the work with its place
+                        self.assertEqual([said.stdout or '', (said.stderr or '')[:6]],
+                                         ['' if at in streams else 'a word' for at in ('out', 'err')])
+                        self.assertEqual('RuntimeError: of the work' in (said.stderr or '') and 'in run' in said.stderr,
+                                         job['code'] is None and 'err' not in streams)
+        with self.subTest('no stderr from the beginning'):
+            self.assertEqual([self.ended(at='no stderr', code=code)[0] for code in (0, 3)], [1, 3])
 
 
 if __name__ == '__main__':
