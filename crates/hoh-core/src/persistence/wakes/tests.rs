@@ -6030,6 +6030,193 @@ async fn test_017_01_commander_input_rejects_only_after_the_last_retry() -> R {
     Ok(())
 }
 
+/// S5B-F1 (REQ-015): the store's own facts of an accepted ASK carried by three Commander turns: the first refused before
+/// it started, the second started and failed, the third started and answered. The text's block is in the timelines of
+/// the two that got it, from each one's start on; every page at an H is the same after the later turns and after a
+/// rebuild of the UI index.
+#[cfg(debug_assertions)] // the rebuild is a debug seam
+#[tokio::test]
+async fn s5b_f1_an_ask_is_in_the_timeline_of_each_turn_that_carried_it_before_and_after_a_rebuild()
+-> R {
+    use crate::persistence::{
+        Claimed, Input, RunTarget, Settlement, SubmitCommand, TimelineFilter,
+    };
+    let dir = tempfile::tempdir()?;
+    let clock = std::sync::Arc::new(TestClock::default());
+    let (store, path) = open(&dir, &clock)?;
+    exec(&path, WORLD)?;
+    let revision = value(&path, "SELECT revision FROM runs WHERE run_id='R'")?
+        .as_i64()
+        .ok_or("revision")?;
+    let accepted = store
+        .submit_command(SubmitCommand {
+            command_id: "ask".into(),
+            idempotency_key: "k-ask".into(),
+            kind: "SendInput".into(),
+            run_id: "R".into(),
+            expected_revision: revision,
+            payload: json!({}),
+            payload_sha256: crate::context::sha256_hex(b"ask"),
+            target: RunTarget::Input(Input::Send {
+                text: "progress?".into(),
+                target_role: None,
+                input_kind: "ASK".into(),
+            }),
+            event: NewEvent {
+                intent: Intent::Progress,
+                project_id: "p1".into(),
+                event_id: "e-ask".into(),
+                run_id: Some("R".into()),
+                kind: crate::kinds::ProducedEventKind::InputAccepted,
+                payload: json!({"command_id": "ask"}),
+            },
+            outbox: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            accepted,
+            crate::persistence::CommandOutcome::Accepted { .. }
+        ),
+        "{accepted:?}"
+    );
+    let input = crate::ids::child_id("ask", "input");
+    let block = crate::ids::child_id(&input, "public");
+    let row = store
+        .claim_inputs(clock.now(), vec!["commander".into()], 5)
+        .await?
+        .and_then(Claimed::start)
+        .ok_or("claim ask")?;
+    assert!(
+        store
+            .consume_input(row.clone(), clock.now())
+            .await?
+            .is_some()
+    );
+    store
+        .settle_outbox(&input, row.attempt_count, Settlement::Delivered, 5)
+        .await?;
+    let shown = |attempt: &str, h: i64| -> R<Vec<(String, Option<String>)>> {
+        let page = store
+            .reader()?
+            .timeline_page(
+                "run_timeline",
+                &TimelineFilter {
+                    run_id: Some("R".into()),
+                    level: Some(crate::kinds::Layer::Agent),
+                    role: Some("commander".into()),
+                    role_epoch: Some(1),
+                    attempt_id: Some(attempt.into()),
+                    session_id: Some("sc".into()),
+                    watermark: Some(h),
+                    limit: 100,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| format!("{attempt} at {h}: {e:?}"))?;
+        assert!(page.next_cursor.is_none());
+        Ok(page
+            .items
+            .into_iter()
+            .filter(|b| b.kind == "public.message")
+            .map(|b| (b.block_id, b.attempt_id))
+            .collect())
+    };
+    let max = || -> R<i64> { Ok(store.reader()?.max_seq()?) };
+    let (mut ms, mut turns, mut watermarks) = (3_000, Vec::new(), vec![max()?]);
+    for outcome in ["refused", "failed", "answered"] {
+        store.supervise("R", context(&clock, ms)).await?;
+        let turn = store
+            .allocate_supervision("p1", context(&clock, ms))
+            .await?
+            .ok_or(outcome)?
+            .attempt_id;
+        watermarks.push(max()?);
+        if outcome == "failed" {
+            // RUNNING, then the end of a turn that got its prompt.
+            let notice = store
+                .runner_waiting("p1")
+                .await?
+                .dispatches
+                .into_iter()
+                .find(|d| d.attempt_id == turn)
+                .ok_or("no dispatch notice for the turn")?;
+            clock.set(ms);
+            assert!(store.runner_received(notice, t(ms)).await?);
+            let facts = crate::persistence::AttemptFacts {
+                pid: Some(4242),
+                ..Default::default()
+            };
+            assert!(
+                store
+                    .runner_running(&turn, facts, json!({"kind": "proc"}))
+                    .await?
+            );
+            watermarks.push(max()?);
+            assert!(
+                store
+                    .runner_finished(
+                        &turn,
+                        crate::persistence::Ending {
+                            success: false,
+                            detail: "failed".to_owned(),
+                            class: TRANSIENT,
+                            at: t(ms + 500),
+                            draw: 0,
+                            observed: Default::default(),
+                            unknown_effect: false,
+                        },
+                    )
+                    .await?
+            );
+        } else {
+            run_turn(&store, &clock, &turn, ms, outcome == "answered", TRANSIENT).await?;
+        }
+        store.supervise("R", context(&clock, ms + 1000)).await?;
+        turns.push(turn);
+        watermarks.push(max()?);
+        ms += 601_000;
+    }
+    let h = max()?;
+    let own = |turn: &String| vec![(block.clone(), Some(turn.clone()))];
+    assert_eq!(shown(&turns[0], h)?, [], "refused before it started");
+    assert_eq!(shown(&turns[1], h)?, own(&turns[1]), "started, then failed");
+    assert_eq!(shown(&turns[2], h)?, own(&turns[2]), "started, answered");
+    let all = || -> R<Vec<_>> {
+        let mut out = Vec::new();
+        for turn in &turns {
+            for at in &watermarks {
+                out.push((turn.clone(), *at, shown(turn, *at)?));
+            }
+        }
+        Ok(out)
+    };
+    let before = all()?;
+    // Queued, delivered to the role, allocated and not started: in no turn's timeline.
+    for (turn, at, blocks) in &before {
+        let started = value(
+            &path,
+            &format!(
+                "SELECT count(*) FROM events WHERE seq<={at} AND kind='attempt.moved' AND \
+                 json_extract(payload_json,'$.attempt_id')='{turn}' AND json_extract(payload_json,'$.to')='RUNNING'"
+            ),
+        )?;
+        assert_eq!(
+            blocks.len() as u64,
+            started.as_u64().ok_or("count")?,
+            "{turn} at {at}"
+        );
+    }
+    let generation = store.reader()?.ui_index_status()?.generation;
+    let rebuilt = store.debug_rebuild_ui_index(true).await?;
+    assert!(
+        rebuilt.index_ready && rebuilt.generation > generation,
+        "{rebuilt:?}"
+    );
+    assert_eq!(all()?, before, "the same H, the same pages after a rebuild");
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_017_01_dropped_commander_wake_rejects_input_but_withdrawal_retries() -> R {
     use crate::lifecycle::InputState;
