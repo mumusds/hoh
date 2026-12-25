@@ -1027,7 +1027,7 @@ fn child_a_start_hangs() -> R {
     let Some(what) = std::env::var_os(HANGS) else {
         return Ok(());
     };
-    hoh_core::spawn::start_on_one_thread()?;
+    hoh_core::spawn::start_on_own_threads();
     tokio::runtime::Runtime::new()?.block_on(while_a_start_hangs(what == "stop"))
 }
 

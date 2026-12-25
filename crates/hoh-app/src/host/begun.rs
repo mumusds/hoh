@@ -550,17 +550,17 @@ mod scan {
         (
             "hoh-core/src/spawn.rs",
             "std::thread::Builder::new()",
-            3,
-            "the thread that starts the host's processes, which writes nothing (docs/adr/ADR-016.md, 2026-12-25), and \
-             the reapers of a helper whose leader did not exit within its handle's bound (a probe's or the WAL \
+            2,
+            "the reapers of a helper whose leader did not exit within its handle's bound (a probe's or the WAL \
              self-test's), and, through one `spawn_thread` (DC-FLAKE35: its closure carries the spawn ledger's \
              registration), of a helper its last owner let go of (the handle's drop, CLT-1257) and of a child the \
-             wrapping failure did not reap in time (CLT-1258); each writes nothing (docs/adr/ADR-031.md, 设计修正 2, A2)",
+             wrapping failure did not reap in time (CLT-1258), and the thread each child of the host has for its own \
+             (docs/adr/ADR-016.md, 2026-12-25); each writes nothing (docs/adr/ADR-031.md, 设计修正 2, A2)",
         ),
         (
             "hoh-core/src/spawn.rs",
             ".spawn(",
-            3,
+            2,
             "those Builder chains",
         ),
     ];

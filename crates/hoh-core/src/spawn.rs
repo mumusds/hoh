@@ -18,7 +18,6 @@ use std::fmt;
 use std::io;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -126,13 +125,42 @@ pub fn arena_limit_is_own() {
     let _ = ARENA_LIMIT_IS_OWN.set(());
 }
 
-/// Start `command` and register the child: on this process's one thread for it if it has one ([`start_on_one_thread`]),
-/// else on the caller's.
+/// Set once each child of this process has a thread of its own ([`start_on_own_threads`]).
+static OWN_THREADS: OnceLock<()> = OnceLock::new();
+
+/// From here on each child of this process is started by a thread made for it, which does nothing else and ends once its
+/// [`Registration`] went. Linux sends a child the signal it asked for at its parent's death (`PR_SET_PDEATHSIG`) when
+/// the THREAD that started it ends, and a host's other threads come and go (docs/adr/ADR-016.md, 2026-12-25). For the
+/// start of a host, before its first child.
+pub fn start_on_own_threads() {
+    let _ = OWN_THREADS.set(());
+}
+
+/// Start `command` and register the child: on a thread of its own ([`start_on_own_threads`]) or on the caller's.
 fn registered_spawn(command: &mut Command) -> io::Result<(Child, Registration)> {
-    match STARTS.get() {
-        Some(starts) => spawn_there(starts, command),
-        None => spawn_here(command),
+    if OWN_THREADS.get().is_none() {
+        return spawn_here(command);
     }
+    let lent = Arc::new(Mutex::new(std::mem::replace(command, Command::new(""))));
+    let started = spawn_there(lent.clone());
+    // The caller's again in every case: no thread was made, or it panicked with the command in its hands.
+    let mut lent = lent.lock().unwrap_or_else(PoisonError::into_inner);
+    std::mem::swap(command, &mut lent);
+    started
+}
+
+/// [`spawn_here`] on a thread of the child's own, which its registration keeps.
+fn spawn_there(command: Arc<Mutex<Command>>) -> io::Result<(Child, Registration)> {
+    let (done, started) = mpsc::channel();
+    spawn_thread("hoh-child", move || {
+        let (kept, let_go) = mpsc::channel();
+        let child = spawn_here(&mut command.lock().unwrap_or_else(PoisonError::into_inner));
+        let _ = done.send(child.map(|(child, registration)| (child, registration.keeps(kept))));
+        // Nothing is ever sent: this waits for the registration to go.
+        let _ = let_go.recv();
+    })?;
+    let panicked = |_| Err(io::Error::other("its start panicked"));
+    started.recv().unwrap_or_else(panicked)
 }
 
 /// Spawn `command` counted in flight and register the child at once, with the owner it starts with. An arena limit this
@@ -150,55 +178,6 @@ fn spawn_here(command: &mut Command) -> io::Result<(Child, Registration)> {
     let child = command.spawn()?;
     let registration = start.register(child.id(), owner);
     Ok((child, registration))
-}
-
-/// A start asked of the one thread, and where its outcome goes, the caller's command with it.
-struct Start {
-    command: Command,
-    done: mpsc::Sender<(Command, io::Result<(Child, Registration)>)>,
-}
-
-/// What the one thread takes, once [`start_on_one_thread`] made it.
-static STARTS: OnceLock<mpsc::Sender<Start>> = OnceLock::new();
-
-/// From here on one thread starts every child of this process, whoever asks, and lives as long as the process. Linux
-/// sends a child the signal it asked for at its parent's death (`PR_SET_PDEATHSIG`) when the THREAD that started it ends,
-/// and a host's threads come and go (docs/adr/ADR-016.md, 2026-12-25). For the start of a host, before its first child.
-pub fn start_on_one_thread() -> io::Result<()> {
-    let (starts, asked) = mpsc::channel::<Start>();
-    std::thread::Builder::new()
-        .name("hoh-spawn".to_owned())
-        .spawn(move || {
-            for Start { mut command, done } in asked {
-                let child = catch_unwind(AssertUnwindSafe(|| spawn_here(&mut command)));
-                let child = child.unwrap_or_else(|_| Err(io::Error::other("its start panicked")));
-                let _ = done.send((command, child));
-            }
-        })?;
-    // The thread of a second call ends with the sender dropped here.
-    let _ = STARTS.set(starts);
-    Ok(())
-}
-
-/// [`spawn_here`] on the thread that takes `starts`, waited for; an error when it is gone. The caller holds no lock that
-/// thread takes: those of the ledger, its hold points and std's environment are held by nobody across a start.
-fn spawn_there(
-    starts: &mpsc::Sender<Start>,
-    command: &mut Command,
-) -> io::Result<(Child, Registration)> {
-    let gone = || io::Error::other("the thread that starts processes is gone");
-    let (done, outcome) = mpsc::channel();
-    let start = Start {
-        command: std::mem::replace(command, Command::new("")),
-        done,
-    };
-    if let Err(mpsc::SendError(start)) = starts.send(start) {
-        *command = start.command;
-        return Err(gone());
-    }
-    let (own, child) = outcome.recv().map_err(|_| gone())?;
-    *command = own;
-    child
 }
 
 /// A child of the host its caller waits for ([`Direct::child`]): its standard streams, taken, and the std handle,
@@ -329,7 +308,7 @@ impl Helper {
                 #[cfg(not(test))]
                 let exited_unconsumed = false;
                 if !reaped && (exited_unconsumed || matches!(child.try_wait(), Ok(None))) {
-                    let _ = spawn_thread(move || reap_child_later(child, registration));
+                    let _ = spawn_thread("hoh-reap", move || reap_child_later(child, registration));
                 }
                 return Err(e);
             }
@@ -528,7 +507,7 @@ impl Shared {
         // The registration goes with the duty to wait: into the thread, or, with no thread, nowhere (nobody waits).
         let mut state = self.locked();
         let registration = state.registration.take();
-        let made = spawn_thread(move || reap_later(pid, &pidfd, registration));
+        let made = spawn_thread("hoh-reap", move || reap_later(pid, &pidfd, registration)).is_ok();
         if made {
             state.reaped = true;
         }
@@ -536,17 +515,19 @@ impl Shared {
     }
 }
 
-/// A `hoh-reap` thread running `work`: whether it was made (when not, `work` and what it holds are dropped).
-fn spawn_thread(work: impl FnOnce() + Send + 'static) -> bool {
+/// A thread `name` running `work`, which is little: it has a small stack. When it cannot be made, `work` and what it
+/// holds are dropped.
+fn spawn_thread(name: &str, work: impl FnOnce() + Send + 'static) -> io::Result<()> {
     #[cfg(test)]
     if tests::no_thread() {
         drop(work);
-        return false;
+        return Err(io::Error::other("no thread, for a test"));
     }
     std::thread::Builder::new()
-        .name("hoh-reap".to_owned())
-        .spawn(work)
-        .is_ok()
+        .name(name.to_owned())
+        .stack_size(256 << 10)
+        .spawn(work)?;
+    Ok(())
 }
 
 /// Wait, without consuming it, until the process `id` names has exited: whether it did (an error other than EINTR,

@@ -131,11 +131,8 @@ fn host(args: &[OsString], unclosed: Option<String>, unlimited: Option<String>) 
             "hoh host: no session of its own ({e}); a hang-up of its starter's terminal is still ignored"
         );
     }
-    // Every process of the host is started by one thread that ends with it, none by one of the runtime's, which come and go.
-    if let Err(e) = hoh_core::spawn::start_on_one_thread() {
-        say!("hoh host: no thread to start processes on: {e}");
-        return 1;
-    }
+    // Each process of the host is started by a thread of its own, none by one of the runtime's, which come and go.
+    hoh_core::spawn::start_on_own_threads();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         // A thread without a blocking step ends after this, not after tokio's 10 s. An idle host still takes some 45
