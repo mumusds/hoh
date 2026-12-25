@@ -127,15 +127,26 @@ fn draw_end(bytes: &[u8]) -> Result<(Option<usize>, bool), String> {
             false => said("a draw's end without the cursor", at),
         };
     };
-    let due = place.iter().enumerate().find(|(n, byte)| match n {
-        0 => **byte != 0x1b,
-        1 => **byte != b'[',
-        _ => !matches!(**byte, b'0'..=b'9' | b';'),
-    });
-    match due {
-        None => Ok((None, true)),
-        Some((n, b'H')) if n > 2 => Ok((Some(at + SHOW.len() + n + 1), true)),
-        Some(_) => said("the cursor is shown and not put in its place", at),
+    // Two numbers, as `MoveTo` writes them.
+    let Some(place) = place.strip_prefix(b"\x1b[") else {
+        return match b"\x1b[".starts_with(place) {
+            true => Ok((None, true)),
+            false => said("the cursor is shown and not put in its place", at),
+        };
+    };
+    let args = place
+        .iter()
+        .take_while(|byte| matches!(byte, b'0'..=b'9' | b';'));
+    let args = &place[..args.count()];
+    let numbers: Vec<_> = args.split(|byte| *byte == b';').collect();
+    match (place.get(args.len()), &numbers[..]) {
+        (None, [_]) => Ok((None, true)),
+        (None, [row, _]) if !row.is_empty() => Ok((None, true)),
+        (Some(b'H'), [row, column]) if !row.is_empty() && !column.is_empty() => {
+            let place = SHOW.len() + b"\x1b[".len() + args.len() + 1;
+            Ok((Some(at + place), true))
+        }
+        _ => said("the cursor is shown and not put in its place", at),
     }
 }
 
@@ -152,14 +163,18 @@ fn prints(bytes: &[u8]) -> bool {
     false
 }
 
+/// Where a clear begins in `bytes`.
+fn clears(bytes: &[u8]) -> Vec<usize> {
+    let all = bytes.windows(CLEAR.len()).enumerate();
+    all.filter_map(|(at, four)| (four == CLEAR).then_some(at))
+        .collect()
+}
+
 /// The pictures in `bytes`, each from a clear to the end of the draw behind it. Behind a clear for which nothing was printed and
 /// no draw ended before the next there is none: ratatui clears twice for a narrower terminal. What comes behind a draw's end
 /// without a clear is a later change, for which the settled look answers.
 fn pictures(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
-    let clears = bytes.windows(CLEAR.len()).enumerate();
-    let mut at: Vec<usize> = clears
-        .filter_map(|(at, four)| (four == CLEAR).then_some(at))
-        .collect();
+    let mut at = clears(bytes);
     at.push(bytes.len());
     let mut all = Vec::new();
     for two in at.windows(2) {
@@ -257,7 +272,8 @@ pub(super) fn judged(
 }
 
 /// S3-33: hoh is gone, its last word is in its own bytes, and behind each judged part of them (from the change of size to its
-/// look) there is no clear before the next change, or the end: a picture that came into the tap behind the look was not judged.
+/// look) no clear begins before the next change, or the end: a picture that came into the tap behind the look was not judged. The
+/// clears are found in all of the bytes: the next change may have taken its place inside one.
 pub(super) fn the_rest(
     read: &dyn Fn() -> R<Vec<u8>>,
     judged: &[(usize, usize)],
@@ -266,14 +282,15 @@ pub(super) fn the_rest(
     if judged.is_empty() {
         return Ok(());
     }
-    let there = |bytes: &[u8], what: &[u8]| bytes.windows(what.len()).any(|some| some == what);
+    let there = |bytes: &[u8]| bytes.windows(8).any(|some| some == b"\x1b[?1049l");
     let all = until_by(end, "hoh's last word", || {
-        Ok(Some(read()?).filter(|bytes| there(bytes, b"\x1b[?1049l")))
+        Ok(Some(read()?).filter(|bytes| there(bytes)))
     })?;
+    let clears = clears(&all);
     for (n, (_, last)) in judged.iter().enumerate() {
         let next = judged.get(n + 1).map_or(all.len(), |(from, _)| *from);
         let rest = all.get(*last..next).ok_or("hoh's own bytes overlap")?;
-        if there(rest, CLEAR) {
+        if clears.iter().any(|at| (*last..next).contains(at)) {
             let rest = String::from_utf8_lossy(rest);
             return Err(format!("a picture behind the look that nobody judged: {rest:?}").into());
         }
@@ -356,6 +373,16 @@ pub(super) fn refuses(look: &Look, old: &Look, judge: &Judge) -> R {
         wrong.push(("a wrong cell", twice));
     }
     first(&with([CLEAR, right].concat()), look, judge)?;
+    // No look has its cursor hidden: the same cells with that end, as far as an end is asked for (T07S3-R-552).
+    let hidden = [cells, &end_at(None)].concat();
+    if pictures(&hidden)? != [&hidden[..]] {
+        return Err("the draw that hides the cursor is another".into());
+    }
+    for (what, bytes) in unended(cells, None) {
+        if pictures(&bytes).is_ok() {
+            return Err(format!("accepted with the cursor hidden: {what}").into());
+        }
+    }
     let due = look.made_of(right)?;
     for (what, bytes) in wrong {
         let screen = look.made_of(&bytes)?;
@@ -535,6 +562,19 @@ mod tests {
     #[test]
     fn t07s4b2c_judge_negative_an_end_of_a_draw_left_out() -> R {
         let mut other = Vec::new();
+        // A place is two numbers (T07S3-R-551).
+        for place in ["29;3;", "29", ";3", "29;", ";", "", "29;;3", "29;3m"] {
+            let bytes = [
+                b"text",
+                CELLS_END,
+                SHOW,
+                format!("\x1b[{place}H").as_bytes(),
+            ]
+            .concat();
+            if draw_end(&bytes).is_ok() {
+                other.push((None, format!("the place {place:?}")));
+            }
+        }
         for cursor in [Some((28, 2)), None] {
             let cells = [CLEAR, b"\x1b[2;3Htext"].concat();
             let right = [&cells[..], &end_at(cursor)].concat();
@@ -592,6 +632,29 @@ mod tests {
         ] {
             assert!(said(parts, judged).is_err(), "accepted: {what}");
         }
+        Ok(())
+    }
+
+    /// S3-33 (T07S3-R-550): the tap ended inside the clear of a late picture as the next change of size took its place. Either
+    /// the part before it has the picture, or the look of the next size does.
+    #[test]
+    fn t07s4b2c_judge_negative_a_change_of_size_inside_a_late_clear() -> R {
+        let (right, look) = made(16, 30, events(1..=3))?;
+        let old = made(16, 20, events(1..=3))?.0;
+        let (n, left) = (right.len(), b"\x1b[?1049l");
+        let all = [&right[..], &old, &right, left].concat();
+        let seen = |from: usize| {
+            let bytes = all[from..all.len() - left.len()].to_vec();
+            let looked = first(&Anew { bytes, since: 3 }, &look, &listed).is_ok();
+            let judged = [(0, n), (from, all.len() - left.len())];
+            let rest = the_rest(&|| Ok(all.clone()), &judged, Instant::now() + QUIET).is_ok();
+            (looked, rest)
+        };
+        let accepted: Vec<_> = (0..=CLEAR.len())
+            .filter(|cut| seen(n + cut) == (true, true))
+            .collect();
+        assert!(accepted.is_empty(), "accepted, cut at {accepted:?}");
+        assert_eq!(seen(n + old.len()), (true, false), "between the pictures");
         Ok(())
     }
 
