@@ -675,10 +675,13 @@ async fn test_011_05_drain_survives_backpressure_diagnostic_busy_and_same_offset
     Ok(())
 }
 
+/// DB_FULL for the one body that is stored as an object, and for every group. A hook is told a job's name, never its
+/// attempt or its parts, and every attempt's jobs pass here (FLAKE-45: the Commander's turn too), so no count of jobs
+/// finds the body; that the writer asks for the space of an object while it runs the job does.
 #[derive(Debug, Default)]
 struct PublicFullFault {
-    job: std::sync::Mutex<&'static str>,
-    public_count: std::sync::atomic::AtomicUsize,
+    /// The writer's thread, its job, and whether that job stores a body as an object.
+    job: std::sync::Mutex<Option<(std::thread::ThreadId, &'static str, bool)>>,
     gap_refusals_left: std::sync::atomic::AtomicUsize,
     gap_attempts: std::sync::atomic::AtomicUsize,
     /// DB_FULL answers given to a grouped job (C5SSE-R-354: the group path ran and fell back).
@@ -687,22 +690,36 @@ struct PublicFullFault {
 impl hoh_core::persistence::FaultHooks for PublicFullFault {
     fn before_job(&self, job: &'static str) {
         if let Ok(mut current) = self.job.lock() {
-            *current = job;
+            *current = Some((std::thread::current().id(), job, false));
         }
+    }
+    /// Asked for each object a body needs, on the writer's thread; other threads ask for their own reasons.
+    fn public_available_bytes(&self) -> Option<u64> {
+        if let Ok(mut current) = self.job.lock()
+            && let Some((writer, _, object)) = current.as_mut()
+            && *writer == std::thread::current().id()
+        {
+            *object = true;
+        }
+        None
     }
     fn before_commit(&self) -> Result<(), hoh_core::persistence::PersistError> {
         use std::sync::atomic::Ordering;
-        let current = self.job.lock().map(|g| *g).unwrap_or("");
-        // A grouped job is the same full database. Do not consume the per-part counter: the
-        // fallback Public jobs still see frame 0 as n=0 and DROPPED_BODY as n=1.
+        let (current, object) = self
+            .job
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map_or(("", false), |(_, job, object)| (job, object));
+        // A grouped job is the same full database; its parts then come one by one.
         if current == "PublicGroup" {
             self.group_refusals.fetch_add(1, Ordering::SeqCst);
             return Err(hoh_core::persistence::PersistError::Full(
                 "injected public DB_FULL".into(),
             ));
         }
-        // Frame 0 (init) is public job 0; frame 1 (DROPPED_BODY) is job 1 and meets a full state DB.
-        if current == "Public" && self.public_count.fetch_add(1, Ordering::SeqCst) == 1 {
+        // The dropped body meets a full state DB.
+        if current == "Public" && object {
             return Err(hoh_core::persistence::PersistError::Full(
                 "injected public DB_FULL".into(),
             ));
@@ -731,11 +748,13 @@ async fn test_011_05_db_full_drops_body_retries_its_gap_and_reports_unrecorded_l
         let world = World::new()?;
         let body = world.claude_body(None)?;
         let frames = world.bin().join("claude.d/public-full.jsonl");
+        // Above the 16 KiB a body may have in its event: the only body here that needs an object.
+        let dropped = "DROPPED_BODY ".repeat(2000);
         std::fs::write(
             &frames,
             [
                 json!({"type":"system","subtype":"init","session_id":"full","model":"fixture"}),
-                json!({"type":"assistant","uuid":"f1","session_id":"full","message":{"id":"m1","content":[{"type":"text","text":"DROPPED_BODY"}]}}),
+                json!({"type":"assistant","uuid":"f1","session_id":"full","message":{"id":"m1","content":[{"type":"text","text":dropped}]}}),
                 json!({"type":"assistant","uuid":"f2","session_id":"full","message":{"id":"m2","content":[{"type":"text","text":"AFTER_FULL"}]}}),
                 json!({"type":"result","uuid":"f3","subtype":"success","is_error":false,"result":"AFTER_FULL","session_id":"full","usage":{"input_tokens":10,"output_tokens":5}}),
             ]
@@ -745,7 +764,14 @@ async fn test_011_05_db_full_drops_body_retries_its_gap_and_reports_unrecorded_l
             .join("\n")
                 + "\n",
         )?;
-        let body = body.replace("$f/success/stdout.jsonl", &frames.display().to_string());
+        // FULL's turn alone; the Commander's replays the recorded one.
+        let body = body.replace(
+            "case \"$HOH_ATTEMPT_ID\" in",
+            &format!(
+                "case \"$HOH_ATTEMPT_ID\" in\n *FULL/*) cat '{}'; exit 0 ;;",
+                frames.display()
+            ),
+        );
         world.script("claude", &body)?;
         world.bind_installed()?;
         let faults = Arc::new(PublicFullFault::default());
@@ -790,7 +816,7 @@ async fn test_011_05_db_full_drops_body_retries_its_gap_and_reports_unrecorded_l
                 "{label}: the drain keeps going after DB_FULL"
             );
             assert_eq!(
-                query(&project, "SELECT count(*) FROM events WHERE json_extract(payload_json,'$.text')='DROPPED_BODY'")?,
+                query(&project, "SELECT count(*) FROM events WHERE instr(payload_json,'DROPPED_BODY')>0 OR (kind='public.message' AND json_extract(payload_json,'$.native_item_id')='f1')")?,
                 "0",
                 "{label}: DB_FULL drops the body"
             );
@@ -801,13 +827,13 @@ async fn test_011_05_db_full_drops_body_retries_its_gap_and_reports_unrecorded_l
                 assert_eq!(inline, "1", "{label}: the retried gap is written");
                 let gap: Value = serde_json::from_str(&query(&project, "SELECT payload_json FROM events WHERE kind='public.gap' AND json_extract(payload_json,'$.attempt_id')='FULL/attempt-1' AND json_extract(payload_json,'$.reason')='public_storage_error'")?)?;
                 assert!(gap["error"].as_str().is_some_and(|e| e.contains("DB_FULL")), "{gap}");
-                assert_eq!(gap["dropped_bytes"], "DROPPED_BODY".len());
+                assert_eq!(gap["dropped_bytes"], dropped.len());
                 assert!(end.is_null(), "{label}: nothing unrecorded, no end gap: {end}");
             } else {
                 assert_eq!(inline, "0", "{label}");
                 assert_eq!(end["first_dropped_offset"], 1, "{label}: {end}");
                 assert_eq!(end["unrecorded_parts"], 1, "{label}: {end}");
-                assert_eq!(end["dropped_bytes"], "DROPPED_BODY".len(), "{label}: {end}");
+                assert_eq!(end["dropped_bytes"], dropped.len(), "{label}: {end}");
                 assert_eq!(end["complete"], false, "{label}: {end}");
                 // The process-end gap carries the attempt's identity and is indexed in its session (DC-M4T09c,
                 // M4T09R-500/402).
