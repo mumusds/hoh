@@ -369,6 +369,95 @@ class T10S2CCloneChain(unittest.TestCase):
         self.assertEqual(host.states[RUN], 'CANCELLED')
         self.assertEqual(rows[2]['stop']['states'], {RUN: 'CANCELLED'})
 
+    def loads(self, chain, n, program='sleep', **ident):
+        """A real process in the place of the `n`th run of the load, with the record that run writes of itself."""
+        child = subprocess.Popen([program, '600'])
+        self.addCleanup(child.wait, 60)
+        self.addCleanup(child.kill)
+        import proc
+        row = dict(process=dict(pid=child.pid, start_time=proc.start_time(child.pid)), descendant=None, started_mono_ns=1,
+                   clock=dict(boot_id=proc.boot_id(), time_ns=os.readlink(f'/proc/{child.pid}/ns/time')),
+                   ident=dict(dict(burst=n, run_id=RUN, attempt_id=APPENDER_ATTEMPT), **ident))
+        with (chain.agent / 't10-load.jsonl').open('a') as f:
+            f.write(json.dumps(row) + '\n')
+        return child, row
+
+    def tracked(self, chain, child, below=''):
+        """The Attempt's tracking event names the child's own cgroup (`below`: another one)."""
+        import lifecycle, proc
+        with proc.proc_dir(child.pid) as d:
+            own = str(lifecycle.cgroup_dir(proc.cgroup_at(d)))
+        rows = [dict(payload=dict(attempt_id=APPENDER_ATTEMPT, cgroup=own + below)), dict(payload=dict(attempt_id='x', cgroup='/'))]
+        return mock.patch.object(chain, 'matching', lambda kind, run: rows if (kind, run) == ('attempt.tracking', RUN) else [])
+
+    def test_s3a_a_burst_begins_after_proc_said_who_its_process_is(self):
+        import shutil
+        chain, host, priv, ledger, _ = self.build()
+        chain.m4_measure = shutil.which('sleep')
+        load, seen = dict(size='80x24', events=1300, rate=40), []
+        child, row = self.loads(chain, 1)
+        original = chain.agent_of
+
+        def asked(n):
+            seen.append(sorted(p.name for p in chain.agent.glob('t10-*') if p.name != 't10-append.jsonl'))
+            return original(n)
+        with self.tracked(chain, child), mock.patch.object(chain, 'agent_of', asked):
+            before = time.monotonic_ns()
+            chain.ask_burst(1, load)
+        self.assertEqual(seen, [['t10-burst-1', 't10-load.jsonl']])        # asked for, and not yet let go
+        self.assertEqual(json.loads((chain.agent / 't10-load-1.release').read_text()), {'burst': 1})
+        asked_for, proven = chain.asked[1]
+        self.assertEqual(asked_for, load)
+        at = proven.pop('mono_ns')
+        self.assertTrue(before < at < time.monotonic_ns())
+        self.assertEqual(proven, dict(process=dict(pid=child.pid, start_time=int(row['process']['start_time'])),
+                                      clock=row['clock'], under_attempt=True, measured_program=True))
+        # Another program, and one outside its Attempt, are told as they are: the clause refuses them.
+        with self.tracked(chain, child, below='/elsewhere'):
+            self.assertFalse(chain.agent_of(1)['under_attempt'])
+        with self.tracked(chain, child), mock.patch.object(chain, 'm4_measure', shutil.which('sh')):
+            self.assertFalse(chain.agent_of(1)['measured_program'])
+        # A process that is gone, or two of one burst, is no agent, and nothing lets it go.
+        child.kill()
+        child.wait(60)
+        self.loads(chain, 2)
+        self.loads(chain, 2)
+        for n in (1, 2):
+            with self.subTest(burst=n), \
+                    self.assertRaises(setup.StepFailed) as refused:
+                chain.ask_burst(n, load)
+            self.assertEqual(refused.exception.step, 'agent')
+        self.assertFalse((chain.agent / 't10-load-2.release').exists())
+        ledger.close()
+
+    def test_s3a_the_witness_is_the_chains_own_read_of_the_run_and_its_loads_records(self):
+        import tui_event
+        chain, host, priv, ledger, _ = self.build()
+        child, row = self.loads(chain, 1)
+        load, proven = dict(size='80x24', events=2, rate=40), dict(process=dict(pid=child.pid, start_time=5))
+        chain.asked[1] = load, proven
+        for k in (1, 2):
+            host.add('public.message', dict(attempt_id=APPENDER_ATTEMPT, native_item_id=f'n{k}', text=f'm4s:{k}:{70 + k} xx'),
+                     APPENDER_ATTEMPT)
+        host.events.append(dict(host.events[-1], seq=host.events[-1]['seq'] + 1, run_id='another'))
+        (chain.agent / 't10-load-1.json').write_text('[[1, 70, 71, 72], [2, 71, 72, 73]]')
+        got = tui_event.read(chain.witness())
+        mine = [e for e in host.events if e['run_id'] == RUN]
+        self.assertEqual(got['rows'], [tui_event.row(e) for e in mine])
+        self.assertEqual([r['marker'] for r in got['rows'][-2:]], [[1, 71], [2, 72]])
+        self.assertEqual((got['run'], got['attempt'], got['through']), (RUN, APPENDER_ATTEMPT, host.events[-1]['seq']))
+        self.assertEqual(got['loads'], [dict(burst=1, asked=load, record=row, seen=proven, ledger=[[1, 70, 71, 72], [2, 71, 72, 73]])])
+        # No ledger, and a stream that stays behind the watermark or broke off, are said, never made up.
+        (chain.agent / 't10-load-1.json').unlink()
+        self.assertEqual(tui_event.read(chain.witness())['loads'][0]['ledger'], [])
+        chain.end = Deadline.after(1)
+        with mock.patch.object(chain, 'snapshot', lambda _run: dict(watermark=host.events[-1]['seq'] + 9)):
+            self.assertIsNone(tui_event.read(chain.witness())['through'])
+        chain.end = Deadline.after(60)
+        with mock.patch.object(chain, 'event_error', 'x'):
+            self.assertIsNone(tui_event.read(chain.witness())['through'])
+        ledger.close()
+
     def test_s2c_the_block_is_made_by_the_producer_itself(self):
         # The one step the other tests answer for: the producer run as the round runs it.
         import tui_setup
@@ -395,7 +484,8 @@ class T10S2CCloneChain(unittest.TestCase):
         known = {'hashlib', 'http.client', 'importlib.machinery', 'importlib.util', 'json', 'os', 'pathlib', 're', 'shutil',
                  'subprocess', 'sys', 'threading', 'time', 'urllib.parse', 'uuid',
                  'candidate_readback', 'collect', 'contextlib', 'deadline', 'judge', 'lifecycle', 'owned', 'phases', 'private',
-                 'proc', 'release', 'rss_poll', 'setup', 'signal', 'socket', 'tui_bind', 'tui_judge', 'tui_path', 'tui_setup'}
+                 'proc', 'release', 'rss_poll', 'setup', 'signal', 'socket', 'tui_bind', 'tui_event', 'tui_judge', 'tui_path',
+                 'tui_setup'}
         for name in ('tui_setup.py', 'tui_round.py', 'fixtures/t10_claude.py', 'fixtures/t10_codex'):
             source = PKG / name
             if name == 'tui_round.py' and not source.exists():
@@ -666,6 +756,9 @@ class T10S2CAgents(unittest.TestCase):
             self.assertEqual(agent.turn('p'), 't10 appender done')
         self.assertEqual([[a[a.index(k) + 1] for k in ('--mode', '--load-id', '--rate', '--count')] for a in ran],
                          [['load', '1', '40', '1300'], ['load', '2', '40', '1300']])
+        # Its process waits for the orchestrator's word and leaves its own ledger (S3-A R2), a run of the load each.
+        self.assertEqual([[a[a.index(k) + 1] for k in ('--release', '--ledger')] for a in ran],
+                         [[str(root / f't10-load-{n}.release'), str(root / f't10-load-{n}.json')] for n in (1, 2)])
         self.assertEqual([i['attempt_id'] for i in ended], ['A'])
 
     def test_s2c_the_reader_delivers_its_receipt_for_its_own_task_alone(self):
@@ -689,8 +782,8 @@ class T10S2CAgents(unittest.TestCase):
                     self.assertEqual(json.loads((Path(d) / 'out.jsonl').read_text())['role'], 't10reader')
 
 
-JUDGED = ('input', 'rss', 'markers', 'anchors', 'cache')
-DEFERRED = ('event', 'windows', 'start_identity')
+JUDGED = ('input', 'event', 'rss', 'markers', 'anchors', 'cache')
+DEFERRED = ('windows', 'start_identity')
 
 
 STEPS = ('children', 'ledger', 'session', 'files', 'slice', 'diagnostics', 'proofs')          # of the end, in order
@@ -2644,7 +2737,7 @@ class T10S2CWindows(unittest.TestCase):
         self.assertEqual(figures['180x40'], dict(
             inputs=1, timeouts=1, p95_ns=None, late_ns=dict(p50=0, p95=0, max=0, over_one_slot=0), span_ns=0,
             rate_hz=None))
-        clauses = self.round.judged(self.model, dict(driver_exit=0, idle=None), None, self.t10.NONCE)
+        clauses = self.round.judged(self.model, dict(driver_exit=0, idle=None), None, self.t10.NONCE, None)
         self.assertEqual(sorted(clauses), sorted(JUDGED))
         self.assertEqual(clauses['cache']['search'], search)
         self.assertEqual(clauses['input']['pace']['status'], 'PASS')
@@ -2658,7 +2751,8 @@ class T10S2CWindows(unittest.TestCase):
             with self.subTest(pace=pace['status'], code=code), \
                     mock.patch.object(self.path, 'input_verdict', lambda _m: dict(good, sizes={})), \
                     mock.patch.object(self.judges, 'pace_clause', lambda _f: dict(pace)):
-                got = self.round.judged(self.model, dict(driver_exit=code, idle=None), None, self.t10.NONCE)
+                got = self.round.judged(self.model, dict(driver_exit=code, idle=None), None, self.t10.NONCE,
+                                        None)
                 self.assertEqual((got['input']['status'], got['input'].get('reason')), want)
                 self.assertTrue(code == 0 or all(c['status'] != 'PASS' for c in got.values()), got)
 
