@@ -1423,13 +1423,14 @@ fn said_only(look: &Look, lines: &[&str]) -> Result<(), String> {
 
 /// What `read` gives once it gives something, within the clause's limit.
 fn until<T>(what: &str, read: impl Fn() -> R<Option<T>>) -> R<T> {
-    let end = Instant::now() + WAIT;
+    until_by(Instant::now() + WAIT, what, read)
+}
+
+fn until_by<T>(end: Instant, what: &str, read: impl Fn() -> R<Option<T>>) -> R<T> {
     loop {
         match read().map_err(|e| format!("{what}: {e}"))? {
             Some(got) => return Ok(got),
-            None if Instant::now() >= end => {
-                return Err(format!("{what}: not within {WAIT:?}").into());
-            }
+            None if Instant::now() >= end => return Err(format!("{what}: not in time").into()),
             None => std::thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -1836,6 +1837,34 @@ fn t07s4b2c_judge_negative_a_look_at_no_rest() -> R {
         );
         assert_eq!(look.is_ok(), ok, "{after:?}");
     }
+    Ok(())
+}
+
+/// S3-29 (T07S3-R-305): a look, or a file, that is good only behind the limit, because looking at it took longer than what was
+/// left, is not in time.
+#[test]
+fn t07s4b2c_judge_negative_a_look_behind_the_limit() -> R {
+    let mut accepted = Vec::new();
+    for (took, ok) in [(QUIET / 10, true), (QUIET * 10, false)] {
+        let end = || Instant::now() + QUIET * 8;
+        let slow = |_: &Look| {
+            std::thread::sleep(took);
+            true
+        };
+        let mut eyes = Eyes::new(3, 20)?;
+        let look = eyes.rest(&|| b"good".to_vec(), &|_| Ok(None), &slow, end());
+        let file = until_by(end(), "a file", || {
+            std::thread::sleep(took);
+            Ok(Some(()))
+        });
+        if (look.is_ok(), file.is_ok()) != (ok, ok) {
+            accepted.push((took, look.is_ok(), file.is_ok()));
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "took, the look, the file: {accepted:?}"
+    );
     Ok(())
 }
 
