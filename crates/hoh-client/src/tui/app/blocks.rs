@@ -30,8 +30,11 @@ use crate::tui::icons::{Icon, IconSet};
 use crate::tui::style::Status;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+
+pub(crate) mod earlier_index;
+use earlier_index::{Index, Walk};
 
 /// Rows of a body an in-list expansion shows at once at most (lead ruling Q16: at most one pane).
 pub(super) const EXPANDED_LINES: usize = 12;
@@ -146,7 +149,19 @@ pub(crate) trait SegmentFetch: Send + Sync + std::fmt::Debug {
 /// `GET /v1/artifacts/{artifact_id}` with one byte Range ([`get_range`]), exact Event pages read by seq
 /// ([`crate::client::exact_events`], within the client's `WAIT`) and the tasks route.
 #[derive(Debug)]
-pub(crate) struct HostFetch(pub(crate) Arc<crate::connection::Connection>);
+pub(crate) struct HostFetch {
+    pub(crate) conn: Arc<crate::connection::Connection>,
+    index: Mutex<Index>,
+}
+
+/// Same call shape as the old tuple struct, so the shell's `block_fetch` stays unchanged (DC-T10E D7).
+#[allow(non_snake_case)]
+pub(crate) fn HostFetch(conn: Arc<crate::connection::Connection>) -> HostFetch {
+    HostFetch {
+        conn,
+        index: Mutex::new(Index::new()),
+    }
+}
 
 impl SegmentFetch for HostFetch {
     fn earlier(
@@ -157,10 +172,10 @@ impl SegmentFetch for HostFetch {
         start: u64,
         end: u64,
     ) -> Result<Vec<u8>, ReaderError> {
-        earlier_bytes(&self.0.host(), run, version, id, start, end)
+        earlier_bytes(&self.conn.host(), &self.index, run, version, id, start, end)
     }
     fn range(&self, segment: &BodySegment, start: u64, end: u64) -> Result<Vec<u8>, ReaderError> {
-        AtHost(self.0.host()).range(segment, start, end)
+        AtHost::new(self.conn.host()).range(segment, start, end)
     }
 
     fn search(
@@ -170,7 +185,7 @@ impl SegmentFetch for HostFetch {
         limit: u32,
         cursor: Option<&str>,
     ) -> Result<ArtifactSearchPage, ReaderError> {
-        AtHost(self.0.host()).search(segment, query, limit, cursor)
+        AtHost::new(self.conn.host()).search(segment, query, limit, cursor)
     }
 
     fn replay(
@@ -179,21 +194,33 @@ impl SegmentFetch for HostFetch {
         seqs: &[u64],
         take: &mut dyn FnMut(&Value) -> Result<(), ReaderError>,
     ) -> Result<(), ReaderError> {
-        AtHost(self.0.host()).replay(run_id, seqs, take)
+        AtHost::new(self.conn.host()).replay(run_id, seqs, take)
     }
 
     fn task_row(&self, run_id: &str, task_id: &str) -> Result<String, ReaderError> {
-        AtHost(self.0.host()).task_row(run_id, task_id)
+        AtHost::new(self.conn.host()).task_row(run_id, task_id)
     }
 
     fn probe(&self, artifact_id: &str, sha256: &str) -> Result<u64, ReaderError> {
-        AtHost(self.0.host()).probe(artifact_id, sha256)
+        AtHost::new(self.conn.host()).probe(artifact_id, sha256)
     }
 }
 
-/// The sources of one host (a job's: [`run_job`]).
+/// The sources of one host (a job's: [`run_job`]). One copy keeps its index for every page of that job.
 #[derive(Debug)]
-struct AtHost(HostInfo);
+struct AtHost {
+    host: HostInfo,
+    index: Mutex<Index>,
+}
+
+impl AtHost {
+    fn new(host: HostInfo) -> Self {
+        Self {
+            host,
+            index: Mutex::new(Index::new()),
+        }
+    }
+}
 
 impl SegmentFetch for AtHost {
     fn earlier(
@@ -204,11 +231,17 @@ impl SegmentFetch for AtHost {
         start: u64,
         end: u64,
     ) -> Result<Vec<u8>, ReaderError> {
-        earlier_bytes(&self.0, run, version, id, start, end)
+        earlier_bytes(&self.host, &self.index, run, version, id, start, end)
     }
     fn range(&self, segment: &BodySegment, start: u64, end: u64) -> Result<Vec<u8>, ReaderError> {
-        get_range(&self.0, &segment.artifact_id, &segment.sha256, start, end)
-            .map_err(|failure| failure.reader())
+        get_range(
+            &self.host,
+            &segment.artifact_id,
+            &segment.sha256,
+            start,
+            end,
+        )
+        .map_err(|failure| failure.reader())
     }
 
     fn search(
@@ -218,12 +251,12 @@ impl SegmentFetch for AtHost {
         limit: u32,
         cursor: Option<&str>,
     ) -> Result<ArtifactSearchPage, ReaderError> {
-        crate::artifact::search_page(&self.0, &segment.artifact_id, query, limit, cursor)
+        crate::artifact::search_page(&self.host, &segment.artifact_id, query, limit, cursor)
             .map_err(|failure| failure.reader())
     }
 
     fn probe(&self, artifact_id: &str, sha256: &str) -> Result<u64, ReaderError> {
-        crate::artifact::probe_length(&self.0, artifact_id, sha256)
+        crate::artifact::probe_length(&self.host, artifact_id, sha256)
             .map_err(|failure| failure.reader())
     }
 
@@ -234,11 +267,11 @@ impl SegmentFetch for AtHost {
         take: &mut dyn FnMut(&Value) -> Result<(), ReaderError>,
     ) -> Result<(), ReaderError> {
         let deadline = std::time::Instant::now() + crate::client::WAIT;
-        crate::client::exact_events(&self.0, run_id, seqs, deadline, take)
+        crate::client::exact_events(&self.host, run_id, seqs, deadline, take)
     }
 
     fn task_row(&self, run_id: &str, task_id: &str) -> Result<String, ReaderError> {
-        resolve_task(&self.0, run_id, task_id).and_then(|(pieces, _)| match pieces.first() {
+        resolve_task(&self.host, run_id, task_id).and_then(|(pieces, _)| match pieces.first() {
             Some(Piece::Text { text, .. }) => Ok(text.clone()),
             _ => Err(ReaderError {
                 kind: ReaderErrorKind::UnexpectedResponse,
@@ -254,6 +287,7 @@ impl SegmentFetch for AtHost {
 /// discontiguous or missing source is an error, never an empty successful page.
 fn earlier_bytes(
     host: &HostInfo,
+    index: &Mutex<Index>,
     run: Option<&str>,
     version: u64,
     id: &str,
@@ -265,10 +299,15 @@ fn earlier_bytes(
         || "/v1/project/events".to_owned(),
         |run| format!("/v1/runs/{}/events", encode(run)),
     );
+    let walk = Walk {
+        index,
+        pid: host.pid,
+        socket: &host.socket,
+    };
     earlier_with(
-        &mut |before| {
+        &mut |before, limit| {
             let path = format!(
-                "{route}?limit=100&order=desc&before_seq={before}&watermark={version}&kinds=public.message,public.tool_started,public.tool_completed"
+                "{route}?limit={limit}&order=desc&before_seq={before}&watermark={version}&kinds=public.message,public.tool_started,public.tool_completed"
             );
             let reply =
                 call(host, "GET", &path, None).map_err(|e| crate::artifact::fail_io(e).reader())?;
@@ -283,8 +322,8 @@ fn earlier_bytes(
         run,
         version,
         id,
-        start,
-        end,
+        start..end,
+        Some(&walk),
     )
 }
 
@@ -303,19 +342,21 @@ fn text_bytes(bytes: Vec<u8>, at: u64, artifact_id: &str) -> Result<Vec<u8>, Rea
     }
 }
 
-/// [`earlier_bytes`] over its two sources: `page(before)` is one Run Event page (CR-062 E: newest first, events
-/// before `before`, pinned at `version`), `range(object, sha256, first, last)` one artifact Range read. Bytes
+/// [`earlier_bytes`] over its two sources: `page(before, limit)` is one Run Event page (CR-062 E: newest first,
+/// events before `before`, pinned at `version`), `range(object, sha256, first, last)` one artifact Range read. Bytes
 /// `[start, end)` of block `id` at `version`: each range from the newest part that covers it (a later part at the same
-/// offset replaces an earlier one, as the ascending stream does).
+/// offset replaces an earlier one, as the ascending stream does). `walk`, when present, only chooses where the next
+/// page starts; the byte and error rules are the ones below.
 pub(crate) fn earlier_with(
-    page: &mut dyn FnMut(u64) -> Result<Value, ReaderError>,
+    page: &mut dyn FnMut(u64, u32) -> Result<Value, ReaderError>,
     range: &mut RangeRead<'_>,
     run: Option<&str>,
     version: u64,
     id: &str,
-    start: u64,
-    end: u64,
+    span: std::ops::Range<u64>,
+    walk: Option<&Walk<'_>>,
 ) -> Result<Vec<u8>, ReaderError> {
+    let (start, end) = (span.start, span.end);
     let bad = |reason: &str| ReaderError {
         kind: ReaderErrorKind::UnexpectedResponse,
         detail: format!("{id}: {reason}"),
@@ -324,7 +365,16 @@ pub(crate) fn earlier_with(
     let mut bytes = vec![0; usize::try_from(end - start).map_err(|_| bad("part length"))?];
     let mut needed = end;
     while needed > start {
-        let page = page(before)?;
+        let limit = match walk {
+            Some(walk) => {
+                let (request, limit) = walk.prepare(run, version, id, before, needed, start);
+                before = request;
+                limit
+            }
+            None => 100,
+        };
+        let asked = before;
+        let page = page(before, limit)?;
         if page["watermark"] != version {
             return Err(bad("wrong page watermark"));
         }
@@ -332,70 +382,92 @@ pub(crate) fn earlier_with(
             .as_array()
             .filter(|v| !v.is_empty())
             .ok_or_else(|| bad("missing earlier part"))?;
+        let mut parts = Vec::new();
         for event in items {
-            let seq = event["seq"]
-                .as_u64()
-                .filter(|s| *s < before)
-                .ok_or_else(|| bad("non-progressing event page"))?;
+            let seq = event["seq"].as_u64().filter(|s| *s < before);
+            let Some(seq) = seq else {
+                if needed > start {
+                    return Err(bad("non-progressing event page"));
+                }
+                break;
+            };
             before = seq;
             let payload = &event["payload"];
             if payload["block_id"] != id || event["run_id"].as_str() != run {
                 continue;
             }
             let offset = payload["first_offset"].as_u64().unwrap_or(0);
-            if offset >= needed {
+            parts.push((seq, offset));
+            if needed == start || offset >= needed {
                 continue;
             }
             let lo = offset.max(start);
             let target = &mut bytes[(lo - start) as usize..(needed - start) as usize];
-            if let Some(text) = payload["text"].as_str() {
-                let range = (lo - offset) as usize..(needed - offset) as usize;
-                let slice = text
-                    .as_bytes()
-                    .get(range)
-                    .ok_or_else(|| bad("inline gap"))?;
-                target.copy_from_slice(slice);
-            } else {
-                let mut at = offset;
-                for r in payload["refs"]
-                    .as_array()
-                    .ok_or_else(|| bad("no segment references"))?
-                {
-                    let len = r["bytes"]
-                        .as_u64()
-                        .ok_or_else(|| bad("no segment length"))?;
-                    let last = at
-                        .checked_add(len)
-                        .ok_or_else(|| bad("segment length overflow"))?;
-                    let (a, b) = (at.max(lo), last.min(needed));
-                    if a < b {
-                        if !registered_text(r) {
-                            return Err(ReaderError {
-                                kind: ReaderErrorKind::NotText,
-                                detail: id.to_owned(),
-                            });
-                        }
-                        let object = r["artifact_id"].as_str().ok_or_else(|| bad("no object"))?;
-                        let sha = r["sha256"].as_str().ok_or_else(|| bad("no sha"))?;
-                        let data = text_bytes(range(object, sha, a - at, b - at - 1)?, a, object)?;
-                        if data.len() as u64 != b - a {
-                            return Err(bad("short segment"));
-                        }
-                        target[(a - lo) as usize..(b - lo) as usize].copy_from_slice(&data);
-                    }
-                    at = last;
-                }
-                if at < needed {
-                    return Err(bad("segment gap"));
-                }
-            }
+            cover(payload, id, offset, lo, needed, target, range)?;
             needed = lo;
-            if needed == start {
-                break;
-            }
+        }
+        if let Some(walk) = walk {
+            walk.remember(run, version, id, asked, before, &parts);
         }
     }
     Ok(bytes)
+}
+
+/// Copy the part at `offset` into `target`, the still-needed slice `[lo, needed)`.
+fn cover(
+    payload: &Value,
+    id: &str,
+    offset: u64,
+    lo: u64,
+    needed: u64,
+    target: &mut [u8],
+    range: &mut RangeRead<'_>,
+) -> Result<(), ReaderError> {
+    let bad = |reason: &str| ReaderError {
+        kind: ReaderErrorKind::UnexpectedResponse,
+        detail: format!("{id}: {reason}"),
+    };
+    if let Some(text) = payload["text"].as_str() {
+        let span = (lo - offset) as usize..(needed - offset) as usize;
+        let slice = text.as_bytes().get(span).ok_or_else(|| bad("inline gap"))?;
+        target.copy_from_slice(slice);
+    } else {
+        let mut at = offset;
+        for row in payload["refs"]
+            .as_array()
+            .ok_or_else(|| bad("no segment references"))?
+        {
+            let len = row["bytes"]
+                .as_u64()
+                .ok_or_else(|| bad("no segment length"))?;
+            let last = at
+                .checked_add(len)
+                .ok_or_else(|| bad("segment length overflow"))?;
+            let (a, b) = (at.max(lo), last.min(needed));
+            if a < b {
+                if !registered_text(row) {
+                    return Err(ReaderError {
+                        kind: ReaderErrorKind::NotText,
+                        detail: id.to_owned(),
+                    });
+                }
+                let object = row["artifact_id"]
+                    .as_str()
+                    .ok_or_else(|| bad("no object"))?;
+                let sha = row["sha256"].as_str().ok_or_else(|| bad("no sha"))?;
+                let data = text_bytes(range(object, sha, a - at, b - at - 1)?, a, object)?;
+                if data.len() as u64 != b - a {
+                    return Err(bad("short segment"));
+                }
+                target[(a - lo) as usize..(b - lo) as usize].copy_from_slice(&data);
+            }
+            at = last;
+        }
+        if at < needed {
+            return Err(bad("segment gap"));
+        }
+    }
+    Ok(())
 }
 
 /// The line under a block whose read met a 403 or was stopped by the stale connection (M4-T05 S5a-2, lead ruling Q2):
@@ -5297,7 +5369,7 @@ pub(crate) fn run_job(
                     evidence_id,
                 } => resolve_binding(host, &run_id, &evidence_id),
                 Need::Probe { .. } | Need::Observed => {
-                    resolve_with(&AtHost(host.clone()), &tag, &need)
+                    resolve_with(&AtHost::new(host.clone()), &tag, &need)
                         .unwrap_or_else(|| unreachable!("it resolves through its source"))
                 }
             },
@@ -5309,7 +5381,7 @@ pub(crate) fn run_job(
                     "status error".to_owned(),
                     "没有项目，无法复制到文件".to_owned(),
                 ],
-                Some(project) => run_copy(project, &AtHost(host.clone()), spawner, &source),
+                Some(project) => run_copy(project, &AtHost::new(host.clone()), spawner, &source),
             };
             JobDone::Copied { tag, lines }
         }

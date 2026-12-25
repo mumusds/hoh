@@ -1322,13 +1322,13 @@ fn s5b12_fix3_note1_an_earlier_part_is_text_by_its_text_kind_only() {
         let part = json!({"seq": 4, "run_id": "R", "kind": "public.tool_started",
             "payload": {"block_id": "t1", "first_offset": 0, "refs": [row]}});
         let read = super::super::super::blocks::earlier_with(
-            &mut |_| Ok(json!({"watermark": 9, "items": [part.clone()]})),
+            &mut |_, _| Ok(json!({"watermark": 9, "items": [part.clone()]})),
             &mut |object, _, a, b| store.slice(object, a, b),
             Some("R"),
             9,
             "t1",
-            0,
-            body.len() as u64,
+            0..body.len() as u64,
+            None,
         );
         let want = if text {
             Ok(body.as_bytes().to_vec())

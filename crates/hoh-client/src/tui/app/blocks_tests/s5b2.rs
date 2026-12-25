@@ -204,13 +204,13 @@ impl SegmentFetch for Store {
     ) -> Result<Vec<u8>, ReaderError> {
         self.permit();
         super::super::blocks::earlier_with(
-            &mut |before| Ok(self.page(run, version, before)),
+            &mut |before, _limit| Ok(self.page(run, version, before)),
             &mut |object, _sha, a, b| self.slice(object, a, b),
             run,
             version,
             id,
-            start,
-            end,
+            start..end,
+            None,
         )
     }
 
