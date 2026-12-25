@@ -1,5 +1,5 @@
 //! What the S3 clauses ([`super::clauses`]) take from the committed width tables: the clusters they type, and the columns of
-//! any text, by the independent classifier (`tools/width-oracle`).
+//! any text and the rows it breaks into, by the independent classifier (`tools/width-oracle`); and the texts of docs03.
 
 use super::{transport, world};
 use crate::pty::R;
@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use unicode_segmentation::UnicodeSegmentation;
+
+const DOCS_SHA256: &str = "4a430adc9db1c4475002487d4223139c36fc82309f7a2a925fef28b3335e3e6d";
 
 #[derive(Clone, Debug)]
 pub(super) struct Item {
@@ -23,7 +25,7 @@ pub(super) struct Picked {
     pub(super) fallback: Item,
 }
 
-pub(super) fn fixtures() -> PathBuf {
+fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")
 }
 
@@ -65,8 +67,8 @@ pub(super) fn picked() -> R<Picked> {
     })
 }
 
-/// The first one-grapheme sequence of the width tables that has a combining mark and is safe on every path, and the first
-/// that has the reason `neighbour-dependent-span` on one.
+/// The first one-grapheme sequence of the width tables that has a combining mark and no ASCII, which hoh's own words are made
+/// of (S3-25), and is safe on every path, and the first that has the reason `neighbour-dependent-span` on one.
 fn walk_tables(tables: &[RawCommittedTable]) -> R<(Item, Item)> {
     let (mut combining, mut fallback) = (None, None);
     for item in tables[0].sequences.keys() {
@@ -88,7 +90,8 @@ fn walk_tables(tables: &[RawCommittedTable]) -> R<(Item, Item)> {
             })
         };
         let safe = seen.iter().all(|o| o.unsafe_reasons.is_empty());
-        if combining.is_none() && safe && text.chars().any(combining_mark) {
+        let ours = text.chars().any(|c| c.is_ascii());
+        if combining.is_none() && safe && !ours && text.chars().any(combining_mark) {
             combining = made();
         }
         let reason = "neighbour-dependent-span";
@@ -102,10 +105,10 @@ fn walk_tables(tables: &[RawCommittedTable]) -> R<(Item, Item)> {
     ))
 }
 
-/// The characters of `items` that hoh's own words do not have.
+/// The scalars of `items`, all of them: the items are such that hoh's own words have none (S3-25).
 pub(super) fn scalars(items: &[&Item]) -> Vec<String> {
     let chars = items.iter().flat_map(|item| item.text.chars());
-    chars.filter(|c| !c.is_ascii()).map(String::from).collect()
+    chars.map(String::from).collect()
 }
 
 /// Unicode combining class > 0 for nonspacing marks: first and last of each run. Not a width function and not a cluster list.
@@ -171,6 +174,95 @@ pub(super) fn pieces(text: &str) -> Pieces {
 
 /// Texts one behind the other, each with its columns.
 pub(super) type Pieces = Vec<(String, u16)>;
+
+pub(super) fn text_of(pieces: &Pieces) -> String {
+    let text = pieces.iter().map(|(text, _)| text.as_str());
+    text.collect::<String>().trim_end_matches(' ').to_owned()
+}
+
+/// `pieces` in rows of `width` columns, as hoh breaks them: before a word that does not fit, and in a word longer than a
+/// row where the row is full. A blank that no longer fits is gone.
+pub(super) fn wrapped(pieces: Pieces, width: u16) -> Vec<Pieces> {
+    let blank = |(text, _): &(String, u16)| text == " " || text == "\n";
+    let (mut rows, mut x) = (vec![Pieces::new()], 0);
+    for (i, piece) in pieces.iter().enumerate() {
+        let begins = !blank(piece) && (i == 0 || blank(&pieces[i - 1]));
+        let word = pieces[i..].iter().take_while(|piece| !blank(piece));
+        let due: u16 = match begins {
+            true => word.map(|(_, span)| span).sum(),
+            false => piece.1,
+        };
+        if x > 0 && x + due > width {
+            rows.push(Pieces::new());
+            x = 0;
+            if blank(piece) {
+                continue;
+            }
+        }
+        if let (1.., Some(row)) = (piece.1, rows.last_mut()) {
+            row.push(piece.clone());
+            x += piece.1;
+        }
+    }
+    rows
+}
+
+/// `text` in one row of `width` columns: whole, or the longest beginning that leaves room for the `…` behind it.
+pub(super) fn cut(text: &str, width: u16) -> Pieces {
+    let (all, mark) = (pieces(text), pieces("…"));
+    let columns = |pieces: &[(String, u16)]| pieces.iter().map(|(_, span)| span).sum::<u16>();
+    if columns(&all) <= width {
+        return all;
+    }
+    let fits = |n: &usize| columns(&all[..*n]) + columns(&mark) <= width;
+    let kept = (0..all.len()).rev().find(fits).unwrap_or(0);
+    [&all[..kept], &mark].concat()
+}
+
+pub(super) fn docs_paragraph() -> R<String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/03-ux.md");
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let digest = world::sha256_hex(&bytes);
+    if digest != DOCS_SHA256 {
+        return Err(format!("docs/03-ux.md sha256 {digest}, the literal is {DOCS_SHA256}").into());
+    }
+    let text = String::from_utf8(bytes)?;
+    let mut lines = text.lines();
+    if !lines.any(|line| line == "## 默认 Workspace") {
+        return Err("docs/03-ux.md has no heading 默认 Workspace".into());
+    }
+    lines
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "no body paragraph under 默认 Workspace".into())
+}
+
+pub(super) fn ui_glyphs() -> R<Vec<String>> {
+    let path = fixtures().join("terminal-width/ui-glyphs.json");
+    let doc: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let list = doc["glyphs"].as_array().ok_or("glyphs")?;
+    let mut glyphs = Vec::with_capacity(list.len());
+    for glyph in list {
+        let text = glyph["glyph"].as_str().ok_or("glyph")?.to_owned();
+        if text.is_ascii() {
+            return Err(format!("ui glyph {text:?} is ASCII").into());
+        }
+        // U+FEFF is a BOM in hoh-core literals, not a drawn UI or border glyph. The width oracle
+        // excludes that one source and still requires every other glyph to be drawn as itself.
+        if text == "\u{feff}" {
+            let sources = glyph["sources"].as_array().ok_or("FEFF sources")?;
+            if sources.len() != 1 || sources[0] != "literal:hoh-core" {
+                return Err(format!("U+FEFF sources changed: {sources:?}").into());
+            }
+            continue;
+        }
+        glyphs.push(text);
+    }
+    if glyphs.is_empty() {
+        return Err("ui-glyphs list is empty".into());
+    }
+    Ok(glyphs)
+}
 
 /// S3-25 (T07S3-R-303): every scalar of an item is asked for, its base too; none is ASCII, as hoh's own words are.
 #[test]
