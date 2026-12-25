@@ -1099,7 +1099,9 @@ class Release(unittest.TestCase):
                 patch.object(measure, 'real_state', return_value=dict(units={}, hosts=[])), \
                 patch.object(measure.setup, 'Chain', return_value=chain), \
                 patch.object(measure.t05_round, 'run', run_round), \
-                patch.object(measure.tui_round.Round, 'run'):     # no phase ran before this one: it would refuse, and say so
+                patch.object(measure.tui_round.Round, 'run'), \
+                patch.object(measure.paste_round, 'run', lambda *a: dict(status='PASS')), \
+                patch.object(collect, 'paste_record'):   # the rounds after it have tests of their own (S2-C, M4-T07 S5b)
             if writer in ('omitted', 'no gate'):
                 kwargs = {} if writer == 'omitted' else dict(lock_context=dict(exec_id=collect.begin(ev)['exec_id']))
                 with patch.dict(os.environ, HOH_M4_FEASIBILITY='0'), deadline.Handler(release.Interrupted):
@@ -1115,12 +1117,14 @@ class Release(unittest.TestCase):
         from test_m4measure import S0DeriveUnchanged, compared_reference
         import collect, reference
 
-        # SHA-256 of the complete ordered non-T05 JSONL bytes from 5197295fa's derive,
-        # using S0's passing SSE inputs. Include the final newline and every detail field.
-        clean = 'd6c67282a9bd16d3efbf13b16400a277c49b4e77166635307257d6bd95a84914'
-        incomplete = 'ea326f7c5b4e530ae0785dfe0761456db9779e3dbc283ab16e207a10145da2ac'
-        unadmitted = '10932d2bc49bc21a811fd737d2100d24e034b003ad524f42cacd1dd83e0c5f38'
-        mismatch = 'e0f6de21cfa353bf01514d120e396a1e71c3a7b0c0cddab79563b07291a04d5f'
+        # SHA-256 of the complete ordered JSONL bytes of the rows that are neither T05's nor TEST-015-03's, from
+        # 5197295fa's derive, using S0's passing SSE inputs. Include the final newline and every detail field.
+        # TEST-015-03 is delivered since M4-T07 S5b: its rows are in test_m4measure_paste.py, and these digests were
+        # taken again without them on the commit before it, beside the old ones, so every other row is unchanged.
+        clean = 'e0116fd0d0d75022b589ea8f7ea5917c3535aa281bfacbbc98da0c86fcae6d21'
+        incomplete = '23421fe650ab9870c540183e83478b1337de357c6f23c080aa21faab68fde18e'
+        unadmitted = 'f166ec23f0cc393e9b79f46d0ee7c410c1509ffde6e20fa1a96f9ea0ee413f5f'
+        mismatch = 'f358de53ad6c26d3877f2df77f7cdf531d5d0def6d0e68adcea4efa3108b481b'
         passed = [('PASS', None)] * 8
         invalid = [('FAIL', 'OBSERVATION_INVALID')] * 8
         missing = [('FAIL', 'DEBUG_ROW_MISSING')] * 8
@@ -1151,20 +1155,20 @@ class Release(unittest.TestCase):
             ('ninth kind', dict(ninth=True), invalid, 1, clean),
             ('no round', dict(no_round=True), [('FAIL', 'SUBSCENARIO_MISSING')] * 8, 1, clean),
             ('teardown', dict(unproven='teardown'), [('FAIL', 'CLEANUP_UNPROVEN')] * 8, 1,
-             '076a032136f0b195bafbcf776e1b82c82259f1d40763635f25a53833afe2dcce'),
+             'cb821c2b2a71c22417a1ef78019dd58bc9c24dee0bee799c7a94424cbbe3bc95'),
             ('admission', dict(unproven='admission'), unproven, 1, unadmitted),
             ('empty verdict', dict(empty_verdict=True), unproven, 1, unadmitted),
             ('reference missing', dict(missing=True), bad_ref, 1, incomplete),
             ('reference truncated', dict(corrupt='truncated'), bad_ref, 1, incomplete),
             ('reference damaged', dict(mismatch=True, corrupt=True), bad_ref, 1, incomplete),
             ('LOCK_INHERITANCE_FAILED', dict(lock_failure=True), bad_ref, 1,
-             'ca7997b4bef92146c82eea11f112b31f8a8a0775909b5bf2189cf8ee8ce3c0de'),
+             'd4abbf477efc96235808150d532d131976e3ac064c0b26dae536298af2f5c784'),
             ('mismatch', dict(mismatch=True), skipped, 78, mismatch),
             ('mismatch without round', dict(mismatch=True, no_round=True), skipped, 78, mismatch),
             ('mismatch with slow tool', dict(mismatch=True, capture=dict(slow=6)),
              skipped[:2] + [('FAIL', 'FIRST_SCREEN_P95')] + skipped[3:], 1, mismatch),
             ('refused with mismatch', dict(mismatch=True, no_round=True, phase=('measure', 'PHASE_REFUSED')),
-             failed, 1, '1aa34996509b79eadd0e61c86493b66e6eede8d0c1fbcbf65ecf361619a03feb'),
+             failed, 1, '25015bb23ca521c4f7133c46057aec9af96aa5b16dcb59005a4bcdba9ed50942'),
         ]
         for i, name in enumerate(DEBUG):
             rows = debug()
@@ -1177,48 +1181,48 @@ class Release(unittest.TestCase):
 
         # A plain debug cargo failure is already in its debug rows. Backfill does not
         # prevent measure except on timeout. A workload exit alone still needs per-kind clocks.
-        measure_exit = 'c23bfdfc3c5199f605e179dbf1baad561955c886f28ca6b81c4715cfba5dbcdf'
+        measure_exit = '054e1debd832c01bc7b29731f1aec858dea88ed5f3d3a4c0a38597be61cb9f83'
         for phase, cause, expected, code, others in [
             ('debug_integration', None, passed, 0, clean),
             ('debug_integration', 'PHASE_FAULT', failed, 1,
-             '789571be78a0736ee4118360a2ec43779acf8b9584cf712f3081e229ea9abcbb'),
+             '09ce2585c20124dd710fa16f7a2b14ba820cc4afc58fbaa8db0aa2daaf989718'),
             ('debug_integration', 'PHASE_TIMEOUT', timeout, 1,
-             'cffe197c7dcd38b700e1640829d82cc19ead316b52377f944c39f1a77e1503ba'),
+             '43f996431759414eafe3dc1f78bc7c4c684a4f5f7949000129114ef1909a1137'),
             ('debug_integration', 'cancelled_by', passed, 0, clean),
             ('release_build', None, failed, 1,
-             'f94e8e8d531ff2e877710e6f0137eda4d80f507d004ef8b261e3b0ec7072c096'),
+             'd7b384308d6bfdd26bd4e7854664972a1607f2028bd09683b0335326bb57cb6e'),
             ('release_build', 'PHASE_FAULT', failed, 1,
-             'defec15e9ce2648875fd0844bed5518138ca4e54754537e09c3a7a696921617d'),
+             'fb6816d7d1c2e41e5a03c682784b37ddaa820fe17c7eb3f4905467ef2c91689e'),
             ('release_build', 'PHASE_TIMEOUT', timeout, 1,
-             '78459f5762e14409372d70e3a074e03ba2bb8f51edf59a3fd594590a94ac3413'),
+             'd3c7d0942c2fa8fcd08dfe068b0d7832c29070f9904ed2a6f78cb74d37d919bf'),
             ('release_build', 'cancelled_by', failed, 1,
-             'f94e8e8d531ff2e877710e6f0137eda4d80f507d004ef8b261e3b0ec7072c096'),
+             'd7b384308d6bfdd26bd4e7854664972a1607f2028bd09683b0335326bb57cb6e'),
             ('fixture_verify', None, failed, 1,
-             'c071ea4e0846cac278422e069fd37c7d6a5f8360a358ab19bb356c71485baa5f'),
+             '2faff42d9eb7dfd3fdad62b7591b19a1da681fffa4d42e25dd25a15403015cb5'),
             ('fixture_verify', 'PHASE_FAULT', failed, 1,
-             'a6dc770a29217f59ff15fbe6672b3e3d7a860c6075bb33514a750c87ab0afcff'),
+             '564d3af084c6c2b68a05359f2d6046aa4b83951afa17d8e6b766b26d99b0f17f'),
             ('fixture_verify', 'PHASE_TIMEOUT', timeout, 1,
-             '854529e710c9575928a32d665e1ab54f77cd222d5f51bbf6119aa55890b8023f'),
+             'd3af582a469064f8e99f5a4aee65bcbf2e82ba04c2c759cb72b4332fbf9976bc'),
             ('fixture_verify', 'cancelled_by', failed, 1,
-             'c071ea4e0846cac278422e069fd37c7d6a5f8360a358ab19bb356c71485baa5f'),
+             '2faff42d9eb7dfd3fdad62b7591b19a1da681fffa4d42e25dd25a15403015cb5'),
             ('backfill', None, passed, 1,
-             '8f4f369eb444b85e5ce6940cc6dd8fbb65a3485a34e8692392796568bd664f3a'),
+             'e050b4adf02791c07b90a396ebf18ea8325bbc123989a10cec7a14155302a052'),
             ('backfill', 'PHASE_FAULT', passed, 1,
-             'e60f731490fa140831c3e7582c3e8060442a5ca20dd161ebfe946f78523ad579'),
+             'a8b087db16a1d2b7d7398d51dfd98331583f2601d16b774ce219f7bdf7b7bdcc'),
             ('backfill', 'PHASE_TIMEOUT', timeout, 1,
-             'eedbcebb934235cb8a9431b948d75fbfda6298e80fc2106e8b574711791c55db'),
+             '893cc6ebf9b8bb5734ade1ed505a5b80b65968e8dbf504958de488fb28fd2878'),
             ('backfill', 'cancelled_by', passed, 1,
-             '8f4f369eb444b85e5ce6940cc6dd8fbb65a3485a34e8692392796568bd664f3a'),
+             'e050b4adf02791c07b90a396ebf18ea8325bbc123989a10cec7a14155302a052'),
             ('measure', None, passed, 1, measure_exit),
             ('measure', 'PHASE_FAULT', failed, 1,
-             'f823feb4166315c7a00744331d803957f1d12180dad8bf8b058508849069eb9f'),
+             '01798db20a1b80506859a6a26ab284bb6edf613ceca645d36341792c11bb45f6'),
             ('measure', 'PHASE_TIMEOUT', timeout, 1,
-             '9ea15427022549f466bdf2ccc55d15e261f604d901c060f85d4e5991b0d12d35'),
+             '52a9b6903d06db946224691c36eb711a4455faf5195cc33c58f705619ba6c952'),
             ('measure', 'cancelled_by', failed, 1, measure_exit),
             ('measure', 'PHASE_RESIDUE', failed, 1,
-             'a110b2f71379d1adb725967ea0158fb565786f07202896bcf32cf2c5949ee3e4'),
+             '7aa8fb27eaa55e1b4f187125bda57aa71f5efdaf7f04d01a3c6225be67f42ceb'),
             ('measure', 'PHASE_REFUSED', failed, 1,
-             'c61e301b5df2a7f87bea7a96644d81eb465a196c6e4b3d8cd2026378266ef62e'),
+             '88449df9ccaf3304c26c40aa539651abb7634867767f56a1641512edf8a9a1cf'),
         ]:
             cases.append((f'{phase}/{cause}', dict(phase=(phase, cause)), expected, code, others))
         cases.append(('measure/slow tool', dict(phase=('measure', None), capture=dict(slow=6),
@@ -1278,11 +1282,11 @@ class Release(unittest.TestCase):
             actual = [(r['status'], json.loads(r.get('detail', '{}')).get('reason')) for r in blocks]
             self.assertEqual((rc, stamp, actual), (code, wanted, expected))
             lines = (ev / 'test-results.jsonl').read_bytes().splitlines(keepends=True)
-            other = [line for line in lines if json.loads(line)['test_id'] != 'TEST-012-01']
+            other = [line for line in lines if json.loads(line)['test_id'] not in ('TEST-012-01', 'TEST-015-03')]
             if lock_failure:
                 reasons = [json.loads(r['detail'])['reason'] for r in map(json.loads, other)
                            if r['name'] == 'm4_measure::reference']
-                self.assertEqual(reasons, ['LOCK_INHERITANCE_FAILED'] * 5)
+                self.assertEqual(reasons, ['LOCK_INHERITANCE_FAILED'] * 4)
             self.assertEqual(hashlib.sha256(b''.join(other)).hexdigest(), digest)
 
             targets = ('m4-measurements.json', 'm4-environment.json', 'm4-samples.jsonl')

@@ -1552,9 +1552,11 @@ class T10S2TuiJudge(unittest.TestCase):
         def derived(gate, status):
             # Keep the success-path control complete after Q12 adds the eight T05 obligations.
             from test_m4measure import compared_reference
+            from test_m4measure_paste import place as place_paste
             from test_m4measure_t05 import Release
             ev, rec = Release.gate(self)
             collect.subrecord(ev, 't05', rec, sorted((ev / 'm4/t05/expected').iterdir()))
+            place_paste(ev)   # TEST-015-03's release sub-case, delivered since M4-T07 S5b
             for name, more in (('reference', compared_reference()), ('admission', {'ok': True, 'verdict': {'status': 'OK'}}),
                                ('teardown', {'ok': True})):
                 collect.subrecord(ev, name, dict(gate=True, mode='gate', **more), [])

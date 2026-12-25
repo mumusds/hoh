@@ -2789,6 +2789,10 @@ def compared_reference(mismatch=False):
 BLOCKS=('message','task','tool','diff','test','evidence','decision','handoff')
 
 
+# TEST-015-03's evaluated release row (M4-T07 S5b), synthetic as the rows above.
+PASTE_ROW={'test_id':'TEST-015-03','subscenario':'paste_rss','path':'direct','status':'PASS'}
+
+
 def block_evaluation():
     return dict(status='PASS',kinds={k:dict(status='PASS') for k in BLOCKS})
 
@@ -2829,6 +2833,8 @@ class ReleaseDerivation(unittest.TestCase):
         if release is None:
             release=[{'test_id':'TEST-064-05','subscenario':s,'path':p,'status':'PASS'}
                      for s in ('sse_fast','sse_slow','sse_reconnect','sse_conflict') for p in ('service','scope')]
+            # TEST-015-03 is delivered since M4-T07 S5b: complete release rows hold its row too.
+            release.append(dict(PASTE_ROW))
         opts={'wrapped':True,'reference':compared_reference(),'t05':block_evaluation(),'teardown':{'ok':True},'admission_record':{'ok':True,'verdict':{'status':'OK'}}}
         opts.update(kw)
         return d.derive(debug,release,**opts)
@@ -6783,8 +6789,31 @@ class MeasuredRowShape(unittest.TestCase):
 class S0DeriveUnchanged(unittest.TestCase):
     """M4-T10 S0 (2): S0 registers no release obligation and produces no release PASS. derive() gives the rows it gave
     on main 908d812b before S0 (captured there: .hoh-dev/self-tests/m4t10/s0/baseline-derive-908d812b.txt). The
-    slice that delivers one of these obligations changes REQUIRED and this expectation in the same commit, on purpose."""
-    NOT_DELIVERED=('TEST-015-03','TEST-015-05','TEST-064-01','TEST-064-02')
+    slice that delivers one of these obligations changes REQUIRED and this expectation in the same commit, on purpose.
+    M4-T07 S5b delivered TEST-015-03: its debug names and its paste RSS row stand here in place of its NOT_DELIVERED row;
+    every other row is still main's."""
+    NOT_DELIVERED=('TEST-015-05','TEST-064-01','TEST-064-02')
+    DELIVERED_015_03=tuple('test_015_03_'+n for n in (
+        'a_non_send_input_command_padded_with_json_whitespace_to_3_mib_is_400_before_any_write',
+        'a_prompt_text_that_would_overflow_its_frame_or_the_context_budget_is_carried_as_a_file',
+        'a_refused_request_keeps_the_draft_and_writes_nothing',
+        'an_8_mib_send_input_is_read_to_its_limit_and_one_byte_more_is_400',
+        'an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_input_explicitly',
+        'an_unreadable_file_or_a_digest_mismatch_rejects_the_input_explicitly',
+        'each_adapter_sends_inline_up_to_256_kib_and_a_reference_for_1_mib',
+        'equal_segments_at_two_offsets_are_shown_and_exported_by_offset',
+        'focus_expands_the_accepted_text_of_a_file_delivery_for_each_adapter',
+        'legal_paste_ctrl_c_and_slash_are_data',
+        'low_space_before_the_file_keeps_an_accepted_input_queued_with_the_diagnostic',
+        'paste_of_exactly_one_mib_waits_for_enter_and_one_byte_more_is_refused',
+        'paste_split_at_utf8_crlf_and_marker_boundaries',
+        'the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_its_reference_once_after_low_space',
+        'the_same_text_twice_is_two_blocks_in_workspace_and_focus_and_a_replay_adds_none',
+        'two_inputs_with_the_same_text_keep_two_blocks_and_a_replayed_input_id_keeps_one',
+        'unfinished_64_mib_paste_holds_at_most_the_limit',
+        'unfinished_paste_then_signal_exits_without_sending',
+        'workspace_expands_the_accepted_text_of_a_file_delivery_for_each_adapter',
+        'worst_case_escaping_under_256_kib_goes_to_a_file_and_quotes_stay_inline'))
     WRAPPED={'wrapped':True,'reference':compared_reference(),'t05':block_evaluation(),'teardown':{'ok':True},'admission_record':{'ok':True,'verdict':{'status':'OK'}}}
     BASELINE=[('TEST-064-05','test_064_05_uncommitted_invisible','PASS',None),
               ('TEST-064-05','test_064_05_byte_bounded_batches','PASS',None),
@@ -6794,6 +6823,7 @@ class S0DeriveUnchanged(unittest.TestCase):
               ('TEST-012-01','t05::test_012_01_eight_kinds_product_pty_retained_bounds_and_draft','PASS',None),
               ('TEST-012-01','t05::test_012_01_t05_driver_captures_replays_and_restores_socket','PASS',None),
               ('TEST-012-01','t05::test_012_01_seventh_role_and_eight_product_blocks','PASS',None),
+              *(('TEST-015-03',n,'PASS',None) for n in DELIVERED_015_03),
               ('TEST-064-01','test_064_01_busy','PASS',None),
               ('TEST-064-01','test_064_01_noise','PASS',None),
               ('TEST-064-01','test_064_01_cleanup','PASS',None),
@@ -6806,7 +6836,7 @@ class S0DeriveUnchanged(unittest.TestCase):
               ('TEST-064-05','m4_measure::test_064_05_sse_conflict[service]','PASS',None),
               ('TEST-064-05','m4_measure::test_064_05_sse_conflict[scope]','PASS',None),
               *(('TEST-012-01',f'm4_measure::test_012_01_blocks_{k}[t05-blocks]','PASS',None) for k in BLOCKS),
-              ('TEST-015-03','m4_measure::not_delivered','SKIPPED','{"reason":"NOT_DELIVERED","owner":"M4-T07"}'),
+              ('TEST-015-03','m4_measure::test_015_03_paste_rss[direct]','PASS',None),
               ('TEST-015-05','m4_measure::not_delivered','SKIPPED','{"reason":"NOT_DELIVERED","owner":"M4-T10"}'),
               ('TEST-064-01','m4_measure::not_delivered','SKIPPED','{"reason":"NOT_DELIVERED","owner":"M4-T10"}'),
               ('TEST-064-02','m4_measure::not_delivered','SKIPPED','{"reason":"NOT_DELIVERED","owner":"M4-T10"}')]
@@ -6815,7 +6845,7 @@ class S0DeriveUnchanged(unittest.TestCase):
         import derive
         debug=[{'schema_version':'1.0','test_id':t,'name':n,'status':'PASS'} for t,q in derive.REQUIRED.items() for n in q['debug']]
         release=[{'test_id':'TEST-064-05','subscenario':s,'path':p,'status':'PASS'} for s in derive.SSE for p in derive.PATHS]
-        return debug,release
+        return debug,release+[dict(PASTE_ROW)]
 
     def test_s0_derive_rows_match_the_main_baseline(self):
         import derive
@@ -6848,7 +6878,8 @@ class S0DeriveUnchanged(unittest.TestCase):
         """R-110/Q12: the S0 helper still accepts T05 ids. Only T05's dedicated evaluation pays its rows."""
         import derive,judge
         bound={t for t,q in derive.REQUIRED.items() if q['release'] is None}-{'TEST-064-05'}
-        self.assertEqual(set(judge.OWNED),bound|{'TEST-012-01'})
+        # TEST-015-03 is delivered since M4-T07 S5b; measured_row makes its row (collect.paste_rows).
+        self.assertEqual(set(judge.OWNED),bound|{'TEST-012-01','TEST-015-03'})
         self.assertNotIn('TEST-064-05',judge.OWNED)
 
 class FixtureVerification(unittest.TestCase):
@@ -11115,7 +11146,8 @@ class T10S1DeriveUnchanged(unittest.TestCase):
     """M4-T10 S1 (lead rulings Q7, Q11): the scale subcase m4/scale/record.json is merged into m4-measurements.json
     under subcases.scale and never reaches derive: REQUIRED keeps release None for the owned rows, and derive_files gives
     the same test-results.jsonl with or without a scale record, PASS or FAIL clauses alike (S4 wires them)."""
-    OWNED={'TEST-015-03':'M4-T07','TEST-015-05':'M4-T10','TEST-064-01':'M4-T10','TEST-064-02':'M4-T10'}
+    # TEST-015-03 left this table when M4-T07 S5b delivered its release row; the paste record has tests of its own.
+    OWNED={'TEST-015-05':'M4-T10','TEST-064-01':'M4-T10','TEST-064-02':'M4-T10'}
     def evidence(self,scale=None):
         import collect
         ev=tmpdir(self);collect.begin(ev)
