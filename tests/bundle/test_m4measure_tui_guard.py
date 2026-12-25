@@ -425,27 +425,48 @@ class T10S2CEveryBytecode(unittest.TestCase):
         self.holds(True)
 
     def test_s2c_a_part_that_did_not_run_whole_is_seen(self):
-        # S2C2-R-502: one cell of each share, a signal nobody heard, a share left out.
+        # S2C2-R-502, S2C2-R-604: one cell of each share, a signal nobody heard, a share or an incomplete pair left out.
         both = [True] * 50 + [False] * 10
-        whole = [dict(cells=10, whole=9 if share < 2 else 8) for share in range(SHARES)]
+        whole = [dict(cells=10, whole=9 if share < 2 else 8, heard=19 if share < 2 else 18) for share in range(SHARES)]
         self.assertEqual(short(whole, 60, both), [])
         for why, got in (('one cell each', [dict(cells=1, whole=1)] * SHARES), ('a share less', whole[1:]),
                          ('one cell less', [dict(cells=9, whole=9), *whole[1:]]),
-                         ('a signal not heard', [dict(cells=10, whole=8), *whole[1:]])):
+                         ('a signal not heard', [dict(cells=10, whole=8), *whole[1:]]),
+                         ('an incomplete pair that never came', [dict(cells=10, whole=9, heard=18), *whole[1:]])):
             with self.subTest(why):
                 self.assertNotEqual(short(got, 60, both), [])
 
-    def test_s2c_an_end_with_another_name_or_out_of_order_is_seen(self):
-        # S2C2-R-503.
-        came = types.SimpleNamespace(sig=TERM, heard=True, guarded=True, ending=False, work=[], early=['t05'], records=[])
-        for why, started, steps, name, holds in (
-                ('interrupted', True, STEPS, 'INTERRUPTED', True), ('not started', False, None, 'NOT_REACHED', True),
-                ('started', True, STEPS, 'NOT_REACHED', False), ('never started', False, None, 'INTERRUPTED', False),
-                ('out of order', True, [STEPS[1], STEPS[0], *STEPS[2:]], 'INTERRUPTED', False)):
+    def test_s2c_an_end_that_is_not_as_it_must_be_is_seen(self):
+        # S2C2-R-503, S2C2-R-602, S2C2-R-603: each differs from a cell that holds in one thing.
+        def came(sig=TERM, **kw):
+            return types.SimpleNamespace(**dict(dict(sig=sig, by='guard', step=None, measuring=True, ending=False, late=False,
+                                                     work=[], early=['t05'], records=[], where='attempt:1', heard=True,
+                                                     guarded=True), **kw))
+        cut, less = came(ALRM, step='files', ending=True, late=True), [s for s in STEPS if s != 'files']
+        first, late, unproven = release.Interrupted(TERM), 'CLEANUP_ERROR: files: Late', 'END_NOT_PROVEN'
+        for why, holds, signals, more in (
+                ('interrupted', True, [came()], {}),
+                ('not started', True, [came()], dict(started=False, failures=['NOT_REACHED'])),
+                ('started', False, [came()], dict(failures=['NOT_REACHED'])),
+                ('never started', False, [came()], dict(started=False)),
+                ('out of order', False, [came()], dict(steps=[STEPS[1], STEPS[0], *STEPS[2:]])),
+                ('nothing raised', False, [came()], dict(left=None)),
+                ('another one raised', False, [came()], dict(left=release.Interrupted(HUP))),
+                ('another error raised', False, [came()], dict(left=ValueError())),
+                ('cut', True, [cut], dict(steps=less, failures=[late, unproven])),
+                ('cut by another error', False, [cut], dict(steps=less, failures=['CLEANUP_ERROR: files: ValueError', unproven])),
+                ('cut in another step', False, [came(ALRM, step='slice', ending=True, late=True)],
+                 dict(steps=less, failures=[late, unproven])),
+                ('cut by an alarm that was not raised', False, [came(ALRM, step='files', ending=True)],
+                 dict(steps=less, failures=[late, unproven])),
+                ('raised with no signal', False, [cut], dict(steps=less, failures=[late, unproven], left=ValueError()))):
+            asked = signals[0].sig == TERM
+            seen = dict(dict(started=True, steps=STEPS, failures=['INTERRUPTED'], left=first if asked else None), **more)
             with self.subTest(why), mock.patch.object(signal, 'getsignal', lambda sig: before_alarm if sig == ALRM else before):
-                vars(world).update(ended=False, came=[came], code=128 + TERM, raised=[TERM], early=['t05'], work=[], forked=0,
-                                   handed=0, records=['private.json', 'units', 'tui-block'], failures=[name], timer=0,
-                                   rounds=[types.SimpleNamespace(started=started, seen=dict(end_steps=steps))])
+                vars(world).update(ended=False, came=signals, code=128 + TERM if asked else 1, raised=[TERM] * asked, timer=0,
+                                   early=['t05'], work=[], forked=0, handed=0, records=['private.json', 'units', 'tui-block'],
+                                   failures=seen['failures'], left=seen['left'],
+                                   rounds=[types.SimpleNamespace(started=seen['started'], seen=dict(end_steps=seen['steps']))])
                 self.assertEqual(judged((0, [])) == [], holds)
 
     def test_s2c_the_shares_end_together(self):
