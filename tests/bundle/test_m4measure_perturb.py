@@ -280,17 +280,21 @@ class T10S2CPerturb(unittest.TestCase):
 
     def arm(self, capture='on', unpaced=None, session=None, inputs=40, logged=lambda at: at, second=None,
             wrong_order=False, design='judge'):
+        import test_m4measure_event as t10e
         import test_m4measure_t10 as t10
 
-        def before(_p, d):
+        def before(p, d):
+            t10e.head_read(p, d)
             d.key('reach_edge', '>', 2000 * MS, latency=30 * MS)
             d.sight('workspace', 'page', 'first')
         loads = {size: t10.every_25_ms(size) for size in t10.SIZES}
         # The second size's first unpaced input is its resize, 190 ms before the others.
         early = {size: [t - 250 * MS for t in load] for size, load in loads.items()}
-        runs = {'session': t10.paced_run(session or loads, before=before, logged=logged),
+        whole = session or loads
+        runs = {'session': t10.paced_run(whole, before=before, logged=logged, after=t10e.drawn_on(whole)),
                 'unpaced-1': t10.paced_run(unpaced or early, logged=logged),
                 'unpaced-2': t10.paced_run(second or early, logged=logged)}
+        self.witness = witness = t10e.marked(*runs['session'])
         with tempfile.TemporaryDirectory(prefix='m4t10c2-') as parent:
             dirs, watches = {}, {}
             for name, (p, d) in runs.items():
@@ -306,7 +310,7 @@ class T10S2CPerturb(unittest.TestCase):
                                                        driver=nth(d, 'proxy_exit')['mono_ns'] + MS),
                                     memory_peak_bytes=1, rss_peak_bytes=dict(proxy=2, driver=3), loadavg={})
             return tui_perturb.loaded_facts([dirs['unpaced-1'], dirs['unpaced-2']], dirs['session'], capture,
-                                            watches, inputs, arm=1 if capture == 'on' else 2, design=design)
+                                            watches, inputs, witness, arm=1 if capture == 'on' else 2, design=design)
 
     def test_unpaced_windows_only_in_the_study(self):
         # Keep the fixture's load and paced session. Give each unpaced journal two complete groups,
@@ -380,8 +384,7 @@ class T10S2CPerturb(unittest.TestCase):
             self.assertEqual(item['load'], dict.fromkeys(judge.TERMINAL_SIZES, 50 * MS))
         # The one page (30 ms) and the attach to the first screen, one p95 over both.
         self.assertEqual((on['paging']['pages'], on['paging']['p95_ns']), (1, max(30 * MS, on['paging']['first_screen_ns'])))
-        for key in ('event_p95', 'merge_windows'):
-            self.assertEqual(on[key], dict(status='NOT_RUN', reason='S3-A'))
+        self.assertEqual(on['merge_windows'], dict(status='NOT_RUN', reason='S3-A'))
         # An arm whose inputs were not inside their load, or not all there, is no arm.
         whole = {size: t10.every_25_ms(size) for size in t10.SIZES}
         for why, change in (('a stalled load', dict(unpaced=dict(whole, **{'180x40': t10.stalled('180x40')}))),
@@ -389,6 +392,31 @@ class T10S2CPerturb(unittest.TestCase):
                             ('one size', dict(session={'80x24': whole['80x24']})), ('too few', dict(inputs=41))):
             with self.subTest(why), self.assertRaises(tui_perturb.Unusable):
                 self.arm(**change)
+
+    def test_s3a_an_arms_event_p95_is_the_rounds_own_reading_of_its_session(self):
+        import test_m4measure_event as t10e
+        import test_m4measure_t10 as t10
+        import tui_event
+        loads = {size: t10.every_25_ms(size) for size in t10.SIZES}
+
+        def before(p, d):
+            t10e.head_read(p, d)
+            d.key('reach_edge', '>', 2000 * MS, latency=30 * MS)
+            d.sight('workspace', 'page', 'first')
+        p, d = t10.paced_run(loads, before=before, after=t10e.drawn_on(loads))
+        witness = t10e.marked(p, d)
+        want = tui_event.p95s(tui_path.event_facts(model(p, d)), witness)
+        self.assertEqual({s: v['count'] for s, v in want.items()}, dict.fromkeys(judge.TERMINAL_SIZES, 120))
+        for capture in ('on', 'off'):
+            self.assertEqual(self.arm(capture)['event_p95'], want)
+        # What the round's clause refuses is no arm: here one event the client never had.
+        original = t10e.marked
+
+        def short(*logs):
+            got = original(*logs)
+            return dict(got, rows=got['rows'][:9] + [dict(got['rows'][9], native='x')] + got['rows'][10:])
+        with patch.object(t10e, 'marked', short), self.assertRaisesRegex(tui_perturb.Unusable, 'the events: .*CONTENT_MISMATCH'):
+            self.arm()
 
     def test_s2c_an_arm_whose_load_left_before_the_last_answer_is_no_arm(self):
         # E7 for the A/B too: the proxy writes first and logs after. The last event left 64 us before the last answer and its
@@ -423,7 +451,8 @@ class LoadedPairing(unittest.TestCase):
             for h, setting in enumerate(tui_perturb.unpaced_order(i, k)):
                 sizes = {s: dict(inputs=7000, rate_per_s=speed, p95_ns=MS) for s in judge.TERMINAL_SIZES}
                 runs.append(dict(arm=i, repetition=h // 2 + 1, watched=dict(capture=setting), sizes=sizes, load=load.copy()))
-            arms.append(dict(arm=i, capture=capture, paced=paced, paging=dict(p95_ns=MS), unpaced=runs, load=load))
+            event = {size: dict(count=1300, p95_ns=100 * MS) for size in judge.TERMINAL_SIZES}
+            arms.append(dict(arm=i, capture=capture, paced=paced, paging=dict(p95_ns=MS), unpaced=runs, load=load, event_p95=event))
         return stamp_loaded(arms)
 
     def test_attach_time_order(self):
@@ -627,6 +656,8 @@ class LoadedBounds(unittest.TestCase):
         self.enterContext(patch.object(tui_perturb, 'LOADED_REPEATS', 8))
         self.enterContext(patch.object(tui_perturb, 'UNPACED_INPUTS', 40))
         self.good = [T10S2CPerturb().arm(capture) for capture in ('on', 'off')]
+        for arm in self.good:                    # the design's load, 1300 events a size; the runs above have 120
+            arm['event_p95'] = {size: dict(facts, count=1300) for size, facts in arm['event_p95'].items()}
         self.arms = []
         for i, arm in enumerate(self.good + self.good[::-1] + self.good, 1):
             item = dict(deepcopy(arm), arm=i)
@@ -639,9 +670,10 @@ class LoadedBounds(unittest.TestCase):
     def test_s2c_each_loaded_scenario_is_held_to_its_own_bounds(self):
         got = tui_perturb.loaded_verdict(self.arms)
         k = tui_perturb.LOADED_REPEATS
-        self.assertEqual((got['status'], len(got['rows'])), ('WITHIN', 3 * 3 + 6 * 2 * k))
-        self.assertEqual(got['bounds'], dict(p95_diff_ns=10 * MS, rate_drop=0.05, log_ratio=-math.log(.95)))
-        self.assertEqual((got['event_p95']['status'], got['merge_windows']['status']), ('NOT_RUN', 'NOT_RUN'))
+        self.assertEqual((got['status'], len(got['rows'])), ('WITHIN', 3 * 5 + 6 * 2 * k))
+        self.assertEqual(got['bounds'], dict(p95_diff_ns=10 * MS, rate_drop=0.05, log_ratio=-math.log(.95),
+                                             event_p95_diff_ns=50 * MS))
+        self.assertEqual((got['merge_windows']['status'], 'event_p95' in got), ('NOT_RUN', False))
         half = {'rate_hz': self.good[0]['paced']['80x24']['rate_hz'] / 2}
         for scenario, size, change, ok in (
                 ('paced', '80x24', dict(p95_ns=12 * MS), True), ('paced', '80x24', dict(p95_ns=12 * MS + 1), False),
@@ -660,6 +692,33 @@ class LoadedBounds(unittest.TestCase):
                 self.assertEqual(got['status'], 'WITHIN' if ok else 'OUTSIDE')
                 out = [(r['pair'], r['scenario'], r['size']) for r in got['rows'] if not r['p95_within']]
                 self.assertEqual(out, [] if ok else [(4 if scenario == 'unpaced' else 2, scenario, size)])
+
+    def test_s3a_each_pairs_event_p95_is_held_to_fifty_ms_at_each_size(self):
+        base = self.good[0]['event_p95']['80x24']['p95_ns']
+        for size in judge.TERMINAL_SIZES:
+            for at in range(6):
+                for by, ok in ((50_000_000, True), (50_000_001, False)):
+                    with self.subTest(size=size, arm=at + 1, by=by):
+                        arms = deepcopy(self.arms)
+                        arms[at]['event_p95'][size]['p95_ns'] = base + by
+                        got = tui_perturb.loaded_verdict(arms)
+                        self.assertEqual(got['status'], 'WITHIN' if ok else 'OUTSIDE')
+                        rows = [r for r in got['rows'] if r['scenario'] == 'event']
+                        self.assertEqual([(r['pair'], r['size']) for r in rows],
+                                         [(p, s) for p in (1, 2, 3) for s in judge.TERMINAL_SIZES])
+                        self.assertEqual([(r['pair'], r['size']) for r in rows if not r['p95_within']],
+                                         [] if ok else [(at // 2 + 1, size)])
+                        # The sign is the on arm's: on, off, off, on, on, off.
+                        [moved] = [r['p95_diff_ns'] for r in rows if r['p95_diff_ns']]
+                        self.assertEqual(moved, by if at in (0, 3, 4) else -by)
+
+    def test_s3a_an_arm_without_a_whole_event_p95_is_no_arm(self):
+        for value in (dict(count=999, p95_ns=1), dict(count=1300, p95_ns=None), dict(count=1300, p95_ns=-1),
+                      dict(count=1300, p95_ns=1.0), dict(count=True, p95_ns=1), dict(count=1300), None):
+            arms = deepcopy(self.arms)
+            arms[3]['event_p95']['180x40'] = value
+            with self.subTest(value=value), self.assertRaises(tui_perturb.Unusable):
+                tui_perturb.loaded_verdict(arms)
 
     def test_s2c_matching_repeats_and_signed_drops(self):
         k = tui_perturb.LOADED_REPEATS

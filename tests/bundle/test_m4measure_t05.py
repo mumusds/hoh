@@ -363,9 +363,17 @@ class T05(unittest.TestCase):
         for half in ('proxy', 'driver'):
             self.assertTrue(any(half in issue and 'capture' in issue for issue in old.invalid))
         folder = folder.with_name('t05-attach-r6c')
-        driver = journal('driver.jsonl')
+        # This one is of before a frame said which event its status field names (M4-T10 S3-A): the grammar refuses its exact bytes
+        # too. That field, null in each, completes it; its attach read no event.
+        proxy, driver = journal('proxy.jsonl'), journal('driver.jsonl')
+        old = placed(proxy, driver)
+        self.assertTrue(any('driver' in issue and 'event_seq' in issue for issue in old.invalid), old.invalid)
+        self.assertNotIn('event', {line['kind'] for line in proxy})
+        for line in driver:
+            if line['kind'] == 'frame':
+                line['event_seq'] = None
         last = max(row['mono_ns'] for row in driver if row['kind'] == 'check' and row['ok'])
-        model = placed(journal('proxy.jsonl'), driver)
+        model = placed(proxy, driver)
         self.assertFalse(model.invalid, model.invalid)
         paths = {r.path for r in model.requests if r.method == 'GET'}
         run, = [r.path.split('/')[-1] for r in model.requests if r.kind == 'run']

@@ -35,6 +35,7 @@ class BlockLog(DriverLog):
     def sight(self, view, via, name=None, row=5, text=None, offset=0, block=BLOCK, of=None, event=6):
         """What the last frame shows, or the frame `of`; `event`: the latest event it names."""
         frame = [line['seq'] for line in self.lines if line['kind'] == 'frame'][-1] if of is None else of
+        self.lines[frame]['event_seq'] = event
         return self.add('sight', of=frame, what='anchor' if name is None else 'marker', view=view, via=via,
                         name=name, row=row, text=text if name is None else f'M4T10-{name.upper()}-{NONCE}', block=block,
                         grapheme_offset=offset, event_seq=event)
@@ -88,8 +89,9 @@ def block_run():
         d.key(name, '>', start, latency=SLOW if k == 3 else FAST)
         if k == 1:
             d.sight('workspace', 'edit', text=FIRST[0], event=9)
-    for ident, at in zip('7 8 9 10 11 12'.split(), LOAD):
-        p.event(stream, ident, at)
+    for k, (ident, at) in enumerate(zip('7 8 9 10 11 12'.split(), LOAD), 1):
+        p.event(stream, ident, at, marker=[k, at - MS], native=f'00000000-0001-4000-8000-{k:012}')
+    nth(d.lines, 'frame')['event_seq'] = 5           # the attach's own head, on a frame that no sight names
     d.end_phase(8 * S)
     d.exit_at = 9 * S
     p.end(9500 * MS, open_conns=(e,))
@@ -231,7 +233,11 @@ class T10S2CSights(unittest.TestCase):
         edits = [k for k, line in enumerate(line for line in self.driver if line['kind'] == 'sight') if line['via'] == 'edit']
 
         def drawn(before, after):
-            driver = edit(edit(self.driver, 'sight', edits[0], event_seq=before), 'sight', edits[1], event_seq=after)
+            driver = self.driver
+            for n, event in zip(edits, (before, after)):
+                of = nth(driver, 'sight', n)['of']
+                frame = [line['seq'] for line in driver if line['kind'] == 'frame'].index(of)
+                driver = edit(edit(driver, 'sight', n, event_seq=event), 'frame', frame, event_seq=event)
             facts = tui_path.anchor_facts(model(self.proxy, driver))
             self.assertEqual(facts['invalid'], [])
             got = tui_judge.anchor_clause(facts)
@@ -398,12 +404,12 @@ def stalled(size):
     return at[:10] + [at[33]] * 23 + at[33:]
 
 
-def paced_run(loads, last='seen', logged=lambda at: at, split=(), before=lambda p, d: None):
+def paced_run(loads, last='seen', logged=lambda at: at, split=(), before=lambda p, d: None, after=lambda d, size: None):
     """Both logs of a run with 40 paced inputs at each size of `loads`, each answered in 2 ms, and that size's events at
     these times. `last`: how the last input of the first size ended. `logged(at)`: when the proxy logged the bytes it had
     written at `at`, and the event they completed (proxy.rs: the write, then the `body` line, then the `event` line).
     `split`: the events of which a first part, without their last LF, was written 5 ms before. `before(p, d)`: what came
-    before the events' stream."""
+    before the events' stream; `after(d, size)`: what comes after the size's last input."""
     p, d = ProxyLog(), BlockLog()
     d.attach()
     before(p, d)
@@ -429,6 +435,7 @@ def paced_run(loads, last='seen', logged=lambda at: at, split=(), before=lambda 
                 d.add('check', of=i, ok=True)
             else:
                 d.key('paced_scope', '>', at, latency=FAST)
+        after(d, size)
         d.end_phase(d.t + 350 * MS)
     d.exit_at = max(d.t, p.t) + 100 * MS
     p.end(d.exit_at + 200 * MS, open_conns=(e,))
@@ -553,7 +560,8 @@ class T10S2CPace(unittest.TestCase):
         stream = p.response(r, 1410 * MS, media='sse', end=False)
         p.event(stream, '6', 2 * S)
         p.event(stream, '7', 3 * S)
-        p.add('event', 3 * S + MS, of=stream, id='8', data_bytes=1, json=True, text_bytes=0)
+        p.add('event', 3 * S + MS, of=stream, id='8', data_bytes=1, json=True, text_bytes=0, event_seq=8, run='r1',
+              attempt=None, event='run.changed', native=None, marker=None)
         d = BlockLog()
         d.attach()
         d.end_phase(4 * S)

@@ -1738,10 +1738,12 @@ class ProxyLog(Log):
             self.add('body_end', of=p, items=items, watermark=watermark)
         return p
 
-    def event(self, p, ident, at=None, data=40, text=8):
+    def event(self, p, ident, at=None, data=40, text=8, **said):
+        """`said`: what the event's data says of itself, where it is no plain public message of the Run."""
         self.bytes += data + 10
         self.add('body', at, of=p, offset=self.bytes)
-        return self.add('event', of=p, id=ident, data_bytes=data, json=True, text_bytes=text)
+        return self.add('event', of=p, id=ident, data_bytes=data, json=True, text_bytes=text, **{**dict(
+            event_seq=int(ident), run='r1', attempt='a1', event='public.message', native=None, marker=None), **said})
 
     def close(self, c, at=None):
         """The client's half close passed on, then the host's end passed on, then the relay's end."""
@@ -1789,9 +1791,10 @@ class DriverLog(Log):
         """A quiet settle with its stable time: the last chunk's parse (C7.3)."""
         return self.add('settle', at, of=of, outcome='quiet', stable_mono_ns=self.parsed_at)
 
-    def frame(self, of, editor, end='show_cup'):
+    def frame(self, of, editor, end='show_cup', event=None):
+        """`event`: the seq its status field names."""
         rows = int(self.size.split('x')[1])
-        return self.add('frame', of=of, end=end, size=self.size, cursor=[rows - 2, len(editor)], editor=editor)
+        return self.add('frame', of=of, end=end, size=self.size, cursor=[rows - 2, len(editor)], editor=editor, event_seq=event)
 
     def attach(self, at=1200 * MS, first=1300 * MS, stable=1700 * MS, child_pid=None, registered=None):
         self.attach_line = self.add('attach', at, of=self.release)
@@ -1956,7 +1959,8 @@ PINNED_GRAMMAR = {
               'command': (['name', 'command_id'], ('request',)),
               'response': (['status', 'media', 'framing', 'declared_len'], ('request',)),
               'body': (['offset'], ('response',)),
-              'event': (['id', 'data_bytes', 'json', 'text_bytes'], ('response',)),
+              'event': (['id', 'data_bytes', 'json', 'text_bytes', 'event_seq', 'run', 'attempt', 'event', 'native', 'marker'],
+                        ('response',)),
               'body_end': (['items', 'watermark', 'wire_bytes', 'decoded_bytes'], ('response',)),
               'invalid': (['why'], ('accept', 'request', 'response')),
               'stray': (['side', 'bytes'], ('accept',)), 'client_eof': ([], ('accept',)),
@@ -1972,7 +1976,7 @@ PINNED_GRAMMAR = {
                'child': (['pid'], ('attach',)), 'tui': (['unit', 'pid', 'start_time'], ('child',)),
                'registered': (['unit', 'pid', 'start_time'], ('tui',)),
                'input': (['key', 'expected', 'single_line'], ('phase',)), 'out': (['read_ns', 'offset'], ()),
-               'frame': (['end', 'size', 'cursor', 'editor'], ('input', 'phase')),
+               'frame': (['end', 'size', 'cursor', 'editor', 'event_seq'], ('input', 'phase')),
                'outcome': (['status'], ('frame',)), 'timeout': ([], ('input',)),
                'settle': (['outcome', 'stable_mono_ns'], ('attach', 'input', 'phase')), 'check': (['ok'], ('attach', 'input')),
                'sight': (['what', 'view', 'via', 'name', 'row', 'text', 'block', 'grapheme_offset', 'event_seq'], ('frame',)),
@@ -2057,7 +2061,7 @@ class T10S2BFix4Generator(unittest.TestCase):
         grammar = tui_path.GRAMMAR[producer]
         sample = {'int': lambda f: max(f.lo, min(f.hi, 1)), 'str': lambda f: 'x', 'bool': lambda f: True,
                   'enum': lambda f: f.values[0], 'query': lambda f: {}, 'names': lambda f: [],
-                  'range': lambda f: [0, 1], 'cell': lambda f: [0, 0]}
+                  'range': lambda f: [0, 1], 'cell': lambda f: [0, 0], 'marker': lambda f: [1, 1]}
         values = {'boot_id': BOOT_ID, 'time_ns': TIME_NS, 'method': 'GET', 'size': '80x24'}
         order = ['begin'] + [k for k in grammar if k not in ('begin', 'exit')]
         lines, placed = [], {}
@@ -2089,7 +2093,7 @@ class T10S2BFix4Generator(unittest.TestCase):
                     ops.append('of at a later line')
             for f in k.fields:
                 ops.append(f'{f.name} wrong type')
-                ops += [f'{f.name} out of range {v}' for v in range(2 if f.kind == 'int' else
+                ops += [f'{f.name} out of range {v}' for v in range(2 if f.kind in ('int', 'marker') else
                                                                     0 if (f.kind == 'bool' and f.nullable) else 1)]
             want |= {f'{producer} line {i} ({line["kind"]}): {op}' for op in ops}
         return want
@@ -2580,7 +2584,8 @@ class T10S2BFix4Fix1Properties(unittest.TestCase):
         # test_s2b_proxy_facts_feed_the_cache_clause: one changed line of the valid run, the verdict it decides.
         proxy, driver = valid_run()
         self.assertEqual(tui_path.cache_verdict(model(proxy, driver))['status'], 'PASS')
-        replayed = edit(edit(edit(proxy, 'request', 3, query={'after': '0'}), 'event', 0, id='2'), 'event', 1, id='3')
+        replayed = edit(edit(edit(proxy, 'request', 3, query={'after': '0'}), 'event', 0, id='2', event_seq=2),
+                        'event', 1, id='3', event_seq=3)
         # Amendment 3 C2.5 (relation (iv), R-1200): an ended response's body_end decoded_bytes is its last body offset,
         # so Y6's larger body changes both lines (a body offset alone is an observation the consumer refuses).
         y6 = edit(proxy, 'body', 1, offset=300_000)

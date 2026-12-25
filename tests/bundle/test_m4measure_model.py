@@ -26,7 +26,7 @@ from test_m4measure_rebound import BOUNDS, binding, late  # noqa: E402
 from test_m4measure_tui import (MS, S, DriverLog, ProxyLog, derived, drop, edit, five, insert, model, nth,  # noqa: E402
                                 renumber, valid_run)
 
-RECORDS = ('Model', 'Source', 'Attach', 'Request', 'Event', 'Sample', 'Sight', 'Detach')
+RECORDS = ('Model', 'Source', 'Attach', 'Request', 'Event', 'Sample', 'Sight', 'Shown', 'Detach')
 RESERVED = ('enter', 'restore', 'lock_held', 'lock_free')     # S3-A's (A1.10)
 
 
@@ -47,7 +47,7 @@ def leaves(m):
             value = getattr(record, f.name)
             if dataclasses.is_dataclass(value):
                 walk(value)
-            elif (name, f.name) in (('Model', 'requests'), ('Model', 'events'), ('Model', 'sights')):
+            elif (name, f.name) in (('Model', 'requests'), ('Model', 'events'), ('Model', 'sights'), ('Model', 'shown')):
                 for item in value:
                     walk(item)
             elif (name, f.name) == ('Model', 'samples'):
@@ -161,7 +161,7 @@ class T10S2BR6CSealed(unittest.TestCase):
         # mutable global, a look-back constant read here) fails.
         # Nor what an object says of itself (C20): no repr, no str() of one, no isinstance.
         functions = {'_why', 'sealed', '_digest', '_canonical', '_attempt', 'cache_facts', 'detach_sample', 'input_samples',
-                     'load_under'}
+                     'load_under', 'event_rows'}
         pinned = functions | {'Model', 'result', 'judge', 'tui_judge', '_DERIVED', '_RECORDS', 'hashlib', 'fields',
                               'all', 'any', 'bool', 'dict', 'enumerate', 'getattr', 'int', 'len', 'list', 'map', 'next', 'set',
                               'sorted', 'str', 'tuple', 'type', 'vars', 'zip', 'TypeError'}
@@ -237,7 +237,7 @@ class T10S2BR6CTrace(unittest.TestCase):
     def test_s2b_r6c_every_model_field_names_its_lines_and_class(self):
         fields = {f'{r}.{f.name}' for r in RECORDS for f in dataclasses.fields(getattr(tui_path, r))}
         fields -= {'Model.invalid', 'Model.source', 'Model.attach', 'Model.requests', 'Model.events', 'Model.samples',
-                   'Model.detach', 'Model.sights'}
+                   'Model.detach', 'Model.sights', 'Model.shown'}
         self.assertEqual(set(tui_rules.TRACE), fields)
         table, record = classes(), derive.replay_record('', '', [])
         for name, row in tui_rules.TRACE.items():
@@ -347,9 +347,9 @@ class T10S2BR6CTrace(unittest.TestCase):
         self.assertEqual(set(tui_rules.OUTPUTS), set(CONVERTERS) | {'detach_verdict'})
         facts = [n for n in tui_rules.OUTPUTS if not any(v and v[0].endswith('()') for v in tui_rules.OUTPUTS[n].values())]
         self.assertEqual(sorted(facts), ['anchor_facts', 'attach_window', 'cache_facts', 'command_facts', 'detach_sample',
-                                         'input_samples', 'marker_facts', 'pace_facts'])
+                                         'event_facts', 'input_samples', 'marker_facts', 'pace_facts'])
         # The scenario t10-block's own converters on such a run, the others on an ordinary one with its detach.
-        block = ['anchor_facts', 'marker_facts', 'pace_facts']
+        block = ['anchor_facts', 'event_facts', 'marker_facts', 'pace_facts']
         self.outputs_name_their_fields(model(*valid_run()), [n for n in facts if n not in block])
         self.outputs_name_their_fields(model(*block_run()), block)
 
@@ -412,7 +412,7 @@ class T10S2BR6CTrace(unittest.TestCase):
         for name in ('attach', 'detach'):
             for field, record in edited(getattr(m, name)):
                 yield field, put(m, name, record)
-        for name in ('requests', 'events', 'sights'):
+        for name in ('requests', 'events', 'sights', 'shown'):
             items = getattr(m, name)
             for i, item in enumerate(items):
                 for field, record in edited(item):
@@ -424,10 +424,11 @@ class T10S2BR6CTrace(unittest.TestCase):
 
 # Held by another line or record, so no edit of one line alone moves them: the report's digests (the binding's: A1.7); the
 # three identities and the two boots (R4 compares each with another line); the stable time (the last out line's stamp); a
-# size (each frame names it too); what is a line's place in its log (its seq, the order).
+# size (each frame names it too); an event's seq (its id and its data name it); the seq a sight names (its frame's); what is a
+# line's place in its log (its seq, the order).
 FIXED = {'Source.replay_sha256', 'Source.executable_sha256', 'Source.captures', 'Model.tui', 'Model.proxy', 'Model.boot',
          'Attach.child_pid', 'Attach.stable', 'Model.sent', 'Sample.size', 'Sample.id', 'Sample.frame_index', 'Sight.size',
-         'Request.conn', 'Request.seq', 'Request.ended_by', 'Event.request'}
+         'Request.conn', 'Request.seq', 'Request.ended_by', 'Event.request', 'Event.seq', 'Sight.event', 'Shown.size'}
 
 
 # The lines of a section that a row of R4 holds to a lifecycle line: the release (the section's first line of a released
