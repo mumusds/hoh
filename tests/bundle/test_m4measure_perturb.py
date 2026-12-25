@@ -348,6 +348,12 @@ class T10S2CPerturb(unittest.TestCase):
                 self.assertAlmostEqual(rates[1], 500e9 / (999 * step))
                 self.assertEqual(facts, judged['sizes'][size])
 
+    def test_the_reader_asks_for_the_unpaced_count_not_the_paced_one(self):  # B7R-R-201
+        self.arm()
+        with patch.object(tui_perturb, 'unpaced_inputs', lambda _repeats, inputs: inputs + 10):
+            with self.assertRaisesRegex(tui_perturb.Unusable, '50 needed'):
+                self.arm()
+
     def test_wrong_path_order(self):
         with self.assertRaisesRegex(tui_perturb.Unusable, 'out-of-order attach'):
             self.arm(wrong_order=True)
@@ -415,7 +421,7 @@ class LoadedPairing(unittest.TestCase):
             paced = {size: dict(rate_hz=33., p95_ns=MS) for size in judge.TERMINAL_SIZES}
             runs = []
             for h, setting in enumerate(tui_perturb.unpaced_order(i, k)):
-                sizes = {s: dict(inputs=9500, rate_per_s=speed, p95_ns=MS) for s in judge.TERMINAL_SIZES}
+                sizes = {s: dict(inputs=7000, rate_per_s=speed, p95_ns=MS) for s in judge.TERMINAL_SIZES}
                 runs.append(dict(arm=i, repetition=h // 2 + 1, watched=dict(capture=setting), sizes=sizes, load=load.copy()))
             arms.append(dict(arm=i, capture=capture, paced=paced, paging=dict(p95_ns=MS), unpaced=runs, load=load))
         return stamp_loaded(arms)
@@ -512,12 +518,12 @@ class LoadedPairing(unittest.TestCase):
     def test_unpaced_count_per_half_and_size(self):
         self.assertEqual(tui_perturb.unpaced_inputs(1, 40), 40)
         for k in (4, 8):
-            self.assertEqual(tui_perturb.unpaced_inputs(k, 1000), 9500)
+            self.assertEqual(tui_perturb.unpaced_inputs(k, 1000), 7000)
         with patch.object(tui_perturb, 'LOADED_REPEATS', 4):
             for size in judge.TERMINAL_SIZES:
                 for h in (0, 1):
                     arms = self.hosts(4)
-                    arms[0]['unpaced'][h]['sizes'][size]['inputs'] = 9499
+                    arms[0]['unpaced'][h]['sizes'][size]['inputs'] = 6999
                     with self.subTest(size=size, half=h), self.assertRaisesRegex(tui_perturb.Unusable, 'inputs'):
                         tui_perturb.loaded_verdict(arms)
 
