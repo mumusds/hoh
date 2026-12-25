@@ -924,3 +924,57 @@ fn t10tx_wrapped_pages_remain_reachable_past_a_full_input_band() -> R {
 mod fix1;
 mod paging;
 mod row_budget;
+
+/// FLKE-R-102 (AC-012-03): the window a reconnect asks for replaces the messages, and the reconnect's own notice is
+/// there after it, as the newest row. Nothing else of what the window replaces stays, and the next window takes the
+/// notice as it takes every other.
+#[test]
+fn flke_r102_the_reconnect_notice_is_there_after_the_reconnect_s_own_window() -> R {
+    let said = |app: &App| -> Vec<String> {
+        let ours = |row: &String| {
+            ["已重新连接", "认证失效", "earlier"]
+                .iter()
+                .any(|w| row.contains(w))
+        };
+        app.notices().into_iter().filter(ours).collect()
+    };
+    // `seen` events of the run were there before the refusal: none where the first window never came.
+    for seen in [40, 0] {
+        let (_dir, mut app) = app()?;
+        if seen > 0 {
+            app.install_window(window(seen, vec![message(seen, "old-tail")]));
+        }
+        app.note("earlier".into());
+        app.set_connection(Some("host answered 403"));
+        app.set_connection(None);
+        let events: Vec<Value> = (41..=90)
+            .map(|seq| message(seq, &format!("m{seq}")))
+            .collect();
+        app.install_window(window(90, events.clone()));
+        let rows = app.notices();
+        assert!(
+            rows.last().is_some_and(|row| row.contains("已重新连接")),
+            "{seen}: {rows:?}"
+        );
+        let text = screen(&app, 130, 26).join("\n");
+        assert_eq!(text.matches("已重新连接").count(), 1, "{seen}: {text}");
+        if seen > 0 {
+            assert_eq!(
+                said(&app).len(),
+                1,
+                "{seen}: the window replaces the others: {rows:?}"
+            );
+        }
+        app.install_window(window(90, events));
+        assert_eq!(said(&app), Vec::<String>::new(), "{seen}: the next window");
+    }
+    // Refused again before the window came: the refusal is what the user has to read.
+    let (_dir, mut app) = app()?;
+    app.install_window(window(40, vec![message(40, "old-tail")]));
+    app.set_connection(Some("host answered 403"));
+    app.set_connection(None);
+    app.set_connection(Some("host answered 403"));
+    app.install_window(window(41, vec![message(41, "new-tail")]));
+    assert_eq!(said(&app), Vec::<String>::new(), "refused again");
+    Ok(())
+}
