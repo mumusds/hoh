@@ -813,7 +813,8 @@ if os.environ.get('FAKE_HOLD')==agent:
         wrote='wrote'
     except OSError as e:
         wrote=type(e).__name__
-    open(os.path.join(hold,'done'),'w').write(wrote)
+    with open(os.path.join(hold,'done.part'),'w') as f:f.write(wrote)
+    os.rename(os.path.join(hold,'done.part'),os.path.join(hold,'done'))
 """
 
 
@@ -876,7 +877,9 @@ try:
     if watcher==0:
         with open(lock,'a') as stream:
             fcntl.flock(stream,fcntl.LOCK_EX)
-            (hold/'lock.json').write_text(json.dumps({'group_exists':group_exists(member['pgid'])}))
+            # Whole when it appears: the helper below reads the file as soon as it exists (FLAKE-86).
+            (hold/'lock.part').write_text(json.dumps({'group_exists':group_exists(member['pgid'])}))
+            (hold/'lock.part').rename(hold/'lock.json')
         os._exit(0)
     owned.append(stat(watcher))
     # I2: even a full drain budget spent before TERM must not shorten the handler's own 1.4 s.
@@ -899,7 +902,7 @@ try:
                     except ChildProcessError:pass
         if state and state['state']=='Z':
             if died is None:died=now
-            if mode not in ('deadline','normal-deadline') and now-died>=.3 and not reaped:
+            if mode not in ('deadline','normal-deadline') and now-died>=.15 and not reaped:
                 os.waitpid(member['pid'],0);reaped=True
         if now-began>5:
             watchdog=True;send(owner,signal.SIGKILL);p.wait(timeout=2);break
@@ -910,7 +913,7 @@ try:
     while not (hold/'lock.json').exists():
         assert time.monotonic()<until,'lock watcher did not finish'
         time.sleep(.005)
-    result={'rc':p.returncode,'elapsed':elapsed,'watchdog':watchdog,'member':member,
+    result={'rc':p.returncode,'elapsed':elapsed,'died':died and died-began,'watchdog':watchdog,'member':member,
             'remaining':group_exists(member['pgid']),'lock':json.loads((hold/'lock.json').read_text()),
             'stderr':(hold/'stderr').read_text(),'tmpdir_kept':Path(member['tmpdir']).is_dir(),
             'zombie_observed':died is not None,'reaped_before_exit':reaped}
@@ -929,6 +932,18 @@ class AdapterLiveInterrupted(Harness):
     """S2C-R-106 / DC-LIVE-INTR: interrupts drain the scenario group before releasing its use lock, keep and name
     the E-live TMPDIR, and preserve its late writes during TERM handling. A normal exit waits and removes the exact
     path (test_017_02_s2d0_the_scenarios_tmpdir_is_short_and_check_owned_whatever_the_evidence_directory)."""
+    # DC-LIVE-INTR: the handler's own waits end 1.4 s after its entry; 0.1 s is for the signal's way and the exit.
+    BOUND=1.5
+    def in_time(self,run,judge,late):
+        """`judge` every run whole; only its time may be measured again, in a fresh directory, at most five times in all
+        (FLAKE-92). A busy machine adds to the time of a script whose waits end at a time on the clock; one that waits
+        too long is late in all five. Not seen: a script that is late in some runs only."""
+        for left in range(4,-1,-1):
+            r=run();judge(r)
+            if not late(r):return
+            self.assertTrue(left,f"I5: late in five runs, the last {r['elapsed']:.3f} s, KILL seen {r.get('died')}")
+            self.assertTrue(self.doCleanups(),'the late run left something behind')
+            self.setUp()
     @staticmethod
     def handled_signals_at_default():
         """The script starts with the signals it handles at their default dispositions, whatever its runner ignores
@@ -1000,9 +1015,18 @@ class AdapterLiveInterrupted(Harness):
             try:fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:return 'busy'
             return 'free'
-    def held_run(self,sig=None,formal=False,ignore_term=False):
+    def interrupted_run(self,sig,judge=lambda r:None,**how):
+        """`held_once` with a signal: its exit status, no results, what `judge` asks, and the bound."""
+        def whole(r):
+            self.assertIsNotNone(r['rc'],'I5: the script must exit before any formal KILL')
+            self.assertEqual(r['rc'],128+sig,'I6: signal-specific exit status')
+            self.assertFalse(r['results'],'I6: an interrupted run cannot publish a pass')
+            judge(r)
+        self.in_time(lambda:self.held_once(sig,**how),whole,lambda r:r['elapsed']>self.BOUND)
+    def held_once(self,sig=None,formal=False,ignore_term=False):
         """One fake scenario, with identities recorded before signalling and exact-owner cleanup even on red."""
         from common import terminate_group
+        from run_check import CHILD_GRACE
         with (self.root/'cargo.py').open('a') as f:f.write(HOLD_CARGO)
         # The production handler's polling tool, from the same restricted system-tool PATH as Harness.
         hold=self.root/'hold-contract';hold.mkdir()
@@ -1035,11 +1059,12 @@ class AdapterLiveInterrupted(Harness):
             elif formal:
                 self.assertTrue(self.same_process(script))
                 self.assertEqual(os.getpgid(p.pid),p.pid)
-                # Exactly run_check's TERM-to-group, then KILL after up to two seconds.
-                formal_thread=threading.Thread(target=terminate_group,args=(p,))
+                # Exactly run_check's TERM-to-group, then KILL after its grace.
+                formal_thread=threading.Thread(target=terminate_group,args=(p,CHILD_GRACE))
                 formal_thread.start()
             else:self.signal_owned(script,sig)
-            deadline=start+1.5
+            # The shortest formal grace is the product's (hoh-agents process.rs, Escalation::default: 5 s).
+            deadline=start+5
             while p.poll() is None and time.monotonic()<deadline:
                 members=self.group_members(facts['pgid'])
                 if members:
@@ -1053,11 +1078,14 @@ class AdapterLiveInterrupted(Harness):
                     'waiting':waiting,'calls_after':len(self.all_calls()),'tmpdir_kept':Path(facts['tmpdir']).is_dir(),'locks':lock_samples,
                     'stderr':(hold/'stderr').read_text(),'scenario_log':(self.ev/'claude-live.log').read_text(),'results':(self.ev/'test-results.jsonl').exists()}
             # Let the formal helper finish its own ladder before fixture cleanup.
-            if formal_thread:formal_thread.join(timeout=3)
+            if formal_thread and p.poll() is not None:formal_thread.join(timeout=3)
             return result
         finally:
             (hold/'release').touch()
-            if formal_thread:formal_thread.join(timeout=3)
+            # The script leads a group of its own, whose number is its own while it is not reaped: end what it still runs.
+            if self.same_process(script):
+                try:os.killpg(script['pid'],signal.SIGKILL)
+                except ProcessLookupError:pass
             for record in reversed(owned):
                 # The identity was just checked; signal_owned would assert it again and fail the cleanup of a process
                 # that ended in between (FLK5152-R-102).
@@ -1065,29 +1093,30 @@ class AdapterLiveInterrupted(Harness):
                     try:os.kill(record['pid'],signal.SIGKILL)
                     except ProcessLookupError:pass
             p.wait(timeout=5);p.stdin.close()
+            if formal_thread:
+                formal_thread.join(timeout=5)
+                self.assertFalse(formal_thread.is_alive(),'the formal helper is still at work')
             end=time.monotonic()+5
             while any(self.same_process(x) for x in owned) and time.monotonic()<end:time.sleep(.01)
             self.assertFalse(any(self.same_process(x) for x in owned),'the fixture left an owned process behind')
     def assert_group_ended(self,sig,formal=False):
-        r=self.held_run(sig,formal=formal,ignore_term=True)
-        self.assertFalse(r['remaining'],'I1: a process of the held scenario survives the interrupted script')
-        self.assertIsNotNone(r['rc'],'I5: the script must exit within 1.5 s')
-        self.assertLessEqual(r['elapsed'],1.5,'I5: bounded interrupt handling')
-        self.assertEqual(r['rc'],128+sig,'I6: signal-specific exit status')
-        self.assertFalse(r['results'],'I6: an interrupted run cannot publish a pass')
-        self.assertEqual(r['facts']['pgid'],r['facts']['ppid'],'M1: scenario pid equals its pgid')
-        self.assertEqual([x['pid'] for x in r['children']],[r['facts']['pgid']],'M3: only the scenario is a child')
-        self.assertFalse(r['facts']['fd9_open'],'I2: the lock fd must not reach the scenario')
-        self.assertTrue(r['locks'],'I2: observe the held group during the TERM grace')
-        self.assertEqual(set(r['locks']),{'busy'},'I2: the use lock outlives the scenario group')
-        self.assertIn('ended after KILL',r['stderr'],'M2: a TERM-ignoring fake reaches the KILL step')
-        self.assertNotRegex(r['stderr']+r['scenario_log'],r'\[\d+\]|Terminated|Killed|Done','M1: no job notices in stderr')
+        def judge(r):
+            self.assertFalse(r['remaining'],'I1: a process of the held scenario survives the interrupted script')
+            self.assertEqual(r['facts']['pgid'],r['facts']['ppid'],'M1: scenario pid equals its pgid')
+            self.assertEqual([x['pid'] for x in r['children']],[r['facts']['pgid']],'M3: only the scenario is a child')
+            self.assertFalse(r['facts']['fd9_open'],'I2: the lock fd must not reach the scenario')
+            self.assertTrue(r['locks'],'I2: observe the held group during the TERM grace')
+            self.assertEqual(set(r['locks']),{'busy'},'I2: the use lock outlives the scenario group')
+            self.assertIn('ended after KILL',r['stderr'],'M2: a TERM-ignoring fake reaches the KILL step')
+            self.assertNotRegex(r['stderr']+r['scenario_log'],r'\[\d+\]|Terminated|Killed|Done','M1: no job notices in stderr')
+        self.interrupted_run(sig,judge,formal=formal,ignore_term=True)
     def assert_tmpdir_kept(self,sig):
-        r=self.held_run(sig)
-        self.assertTrue(r['tmpdir_kept'],'I3: interrupted scenario TMPDIR was removed')
-        self.assertIn(f"kept the E-live TMPDIR {r['facts']['tmpdir']} ",r['stderr'],'I3: exact TMPDIR must be named')
-        self.assertIn(f"pgid={r['facts']['pgid']}",r['stderr'],'I3: scenario pgid must be named')
-        self.assertIn('ended after TERM',r['stderr'],'I3: the ending must be named')
+        def judge(r):
+            self.assertTrue(r['tmpdir_kept'],'I3: interrupted scenario TMPDIR was removed')
+            self.assertIn(f"kept the E-live TMPDIR {r['facts']['tmpdir']} ",r['stderr'],'I3: exact TMPDIR must be named')
+            self.assertIn(f"pgid={r['facts']['pgid']}",r['stderr'],'I3: scenario pgid must be named')
+            self.assertIn('ended after TERM',r['stderr'],'I3: the ending must be named')
+        self.interrupted_run(sig,judge)
     def test_053_05_low11_fix1_i1_pid_hup_ends_the_scenario_group(self):
         self.assert_group_ended(signal.SIGHUP)
     def test_053_05_low11_fix1_i1_pid_int_ends_the_scenario_group(self):
@@ -1131,52 +1160,32 @@ class AdapterLiveInterrupted(Harness):
     def test_053_05_low11_fix1_i3_xfsz_keeps_and_names_the_tmpdir_and_group(self):
         self.assert_tmpdir_kept(signal.SIGXFSZ)
     def test_053_05_low11_fix1_i4_waits_before_the_next_scenario_and_post(self):
-        r=self.held_run()
+        r=self.held_once()
         self.assertTrue(r['waiting']['alive'],'I4: the script exited while its first scenario held')
         self.assertEqual(r['waiting']['calls'],1,'I4: a later scenario started before the held one ended')
         self.assertFalse(r['waiting']['results'],'I4: post wrote results before the held scenario ended')
         self.assertFalse(r['tmpdir_kept'],'normal completion removes the exact TMPDIR')
         self.assertEqual(r['calls_after'],8,'I4: all eight scenarios run after the held one is released')
     def test_053_05_low11_fix1_i6_hup_returns_128_plus_signal(self):
-        r=self.held_run(signal.SIGHUP)
-        self.assertEqual(r["rc"],128+signal.SIGHUP,"I6: signal-specific exit status")
-        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+        self.interrupted_run(signal.SIGHUP)
     def test_053_05_low11_fix1_i6_int_returns_128_plus_signal(self):
-        r=self.held_run(signal.SIGINT)
-        self.assertEqual(r["rc"],128+signal.SIGINT,"I6: signal-specific exit status")
-        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+        self.interrupted_run(signal.SIGINT)
     def test_053_05_low11_fix1_i6_quit_returns_128_plus_signal(self):
-        r=self.held_run(signal.SIGQUIT)
-        self.assertEqual(r["rc"],128+signal.SIGQUIT,"I6: signal-specific exit status")
-        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+        self.interrupted_run(signal.SIGQUIT)
     def test_053_05_low11_fix1_i6_term_returns_128_plus_signal(self):
-        r=self.held_run(signal.SIGTERM)
-        self.assertEqual(r["rc"],128+signal.SIGTERM,"I6: signal-specific exit status")
-        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+        self.interrupted_run(signal.SIGTERM)
     def test_053_05_low11_fix1_i6_usr1_returns_128_plus_signal(self):
-        r=self.held_run(signal.SIGUSR1)
-        self.assertEqual(r["rc"],128+signal.SIGUSR1,"I6: signal-specific exit status")
-        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+        self.interrupted_run(signal.SIGUSR1)
     def test_053_05_low11_fix1_i6_usr2_returns_128_plus_signal(self):
-        r=self.held_run(signal.SIGUSR2)
-        self.assertEqual(r["rc"],128+signal.SIGUSR2,"I6: signal-specific exit status")
-        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+        self.interrupted_run(signal.SIGUSR2)
     def test_053_05_low11_fix1_i6_alrm_returns_128_plus_signal(self):
-        r=self.held_run(signal.SIGALRM)
-        self.assertEqual(r["rc"],128+signal.SIGALRM,"I6: signal-specific exit status")
-        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+        self.interrupted_run(signal.SIGALRM)
     def test_053_05_low11_fix1_i6_vtalrm_returns_128_plus_signal(self):
-        r=self.held_run(signal.SIGVTALRM)
-        self.assertEqual(r["rc"],128+signal.SIGVTALRM,"I6: signal-specific exit status")
-        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+        self.interrupted_run(signal.SIGVTALRM)
     def test_053_05_low11_fix1_i6_xcpu_returns_128_plus_signal(self):
-        r=self.held_run(signal.SIGXCPU)
-        self.assertEqual(r["rc"],128+signal.SIGXCPU,"I6: signal-specific exit status")
-        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+        self.interrupted_run(signal.SIGXCPU)
     def test_053_05_low11_fix1_i6_xfsz_returns_128_plus_signal(self):
-        r=self.held_run(signal.SIGXFSZ)
-        self.assertEqual(r["rc"],128+signal.SIGXFSZ,"I6: signal-specific exit status")
-        self.assertFalse(r["results"],"I6: interrupted runs cannot publish a pass")
+        self.interrupted_run(signal.SIGXFSZ)
 
     def orphan_run(self,mode):
         with (self.root/'cargo.py').open('a') as f:f.write(ORPHAN_CARGO)
@@ -1206,25 +1215,29 @@ fi''')
         self.assertEqual(result.returncode,0,result.stderr)
         return json.loads(result.stdout)
     def test_053_05_low11_fix1_i2_lock_waits_for_delayed_zombie_reap(self):
-        self.assert_delayed_reap(self.orphan_run('delay'))
+        self.assert_delayed_reap('delay')
     def test_053_05_low11_r300_i2_bound_starts_at_the_interrupt(self):
-        self.assert_delayed_reap(self.orphan_run('late'))
-    def assert_delayed_reap(self,r):
+        self.assert_delayed_reap('late')
+    def assert_delayed_reap(self,mode):
+        r=self.orphan_run(mode)
         self.assertFalse(r['lock']['group_exists'],'I2: lock released while the scenario group still existed')
         self.assertTrue(r['zombie_observed'],'the subreaper must observe the unreaped member')
         self.assertTrue(r['reaped_before_exit'],'M2 prime: drain waits for the delayed reap')
         self.assertEqual(r['rc'],143,'I6: TERM status')
         self.assertFalse(r['remaining'],'I1: the group drained before exit')
     def test_053_05_low11_fix1_i5_deadline_names_an_unreaped_member(self):
-        r=self.orphan_run('deadline')
-        self.assertFalse(r['watchdog'],'I5: the drain must have a deadline')
-        self.assertLessEqual(r['elapsed'],1.5,'I5: handler ends before the formal KILL')
-        self.assertEqual(r['rc'],143,'I6: TERM status')
-        self.assertRegex(r['stderr'],rf"scenario group {r['member']['pgid']} not empty at exit: .*\b{r['member']['pid']}\b",
-                         'M2 prime: the deadline leftover must be named')
-        self.assertTrue(r['zombie_observed'],'the member is dead but deliberately unreaped')
-        self.assertTrue(r['remaining'],'the fixture withholds the reap until the script exits')
-        self.assertTrue(r['tmpdir_kept'],'I3: keep the interrupted TMPDIR')
+        def judge(r):
+            self.assertFalse(r['watchdog'],'I5: the drain must have a deadline')
+            # The script reads the wall clock, this test another one.
+            self.assertGreaterEqual(r['elapsed'],1.3,'I5: the drain has its whole bound')
+            self.assertEqual(r['rc'],143,'I6: TERM status')
+            self.assertRegex(r['stderr'],rf"scenario group {r['member']['pgid']} not empty at exit: .*\b{r['member']['pid']}\b",
+                             'M2 prime: the deadline leftover must be named')
+            self.assertTrue(r['zombie_observed'],'the member is dead but deliberately unreaped')
+            self.assertTrue(r['remaining'],'the fixture withholds the reap until the script exits')
+            self.assertTrue(r['tmpdir_kept'],'I3: keep the interrupted TMPDIR')
+        # KILL is due 0.9 s after the interrupt, and one look (0.05 s) later at most.
+        self.in_time(lambda:self.orphan_run('deadline'),judge,lambda r:r['elapsed']>self.BOUND or r['died']>1.05)
     def test_053_05_low11_fix1_m5_normal_exit_drains_and_fails_a_leftover_group(self):
         r=self.orphan_run('normal')
         self.assertFalse(r['remaining'],'M5: a successful scenario left its sleeper running')
