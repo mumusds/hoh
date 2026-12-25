@@ -1,11 +1,15 @@
 //! M4-T07 S5h: the host half of AC-015-03 (REQ-015, REQ-064; CR-028 §4 "adapter 帧预算", §5's STORAGE_LOW_SPACE):
 //! the HTTP request limits of `/v1/commands`, and the delivery chain's inline/file decision on the actual encoded
-//! bytes. No TUI file is touched; the PTY and release halves of the AC are another slice's. The product host is real
-//! (its store, HTTP, delivery loop); the agents are recording fakes, so every fixture here is product+fake, never
-//! live. These tests are self-tests, not acceptance; none is named `test_015_03_*` until the whole AC is proven.
+//! bytes. The product host is real (its store, HTTP, delivery loop); the agents are recording fakes, so every fixture
+//! here is product+fake, never live. These tests are self-tests, not acceptance.
+//!
+//! M4-T07 S5b: every debug function of TEST-015-03 is here, in a target the integration check runs and tui-pty and unit
+//! do not: the host half above, the paste bodies of keyboard/paste.rs (the 64 MiB one only here, once per check), and
+//! the blocks the client shows and exports (keyboard/blocks.rs). The release row is m4measure's paste-RSS sub-case.
 #![allow(dead_code)] // each step uses a part of the helpers
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
+mod keyboard;
 mod pty;
 mod world;
 
@@ -232,7 +236,7 @@ fn padded(command: &Value, pad: usize) -> String {
 }
 
 #[test]
-fn an_8_mib_send_input_is_read_to_its_limit_and_one_byte_more_is_400() -> R {
+fn test_015_03_an_8_mib_send_input_is_read_to_its_limit_and_one_byte_more_is_400() -> R {
     let runtime = runtime()?;
     let world = seeded_world(&runtime, "s5h-http-8mib")?;
     let mut host = Owner::start(&runtime, config(&world))?;
@@ -293,7 +297,8 @@ fn an_8_mib_send_input_is_read_to_its_limit_and_one_byte_more_is_400() -> R {
 }
 
 #[test]
-fn a_non_send_input_command_padded_with_json_whitespace_to_3_mib_is_400_before_any_write() -> R {
+fn test_015_03_a_non_send_input_command_padded_with_json_whitespace_to_3_mib_is_400_before_any_write()
+-> R {
     let runtime = runtime()?;
     let world = seeded_world(&runtime, "s5h-http-3mib")?;
     let mut host = Owner::start(&runtime, config(&world))?;
@@ -826,7 +831,7 @@ fn base_fixture_reads(path: &Path, want: &str) -> R<String> {
 }
 
 #[test]
-fn each_adapter_sends_inline_up_to_256_kib_and_a_reference_for_1_mib() -> R {
+fn test_015_03_each_adapter_sends_inline_up_to_256_kib_and_a_reference_for_1_mib() -> R {
     use hoh_agents::input_budget::{INLINE_TEXT_LIMIT, REFERENCE_LIMIT};
     for agent in ["claude", "codex", "pi"] {
         let runtime = runtime()?;
@@ -962,7 +967,7 @@ fn each_adapter_sends_inline_up_to_256_kib_and_a_reference_for_1_mib() -> R {
 }
 
 #[test]
-fn worst_case_escaping_under_256_kib_goes_to_a_file_and_quotes_stay_inline() -> R {
+fn test_015_03_worst_case_escaping_under_256_kib_goes_to_a_file_and_quotes_stay_inline() -> R {
     use hoh_agents::input_budget::INLINE_TEXT_LIMIT;
     for agent in ["claude", "codex", "pi"] {
         let runtime = runtime()?;
@@ -1081,7 +1086,7 @@ const MIN_FREE: u64 = 32 << 20;
 const ROOM: u64 = MIN_FREE + (512 << 10);
 
 #[test]
-fn low_space_before_the_file_keeps_an_accepted_input_queued_with_the_diagnostic() -> R {
+fn test_015_03_low_space_before_the_file_keeps_an_accepted_input_queued_with_the_diagnostic() -> R {
     let runtime = runtime()?;
     let faults = SpaceFault::new(None);
     let hold = Arc::new(HoldDelivery::default());
@@ -1466,7 +1471,7 @@ fn low_space_diagnostic(world: &world::World, input_id: &str) -> R<Value> {
 }
 
 #[test]
-fn the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_its_reference_once_after_low_space()
+fn test_015_03_the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_its_reference_once_after_low_space()
 -> R {
     use hoh_agents::input_budget::{INLINE_TEXT_LIMIT, REFERENCE_LIMIT};
     let runtime = runtime()?;
@@ -1679,7 +1684,8 @@ fn the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_its_reference_
 }
 
 #[test]
-fn a_prompt_text_that_would_overflow_its_frame_or_the_context_budget_is_carried_as_a_file() -> R {
+fn test_015_03_a_prompt_text_that_would_overflow_its_frame_or_the_context_budget_is_carried_as_a_file()
+-> R {
     // T07S5H-200: on the prompt path a text is in its line's JSON, which the adapter encodes once more, and the line
     // is a mandatory item of a prompt packed within the run's context budget. The reviewer's 256 KiB of quotes fits
     // inline by its own encoding (about 512 KiB) but its line's frame is over 1 MiB and its line alone is about
@@ -1804,7 +1810,7 @@ fn project_inputs(world: &world::World, attempt: &str) -> PathBuf {
 /// Fault injection through the debug-only seam (CR-028 §5.1: fault injection runs in the debug libtest only).
 #[cfg(debug_assertions)]
 #[test]
-fn an_unreadable_file_or_a_digest_mismatch_rejects_the_input_explicitly() -> R {
+fn test_015_03_an_unreadable_file_or_a_digest_mismatch_rejects_the_input_explicitly() -> R {
     for case in ["digest", "unreadable"] {
         let runtime = runtime()?;
         let (world, mut host, recording) = running_attempt(
@@ -1879,7 +1885,8 @@ fn an_unreadable_file_or_a_digest_mismatch_rejects_the_input_explicitly() -> R {
 /// text's, is rejected by name and its attempt ends on it; nothing is carried or sent.
 #[cfg(debug_assertions)]
 #[test]
-fn an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_input_explicitly() -> R {
+fn test_015_03_an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_input_explicitly()
+-> R {
     for case in ["digest", "unreadable"] {
         let runtime = runtime()?;
         let large = "r".repeat(MIB);
@@ -2044,7 +2051,8 @@ fn a_panic_or_an_error_after_the_host_started_leaves_the_project_free_after_the_
 }
 
 #[test]
-fn two_inputs_with_the_same_text_keep_two_blocks_and_a_replayed_input_id_keeps_one() -> R {
+fn test_015_03_two_inputs_with_the_same_text_keep_two_blocks_and_a_replayed_input_id_keeps_one() -> R
+{
     let runtime = runtime()?;
     let world = seeded_world(&runtime, "s5h-duplicates")?;
     let mut host = Owner::start(&runtime, config(&world))?;
@@ -2106,6 +2114,359 @@ fn two_inputs_with_the_same_text_keep_two_blocks_and_a_replayed_input_id_keeps_o
         "no second segment for the replayed input"
     );
     assert_eq!(world.query("SELECT count(*) FROM input_queue")?, "2");
+    assert!(host.stop(), "the host stopped");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The paste clauses in the client's own terminal (M4-T07 S5a's bodies, S5b).
+
+fn terminal<T>(result: pty::R<T>) -> R<T> {
+    result.map_err(|e| e.to_string().into())
+}
+
+#[test]
+fn test_015_03_paste_of_exactly_one_mib_waits_for_enter_and_one_byte_more_is_refused() -> R {
+    keyboard::transport::clear_active();
+    terminal(keyboard::paste::s5_paste_final_body_exactly_one_mib_waits_for_enter_and_one_byte_more_is_refused())
+}
+
+#[test]
+fn test_015_03_paste_split_at_utf8_crlf_and_marker_boundaries() -> R {
+    keyboard::transport::clear_active();
+    terminal(keyboard::paste::s5_paste_split_at_utf8_crlf_and_marker_boundaries())
+}
+
+#[test]
+fn test_015_03_unfinished_paste_then_signal_exits_without_sending() -> R {
+    keyboard::transport::clear_active();
+    terminal(keyboard::paste::s5_unfinished_paste_then_signal_exits_without_sending())
+}
+
+#[test]
+fn test_015_03_unfinished_64_mib_paste_holds_at_most_the_limit() -> R {
+    keyboard::transport::clear_active();
+    terminal(keyboard::paste::s5_unfinished_64_mib_paste_holds_at_most_the_limit())
+}
+
+#[test]
+fn test_015_03_legal_paste_ctrl_c_and_slash_are_data() -> R {
+    keyboard::transport::clear_active();
+    terminal(keyboard::paste::s5_legal_paste_ctrl_c_and_slash_are_data())
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the client shows and exports of an accepted text, and what a refused request leaves (S5b).
+
+use keyboard::blocks::{Reader, Refusing, numbered};
+
+/// The user block of command `c-<key>`.
+fn user_block(key: &str) -> String {
+    let input = hoh_core::ids::child_id(&format!("c-{key}"), "input");
+    hoh_core::ids::child_id(&input, "public")
+}
+
+/// The project has a commit whose ignore rule covers `.hoh/` (an export asks for it).
+fn ignore_state(world: &world::World) -> R {
+    std::fs::write(world.project().join(".gitignore"), ".hoh/\n")?;
+    terminal(world.git(&["init", "-q"]))?;
+    Ok(())
+}
+
+/// The view's blocks hold `id` once, its fullscreen text is `text`, and so are the bytes `y` writes.
+fn shows(reader: &mut Reader, id: &str, text: &str, what: &str) -> R {
+    let blocks = terminal(reader.blocks())?;
+    assert_eq!(
+        blocks.iter().filter(|b| *b == id).count(),
+        1,
+        "{what}: {id} once in {blocks:?}"
+    );
+    let shown = terminal(reader.text(id, text.lines().count()))?;
+    assert_eq!(
+        (shown.len(), sha256(shown.as_bytes())),
+        (text.len(), sha256(text.as_bytes())),
+        "{what}: the expanded block is the accepted text (bytes, sha256)"
+    );
+    let copy = terminal(reader.export(id, &sha256(text.as_bytes())))?;
+    assert!(copy == text.as_bytes(), "{what}: the export's bytes");
+    Ok(())
+}
+
+/// A running attempt of `agent` that got a 1 MiB text as a file reference: the world, its host and the text.
+fn delivered_by_file<'a>(
+    runtime: &'a tokio::runtime::Runtime,
+    name: &str,
+    agent: &str,
+) -> R<(world::World, Owner<'a>, Arc<RecordingAgent>, String)> {
+    let (world, host, recording) = running_attempt(runtime, name, agent, None, None)?;
+    ignore_state(&world)?;
+    let text = numbered(MIB);
+    let (status, body) = post_input(runtime, &world, host.host(), |rev| {
+        send_input("file", &text, Some("developer"), rev)
+    })?;
+    assert_eq!(status, 202, "{agent}: {body}");
+    world.wait("SELECT state FROM input_queue", "DELIVERED", WAIT)?;
+    let steers = recording.steers();
+    assert_eq!(steers.len(), 1, "{agent}");
+    assert!(
+        steers[0].1.contains("读取该文件") && steers[0].1.len() <= 16 * KIB,
+        "{agent}: the adapter got a short reference"
+    );
+    Ok((world, host, recording, text))
+}
+
+#[test]
+fn test_015_03_workspace_expands_the_accepted_text_of_a_file_delivery_for_each_adapter() -> R {
+    for agent in ["claude", "codex", "pi"] {
+        let runtime = runtime()?;
+        let (world, mut host, recording, text) = delivered_by_file(&runtime, "s5b-ws", agent)?;
+        let _cleanup = Cleanup(recording);
+        let mut reader = terminal(Reader::open(&world, "R", "s5b-workspace"))?;
+        terminal(reader.list())?;
+        shows(&mut reader, &user_block("file"), &text, agent)?;
+        terminal(reader.close())?;
+        assert!(host.stop(), "the host stopped");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_015_03_the_same_text_twice_is_two_blocks_in_workspace_and_focus_and_a_replay_adds_none() -> R
+{
+    let runtime = runtime()?;
+    let world = seeded_world(&runtime, "s5b-twice")?;
+    ignore_state(&world)?;
+    let mut host = Owner::start(&runtime, config(&world))?;
+    // Over the 16 KiB inline limit: each input has a segment of its own, of the same bytes.
+    let text = numbered(20 * KIB);
+    let request = |key: &str, rev: i64| {
+        let mut body = send_input(key, &text, Some("cto"), rev);
+        body["payload"]["input_kind"] = json!("REPLY");
+        body
+    };
+    let (status, first, sent) =
+        post_command(&runtime, &world, host.host(), |rev| request("a", rev))?;
+    assert_eq!(status, 202, "{first}");
+    let (status, second, _) = post_command(&runtime, &world, host.host(), |rev| request("b", rev))?;
+    assert_eq!(status, 202, "{second}");
+    for round in ["first", "reopened"] {
+        if round == "reopened" {
+            assert!(host.stop(), "the first host stopped");
+            host = Owner::start(&runtime, config(&world))?;
+            let (status, replayed) = runtime.block_on(world::exchange(
+                host.host(),
+                "POST",
+                "/v1/commands",
+                Some(&sent),
+            ))?;
+            assert_eq!((status, &replayed), (202, &first), "the replay's answer");
+        }
+        let mut reader = terminal(Reader::open(&world, "R", &format!("s5b-twice-{round}")))?;
+        terminal(reader.list())?;
+        for view in ["workspace", "focus"] {
+            if view == "focus" {
+                terminal(reader.focus("cto"))?;
+            }
+            let what = format!("{round} {view}");
+            let users: Vec<String> = terminal(reader.blocks())?
+                .into_iter()
+                .filter(|id| {
+                    world
+                        .query(&format!(
+                            "SELECT count(*) FROM events WHERE kind='public.message' AND \
+                             json_extract(payload_json,'$.block_id')='{id}'"
+                        ))
+                        .is_ok_and(|n| n != "0")
+                })
+                .collect();
+            assert_eq!(users, [user_block("a"), user_block("b")], "{what}");
+            for key in ["a", "b"] {
+                shows(&mut reader, &user_block(key), &text, &what)?;
+            }
+        }
+        terminal(reader.close())?;
+    }
+    assert!(host.stop(), "the host stopped");
+    Ok(())
+}
+
+#[test]
+fn test_015_03_equal_segments_at_two_offsets_are_shown_and_exported_by_offset() -> R {
+    use hoh_core::public_output::{PublicKind, PublicPart};
+    let runtime = runtime()?;
+    let world = seeded_developer_world(&runtime, "s5b-offsets", "claude")?;
+    ignore_state(&world)?;
+    let mut host = Owner::start(&runtime, config(&world))?;
+    runtime.block_on(
+        host.host()
+            .store()
+            .create_attempt(hoh_core::persistence::NewAttempt {
+                attempt_id: "A1".into(),
+                task_id: "T1".into(),
+                session_id: Some("sd".into()),
+                role_epoch: 1,
+                host_epoch: 1,
+                config_revision: 1,
+                agent: None,
+            }),
+    )?;
+    // One block of three segments: the first and the third have the same bytes, the second is what an order by
+    // content would move. Each is over the 16 KiB inline limit, so each is a sealed object.
+    let same = format!("{}\n", numbered(18 * KIB));
+    let middle = same.replace("L0000", "L0009");
+    let segments = [&same, &middle, &same];
+    let part = |n: usize| {
+        let offset = segments[..n].iter().map(|s| s.len() as u64).sum();
+        PublicPart {
+            native_stream: "claude".into(),
+            native_item_id: "m1".into(),
+            part: n as u64,
+            received_offset: offset,
+            block_key: "m1".into(),
+            stream: "text".into(),
+            first_offset: offset,
+            kind: PublicKind::Message,
+            speaker: Some("assistant".into()),
+            name: None,
+            text: segments[n].clone(),
+            activity: None,
+            model: None,
+            usage: None,
+            redacted: false,
+            complete: n + 1 == segments.len(),
+            frame_kind: None,
+            count: None,
+            input_id: None,
+            withheld_bytes: None,
+        }
+    };
+    let record = |host: &Owner| -> R {
+        for n in 0..segments.len() {
+            runtime.block_on(host.host().store().record_public("A1", 1, part(n)))?;
+        }
+        Ok(())
+    };
+    record(&host)?;
+    let id = PublicPart::block_id("A1", "claude", "m1");
+    let facts = |what: &str| -> R {
+        for (sql, want) in [
+            (
+                "SELECT count(*) FROM events WHERE kind='public.message'",
+                "3",
+            ),
+            ("SELECT count(*) FROM public_segments", "3"),
+            (
+                "SELECT count(DISTINCT first_offset) FROM public_segments",
+                "3",
+            ),
+            (
+                "SELECT count(DISTINCT artifact_id) FROM public_segments",
+                "2",
+            ),
+        ] {
+            assert_eq!(world.query(sql)?, want, "{what}: {sql}");
+        }
+        Ok(())
+    };
+    let whole = [same.as_str(), &middle, &same].concat();
+    for round in ["first", "reopened"] {
+        if round == "reopened" {
+            assert!(host.stop(), "the first host stopped");
+            host = Owner::start(&runtime, config(&world))?;
+            // The same native identities and offsets again.
+            record(&host)?;
+        }
+        facts(round)?;
+        let mut reader = terminal(Reader::open(&world, "R", &format!("s5b-offsets-{round}")))?;
+        terminal(reader.list())?;
+        for view in ["workspace", "focus"] {
+            if view == "focus" {
+                terminal(reader.focus("developer"))?;
+            }
+            let what = format!("{round} {view}");
+            let blocks = terminal(reader.blocks())?;
+            assert_eq!(blocks.iter().filter(|b| **b == id).count(), 1, "{what}");
+            let rows = terminal(reader.one_page(&id))?;
+            assert!(
+                rows.iter().eq(whole.lines()),
+                "{what}: {} rows shown of {}, or in another order",
+                rows.len(),
+                whole.lines().count()
+            );
+            let copy = terminal(reader.export(&id, &sha256(whole.as_bytes())))?;
+            assert!(copy == whole.as_bytes(), "{what}: the export's bytes");
+        }
+        terminal(reader.close())?;
+    }
+    assert!(host.stop(), "the host stopped");
+    Ok(())
+}
+
+/// The client cannot make a request over the limits itself (its editor stops at 1 MiB): a relay on the host's socket
+/// makes its own requests that large, the real host refuses them, and the client handles the real 400.
+#[test]
+fn test_015_03_a_refused_request_keeps_the_draft_and_writes_nothing() -> R {
+    let runtime = runtime()?;
+    let world = seeded_world(&runtime, "s5b-refused")?;
+    let mut host = Owner::start(&runtime, config(&world))?;
+    let relay = terminal(Refusing::new(&world))?;
+    let mut reader = terminal(Reader::open(&world, "R", "s5b-refused"))?;
+    let before = counts(&world)?;
+    let draft = "甲乙 the draft";
+    terminal(reader.key(draft.as_bytes()))?;
+    terminal(reader.key(b"\r"))?;
+    let refused = terminal(relay.wait(1))?;
+    assert_eq!(
+        (refused.kind.as_str(), refused.bytes, refused.status),
+        ("SendInput", 8 * MIB + 1, 400),
+        "{refused:?}"
+    );
+    assert_eq!(refused.answer["code"], "BAD_REQUEST", "{refused:?}");
+    terminal(reader.until("the refusal", |rows| {
+        rows.iter().any(|r| r.contains("BAD_REQUEST"))
+    }))?;
+    assert_eq!(terminal(reader.draft())?, draft, "over 8 MiB");
+    assert_eq!(counts(&world)?, before, "no command or event row");
+    // The same draft goes through once the request is its own size again.
+    relay.arm(false);
+    terminal(reader.key(b"\r"))?;
+    assert_eq!(terminal(relay.wait(2))?.status, 202);
+    world.wait("SELECT count(*) FROM input_queue", "1", WAIT)?;
+    assert_eq!(
+        world.query("SELECT json_extract(payload_json,'$.text') FROM input_queue")?,
+        draft
+    );
+    let end = std::time::Instant::now() + WAIT;
+    while !terminal(reader.draft())?.is_empty() {
+        assert!(std::time::Instant::now() < end, "the accepted draft stays");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // A PauseRun of the client's own at 3 MiB; the draft is typed while its answer is held.
+    relay.arm(true);
+    relay.hold(true);
+    let before = counts(&world)?;
+    terminal(reader.pause())?;
+    let refused = terminal(relay.wait(3))?;
+    assert_eq!(
+        (refused.kind.as_str(), refused.bytes, refused.status),
+        ("PauseRun", 3 * MIB, 400),
+        "{refused:?}"
+    );
+    assert_eq!(refused.answer["code"], "BAD_REQUEST", "{refused:?}");
+    terminal(reader.key(draft.as_bytes()))?;
+    relay.hold(false);
+    terminal(reader.until("the control's refusal", |rows| {
+        rows.iter()
+            .any(|r| r.contains("PauseRun") && r.contains("BAD_REQUEST"))
+    }))?;
+    assert_eq!(terminal(reader.draft())?, draft, "3 MiB");
+    assert_eq!(counts(&world)?, before, "no command or event row");
+    assert_eq!(
+        world.query("SELECT state FROM runs WHERE run_id='R'")?,
+        "RUNNING"
+    );
+    terminal(reader.close())?;
+    drop(relay);
     assert!(host.stop(), "the host stopped");
     Ok(())
 }

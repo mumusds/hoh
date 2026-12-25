@@ -2,6 +2,9 @@
 //! the mouse and four-path matrix belong to S3. Product client/host, scripted Team, not live agents.
 
 #[allow(dead_code)]
+// M4-T07 S5b: m4t07_s5h.rs alone reads blocks back; the other trees compile it without a caller
+pub(crate) mod blocks;
+#[allow(dead_code)]
 // tui_pty runs these through direct_names; tui_matrix compiles the keyboard tree without them
 pub(crate) mod click;
 pub(super) mod keybindings;

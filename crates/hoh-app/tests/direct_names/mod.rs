@@ -98,8 +98,8 @@ fn s1_keyboard_bounded_paste_discards_tail_then_resumes_keys() -> R {
     keyboard::s1_keyboard_bounded_paste_discards_tail_then_resumes_keys()
 }
 
-// The PTY paste clauses of AC-015-03 not covered above (M4-T07 S5a): direct path only, no
-// TEST-015-03 name until the whole AC is proven.
+// The PTY paste clauses of AC-015-03 not covered above (M4-T07 S5a): direct path only. m4t07_s5h.rs has
+// their TEST-015-03 names, and the 64 MiB paste alone (once per check).
 
 #[test]
 fn s5_paste_final_body_exactly_one_mib_waits_for_enter_and_one_byte_more_is_refused() -> R {
@@ -117,12 +117,6 @@ fn s5_paste_split_at_utf8_crlf_and_marker_boundaries() -> R {
 fn s5_unfinished_paste_then_signal_exits_without_sending() -> R {
     direct();
     keyboard::paste::s5_unfinished_paste_then_signal_exits_without_sending()
-}
-
-#[test]
-fn s5_unfinished_64_mib_paste_holds_at_most_the_limit() -> R {
-    direct();
-    keyboard::paste::s5_unfinished_64_mib_paste_holds_at_most_the_limit()
 }
 
 #[test]
