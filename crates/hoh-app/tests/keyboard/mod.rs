@@ -387,6 +387,7 @@ impl Client {
             supervision: launched.supervision,
             steps: Vec::new(),
             barriers: 0,
+            reaped_first: false,
         })
     }
 
@@ -427,6 +428,9 @@ pub(super) struct Client {
     /// What [`Client::deliver`] sent and how many frame barriers began, for a barrier's timeout (FLAKE-87).
     steps: Vec<String>,
     barriers: usize,
+    /// The next key ends hoh, and its queue is looked at only once the pane has reaped hoh (FLAKE-107): the pane does
+    /// that at once, and then nothing is left of the process. A direct hoh is this test's own child, which stays a zombie.
+    reaped_first: bool,
 }
 
 impl Drop for Client {
@@ -553,6 +557,15 @@ impl Client {
             return Err("nothing queued on the application PTY".into());
         }
         drop(stopped);
+        if let Some(status) = self.status_file.as_ref().filter(|_| self.reaped_first) {
+            let end = Instant::now() + WAIT;
+            while !status.exists() {
+                if Instant::now() >= end {
+                    return Err("the key did not end the application".into());
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
         Ok(())
     }
 
@@ -1273,6 +1286,7 @@ pub(crate) fn s1_keyboard_ctrl_c_clear_and_choices() -> R {
         }
         c.no_bound_commands()?;
         // Detach exits; no frame barrier can follow it.
+        c.reaped_first = choice == 0;
         c.deliver(b"\r")?;
         let end = Instant::now() + WAIT;
         loop {
