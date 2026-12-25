@@ -32,6 +32,8 @@ REQUIRED = {
         'a_prompt_text_that_would_overflow_its_frame_or_the_context_budget_is_carried_as_a_file',
         'a_refused_request_keeps_the_draft_and_writes_nothing',
         'an_8_mib_send_input_is_read_to_its_limit_and_one_byte_more_is_400',
+        'an_attempts_timeline_has_a_text_from_its_delivery_on_and_keeps_its_pages',
+        'an_open_focus_gets_each_delivered_text_once_as_a_reopened_one_shows_it',
         'an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_input_explicitly',
         'an_unreadable_file_or_a_digest_mismatch_rejects_the_input_explicitly',
         'each_adapter_sends_inline_up_to_256_kib_and_a_reference_for_1_mib',
