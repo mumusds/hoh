@@ -609,6 +609,15 @@ async fn test_011_05_drain_survives_backpressure_diagnostic_busy_and_same_offset
         let outcome = async {
             let project = world.project();
             let run = started(&host, &project, "diag-fault").await?;
+            // The Commander's own turn has stored its public parts first (FLAKE-120, as FLAKE-45): its attempt shares
+            // the writer, and its jobs are not DIAG's.
+            until(
+                &project,
+                "SELECT count(*)>0 FROM attempts WHERE attempt_id LIKE '%/trigger/%' AND state='SETTLED'",
+                "1",
+                Duration::from_secs(30),
+            )
+            .await?;
             ready(&project, &run, &[("DIAG", "developer")])?;
             until(
                 &project,
