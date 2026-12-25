@@ -1502,3 +1502,80 @@ fn child_a_start_without_its_thread_gives_the_command_back() -> R {
     assert_eq!(Direct::plain().child(&mut command)?.wait()?.code(), Some(7));
     Ok(())
 }
+
+/// Executes its arguments up to `--` with exactly the environment after it: a name may stand there twice.
+const RAW: &str = "import ctypes, os, sys
+cut = sys.argv.index('--')
+array = lambda all: (ctypes.c_char_p * (len(all) + 1))(*map(os.fsencode, all), None)
+ctypes.CDLL(None).execve(os.fsencode(sys.argv[1]), array(sys.argv[1:cut]), array(sys.argv[cut + 1:]))
+sys.exit('not executed')";
+
+/// T10RSS-R-302: a process takes from its children the arena limit and the mark that it gave itself, nothing else: the
+/// rest of the environment goes to them as it is, a mark of another process and a name that stands twice included.
+#[test]
+fn t10rss_r302_a_child_gets_the_environment_as_it_is_but_for_what_this_process_set_itself() -> R {
+    let test = "spawn::tests::child_a_child_gets_the_environment_as_it_is";
+    let stale = [
+        "HOH_HOST_ARENAS=1 1 4 old",
+        "MALLOC_ARENA_MAX=7",
+        "GLIBC_TUNABLES=glibc.malloc.arena_max=5",
+        "GLIBC_TUNABLES=glibc.malloc.tcache_count=3",
+    ];
+    for own in [None, Some("T10RSS_OWN=1")] {
+        let out = Command::new("python3")
+            .args(["-c", RAW])
+            .arg(std::env::current_exe()?)
+            .args(["--exact", test, "--ignored", "--test-threads=1", "--"])
+            .arg(format!("{CHILD_TEST}=1"))
+            .args(own)
+            .args(stale)
+            .output()?;
+        let said = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() || !said.contains("1 passed") {
+            let why = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("{own:?}: {}: {said}{why}", out.status).into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "run in a child process by its outer test"]
+fn child_a_child_gets_the_environment_as_it_is() -> R {
+    if !in_child() {
+        return Ok(());
+    }
+    let own = std::env::var_os("T10RSS_OWN").is_some();
+    if own {
+        arena_limit_is_own();
+    }
+    let mut child = Direct::plain().child(
+        Command::new("/bin/cat")
+            .arg("/proc/self/environ")
+            .stdout(std::process::Stdio::piped()),
+    )?;
+    let mut its = Vec::new();
+    io::Read::read_to_end(&mut child.stdout.take().ok_or("no stdout")?, &mut its)?;
+    child.wait()?;
+    let names = |set: &[u8]| -> Vec<String> {
+        let set = String::from_utf8_lossy(set);
+        let names = set.split_terminator('\0').map(|set| set.split('=').next());
+        names
+            .map(|name| name.unwrap_or_default().to_owned())
+            .collect()
+    };
+    if own {
+        let names = names(&its);
+        assert!(names.contains(&"T10RSS_OWN".to_owned()), "{names:?}");
+        assert!(
+            !names
+                .iter()
+                .any(|n| n == ARENA_LIMIT_ENV || n == OWN_ARENA_LIMIT_ENV)
+        );
+    } else {
+        let set = std::fs::read("/proc/self/environ")?;
+        assert_eq!(names(&its), names(&set));
+        assert!(its == set, "a value differs");
+    }
+    Ok(())
+}
