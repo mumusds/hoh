@@ -861,8 +861,6 @@ impl App {
         let block = if view.kind == "plan.imported" {
             self.blocks.observe_plan(project, route, seq, payload);
             None
-        } else if rows.echo {
-            None
         } else {
             self.blocks
                 .observe_event(project, route, own_run, seq, &view.kind, payload)
