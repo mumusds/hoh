@@ -23,6 +23,12 @@ type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;
+/// AC-015-03's numbers (CR-028 §4), written out here and not taken from the product: the largest inline text, the
+/// largest frame of one, the largest reference, and the reader's frame limit.
+const INLINE_BYTES: usize = 262_144;
+const INLINE_FRAME_BYTES: usize = 786_432;
+const REFERENCE_BYTES: usize = 16_384;
+const FRAME_BYTES: usize = 1_048_576;
 /// How long a state is waited for (the host polls every 200 ms; the fake executor answers at once).
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -235,6 +241,16 @@ fn padded(command: &Value, pad: usize) -> String {
     text
 }
 
+/// The whole error body of a request refused for its size (CR-028 §4: the 400 of a body that could not be read).
+fn too_large(message: &str) -> Value {
+    json!({"code": "BAD_REQUEST", "message": message, "retryable": false, "current_revision": null})
+}
+
+/// The route's own refusal: over 8 MiB, whatever the command.
+const NOT_READ: &str = "the request body could not be read (too large or broken)";
+/// Any other command over 2 MiB, once its kind is known.
+const KIND_TOO_LARGE: &str = "the request body is too large (this command kind: at most 2097152 bytes): the input was not accepted";
+
 #[test]
 fn test_015_03_an_8_mib_send_input_is_read_to_its_limit_and_one_byte_more_is_400() -> R {
     let runtime = runtime()?;
@@ -257,7 +273,7 @@ fn test_015_03_an_8_mib_send_input_is_read_to_its_limit_and_one_byte_more_is_400
     assert_eq!(over.len(), 8 * MIB + 1);
     let (status, body) = runtime.block_on(post_raw(host.host(), over))?;
     assert_eq!(status, 400, "{body}");
-    assert_eq!(body["code"], "BAD_REQUEST", "{body}");
+    assert_eq!(body, too_large(NOT_READ));
     assert_eq!(
         counts(&world)?,
         before,
@@ -281,7 +297,12 @@ fn test_015_03_an_8_mib_send_input_is_read_to_its_limit_and_one_byte_more_is_400
     let after_one = world.query("SELECT count(*) FROM commands")?;
     let (status, body) = runtime.block_on(post_raw(host.host(), one_more.to_string()))?;
     assert_eq!(status, 400, "{body}");
-    assert_eq!(body["code"], "BAD_REQUEST", "{body}");
+    assert_eq!(
+        body,
+        too_large(
+            "the request body is too large (a SendInput text: at most 1048576 bytes): the input was not accepted"
+        )
+    );
     assert_eq!(
         world.query("SELECT count(*) FROM commands")?,
         after_one,
@@ -314,7 +335,7 @@ fn test_015_03_a_non_send_input_command_padded_with_json_whitespace_to_3_mib_is_
     assert_eq!(body.len(), 3 * MIB);
     let (status, refused) = runtime.block_on(post_raw(host.host(), body))?;
     assert_eq!(status, 400, "{refused}");
-    assert_eq!(refused["code"], "BAD_REQUEST", "{refused}");
+    assert_eq!(refused, too_large(KIND_TOO_LARGE));
     assert_eq!(
         counts(&world)?,
         before,
@@ -832,7 +853,6 @@ fn base_fixture_reads(path: &Path, want: &str) -> R<String> {
 
 #[test]
 fn test_015_03_each_adapter_sends_inline_up_to_256_kib_and_a_reference_for_1_mib() -> R {
-    use hoh_agents::input_budget::{INLINE_TEXT_LIMIT, REFERENCE_LIMIT};
     for agent in ["claude", "codex", "pi"] {
         let runtime = runtime()?;
         let (world, mut host, recording) =
@@ -841,7 +861,7 @@ fn test_015_03_each_adapter_sends_inline_up_to_256_kib_and_a_reference_for_1_mib
         let project = world.project();
         let attempt = world
             .query("SELECT attempt_id FROM attempts WHERE task_id='T1' AND state='RUNNING'")?;
-        let inline = "a".repeat(INLINE_TEXT_LIMIT);
+        let inline = "a".repeat(INLINE_BYTES);
         let (status, body) = post_input(&runtime, &world, host.host(), |rev| {
             send_input("inline", &inline, Some("developer"), rev)
         })?;
@@ -886,7 +906,7 @@ fn test_015_03_each_adapter_sends_inline_up_to_256_kib_and_a_reference_for_1_mib
         );
         let reference = &steers[1].1;
         assert!(
-            reference.len() <= REFERENCE_LIMIT,
+            reference.len() <= REFERENCE_BYTES,
             "{agent}: the reference is at most 16 KiB"
         );
         assert!(reference.contains("读取该文件"), "{agent}: {reference}");
@@ -951,66 +971,177 @@ fn test_015_03_each_adapter_sends_inline_up_to_256_kib_and_a_reference_for_1_mib
             "1",
             "{agent}: one segment of 1 MiB, the whole text"
         );
-        // Every frame the adapter receives stays under the reader's 1 MiB limit.
-        let budget_agent = hoh_core::config::Agent::named(agent).unwrap();
+        // What the adapter really sends and gets back for each of them.
         for (_, text) in &steers {
-            assert!(
-                hoh_agents::input_budget::frame_bytes(budget_agent, text)
-                    < hoh_agents::frame::FRAME_LIMIT,
-                "{agent}: {} bytes of frame",
-                hoh_agents::input_budget::frame_bytes(budget_agent, text)
-            );
+            frames_fit(&runtime, agent, text)?;
         }
+        no_refused_frame(&world)?;
         assert!(host.stop(), "the host stopped");
     }
     Ok(())
 }
 
+/// The lines `agent` is sent and sends back for a user text: the request its driver's own builder makes (claude reads
+/// the plain text on stdin), and the echo frames recorded of the real agent (tests/fixtures/protocol) with this text
+/// in the place of the recorded one.
+fn adapter_lines(agent: &str, text: &str) -> R<Vec<String>> {
+    const CODEX: &str =
+        include_str!("../../../tests/fixtures/protocol/codex/0.166.0/app-server-turn/stdout.jsonl");
+    const PI: &str =
+        include_str!("../../../tests/fixtures/protocol/pi/1.6.0/rpc-prompt/stdout.jsonl");
+    const CLAUDE: &str =
+        include_str!("../../../tests/fixtures/protocol/claude/2.1.318/tool-success/stdout.jsonl");
+    let recorded = |stdout: &str| -> R<Vec<Value>> {
+        Ok(stdout
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?)
+    };
+    let id = "01a1a3ff-0661-7af2-b012-07f03f3c06dc";
+    let mut lines = Vec::new();
+    match agent {
+        "codex" => {
+            use hoh_agents::codex::app_server::requests;
+            lines.push(requests::turn_start(7, Some(id), text));
+            lines.push(requests::turn_steer(8, Some(id), Some(id), text));
+            for mut frame in recorded(CODEX)? {
+                if frame["params"]["item"]["type"] == "userMessage" {
+                    frame["params"]["item"]["content"][0]["text"] = json!(text);
+                    lines.push(frame);
+                }
+            }
+            assert_eq!(lines.len(), 4, "two requests, item/started, item/completed");
+        }
+        "pi" => {
+            lines.push(hoh_agents::pi::prompt_command("hoh-prompt-7", text));
+            for mut frame in recorded(PI)? {
+                if frame["message"]["role"] == "user" {
+                    frame["message"]["content"][0]["text"] = json!(text);
+                    lines.push(frame);
+                }
+            }
+            assert_eq!(lines.len(), 3, "the command, message_start, message_end");
+        }
+        "claude" => {
+            // The recorded user frame is a tool result's: its envelope, with a user text for its content.
+            let mut frame = recorded(CLAUDE)?
+                .into_iter()
+                .find(|f| f["type"] == "user")
+                .ok_or("no recorded user frame")?;
+            frame["message"]["content"] = json!([{"type": "text", "text": text}]);
+            lines.push(frame);
+        }
+        _ => return Err(agent.into()),
+    }
+    Ok(lines.iter().map(Value::to_string).collect())
+}
+
+/// Every one of [`adapter_lines`], its newline included, is at most the inline frame's 768 KiB, and the adapters' own
+/// reader takes it as one whole frame at its limit of 1 MiB. The longest of them.
+fn frames_fit(runtime: &tokio::runtime::Runtime, agent: &str, text: &str) -> R<usize> {
+    use hoh_agents::frame::{Frame, FrameReader};
+    let mut longest = 0;
+    for line in adapter_lines(agent, text)? {
+        let bytes = format!("{line}\n");
+        assert!(
+            bytes.len() <= INLINE_FRAME_BYTES,
+            "{agent}: {} bytes: {}",
+            bytes.len(),
+            line.chars().take(80).collect::<String>()
+        );
+        longest = longest.max(bytes.len());
+        let frame = runtime
+            .block_on(FrameReader::new(bytes.as_bytes(), FRAME_BYTES, 64 * KIB).next())?
+            .ok_or("no frame")?;
+        assert!(
+            matches!(&frame, Frame::Line(read) if read == line.as_bytes()),
+            "{agent}: the reader refuses {} bytes",
+            bytes.len()
+        );
+    }
+    Ok(longest)
+}
+
+/// Nothing the host recorded says a frame was refused.
+fn no_refused_frame(world: &world::World) -> R {
+    assert_eq!(
+        world.query(
+            "SELECT count(*) FROM events WHERE payload_json LIKE '%PROTOCOL_FRAME_TOO_LARGE%'"
+        )?,
+        "0"
+    );
+    Ok(())
+}
+
 #[test]
 fn test_015_03_worst_case_escaping_under_256_kib_goes_to_a_file_and_quotes_stay_inline() -> R {
-    use hoh_agents::input_budget::INLINE_TEXT_LIMIT;
+    // `(key, text, inline)`: the text's limit and one byte over it; two bytes a character (quotes, backslashes) and
+    // six (NUL). 131,072 NULs are 768 KiB encoded, so no frame of them fits; 130,901 leave 1,026 bytes for the
+    // wrapper, which every adapter's needs less of.
+    let cases = [
+        ("nuls", "\0".repeat(INLINE_BYTES), false),
+        ("nuls-768-kib", "\0".repeat(131_072), false),
+        ("nuls-under", "\0".repeat(130_901), true),
+        ("quotes", "\"".repeat(INLINE_BYTES), true),
+        ("backslashes", "\\".repeat(INLINE_BYTES), true),
+        ("backslashes-over", "\\".repeat(INLINE_BYTES + 1), false),
+        ("plain-over", "p".repeat(INLINE_BYTES + 1), false),
+    ];
     for agent in ["claude", "codex", "pi"] {
         let runtime = runtime()?;
         let (world, mut host, recording) =
             running_attempt(&runtime, "s5h-escaping", agent, None, None)?;
         let _cleanup = Cleanup(recording.clone());
-        let nuls = "\0".repeat(INLINE_TEXT_LIMIT);
-        let (status, body) = post_input(&runtime, &world, host.host(), |rev| {
-            send_input("nuls", &nuls, Some("developer"), rev)
-        })?;
-        assert_eq!(status, 202, "{agent}: {body}");
-        let quotes = "\"".repeat(INLINE_TEXT_LIMIT);
-        let (status, body) = post_input(&runtime, &world, host.host(), |rev| {
-            send_input("quotes", &quotes, Some("developer"), rev)
-        })?;
-        assert_eq!(status, 202, "{agent}: {body}");
+        for (key, text, _) in &cases {
+            let (status, body) = post_input(&runtime, &world, host.host(), |rev| {
+                send_input(key, text, Some("developer"), rev)
+            })?;
+            assert_eq!(status, 202, "{agent} {key}: {body}");
+        }
         world.wait(
             "SELECT count(*) FROM input_queue WHERE state='DELIVERED'",
-            "2",
+            &cases.len().to_string(),
             WAIT,
         )?;
         let steers = recording.steers();
-        assert_eq!(steers.len(), 2, "{agent}");
-        // All escapes (NUL as six bytes each): a file, though under 256 KiB.
-        assert!(
-            steers[0].1.contains("读取该文件"),
-            "{agent}: NULs go to a file: {}",
-            &steers[0].1[..steers[0].1.len().min(80)]
+        assert_eq!(steers.len(), cases.len(), "{agent}");
+        let inputs = project_inputs(
+            &world,
+            &world.query("SELECT attempt_id FROM attempts WHERE task_id='T1'")?,
         );
-        assert!(steers[0].1.contains("262144"), "{agent}: the file's bytes");
-        // Quotes are two bytes each: 256 KiB of them is inline (CR-028 has no per-character rule).
-        assert_eq!(steers[1].1, quotes, "{agent}: quotes stay inline");
-        let files = std::fs::read_dir(
-            world
-                .project()
-                .join(".hoh/attempts")
-                .join(hoh_core::layout::component(&world.query(
-                    "SELECT attempt_id FROM attempts WHERE task_id='T1'",
-                )?))
-                .join("inputs"),
-        )?
-        .count();
-        assert_eq!(files, 1, "{agent}: one file, for the NULs");
+        for ((key, text, inline), (_, sent)) in cases.iter().zip(&steers) {
+            let file = inputs.join(format!(
+                "{}.txt",
+                hoh_core::layout::component(&hoh_core::ids::child_id(&format!("c-{key}"), "input"))
+            ));
+            let longest = frames_fit(&runtime, agent, sent).map_err(|e| format!("{key}: {e}"))?;
+            if *inline {
+                assert!(sent == text, "{agent} {key}: inline as itself");
+                assert!(!file.exists(), "{agent} {key}: no file");
+                assert!(longest > text.len(), "{agent} {key}");
+            } else {
+                assert!(
+                    sent.len() <= REFERENCE_BYTES && sent.contains("读取该文件"),
+                    "{agent} {key}: {}",
+                    sent.chars().take(80).collect::<String>()
+                );
+                // The whole file is the text, as the agent's shell reads it, and the reference says so.
+                let seen = base_fixture_reads(&file, text)?;
+                for part in [
+                    file.display().to_string(),
+                    format!("字节数：{}", text.len()),
+                    seen,
+                ] {
+                    assert!(sent.contains(&part), "{agent} {key}: {part}: {sent}");
+                }
+            }
+        }
+        assert_eq!(
+            std::fs::read_dir(&inputs)?.count(),
+            cases.iter().filter(|(_, _, inline)| !inline).count(),
+            "{agent}: one file for each text that is not inline"
+        );
+        no_refused_frame(&world)?;
         assert!(host.stop(), "the host stopped");
     }
     Ok(())
@@ -1473,9 +1604,8 @@ fn low_space_diagnostic(world: &world::World, input_id: &str) -> R<Value> {
 #[test]
 fn test_015_03_the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_its_reference_once_after_low_space()
 -> R {
-    use hoh_agents::input_budget::{INLINE_TEXT_LIMIT, REFERENCE_LIMIT};
     let runtime = runtime()?;
-    let inline = "i".repeat(INLINE_TEXT_LIMIT);
+    let inline = "i".repeat(INLINE_BYTES);
     let large = "p".repeat(MIB);
     let PromptWorld {
         world,
@@ -1612,7 +1742,7 @@ fn test_015_03_the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_it
     assert_eq!(carried[1]["input_id"], large_id, "{carried:?}");
     let reference = carried[1]["text"].as_str().ok_or("the reference")?;
     assert!(
-        reference.len() <= REFERENCE_LIMIT,
+        reference.len() <= REFERENCE_BYTES,
         "the reference is at most 16 KiB: {}",
         reference.len()
     );
@@ -1670,15 +1800,10 @@ fn test_015_03_the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_it
         1,
         "the running attempt started once"
     );
-    // Every text the adapter receives stays under the reader's 1 MiB limit.
-    let budget_agent = hoh_core::config::Agent::named("claude").unwrap();
     for text in [inline.as_str(), reference] {
-        let frame = hoh_agents::input_budget::frame_bytes(budget_agent, text);
-        assert!(
-            frame < hoh_agents::frame::FRAME_LIMIT,
-            "{frame} bytes of frame"
-        );
+        frames_fit(&runtime, "claude", text)?;
     }
+    no_refused_frame(&world)?;
     assert!(host.stop(), "the host stopped");
     Ok(())
 }
@@ -1692,9 +1817,9 @@ fn test_015_03_a_prompt_text_that_would_overflow_its_frame_or_the_context_budget
     // 175,000 estimated tokens; 128 KiB of plain text has a small frame, yet its line alone is over the 32,000-token
     // budget. Each goes to a file: the attempt starts (it does not end CONTEXT_BUDGET_TOO_SMALL with the inputs
     // stuck), and its prompt carries their references.
-    use hoh_agents::input_budget::{INLINE_FRAME_LIMIT, INLINE_TEXT_LIMIT, Plan, REFERENCE_LIMIT};
+    use hoh_agents::input_budget::Plan;
     let claude = hoh_core::config::Agent::named("claude").ok_or("claude")?;
-    let quotes = "\"".repeat(INLINE_TEXT_LIMIT);
+    let quotes = "\"".repeat(INLINE_BYTES);
     let plain = "x".repeat(128 << 10);
     for text in [&quotes, &plain] {
         assert_eq!(
@@ -1746,7 +1871,7 @@ fn test_015_03_a_prompt_text_that_would_overflow_its_frame_or_the_context_budget
     for ((input, text), id) in carried.iter().zip([&quotes, &plain]).zip(&ids) {
         assert_eq!(&input["input_id"], id, "{input}");
         let reference = input["text"].as_str().ok_or("the reference")?;
-        assert!(reference.len() <= REFERENCE_LIMIT, "{}", reference.len());
+        assert!(reference.len() <= REFERENCE_BYTES, "{}", reference.len());
         assert!(reference.contains("读取该文件"), "{reference}");
         assert_eq!(input["file"]["bytes"], text.len(), "{input}");
         let path = Path::new(input["file"]["path"].as_str().ok_or("the path")?);
@@ -1759,11 +1884,7 @@ fn test_015_03_a_prompt_text_that_would_overflow_its_frame_or_the_context_budget
         assert!(reference.contains(&seen), "{reference}");
         // What the prompt carries for it fits one frame and the budget.
         let line = hoh_app::host::input_prompt_line(input);
-        assert!(
-            hoh_agents::input_budget::frame_bytes(claude, &line) <= INLINE_FRAME_LIMIT,
-            "{} bytes of frame",
-            hoh_agents::input_budget::frame_bytes(claude, &line)
-        );
+        frames_fit(&runtime, "claude", &line)?;
     }
     let lines: u64 = carried
         .iter()
@@ -1807,16 +1928,27 @@ fn project_inputs(world: &world::World, attempt: &str) -> PathBuf {
         .join("inputs")
 }
 
+/// Each adapter with each fault of a delivered file.
+#[cfg(debug_assertions)]
+const REFUSED_FILES: [(&str, &str); 6] = [
+    ("claude", "digest"),
+    ("claude", "unreadable"),
+    ("codex", "digest"),
+    ("codex", "unreadable"),
+    ("pi", "digest"),
+    ("pi", "unreadable"),
+];
+
 /// Fault injection through the debug-only seam (CR-028 §5.1: fault injection runs in the debug libtest only).
 #[cfg(debug_assertions)]
 #[test]
 fn test_015_03_an_unreadable_file_or_a_digest_mismatch_rejects_the_input_explicitly() -> R {
-    for case in ["digest", "unreadable"] {
+    for (agent, case) in REFUSED_FILES {
         let runtime = runtime()?;
         let (world, mut host, recording) = running_attempt(
             &runtime,
-            &format!("s5h-reject-{case}"),
-            "claude",
+            &format!("s5h-reject-{agent}-{case}"),
+            agent,
             None,
             None,
         )?;
@@ -1839,7 +1971,7 @@ fn test_015_03_an_unreadable_file_or_a_digest_mismatch_rejects_the_input_explici
         let (status, body) = post_input(&runtime, &world, host.host(), |rev| {
             send_input("large", &large, Some("developer"), rev)
         })?;
-        assert_eq!(status, 202, "{case}: {body}");
+        assert_eq!(status, 202, "{agent} {case}: {body}");
         let large_id = world.query("SELECT input_id FROM input_queue ORDER BY rowid LIMIT 1")?;
         world.wait(
             &format!("SELECT state FROM input_queue WHERE input_id='{large_id}'"),
@@ -1853,28 +1985,28 @@ fn test_015_03_an_unreadable_file_or_a_digest_mismatch_rejects_the_input_explici
             "digest" => "INPUT_FILE_DIGEST_MISMATCH",
             _ => "INPUT_FILE_UNREADABLE",
         };
-        assert_eq!(reason, want, "{case}");
+        assert_eq!(reason, want, "{agent} {case}");
         assert_eq!(
             world.query(&format!(
                 "SELECT count(*) FROM events WHERE kind='input.rejected' AND json_extract(payload_json,'$.input_id')='{large_id}' AND json_extract(payload_json,'$.reason')='{want}'"
             ))?,
             "1",
-            "{case}: the rejection is an event with its reason"
+            "{agent} {case}: the rejection is an event with its reason"
         );
         assert_eq!(
             world
                 .query("SELECT count(*) FROM input_queue WHERE state IN ('DELIVERED','APPLIED')")?,
             "0",
-            "{case}: nothing delivered"
+            "{agent} {case}: nothing delivered"
         );
         assert!(
             recording.steers().is_empty(),
-            "{case}: the agent was sent nothing"
+            "{agent} {case}: the agent was sent nothing"
         );
         assert_eq!(
             world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
             "1",
-            "{case}: the user block stays"
+            "{agent} {case}: the user block stays"
         );
         assert!(host.stop(), "the host stopped");
     }
@@ -1887,7 +2019,7 @@ fn test_015_03_an_unreadable_file_or_a_digest_mismatch_rejects_the_input_explici
 #[test]
 fn test_015_03_an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_input_explicitly()
 -> R {
-    for case in ["digest", "unreadable"] {
+    for (agent, case) in REFUSED_FILES {
         let runtime = runtime()?;
         let large = "r".repeat(MIB);
         let PromptWorld {
@@ -1899,8 +2031,8 @@ fn test_015_03_an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_
             hold,
         } = prompt_attempt(
             &runtime,
-            &format!("s5h-prompt-reject-{case}"),
-            "claude",
+            &format!("s5h-prompt-reject-{agent}-{case}"),
+            agent,
             &[("large", &large)],
             None,
             None,
@@ -1947,19 +2079,19 @@ fn test_015_03_an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_
         let reason = world.query(&format!(
             "SELECT json_extract(payload_json,'$.reason') FROM input_queue WHERE input_id='{large_id}'"
         ))?;
-        assert_eq!(reason, want, "{case}");
+        assert_eq!(reason, want, "{agent} {case}");
         assert_eq!(
             world.query(&format!(
                 "SELECT count(*) FROM events WHERE kind='input.rejected' AND json_extract(payload_json,'$.input_id')='{large_id}' AND json_extract(payload_json,'$.reason')='{want}'"
             ))?,
             "1",
-            "{case}: the rejection is an event with its reason"
+            "{agent} {case}: the rejection is an event with its reason"
         );
         assert_eq!(
             world
                 .query("SELECT count(*) FROM input_queue WHERE state IN ('DELIVERED','APPLIED')")?,
             "0",
-            "{case}: nothing delivered"
+            "{agent} {case}: nothing delivered"
         );
         // No prompt carries it (a later attempt of T1 may start without it: the input is rejected for good).
         assert!(
@@ -1967,25 +2099,25 @@ fn test_015_03_an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_
                 .prompts()
                 .iter()
                 .all(|(_, inputs)| inputs.iter().all(|i| i["input_id"] != large_id)),
-            "{case}: no prompt carries it: {:?}",
+            "{agent} {case}: no prompt carries it: {:?}",
             recording.prompts()
         );
         assert!(
             recording.steers().is_empty(),
-            "{case}: the agent was sent nothing"
+            "{agent} {case}: the agent was sent nothing"
         );
         // The REJECTED tells nothing of the attempt's end: that is a later write, held here.
         let first = hold.attempt()?;
         faults
             .end
             .wait_held(WAIT)
-            .map_err(|e| format!("{case}: {e}\n{}", dump(&world, &recording, &ids)))?;
+            .map_err(|e| format!("{agent} {case}: {e}\n{}", dump(&world, &recording, &ids)))?;
         assert_eq!(
             world.query(&format!(
                 "SELECT state || '/' || ifnull(failure_reason, '') FROM attempts WHERE attempt_id='{first}'"
             ))?,
             "STARTING/",
-            "{case}: not ended yet when its input is rejected: {}",
+            "{agent} {case}: not ended yet when its input is rejected: {}",
             dump(&world, &recording, &ids)
         );
         // What the end says is read once it is there.
@@ -1996,18 +2128,18 @@ fn test_015_03_an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_
                 "FAILED",
                 WAIT,
             )
-            .map_err(|e| format!("{case}: {e}\n{}", dump(&world, &recording, &ids)))?;
+            .map_err(|e| format!("{agent} {case}: {e}\n{}", dump(&world, &recording, &ids)))?;
         let failure = world.query(&format!(
             "SELECT failure_reason FROM attempts WHERE attempt_id='{first}'"
         ))?;
         assert!(
             failure.contains(want),
-            "{case}: the attempt ended on it: {failure}"
+            "{agent} {case}: the attempt ended on it: {failure}"
         );
         assert_eq!(
             world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
             "1",
-            "{case}: the user block stays"
+            "{agent} {case}: the user block stays"
         );
         assert!(host.stop(), "the host stopped");
     }
@@ -2597,7 +2729,7 @@ fn test_015_03_a_refused_request_keeps_the_draft_and_writes_nothing() -> R {
         ("SendInput", 8 * MIB + 1, 400),
         "{refused:?}"
     );
-    assert_eq!(refused.answer["code"], "BAD_REQUEST", "{refused:?}");
+    assert_eq!(refused.answer, too_large(NOT_READ));
     terminal(reader.until("the refusal", |rows| {
         rows.iter().any(|r| r.contains("BAD_REQUEST"))
     }))?;
@@ -2628,7 +2760,7 @@ fn test_015_03_a_refused_request_keeps_the_draft_and_writes_nothing() -> R {
         ("PauseRun", 3 * MIB, 400),
         "{refused:?}"
     );
-    assert_eq!(refused.answer["code"], "BAD_REQUEST", "{refused:?}");
+    assert_eq!(refused.answer, too_large(KIND_TOO_LARGE));
     terminal(reader.key(draft.as_bytes()))?;
     relay.hold(false);
     terminal(reader.until("the control's refusal", |rows| {
