@@ -19,6 +19,7 @@ from deadline import Deadline
 
 LOAD_EVENTS, RATE = 320, 40      # 8 s a size: the driver waits at most 10 s for a hold's answer
 WITNESS = 'session-events'
+REFUSALS = tui_perturb.Unusable, setup.StepFailed, private.SetupError, OSError     # any other exception is a mistake of ours
 
 
 def plan_of(inputs):
@@ -71,7 +72,6 @@ def unpaced(chain, d, plan, first):
 def arm(root, hoh, exe, settings, inputs, unpaced_plan):
     """The session followed by the unpaced attaches in execution order: directories, watches, durations and the evidence
     directory in which the raw files that witness the session's events are bound."""
-    root.mkdir()
     ev = evidence(root / 'events', exe)
     p = private.Private(root, uuid.uuid4().hex[:16], register=[].append)
     dirs, watches, seconds = {}, {}, {}
@@ -150,6 +150,16 @@ def refused(k, name, d, exe, capture, facts, witness, load):
     return [] if p95 == {size: f['p95_ns'] for size, f in sizes.items()} else [f'arm {k}: {name}: {p95}']
 
 
+def reason(error):
+    """What the record says of a refusal: the readers' own words. What a step saw may hold what the host answered: it goes to
+    the test's output, and the record has the step's name."""
+    if isinstance(error, tui_perturb.Unusable):
+        return str(error)
+    print(f'{type(error).__name__}: {error}'[:4000], file=sys.stderr)
+    said = type(error).__name__, getattr(error, 'step', getattr(error, 'reason', None)), getattr(error, 'public_detail', None)
+    return ': '.join(str(word) for word in said if word)
+
+
 def loaded(root, hoh, exe, pairs, inputs, design):
     arms, wrong, failed = [], [], None
     repeats = tui_perturb.loaded_repeats() if design == 'judge' else int(design)
@@ -158,20 +168,25 @@ def loaded(root, hoh, exe, pairs, inputs, design):
     unpaced_plan = plan_of(count)
     for index, capture in enumerate(tui_perturb.order(pairs), 1):
         at = root / f'arm{index}'
+        at.mkdir()
         settings = [capture, *tui_perturb.unpaced_order(index, repeats)]
-        dirs, watches, seconds, ev = arm(at, hoh, exe, settings, inputs, unpaced_plan)
-        groups = [dirs[f'unpaced-{i}'] for i in range(1, 2 * repeats + 1)]
-        witness = tui_event.read(ev, WITNESS)
         try:
+            dirs, watches, seconds, ev = arm(at, hoh, exe, settings, inputs, unpaced_plan)
+            groups = [dirs[f'unpaced-{i}'] for i in range(1, 2 * repeats + 1)]
+            witness = tui_event.read(ev, WITNESS)
             facts = tui_perturb.loaded_facts(groups, dirs['session'], capture, watches, inputs, witness, arm=index, design=design)
             arms.append(dict(facts, seconds=seconds))
             for (name, d), setting in zip(dirs.items(), settings, strict=True):
                 wrong += refused(index, name, d, exe, setting, facts, witness, tui_event.load_of(inputs))
-        except tui_perturb.Unusable as error:
-            wrong.append(f'arm {index}: {error}')  # No later arm mends the row: the arms so far and the reason are its record.
+        except REFUSALS as error:
+            wrong.append(f'arm {index}: {reason(error)}')
+        finally:
+            try:
+                shutil.rmtree(at)                # the arm's own directory, made above
+            except OSError as error:
+                wrong.append(f'arm {index}: its directory stays: {reason(error)}')
+        if wrong:                                # No later arm mends the row: its record is the arms so far and the reason.
             failed = index
-        shutil.rmtree(at)                        # the arm's own directory, made above
-        if failed:
             break
     study = verdict = None
     if not wrong and design == 'judge':

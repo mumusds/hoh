@@ -191,7 +191,10 @@ def loaded_facts(unpaced: list[Path], session: Path, capture: str, watches: dict
 
 def _events(both, run, witness, load) -> dict:
     """{size: {count, p95_ns}} of the session's events, or Unusable with the reader's own reason."""
-    requests, events = _proxy(both).model()
+    try:
+        requests, events = _proxy(both).model()
+    except tui_path.Unplaced as exc:
+        raise Unusable(str(exc)) from None
     start, _, _, stable, _ = run['attach']
     got = tui_event.p95s(tui_path.event_rows(events, requests, run['shown'], tui_path.watermark(requests, start, stable),
                                              run['driver'], run['tui'], run['proxy'], run['boot']), witness, load)
@@ -518,12 +521,17 @@ class Watch:
         self.memory = Path(cgroup) / 'memory.current'
         self.before = os.getloadavg()
         self.memory_peak, self.rss, self.ended = dict.fromkeys(processes, 0), dict.fromkeys(processes, 0), {}
-        self.threads = []
-        for name, (pid, start) in processes.items():
-            fd = lifecycle.pidfd_for(int(pid), str(start))
-            if fd is None:
-                raise Unusable(f'the {name} had ended before its watch')
-            self.threads.append(threading.Thread(target=self._one, args=(name, int(pid), fd), daemon=True))
+        self.threads, fds = [], []
+        try:
+            for name, (pid, start) in processes.items():
+                fd = lifecycle.pidfd_for(int(pid), str(start))
+                if fd is None:
+                    raise Unusable(f'the {name} had ended before its watch')
+                fds.append(fd)
+                self.threads.append(threading.Thread(target=self._one, args=(name, int(pid), fd), daemon=True))
+        except BaseException:
+            lifecycle.release_fds(fds, 'pidfd close', 'pidfd of a watch that was not made')
+            raise
 
     def start(self):
         for thread in self.threads:

@@ -848,6 +848,22 @@ class LoadedBounds(unittest.TestCase):
                 self.assertNotIn('SECRET', json.dumps(said))
                 self.assertEqual('SECRET' in err, fault in ('start', 'driver', 'close', 'os'), err)
 
+    def test_s3a_f2_an_arm_whose_directory_stays_is_in_the_record_beside_its_reason(self):
+        # The next way to lose the record: its own cleaning up.
+        real = shutil.rmtree
+
+        def rmtree(path, *a, **k):
+            if Path(path).name == 'arm2':
+                raise OSError(16, 'SECRET')
+            return real(path, *a, **k)
+        for fault, first in ((None, []), ('driver', ['arm 2: StepFailed: session'])):
+            with self.subTest(fault), tempfile.TemporaryDirectory(prefix='m4t10s3a-') as d, patch.object(shutil, 'rmtree', rmtree):
+                said, began, err = self.runner(d, fault)
+                self.assertIsInstance(said, dict, repr(said))
+                self.assertEqual((said['wrong'], said['failed_arm'], said['verdict'], began), (
+                    [*first, 'arm 2: its directory stays: OSError'], 2, None, ['arm1', 'arm2']))
+                self.assertIn('SECRET', err)
+
     def test_s3a_f2_a_mistake_of_ours_is_no_refusal_and_a_whole_row_has_its_verdict(self):
         with tempfile.TemporaryDirectory(prefix='m4t10s3a-') as d:
             got, began, _ = self.runner(d, 'type')
