@@ -1464,10 +1464,15 @@ fn t10_b7_records_cannot_be_overwritten() -> R {
 const PERTURB: &str = r##"
 import judge, tui_perturb
 arms, inputs, exe = json.loads(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
-facts, wrong = [], []
-for k, arm in enumerate(arms):
+facts, wrong, failed, verdict = [], [], None, None
+for k, arm in enumerate(arms, 1):
     d = Path(arm['dir'])
-    f = tui_perturb.facts(d, arm['capture'], arm['watch'], inputs, design=arm['design'])
+    try:
+        f = tui_perturb.facts(d, arm['capture'], arm['watch'], inputs, design=arm['design'])
+    except tui_perturb.Unusable as error:        # the arms so far and the reason are the record, as in loaded.py (R-107)
+        failed = k
+        wrong.append(f'arm {k}: {error}')
+        break
     m, said = bound(d, exe)
     converted = tui_path.input_samples(m)
     if arm['capture'] == 'off':
@@ -1484,8 +1489,12 @@ for k, arm in enumerate(arms):
         f['recorded_write_out_ns'] = {p: end['write_out_ns'] for p, end in ends.items()}
         f['records'] = {p: end['records'] for p, end in ends.items()}
     facts.append(f)
-verdict = tui_perturb.verdict(facts) if sys.argv[5] == 'judge' and not wrong else None
-print(json.dumps(dict(design=sys.argv[5], arms=facts, wrong=wrong, verdict=verdict)))
+if sys.argv[5] == 'judge' and not wrong:
+    try:
+        verdict = tui_perturb.verdict(facts)
+    except tui_perturb.Unusable as error:
+        wrong.append(str(error))
+print(json.dumps(dict(design=sys.argv[5], arms=facts, wrong=wrong, failed_arm=failed, verdict=verdict)))
 "##;
 
 /// A numeric design collects facts only (short harness or variance study). Only "judge" uses the fixed B7 design.
