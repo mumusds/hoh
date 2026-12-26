@@ -324,12 +324,12 @@ impl Model {
                 } else {
                     // Following the tail explicitly advances past the oldest
                     // resident. There is no stationary browsing window.
-                    let mut expected = old;
-                    if expected.len() == self.cap {
-                        expected.remove(0);
+                    let mut expected: BTreeSet<_> = old.into_iter().collect();
+                    while expected.len() >= oracle::room(a, self.cap, &expected) {
+                        expected.pop_first();
                     }
-                    expected.push(self.n);
-                    assert_eq!(after, expected);
+                    expected.insert(self.n);
+                    assert_eq!(after, expected.into_iter().collect::<Vec<_>>());
                 }
             }
             Op::Up | Op::Down => {
@@ -341,21 +341,28 @@ impl Model {
                 }));
                 let moved = oracle::paint_model(a, self.height);
                 let bracket = oracle::protected(a, &moved);
+                // The selected block outside the window has a place of its own, with its event or without.
+                let cap = oracle::room(a, self.cap, &bracket.iter().copied().collect());
                 if self.pending.is_none()
                     && let Some(q) = a.history_query()
                 {
                     assert_eq!(q.older, older);
                     assert!(
-                        (1..=self.cap.saturating_sub(moved.len()).max(1)).contains(&q.limit),
+                        (1..=cap.saturating_sub(moved.len()).max(1)).contains(&q.limit),
                         "window {moved:?} request {q:?}"
                     );
                     let window = oracle::paint_model(a, self.height);
-                    if moved.len() < self.cap {
+                    if moved.len() < cap {
                         assert_eq!(moved, window, "the request displaced a non-full window");
                     } else {
+                        // The event of the selected block gives no place: it leaves with the next one.
+                        let left: Vec<_> =
+                            old.iter().filter(|s| !resident(a).contains(s)).collect();
+                        let anchor = a.blocks.anchored().and_then(|id| a.blocks.version(&id));
+                        let selected = left.iter().any(|&&s| Some(s as u64) == anchor);
                         assert_eq!(
-                            old.len() - resident(a).len(),
-                            1,
+                            left.len(),
+                            1 + usize::from(selected),
                             "a full-screen gesture advances one row"
                         );
                     }
@@ -366,7 +373,7 @@ impl Model {
                             .map_or(100, |pair| (pair[1] - pair[0] - 1) as usize);
                         assert_eq!(
                             q.limit,
-                            (self.cap - bracket.len()).min(distance),
+                            (cap - bracket.len()).min(distance),
                             "notice neighbours {bracket:?} at {old:?}"
                         );
                     }

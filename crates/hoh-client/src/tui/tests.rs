@@ -9180,7 +9180,7 @@ fn a_runner_unreaped_that_names_no_holder_says_nothing_of_holders_and_its_attemp
 }
 
 /// S4 observation A (reports/reviews/M4-T02-S4.md, deferred to S5): `App::attach` clears
-/// `unlinked` but not `seen_receipts`. Refuted as a defect: an unlinked echo is a transcript row of
+/// the echoes but not `seen_receipts`. Refuted as a defect: an echo is a transcript row of
 /// the run left behind (attach clears the transcript), whereas a seen receipt is a fact about a
 /// command id, a fresh UUID never reused, and submissions outlive an attach (decision 44). A retry
 /// receipt the stream carried before an attach is still seen when the 202 links its id after the

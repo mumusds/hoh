@@ -304,6 +304,9 @@ impl App {
             self.anchor_identity = saved.identity;
             self.anchor_pinned = saved.pinned;
             self.anchor_offset = saved.offset;
+            if saved.scroll == 0 {
+                self.go_to_end();
+            }
             self.body_scroll = saved.scroll;
             self.scroll_doc = saved.doc;
         }

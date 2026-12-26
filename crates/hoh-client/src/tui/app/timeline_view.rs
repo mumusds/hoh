@@ -305,8 +305,8 @@ impl App {
     fn place_list(&mut self, from_end: usize) {
         self.timeline.window = None;
         self.timeline.page_above.set(None);
+        self.go_to_end();
         self.body_scroll = from_end;
-        self.scroll_doc = 0;
     }
 
     /// The offset and document length `pane_lines` lays the Timeline out with: the list's window, or the detail's
@@ -858,8 +858,7 @@ impl App {
         self.timeline.choose = true;
         self.timeline.pending = true;
         self.timeline.error = None;
-        self.body_scroll = 0;
-        self.scroll_doc = 0;
+        self.go_to_end();
     }
 
     pub(super) fn timeline_row(&self, seq: i64) -> Option<&hoh_core::persistence::BlockDescriptor> {

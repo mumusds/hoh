@@ -17,7 +17,24 @@ struct Entry {
     ordinal: i64,
     bodies: usize,
     metadata: usize,
+    /// The descriptors it was admitted with ([`slots`]).
+    slots: usize,
     touched: u64,
+}
+
+/// What a reservation makes room for.
+#[derive(Clone, Copy, Default)]
+struct Room {
+    bodies: usize,
+    metadata: usize,
+    slots: usize,
+}
+
+/// One end of a hole in the stream: a Run event and its ordinal.
+#[derive(Clone, Copy, Debug)]
+struct Edge {
+    seq: i64,
+    ordinal: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +54,8 @@ pub(in crate::tui) struct HistoryRead {
     pub(in crate::tui) limit: usize,
     ordinal: i64,
     gap: bool,
+    /// Asked at the end of the pane ([`App::tail_query`]), not by a step of the reader.
+    tail: bool,
 }
 
 /// The first visible event row and its distance to the document tail.
@@ -62,6 +81,10 @@ enum Admission {
         incoming: (i64, i64),
         older: bool,
     },
+    /// The tail read at the end of the pane, in its order: what is older makes room, so that no hole is left behind.
+    Tail {
+        before: i64,
+    },
     Unordered,
 }
 
@@ -75,11 +98,20 @@ pub(super) struct Transcript {
     tail: i64,
     bodies: usize,
     metadata: usize,
+    slots: usize,
     pub(super) synced: Option<i64>,
     pub(super) h: i64,
     pub(super) older: bool,
     pub(super) demand: Option<bool>,
     pub(super) bookmark: Option<Bookmark>,
+    /// The reader paged up and has not come back to the end of the pane.
+    pub(super) away: bool,
+    /// The pane went to its end by itself: a step of the reader still in flight reads for the tail now.
+    pub(super) jumped: bool,
+    /// The one place of the window whose event cannot be stored: it is no hole.
+    passed: Option<Edge>,
+    /// The newest event when a read of the tail failed: it is asked again when a newer one came.
+    tail_failed: Option<i64>,
     // Descriptor count, body and metadata capacity, resident part references.
     high: [usize; 4],
     #[cfg(test)]
@@ -125,6 +157,12 @@ impl Transcript {
         self.entries.contains_key(&seq)
     }
 
+    /// The place before `seq` in the window: `left`, or the one after it whose event cannot be stored.
+    fn after(&self, left: Edge, seq: i64) -> Edge {
+        let passed = self.passed.filter(|p| left.seq < p.seq && p.seq < seq);
+        passed.unwrap_or(left)
+    }
+
     pub(super) fn gaps(&self) -> BTreeMap<u64, usize> {
         let mut gaps = BTreeMap::new();
         let mut last: Option<i64> = None;
@@ -165,7 +203,7 @@ impl Transcript {
                 incoming,
                 older,
             } => (window, Some(incoming), older),
-            Admission::Unordered => (None, None, false),
+            Admission::Tail { .. } | Admission::Unordered => (None, None, false),
         };
         // Unordered replay has no paging direction and retains its LRU.
         let mut replay = Vec::new();
@@ -196,6 +234,9 @@ impl Transcript {
         std::iter::from_fn(move || {
             if matches!(admission, Admission::Unordered) {
                 return replay.pop().map(|(_, s)| s);
+            }
+            if let Admission::Tail { before } = admission {
+                return ends.next().filter(|s| *s < before);
             }
             if window.is_none() {
                 // Follow mode advances with the stream. There is no fixed
@@ -296,6 +337,17 @@ fn metadata(view: &SeqView) -> usize {
         })
 }
 
+/// The descriptors an event takes: one for each block it brings, one for its rows when it brings none.
+fn slots(event: &Value) -> usize {
+    let (kind, payload) = (
+        event["kind"].as_str().unwrap_or_default(),
+        &event["payload"],
+    );
+    let blocks = crate::block_kinds::blocks_of("", 0, kind, payload);
+    let ids: BTreeSet<_> = blocks.into_iter().map(|(_, id)| id).collect();
+    ids.len().max(1)
+}
+
 /// The input whose text `view` is the host's echo of.
 fn echoed(view: &SeqView) -> Option<&str> {
     let input = view.input_id.as_deref()?;
@@ -382,6 +434,7 @@ impl App {
             let kind = event["kind"].as_str().unwrap_or_default();
             let p = &event["payload"];
             let project = event["project_id"].as_str().unwrap_or_default();
+            self.reserve_descriptors(slots(event) + 1);
             if kind == "plan.imported" {
                 self.blocks
                     .observe_plan(project, Some(&bookmark.run), bookmark.version as i64, p);
@@ -397,9 +450,6 @@ impl App {
             }
         }
         if self.blocks.version(id) == Some(bookmark.version) {
-            if event.is_some() {
-                self.reserve_descriptors(1);
-            }
             self.blocks.restore(&bookmark.anchor, bookmark.expanded);
             if let Some(ev) = event {
                 // The anchored block is a separate view. Its seq is not an
@@ -445,20 +495,17 @@ impl App {
         };
         self.transcript.bodies = self.transcript.bodies.saturating_sub(entry.bodies);
         self.transcript.metadata = self.transcript.metadata.saturating_sub(entry.metadata);
-        let mut settled = 0..0;
+        self.transcript.slots = self.transcript.slots.saturating_sub(entry.slots);
+        let mut settled = None;
         if let Some(run) = self.run.as_mut() {
             let view = run.folded.seqs.remove(&seq);
             // A settled text leaves with its event, as every other user's does (ADR-041 decision 45).
             if let Some(input) = view.as_ref().and_then(echoed)
                 && self.transcript.echoes.remove(&(input.to_owned(), seq))
-                && let Some(i) = self.exchange_index(input)
-                && self
-                    .transcript
-                    .echo(&self.exchanges[i].aliases)
-                    .next()
-                    .is_none()
             {
-                settled = std::mem::replace(&mut self.exchanges[i].rows, 0..0);
+                settled = self
+                    .exchange_index(input)
+                    .filter(|i| self.without_echo(&self.exchanges[*i]));
             }
             if self
                 .transcript
@@ -469,27 +516,64 @@ impl App {
                 self.transcript.older = true;
             }
         }
-        self.messages
-            .retain(|r| !entry.rows.contains(&r.id) && !settled.contains(&r.id));
-        self.blocks.forget_event(seq);
+        let mut gone = Vec::new();
+        self.messages.retain(|row| {
+            let stays = !entry.rows.contains(&row.id);
+            if !stays {
+                gone.extend(row.block.clone());
+            }
+            stays
+        });
+        self.forget_unseen(gone);
+        if let Some(index) = settled {
+            self.drop_settled(index);
+        }
+        self.account();
+    }
+
+    /// The blocks `ids` are forgotten, but none that another event's row or the Focus shows.
+    pub(super) fn forget_unseen(&mut self, mut ids: Vec<String>) {
+        ids.retain(|id| !self.seen_blocks().any(|seen| seen == id));
+        self.blocks.forget(&ids);
+    }
+
+    /// The blocks the event rows of the window and the Focus show.
+    fn seen_blocks(&self) -> impl Iterator<Item = &str> {
+        let rows = self.messages.iter().filter_map(|row| row.block.as_deref());
+        rows.chain(self.focus_blocks())
+    }
+
+    fn focus_blocks(&self) -> impl Iterator<Item = &str> {
+        let view = self.focus_view.iter();
+        let view = view.filter_map(|(_, view)| view.as_ref().ok());
+        view.flat_map(|view| view.blocks.iter().map(|b| b.block_id.as_str()))
+    }
+
+    /// No event of the window is the echo of `exchange`'s text.
+    pub(super) fn without_echo(&self, exchange: &Exchange) -> bool {
+        self.transcript.echo(&exchange.aliases).next().is_none()
+    }
+
+    /// The body bytes held beside the blocks': the event rows' texts, and every text sent from this terminal where it
+    /// is, in its exchange or in the row it settled into. The one number of the 4 MiB.
+    pub(super) fn external(&self) -> usize {
+        self.transcript.bodies + self.own_bytes()
+    }
+
+    fn own_bytes(&self) -> usize {
+        self.exchanges.iter().map(Exchange::held).sum()
+    }
+
+    /// The blocks have what the texts leave of the 4 MiB.
+    pub(super) fn account(&mut self) {
         self.blocks.set_external(self.external());
     }
 
-    /// The body bytes held beside the blocks': the rows' texts, and the latest text once its event left them.
-    fn external(&self) -> usize {
-        self.transcript.bodies + self.outliving_text()
-    }
-
     fn other_descriptors(&self) -> usize {
-        let focus = self
-            .focus_view
-            .as_ref()
-            .and_then(|(_, value)| value.as_ref().ok())
-            .map_or(0, |v| v.blocks.len());
-        focus
-            + self.timeline_descriptors()
-            + usize::from(self.transcript_preview.is_some())
-            + self.blocks.held_without(|seq| self.transcript.has(seq))
+        let kept = self.blocks.kept_without(|id, seq| {
+            self.transcript.has(seq) || self.focus_blocks().any(|shown| shown == id)
+        });
+        self.focus_blocks().count() + self.timeline_descriptors() + kept
     }
 
     // The views and routing projections survive individual Event evictions.
@@ -517,13 +601,27 @@ impl App {
     }
 
     pub(super) fn reserve_descriptors(&mut self, incoming: usize) {
-        let reserved = self.other_descriptors() + incoming;
-        while self.transcript.entries.len() + reserved > MAX_CACHED_DESCRIPTORS {
+        while self.transcript.slots + incoming > self.capacity() {
             let Some(s) = self.transcript.entries.keys().next().copied() else {
                 break;
             };
             self.evict_transcript_seq(s);
         }
+        self.clear_blocks(incoming);
+    }
+
+    /// What no event of the window, no Focus row and no selection shows any more leaves the list of blocks when
+    /// `incoming` more need the room, so that nothing in it is ever dropped behind the transcript's back.
+    fn clear_blocks(&mut self, incoming: usize) {
+        if self.blocks.has_room(incoming) {
+            return;
+        }
+        let shown: BTreeSet<_> = self.seen_blocks().map(str::to_owned).collect();
+        self.blocks.forget_unless(&shown);
+        debug_assert!(
+            self.blocks.has_room(incoming),
+            "the window leaves room for {incoming} blocks"
+        );
     }
 
     fn capacity(&self) -> usize {
@@ -627,7 +725,12 @@ impl App {
         };
         Some(Reading {
             first: seq,
-            last: last.or(after).map_or(seq, |v| v.0),
+            // At the end of the pane the events after the last row are seen: the echo that the latest text draws.
+            last: if view.from_end == 0 && after.is_none() {
+                tail
+            } else {
+                last.or(after).map_or(seq, |v| v.0)
+            },
             row,
             distance: pane.doc_len - top,
             scroll: view.from_end + view.question_overflow.min(self.body_scroll),
@@ -746,72 +849,123 @@ impl App {
                 0
             }
             + 512;
+        let room = Room {
+            bodies: total,
+            metadata: meta,
+            slots: slots(event),
+        };
+        let _evicted = self.make_room(room, admission)?;
+        self.clear_blocks(room.slots);
+        #[cfg(test)]
+        {
+            let seq = event["seq"].as_i64().unwrap();
+            let evictions = _evicted.into_iter().map(|victim| (seq, victim));
+            self.transcript.evictions.extend(evictions);
+            self.transcript.reserved_text = rows;
+        }
+        Some(rows)
+    }
+
+    /// The window gives way before a text sent from this terminal comes in.
+    pub(super) fn reserve_text(&mut self, bytes: usize) {
+        let room = Room {
+            bodies: bytes,
+            ..Room::default()
+        };
+        self.make_room(room, Admission::Live(None));
+    }
+
+    /// The one reservation: evict until `incoming` fits beside everything that is held. The events evicted, or `None`
+    /// and none evicted when what `admission` may take is not enough.
+    fn make_room(&mut self, incoming: Room, admission: Admission) -> Option<Vec<i64>> {
         self.hold_texts();
-        let mut cap = self.capacity();
+        let own = self.own_bytes();
         // Cold block bodies yield before transcript rows. The block cache
         // keeps the descriptor even when the anchor's own body cannot fit.
         let external = self.external();
-        self.blocks.set_external(external + total);
-        if total + self.blocks.resident_bytes() > MAX_CACHED_BODY_BYTES {
+        self.blocks.set_external(external + incoming.bodies);
+        if own + incoming.bodies + self.blocks.resident_bytes() > MAX_CACHED_BODY_BYTES {
             self.blocks.yield_bodies();
         }
         // A large row may need several victims. Plan the entire reservation
         // first so that a refused row never consumes part of the cache.
         let tx = &self.transcript;
-        let mut cost = external + total + self.blocks.resident_bytes();
-        let mut metadata = tx.metadata + meta;
-        let mut plan = Vec::new();
-        if tx.entries.len() >= cap || cost > MAX_CACHED_BODY_BYTES || metadata > METADATA {
-            let mut choices = tx.victims(admission);
-            while tx.entries.len() - plan.len() >= cap
-                || cost > MAX_CACHED_BODY_BYTES
-                || metadata > METADATA
-            {
+        let mut cap = self.capacity();
+        let mut slots = tx.slots + incoming.slots;
+        let mut cost = external + incoming.bodies + self.blocks.resident_bytes();
+        let mut metadata = tx.metadata + incoming.metadata;
+        let (mut plan, mut texts) = (Vec::new(), Vec::new());
+        if slots > cap || cost > MAX_CACHED_BODY_BYTES || metadata > METADATA {
+            let follows = matches!(admission, Admission::Live(None) | Admission::Unordered);
+            let at_the_end = follows || matches!(admission, Admission::Tail { .. });
+            let mut choices = tx.victims(admission).peekable();
+            // A settled text without an echo here has no event to leave with. It leaves in its place among them.
+            let newest = tx.entries.keys().next_back();
+            let alone = self.exchanges.iter().enumerate();
+            let mut alone = alone
+                .filter(|(_, e)| at_the_end && !e.rows.is_empty() && self.without_echo(e))
+                .peekable();
+            while slots > cap || cost > MAX_CACHED_BODY_BYTES || metadata > METADATA {
+                if cost > MAX_CACHED_BODY_BYTES
+                    && let Some((index, exchange)) = alone.next_if(|(_, exchange)| {
+                        // The newest event is the last to leave.
+                        choices.peek().is_none_or(|seq| {
+                            Some(seq) == newest || exchange.rows.start < tx.entries[seq].rows.start
+                        })
+                    })
+                {
+                    cost -= exchange.row_bytes;
+                    texts.push(index);
+                    continue;
+                }
                 let Some(seq) = choices.next() else {
-                    if matches!(admission, Admission::Page { .. } | Admission::Live(Some(_)))
-                        || cost > MAX_CACHED_BODY_BYTES
-                        || cap == 0
-                    {
+                    if !follows || cost > MAX_CACHED_BODY_BYTES || slots > cap {
                         self.blocks.set_external(external);
                         return None;
                     }
                     break;
                 };
-                cost -= tx.entries[&seq].bodies;
-                metadata -= tx.entries[&seq].metadata;
-                // A held block stays when its event leaves, and counts for itself from then on.
-                if self.blocks.holds(seq) {
-                    cap = cap.saturating_sub(1);
-                    let mut latest = self.pinned_exchange().into_iter();
-                    cost += latest
-                        .find(|e| tx.echo(&e.aliases).any(|(echo, _)| echo == seq))
-                        .map_or(0, |e| e.user.len());
-                }
+                let entry = &tx.entries[&seq];
                 plan.push(seq);
+                cost -= entry.bodies + self.leaves_with(seq, &plan);
+                metadata -= entry.metadata;
+                slots -= entry.slots;
+                // A kept block stays when its event leaves, and counts for itself from then on.
+                cap = cap.saturating_sub(self.blocks.kept_at(seq));
             }
         }
-        for seq in plan {
-            #[cfg(test)]
-            self.transcript
-                .evictions
-                .push((event["seq"].as_i64().unwrap(), seq));
-            self.evict_transcript_seq(seq);
+        for index in texts {
+            self.drop_settled(index);
         }
-        let external = self.external();
-        let tx = &mut self.transcript;
-        self.blocks.set_external(external + total);
+        for seq in &plan {
+            self.evict_transcript_seq(*seq);
+        }
+        let external = self.external() + incoming.bodies;
+        self.blocks.set_external(external);
         // The high water includes the replacement's reservation, not only
         // the smaller size left after formatting and cache trimming.
-        tx.high[1] = tx.high[1].max(external + total + self.blocks.resident_bytes());
-        tx.high[2] = tx.high[2].max(tx.metadata + meta);
-        #[cfg(test)]
-        {
-            tx.reserved_text = rows;
-        }
-        Some(rows)
+        let tx = &mut self.transcript;
+        tx.high[1] = tx.high[1].max(external + self.blocks.resident_bytes());
+        tx.high[2] = tx.high[2].max(tx.metadata + incoming.metadata);
+        Some(plan)
     }
 
-    fn finish_event(&mut self, seq: i64, ordinal: i64, start: u64, reserved: usize) {
+    /// The bytes of the settled text that leaves with the event `seq`, the last echo of it that is not in `plan`.
+    fn leaves_with(&self, seq: i64, plan: &[i64]) -> usize {
+        let run = self.run.as_ref();
+        let view = run.and_then(|run| run.folded.seqs.get(&seq));
+        let index = view
+            .and_then(echoed)
+            .and_then(|input| self.exchange_index(input));
+        index.map_or(0, |index| {
+            let exchange = &self.exchanges[index];
+            let mut echoes = self.transcript.echo(&exchange.aliases);
+            let last = echoes.all(|(echo, _)| plan.contains(&echo));
+            if last { exchange.row_bytes } else { 0 }
+        })
+    }
+
+    fn finish_event(&mut self, seq: i64, ordinal: i64, start: u64, reserved: usize, slots: usize) {
         let extra = self.other_descriptors();
         let auxiliary = self.auxiliary_metadata();
         let Some(run) = self.run.as_ref() else {
@@ -845,16 +999,18 @@ impl App {
                 ordinal,
                 bodies,
                 metadata,
+                slots,
                 touched: tx.clock,
             },
         );
         tx.bodies += bodies;
         tx.metadata += metadata;
+        tx.slots += slots;
+        self.account();
         let external = self.external();
-        self.blocks.set_external(external);
         let tx = &mut self.transcript;
         let used = [
-            tx.entries.len() + extra,
+            tx.slots + extra,
             external + self.blocks.resident_bytes(),
             tx.metadata + auxiliary,
             self.blocks.part_count(),
@@ -898,6 +1054,64 @@ impl App {
         self.store_event(event, view, rows, ordinal, Admission::Live(reading));
     }
 
+    /// The echo of a text sent from this terminal that the reader's window refused is as one whose event left it
+    /// (ADR-041 decision 45): its block is known while the text is the latest one, or while the 202 of a submission
+    /// may still name it. It takes the place of an event the reader does not see; without one, the read of the tail
+    /// brings it.
+    fn keep_refused(&mut self, event: &Value, view: &SeqView) {
+        let Some(input) = echoed(view) else { return };
+        let seq = event["seq"].as_i64().unwrap_or_default();
+        let latest = self.pinned_exchange();
+        if !latest.is_some_and(|e| e.aliases.iter().any(|id| id == input))
+            && !self
+                .pending()
+                .is_some_and(|at| self.submissions[at].after < seq)
+        {
+            return;
+        }
+        while self.transcript.slots + 1 > self.capacity() {
+            let Some(seen) = self.reading() else { return };
+            let seqs = &self.transcript.entries;
+            let ends = [seqs.last_key_value(), seqs.first_key_value()];
+            let mut ends = ends
+                .map(|end| end.map(|(seq, _)| *seq))
+                .into_iter()
+                .flatten();
+            let Some(victim) = ends.find(|seq| *seq < seen.first || *seq > seen.last) else {
+                return;
+            };
+            self.evict_transcript_seq(victim);
+        }
+        self.clear_blocks(1);
+        let id = hoh_core::ids::child_id(input, "public");
+        self.blocks.keep(id);
+        let run = event["run_id"].as_str().filter(|id| !id.is_empty());
+        let project = event["project_id"].as_str().unwrap_or_default();
+        let route = run.or(self.attached_run_id()).map(str::to_owned);
+        self.blocks.observe_event(
+            project,
+            route.as_deref(),
+            run,
+            seq,
+            &view.kind,
+            &event["payload"],
+        );
+        self.account();
+    }
+
+    /// The blocks of a resident event read again after a reconnect come back to the list a reset emptied.
+    pub(super) fn room_for_replay(&mut self, event: &Value) {
+        let kind = event["kind"].as_str().unwrap_or_default();
+        let blocks = crate::block_kinds::blocks_of(
+            event["project_id"].as_str().unwrap_or_default(),
+            event["seq"].as_i64().unwrap_or_default(),
+            kind,
+            &event["payload"],
+        );
+        let unknown = blocks.iter().filter(|(_, id)| !self.blocks.knows(id));
+        self.clear_blocks(unknown.count());
+    }
+
     /// The only event-row insertion path. No formatting after reservation.
     fn store_event(
         &mut self,
@@ -916,6 +1130,7 @@ impl App {
             // user browses. Apply current facts and leave it seekable via E.
             if live && let Some(run) = self.run.as_mut() {
                 run.folded.advance(seq, &view);
+                self.keep_refused(event, &view);
             }
             return false;
         };
@@ -958,7 +1173,7 @@ impl App {
         if let Some(text) = rows.outcome {
             self.note_row(text);
         }
-        self.finish_event(seq, ordinal, start, reserved);
+        self.finish_event(seq, ordinal, start, reserved, slots(event));
         true
     }
 
@@ -1011,6 +1226,10 @@ impl App {
                 self.fold_user_public_message(index);
             }
             let start = self.next_row;
+            let admission = match admission {
+                Admission::Tail { .. } => Admission::Tail { before: seq },
+                other => other,
+            };
             if !self.store_event(event, view, rows, ordinal, admission) {
                 return false;
             }
@@ -1039,7 +1258,158 @@ impl App {
     /// events in bounded steps. A gesture traverses resident rows or
     /// advances the seek by at least one Run event until reaching the end.
     pub(in crate::tui) fn history_query(&mut self) -> Option<HistoryRead> {
-        let older = self.transcript.demand.take()?;
+        match self.transcript.demand.take() {
+            Some(older) => self.page_query(older),
+            None => self.tail_query(),
+        }
+    }
+
+    /// The end of the pane shows the newest events without a hole (ADR-041 decision 45): while something is missing
+    /// there, whatever kept it out and however the pane came to its end, it is read from the first hole on, one read
+    /// after the other.
+    fn tail_query(&mut self) -> Option<HistoryRead> {
+        if !self.at_the_end() {
+            // The reader decides what is loaded. The next coming to the end asks again.
+            self.transcript.tail_failed = None;
+            return None;
+        }
+        let run = self.run.as_ref()?;
+        let tx = &self.transcript;
+        if tx.tail_failed.is_some_and(|newest| run.last <= newest) || self.pages.waits() {
+            return None;
+        }
+        let (from, until) = self.hole()?;
+        let missing = until.unwrap_or(tx.tail + 1) - from.ordinal - 1;
+        Some(HistoryRead {
+            run: run.run_id.clone(),
+            h: tx.h.max(run.last),
+            boundary: from.seq,
+            older: false,
+            limit: (missing.clamp(1, 100) as usize).min(self.capacity().max(1)),
+            ordinal: from.ordinal,
+            gap: until.is_some(),
+            tail: true,
+        })
+    }
+
+    /// The pane shows the end of the transcript and stays there.
+    fn at_the_end(&self) -> bool {
+        self.transcript.h > 0
+            && self.body_scroll == 0
+            && !self.transcript.away
+            && !self.timeline_active()
+    }
+
+    /// The one way to the end of the pane: what the reader kept out there is read ([`Self::tail_query`]).
+    pub(super) fn go_to_end(&mut self) {
+        self.body_scroll = 0;
+        self.scroll_doc = 0;
+        self.transcript.away = false;
+        self.transcript.jumped = true;
+        self.transcript.demand = None;
+    }
+
+    /// The newest event is not in the window.
+    pub(super) fn lacks_newest(&self) -> bool {
+        let newest = self.run.as_ref().map_or(0, |run| run.last);
+        self.stored_tail().is_some_and(|tail| tail.seq < newest)
+    }
+
+    /// The first hole of the window, or what is missing after it: the place before it and the ordinal of the one after.
+    fn hole(&self) -> Option<(Edge, Option<i64>)> {
+        let tx = &self.transcript;
+        let gaps = tx.has_gap();
+        let mut from: Option<Edge> = None;
+        for (&seq, entry) in tx.entries.iter().filter(|_| gaps) {
+            let ordinal = entry.ordinal;
+            if let Some(left) = from.map(|left| tx.after(left, seq))
+                && ordinal > left.ordinal + 1
+            {
+                return Some((left, Some(ordinal)));
+            }
+            from = Some(Edge { seq, ordinal });
+        }
+        self.lacks_newest()
+            .then(|| self.stored_tail())
+            .flatten()
+            .map(|tail| (tail, None))
+    }
+
+    /// The end of what the window has of the stream.
+    fn stored_tail(&self) -> Option<Edge> {
+        let tx = &self.transcript;
+        let last = tx.entries.last_key_value().map(|(&seq, entry)| Edge {
+            seq,
+            ordinal: entry.ordinal,
+        });
+        last.map(|last| tx.after(last, i64::MAX)).or(tx.passed)
+    }
+
+    /// A read towards the tail failed. The failure is said; a newer event or the next coming to the end asks again.
+    pub(in crate::tui) fn tail_failed(&mut self) {
+        self.transcript.tail_failed = self.run.as_ref().map(|run| run.last);
+    }
+
+    fn install_tail(&mut self, events: &[Value], query: &HistoryRead) {
+        let first = query.ordinal + 1;
+        self.merge_history(events, Admission::Tail { before: 0 }, first);
+        let seqs = events.iter().filter_map(|event| event["seq"].as_i64());
+        let missing = seqs.enumerate().find(|(_, seq)| !self.transcript.has(*seq));
+        let mut later = self.transcript.entries.range(query.boundary + 1..);
+        let passed = match (missing, later.next()) {
+            // What came after it fills the window: the window starts there.
+            (Some((_, seq)), Some((stored, _))) if seq < *stored => {
+                self.start_after(seq);
+                None
+            }
+            (Some((n, seq)), _) => Some(Edge {
+                seq,
+                ordinal: first + n as i64,
+            }),
+            (None, _) if !events.is_empty() => None,
+            // The host has nothing there.
+            (None, Some((stored, entry))) => Some(Edge {
+                seq: stored - 1,
+                ordinal: entry.ordinal - 1,
+            }),
+            (None, None) => Some(Edge {
+                seq: query.h,
+                ordinal: self.transcript.tail,
+            }),
+        };
+        if let Some(edge) = passed {
+            self.pass(edge);
+        }
+    }
+
+    /// No event before `seq` stays in the window.
+    fn start_after(&mut self, seq: i64) {
+        while let Some((&first, _)) = self.transcript.entries.first_key_value()
+            && first < seq
+        {
+            self.evict_transcript_seq(first);
+        }
+    }
+
+    /// What is at `edge` cannot be stored. The window has at most one such place: it starts after the older of two, so
+    /// the reads of the tail end.
+    fn pass(&mut self, edge: Edge) {
+        let later = match self.transcript.passed {
+            Some(known) if known.seq != edge.seq => {
+                let (older, later) = if known.seq < edge.seq {
+                    (known, edge)
+                } else {
+                    (edge, known)
+                };
+                self.start_after(older.seq);
+                later
+            }
+            _ => edge,
+        };
+        self.transcript.passed = Some(later);
+    }
+
+    fn page_query(&mut self, older: bool) -> Option<HistoryRead> {
         let run = self.run.as_ref()?;
         let tx = &self.transcript;
         if tx.h == 0 {
@@ -1077,8 +1447,15 @@ impl App {
             }
             (last, 100)
         };
-        let protected = reading.map_or(0, |v| tx.entries.range(v.first..=v.last).count());
-        let cap = self.capacity();
+        let protected = reading.map_or(0, |v| {
+            let rows = tx.entries.range(v.first..=v.last);
+            rows.map(|(_, e)| e.slots).sum::<usize>()
+        });
+        // A kept block whose event would make room stays, and takes a place itself.
+        let kept = self.blocks.kept_without(|_, seq| {
+            !tx.has(seq) || reading.is_some_and(|v| (v.first..=v.last).contains(&seq))
+        });
+        let cap = self.capacity().saturating_sub(kept);
         if cap == 0 {
             return None;
         }
@@ -1094,6 +1471,7 @@ impl App {
             ordinal: e.ordinal,
             older,
             gap: gap.is_some(),
+            tail: false,
         };
         if protected >= cap {
             // A gap can start at the very first resident or end at the
@@ -1106,7 +1484,17 @@ impl App {
             } else {
                 older
             };
-            self.evict_transcript_seq(if evict_last { last } else { first });
+            while self.transcript.slots >= self.capacity()
+                && let Some(first) = self.transcript.entries.first_entry()
+            {
+                let first = *first.key();
+                let last = self
+                    .transcript
+                    .entries
+                    .last_key_value()
+                    .map_or(first, |e| *e.0);
+                self.evict_transcript_seq(if evict_last { last } else { first });
+            }
         }
         Some(request)
     }
@@ -1116,6 +1504,14 @@ impl App {
         let Some(events) = doc["items"].as_array_mut() else {
             return;
         };
+        let tail = query.tail || !query.older && self.transcript.jumped;
+        if tail && self.at_the_end() {
+            for e in events.iter() {
+                crate::client::transport(&format!("paged {}", e["seq"]));
+            }
+            let events = std::mem::take(events);
+            return self.install_tail(&events, query);
+        }
         let mut reading = self.reading();
         let older = query.older;
         if older {
@@ -1193,8 +1589,8 @@ impl App {
             .and_then(|(_, v)| v.as_ref().ok())
             .map_or(0, |v| v.blocks.len());
         let mut resident = vec![
-            tx.entries.len() + self.other_descriptors(),
-            tx.bodies + self.blocks.resident_bytes(),
+            tx.slots + self.other_descriptors(),
+            self.external() + self.blocks.resident_bytes(),
             tx.metadata + self.auxiliary_metadata(),
             self.blocks.part_count(),
             run.folded.seqs.len(),

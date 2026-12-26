@@ -60,6 +60,13 @@ pub(super) fn protected(a: &App, visible: &[i64]) -> Vec<i64> {
     neighbours
 }
 
+/// How many events the window of `cap` has room for beside the selected block, when that is known without its event.
+pub(super) fn room(a: &App, cap: usize, events: &BTreeSet<i64>) -> usize {
+    let anchor = a.blocks.anchored().and_then(|id| a.blocks.version(&id));
+    let alone = anchor.is_some_and(|seq| !events.contains(&(seq as i64)));
+    cap - usize::from(alone)
+}
+
 pub(super) fn admission(
     a: &App,
     cap: usize,
@@ -88,15 +95,18 @@ pub(super) fn admission(
         if expected.contains(&s) {
             continue;
         }
-        if expected.len() == cap {
+        // The selected block without its event takes the place of one ([`room`]).
+        let mut left = expected.clone();
+        let mut plan = Vec::new();
+        while left.len() >= room(a, cap, &left) {
             let distance = |x: i64| {
-                1 + expected
+                1 + left
                     .iter()
                     .filter(|&&y| !page.contains(&y) && ((x < y && y < lo) || (hi < y && y < x)))
                     .count()
             };
             let incoming = distance(s);
-            let victim = expected
+            let victim = left
                 .iter()
                 .copied()
                 .filter(|v| !window.contains(v) && !page.contains(v))
@@ -109,9 +119,14 @@ pub(super) fn admission(
                 dropped = true;
                 break;
             };
-            evictions.push((s, incoming, v, distance(v)));
-            expected.remove(&v);
+            plan.push((s, incoming, v, distance(v)));
+            left.remove(&v);
         }
+        if dropped {
+            break;
+        }
+        evictions.extend(plan);
+        expected = left;
         expected.insert(s);
     }
     assert_eq!(
