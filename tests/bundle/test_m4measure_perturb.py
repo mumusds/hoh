@@ -2,7 +2,7 @@
 
 tui_perturb reads both arms with one reader of their live journals, checks paired p95 and per-size rate bounds, and gives no
 Model: an off arm stays refused by every converter. The arms are run by crates/hoh-app/tests/m4measure_tui.rs."""
-import json, math, random, shutil, statistics, subprocess, sys, tempfile, time, unittest
+import contextlib, io, json, math, random, shutil, statistics, subprocess, sys, tempfile, time, unittest
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -713,12 +713,46 @@ class LoadedBounds(unittest.TestCase):
                         self.assertEqual(moved, by if at in (0, 3, 4) else -by)
 
     def test_s3a_an_arm_without_a_whole_event_p95_is_no_arm(self):
-        for value in (dict(count=999, p95_ns=1), dict(count=1300, p95_ns=None), dict(count=1300, p95_ns=-1),
+        # R-101: the design's 1300, not the thousand a p95 needs at least.
+        for value in (dict(count=999, p95_ns=1), dict(count=1000, p95_ns=1), dict(count=1299, p95_ns=1), dict(count=1301, p95_ns=1),
+                      dict(count=1300, p95_ns=None), dict(count=1300, p95_ns=-1),
                       dict(count=1300, p95_ns=1.0), dict(count=True, p95_ns=1), dict(count=1300), None):
             arms = deepcopy(self.arms)
             arms[3]['event_p95']['180x40'] = value
             with self.subTest(value=value), self.assertRaises(tui_perturb.Unusable):
                 tui_perturb.loaded_verdict(arms)
+
+    def test_s3a_f1_an_arm_that_is_no_arm_is_in_the_record_with_its_reason(self):
+        # R-107: loaded.py as cargo runs it, its host, its binding and the facts of the arms stubbed.
+        source = (ROOT / 'crates/hoh-app/tests/m4measure_t10/loaded.py').read_text()
+        body, run = source.split('\ntry:\n    loaded(')
+        self.assertIn('Path, sys.argv[2:5]', run)
+        for at, verdict in ((2, None), (1, None), (None, tui_perturb.Unusable('no verdict')), (None, None)):
+            with self.subTest(arm=at, verdict=verdict), tempfile.TemporaryDirectory(prefix='m4t10s3a-') as d:
+                space = dict(sys=sys, json=json, Path=Path, tui_path=tui_path, evidence=lambda root, exe: Path(root) / 'ev')
+                with patch.object(sys, 'path', [str(ROOT / 'crates/hoh-app/tests/m4measure_t10'), *sys.path]):
+                    exec(compile(body, 'loaded.py', 'exec'), space)
+
+                def arm(root, _hoh, _exe, settings, *_a):
+                    root.mkdir()
+                    names = ['session', *(f'unpaced-{n}' for n in range(1, len(settings)))]
+                    return {n: root / n for n in names}, {}, {}, root / 'ev'
+
+                def facts(*_a, arm, design, **_k):
+                    if arm == at:
+                        raise tui_perturb.Unusable('the events: SAMPLE_LOST')
+                    return self.arms[arm - 1]
+                space.update(arm=arm, refused=lambda *_a: [])
+                out = io.StringIO()
+                judged = dict(side_effect=verdict) if verdict else dict(return_value='the verdict')
+                with patch.object(tui_perturb, 'loaded_facts', facts), contextlib.redirect_stdout(out), \
+                        patch.object(tui_perturb, 'loaded_verdict', **judged):
+                    space['loaded'](Path(d), None, None, 3, 1000, 'judge')
+                said = json.loads(out.getvalue())
+                self.assertEqual(len(said['arms']), 6 if at is None else at - 1)
+                self.assertEqual((said['verdict'], said['failed_arm']), (None if at or verdict else 'the verdict', at))
+                self.assertEqual(said['wrong'], [f'arm {at}: the events: SAMPLE_LOST'] if at else ['no verdict'] if verdict else [])
+                self.assertEqual(list(Path(d).iterdir()), [], 'an arm was left')
 
     def test_s2c_matching_repeats_and_signed_drops(self):
         k = tui_perturb.LOADED_REPEATS
