@@ -3857,7 +3857,7 @@ fn t10s2b_fix3_proxy_a_command_body_after_an_early_response_is_read() -> R {
 
 /// A run's driver log built around a REAL proxy log (argv: repo spec), written here by the grammar around the proxy's own lines:
 /// its begin at the proxy's, the proxy line naming the real proxy, the attach just before the first accept, the first screen and
-/// the stable instant at `stable`, and with `enter` the detach's lines (the Enter, the restore 3 ms and the TUI's own end 4 ms
+/// the stable instant at `stable`, and with `enter` the detach's lines (the Enter, the restore read 3 ms and the TUI's own end 4 ms
 /// after it). Each run has its own driver and TUI identity (k); `tui`: the pid of its TUI instead, the process whose
 /// connections are its own. The spec: {runs: [{proxy, k, enter, stable, tui}]}; out: every run's model (invalid), cache verdict,
 /// detach sample and commands.
@@ -3903,6 +3903,7 @@ def driver(proxy, k, enter, stable, pid):
     end = stable
     if enter is not None:
         add('entered', enter, of=add('enter', enter, of=frame, choice='脱离', poll=0))
+        add('out', enter + 3 * MS, read_ns=enter + 3 * MS, offset=2)
         add('restore', enter + 3 * MS, of=child)
         end = enter + 4 * MS
         add('left', end, of=child, exit=0, signal=None, start_time=tui['start_time'])
