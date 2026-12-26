@@ -417,16 +417,6 @@ class T10S2CCloneChain(unittest.TestCase):
         self.assertEqual(said, dict(burst=1, asked=load, seen=dict(
             process=dict(pid=child.pid, start_time=int(row['process']['start_time'])), clock=row['clock'], under_attempt=True,
             measured_program=True)))
-        # A process that is gone, or two of one burst, is no agent, and nothing lets it go.
-        child.kill()
-        child.wait(60)
-        for n in (2, 2, 2):
-            self.loads(chain, n)
-        for n in (1, 2):
-            with self.subTest(burst=n), self.assertRaises(setup.StepFailed) as refused:
-                chain.ask_burst(n, load)
-            self.assertEqual(refused.exception.step, 'agent')
-        self.assertFalse((chain.agent / 't10-load-2.release').exists())
         ledger.close()
 
     def looked(self, chain, n):
@@ -439,18 +429,28 @@ class T10S2CCloneChain(unittest.TestCase):
         return str(refused.exception), bool(look.call_count)
 
     def test_s3a_f2_a_process_that_is_gone_is_refused_by_what_proc_says(self):
-        # R-155: the count of the records refused it first.
+        # R-155: its record is the one there is, so that nothing but /proc refuses it.
         import shutil
         chain, host, priv, ledger, _ = self.build()
         chain.m4_measure = shutil.which('sleep')
         child, _ = self.loads(chain, 1)
         child.kill()
         child.wait(60)
-        for n in (2, 2, 2):
-            self.loads(chain, n)
         said, asked = self.looked(chain, 1)
         self.assertTrue(asked, said)
         self.assertIn('was not read', said)
+        ledger.close()
+
+    def test_s3a_f2_more_records_than_bursts_let_none_of_them_go(self):
+        import shutil
+        chain, host, priv, ledger, _ = self.build()
+        chain.m4_measure = shutil.which('sleep')
+        child, _ = self.loads(chain, 1)
+        for n in (2, 2):
+            child, _ = self.loads(chain, n)
+        with self.tracked(chain, child):
+            for n in (1, 2):
+                self.assertEqual(self.looked(chain, n), ('step agent: more processes than bursts', False))
         ledger.close()
 
     def test_s3a_f2_the_record_of_a_process_is_whole_before_proc_is_asked(self):
@@ -539,11 +539,10 @@ class T10S2CCloneChain(unittest.TestCase):
         import shutil
         chain, host, priv, ledger, _ = self.build()
         chain.m4_measure = shutil.which('sleep')
-        self.loads(chain, 2)
-        child, _ = self.loads(chain, 1)
-        with self.tracked(chain, child), self.assertRaises(setup.StepFailed) as refused:
-            chain.ask_burst(1, dict(size='80x24', events=1300, rate=40))
-        self.assertEqual(refused.exception.step, 'agent')
+        for n, given in ((1, 2), (2, 1)):        # as many records as bursts asked for: /proc knows each (R-155)
+            child, _ = self.loads(chain, given)
+            with self.tracked(chain, child):
+                self.assertEqual(self.looked(chain, n), ("step agent: the load's process is another one: ident", True))
         ledger.close()
 
     def test_s3a_the_witness_is_the_chains_own_read_of_the_run_and_its_loads_records(self):
