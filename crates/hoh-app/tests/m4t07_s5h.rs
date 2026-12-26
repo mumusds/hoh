@@ -975,10 +975,9 @@ fn test_015_03_each_adapter_sends_inline_up_to_256_kib_and_a_reference_for_1_mib
         );
         assert_eq!(read, file, "{agent}: the reference names that file");
         // The user block is the accepted text, not the reference (the UI's expansion is T05/T02's).
-        assert_eq!(
-            world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
-            "2"
-        );
+        let inline_id = hoh_core::ids::child_id("c-inline", "input");
+        own_blocks(&world, &[&inline_id, &input_id])?;
+        delivered_once(&world, &[&inline_id, &input_id])?;
         // The user block's segment is the accepted text's own 1 MiB piece (T09's producer), not the reference's.
         assert_eq!(
             world.query(&format!(
@@ -1391,9 +1390,10 @@ fn test_015_03_low_space_before_the_file_keeps_an_accepted_input_queued_with_the
     )?;
     let _cleanup = Cleanup(recording.clone());
     let _release = ReleaseOnDrop(hold.clone());
+    ignore_state(&world)?;
     // The first input's delivery is held in its hook (armed before it is posted, on the id the store gives it): the
     // developer's serial delivery loop stays there.
-    let first = "first, small and inline".to_owned();
+    let first = numbered(KIB);
     let first_id = hoh_core::ids::child_id("c-first", "input");
     hold.arm(first_id.clone());
     let (status, body) = post_input(&runtime, &world, host.host(), |rev| {
@@ -1406,18 +1406,14 @@ fn test_015_03_low_space_before_the_file_keeps_an_accepted_input_queued_with_the
     );
     hold.wait_entered(WAIT)?;
     // The large input is accepted while the space is fine (its user block's object is written).
-    let large = "l".repeat(MIB);
+    let large = numbered(MIB);
     let (status, body) = post_input(&runtime, &world, host.host(), |rev| {
         send_input("large", &large, Some("developer"), rev)
     })?;
     assert_eq!(status, 202, "{body}");
     let large_id =
         world.query("SELECT input_id FROM input_queue ORDER BY rowid LIMIT 1 OFFSET 1")?;
-    assert_eq!(
-        world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
-        "2",
-        "accepted: one user block each"
-    );
+    own_blocks(&world, &[&first_id, &large_id])?;
     // Space drops before the file is materialised; the held first delivery is let go.
     faults.set_available(Some(MIN_FREE));
     hold.release();
@@ -1477,22 +1473,18 @@ fn test_015_03_low_space_before_the_file_keeps_an_accepted_input_queued_with_the
     )?;
     let steers = recording.steers();
     assert_eq!(steers.len(), 2, "{steers:?}");
-    assert!(
-        steers[1].1.contains("读取该文件"),
-        "the reference, not the text"
-    );
-    assert_eq!(
-        world.query(&format!(
-            "SELECT count(*) FROM receipts WHERE message_id='{large_id}'"
-        ))?,
-        "1",
-        "delivered once"
-    );
-    assert_eq!(
-        world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
-        "2",
-        "still one block per input"
-    );
+    reference_reads(&world, &steers[1].0, &steers[1].1, &large)?;
+    for id in [&first_id, &large_id] {
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM receipts WHERE message_id='{id}'"
+            ))?,
+            "1",
+            "{id}: delivered once"
+        );
+    }
+    delivered_once(&world, &[&first_id, &large_id])?;
+    own_blocks(&world, &[&first_id, &large_id])?;
     let files = std::fs::read_dir(
         world
             .project()
@@ -1504,6 +1496,11 @@ fn test_015_03_low_space_before_the_file_keeps_an_accepted_input_queued_with_the
     )?
     .count();
     assert_eq!(files, 1, "one file, for the large input");
+    both_views(
+        &world,
+        "s5h-low-space",
+        &[("first", &first), ("large", &large)],
+    )?;
     assert!(host.stop(), "the host stopped");
     Ok(())
 }
@@ -1766,8 +1763,8 @@ fn low_space_diagnostic(world: &world::World, input_id: &str) -> R<Value> {
 fn test_015_03_the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_its_reference_once_after_low_space()
 -> R {
     let runtime = runtime()?;
-    let inline = "i".repeat(INLINE_BYTES);
-    let large = "p".repeat(MIB);
+    let inline = numbered(INLINE_BYTES);
+    let large = numbered(MIB);
     let PromptWorld {
         world,
         mut host,
@@ -1787,6 +1784,7 @@ fn test_015_03_the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_it
     let _release = ReleaseDispatchOnDrop(hold.clone());
     let _open = OpenEndOnDrop(faults.clone());
     let (inline_id, large_id) = (ids[0].clone(), ids[1].clone());
+    ignore_state(&world)?;
     let diagnosed = format!(
         "SELECT count(*) FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.input_id')='{large_id}' AND json_extract(payload_json,'$.reason')='STORAGE_LOW_SPACE'"
     );
@@ -1917,27 +1915,12 @@ fn test_015_03_the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_it
     );
     assert_eq!(reference_reads(&world, &attempt, reference, &large)?, path);
     // Both inputs delivered once, one user block each, nothing carried twice.
-    assert_eq!(
-        world.query(&format!(
-            "SELECT state FROM input_queue WHERE input_id='{large_id}'"
-        ))?,
-        "DELIVERED"
-    );
-    assert_eq!(
-        world.query(&format!(
-            "SELECT state FROM input_queue WHERE input_id='{inline_id}'"
-        ))?,
-        "DELIVERED"
-    );
+    delivered_once(&world, &[&inline_id, &large_id])?;
+    own_blocks(&world, &[&inline_id, &large_id])?;
     assert_eq!(
         world.query("SELECT count(*) FROM input_queue")?,
         "2",
         "no second input for a retry"
-    );
-    assert_eq!(
-        world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
-        "2",
-        "still one block per input"
     );
     assert_eq!(
         std::fs::read_dir(project_inputs(&world, &attempt))?.count(),
@@ -1957,6 +1940,11 @@ fn test_015_03_the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_it
         frames_fit(&runtime, "claude", text)?;
     }
     no_refused_frame(&world)?;
+    both_views(
+        &world,
+        "s5h-prompt",
+        &[("inline", &inline), ("large", &large)],
+    )?;
     assert!(host.stop(), "the host stopped");
     Ok(())
 }
@@ -2153,11 +2141,8 @@ fn test_015_03_an_unreadable_file_or_a_digest_mismatch_rejects_the_input_explici
             recording.steers().is_empty(),
             "{agent} {case}: the agent was sent nothing"
         );
-        assert_eq!(
-            world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
-            "1",
-            "{agent} {case}: the user block stays"
-        );
+        // The user block stays.
+        own_blocks(&world, &[&large_id])?;
         assert!(host.stop(), "the host stopped");
     }
     Ok(())
@@ -2286,11 +2271,8 @@ fn test_015_03_an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_
             failure.contains(want),
             "{agent} {case}: the attempt ended on it: {failure}"
         );
-        assert_eq!(
-            world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
-            "1",
-            "{agent} {case}: the user block stays"
-        );
+        // The user block stays.
+        own_blocks(&world, &[&large_id])?;
         assert!(host.stop(), "the host stopped");
     }
     Ok(())
@@ -2354,14 +2336,8 @@ fn test_015_03_two_inputs_with_the_same_text_keep_two_blocks_and_a_replayed_inpu
         post_command(&runtime, &world, host.host(), |rev| request("b", rev))?;
     assert_eq!(status, 202, "{second}");
     // Two inputs with the same text: two user blocks, two segments (not deduplicated by content).
-    assert_eq!(
-        world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
-        "2"
-    );
-    assert_eq!(
-        world.query("SELECT count(*) FROM public_input_blocks")?,
-        "2"
-    );
+    let [a_id, b_id] = ["c-a", "c-b"].map(|c| hoh_core::ids::child_id(c, "input"));
+    own_blocks(&world, &[&a_id, &b_id])?;
     let segments =
         world.query("SELECT count(*) FROM public_segments WHERE input_id IS NOT NULL")?;
     assert_eq!(segments, "2", "one segment per input, same bytes allowed");
@@ -2381,15 +2357,8 @@ fn test_015_03_two_inputs_with_the_same_text_keep_two_blocks_and_a_replayed_inpu
         replayed, first,
         "the replay is the first answer, byte for byte"
     );
-    assert_eq!(
-        world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
-        "2",
-        "the replayed input_id adds no block"
-    );
-    assert_eq!(
-        world.query("SELECT count(*) FROM public_input_blocks")?,
-        "2"
-    );
+    // The replayed input_id adds no block.
+    own_blocks(&world, &[&a_id, &b_id])?;
     assert_eq!(
         world.query("SELECT count(*) FROM public_segments WHERE input_id IS NOT NULL")?,
         "2",
@@ -2472,6 +2441,40 @@ fn shows(reader: &mut Reader, id: &str, text: &str, what: &str) -> R {
     let copy = terminal(reader.export(id, &sha256(text.as_bytes())))?;
     assert!(copy == text.as_bytes(), "{what}: the export's bytes");
     Ok(())
+}
+
+/// The user blocks among the view's, in its order.
+fn users_in(world: &world::World, reader: &mut Reader) -> R<Vec<String>> {
+    Ok(terminal(reader.blocks())?
+        .into_iter()
+        .filter(|id| {
+            world
+                .query(&format!(
+                    "SELECT count(*) FROM events WHERE kind='public.message' AND \
+                     json_extract(payload_json,'$.block_id')='{id}'"
+                ))
+                .is_ok_and(|n| n != "0")
+        })
+        .collect())
+}
+
+/// The Workspace and the developer's Focus each hold the user blocks of commands `c-<key>`, those and once each, and
+/// export each one's own text (the tests of [`shows`] read such texts on the screen).
+fn both_views(world: &world::World, label: &str, texts: &[(&str, &str)]) -> R {
+    let want: Vec<String> = texts.iter().map(|(key, _)| user_block(key)).collect();
+    let mut reader = terminal(Reader::open(world, "R", label))?;
+    terminal(reader.list())?;
+    for view in ["workspace", "focus"] {
+        if view == "focus" {
+            terminal(reader.focus("developer"))?;
+        }
+        assert_eq!(users_in(world, &mut reader)?, want, "{view}");
+        for (key, text) in texts {
+            let copy = terminal(reader.export(&user_block(key), &sha256(text.as_bytes())))?;
+            assert!(copy == text.as_bytes(), "{view} {key}: the export's bytes");
+        }
+    }
+    terminal(reader.close())
 }
 
 /// A running attempt of `agent` that got a 1 MiB text as a file reference: the world, its host and the text.
@@ -2724,17 +2727,7 @@ fn test_015_03_the_same_text_twice_is_two_blocks_in_workspace_and_focus_and_a_re
                 terminal(reader.focus("cto"))?;
             }
             let what = format!("{round} {view}");
-            let users: Vec<String> = terminal(reader.blocks())?
-                .into_iter()
-                .filter(|id| {
-                    world
-                        .query(&format!(
-                            "SELECT count(*) FROM events WHERE kind='public.message' AND \
-                             json_extract(payload_json,'$.block_id')='{id}'"
-                        ))
-                        .is_ok_and(|n| n != "0")
-                })
-                .collect();
+            let users = users_in(&world, &mut reader)?;
             assert_eq!(users, [user_block("a"), user_block("b")], "{what}");
             for key in ["a", "b"] {
                 shows(&mut reader, &user_block(key), &text, &what)?;
