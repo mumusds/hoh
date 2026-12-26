@@ -2,8 +2,8 @@
 //! session, adds it by the committed delivery at or below H, in the order of the message's own seq.
 use super::*;
 
-/// Run r1 (and a second run) with the developer's attempts A1, A2 and A3 in session `s` and B1 of the reviewer in
-/// session `sb`, each created in its session; no input yet.
+/// Run r1 (and a second run) with the developer's attempts A1, A2 and A3 in session `s`, bound to the role at their epoch
+/// as a dispatch finds it, and B1 of the reviewer, created in session `sb`; no input yet.
 fn world() -> R<Connection> {
     let conn = seeded_db()?;
     conn.execute_batch(
@@ -16,6 +16,13 @@ fn world() -> R<Connection> {
            ('A1','t','FAILED',7,1,1,'s'),('A2','t','RUNNING',7,1,1,'s'),('A3','t','FAILED',7,1,1,'s'),
            ('B1','tb','RUNNING',2,1,1,'sb');",
     )?;
+    fact(
+        &conn,
+        "s/bound",
+        "team.session_bound",
+        &json!({"run_id":"r1","role":"developer","role_epoch":7,"session_id":"s","agent":"codex"}),
+    )?;
+    created(&conn, "r1", "B1", "tb", "sb")?;
     Ok(conn)
 }
 
@@ -23,8 +30,33 @@ fn fact(conn: &Connection, id: &str, kind: &str, payload: &Value) -> R<i64> {
     insert_indexed(conn, id, Some("r1"), kind, payload)
 }
 
+/// The event of an Attempt created directly in a session (`attempts::create`).
+fn created(conn: &Connection, run: &str, attempt: &str, task: &str, session: &str) -> R<i64> {
+    insert_indexed(
+        conn,
+        &format!("{attempt}/PREPARED"),
+        Some(run),
+        "attempt.created",
+        &json!({"attempt_id":attempt,"task_id":task,"state":"PREPARED","session_id":session}),
+    )
+}
+
 /// The two events of one accepted text, as one transaction of the store writes them; the message's seq.
 fn accepted(conn: &Connection, input: &str, role: &str, epoch: i64, text: &str) -> R<i64> {
+    accepted_in(conn, "r1", input, role, epoch, text)
+}
+
+fn accepted_in(
+    conn: &Connection,
+    run: &str,
+    input: &str,
+    role: &str,
+    epoch: i64,
+    text: &str,
+) -> R<i64> {
+    let fact = |conn: &Connection, id: &str, kind: &str, payload: &Value| {
+        insert_indexed(conn, id, Some(run), kind, payload)
+    };
     fact(
         conn,
         &format!("{input}/queued"),
@@ -469,6 +501,385 @@ fn s5b_f1_a_page_does_not_walk_the_inputs_of_the_run() -> R {
     for (conn, ended, h, want) in [&small, &large] {
         assert_eq!(seqs(&pages(conn, &focus("A1", *h))?), *want);
         assert_eq!(seqs(&pages(conn, &focus("A1", *ended))?), *want);
+    }
+    Ok(())
+}
+
+/// Every page a reader can ask of A1's text or of its session at `h`, each direction and one block a page.
+fn views(h: i64, attempt: &str, session: &str) -> Vec<TimelineFilter> {
+    let mut out = Vec::new();
+    for (named, bound, run) in [
+        (Some(attempt), Some(session), true),
+        (Some(attempt), None, true),
+        (None, Some(session), true),
+        (None, Some(session), false),
+    ] {
+        for descending in [false, true] {
+            for limit in [1, 100] {
+                out.push(TimelineFilter {
+                    run_id: run.then(|| "r1".into()),
+                    level: Some(Layer::Agent),
+                    attempt_id: named.map(str::to_owned),
+                    session_id: bound.map(str::to_owned),
+                    watermark: Some(h),
+                    descending,
+                    limit,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    out
+}
+
+/// T07S5B-R-100: `attempts.session_id` changes with a later move of the Attempt; a page at H, its cursor's next page and
+/// its blocks' session do not, whether the session was named by the Attempt's creation or by the binding of its role.
+#[test]
+fn s5b_r100_a_later_session_of_the_attempt_moves_no_page_at_h() -> R {
+    let conn = world()?;
+    conn.execute_batch(
+        "INSERT INTO sessions VALUES('s2','codex','developer',NULL,NULL,'fixture','{}');
+         INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision,session_id)
+           VALUES('C1','t','RUNNING',7,1,1,'s');",
+    )?;
+    created(&conn, "r1", "C1", "t", "s")?;
+    let mut texts = Vec::new();
+    for attempt in ["A1", "C1"] {
+        for n in 0..2 {
+            let input = format!("{attempt}-{n}");
+            texts.push((attempt, accepted(&conn, &input, "developer", 7, "text")?));
+            delivered(&conn, &input, attempt)?;
+        }
+    }
+    let h = moved(&conn, "A1", "RUNNING")?;
+    let read = |session: &str| -> R<Vec<Vec<Vec<BlockDescriptor>>>> {
+        ["A1", "C1"]
+            .iter()
+            .flat_map(|a| views(h, a, session))
+            .map(|filter| pages(&conn, &filter))
+            .collect()
+    };
+    let before = read("s")?;
+    for (attempt, filters) in [("A1", &before[..16]), ("C1", &before[16..])] {
+        let own: Vec<i64> = texts
+            .iter()
+            .filter(|(a, _)| *a == attempt)
+            .map(|(_, seq)| *seq)
+            .collect();
+        assert_eq!(seqs(&filters[0]), own, "{attempt}");
+        assert_eq!(seqs(&filters[8]).len(), texts.len(), "the session has all");
+    }
+    for block in before.iter().flatten().flatten() {
+        assert_eq!(block.session_id.as_deref(), Some("s"), "{block:?}");
+    }
+    let mut first = views(h, "A1", "s").remove(0);
+    let page = query(&conn, "run_timeline", &first).map_err(|e| format!("{e:?}"))?;
+    first.cursor = page.next_cursor;
+    assert!(first.cursor.is_some());
+    let next = query(&conn, "run_timeline", &first).map_err(|e| format!("{e:?}"))?;
+
+    conn.execute_batch("UPDATE attempts SET session_id='s2' WHERE attempt_id IN ('A1','C1')")?;
+    for attempt in ["A1", "C1"] {
+        moved(&conn, attempt, "SETTLED")?;
+        output(&conn, attempt, "s2", 9)?;
+    }
+    assert_eq!(
+        query(&conn, "run_timeline", &first).map_err(|e| format!("{e:?}"))?,
+        next,
+        "the cursor's replay"
+    );
+    assert_eq!(read("s")?, before, "every page at H");
+    let elsewhere = read("s2")?;
+    for (i, got) in elsewhere
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % 16 < 4 || i % 16 >= 8)
+    {
+        assert!(got.concat().is_empty(), "s2 at H, view {i}: {got:?}");
+    }
+    Ok(())
+}
+
+/// The session of a delivered text, by what the index names at H: the Attempt's latest row at or below the delivery, else
+/// its first after it, else the binding of its role and epoch; else none, and no session matches. Never the Attempt's
+/// column, which here names another session all along.
+#[test]
+fn s5b_r100_the_session_of_a_text_is_the_one_the_index_names() -> R {
+    let conn = world()?;
+    conn.execute_batch(
+        "INSERT INTO sessions VALUES('s2','codex','developer',NULL,NULL,'fixture','{}'),
+           ('lie','codex','developer',NULL,NULL,'fixture','{}');
+         INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES
+           ('latest','t','RUNNING',7,1,1),('after','t','RUNNING',9,1,1),('bound','t','RUNNING',7,1,1),
+           ('none','t','RUNNING',9,1,1);
+         UPDATE attempts SET session_id='lie';",
+    )?;
+    let text = |attempt: &str| -> R<(i64, i64)> {
+        let seq = accepted(&conn, &format!("to-{attempt}"), "developer", 7, attempt)?;
+        Ok((seq, delivered(&conn, &format!("to-{attempt}"), attempt)?))
+    };
+    created(&conn, "r1", "latest", "t", "s")?;
+    output(&conn, "latest", "s2", 0)?;
+    text("latest")?;
+    output(&conn, "latest", "s", 1)?;
+    let (_, unnamed) = text("after")?;
+    output(&conn, "after", "s2", 0)?;
+    output(&conn, "after", "s", 1)?;
+    text("bound")?;
+    let (_, h) = text("none")?;
+    for (attempt, h, want) in [
+        ("latest", h, Some("s2")),
+        ("after", unnamed, None),
+        ("after", h, Some("s2")),
+        ("bound", h, Some("s")),
+        ("none", h, None),
+    ] {
+        let block = format!("block-to-{attempt}");
+        let of = |session: Option<&str>| -> R<Vec<BlockDescriptor>> {
+            let mut filter = focus(attempt, h);
+            (filter.role_epoch, filter.session_id) = (None, session.map(str::to_owned));
+            let mut found = pages(&conn, &filter)?.concat();
+            found.retain(|b| b.block_id == block);
+            Ok(found)
+        };
+        let shown = of(None)?;
+        assert_eq!(shown.len(), 1, "{attempt} at {h}");
+        assert_eq!(shown[0].session_id.as_deref(), want, "{attempt} at {h}");
+        for session in ["s", "s2", "lie"] {
+            assert_eq!(
+                of(Some(session))?.len(),
+                usize::from(want == Some(session)),
+                "{attempt} in {session} at {h}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// T07S5B-R-102: a session named without a Run has the texts of every Run whose Attempts it holds, in the order of the
+/// messages, over pages of any size and in both directions; each Run's view has its own.
+#[test]
+fn s5b_r102_a_session_of_two_runs_has_the_texts_of_both() -> R {
+    let conn = world()?;
+    conn.execute_batch(
+        "INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES('t2','r2','spec','RUNNING','developer',1,0);
+         INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision,session_id)
+           VALUES('R2A','t2','RUNNING',7,1,1,'s');",
+    )?;
+    created(&conn, "r2", "R2A", "t2", "s")?;
+    let mut want: [Vec<i64>; 2] = Default::default();
+    let mut h = 0;
+    for n in 0..12 {
+        for (of, (run, attempt)) in [("r1", "A1"), ("r2", "R2A")].into_iter().enumerate() {
+            let input = format!("{run}-{n}");
+            let seq = accepted_in(&conn, run, &input, "developer", 7, "text")?;
+            if n % 3 != of {
+                h = insert_indexed(
+                    &conn,
+                    &format!("{input}/delivered"),
+                    Some(run),
+                    "input.delivered",
+                    &json!({"input_id":input,"from":"QUEUED","to":"DELIVERED","attempt_id":attempt}),
+                )?;
+                want[of].push(seq);
+            }
+        }
+    }
+    let mut all = want.concat();
+    all.sort_unstable();
+    for (run, mut want) in [
+        (Some("r1"), want[0].clone()),
+        (Some("r2"), want[1].clone()),
+        (None, all),
+    ] {
+        for descending in [false, true] {
+            for limit in [1, 2, 7, 500] {
+                let got = seqs(&pages(
+                    &conn,
+                    &TimelineFilter {
+                        run_id: run.map(str::to_owned),
+                        level: Some(Layer::Agent),
+                        session_id: Some("s".into()),
+                        watermark: Some(h),
+                        descending,
+                        limit,
+                        ..Default::default()
+                    },
+                )?);
+                assert_eq!(got, want, "{run:?} limit {limit} descending {descending}");
+            }
+            want.reverse();
+        }
+    }
+    Ok(())
+}
+
+/// A Commander's ASK whose first `withdrawn` turns ended before they started, each turn with a Task and an Attempt of its
+/// own (`wakes::allocate`), then one that started, if `starts`; the text's seq and the Attempt that got it.
+fn ask(conn: &Connection, ask: &str, withdrawn: usize, starts: bool) -> R<(i64, String)> {
+    let text = accepted(conn, ask, "developer", 7, "progress?")?;
+    let mut last = String::new();
+    for n in 0..withdrawn + usize::from(starts) {
+        let (task, attempt) = (
+            format!("{ask}/turn/{n}"),
+            format!("{ask}/turn/{n}/attempt-1"),
+        );
+        conn.prepare_cached(
+            "INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES(?1,'r1','spec','LEASED','developer',0,2)",
+        )?
+        .execute([&task])?;
+        conn.prepare_cached(
+            "INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision,session_id)
+             VALUES(?2,?1,'PREPARED',7,1,1,'s')",
+        )?
+        .execute([&task, &attempt])?;
+        fact(
+            conn,
+            &format!("{task}/allocated"),
+            "supervisor.allocated",
+            &json!({"input_id":ask,"task_id":task,"attempt_id":attempt,"role_epoch":7}),
+        )?;
+        let to = if n == withdrawn {
+            "RUNNING"
+        } else {
+            "CANCELLED"
+        };
+        fact(
+            conn,
+            &format!("{attempt}/{to}"),
+            "attempt.moved",
+            &json!({"attempt_id":attempt,"task_id":task,"from":"PREPARED","to":to}),
+        )?;
+        last = attempt;
+    }
+    Ok((text, last))
+}
+
+/// Every page of `filter` with its cost: the seqs, and the most VM steps and statements one page took.
+fn costs(conn: &Connection, filter: &TimelineFilter) -> R<(Vec<i64>, QueryStats)> {
+    let route = if filter.run_id.is_some() {
+        "run_timeline"
+    } else {
+        "project_timeline"
+    };
+    let (mut filter, mut seqs, mut most) = (filter.clone(), Vec::new(), QueryStats::default());
+    for _ in 0..200 {
+        let (page, stats) =
+            query_with_stats(conn, route, &filter).map_err(|e| format!("{filter:?}: {e:?}"))?;
+        seqs.extend(page.items.iter().map(|b| b.seq));
+        most.vm_steps = most.vm_steps.max(stats.vm_steps);
+        most.statements = most.statements.max(stats.statements);
+        most.fullscan_steps = most.fullscan_steps.max(stats.fullscan_steps);
+        filter.cursor = page.next_cursor;
+        if filter.cursor.is_none() {
+            return Ok((seqs, most));
+        }
+    }
+    Err(format!("no end: {filter:?}").into())
+}
+
+/// T07S5B-R-103: one page costs the same whether 1,000 or 16,000 turns of one ASK were withdrawn before the turn that
+/// got it, or before none did, by its Attempt and by the session; the text is found all the same.
+#[test]
+fn s5b_r103_a_page_does_not_walk_the_withdrawn_turns_of_one_ask() -> R {
+    let seed = |rounds: usize| -> R<_> {
+        let conn = world()?;
+        conn.execute_batch("BEGIN")?;
+        let before = output(&conn, "A1", "s", 0)?;
+        let (text, attempt) = ask(&conn, "ask", rounds, true)?;
+        let after = output(&conn, "A1", "s", 1)?;
+        ask(&conn, "unanswered", rounds, false)?;
+        let h = output(&conn, "A1", "s", 2)?;
+        conn.execute_batch("COMMIT")?;
+        Ok((conn, attempt, [before, text, after, h]))
+    };
+    let (small, large) = (seed(1_000)?, seed(16_000)?);
+    for descending in [false, true] {
+        for limit in [1, 3, 500] {
+            for (label, named, bound, run) in [
+                ("the Attempt", true, false, true),
+                ("the Attempt and its session", true, true, true),
+                ("the session", false, true, true),
+                ("the session without a Run", false, true, false),
+            ] {
+                let mut most = Vec::new();
+                for (conn, attempt, all) in [&small, &large] {
+                    let (got, cost) = costs(
+                        conn,
+                        &TimelineFilter {
+                            run_id: run.then(|| "r1".into()),
+                            level: Some(Layer::Agent),
+                            attempt_id: named.then(|| attempt.clone()),
+                            session_id: bound.then(|| "s".into()),
+                            watermark: Some(all[3]),
+                            descending,
+                            limit,
+                            ..Default::default()
+                        },
+                    )?;
+                    let mut want = if named { vec![all[1]] } else { all.to_vec() };
+                    if descending {
+                        want.reverse();
+                    }
+                    assert_eq!(got, want, "{label}, limit {limit}, descending {descending}");
+                    most.push(cost);
+                }
+                eprintln!(
+                    "S5B_R103_COST {label} limit={limit} desc={descending} N={:?} 16N={:?}",
+                    most[0], most[1]
+                );
+                assert!(
+                    most[1].vm_steps * 2 <= most[0].vm_steps * 3
+                        && most[1].statements <= most[0].statements + 4
+                        && most[1].fullscan_steps == 0,
+                    "{label}, limit {limit}, descending {descending}: N={:?} 16N={:?}",
+                    most[0],
+                    most[1]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The cursor goes on inside one ASK: whatever number of its turns a page has looked at, the texts of the session come
+/// once each and in order, at any size of page, and a cursor's page is the same when asked again.
+#[test]
+fn s5b_r103_a_cursor_inside_one_ask_neither_skips_nor_repeats() -> R {
+    let conn = world()?;
+    conn.execute_batch("BEGIN")?;
+    let mut want = Vec::new();
+    for (n, turns) in [0, 767, 768, 1_537, 1].into_iter().enumerate() {
+        want.push(output(&conn, "A1", "s", n)?);
+        want.push(ask(&conn, &format!("ask{n}"), turns, true)?.0);
+        ask(&conn, &format!("none{n}"), turns, false)?;
+    }
+    conn.execute_batch("COMMIT")?;
+    let h: i64 = conn.query_row("SELECT max(seq) FROM events", [], |r| r.get(0))?;
+    for descending in [false, true] {
+        for limit in [1, 2, 3, 100] {
+            let mut filter = TimelineFilter {
+                run_id: Some("r1".into()),
+                level: Some(Layer::Agent),
+                session_id: Some("s".into()),
+                watermark: Some(h),
+                descending,
+                limit,
+                ..Default::default()
+            };
+            let got = pages(&conn, &filter)?;
+            assert_eq!(seqs(&got), want, "limit {limit}, descending {descending}");
+            for page in &got {
+                let read = |f: &TimelineFilter| {
+                    query(&conn, "run_timeline", f).map_err(|e| format!("{e:?}"))
+                };
+                let once = read(&filter)?;
+                assert_eq!(once, read(&filter)?);
+                assert_eq!(&once.items, page);
+                filter.cursor = once.next_cursor;
+            }
+        }
+        want.reverse();
     }
     Ok(())
 }
