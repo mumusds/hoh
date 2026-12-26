@@ -4,7 +4,6 @@
 //! of the client's as large as a refused one. The tests are in m4t07_s5h.rs (integration only).
 
 use super::*;
-use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Mutex;
@@ -23,7 +22,7 @@ const PAGE_DOWN: &[u8] = b"\x1b[6~";
 pub(crate) fn numbered(bytes: usize) -> String {
     let mut text = String::with_capacity(bytes);
     for n in 0.. {
-        let line = format!("L{n:06} {}\n", "0123456789".repeat(17));
+        let line = format!("L{n:06} {}\n", "0123456789".repeat(22));
         // Room for the last line: its number, a blank, filler and 乙.
         if text.len() + line.len() + 16 > bytes {
             let fixed = 8 + "乙".len();
@@ -40,6 +39,45 @@ pub(crate) fn numbered(bytes: usize) -> String {
 /// The number of a body row of [`numbered`]: its first word.
 fn number(row: &str) -> Option<usize> {
     row.strip_prefix('L')?.get(..6)?.parse().ok()
+}
+
+/// The rows between the header `head` and the end of the block's body, without the two-cell indent: the body ends at
+/// a blank row, at the copy's receipt or at the input line. Each is a numbered row, and none stands after the end.
+fn body_rows(rows: &[String], head: &str) -> R<Vec<String>> {
+    let from = rows
+        .iter()
+        .position(|r| r.starts_with(head))
+        .ok_or("no fullscreen header")?
+        + 1;
+    let body: Vec<String> = rows[from..]
+        .iter()
+        .map_while(|r| r.strip_prefix("  "))
+        .take_while(|r| !r.starts_with("copied to file "))
+        .map(str::to_owned)
+        .collect();
+    let numbered = |row: &str| number(row).is_some();
+    if let Some(row) = body.iter().find(|r| !numbered(r)) {
+        return Err(format!("a row of the body without its number: {row:?}").into());
+    }
+    let after = &rows[from + body.len()..];
+    let ends =
+        |r: &String| r.is_empty() || r.starts_with("  copied to file ") || r.starts_with("> ");
+    if let Some(row) = after
+        .iter()
+        .enumerate()
+        .find(|(n, r)| (*n == 0 && !ends(r)) || numbered(r.trim_start()))
+    {
+        return Err(format!("a row of the body after its end: {row:?}").into());
+    }
+    Ok(body)
+}
+
+/// How many rows at the start of `page` are the last rows of the page before it.
+fn overlap(before: &[String], page: &[String]) -> usize {
+    (0..=page.len())
+        .rev()
+        .find(|n| before.ends_with(&page[..*n]))
+        .unwrap_or(0)
 }
 
 pub(crate) struct Reader {
@@ -183,21 +221,18 @@ impl Reader {
         })?;
         self.key(b"f")?;
         self.key(HOME)?;
-        self.page()
+        self.page(id)
     }
 
-    /// The body rows of the fullscreen page shown now.
-    fn page(&mut self) -> R<Vec<String>> {
-        let rows = self.until("the fullscreen block", |rows| {
-            rows.iter().any(|r| r.starts_with("全屏 message "))
-                && rows.iter().any(|r| r.starts_with("  L"))
+    /// The body rows of the fullscreen page of block `id`, in the order of the screen, repeats included. The frame is
+    /// whole: it is read behind a frame barrier.
+    fn page(&mut self, id: &str) -> R<Vec<String>> {
+        let head = format!("全屏 message {id} ");
+        self.until("the fullscreen block", |rows| {
+            rows.iter().any(|r| r.starts_with(&head)) && rows.iter().any(|r| r.starts_with("  L"))
         })?;
-        Ok(rows
-            .iter()
-            .filter_map(|r| r.strip_prefix("  "))
-            .filter(|r| number(r).is_some())
-            .map(str::to_owned)
-            .collect())
+        self.client.fence()?;
+        body_rows(&self.rows(), &head)
     }
 
     fn fold(&mut self) -> R {
@@ -211,36 +246,36 @@ impl Reader {
         Ok(())
     }
 
-    /// The text of block `id` as fullscreen shows it, page by page: every numbered line, none missing.
+    /// The text of block `id` as fullscreen shows it, page by page in the order of the screen: `lines` numbered lines,
+    /// each once, and nothing after them.
     pub(crate) fn text(&mut self, id: &str, lines: usize) -> R<String> {
-        let mut seen: BTreeMap<usize, String> = BTreeMap::new();
         let mut page = self.fullscreen(id)?;
+        let mut shown = page.clone();
         loop {
-            for row in page {
-                let n = number(&row).ok_or("a body row without its number")?;
-                if let Some(before) = seen.insert(n, row.clone()) {
-                    assert_eq!(before, row, "one line, two texts");
-                }
-            }
-            let last = *seen.keys().last().ok_or("no body row")?;
-            if last + 1 >= lines {
+            let (ended, last) = (shown.len() >= lines, page);
+            self.key(PAGE_DOWN)?;
+            page = self.page(id)?;
+            let again = overlap(&last, &page);
+            if ended {
+                assert_eq!(again, page.len(), "rows after the text's {lines} lines");
                 break;
             }
-            self.key(PAGE_DOWN)?;
-            self.until("the next page", |rows| {
-                rows.iter()
-                    .filter_map(|r| number(r.strip_prefix("  ")?))
-                    .any(|n| n > last)
-            })?;
-            page = self.page()?;
+            assert!(again < page.len(), "PageDown shows no new row");
+            shown.extend_from_slice(&page[again..]);
         }
         self.fold()?;
-        assert!(
-            seen.keys().copied().eq(0..lines),
-            "every line once: {} of {lines}",
-            seen.len()
+        let at = shown
+            .iter()
+            .enumerate()
+            .position(|(n, row)| number(row) != Some(n));
+        assert_eq!(
+            at,
+            None,
+            "the first row out of its place: {:?}",
+            at.map(|n| &shown[n][..7])
         );
-        Ok(seen.into_values().collect::<Vec<_>>().join("\n"))
+        assert_eq!(shown.len(), lines, "every line once");
+        Ok(shown.join("\n"))
     }
 
     /// The rows of block `id` when its whole body is one fullscreen page: in order, repeats included.
