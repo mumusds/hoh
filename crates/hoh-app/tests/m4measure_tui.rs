@@ -1540,6 +1540,9 @@ for k, arm in enumerate(arms, 1):
         f['recorded_write_out_ns'] = {p: end['write_out_ns'] for p, end in ends.items()}
         f['records'] = {p: end['records'] for p, end in ends.items()}
     facts.append(f)
+    if wrong:                                    # a model that differs is a failed arm too (R-150)
+        failed = k
+        break
 if sys.argv[5] == 'judge' and not wrong:
     try:
         verdict = tui_perturb.verdict(facts)
@@ -1690,7 +1693,9 @@ fn loaded(pairs: usize, inputs: usize, design: &str) -> R<Value> {
     if let Some(record) = std::env::var_os("HOH_M4T10_RECORD") {
         write_perturbation(Path::new(&record), "perturbation-loaded", inputs, &got)?;
     }
-    assert_eq!(got["wrong"], json!([]), "{got}");
+    // The record names a refused step; what it saw is on the runner's stderr.
+    let detail = without_env_values(&stderr);
+    assert_eq!(got["wrong"], json!([]), "{got} {detail}");
     Ok(got)
 }
 
