@@ -38,7 +38,7 @@ TUI_NUMBER = 15        # the TUI's scope name in this execution: T05's is 1
 CLIENTS = 300          # client unit numbers: the service path 0+, the scope path 100+, T05 200+
 PREPARED_S = 60.0      # the compatibility suite and the draft Run's question
 SAMPLER_S = 5.0        # the sampler's first tick, and its end after SIGTERM
-PASTE_S = 200.0        # sampling.json to paste.json: the windows, the driver's own 120 s for the paste, the answer
+PASTE_S = 60.0         # sampling.json to paste.json (5 s in the component rounds): a hung paste ends its own round, not the phase
 EXIT_S = 30.0          # the driver's exit after sampled.json: the hang-up and the TUI's end
 
 
