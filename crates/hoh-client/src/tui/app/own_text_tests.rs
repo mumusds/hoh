@@ -347,11 +347,8 @@ fn s5b_r101_a_page_back_to_the_echo_draws_no_second_row() {
     app.event(&first);
     app.event(&event(13, "run.mode_changed", json!({"to":"BUILD"})));
     app.evict_transcript_seq(11);
-    assert!(
-        app.block_view_ids().is_empty(),
-        "the block left with its event"
-    );
-    assert!(draw(&app, 120, 30).join("\n").contains("你：first text"));
+    // The event left, the latest text did not: its row is still its block's (R-250).
+    one_block(&mut app, "C1", "你：first text", "pinned, its event gone");
     app.history_page(std::slice::from_ref(&first));
     one_block(&mut app, "C1", "你：first text", "pinned, paged back");
     let two = submit(&mut app, "second text", "C2");
@@ -465,4 +462,543 @@ fn s5b_r101_focus_and_transcript_open_a_text_sent_here_once() {
         "expanded once in the one pane:\n{}",
         shown.join("\n")
     );
+}
+
+/// Evidence gives two blocks per event, so the descriptors reach their bound before the events do.
+#[test]
+fn s5b_r250_the_latest_text_keeps_its_block_at_the_descriptor_bound() {
+    use crate::block_action::MAX_CACHED_DESCRIPTORS;
+    for select_newest in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = app(dir.path());
+        let id = submit(&mut app, "first text", "C");
+        answered(&mut app, &id, "C");
+        app.event(&echo(11, "C", "first text"));
+        for seq in 12..=1_100 {
+            app.event(&event(
+                seq,
+                "evidence.recorded",
+                json!({"evidence_id":format!("V{seq}"),"check_id":"unit","candidate_id":"K","kind":"check","outcome":"PASS"}),
+            ));
+            if select_newest && seq == 400 {
+                let newest = app.block_view_ids().into_iter().rfind(|b| *b != block("C"));
+                app.blocks.select(&newest.expect("an evidence block"));
+            }
+        }
+        #[cfg(debug_assertions)]
+        assert!(app.blocks.owner_counts()[0] <= MAX_CACHED_DESCRIPTORS);
+        let events = app.run.as_ref().expect("run").folded.seqs.len();
+        assert!(events < MAX_CACHED_DESCRIPTORS, "{events} beside the text");
+        let shown = draw(&app, 120, 30);
+        assert_eq!(
+            owned(&app, &shown, &block("C")),
+            ["你：first text"],
+            "newest selected: {select_newest}"
+        );
+        assert_eq!(app.block_view_ids().last(), Some(&block("C")));
+    }
+}
+
+/// A text whose event left is still in the 4 MiB of the window, with the events beside it.
+#[test]
+fn s5b_r250_the_latest_text_is_in_the_byte_bound_without_its_event() {
+    use crate::block_action::MAX_CACHED_BODY_BYTES;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app(dir.path());
+    let text = "t".repeat(900_000);
+    let id = submit(&mut app, &text, "C");
+    answered(&mut app, &id, "C");
+    app.event(&echo(11, "C", &text));
+    app.evict_transcript_seq(11);
+    let part = "p".repeat(400_000);
+    for seq in 12..=24 {
+        let payload = json!({"text":part,"speaker":"assistant","role":"cto","block_id":format!("b{seq}"),
+            "stream":"text","first_offset":0,"complete":true});
+        app.event(&event(seq, "public.message", payload));
+        let rows: usize = app.messages.iter().map(|row| row.text.len()).sum();
+        let seqs = &app.run.as_ref().expect("run").folded.seqs;
+        let views: usize = seqs.values().map(|view| view.text.len()).sum();
+        let held = rows + views + app.blocks.resident_bytes() + text.len();
+        assert!(held <= MAX_CACHED_BODY_BYTES, "#{seq}: {held} bytes held");
+        assert!(seqs.contains_key(&seq), "#{seq} is shown");
+    }
+    let shown = draw(&app, 120, 30);
+    assert!(
+        !owned(&app, &shown, &block("C")).is_empty(),
+        "still its block"
+    );
+}
+
+/// One text of the model: what the host made of it and what the client has seen.
+struct Sent1 {
+    exchange: String,
+    /// The command the host accepts it under: the bound one, or the one a retry minted.
+    command: String,
+    seq: Option<i64>,
+    answered: bool,
+    rejected: bool,
+    /// A row, a page, a window or an anchor's read gave this client the block of the text.
+    named: bool,
+    /// The settled row of a text whose echo has not come, until a window replaces it.
+    waits: bool,
+}
+
+/// The host and the terminal the model's steps are applied to, through the App's own entry points.
+struct Model {
+    _dir: tempfile::TempDir,
+    app: App,
+    log: Vec<Value>,
+    texts: Vec<Sent1>,
+    remint: bool,
+    read: Option<transcript::Bookmark>,
+    /// The text the user selected and opened, and whether its anchor is still being read after a reconnect.
+    opened: Option<usize>,
+    reading: bool,
+}
+
+/// Every text of the model has this body: no text tells one from another (I3).
+const SAME: &str = "same words";
+const CAP: usize = 4;
+/// `2` the 202; `e` the echo live; `p` PageUp and its page; `s` the window slides past everything in it; `w` a
+/// reconnect whose tail has no echo; `W` one whose tail ends with the echo; `T` the same text again; `o` select and
+/// open the latest text with a block; `a` the late reply of the anchor's read; `x` the refusal after acceptance.
+const STEPS: [char; 10] = ['2', 'e', 'p', 's', 'w', 'W', 'T', 'o', 'a', 'x'];
+
+impl Model {
+    fn new(remint: bool) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = app(dir.path());
+        app.set_transcript_capacity(CAP);
+        let mut model = Model {
+            _dir: dir,
+            app,
+            log: Vec::new(),
+            texts: Vec::new(),
+            remint,
+            read: None,
+            opened: None,
+            reading: false,
+        };
+        let first = model.filler();
+        model.app.install_window(window(1, vec![first]));
+        model.submit();
+        model
+    }
+
+    fn filler(&mut self) -> Value {
+        let to = if self.log.len().is_multiple_of(2) {
+            "BUILD"
+        } else {
+            "PLAN"
+        };
+        self.commit("run.mode_changed", json!({"to":to}))
+    }
+
+    fn commit(&mut self, kind: &str, payload: Value) -> Value {
+        let seq = i64::try_from(self.log.len()).expect("seq") + 1;
+        let event = event(seq, kind, payload);
+        self.log.push(event.clone());
+        event
+    }
+
+    fn submit(&mut self) {
+        let n = self.texts.len();
+        let bound = format!("C{n}");
+        let exchange = submit(&mut self.app, SAME, &bound);
+        self.texts.push(Sent1 {
+            exchange,
+            command: if self.remint { format!("R{n}") } else { bound },
+            seq: None,
+            answered: false,
+            rejected: false,
+            named: false,
+            waits: false,
+        });
+    }
+
+    /// The host commits the echo of the oldest text it has not echoed.
+    fn echo(&mut self) -> Option<Value> {
+        let at = self.texts.iter().position(|t| t.seq.is_none())?;
+        let command = self.texts[at].command.clone();
+        let seq = i64::try_from(self.log.len()).expect("seq") + 1;
+        let event = echo(seq, &command, SAME);
+        self.log.push(event.clone());
+        self.texts[at].seq = Some(seq);
+        Some(event)
+    }
+
+    fn reconnect(&mut self, tail: usize) {
+        let app = &mut self.app;
+        app.set_connection(Some("host answered 403"));
+        app.reset_blocks();
+        app.set_connection(None);
+        let from = self.log.len().saturating_sub(tail);
+        let h = i64::try_from(self.log.len()).expect("seq");
+        let mut window = window(h, self.log[from..].to_vec());
+        window.older = from > 0;
+        app.install_window(window);
+        for text in &mut self.texts {
+            text.waits = false;
+        }
+        self.read = app.take_anchor();
+        self.reading = self.read.is_some();
+    }
+
+    fn accepted(&self, at: usize) -> bool {
+        self.app
+            .submission_states()
+            .iter()
+            .any(|(id, state)| *id == self.texts[at].exchange && *state == State::Accepted)
+    }
+
+    fn resident(&self, at: usize) -> bool {
+        let seqs = &self.app.run.as_ref().expect("run").folded.seqs;
+        self.texts[at].seq.is_some_and(|s| seqs.contains_key(&s))
+    }
+
+    /// False: the step is not one a user, the host or the network can make here.
+    fn step(&mut self, step: char) -> bool {
+        let last = self.texts.len() - 1;
+        match step {
+            '2' => {
+                if self.texts[last].answered {
+                    return false;
+                }
+                self.texts[last].answered = true;
+                let (id, command) = (
+                    self.texts[last].exchange.clone(),
+                    self.texts[last].command.clone(),
+                );
+                answered(&mut self.app, &id, &command);
+            }
+            'e' => {
+                let Some(event) = self.echo() else {
+                    return false;
+                };
+                self.app.event(&event);
+            }
+            'p' => {
+                let mut query = None;
+                for _ in 0..4 {
+                    draw(&self.app, 100, 40);
+                    self.app.key(key(KeyCode::PageUp));
+                    query = self.app.history_query();
+                    if query.is_some() {
+                        break;
+                    }
+                }
+                let Some(query) = query.filter(|q| q.older) else {
+                    return false;
+                };
+                let before = |e: &&Value| e["seq"].as_i64().expect("seq") < query.boundary;
+                let older: Vec<_> = self.log.iter().rev().filter(before).cloned().collect();
+                let more = older.len() > query.limit;
+                let items: Vec<_> = older.into_iter().take(query.limit).collect();
+                let doc =
+                    json!({"items":items,"watermark":query.h,"next_cursor":more.then_some("more")});
+                self.app.install_history(doc, &query);
+            }
+            's' => {
+                for _ in 0..CAP {
+                    let event = self.filler();
+                    self.app.event(&event);
+                }
+            }
+            'w' => {
+                self.echo();
+                self.filler();
+                self.filler();
+                self.reconnect(2);
+            }
+            'W' => {
+                if self.echo().is_none() {
+                    let seq = self.texts[last].seq.expect("echoed");
+                    let tail = self.log.len() + 1 - usize::try_from(seq).expect("seq");
+                    if tail > CAP {
+                        return false;
+                    }
+                    self.reconnect(tail);
+                } else {
+                    self.reconnect(2);
+                }
+            }
+            'T' => {
+                if !self.accepted(last) || last == 2 {
+                    return false;
+                }
+                self.texts[last].answered = true;
+                self.submit();
+            }
+            'o' => {
+                let shown = draw(&self.app, 100, 40);
+                let named = |t: &Sent1| {
+                    let id = block(&t.command);
+                    !owned(&self.app, &shown, &id).is_empty()
+                };
+                let Some(at) = self.texts.iter().rposition(named) else {
+                    return false;
+                };
+                if self.opened == Some(at) {
+                    return false;
+                }
+                let id = block(&self.texts[at].command);
+                press(&mut self.app, &id);
+                press(&mut self.app, &id);
+                self.app.poll_blocks();
+                let anchor = crate::block_action::Anchor {
+                    block_id: id,
+                    grapheme_offset: 3,
+                };
+                self.app.blocks.restore(&anchor, true);
+                self.opened = Some(at);
+                self.reading = false;
+            }
+            'a' => {
+                let Some(read) = self.read.take() else {
+                    return false;
+                };
+                let at = usize::try_from(read.version).expect("seq") - 1;
+                self.app.restore_anchor(&read, Some(&self.log[at]));
+                self.app.poll_blocks();
+                self.reading = false;
+                for text in &mut self.texts {
+                    text.named |= self.app.blocks.knows(&block(&text.command));
+                }
+            }
+            'x' => {
+                let text = &self.texts[last];
+                if text.rejected || text.seq.is_none() || !self.accepted(last) {
+                    return false;
+                }
+                let payload = json!({"input_id":input(&text.command),"reason":"no such role"});
+                self.texts[last].rejected = true;
+                let event = self.commit("input.rejected", payload);
+                self.app.event(&event);
+            }
+            _ => unreachable!("a step of STEPS"),
+        }
+        for at in 0..self.texts.len() {
+            let latest = self.latest() == Some(at);
+            let accepted = self.accepted(at);
+            let resident = self.resident(at);
+            let text = &mut self.texts[at];
+            text.named |= resident;
+            // Settled before its echo came: its own row shows it until the echo or a window takes the place.
+            if accepted && !latest && text.seq.is_none() && !matches!(step, 'w' | 'W') {
+                text.waits = true;
+            }
+        }
+        true
+    }
+
+    /// The text at the bottom of the pane: the newest accepted one.
+    fn latest(&self) -> Option<usize> {
+        (0..self.texts.len()).rev().find(|at| self.accepted(*at))
+    }
+
+    /// The one judge: I1 to I4 of ADR-041 decision 45 from the screen, the hit map and the list. It uses the App up.
+    fn judge(mut self) -> Result<(), String> {
+        let shown = draw(&self.app, 100, 40);
+        let screen = shown.join("\n");
+        let text_row = |row: &str| {
+            let row = row.trim_end().trim_start_matches("> ");
+            row == format!("你：{SAME}")
+                || (row.starts_with('#') && row.ends_with(&format!("public.message {SAME}")))
+                || (row.starts_with("锚点 #") && row.ends_with(SAME))
+        };
+        let all = shown.iter().filter(|row| text_row(row)).count();
+        let ids = self.app.block_view_ids();
+        let latest = self.latest();
+        let (mut attributed, mut nameless, mut outliving) = (0, 0, 0);
+        let mut bottom = None;
+        for (at, text) in self.texts.iter().enumerate() {
+            let id = block(&text.command);
+            let rows = owned(&self.app, &shown, &id);
+            let mine = rows.iter().filter(|row| text_row(row)).count();
+            let heads = rows
+                .iter()
+                .filter(|row| row.contains(&format!("展开 message {id}")))
+                .count();
+            attributed += mine;
+            if heads > 1 {
+                return Err(format!("I1 text {at} is expanded {heads} times:\n{screen}"));
+            }
+            if mine > 1 {
+                return Err(format!("I1 text {at} is drawn {mine} times:\n{screen}"));
+            }
+            let must = latest == Some(at) || self.resident(at);
+            outliving += usize::from(mine == 1 && !self.resident(at));
+            if text.named && must {
+                if mine == 0 && all > 0 {
+                    return Err(format!(
+                        "I2 text {at} is drawn without its block, or not at all:\n{screen}"
+                    ));
+                }
+                if mine == 0 {
+                    return Err(format!("I1 text {at} is not drawn:\n{screen}"));
+                }
+            }
+            if mine == 1 && ids.iter().filter(|known| **known == id).count() != 1 {
+                return Err(format!("I2 text {at} is not once in {ids:?}:\n{screen}"));
+            }
+            if mine == 0 && ids.contains(&id) {
+                return Err(format!(
+                    "I2 text {at} is in {ids:?} and not drawn:\n{screen}"
+                ));
+            }
+            nameless += usize::from(mine == 0 && !text.named && (must || text.waits));
+            if latest == Some(at) && text.named {
+                bottom = Some(id);
+            }
+        }
+        if all != attributed + nameless {
+            return Err(format!(
+                "I1 {all} rows of a text, {attributed} of a block and {nameless} without one wanted:\n{screen}"
+            ));
+        }
+        if let Some(id) = bottom {
+            let frame = self.app.frame_body.borrow();
+            let last = shown.iter().rposition(|row| text_row(row)).expect("a row");
+            let at = frame
+                .hits
+                .iter()
+                .find(|(rect, _)| usize::from(rect.y) == last);
+            if at.is_none_or(|(_, shown)| *shown != id) {
+                return Err(format!(
+                    "I3 the row at the bottom is {at:?}, not the latest text {id}:\n{screen}"
+                ));
+            }
+        }
+        let events = self.app.run.as_ref().expect("run").folded.seqs.len();
+        if events + outliving > CAP {
+            return Err(format!(
+                "I4 {events} events and {outliving} texts beside them in a window of {CAP}:\n{screen}"
+            ));
+        }
+        if let Some(at) = self.opened
+            && !self.reading
+        {
+            let id = block(&self.texts[at].command);
+            let drawn = !owned(&self.app, &shown, &id).is_empty();
+            let anchor = self.app.blocks.anchor().cloned();
+            if drawn
+                && (anchor
+                    .as_ref()
+                    .map(|a| (a.block_id.as_str(), a.grapheme_offset))
+                    != Some((id.as_str(), 3))
+                    || !self.app.blocks.is_expanded(&id))
+            {
+                return Err(format!(
+                    "I2 text {at} was open at 3, the selection is {anchor:?}:\n{screen}"
+                ));
+            }
+        }
+        // Every row of a block answers a click, the keys and a copy.
+        for text in &self.texts {
+            let id = block(&text.command);
+            if !ids.contains(&id) || self.app.blocks.anchored().as_deref() == Some(id.as_str()) {
+                continue;
+            }
+            press(&mut self.app, &id);
+            if self.app.blocks.anchored().as_deref() != Some(id.as_str()) {
+                return Err(format!("I2 a click does not select {id}:\n{screen}"));
+            }
+        }
+        if !ids.is_empty() {
+            if self.app.stack.last() != Some(&Layer::Body) {
+                self.app.key(key(KeyCode::Tab));
+            }
+            for id in ids.iter().rev().skip(1) {
+                self.app.key(key(KeyCode::Up));
+                let now = self.app.blocks.anchored();
+                if now.is_none() {
+                    return Err(format!("I2 no selection at {id} by keys:\n{screen}"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A left press on the first row the hit map gives to `block`.
+fn press(app: &mut App, block: &str) {
+    use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+    let at = {
+        let frame = app.frame_body.borrow();
+        let hit = frame.hits.iter().find(|(_, id)| id == block);
+        hit.map(|(at, _)| (at.x, at.y))
+    };
+    if let Some((column, row)) = at {
+        let event = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.dispatch(Input::Mouse(event, Instant::now()));
+    }
+}
+
+/// What the judge says after `steps`; `None` when they are not a legal sequence.
+fn judged(remint: bool, steps: &str) -> Option<Result<(), String>> {
+    let mut model = Model::new(remint);
+    steps
+        .chars()
+        .all(|step| model.step(step))
+        .then(|| model.judge())
+}
+
+/// ADR-041 decision 45: every legal sequence of up to [`DEPTH`] steps after a submission, each judged after its last
+/// step (its shorter prefixes are sequences of their own). The shortest failing one of each kind is printed.
+const DEPTH: usize = 5;
+
+#[test]
+fn s5b_r250_r251_r252_one_owner_draws_a_users_text_after_every_sequence() {
+    let start = Instant::now();
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
+    let mut level = vec![(false, String::new()), (true, String::new())];
+    let (mut count, mut failures) = (0, Vec::<(String, String)>::new());
+    for _ in 0..DEPTH {
+        let next: Vec<(bool, String)> = level
+            .iter()
+            .flat_map(|(remint, steps)| STEPS.map(|step| (*remint, format!("{steps}{step}"))))
+            .collect();
+        let found = std::thread::scope(|scope| {
+            let next = &next;
+            let handles: Vec<_> = (0..workers)
+                .map(|worker| {
+                    scope.spawn(move || {
+                        let mine = next.iter().enumerate().skip(worker).step_by(workers);
+                        mine.filter_map(|(i, (remint, steps))| Some((i, judged(*remint, steps)?)))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let results = handles.into_iter().map(|h| h.join().expect("a worker"));
+            let mut found: Vec<_> = results.flatten().collect();
+            found.sort_unstable_by_key(|(i, _)| *i);
+            found
+        });
+        count += found.len();
+        level.clear();
+        for (i, result) in found {
+            let (remint, steps) = next[i].clone();
+            if let Err(why) = result {
+                // A kind is the start of the sentence without its numbers.
+                let head = why.lines().next().unwrap_or_default().chars();
+                let kind: String = head.filter(|c| !c.is_ascii_digit()).take(36).collect();
+                if !failures.iter().any(|(known, _)| *known == kind) {
+                    let minted = if remint { " (202 under a new id)" } else { "" };
+                    failures.push((kind, format!("submit, {steps}{minted}: {why}")));
+                }
+            }
+            level.push((remint, steps));
+        }
+    }
+    eprintln!(
+        "{count} sequences of up to {DEPTH} steps in {:?}",
+        start.elapsed()
+    );
+    let told: Vec<_> = failures.into_iter().map(|(_, why)| why).collect();
+    assert!(told.is_empty(), "{}", told.join("\n\n"));
 }
