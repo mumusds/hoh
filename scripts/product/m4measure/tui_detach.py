@@ -12,12 +12,13 @@ The round (tui_round._session) calls, in this order:
 
 The author's wait is in its launcher (bin/codex, tui_setup's own), nowhere in its fixture: only its `app-server` waits, and to
 one instant of its own clock, HOLD_S after its start, less than the product's own bound of 60 s on that first exchange
-(crates/hoh-app/src/host/agents.rs). It writes that instant down as it begins (WAITED) and once more if it came to it. What
-is waited for on this side ends MARGIN_S before the author's instant, so the author goes on because this side is ready; one
-that let itself go went on while the eight were not, and the round has no busy proof (T10S3P3-R-111).
+(crates/hoh-app/src/host/agents.rs). It writes that instant down as it begins (WAITED), and as it ends how: the file was gone
+('released') or it came to its own end. What is waited for on this side ends MARGIN_S before the author's instant, so the author
+goes on because this side is ready. A wait whose last row does not say that it was released before its instant is no busy proof:
+one that let itself go, was killed or could not write (T10S3P3-R-111, R-200); the author itself goes on in every case.
 
-Every wait here has one end more than its bound (`over`): the driver, the lock poller, the host or its event stream has ended,
-and brings nothing any more (T10S3P3-R-112).
+Every wait here has one end more than its bound (`over`): the driver, its launcher, the lock poller, the host or its event stream
+has ended, and brings nothing any more (T10S3P3-R-112, R-205).
 
 What fails here fails the detach alone, whatever it raises: `failure` says it, everything of it is ended and read back, and the
 round goes on. Two things are not its own to swallow: a signal or the round's bound (deadline.Late), and a socket or a process
@@ -54,20 +55,21 @@ BOUND = 'tui-detach-{}'
 ROUND = tui_setup.ROUND + '-detach'
 LOCKS, POLLER, SAID = 'detach-locks.jsonl', 'detach-poller.json', 'detach.json'   # beside record.json, hashed in it
 PART = 'public.tool_completed'       # the kind of a part's event
-WAITED = ('pid', 'end_mono_ns', 'let_go_mono_ns')     # a row of the author's wait: let_go null as it begins, set if it came to its end
+WAITED = ('pid', 'end_mono_ns', 'let_go_mono_ns', 'how')  # a row of the author's wait: the last two null as it begins, its end's after
+RELEASED = 'released'
 # The author's wait (argv: the file it waits on, the file of its rows, its seconds), a process of its launcher before the author.
 WAIT = '''import json, os, sys, time
 held, rows, seconds = sys.argv[1:]
 end = time.monotonic_ns() + int(seconds) * 10**9
-def say(let_go):
+def say(let_go, how):
     fd = os.open(rows, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    os.write(fd, json.dumps(dict(pid=os.getpid(), end_mono_ns=end, let_go_mono_ns=let_go)).encode() + b"\\n")
+    os.write(fd, json.dumps(dict(pid=os.getpid(), end_mono_ns=end, let_go_mono_ns=let_go, how=how)).encode() + b"\\n")
     os.close(fd)
-say(None)
-while os.path.exists(held):
-    now = time.monotonic_ns()
-    if now >= end:
-        say(now)
+say(None, None)
+while True:
+    gone, now = not os.path.exists(held), time.monotonic_ns()
+    if gone or now >= end:
+        say(now, "released" if gone else "own end")
         break
     time.sleep(0.01)
 '''
@@ -80,8 +82,8 @@ class Eight:
         self.held, self.waited, self.done = chain.base / 'block.hold', chain.base / 'block.waits', self.d / 'driver.exit'
         self.turns, self.processes, self.seconds = [], [], {}
         self.failure = self.detail = self.original = self.poller = self.watch = self.scripts = None
-        self.clock = self.poller_ended = None
-        self.left, self.runs = [], []
+        self.clock = self.poller_ended = self.shell = None
+        self.left, self.runs, self.author = [], [], []
 
     # -- each step, contained -----------------------------------------------------------------------------------------------
     def step(self, name, fn):
@@ -111,7 +113,8 @@ class Eight:
     # -- what is waited for ----------------------------------------------------------------------------------------------------
     def over(self):
         """Why nothing more comes of what is waited for, or None."""
-        for ended, what in ((self.done.exists(), 'the driver ended'),
+        for ended, what in ((self.done.exists(), 'the driver ended'),        # its launcher writes this file, then ends
+                            (self.shell is not None and tui_setup.gone(self.shell) is True, 'the driver\'s launcher ended'),
                             (self.watch is not None and self.watch.poll() is not None, 'the lock poller ended'),
                             (tui_setup.gone(self.chain.host) is True, 'the host ended'),
                             (self.chain.event_error, 'the event stream ended'),
@@ -157,13 +160,14 @@ class Eight:
             made.unlink(missing_ok=True)
 
     def waits(self) -> list:
-        """The author's waits: the last row of each."""
+        """The author's waits: the last row of each; `author` keeps them as last read whole."""
         try:
             raw = self.waited.read_bytes()
         except OSError:
             return []
         rows = [json.loads(line) for line in raw[:raw.rfind(b'\n') + 1].splitlines()]
-        return list({(r['pid'], r['end_mono_ns']): r for r in rows}.values())
+        self.author = list({(r['pid'], r['end_mono_ns']): r for r in rows}.values())
+        return self.author
 
     # -- the attaches ------------------------------------------------------------------------------------------------------------
     def _attach(self):
@@ -191,7 +195,7 @@ class Eight:
             owned.link(driver.place, scope)
         launch = p.launcher(ROUND, argv, chain.project, d, owner=driver)
         ready = tui_path.ready_readback(p, launch, d / '1', until=over)
-        self._confirm(ready['ready']['driver'], ready['proxy'])
+        self.shell = self._confirm(ready['driver']['launcher_shell'], ready['ready']['driver'], ready['proxy'])[0]
         each = [d / str(k) for k in range(1, SAMPLES + 1)]
         for one in each:
             tui_path.wait_json(one / 'ready.json', tui_path.READY_S, over)
@@ -203,6 +207,8 @@ class Eight:
         tui_setup.check('detach', not end.expired(), 'the eight attaches did not settle in time')
         self._poll(fifos, end)
         self.until('author', self.waits, SETTLED_S, 'the author\'s wait', 0.01, end)
+        late = self.over()                      # once more: what was waited for may be there and this side late all the same
+        tui_setup.check('author', late is None, f'the author\'s wait: {late}')
         self.held.unlink()
 
     def _confirm(self, *rows):
@@ -243,16 +249,21 @@ class Eight:
         self.poller_ended = time.monotonic_ns() if self.poller.ended() else None
         self.until('detach', self.done.exists, EXIT_S, 'the driver\'s end', 0.01)
         self.driver_exit = int(self.done.read_text())
+        self.waits()                            # how each ended
         self.close()
 
     driver_exit = None
 
     # -- the end -----------------------------------------------------------------------------------------------------------------------
     def close(self):
-        """Everything of the detach ended, and read back: `left` names what is not as it was before it."""
+        """Everything of the detach ended, and read back: `left` names what is not as it was before it. A stop that raised is this
+        detach's failure, also when its resource ended (T10S3P3-R-201); a readback that failed and then came is none."""
         self.watch = None
-        self.ledger.close()
-        self.left = [str(r['identity'])[:120] for r in self.ledger.rows() if r.get('ended') is not True]
+        rows = self.ledger.close()
+        raised = [r[k].partition(':')[0] for r in rows for k in ('stop_error', 'restop_error') if k in r]
+        if raised and self.failure is None:
+            self.failure = f'close: {raised[0]}'
+        self.left = [str(r['identity'])[:120] for r in rows if r.get('ended') is not True]
         self.left += [f'process {r["pid"]}' for r in self.processes if tui_setup.gone(r) is not True]
         if self.original is not None and tui_setup.socket_names(self.chain.project) != dict(self.original, **{'m4px.sock': None}):
             self.left.append('the socket names')
@@ -281,7 +292,7 @@ class Eight:
                 continue
         host = {k: int(self.chain.host[k]) for k in ('pid', 'start_time')}
         held[SAID] = json.dumps(dict(
-            failure=self.failure, detail=self.detail, author=self.waits(), clock=self.clock, poller_ended_mono_ns=self.poller_ended,
+            failure=self.failure, detail=self.detail, author=self.author, clock=self.clock, poller_ended_mono_ns=self.poller_ended,
             host=host, run=self.chain.run_id, runs=self.runs, turns=self.turns, driver_exit=self.driver_exit,
             parts=[e['seq'] for e in self.chain.parts],
             attempt=self.chain.parts[0]['payload']['attempt_id'] if self.chain.parts else None, seconds=self.seconds)).encode()
@@ -308,7 +319,8 @@ def verdict(evidence, files, witness) -> dict:
                          (facts['polls'] == sum(type(r) is list for r in rows), 'the lock journal has not every poll'),
                          (facts['host'] == said['host']['pid'], 'the lock poller looked for another host'),
                          (said['parts'] == parts, 'the block\'s parts are not those of the round\'s stream'),
-                         (said['author'] and all(set(w) == set(WAITED) and w['let_go_mono_ns'] is None for w in said['author']),
+                         (said['author'] and all(set(w) == set(WAITED) and w['how'] == RELEASED and type(w['let_go_mono_ns']) is int
+                                                 and deadline.before(w['let_go_mono_ns'], w['end_mono_ns']) for w in said['author']),
                           'the block\'s author did not wait for the round to let it go'),
                          (said['driver_exit'] == 0, 'the driver did not exit 0')):
             if not ok:
