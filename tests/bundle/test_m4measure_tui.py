@@ -1959,8 +1959,8 @@ PINNED_GRAMMAR = {
               'command': (['name', 'command_id'], ('request',)),
               'response': (['status', 'media', 'framing', 'declared_len'], ('request',)),
               'body': (['offset'], ('response',)),
-              'event': (['id', 'data_bytes', 'json', 'text_bytes', 'event_seq', 'run', 'attempt', 'event', 'native', 'marker'],
-                        ('response',)),
+              'event': (['id', 'data_bytes', 'data_sha256', 'json', 'text_bytes', 'event_seq', 'run', 'attempt', 'event', 'native',
+                         'marker'], ('response',)),
               'body_end': (['items', 'watermark', 'wire_bytes', 'decoded_bytes'], ('response',)),
               'invalid': (['why'], ('accept', 'request', 'response')),
               'stray': (['side', 'bytes'], ('accept',)), 'client_eof': ([], ('accept',)),
@@ -2578,6 +2578,13 @@ class T10S2BFix4Fix1Properties(unittest.TestCase):
         self.assertEqual([r.start for r in m.requests if r.kind == 'body'], [1300 * MS, 1310 * MS, 1400 * MS])
         got = tui_path.cache_verdict(m)
         self.assertEqual((got['reason'], got['in_flight'], got['at_mono_ns']), ('CACHE_IN_FLIGHT', 3, 1400 * MS), got)
+
+    def test_s3a_f1_an_event_whose_data_name_another_seq_or_none_is_refused(self):
+        # T10S3P1-R-110: the SSE id is the stream's, the seq is the data's own; neither stands in for the other.
+        proxy, driver = valid_run()
+        for said in (nth(proxy, 'event', 1)['event_seq'] + 1, None):
+            m = model(edit(proxy, 'event', 1, event_seq=said), driver)
+            is_invalid(self, m, f'its data names the seq {said}')
 
     def test_s2b_fix4_each_derived_value_decides_the_cache_verdict(self):
         # Was test_s2b_fix1_converted_facts_keep_every_value_the_judge_reads (Y1, Y2, Y5, Y6) and

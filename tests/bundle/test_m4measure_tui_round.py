@@ -78,7 +78,7 @@ class FakeHost:
                         event = host.events[sent]
                         sent += 1
                         if event['seq'] > after:
-                            self.wfile.write(b'data: ' + json.dumps(event).encode() + b'\n\n')
+                            self.wfile.write(b'id: %d\ndata: %s\n\n' % (event['seq'], json.dumps(event).encode()))
                     self.wfile.flush()
                     time.sleep(0.005)
 
@@ -369,15 +369,18 @@ class T10S2CCloneChain(unittest.TestCase):
         self.assertEqual(host.states[RUN], 'CANCELLED')
         self.assertEqual(rows[2]['stop']['states'], {RUN: 'CANCELLED'})
 
-    def loads(self, chain, n, program='sleep', **ident):
-        """A real process in the place of the `n`th run of the load, with the record that run writes of itself."""
+    def loads(self, chain, n, program='sleep', **other):
+        """A real process in the place of the `n`th run of the load, with the record that run writes of itself; `other`: what it
+        says otherwise."""
         child = subprocess.Popen([program, '600'])
         self.addCleanup(child.wait, 60)
         self.addCleanup(child.kill)
         import proc
         row = dict(process=dict(pid=child.pid, start_time=proc.start_time(child.pid)), descendant=None, started_mono_ns=1,
                    clock=dict(boot_id=proc.boot_id(), time_ns=os.readlink(f'/proc/{child.pid}/ns/time')),
-                   ident=dict(dict(burst=n, run_id=RUN, attempt_id=APPENDER_ATTEMPT), **ident))
+                   ident=dict(burst=n, run_id=RUN, attempt_id=APPENDER_ATTEMPT))
+        for place, change in other.items():
+            row[place] = dict(row[place], **change)
         with (chain.agent / 't10-load.jsonl').open('a') as f:
             f.write(json.dumps(row) + '\n')
         return child, row
@@ -405,57 +408,122 @@ class T10S2CCloneChain(unittest.TestCase):
             before = time.monotonic_ns()
             chain.ask_burst(1, load)
         self.assertEqual(seen, [['t10-burst-1', 't10-load.jsonl']])        # asked for, and not yet let go
-        self.assertEqual(json.loads((chain.agent / 't10-load-1.release').read_text()), {'burst': 1})
-        asked_for, proven = chain.asked[1]
-        self.assertEqual(asked_for, load)
-        at = proven.pop('mono_ns')
+        # The word that lets it go is that process's alone.
+        self.assertEqual(json.loads((chain.agent / 't10-load-1.release').read_text()),
+                         dict(run=RUN, attempt=APPENDER_ATTEMPT, burst=1, **row['process']))
+        [said] = [json.loads(line) for line in (chain.base / 'event-proc.jsonl').read_text().splitlines()]
+        at = said['seen'].pop('mono_ns')
         self.assertTrue(before < at < time.monotonic_ns())
-        self.assertEqual(proven, dict(process=dict(pid=child.pid, start_time=int(row['process']['start_time'])),
-                                      clock=row['clock'], under_attempt=True, measured_program=True))
-        # Another program, and one outside its Attempt, are told as they are: the clause refuses them.
-        with self.tracked(chain, child, below='/elsewhere'):
-            self.assertFalse(chain.agent_of(1)['under_attempt'])
-        with self.tracked(chain, child), mock.patch.object(chain, 'm4_measure', shutil.which('sh')):
-            self.assertFalse(chain.agent_of(1)['measured_program'])
+        self.assertEqual(said, dict(burst=1, asked=load, seen=dict(
+            process=dict(pid=child.pid, start_time=int(row['process']['start_time'])), clock=row['clock'], under_attempt=True,
+            measured_program=True)))
         # A process that is gone, or two of one burst, is no agent, and nothing lets it go.
         child.kill()
         child.wait(60)
-        self.loads(chain, 2)
-        self.loads(chain, 2)
+        for n in (2, 2, 2):
+            self.loads(chain, n)
         for n in (1, 2):
-            with self.subTest(burst=n), \
-                    self.assertRaises(setup.StepFailed) as refused:
+            with self.subTest(burst=n), self.assertRaises(setup.StepFailed) as refused:
                 chain.ask_burst(n, load)
             self.assertEqual(refused.exception.step, 'agent')
         self.assertFalse((chain.agent / 't10-load-2.release').exists())
         ledger.close()
 
-    def test_s3a_the_witness_is_the_chains_own_read_of_the_run_and_its_loads_records(self):
-        import tui_event
+    def test_s3a_f1_no_process_is_let_go_that_differs_from_its_record_in_anything(self):
+        # R-104: each was told in the witness, and its load had already run.
+        import shutil
         chain, host, priv, ledger, _ = self.build()
+        load, sleep = dict(size='80x24', events=1300, rate=40), shutil.which('sleep')
+        for why, words, program, below in (
+                ('the program', {}, 'sh', ''), ('the cgroup', {}, 'sleep', '/elsewhere'),
+                ('the start time', dict(process=dict(start_time='7')), 'sleep', ''),
+                ('the boot', dict(clock=dict(boot_id='another')), 'sleep', ''),
+                ('the time namespace', dict(clock=dict(time_ns='time:[1]')), 'sleep', ''),
+                ('the Attempt', dict(ident=dict(attempt_id='another')), 'sleep', ''),
+                ('the Run', dict(ident=dict(run_id='another')), 'sleep', ''),
+                ('the burst', dict(ident=dict(burst=2)), 'sleep', '')):
+            with self.subTest(why):
+                (chain.agent / 't10-load.jsonl').unlink(missing_ok=True)
+                child, _ = self.loads(chain, 1, **words)
+                with self.tracked(chain, child, below=below), \
+                        mock.patch.object(chain, 'm4_measure', sleep if program == 'sleep' else shutil.which(program)), \
+                        self.assertRaises(setup.StepFailed) as refused:
+                    chain.ask_burst(1, load)
+                self.assertEqual(refused.exception.step, 'agent')
+                self.assertFalse((chain.agent / 't10-load-1.release').exists(), 'it was let go')
+        ledger.close()
+
+    def test_s3a_f1_a_release_that_is_there_is_not_taken_over(self):
+        # R-104: the word of an earlier burst, or of another round, is no word for this process.
+        import shutil
+        chain, host, priv, ledger, _ = self.build()
+        chain.m4_measure = shutil.which('sleep')
+        child, _ = self.loads(chain, 1)
+        there = chain.agent / 't10-load-1.release'
+        there.write_text('{"burst": 1}')
+        with self.tracked(chain, child), self.assertRaises((setup.StepFailed, FileExistsError)):
+            chain.ask_burst(1, dict(size='80x24', events=1300, rate=40))
+        self.assertEqual(there.read_text(), '{"burst": 1}')
+        ledger.close()
+
+    def test_s3a_f1_the_loads_records_are_read_in_the_files_order(self):
+        # R-103: the first process of the file is the first burst's, whatever number the second one gives itself.
+        import shutil
+        chain, host, priv, ledger, _ = self.build()
+        chain.m4_measure = shutil.which('sleep')
+        self.loads(chain, 2)
+        child, _ = self.loads(chain, 1)
+        with self.tracked(chain, child), self.assertRaises(setup.StepFailed) as refused:
+            chain.ask_burst(1, dict(size='80x24', events=1300, rate=40))
+        self.assertEqual(refused.exception.step, 'agent')
+        ledger.close()
+
+    def test_s3a_the_witness_is_the_chains_own_read_of_the_run_and_its_loads_records(self):
+        import shutil, tui_event
+        chain, host, priv, ledger, _ = self.build()
+        chain.m4_measure = shutil.which('sleep')
+        ev = priv.root / 'ev'
         child, row = self.loads(chain, 1)
-        load, proven = dict(size='80x24', events=2, rate=40), dict(process=dict(pid=child.pid, start_time=5))
-        chain.asked[1] = load, proven
+        load = dict(size='80x24', events=2, rate=40)
+        with self.tracked(chain, child):
+            chain.ask_burst(1, load)
         for k in (1, 2):
             host.add('public.message', dict(attempt_id=APPENDER_ATTEMPT, native_item_id=f'n{k}', text=f'm4s:{k}:{70 + k} xx'),
                      APPENDER_ATTEMPT)
         host.events.append(dict(host.events[-1], seq=host.events[-1]['seq'] + 1, run_id='another'))
         (chain.agent / 't10-load-1.json').write_text('[[1, 70, 71, 72], [2, 71, 72, 73]]')
-        got = tui_event.read(chain.witness())
-        mine = [e for e in host.events if e['run_id'] == RUN]
-        self.assertEqual(got['rows'], [tui_event.row(e) for e in mine])
-        self.assertEqual([r['marker'] for r in got['rows'][-2:]], [[1, 71], [2, 72]])
+        chain.witness(ev, 'one')
+        got = tui_event.read(ev, 'one')
+        # R-102: the raw frames of the whole stream, each with the bytes it was, under the connection they came over.
+        mine = [e for e in host.events if e['seq'] > HEAD]
+        self.assertEqual([{k: r[k] for k in tui_event.ROW} for r in got['rows']], [tui_event.row(e) for e in mine])
+        self.assertEqual([r['marker'] for r in got['rows'][-3:-1]], [[1, 71], [2, 72]])
+        data = json.dumps(mine[-2]).encode()
+        said = got['rows'][-2]
+        self.assertEqual((said['n'], said['id'], said['bytes'], said['sha256'], said['text']),
+                         (len(mine) - 1, str(mine[-2]['seq']), len(data), hashlib.sha256(data).hexdigest(), 'm4s:2:72 xx'))
+        self.assertIsNone(got['rows'][0]['text'], 'only a load line needs its text')
+        head = got['stream']
+        self.assertEqual((head['path'], head['peer'], head['run'], head['execution'], head['host']), (
+            f'/v1/events?after={HEAD}', ['127.0.0.1', host.server.server_port], FIXTURE_RUN, 'x' * 16,
+            dict(pid=chain.host['pid'], start_time=int(chain.host['start_time']))))
+        self.assertEqual(type(head['local_port']), int)
         self.assertEqual((got['run'], got['attempt'], got['through']), (RUN, APPENDER_ATTEMPT, host.events[-1]['seq']))
-        self.assertEqual(got['loads'], [dict(burst=1, asked=load, record=row, seen=proven, ledger=[[1, 70, 71, 72], [2, 71, 72, 73]])])
+        [had] = got['loads']
+        self.assertEqual((had['burst'], had['asked'], had['record'], had['ledger']), (1, load, row, [[1, 70, 71, 72], [2, 71, 72, 73]]))
+        self.assertEqual(had['seen']['process']['pid'], child.pid)
         # No ledger, and a stream that stays behind the watermark or broke off, are said, never made up.
         (chain.agent / 't10-load-1.json').unlink()
-        self.assertEqual(tui_event.read(chain.witness())['loads'][0]['ledger'], [])
+        chain.witness(ev, 'two')
+        self.assertEqual(tui_event.read(ev, 'two')['loads'][0]['ledger'], [])
         chain.end = Deadline.after(1)
         with mock.patch.object(chain, 'snapshot', lambda _run: dict(watermark=host.events[-1]['seq'] + 9)):
-            self.assertIsNone(tui_event.read(chain.witness())['through'])
+            chain.witness(ev, 'three')
+        self.assertIsNone(tui_event.read(ev, 'three')['through'])
         chain.end = Deadline.after(60)
         with mock.patch.object(chain, 'event_error', 'x'):
-            self.assertIsNone(tui_event.read(chain.witness())['through'])
+            chain.witness(ev, 'four')
+        self.assertIsNone(tui_event.read(ev, 'four')['through'])
         ledger.close()
 
     def test_s2c_the_block_is_made_by_the_producer_itself(self):
