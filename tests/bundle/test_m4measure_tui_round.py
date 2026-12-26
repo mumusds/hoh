@@ -57,7 +57,8 @@ class FakeHost:
                 if parts[2] == 'team':
                     return self.answer(200, {'items': [
                         dict(role='commander', agent='claude'), dict(role='researcher', agent='claude'),
-                        dict(role='t10reader', agent='codex'), dict(role='cto', agent='claude')]})
+                        dict(role='t10windows', agent='codex'), dict(role='t10reader', agent='codex'),
+                        dict(role='cto', agent='claude')]})
                 return self.answer(200, {'next_cursor': None, 'items': [
                     dict(task_id=f'{RUN}-{t}', state='RUNNING') for t in ('tool', 'append')]})
 
@@ -159,8 +160,8 @@ class FakePrivate:
     def register(self, item):
         self.calls.append(('register', item['kind']))
 
-    def dropin(self, project):
-        self.calls.append(('dropin', str(project)))
+    def dropin(self, project, *, merge_windows=False):
+        self.calls.append(('dropin', str(project), merge_windows))
 
     def enable(self, project):
         self.calls.append(('enable', str(project)))
@@ -331,6 +332,13 @@ class T10S2CCloneChain(unittest.TestCase):
         chain.prepare()
         chain.produce()
         return chain, host, priv, ledger, chain.build()
+
+    def test_only_the_full_round_opts_its_host_into_window_logging(self):
+        for full in (False, True):
+            chain, _, priv = chain_of(self, owned.Owned('test-tui-block'))
+            chain.prepare(windows=full)
+            self.assertEqual([c[2] for c in priv.calls if c[0] == 'dropin'], [full])
+            self.assertIs(chain.facts.get('merge_windows', False), full)
 
     def test_s2c_clone_chain_reads_events_after_the_head_and_plans_only_known_requirements(self):
         chain, host, priv, ledger, block = self.build()
@@ -899,7 +907,8 @@ class T10S2CAgents(unittest.TestCase):
     def test_s2c_the_reader_delivers_its_receipt_for_its_own_task_alone(self):
         source = ROOT / 'tests/fixtures/protocol/codex/0.174.0'
         frames = (source / 'app-server-read-file-success/stdout.jsonl').read_bytes()
-        for role, task, ok in (('t10reader', 'L-tool', True), ('t05reader', 'L-tool', False), ('t10reader', 'L-x', False)):
+        for role, task, ok in (('t10reader', 'L-tool', True), ('t05reader', 'L-tool', False),
+                               ('t10windows', 'L-tool', False), ('t10reader', 'L-x', False)):
             with self.subTest(role=role, task=task), tempfile.TemporaryDirectory(prefix='m4t10c2-') as d:
                 (Path(d) / 'tool.jsonl').write_bytes(frames)
                 prompt = ('x\n#### 本次 Attempt\n' + ''.join(f'- {k}：{v}\n' for k, v in (
@@ -1987,6 +1996,10 @@ class T10S2CRound(unittest.TestCase):
         record = self.record(ev)
         self.assertEqual((asked['block_id'], asked['run'], asked['reader_role'], asked['inputs'], asked['first']),
                          (BLOCK, RUN, 't10reader', 1000, b'AABB'))
+        # Even with another Codex member before the Tool, the driver asks for Focus by role.
+        team = next(c['payload']['bindings'] for c in host.commands if c['kind'] == 'ConfigureTeam')
+        self.assertEqual(team.get('t10windows'), dict(agent='codex', prompt='builtin:reviewer'))
+        self.assertEqual(team[asked['reader_role']], team['t10windows'])
         # /proc's start time is text, the judges' a number.
         self.assertEqual(record['identities']['host'], dict(pid=asked['host']['pid'],
                                                             start_time=int(asked['host']['start_time'])))

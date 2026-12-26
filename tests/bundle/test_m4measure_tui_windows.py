@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from helpers import ROOT
 
@@ -18,6 +19,10 @@ def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def dump(seq):
+    return b''.join(json.dumps(r).encode() + b'\n' for r in seq)
+
+
 class Train(unittest.TestCase):
     def test_own_task_two_trains_no_tool(self):
         self.trains(resume=False)
@@ -25,16 +30,39 @@ class Train(unittest.TestCase):
     def test_resume_turn_of_the_same_reader(self):
         self.trains(resume=True)
 
+    def test_train_waits_for_on_even_when_the_request_exists(self):
+        import contextlib
+        import io
+        import runpy
+        source = ROOT / 'tests/fixtures/protocol/codex/0.174.0'
+        with tempfile.TemporaryDirectory(prefix='t10s3f2-') as directory:
+            root = Path(directory) / 'agent'
+            root.mkdir()
+            (root / 't10-burst-1').write_text(json.dumps(dict(size='80x24')))
+            with mock.patch.object(sys, 'argv', ['t10_codex', str(root), str(source), '--version']), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                train = runpy.run_path(str(PKG / 'fixtures/t10_codex'))['train']
+            fields = dict(attempt_id='A', task_id='L-windows', run_id='L', role_epoch='1')
+            # Freeze the fixture on its first sleep. A request-based start schedules a send here.
+            with mock.patch.dict(train.__globals__, emit=mock.Mock()), \
+                    mock.patch('time.monotonic_ns', side_effect=AssertionError('scheduled before .on')), \
+                    mock.patch('time.sleep', side_effect=InterruptedError), self.assertRaises(InterruptedError):
+                train(fields, source)
+
     def trains(self, *, resume):
         source = ROOT / 'tests/fixtures/protocol/codex/0.174.0'
         frames = (source / 'app-server-read-file-success/stdout.jsonl').read_bytes()
         with tempfile.TemporaryDirectory(prefix='t10s3a2-') as directory:
-            root = Path(directory)
+            root = Path(directory) / 'agent'
+            root.mkdir()
+            driver = root.parent / 'driver'
+            driver.mkdir()
             (root / 'tool.jsonl').write_bytes(frames)
             for n, size in enumerate(('80x24', '180x40'), 1):
+                (driver / f'burst-{size}.on').write_text(json.dumps(dict(size=size)))
                 (root / f't10-burst-{n}').write_text(json.dumps(dict(size=size, rate=40, events=1300)))
             prompt = 'x\n#### 本次 Attempt\n' + ''.join(f'- {k}：{v}\n' for k, v in (
-                ('role', 't10reader'), ('task_id', 'L-windows'), ('run_id', 'L'), ('attempt_id', 'A'),
+                ('role', 't10windows'), ('task_id', 'L-windows'), ('run_id', 'L'), ('attempt_id', 'A'),
                 ('role_epoch', '1'), ('输出文件', root / 'out.jsonl')))
             thread = dict(id=2, method='thread/start')
             if resume:
@@ -49,6 +77,7 @@ class Train(unittest.TestCase):
             self.assertEqual((root / 'tool.jsonl').read_bytes(), frames)
             self.assertFalse((root / 't10-result.jsonl').exists())
             self.assertEqual((root / 'out.jsonl').read_bytes(), (root / 't10-windows-result.jsonl').read_bytes())
+            self.assertEqual(json.loads((root / 'out.jsonl').read_text())['role'], 't10windows')
             bodies, complete = {}, []
             for line in ran.stdout.splitlines():
                 frame = json.loads(line)
@@ -128,7 +157,34 @@ class Windows(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.w.decode(b'{"first":0,"first":1}')
 
-    def test_full_plan_bound_reread_and_refusals(self):
+    def test_opened_may_precede_the_previous_close_but_never_its_open(self):
+        first = dict(self.line, last=8192, bytes=8192, sha256=sha(self.body[:8192]), reason='time')
+        second = dict(first, ordinal=2, first=8192, last=16384, opened_ns=50_000_000,
+                      closed_ns=51_000_000, reason='end', sha256=sha(self.body[8192:]))
+        self.assertEqual(self.check(first, second)['status'], 'PASS')
+        self.assertEqual(self.check(first, dict(second, opened_ns=9))['detail'], 'CLOCK_ORDER')
+
+    def test_size_needs_16384(self):
+        body = self.body[:-1]
+        row = dict(self.line, last=len(body), bytes=len(body), sha256=sha(body))
+        self.assertEqual(self.check(row, body=body)['status'], 'FAIL')
+
+    def test_time_needs_less_than_16384(self):
+        self.assertEqual(self.check(dict(self.line, reason='time'))['status'], 'FAIL')
+
+    def test_time_cannot_precede_the_timer(self):
+        row = dict(self.line, last=8192, bytes=8192, reason='time', sha256=sha(self.body[:8192]))
+        self.assertEqual(self.check(dict(row, closed_ns=40_000_010), body=self.body[:8192])['status'], 'PASS')
+        self.assertEqual(self.check(dict(row, closed_ns=40_000_009), body=self.body[:8192])['status'], 'FAIL')
+
+    def test_preserve_only_log_error_code(self):
+        w = self.w
+        error = w.backfill_log.LogError('BACKFILL_LOG_REPLACED', 'private detail')
+        with mock.patch.object(w.tui_path, 'sealed', side_effect=error):
+            self.assertEqual(w.measure(None, None, None), dict(status='FAIL', reason='OBSERVATION_INVALID',
+                             detail='BACKFILL_LOG_REPLACED'))
+
+    def sample(self):
         w = self.w
         identity = dict(pid=123, start='55', boot='boot', time_ns='time:[22]', attempt='A')
         context = dict(identity, task='L-windows', run_id='L', epoch=1, bursts=[[0, 4_000_000_000], [5_000_000_000, 9_000_000_000]])
@@ -139,18 +195,77 @@ class Windows(unittest.TestCase):
                 records.append(dict(item=item, method=method, attempt='A', bytes=len(text), sha256=sha(text.encode()),
                                     scheduled=when, before=when, after=when))
 
-        def dump(seq):
-            return b''.join(json.dumps(r).encode() + b'\n' for r in seq)
+        return context, records
+
+    def test_schedule_inside_each_burst(self):
+        context, records = self.sample()
+        context['bursts'][1][0] = records[1 + (len(records) - 1) // 2]['scheduled'] + 1
+        with self.assertRaisesRegex(ValueError, 'CLOCK_ORDER'):
+            self.w.sends(dump(records), context)
+
+    def test_committed_must_equal_sends_even_with_new_digest(self):
+        context, records = self.sample()
+        items = self.w.sends(dump(records), context)
+        rows = []
+        for i, (item, (_, _, body)) in enumerate(items.items(), 1):
+            if i == 1:
+                body = b'X' + body[1:]
+            rows.append(dict(seq=i, at=i, item=item, block=item, first=0, text=body.decode(),
+                             sha256=sha(body), complete=True))
+        with self.assertRaisesRegex(ValueError, 'CONTENT_MISMATCH'):
+            self.w.committed(dump(rows), items)
+
+    def train(self, split=0, early=0, no_boundary=False):
+        w = self.w
+        context, records = self.sample()
         windows, messages = [], []
+        identity = {k: context[k] for k in ("pid", "start", "boot", "time_ns", "attempt")}
         items = w.sends(dump(records), context)
         for i, (item, (opened, tail, body)) in enumerate(items.items(), 1):
             reason = w.KINDS[item[2]]
-            closed = opened + dict(size=25_000_000, time=41_000_000, boundary=0, end=0)[reason]
-            windows.append(dict(identity, window=dict(self.line, item_sha256=w.item_key(item), ordinal=i, first=0,
-                                last=len(body), bytes=len(body), opened_ns=opened, closed_ns=closed, reason=reason,
-                                last_delta_bytes=tail, sha256=sha(body))))
+            if item.startswith('w1s') and int(item[3:]) < split:
+                windows.append(dict(identity, window=dict(self.line, item_sha256=w.item_key(item),
+                                    ordinal=len(windows) + 1, last=8192, bytes=8192, opened_ns=opened,
+                                    closed_ns=opened + 41_000_000, reason='time', sha256=sha(body[:8192]))))
+                opened, reason = opened + 40_000_000, 'end'
+            if item.startswith('w1t') and int(item[3:]) < early:
+                opened, reason = opened + 60_000_000, 'end'
+            if item == 'w1b' and no_boundary:
+                reason = 'time'
+            opened = max(opened, windows[-1]['window']['opened_ns'] if windows else 0)
+            closed = opened + dict(size=25_000_000, time=41_000_000, boundary=0, end=2_000_000)[reason]
+            first = 8192 if reason == 'end' and item[2] == 's' else 0
+            windows.append(dict(identity, window=dict(self.line, item_sha256=w.item_key(item), ordinal=len(windows) + 1,
+                                first=first, last=len(body), bytes=len(body) - first, opened_ns=opened, closed_ns=closed,
+                                reason=reason, last_delta_bytes=tail, sha256=sha(body[first:]))))
+            closed = max(closed, messages[-1]['at'] if messages else 0)
             messages.append(dict(seq=i, at=closed + 100, item=item, block='block/' + item, first=0,
                                  text=body.decode(), sha256=sha(body), complete=True))
+        return context, records, windows, messages
+
+    def verdict(self, **changes):
+        context, *parts = self.train(**changes)
+        return self.w.judge_raw(list(map(dump, parts)), context)
+
+    def test_ten_per_burst_and_each_legal_split(self):
+        got = self.verdict(split=10, early=10)
+        self.assertEqual(got['status'], 'PASS')
+        self.assertEqual(got['count'], 94)
+        self.assertEqual(got['bursts']['80x24'], dict(size_hits=10, time_hits=10,
+                         reasons=dict(size=10, time=20, boundary=1, end=21)))
+
+    def test_nine_size_items_in_one_burst_is_missed(self):
+        got = self.verdict(split=11)
+        self.assertEqual(got['reason'], 'STIMULUS_MISSED')
+        self.assertEqual([b['size_hits'] for b in got['bursts'].values()], [9, 20])
+
+    def test_time_on_size_items_cannot_replace_the_time_train_or_boundary(self):
+        for changes in (dict(split=10, early=11), dict(no_boundary=True)):
+            self.assertEqual(self.verdict(**changes)['reason'], 'STIMULUS_MISSED')
+
+    def test_full_plan_bound_reread_and_refusals(self):
+        w = self.w
+        context, records, windows, messages = self.train()
         raw = [dump(records), dump(windows), dump(messages)]
         with tempfile.TemporaryDirectory(prefix='t10s3a2-') as d:
             ev = Path(d)
@@ -188,7 +303,7 @@ class Windows(unittest.TestCase):
         after = tui_setup.windows_plan(agent.decisions, 'm4 load tui-block', wake)
         old, new = ([json.loads(line) for line in text.splitlines() if line.startswith('{')] for text in (before, after))
         task = new[2]['message']['payload']['plan']['tasks'].pop()
-        self.assertEqual(task, dict(task_id='L-windows', title='t10 merge windows', role='t10reader', writer=False,
+        self.assertEqual(task, dict(task_id='L-windows', title='t10 merge windows', role='t10windows', writer=False,
                                     depends_on=[], requirement_ids=['REQ-900']))
         self.assertEqual(old, new)
 
