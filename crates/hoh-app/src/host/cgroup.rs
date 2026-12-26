@@ -846,30 +846,15 @@ mod tests {
 
     type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-    #[test]
-    fn hosts_that_start_at_once_do_not_take_each_others_probe() -> R {
-        // INTSPD2-R-104: of two hosts of one process that looked at the same time, one found the other's probe there
-        // (File exists) and took its cgroup for one not delegated to it. Where it is not, every look says so.
-        let looks: Vec<Result<bool, String>> = std::thread::scope(|scope| {
-            let threads: Vec<_> = (0..8)
-                .map(|_| {
-                    scope.spawn(|| {
-                        (0..50)
-                            .map(|_| {
-                                Delegated::detect().map(|_| true).or_else(|why| {
-                                    if why.contains("File exists")
-                                        || why.contains("cannot be removed")
-                                    {
-                                        Err(why)
-                                    } else {
-                                        Ok(false)
-                                    }
-                                })
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
+    /// 400 looks of this process, eight at a time.
+    fn looks_at_once() -> Vec<Result<(), String>> {
+        std::thread::scope(|scope| {
+            let looks = || {
+                (0..50)
+                    .map(|_| Delegated::detect().map(drop))
+                    .collect::<Vec<_>>()
+            };
+            let threads: Vec<_> = (0..8).map(|_| scope.spawn(looks)).collect();
             threads
                 .into_iter()
                 .flat_map(|thread| {
@@ -878,10 +863,35 @@ mod tests {
                         .unwrap_or_else(|_| vec![Err("a look panicked".to_owned())])
                 })
                 .collect()
-        });
-        let looks = looks.into_iter().collect::<Result<Vec<_>, _>>()?;
+        })
+    }
+
+    #[test]
+    fn hosts_that_start_at_once_do_not_take_each_others_probe() -> R {
+        // INTSPD2-R-104: of two hosts of one process that looked at the same time, one found the other's probe there
+        // (File exists) and took its cgroup for one not delegated to it. Where it is delegated every look says so;
+        // where these tests run, delegated or not, all say the same.
+        in_delegated_scope("host::cgroup::tests::looks_at_once_inside")?;
+        let looks = looks_at_once();
         assert_eq!(looks.len(), 400);
-        assert!(looks.iter().all(|delegated| *delegated == looks[0]));
+        assert!(
+            looks.iter().all(|look| look.is_ok() == looks[0].is_ok()),
+            "{looks:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "runs inside a delegated scope, started by hosts_that_start_at_once_do_not_take_each_others_probe"]
+    fn looks_at_once_inside() -> R {
+        if std::env::var_os(IN_SCOPE).is_none() {
+            return Ok(());
+        }
+        let looks = looks_at_once();
+        assert_eq!(looks.len(), 400);
+        for look in looks {
+            look?;
+        }
         Ok(())
     }
 

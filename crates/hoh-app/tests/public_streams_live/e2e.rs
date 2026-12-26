@@ -883,19 +883,20 @@ fn forgeries(
                     Err(missing) => missing.clone(),
                 };
                 std::thread::Builder::new()
-                    .name(name)
+                    .name(name.clone())
                     .spawn_scoped(scope, move || {
                         let (parts, named, what) = forged?;
                         let checks = judge_forged(project, whole, snap, run, read, parts)
                             .map_err(|e| format!("{what}: {e}"))?;
                         refused(&checks, named, what).map_err(|e| e.to_string())
                     })
+                    .map_err(|e| format!("{name}: {e}"))
             })
             .collect();
         judged
             .into_iter()
             .filter_map(|started| match started {
-                Err(e) => Some(format!("a thread: {e}")),
+                Err(e) => Some(e),
                 Ok(one) => one
                     .join()
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic))

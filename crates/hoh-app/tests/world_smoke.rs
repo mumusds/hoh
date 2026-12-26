@@ -61,7 +61,7 @@ async fn test_047_01_world_hosts_use_the_world_global_root() -> R {
             .map(|(xdg, child)| (xdg, child.and_then(std::process::Child::wait_with_output)))
             .collect();
         for (xdg, output) in ended {
-            let output = output?;
+            let output = output.map_err(|e| format!("XDG={xdg}: {e}"))?;
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
                 output.status.success(),
@@ -152,8 +152,29 @@ fn a_worlds_scripts_run_on_its_own_python3_not_on_the_one_of_path() -> R {
     Ok(())
 }
 
-/// INTSPD2-R-153: whatever an `import` raises, the script's own process ends with it, as `python3 -c` does, and the next
-/// script still runs.
+/// INTSPD2-R-201: an interpreter that ends under a script leaves no process behind, and the next script has another one.
+#[test]
+fn an_interpreter_that_ends_under_a_script_is_waited_for() -> R {
+    let dir = tempfile::tempdir()?;
+    let named = dir.path().join("interpreter");
+    let ended = world::python::run(
+        "import os, signal, sys
+open(sys.argv[1], 'w').write(str(os.getppid()))
+os.kill(os.getppid(), signal.SIGKILL)",
+        &[named.as_os_str()],
+        "",
+    );
+    assert!(ended.is_err(), "{ended:?}");
+    let pid = std::fs::read_to_string(&named)?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+    assert!(stat.is_err(), "still there: {stat:?}");
+    let next = world::python::run("print('NEXT')", &[], "")?;
+    assert_eq!(next.stdout, b"NEXT\n", "{next:?}");
+    Ok(())
+}
+
+/// INTSPD2-R-153, R-250, R-251: whatever an `import` does (it raises, ends the process, writes, moves it), it does in
+/// the script's own process, as with a started `python3 -c`, and the next script knows nothing of it.
 #[test]
 fn an_exception_of_a_scripts_import_is_the_scripts_own_end() -> R {
     const CHILD: &str = "HOH_WORLD_PYTHON_IMPORTS";
@@ -164,6 +185,12 @@ fn an_exception_of_a_scripts_import_is_the_scripts_own_end() -> R {
             "raise RuntimeError('of the import')\n",
         )?;
         std::fs::write(dir.path().join("ends.py"), "raise SystemExit(7)\n")?;
+        std::fs::write(dir.path().join("dies.py"), "import os; os._exit(4)\n")?;
+        std::fs::write(dir.path().join("moves.py"), "import os; os.chdir('/')\n")?;
+        std::fs::write(
+            dir.path().join("says.py"),
+            "import warnings; print('of the import'); warnings.warn('a warning')\n",
+        )?;
         return passes_in_a_child(
             "an_exception_of_a_scripts_import_is_the_scripts_own_end",
             &[
@@ -172,15 +199,34 @@ fn an_exception_of_a_scripts_import_is_the_scripts_own_end() -> R {
             ],
         );
     }
+    let python3 = world::python::run("import sys; print(sys.executable, end='')", &[], "")?;
+    let python3 = String::from_utf8(python3.stdout)?;
     for (script, code, said) in [
         ("import raises", 1, "RuntimeError: of the import"),
         ("import ends", 7, ""),
+        ("import dies", 4, ""),
+        ("import says; print('NEXT')", 0, "UserWarning: a warning"),
+        ("import moves, os; print(os.getcwd())", 0, ""),
+        ("import os; print(os.getcwd())", 0, ""),
+        ("raise SystemExit('bye')", 1, "bye"),
+        ("1 +", 1, "SyntaxError: invalid syntax"),
     ] {
         let out = world::python::run(script, &[], "").map_err(|e| format!("{script}: {e}"))?;
         assert_eq!(out.status.code(), Some(code), "{script}: {out:?}");
         assert!(
             String::from_utf8_lossy(&out.stderr).contains(said),
             "{script}: {out:?}"
+        );
+        let started = std::process::Command::new(&python3)
+            .args(["-c", script])
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        assert_eq!(out.status, started.status, "{script}: {started:?}");
+        assert_eq!(out.stdout, started.stdout, "{script}: {started:?}");
+        assert_eq!(
+            out.stderr.is_empty(),
+            started.stderr.is_empty(),
+            "{script}: {started:?}"
         );
     }
     let out = world::python::run("print(input())", &[], "after")?;
