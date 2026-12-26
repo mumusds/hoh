@@ -36,3 +36,15 @@ PASS: no critical, high or medium. Again green, red and one mutant of the review
 Found by the author outside the batch, in the backlog (low): FLAKEE-OOS-1 (four timed `test_live_adapter` tests over their limit by 4 to 9 ms on a loaded machine), FLAKEE-OOS-2 (the first case of `test_c5fix_400` still hangs for 2 s only).
 
 Self-tests on the final head of batch E: each changed test ten times (40 of 40 and 30 of 30), the ctrl-c case on the four matrix paths, `product` 128, `tui_pty` 232, hoh-client's lib 965, the glyph inventory 116. The bundle and pre-pr are the lead's; their result is in the PR description.
+
+## FLAKE-121 (added 2026-12-26; author: the lead, reviewer: Grok)
+
+The first pre-pr of these batches had one red test, outside their diff: `test_033_04_deleted_requirement_cancels_unfinished_writer_attempts` did not see CANCELLED within 5 s. Its Attempt is written by SQL without a launcher record or a cgroup, so any younger process of the user whose environment cannot be read holds the termination proof (DC-FLAKE35: fail closed, as designed). Other sessions on the machine start such processes. Forced with such processes for 12 s the old test fails and the new one passes; while they stay, the new one fails too and names them. The wait is 30 s now, like the other waits for CANCELLED (15 to 60 s); no AC or document has the 5 s.
+
+PASS, no findings: the cause is proven, a cancel that never ends still fails, and the file has no second wait of this kind.
+
+## FLAKE-14, FLAKE-125 (added 2026-12-26; author: the lead, reviewer: Grok)
+
+- FLAKE-125 (`a_group_that_churns_is_never_seen_empty_until_it_is`) and FLAKE-14 (`a_group_is_watched_through_its_settle_however_slow_the_writes`): the machine did not run the watching thread for longer than HELD_FOR, so the product lost track of the group, as ADR-019 decision 8 means it to. Such a try, measured by the test (or named by `lease.lost_track`), says nothing and is made again, ten and three in all; every other outcome fails at once.
+
+PASS, no findings. A `look` that always answers Lost fails at once; a settle that stops for 200 ms between two looks loses track in all three tries and fails.
