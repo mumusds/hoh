@@ -2,7 +2,8 @@
 journals (tui_judge.detach_clause), a round's verdict from its eight bound runs (tui_path.detach_verdict), the lock poller
 (lock_poll.py), and what the round starts and ends for them (tui_detach.py). Synthetic journals and processes of this test's own:
 no measurement evidence."""
-import copy, hashlib, http.client, json, linecache, os, signal, subprocess, sys, threading, time, types, unittest
+import copy, errno, hashlib, http.client, itertools, json, linecache, os, signal, subprocess, sys, threading, time, types, unittest
+from concurrent import futures
 from pathlib import Path
 from unittest import mock
 from helpers import ROOT
@@ -886,7 +887,7 @@ class T10S3AOwedStops(unittest.TestCase):
         kid = ledger.child('kid')
         kid.register('unit', 'u', stop=lambda: stops.append(1), ended=lambda: bool(stops))
         cut = self.cut(ledger.close, lambda f: f.f_code is owned.Owned._stop.__code__ and f.f_locals['duty'] is kid.place
-                       and kid.place.begun)
+                       and linecache.getline(owned.__file__, f.f_lineno).strip() == 'duty.child.close()')
         self.assertIsInstance(cut, release.Interrupted)
         self.assertEqual([r['ended'] for r in ledger.close()], [True])
         self.assertEqual(len(stops), 1)
@@ -931,54 +932,120 @@ class T10S3AOwedStops(unittest.TestCase):
         self.assertEqual([r['ended'] for r in this.ledger.close()], [True, True])
         self.assertEqual((len(stops), enospc_round.Late.code), (2, 'ROUND_DEADLINE'))
 
-    def swept(self, which, at, clock):
-        """One tree of ledgers whose `which` is closed with a cut at line event `at` (None: none), then closed again by its owner's
-        close: (the line events of the first close, what the second one left, slept or stopped again)."""
+    def test_t10s3p3_r302_what_a_creator_still_running_can_make_is_stopped_once_and_unknown(self):
+        ledger, stops = owned.Owned('t'), []
+        made = ledger.register('scope', 'made', stop=lambda: stops.append(1), ended=lambda: True)
+        ledger.register('launcher', 'creator', stop=lambda: None, ended=lambda: False, creates=[made], stop_s=0.05)
+        for _ in range(3):
+            self.assertEqual(([r['ended'] for r in ledger.close()], len(stops)), ([None, False], 1))
+
+    def test_t10s3p3_r302_what_a_creator_made_after_its_childs_own_close_is_stopped(self):
+        # A client closes its own ledger while it runs (private.client): its rows are its own; its owner looks again after its end.
+        ledger, live, stops = owned.Owned('t'), {'client', 'unit'}, []
+        client = ledger.register('client', 'client', stop=lambda: live.symmetric_difference_update({'client', 'unit'}),
+                                 ended=lambda: 'client' not in live)
+        kid = ledger.child('kid', created_by=client)
+        kid.register('unit', 'unit', stop=lambda: (stops.append(1), live.discard('unit'))[0], ended=lambda: 'unit' not in live)
+        self.assertEqual([r['ended'] for r in kid.close()], [True])
+        rows = ledger.close()
+        self.assertEqual((live, len(stops), [r['ended'] for r in rows]), (set(), 2, [True, True]))
+        ledger.close()
+        self.assertEqual(len(stops), 2)
+
+    def test_t10s3p3_r304_a_child_without_an_answer_has_none_until_its_close_came_back(self):
+        ledger = owned.Owned('t')
+        kid, begun, go = ledger.child('kid'), threading.Event(), threading.Event()
+        kid.register('unit', 'u', stop=lambda: (begun.set(), go.wait(10)), ended=lambda: True)
+        other = threading.Thread(target=kid.close)
+        other.start()
+        self.addCleanup(lambda: (go.set(), other.join(10)))
+        self.assertTrue(begun.wait(10))
+        with mock.patch.object(owned, 'CLOSE_WAIT_S', 0.1):
+            ledger.close()
+        self.assertFalse(ledger.ended())
+        cut = self.cut(ledger.close, lambda f: f.f_code is owned.Owned._take.__code__ and f.f_locals['self'] is kid)
+        self.assertIsInstance(cut, release.Interrupted)
+        self.assertEqual((other.is_alive(), kid.state), (True, 'closing'))      # still that thread's, not given back by this one
+        self.assertEqual([(r['kind'], r['ended']) for r in ledger.rows()], [('ledger', None), ('unit', None)])
+        go.set()
+        other.join(10)
+        self.assertEqual([(r['kind'], r['ended']) for r in ledger.close()], [('unit', True)])
+
+    def swept(self, which, at, clock, late, makes, closes):
+        """One tree of ledgers whose `which` is closed with a cut at line event `at` of owned.py (None: none), then the parent of all
+        closed by `closes`: (the line events of the first close, what is wrong after the second). `late`: the creators end only after
+        their `stop_s`, two stops raise once though they took hold, and a creator's first readback raises (T10S3P3-R-351); `makes`:
+        a creator makes its thing as it ends, so after that one's first stop (T10S3P3-R-302)."""
         root = owned.Owned('round')
         kid = root.child('eight')
-        driver, wrong, live, stopped, duties = kid.child('driver'), [], set(), {}, {}
+        driver, wrong, live, ends, duties, done = kid.child('driver'), [], set(), {}, {}, set()
+        raises, unread = ({'scope', 'log'}, {'launcher'}) if late else (set(), set())
+        things = {'launcher': 'scope', 'maker': 'unit'}
 
-        def leaf(ledger, name, creates=()):
-            def proven():
-                at, places = ledger, [duties[name]]
-                while at.place is not None:
-                    places.append(at.place)
-                    at = at.parent
-                return all(d.stop_proven for d in places)
-
-            def stop():
-                if stopped.get(name):
-                    wrong.append(f'{name} again')
-                stopped[name] = proven()
+        def tick():
+            for name in [n for n in ends if n in live and clock.at >= ends[n]]:
                 live.discard(name)
+                live.update({things[name]} if makes else ())
+
+        def once(name, names):
+            if name in names:
+                names.discard(name)
+                raise OSError(name)
+
+        def leaf(ledger, name, creates=(), creators=lambda: ()):
+            def stop():
+                if name in done:
+                    wrong.append(f'{name} stopped again')
+                if all(d.proof is not None for d in creators()):
+                    done.add(name)
+                tick()
+                if name in things:
+                    ends.setdefault(name, clock.at + (0.3 if late else 0))
+                else:
+                    live.discard(name)
+                once(name, raises)
+
+            def ended():
+                once(name, unread)
+                tick()
+                return name not in live
             live.add(name)
-            duties[name] = ledger.register('unit', name, stop=stop, ended=lambda: name not in live, creates=creates)
+            duties[name] = ledger.register('unit', name, stop=stop, ended=ended, creates=creates, stop_s=0.2)
         leaf(root, 'log')
-        leaf(kid, 'TUI')
+        leaf(kid, 'TUI', creators=lambda: [driver.place])
         owned.link(driver.place, duties['TUI'])
-        leaf(driver, 'scope')
+        driver.place.stop_s = 0.2
+        leaf(driver, 'scope', creators=lambda: [duties['launcher']])
         leaf(driver, 'launcher', creates=[duties['scope']])
         leaf(kid, 'maker')
-        locks = kid.child('locks', created_by=duties['maker'])
-        leaf(locks, 'poller')
-        lines, ledger = [], dict(leaf=locks, middle=kid, parent=root)[which]
+        client = kid.child('client', created_by=duties['maker'])
+        leaf(client, 'unit', creators=lambda: [duties['maker']])
+        lines = []
 
         def here(frame):
             lines.append((frame.f_code.co_name, frame.f_lineno))
             return len(lines) == at
-        cut = self.cut(ledger.close, here)
-        if at is not None and not isinstance(cut, release.Interrupted):
+        cut = self.cut(dict(leaf=driver, made=client, middle=kid, parent=root)[which].close, here)
+        if (cut is None) != (at is None) or not isinstance(cut, (release.Interrupted, type(None))):
             wrong.append(f'not cut: {cut!r}')
         slept, before = clock.slept, len(lines)
-        rows = ledger.close()
-        if not owned.all_ended(rows):
-            wrong.append(f'its own rows: {[(r["identity"], r.get("ended")) for r in rows if r.get("ended") is not True]}')
-        rows = root.close()
-        if live or not owned.all_ended(rows) or root.owed() or clock.slept != slept:
-            wrong.append(f'live {sorted(live)}, owed {root.owed()}, slept {clock.slept - slept}')
+        tick()
+        if live and owned.all_ended(root.rows()):
+            wrong.append(f'ended, say the rows of the cut close, and alive are {sorted(live)}')
+        try:
+            rows = closes(root.close)
+        except owned.Unanswered:
+            rows = root.rows()
+        tick()
+        wrong += [f'{name} alive' for name in sorted(live)]
+        wrong += [f'{r["identity"]} ended={r.get("ended")}' for r in rows if r.get('ended') is not True]
+        if root.owed():
+            wrong.append('owed')
+        if clock.slept - slept > (2 if late else 0):        # a creator's end is waited for, never another thread's close
+            wrong.append(f'slept {clock.slept - slept:.0f} s')
         return lines[:before], wrong
 
-    def test_t10s3p3_r202_r203_a_close_cut_at_any_line_is_made_whole_by_the_next(self):
+    def test_t10s3p3_r302_r303_a_close_cut_at_any_line_is_made_whole_by_the_next(self):
         clock = types.SimpleNamespace(at=1000.0, slept=0.0)
 
         def now():
@@ -988,18 +1055,31 @@ class T10S3AOwedStops(unittest.TestCase):
         def sleep(_bound, step):
             clock.at += step
             clock.slept += step
+        text = {}
         with mock.patch.object(deadline, 'now', now), mock.patch.object(owned, 'now', now), \
-                mock.patch.object(Deadline, 'sleep', sleep), \
-                mock.patch.object(Deadline, 'event', lambda bound, _event: sleep(bound, bound.remaining())):
-            for which in ('leaf', 'middle', 'parent'):
-                lines, wrong = self.swept(which, None, clock)
-                self.assertEqual(wrong, [])
-                self.assertLessEqual({'close', '_halt', '_stop', '_read'}, {name for name, _ in lines})
-                bad = {}
-                for at, line in enumerate(lines, 1):
-                    for why in self.swept(which, at, clock)[1]:
-                        bad.setdefault(why, []).append(line)
-                self.assertEqual({why: sorted(set(at)) for why, at in bad.items()}, {}, which)
+                mock.patch.object(Deadline, 'sleep', sleep), futures.ThreadPoolExecutor(1) as other:
+            nexts = {'this thread': lambda close: close(), 'another': lambda close: other.submit(close).result()}
+            for late, makes in ((False, False), (True, False), (True, True)):
+                for which, (who, closes) in itertools.product(('leaf', 'made', 'middle', 'parent'), nexts.items()):
+                    with self.subTest(late=late, makes=makes, cut=which, next=who):
+                        lines, wrong = self.swept(which, None, clock, late, makes, closes)
+                        self.assertEqual(wrong, [])
+                        text.setdefault(late, set()).update(
+                            (name, linecache.getline(owned.__file__, line).strip()) for name, line in lines)
+                        bad = {}
+                        for at, line in enumerate(lines, 1):
+                            for why in self.swept(which, at, clock, late, makes, closes)[1]:
+                                bad.setdefault(why, set()).add(line)
+                        self.assertEqual({why: sorted(at) for why, at in bad.items()}, {})
+        # T10S3P3-R-351: the second pass, a stop and a readback that raised were cut as well.
+        for late, lines in text.items():
+            self.assertLessEqual({'close', '_take', '_give', '_halt', '_stop', '_read'}, {name for name, _ in lines}, late)
+        only = {line for _, line in text[True] - text[False]}
+        for line in ('bound = Deadline.after(max(d.stop_s for d in unproven))',
+                     'if not duty.creators or any(c.proof is None for c in duty.creators) or not self._owes(duty):',
+                     "duty.row[f'{key}_error'] = f'{type(exc).__name__}: {exc}'[-2000:]",
+                     "row['ended_error'] = f'{type(exc).__name__}: {exc}'[-2000:]"):
+            self.assertIn(line, only)
 
 
 class T10S3AEight(unittest.TestCase):
@@ -1148,6 +1228,80 @@ class T10S3AEight(unittest.TestCase):
                 self.assertEqual((this.failure, this.held.exists()), (failure, False))
                 if failure is not None:
                     self.assertIn('the author goes on by itself', json.dumps(this.detail))
+
+    def test_t10s3p3_r300_a_wait_that_could_not_look_goes_on_waiting(self):
+        # The author's own program, its first looks at the file failing: no answer lets nobody go.
+        fails = '''import os, sys
+stat, left = os.stat, [int(n) for n in sys.argv.pop().split()]
+def look(path, *args, **kw):
+    if path == sys.argv[1] and left:
+        raise OSError(left.pop(), 'no answer')
+    return stat(path, *args, **kw)
+os.stat = look
+exec(sys.argv.pop())'''
+        authors, taken, unlink = [], [], Path.unlink
+
+        def gone(path, **kw):
+            if path.name == 'block.hold' and not taken:
+                taken.append(getattr(authors[1], 'let_go_ns', None))
+            unlink(path, **kw)
+
+        def polled(this):
+            authors.append(subprocess.Popen([sys.executable, '-I', '-S', '-c', fails, this.held, this.waited, '45', tui_detach.WAIT,
+                                             ' '.join(str(n) for n in (errno.EIO, errno.ENOMEM, errno.EACCES))]))
+            authors.append(this)
+            self.addCleanup(lambda: (authors[0].kill(), authors[0].wait()))
+            self.assertFalse(Deadline.after(0.5).wait(lambda: any(w['how'] for w in this.waits()), 0.01).ok, this.author)
+        with mock.patch.object(Path, 'unlink', gone):
+            this, _ = self.attaching(polled)
+        self.assertEqual((this.failure, this.held.exists(), authors[0].wait(10)), (None, False, 0), this.detail)
+        this.waits()
+        said = json.loads(this.files()[tui_detach.SAID])
+        got = self.verdict(self.evidence(said=lambda s: dict(s, **{k: said[k] for k in ('author', 'let_go_mono_ns')})))
+        self.assertEqual((got['status'], len(said['author'])), ('PASS', 1), said['author'])
+        self.assertEqual(taken, [said['let_go_mono_ns']])       # taken before the file goes, so no wait that saw it gone is before it
+        self.assertLessEqual(said['let_go_mono_ns'], said['author'][0]['let_go_mono_ns'])
+
+    def test_t10s3p3_r301_a_wait_that_cannot_be_read_does_not_let_the_author_go(self):
+        read = Path.read_bytes
+        for fails in (1, 2, 3):                     # the third is the last look before the author is let go
+            with self.subTest(read=fails):
+                reads = []
+
+                def broken(path):
+                    if path.name == 'block.waits':
+                        reads.append(path)
+                        if len(reads) == fails:
+                            raise OSError(errno.EIO, 'no answer')
+                    return read(path)
+                with mock.patch.object(Path, 'read_bytes', broken):
+                    this, _ = self.attaching(lambda this: this.waited.write_text(json.dumps(dict(
+                        pid=1, end_mono_ns=time.monotonic_ns() + 45 * S, let_go_mono_ns=None, how=None)) + '\n'))
+                self.assertEqual((this.failure, this.held.exists(), json.loads(this.files()[tui_detach.SAID]).get('let_go_mono_ns')),
+                                 ('attach: OSError', False, None))
+        this, _, _ = self.eight()
+        self.assertEqual(this.waits(), [])          # a file that is not there is no wait yet
+        row = json.dumps(dict(pid=8, end_mono_ns=5, let_go_mono_ns=4, how='released'))
+        this.waited.write_text(row.replace('{', '{"how": "own end", ') + '\n')
+        with self.assertRaises(ValueError):         # T10S3P3-R-306
+            this.waits()
+
+    def test_t10s3p3_r352_how_a_wait_ended_reaches_the_published_file(self):
+        this = self.leaves()
+        waits = dict(pid=8, end_mono_ns=time.monotonic_ns() + 45 * S, let_go_mono_ns=None, how=None)
+        went = dict(waits, let_go_mono_ns=time.monotonic_ns(), how='released')
+        this.waited.write_text(json.dumps(waits) + '\n')
+        this.chain.parts = [dict(seq=1, payload=dict(attempt_id='a'))]
+        os.kill(this.turns[0]['tui']['pid'], signal.SIGKILL)
+        os.waitpid(this.turns[0]['tui']['pid'], 0)
+
+        def driver_exit():                          # what the author wrote last is there with the driver's end
+            this.waited.write_text(json.dumps(waits) + '\n' + json.dumps(went) + '\n')
+            return '0'
+        this.done = types.SimpleNamespace(exists=lambda: True, read_text=driver_exit)
+        this.leave()
+        self.assertEqual((this.failure, this.left), (None, []), this.detail)
+        self.assertEqual(json.loads(this.files()[tui_detach.SAID])['author'], [went])
 
     def test_t10s3p3_r201_a_stop_that_raised_is_a_detach_not_made(self):
         def scope(this, stop, ended=lambda _scope: True):
@@ -1312,7 +1466,8 @@ class T10S3AEight(unittest.TestCase):
                      sha256=hashlib.sha256(raw).hexdigest(), ended_by='stop', clock=block['clock'])
         said = dict(failure=None, host=dict(pid=LOCK_HOST, start_time=9), run='R', turns=block['turns'], driver_exit=0,
                     parts=block['parts'], attempt='R-tool/attempt-1', runs=[f'tui-detach-{k}' for k in range(1, 9)], seconds={},
-                    author=[dict(pid=1, end_mono_ns=5, let_go_mono_ns=4, how='released')], clock=block['reader'])
+                    author=[dict(pid=1, end_mono_ns=45 * S, let_go_mono_ns=4, how='released')], let_go_mono_ns=3,
+                    clock=block['reader'])
         part = dict(run='R', attempt='R-tool/attempt-1', event='public.tool_completed')
         stream = [dict(part, seq=s) for s in block['parts']]
         # Another kind, another Run's and the load's own Tool results are no parts of the block.
@@ -1361,17 +1516,31 @@ class T10S3AEight(unittest.TestCase):
             with self.subTest(case=what):
                 got = self.verdict(self.evidence(**change))
                 self.assertEqual(got, dict(status='FAIL', reason='OBSERVATION_INVALID', error=[f'detach.evidence: {why}']))
-        went = dict(pid=1, end_mono_ns=5, let_go_mono_ns=4, how='released')
-        for what, waits in (('let go', [dict(went, let_go_mono_ns=6, how='own end')]), ('never waited', []), ('of another shape', [{}]),
+        went = dict(pid=1, end_mono_ns=45 * S, let_go_mono_ns=4, how='released')
+        for what, waits in (('let go', [dict(went, let_go_mono_ns=45 * S + 1, how='own end')]), ('never waited', []),
+                            ('of another shape', [{}]), ('of more keys', [dict(went, x=1)]),
                             ('no last row', [dict(went, let_go_mono_ns=None, how=None)]),
-                            ('released at its own end', [dict(went, let_go_mono_ns=5)]),
+                            ('released at its own end', [dict(went, let_go_mono_ns=45 * S)]),
                             ('at its own end, before it', [dict(went, how='own end')]),
                             ('a truth for its time', [dict(went, let_go_mono_ns=True)]),
-                            ('one of two', [went, dict(went, pid=2, let_go_mono_ns=6, how='own end')])):
-            with self.subTest(author=what):           # T10S3P3-R-111, R-200: a proof is a row that says it was let go, and when
+                            ('one of two', [went, dict(went, pid=2, let_go_mono_ns=45 * S + 1, how='own end')]),
+                            ('let go at no time', [dict(went, let_go_mono_ns=0)]), ('before the clock', [dict(went, let_go_mono_ns=-1)]),
+                            ('of no process', [dict(went, pid=None)]), ('of process 0', [dict(went, pid=0)]),
+                            ('a truth for its process', [dict(went, pid=True)]),
+                            ('a part of its end', [dict(went, end_mono_ns=45.5 * S)]),
+                            ('twice', [went, dict(went, let_go_mono_ns=5)]), ('of one process', [went, dict(went, end_mono_ns=46 * S)]),
+                            ('before this side let it go', [dict(went, let_go_mono_ns=2)]),
+                            ('of a margin too small', [dict(went, end_mono_ns=3 + 5 * S - 1)])):
+            with self.subTest(author=what):           # T10S3P3-R-111, R-200, R-300, R-350: a proof is a row that says when it was let go
                 got = self.verdict(self.evidence(said=lambda s, waits=waits: dict(s, author=waits)))
-                self.assertEqual(got['reason'], 'OBSERVATION_INVALID', got)
+                self.assertEqual(got.get('reason'), 'OBSERVATION_INVALID', got)
                 self.assertNotIn('busy', got)
+        for what, let_go in (('never', None), ('a truth', True), ('before the clock', 0), ('a part', 3.0), ('after it went on', 5)):
+            with self.subTest(this_side_let_go=what):
+                got = self.verdict(self.evidence(said=lambda s, let_go=let_go: dict(s, let_go_mono_ns=let_go)))
+                self.assertEqual(got.get('reason'), 'OBSERVATION_INVALID', got)
+        for least in (dict(went, let_go_mono_ns=3), dict(went, end_mono_ns=3 + 5 * S)):
+            self.assertEqual(self.verdict(self.evidence(said=lambda s, least=least: dict(s, author=[least])))['status'], 'PASS')
         twice = self.evidence()
         for name, key in ((tui_detach.SAID, b'"driver_exit"'), (tui_detach.POLLER, b'"errors"')):
             with self.subTest(repeated=name):
