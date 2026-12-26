@@ -1875,12 +1875,26 @@ fn after_the_deadline(answer: &str) -> R<String> {
 fn a_manager_that_does_not_answer_after_the_deadline_is_not_read_as_no_start() -> R {
     // M2T14R-251, -353 (ADR-023 design correction 4): no answer is said as none, however it fails: too late (3 s), a
     // non-zero exit (here after printing what would read as no start), or an answer without its ActiveState line.
-    for answer in [
+    // Each answer has a manager, a project and a start of 14 s of its own: the three go at the same time.
+    let answers = [
         "sleep 3",
         "echo Job=; echo ActiveState=inactive; exit 1",
         "echo Job=; exit 0",
-    ] {
-        let said = after_the_deadline(answer)?;
+    ];
+    let said = std::thread::scope(|scope| {
+        answers
+            .map(|answer| {
+                scope
+                    .spawn(move || after_the_deadline(answer).map_err(|e| format!("{answer}: {e}")))
+            })
+            .map(|asked| {
+                asked
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+    });
+    for (answer, said) in answers.into_iter().zip(said) {
+        let said = said?;
         assert!(said.contains("did not answer"), "{answer}: {said}");
         assert!(!said.contains("shows no start"), "{answer}: {said}");
     }
