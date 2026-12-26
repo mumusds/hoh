@@ -1202,6 +1202,8 @@ struct Options {
     /// Whether the path packages are cleaned first: cargo hashes a path package by its path relative to the
     /// workspace root, so two workspaces sharing a target directory share the artifacts of a same-named member.
     clean: bool,
+    /// Whether the HIR trees are read. Only what is taken from the MIR alone may go without them (`production_edges_of`).
+    hir: bool,
 }
 
 /// What stands between cargo and the pinned rustc for the workspace's own crates: the rustc command that has the mark
@@ -4216,7 +4218,7 @@ fn scan_profile(
     units: &[Files],
 ) -> Result<Scan, String> {
     let start = std::time::Instant::now();
-    let (read, hir) = std::thread::scope(|on| {
+    let (read, hir): (Vec<_>, Vec<_>) = std::thread::scope(|on| {
         // The last target first: cargo then builds the crates under it in one go, beside each other. Asked from the
         // front, it builds one of them at a time.
         let mut running: Vec<_> = ws
@@ -4233,9 +4235,11 @@ fn scan_profile(
                     build_mir(&asked, t, profile, files)?;
                     read_target(ws, t, profile, files)
                 });
-                let hir = on.spawn(move || {
-                    let (asked, _place) = (same?, place());
-                    scan_hir(ws, &asked, t, profile, files)
+                let hir = opts.hir.then(|| {
+                    on.spawn(move || {
+                        let (asked, _place) = (same?, place());
+                        scan_hir(ws, &asked, t, profile, files)
+                    })
                 });
                 (read, hir)
             })
@@ -4243,7 +4247,7 @@ fn scan_profile(
         running.reverse();
         let (read, hir): (Vec<_>, Vec<_>) = running.into_iter().unzip();
         let read: Vec<Result<Scan, String>> = read.into_iter().map(finished).collect();
-        let hir: Vec<_> = hir.into_iter().map(finished).collect();
+        let hir: Vec<_> = hir.into_iter().flatten().map(finished).collect();
         (read, hir)
     });
     // Of several refusals the first is the scan's: the MIR of the targets in their order, then their HIR trees.
@@ -4498,32 +4502,35 @@ fn repository() -> PathBuf {
 /// The scan of this repository, built once for the tests that read it.
 fn product() -> &'static Result<(Workspace, Scan), String> {
     static PRODUCT: OnceLock<Result<(Workspace, Scan), String>> = OnceLock::new();
-    PRODUCT.get_or_init(|| {
-        let opts = Options {
-            profiles: PROFILES,
-            target_dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join("ui-glyph-mir-product"),
-            locked: true,
-            bootstrap: None,
-            rustc: None,
-            computed: COMPUTED_CHARS,
-            clean: false,
-        };
-        let start = std::time::Instant::now();
-        let got = scan(&repository(), &opts).and_then(|(ws, scan)| {
-            let w12 = w12_std_hits(&scan);
-            if w12.is_empty() {
-                Ok((ws, scan))
-            } else {
-                Err(w12.join("\n"))
-            }
-        });
-        eprintln!(
-            "ui glyph inventory: the product scan took {:?} ({:?})",
-            start.elapsed(),
-            got.as_ref().map(|(_, s)| &s.times)
-        );
-        got
-    })
+    PRODUCT.get_or_init(|| scan_repository(true))
+}
+
+fn scan_repository(hir: bool) -> Result<(Workspace, Scan), String> {
+    let opts = Options {
+        profiles: PROFILES,
+        target_dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join("ui-glyph-mir-product"),
+        locked: true,
+        bootstrap: None,
+        rustc: None,
+        computed: COMPUTED_CHARS,
+        clean: false,
+        hir,
+    };
+    let start = std::time::Instant::now();
+    let got = scan(&repository(), &opts).and_then(|(ws, scan)| {
+        let w12 = w12_std_hits(&scan);
+        if w12.is_empty() {
+            Ok((ws, scan))
+        } else {
+            Err(w12.join("\n"))
+        }
+    });
+    eprintln!(
+        "ui glyph inventory: the product scan took {:?} ({:?})",
+        start.elapsed(),
+        got.as_ref().map(|(_, s)| &s.times)
+    );
+    got
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -4727,6 +4734,7 @@ fn scratch_options(profiles: &'static [&'static str]) -> Options {
         rustc: None,
         computed: &[],
         clean: true,
+        hir: true,
     }
 }
 
@@ -7396,8 +7404,10 @@ fn test_t07s4b2_w9_print_production_edge_lock() -> Result<(), String> {
     if std::env::var_os("HOH_W9_LOCK_PRINT").is_none() {
         return Ok(());
     }
-    let pair = product().as_ref().map_err(|err| err.clone())?;
-    let body = edge_lock_text(&pair.1)?;
+    // A scan of its own. The edges are the MIR's alone (`production_edges_of`), so the HIR trees, half of a scan's work,
+    // are left to `product`, whose tests judge what is in them.
+    let (_, scan) = scan_repository(false)?;
+    let body = edge_lock_text(&scan)?;
     println!("HOH_W9_LOCK_BEGIN");
     print!("{body}");
     println!("HOH_W9_LOCK_END");
@@ -8961,6 +8971,7 @@ fn d1_scan(deps: &str, src: &str) -> Result<Scan, String> {
         rustc: None,
         computed: &[],
         clean: true,
+        hir: true,
     };
     // Its target directory is not the other plants', so it waits for its own kind only.
     static D1: std::sync::Mutex<()> = std::sync::Mutex::new(());
