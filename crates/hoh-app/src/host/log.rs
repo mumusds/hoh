@@ -29,6 +29,44 @@ pub(super) fn reread(attempt: &str, report: &hoh_agents::process::StreamReport) 
     eprintln!("DEBUG tool_reread {counters}");
 }
 
+/// One fixed-size identity per turn. StderrLog owns rotation; attempt logs never
+/// receive diagnostics. A missing line invalidates the independent observation.
+#[derive(Debug)]
+pub(super) struct Windows {
+    attempt: String,
+    start: Option<String>,
+    boot: Option<String>,
+    time_ns: Option<PathBuf>,
+}
+
+impl Windows {
+    pub(super) fn new(attempt: &str) -> Self {
+        Self {
+            attempt: attempt.chars().take(hoh_core::ids::MAX_ID).collect(),
+            start: hoh_agents::identity::start_id(std::process::id())
+                .ok()
+                .flatten(),
+            boot: hoh_agents::identity::boot_id().ok(),
+            time_ns: std::fs::read_link("/proc/self/ns/time").ok(),
+        }
+    }
+
+    fn line(&self, window: hoh_agents::public_stream::MergeWindow) -> String {
+        let data = serde_json::json!({
+            "attempt": self.attempt, "pid": std::process::id(), "start": self.start,
+            "boot": self.boot, "time_ns": self.time_ns, "window": window,
+        });
+        format!("ui.normalizer.flush {data}\n")
+    }
+}
+
+impl hoh_agents::public_stream::WindowSink for Windows {
+    fn record(&self, window: hoh_agents::public_stream::MergeWindow) {
+        // As for ui.backfill: one write below PIPE_BUF, never a reason to fail the turn.
+        let _ = io::stderr().lock().write_all(self.line(window).as_bytes());
+    }
+}
+
 #[derive(Debug)]
 pub struct RotatingLog {
     file: File,
@@ -351,6 +389,33 @@ impl Drop for StderrLog {
             eprintln!("hoh host: diagnostic log: {e}");
         }
     }
+}
+
+#[test]
+fn test_015_05_one_bounded_host_line() {
+    let sink = Windows::new(&"\n".repeat(hoh_core::ids::MAX_ID));
+    let window = hoh_agents::public_stream::MergeWindow {
+        stream: "codex-app-server",
+        item_sha256: "a".repeat(64),
+        ordinal: u64::MAX,
+        first: 0,
+        last: 16384,
+        opened_ns: 100,
+        closed_ns: 101,
+        bytes: 16384,
+        last_delta_bytes: 1,
+        reason: "size",
+        discarded: false,
+        sha256: "b".repeat(64),
+    };
+    let line = sink.line(window);
+    assert!(line.len() < 4096 && line.ends_with('\n'));
+    assert_eq!(line.lines().count(), 1);
+    let row: serde_json::Value =
+        serde_json::from_str(line.strip_prefix("ui.normalizer.flush ").unwrap()).unwrap();
+    assert_eq!(row["window"]["closed_ns"], 101);
+    assert_eq!(row["pid"], std::process::id());
+    assert!(row["start"].is_string() && row["boot"].is_string() && row["time_ns"].is_string());
 }
 
 #[cfg(test)]

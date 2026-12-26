@@ -1461,7 +1461,8 @@ impl Executor for ProductExecutor {
         if let (Prepared::Pi(turn), Some(inputs)) = (&mut prepared, skill_repack) {
             self.recheck_skills(work, &inputs, turn, &mut record)?;
         }
-        let (public, receiver) = public_channel(&prepared, &admission);
+        let (mut public, receiver) = public_channel(&prepared, &admission);
+        public.observe_windows(Arc::new(super::log::Windows::new(&attempt.attempt_id)));
         match &mut prepared {
             Prepared::Claude(t) => t.public = Some(public),
             Prepared::Codex(t) => t.public = Some(public),
