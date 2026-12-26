@@ -734,7 +734,7 @@ pub const LINES: &[Line] = &[
     line(Half::Driver, "timeout", "tui.rs:1231", R, Of::Yes, &[]),
     line(Half::Driver, "settle", "tui.rs:1142", R, Of::Yes, &[("outcome", Str), ("stable_mono_ns", OrNull(&U64))]),
     line(Half::Driver, "check", "tui.rs:1168", R, Of::Yes, &[("ok", Bool)]),
-    line(Half::Driver, "sight", "tui/t10.rs:634", R, Of::Yes, &[("what", Str), ("view", Str), ("via", Str), ("name", OrNull(&Str)), ("row", U64), ("text", Str), ("block", Str), ("grapheme_offset", U64), ("event_seq", U64)]),
+    line(Half::Driver, "sight", "tui/t10.rs:641", R, Of::Yes, &[("what", Str), ("view", Str), ("via", Str), ("name", OrNull(&Str)), ("row", U64), ("text", Str), ("block", Str), ("grapheme_offset", U64), ("event_seq", U64)]),
     line(Half::Driver, "enter", "tui/detach.rs:102", R, Of::Yes, &[("choice", OrNull(&Str)), ("poll", U64)]),
     line(Half::Driver, "entered", "tui/detach.rs:104", R, Of::Yes, &[]),
     line(Half::Driver, "restore", "tui/detach.rs:164", R, Of::Yes, &[]),

@@ -288,10 +288,10 @@ class Eight:
         return held
 
 
-def verdict(evidence, files) -> dict:
+def verdict(evidence, files, witness) -> dict:
     """The round's decision (tui_path.detach_verdict) on its eight bound runs and the published bytes: SAID, the poller's journal
-    and facts, and the round's own stream of the Run's events (tui_event.COMMITTED), whose parts of the block (its
-    author's Attempt commits no other Tool result) SAID's must be.
+    and facts, and the round's own stream of the Run's events as it is bound (`witness`: tui_event.read), whose parts of the
+    block (its author's Attempt commits no other Tool result) SAID's must be.
     A step that failed is DETACH_NOT_MADE; evidence that is not there, not whole or not of this round's host is
     OBSERVATION_INVALID."""
     try:
@@ -300,7 +300,7 @@ def verdict(evidence, files) -> dict:
             return result('FAIL', 'DETACH_NOT_MADE', step=said['failure'])
         raw, facts = files[LOCKS], json.loads(files[POLLER], object_pairs_hook=tui_event._object)
         rows = [json.loads(line, object_pairs_hook=tui_event._object) for line in raw.splitlines()]
-        parts = [r['seq'] for r in map(json.loads, files[tui_event.COMMITTED].splitlines())
+        parts = [r['seq'] for r in witness['rows']                  # a witness that was refused has none
                  if (r['run'], r['attempt'], r['event']) == (said['run'], said['attempt'], PART)]
         for ok, what in ((facts['errors'] == [] and facts['ended_by'] == 'stop', 'the lock poller did not end well'),
                          (facts['bytes'] == len(raw) and facts['sha256'] == hashlib.sha256(raw).hexdigest(),

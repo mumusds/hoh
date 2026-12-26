@@ -365,7 +365,8 @@ def _session(this, chain, ledger):
     this.mark('judge')
     eight.bind(this.evidence, this.say)
     this.files.update(eight.files())
-    this.detach, this.clocks['lock_poller'] = tui_detach.verdict(this.evidence, this.files), tui_detach.clock(this.files)
+    this.detach = tui_detach.verdict(this.evidence, this.files, tui_event.read(this.evidence, EVENTS))
+    this.clocks['lock_poller'] = tui_detach.clock(this.files)
     this.mark('detach_judge')
     if seen['driver_exit'] != 0 or bound.get('valid') is not True:
         this.fail('DRIVER_EXIT' if seen['driver_exit'] != 0 else 'RUN_NOT_BOUND')
