@@ -1318,7 +1318,7 @@ class _Driver:
 
     def on_restore(self, line):
         self.need(line, 'entered')
-        if self.last_out['read_ns'] < self.one['enter'].mono_ns:
+        if self.last_out.seq < self.one['entered'].seq or self.last_out['read_ns'] < self.one['enter'].mono_ns:
             self.bad(line, 'a restore whose last byte was read before the Enter')
         self.once(line)
 

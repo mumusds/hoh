@@ -563,7 +563,7 @@ def _writes(text: str, host: int, file: str) -> bool:
 def _lock_journal(locks) -> tuple:
     """lock_poll.py's journal read again: ([(begin, end, held)] of its polls, {poll: (the TUI it gave its word for, when it began
     to)}). The poller has one clock and does one thing after the other: over its polls, questions and words the time never
-    goes back (T10S3P3-R-152), and a word names the last poll before it."""
+    goes back (T10S3P3-R-152), a question follows a poll, and a word names the last poll before it, which has no other."""
     host, file, rows = locks['host'], locks['file'], locks['rows']
     if not _int(host) or not _text(file) or not isinstance(rows, list):
         raise ValueError('lock journal: a host, a file and rows')
@@ -577,11 +577,11 @@ def _lock_journal(locks) -> tuple:
                 and isinstance(row['locks'], list) and all(isinstance(x, str) for x in row['locks']):
             sets.append(any(_writes(x, host, file) for x in row['locks']))
         elif isinstance(row, dict) and set(row) == {'arm', 'mono_ns'} and _int(row['arm']) and row['arm'] > 0 \
-                and armed is None and _int(row['mono_ns']) and last <= row['mono_ns']:
+                and polls and armed is None and _int(row['mono_ns']) and last <= row['mono_ns']:
             armed, last = row['arm'], row['mono_ns']
         elif isinstance(row, dict) and set(row) == {'edge', 'poll', 'mono_ns', 'said_mono_ns'} \
                 and all(map(_int, row.values())) and armed is not None and row['edge'] == armed \
-                and polls and row['poll'] == len(polls) - 1 and last <= row['mono_ns'] <= row['said_mono_ns']:
+                and row['poll'] == len(polls) - 1 and row['poll'] not in words and last <= row['mono_ns'] <= row['said_mono_ns']:
             words[row['poll']], armed, last = (armed, row['mono_ns']), None, row['said_mono_ns']
         else:
             raise ValueError(f'lock journal: row {index} is none of the poller\'s')
@@ -635,7 +635,7 @@ def _sample_shaped(s) -> bool:
         and all(s.get(k) is None or _int(s[k]) for k in ('exit', 'signal')) and isinstance(s.get('commands'), list) \
         and all(isinstance(c, dict) and _text(c.get('name')) and _text(c.get('command_id')) for c in s['commands']) \
         and all(isinstance(s.get(k), dict) and all(_int(s[k].get(x)) for x in ('start_mono_ns', 'end_mono_ns', 'watermark'))
-                for k in ('before', 'after')) and 0 <= s['before']['watermark'] <= s['after']['watermark']
+                and s[k]['start_mono_ns'] >= 0 for k in ('before', 'after')) and 0 <= s['before']['watermark'] <= s['after']['watermark']
 
 
 def _detach_clause(samples, locks, parts, clocks, readers):
