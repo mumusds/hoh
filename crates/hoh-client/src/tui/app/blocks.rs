@@ -1371,6 +1371,8 @@ pub(crate) struct Blocks {
     room: std::cell::Cell<Option<(usize, usize)>>,
     /// The ids of the blocks that stay known without their event ([`Blocks::hold`]).
     held: Vec<String>,
+    /// The selected block at the last [`Blocks::hold`]: kept until another is selected.
+    kept_anchor: Option<String>,
 }
 
 /// Whose one read of a block is (DC-S5B12-LIFETIME L1): the block, the version and the view it was asked in, and what
@@ -1972,26 +1974,37 @@ impl Blocks {
             entered: None,
             room: std::cell::Cell::new(None),
             held: Vec::new(),
+            kept_anchor: None,
         }
     }
 
-    /// The blocks among `ids` stay known until the next call: neither the events that leave the window nor the
-    /// descriptor bound nor a renewed connection take them ([`App::hold_texts`]). One held no longer leaves when its
-    /// event is not `resident`.
-    pub(super) fn hold(&mut self, ids: Vec<String>, resident: impl Fn(i64) -> bool) {
-        for id in std::mem::replace(&mut self.held, ids) {
-            if !self.held.contains(&id)
-                && let Some(seq) = self.version(&id)
-                && !resident(seq as i64)
-            {
-                self.forget_event(seq as i64);
-            }
+    /// The blocks among `ids` and the selected one stay known until the next call: neither the events that leave the
+    /// window nor its bound take them, nor a renewed connection those of `ids` ([`App::hold_texts`]). One kept no
+    /// longer is returned: it leaves unless something shows it.
+    pub(super) fn hold(&mut self, ids: Vec<String>) -> Vec<String> {
+        let anchor = self.anchored();
+        let before = std::mem::replace(&mut self.held, ids).into_iter();
+        let mut before: Vec<_> = before
+            .chain(std::mem::replace(&mut self.kept_anchor, anchor))
+            .collect();
+        before.retain(|id| !self.keeps(id));
+        before
+    }
+
+    /// `id` is held until the next [`Self::hold`], which decides again.
+    pub(super) fn keep(&mut self, id: String) {
+        if !self.held.contains(&id) {
+            self.held.push(id);
         }
+    }
+
+    fn keeps(&self, id: &str) -> bool {
+        self.held.iter().any(|held| held == id) || self.anchor().is_some_and(|a| a.block_id == id)
     }
 
     /// The versions of the held blocks that are known, each with its id.
-    fn held_versions(&self) -> impl Iterator<Item = (&String, i64)> {
-        let known = self.held.iter();
+    fn held_versions(&self) -> impl Iterator<Item = (&str, i64)> {
+        let known = self.held.iter().map(String::as_str);
         known.filter_map(|id| Some((id, self.version(id)? as i64)))
     }
 
@@ -2004,51 +2017,49 @@ impl Blocks {
                     .get(*id)
                     .is_some_and(|f| f.run_id.as_deref() == run)
         });
-        after.map(|(id, _)| id.clone()).collect()
+        after.map(|(id, _)| id.to_owned()).collect()
     }
 
-    /// How many held blocks are known without their event.
-    pub(super) fn held_without(&self, resident: impl Fn(i64) -> bool) -> usize {
-        self.held_versions()
-            .filter(|(_, seq)| !resident(*seq))
+    /// The versions of the blocks that are kept, the held ones and the selected one, each with its id.
+    fn kept_versions(&self) -> impl Iterator<Item = (&str, i64)> {
+        let anchor = self.anchor().map(|a| a.block_id.as_str());
+        let anchor = anchor.filter(|id| !self.held.iter().any(|held| held == id));
+        let anchor = anchor.and_then(|id| Some((id, self.version(id)? as i64)));
+        self.held_versions().chain(anchor)
+    }
+
+    /// How many kept blocks are known without an event or a row that counts for them.
+    pub(super) fn kept_without(&self, counted: impl Fn(&str, i64) -> bool) -> usize {
+        self.kept_versions()
+            .filter(|(id, seq)| !counted(id, *seq))
             .count()
     }
 
-    /// Whether a held block is known from the event at `seq`.
-    pub(super) fn holds(&self, seq: i64) -> bool {
-        self.held_versions().any(|(_, version)| version == seq)
+    /// How many kept blocks are known from the event at `seq`.
+    pub(super) fn kept_at(&self, seq: i64) -> usize {
+        self.kept_versions()
+            .filter(|(_, version)| *version == seq)
+            .count()
+    }
+
+    /// Whether the list has room for `incoming` more blocks. The transcript is the owner of its bound: it makes the
+    /// room, so that the list never drops a block of its own.
+    pub(super) fn has_room(&self, incoming: usize) -> bool {
+        self.list.descriptor_count() + incoming <= crate::block_action::MAX_CACHED_DESCRIPTORS
+    }
+
+    /// Forget what is neither among `shown` nor kept.
+    pub(super) fn forget_unless(&mut self, shown: &std::collections::BTreeSet<String>) {
+        let blocks = self.list.state().descriptors().iter();
+        let gone = blocks.filter(|d| !shown.contains(d.block_id.as_str()));
+        let gone: Vec<_> = gone.map(|d| d.block_id.clone()).collect();
+        self.forget(&gone);
     }
 
     /// `block_id` as the list keeps it, when it is known.
     pub(super) fn known(&self, block_id: &str) -> Option<&str> {
         let (id, _) = self.facts.get_key_value(block_id)?;
         self.knows(id).then_some(id)
-    }
-
-    /// Cache `descriptor`. At the bound the block farthest from the selection makes room, as in the list, but never a
-    /// held one.
-    fn admit(&mut self, descriptor: BlockDescriptor, body_len: usize) {
-        let blocks = self.list.state().descriptors();
-        if blocks.len() >= crate::block_action::MAX_CACHED_DESCRIPTORS
-            && blocks.iter().all(|d| d.block_id != descriptor.block_id)
-            && blocks.iter().any(|d| self.held.contains(&d.block_id))
-        {
-            let anchor = self.anchor().map(|a| a.block_id.as_str());
-            let at = blocks
-                .iter()
-                .position(|d| Some(d.block_id.as_str()) == anchor);
-            let at = at.unwrap_or(blocks.len());
-            let victim = blocks
-                .iter()
-                .enumerate()
-                .filter(|(i, d)| *i != at && !self.held.contains(&d.block_id))
-                .max_by_key(|(i, _)| i.abs_diff(at))
-                .map(|(_, d)| d.block_id.clone());
-            if let Some(id) = victim {
-                self.list.drop_descriptor(&id);
-            }
-        }
-        self.list.upsert(descriptor, body_len);
     }
 
     /// Segments are read through `fetch` from now on (the event loop gives the connected host's).
@@ -2567,20 +2578,13 @@ impl Blocks {
         }
         self.act(BlockAction::SetGraphemeOffset(anchor.grapheme_offset));
     }
-    pub(super) fn forget_event(&mut self, seq: i64) {
-        self.layout_revision += 1;
-        let ids = self
-            .facts
-            .iter()
-            .filter(|(id, f)| {
-                f.seq == seq as u64
-                    && !self.held.contains(id)
-                    && self.anchor().is_none_or(|a| a.block_id != **id)
-            })
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
+    /// The blocks `ids` leave the list, but no kept one.
+    pub(super) fn forget(&mut self, ids: &[String]) {
         for id in ids {
-            self.list.drop_descriptor(&id);
+            if !self.keeps(id) {
+                self.layout_revision += 1;
+                self.list.drop_descriptor(id);
+            }
         }
         self.forget_dropped();
     }
@@ -3317,7 +3321,7 @@ impl Blocks {
             reader.cached.remove(&block_id);
         }
         let body_len = usize::try_from(body_len).unwrap_or(usize::MAX);
-        self.admit(
+        self.list.upsert(
             BlockDescriptor {
                 block_id: block_id.clone(),
                 kind: block_kind,
@@ -3476,7 +3480,7 @@ impl Blocks {
         seq: u64,
     ) {
         let (block_id, run_id) = (descriptor.block_id.clone(), descriptor.run_id.clone());
-        self.admit(
+        self.list.upsert(
             BlockDescriptor {
                 block_id: block_id.clone(),
                 kind,

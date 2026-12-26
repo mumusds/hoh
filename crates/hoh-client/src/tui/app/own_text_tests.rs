@@ -853,9 +853,13 @@ impl Model {
         };
         let more = all.len() > query.limit;
         let items: Vec<_> = all.into_iter().take(query.limit).collect();
-        self.given(&items);
         let doc = json!({"items":items,"watermark":query.h,"next_cursor":more.then_some("more")});
         self.app.install_history(doc, query);
+        // The far part of a page that the window has no place for is not read: the next step asks for it again.
+        let seqs = &self.app.run.as_ref().expect("run").folded.seqs;
+        let resident = |e: &Value| e["seq"].as_i64().is_some_and(|seq| seqs.contains_key(&seq));
+        let taken = items.iter().rposition(resident).map_or(0, |at| at + 1);
+        self.given(&items[..taken]);
     }
 
     fn accepted(&self, at: usize) -> bool {
@@ -1094,6 +1098,10 @@ impl Model {
     /// The one judge: I1 to I4 of ADR-041 decision 45 and the end of the pane, from the input log, the screen, the
     /// hit map, the list, the keys and what is held in memory. It uses the App up.
     fn judge(mut self) -> Result<(), String> {
+        // Enter and an acceptance go to the end of the pane, whatever was read there; an opened block is shown in view.
+        if !self.away && self.opened.is_none() && self.app.body_scroll > 0 {
+            return Err("C the pane is not at its end and nobody scrolled".to_owned());
+        }
         self.held()?;
         self.looks()?;
         self.at_the_end()?;
@@ -1329,16 +1337,30 @@ impl Model {
     /// Every row of a text answers a click and a copy with that text's own bytes; every Up and Down goes to the next
     /// block of the list.
     fn works(&mut self) -> Result<(), String> {
-        let ids = self.app.block_view_ids();
+        let mut ids = self.app.block_view_ids();
         let big = self.crowded();
         self.draw();
         if ids.is_empty() {
             return Ok(());
         }
         self.body();
+        let must = |at: usize| self.latest() == Some(at) || self.resident(at);
+        let mut texts = self.texts.iter().enumerate();
+        let shown = self.app.blocks.anchored();
+        let alone = shown.filter(|id| texts.any(|(at, t)| block(&t.command) == *id && !must(at)));
         // Down to the last block, wherever the selection is, then up through all of them and back.
         for _ in 0..ids.len() {
             self.app.key(key(KeyCode::Down));
+        }
+        // An opened text whose event left is drawn while it is selected, no longer.
+        let now = self.app.block_view_ids();
+        if alone.is_some() && self.app.blocks.anchored() != alone {
+            ids.retain(|id| Some(id) != alone.as_ref());
+        }
+        if now != ids {
+            return Err(format!(
+                "I2 Down changes the blocks from {ids:?} to {now:?}"
+            ));
         }
         let up = ids.iter().rev().map(|id| (KeyCode::Up, id));
         let down = ids.iter().map(|id| (KeyCode::Down, id));
@@ -1510,10 +1532,16 @@ fn explore(
 /// ADR-041 decision 45, five steps deep in a window of four, and longer ones, the second of a pair under a new id of
 /// the 202.
 /// `eTwps2` failed once: the second text's block was forgotten between the settling of the first and its own place at
-/// the bottom.
+/// the bottom. So did `2wTexp`: PageDown asked again and again for an event that found no place beside the hidden echo of
+/// the latest text.
 #[test]
 fn s5b_r250_r251_r252_one_owner_draws_a_users_text_after_every_sequence() {
-    let longer = [(false, "eTwps2"), (true, "2eTwps2")];
+    let longer = [
+        (false, "eTwps2"),
+        (true, "2eTwps2"),
+        (false, "2wTexp"),
+        (false, "esToWa"),
+    ];
     explore("own texts", &STEPS, 5, &longer, |remint| {
         Model::new(remint, CAP)
     });
@@ -1546,6 +1574,8 @@ fn s5b_r351_r352_the_end_of_the_pane_and_the_descriptors_after_every_sequence() 
         (true, "2eTuce2"),
         (false, "2eT2evpc"),
         (false, "2eucvT2ec"),
+        (false, "2wcvup"),
+        (true, "2wvcpp"),
     ];
     explore("browsing", &BROWSING, 4, &longer, Model::browsing);
 }
@@ -1652,6 +1682,51 @@ fn s5b_r352_the_end_of_the_pane_reads_what_the_reader_kept_out() {
     assert!(model.app.block_view_ids().contains(&block("other")));
     assert_eq!(newest(&model), model.log.len() as i64);
     model.judge().expect("the end of the pane");
+}
+
+/// R-351, R-352: an event that brings more blocks than the window has places for is read once at the end of the pane and
+/// passed; the reads end with one such event, with a second one, and with events between and after them.
+#[test]
+fn s5b_r352_an_event_larger_than_the_window_is_passed_once() {
+    let mut model = Model::browsing(false);
+    let large = |model: &mut Model| {
+        let seq = model.log.len();
+        let tasks: Vec<_> = (0..20)
+            .map(|t| json!({"task_id":format!("L{seq}-{t}"),"title":"t","state":"READY"}))
+            .collect();
+        let event = model.commit("plan.imported", json!({"tasks":tasks}));
+        model.app.event(&event);
+    };
+    let reads = |model: &mut Model| {
+        let mut asked = Vec::new();
+        while let Some(query) = model.app.history_query() {
+            asked.push(query.boundary);
+            model.answer(&query);
+            assert!(asked.len() < 8, "the reads end: {asked:?}");
+        }
+        model.held().expect("the bound and the blocks");
+        asked
+    };
+    let kept = |model: &Model| {
+        let seqs = &model.app.run.as_ref().expect("run").folded.seqs;
+        seqs.keys().copied().collect::<Vec<_>>()
+    };
+    let start = model.log.len() as i64;
+    large(&mut model);
+    assert_eq!(reads(&mut model), [start]);
+    for _ in 0..3 {
+        let event = model.filler();
+        model.app.event(&event);
+    }
+    assert!(reads(&mut model).is_empty(), "the first one is no hole");
+    assert_eq!(kept(&model).len(), 16);
+    large(&mut model);
+    assert_eq!(reads(&mut model), [start + 4]);
+    assert_eq!(kept(&model), [start + 2, start + 3, start + 4]);
+    let event = model.filler();
+    model.app.event(&event);
+    assert!(reads(&mut model).is_empty());
+    assert_eq!(kept(&model), [start + 2, start + 3, start + 4, start + 6]);
 }
 
 /// R-352: a read of the tail that failed is said, waits a moment and is asked again once a newer

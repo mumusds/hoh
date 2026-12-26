@@ -240,6 +240,17 @@ fn attribute_late(user: &str, line: &str, icons: IconSet) -> String {
     format!("答复「{}」：{line}", summarize_quote(quote, icons))
 }
 
+/// What a settled exchange keeps of its user line: enough for [`attribute_late`] to quote and to see that there was
+/// more, at most 1 KiB.
+fn late_quote(user: &str) -> String {
+    let starts = user
+        .grapheme_indices(true)
+        .map(|(at, text)| at + text.len());
+    let end = starts.take(LATE_QUOTE_GRAPHEMES + 3);
+    let end = end.take_while(|end| *end <= 1024).last().unwrap_or(0);
+    user[..end].to_owned()
+}
+
 /// At most [`LATE_QUOTE_GRAPHEMES`] graphemes, then `…` when the submission is longer.
 fn summarize_quote(quote: &str, icons: IconSet) -> String {
     let mut end = quote.len();
@@ -261,19 +272,42 @@ fn summarize_quote(quote: &str, icons: IconSet) -> String {
 struct Exchange {
     id: String,
     aliases: Vec<String>,
-    /// The user line, already prefixed with `你：`.
+    /// The user line, already prefixed with `你：`. Once settled only its start, which a late result quotes: the row has
+    /// the text.
     user: String,
     answer: Option<String>,
     error_title: Option<String>,
     error: Option<String>,
-    /// Copied into `messages` when a newer submission opened. A result that arrives after that
+    /// Moved into `messages` when a newer submission opened. A result that arrives after that
     /// is one attributed line, not a bare answer (M4A-253).
     settled: bool,
     /// The transcript rows it settled into, by identity: its text, then its results. Empty when none is there.
     rows: std::ops::Range<u64>,
+    /// The bytes of its text in that row.
+    row_bytes: usize,
 }
 
 impl Exchange {
+    /// One submission at the bottom of the pane.
+    fn new(id: String, aliases: Vec<String>, user: String, answer: Option<String>) -> Self {
+        Self {
+            id,
+            aliases,
+            user,
+            answer,
+            error_title: None,
+            error: None,
+            settled: false,
+            rows: 0..0,
+            row_bytes: 0,
+        }
+    }
+
+    /// The bytes of its text that are in memory, here or in its row.
+    fn held(&self) -> usize {
+        self.user.len() + self.row_bytes
+    }
+
     /// The ids the content block of its text can have: the host names it by the input's id.
     fn blocks(&self) -> Vec<String> {
         let ids = self.aliases.iter();
@@ -2543,6 +2577,7 @@ impl App {
             self.reset_blocks();
         }
         self.transcript.reset(h, older);
+        self.account();
         self.mark_stale();
         if let Some(run) = self.run.as_mut() {
             run.catching_up = true;
@@ -2879,12 +2914,12 @@ impl App {
         self.picker = None;
         self.withdraw_target_picker();
         self.pop_layer(Layer::RunPicker);
-        self.body_scroll = 0;
-        self.scroll_doc = 0;
+        self.go_to_end();
         self.transcript.echoes.clear();
         // Another Run: none of the former's blocks, layers, search or jobs (DC-T05S5A-FIX1 rule 2).
         self.reset_blocks();
         self.transcript = Default::default();
+        self.account();
     }
 
     /// The content block state starts again (another Run attached, or the connection renewed: DC-T05S5A-FIX1 rule 2):
@@ -3157,36 +3192,54 @@ impl App {
         }
     }
 
-    /// Copy the latest exchange into the notice list once, so a newer submission can take the bottom.
+    /// Move the latest exchange into the notice list once, so a newer submission can take the bottom.
     fn settle_latest(&mut self) {
         let Some(exchange) = self.pinned_exchange() else {
             return;
         };
-        let id = exchange.id.clone();
-        let lines = [
-            Some(exchange.user.clone()),
-            exchange.error.clone(),
-            exchange.answer.clone(),
-        ];
         // Its event left the window before it: a text that is no longer the latest one leaves too, as every other
         // user's does (decision 45). Paging back brings it.
-        let gone = self.outliving_text() > 0;
-        let first = self.next_row;
-        for line in lines.into_iter().flatten().filter(|_| !gone) {
-            self.note(line);
-        }
-        if let Some(index) = self.exchange_index(&id) {
-            self.exchanges[index].settled = true;
+        let gone = self.known_block(exchange).is_some() && self.without_echo(exchange);
+        let id = exchange.id.clone();
+        let Some(index) = self.exchange_index(&id) else {
+            return;
+        };
+        let exchange = &mut self.exchanges[index];
+        exchange.settled = true;
+        let quote = late_quote(&exchange.user);
+        let text = std::mem::replace(&mut exchange.user, quote);
+        if !gone {
+            exchange.row_bytes = text.len();
+            let results = [exchange.error.clone(), exchange.answer.clone()];
+            let first = self.next_row;
+            self.note(text);
+            for line in results.into_iter().flatten() {
+                self.note(line);
+            }
             self.exchanges[index].rows = first..self.next_row;
         }
     }
 
-    /// `exchange` takes the bottom of the pane from the latest one, in one step for what stays known.
-    fn pin(&mut self, exchange: Exchange) {
+    /// The rows of a settled text leave the window.
+    fn drop_settled(&mut self, index: usize) {
+        let exchange = &mut self.exchanges[index];
+        let rows = std::mem::replace(&mut exchange.rows, 0..0);
+        exchange.row_bytes = 0;
+        self.messages.retain(|row| !rows.contains(&row.id));
+    }
+
+    /// `exchange` takes the bottom of the pane from the latest one, in one step for what stays known. The window gives
+    /// way before its text comes in.
+    fn pin(&mut self, mut exchange: Exchange) {
         self.settle_latest();
+        let text = std::mem::take(&mut exchange.user);
         self.latest_id = Some(exchange.id.clone());
         self.exchanges.push(exchange);
-        self.hold_texts();
+        self.reserve_text(text.len());
+        if let Some(latest) = self.exchanges.last_mut() {
+            latest.user = text;
+        }
+        self.account();
     }
 
     /// The blocks that stay known although their event leaves the window (ADR-041 decision 45): the latest text's,
@@ -3209,8 +3262,8 @@ impl App {
         }
         ids.sort_unstable();
         ids.dedup();
-        let transcript = &self.transcript;
-        self.blocks.hold(ids, |seq| transcript.has(seq));
+        let released = self.blocks.hold(ids);
+        self.forget_unseen(released);
     }
 
     /// Drop every transcript row.
@@ -3218,6 +3271,7 @@ impl App {
         self.messages.clear();
         for exchange in &mut self.exchanges {
             exchange.rows = 0..0;
+            exchange.row_bytes = 0;
         }
     }
 
@@ -3225,16 +3279,12 @@ impl App {
     fn open_exchange(&mut self, text: &str) -> String {
         self.local_seq = self.local_seq.saturating_add(1);
         let id = format!("local-{}", self.local_seq);
-        self.pin(Exchange {
-            id: id.clone(),
-            aliases: Vec::new(),
-            user: format!("你：{text}"),
-            answer: None,
-            error_title: None,
-            error: None,
-            settled: false,
-            rows: 0..0,
-        });
+        self.pin(Exchange::new(
+            id.clone(),
+            Vec::new(),
+            format!("你：{text}"),
+            None,
+        ));
         id
     }
 
@@ -3288,11 +3338,9 @@ impl App {
             exchange.answer = Some(outcome.text.clone());
             outcome.text
         };
-        let id = self.exchanges[index].id.clone();
-        let settled = self.exchanges[index].settled;
-        let user = self.exchanges[index].user.clone();
-        if announce && (latest.as_deref() != Some(id.as_str()) || settled) {
-            Some(attribute_late(&user, &line, self.look.icons))
+        let exchange = &self.exchanges[index];
+        if announce && (latest.as_deref() != Some(exchange.id.as_str()) || exchange.settled) {
+            Some(attribute_late(&exchange.user, &line, self.look.icons))
         } else {
             None
         }
@@ -3335,6 +3383,7 @@ impl App {
                     let own_run = event["run_id"].as_str().filter(|r| !r.is_empty());
                     let run_id = own_run.unwrap_or(&run.run_id).to_owned();
                     let kind = event["kind"].as_str().unwrap_or_default();
+                    self.room_for_replay(event);
                     if kind == "plan.imported" {
                         self.blocks
                             .observe_plan(&project, Some(&run_id), seq, &event["payload"]);
@@ -3459,6 +3508,8 @@ impl App {
                 input_id: input_id.map(str::to_owned),
             },
         );
+        // An acceptance goes to the end of the pane: nothing is read there any more.
+        let reading = reading.filter(|_| self.body_scroll > 0);
         if kind == "public.message"
             && let Some(index) = self.own_text(payload)
         {
@@ -3728,6 +3779,8 @@ impl App {
                 if let Some(at) = self.pending_at(exchange_id) {
                     let submission = &mut self.submissions[at];
                     submission.state = State::Refused;
+                    // The editor has it.
+                    submission.draft = String::new();
                     // Retired with it: a later receipt under such an id is a host fact on its
                     // own event row, never a notice (M4T02S4-601).
                     for attempt in &mut submission.attempts {
@@ -3770,6 +3823,7 @@ impl App {
                     .filter(|at| self.submissions[*at].unposted())
                 {
                     self.submissions.remove(at);
+                    self.hold_texts();
                 }
             }
         }
@@ -3931,15 +3985,6 @@ impl App {
         self.exchange_index(payload["input_id"].as_str()?)
     }
 
-    /// The bytes of the latest text once its event left it: it counts in the window's bounds itself. Else none.
-    fn outliving_text(&self) -> usize {
-        let exchange = self.pinned_exchange().filter(|exchange| {
-            self.known_block(exchange).is_some()
-                && self.transcript.echo(&exchange.aliases).next().is_none()
-        });
-        exchange.map_or(0, |exchange| exchange.user.len())
-    }
-
     /// The content block actions act in the Workspace and Focus views, never in the read-only Timeline (T-inv).
     fn block_actions_live(&self) -> bool {
         !self.timeline_active() && matches!(self.view, View::Workspace | View::Focus)
@@ -3999,11 +4044,11 @@ impl App {
             return;
         }
         .min(max_from_end);
-        self.body_scroll = if from_end == 0 {
-            0
+        if from_end == 0 {
+            self.go_to_end();
         } else {
-            from_end + overflow
-        };
+            self.body_scroll = from_end + overflow;
+        }
         self.scroll_doc = doc;
     }
 
@@ -4315,24 +4360,19 @@ impl App {
         }
         let aliases = submission.aliases();
         let bound = self.transcript.echo(&aliases).next().is_some();
-        self.pin(Exchange {
-            id: submission.exchange_id.clone(),
+        // An echo the host already published is the exchange's accepted fact, as it is when it arrives after the 202.
+        let answer = match (&submission.answer, bound) {
+            (answer, false) => answer.clone(),
+            (None, true) => Some("已接受".to_owned()),
+            (Some(answer), true) => Some(format!("{answer} {} 已接受", self.look.icon(Icon::Dot))),
+        };
+        self.go_to_end();
+        self.pin(Exchange::new(
+            submission.exchange_id.clone(),
             aliases,
-            user: format!("你：{}", submission.draft),
-            // An echo the host already published is the exchange's accepted fact, as it is when
-            // it arrives after the 202.
-            answer: match (&submission.answer, bound) {
-                (answer, false) => answer.clone(),
-                (None, true) => Some("已接受".to_owned()),
-                (Some(answer), true) => {
-                    Some(format!("{answer} {} 已接受", self.look.icon(Icon::Dot)))
-                }
-            },
-            error_title: None,
-            error: None,
-            settled: false,
-            rows: 0..0,
-        });
+            format!("你：{}", submission.draft),
+            answer,
+        ));
         let text = self.editor.text().to_owned();
         if text == submission.draft {
             self.editor.clear();
@@ -4341,8 +4381,13 @@ impl App {
             self.editor.set(&rest);
         }
         self.input_target = None;
-        self.body_scroll = 0;
-        self.scroll_doc = 0;
+    }
+
+    /// The submission at `at` as it was; it keeps no draft, which its exchange has from now on.
+    fn take_draft(&mut self, at: usize) -> Submission {
+        let submission = self.submissions[at].clone();
+        self.submissions[at].draft = String::new();
+        submission
     }
 
     /// `Pending -> Accepted`: the exchange opens with every id of the submission as its alias.
@@ -4363,7 +4408,7 @@ impl App {
             self.submissions[at].bind(command_id, &self.seen_receipts);
         }
         self.submissions[at].state = State::Accepted;
-        let submission = self.submissions[at].clone();
+        let submission = self.take_draft(at);
         self.open_accepted(&submission);
     }
 
@@ -4394,22 +4439,18 @@ impl App {
     /// key does not extend a command never sent.
     fn discard(&mut self, at: usize) {
         self.submissions[at].state = State::Discarded;
-        let submission = self.submissions[at].clone();
+        let submission = self.take_draft(at);
         match self.history.append(&submission.draft) {
             Err(e) => self.note(format!("输入历史未能保存：{e}")),
             Ok(Some(diagnostic)) => self.note(format!("项目状态目录的权限未能收紧：{diagnostic}")),
             Ok(None) => {}
         }
-        self.pin(Exchange {
-            id: submission.exchange_id.clone(),
-            aliases: Vec::new(),
-            user: format!("你：{}", submission.draft),
-            answer: None,
-            error_title: None,
-            error: None,
-            settled: false,
-            rows: 0..0,
-        });
+        self.pin(Exchange::new(
+            submission.exchange_id.clone(),
+            Vec::new(),
+            format!("你：{}", submission.draft),
+            None,
+        ));
         if self.editor.text() == submission.draft {
             self.editor.clear();
         }
@@ -5173,6 +5214,9 @@ impl App {
         } else if !self.timeline_active() {
             // A key can supersede a queued seek while the worker is busy.
             self.transcript.demand = (at_gap || near_edge).then_some(older);
+            // PageDown goes on in its own steps until nothing newer is missing.
+            self.transcript.away = older || self.body_scroll > 0 || self.lacks_newest();
+            self.transcript.jumped = false;
         }
         // CTO Q6 (M4T02S3-102): scrolling through history lazily fetches the next inputs page at H.
         if older
@@ -5463,8 +5507,7 @@ impl App {
         self.slash = None;
         self.pop_layer(Layer::Slash);
         self.browsing = None;
-        self.body_scroll = 0;
-        self.scroll_doc = 0;
+        self.go_to_end();
         match self.history.append(&text) {
             Err(e) => self.note(format!("输入历史未能保存：{e}")),
             Ok(Some(diagnostic)) => self.note(format!("项目状态目录的权限未能收紧：{diagnostic}")),
@@ -5563,8 +5606,7 @@ impl App {
         self.slash = None;
         self.pop_layer(Layer::Slash);
         self.browsing = None;
-        self.body_scroll = 0;
-        self.scroll_doc = 0;
+        self.go_to_end();
         self.local_seq = self.local_seq.saturating_add(1);
         let id = format!("local-{}", self.local_seq);
         let command = raw.trim().to_owned();

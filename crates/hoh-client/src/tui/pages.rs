@@ -68,6 +68,12 @@ pub(super) struct Reads {
 }
 
 impl Reads {
+    /// A read failed a moment ago: what asks by itself waits.
+    pub(super) fn waits(&self) -> bool {
+        self.retry
+            .is_some_and(|when| std::time::Instant::now() < when)
+    }
+
     pub(super) fn focus(
         &mut self,
         connection: &Arc<Connection>,
@@ -215,10 +221,7 @@ fn poll_workspace(app: &mut App, conn: &Conn) -> bool {
     if conn.connection.refused().is_some() {
         return false;
     }
-    let retry = app
-        .pages
-        .retry
-        .is_none_or(|when| std::time::Instant::now() >= when);
+    let retry = !app.pages.waits();
     let mut dirty = false;
     if app.pages.history.is_none()
         && let Some(query) = app.history_query()
@@ -265,7 +268,12 @@ fn poll_workspace(app: &mut App, conn: &Conn) -> bool {
         dirty = true;
         match result {
             Ok(doc) => app.install_history(doc, &query),
-            Err(e) => failed(app, conn, &query.run, e),
+            Err(e) => {
+                if !query.older {
+                    app.tail_failed();
+                }
+                failed(app, conn, &query.run, e);
+            }
         }
     }
     if app.pages.lookup.is_none()
