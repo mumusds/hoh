@@ -6,11 +6,15 @@
 //! only); states are reached by queue handshakes, decoder records and frame barriers, never by sleeps.
 
 use super::*;
-use hoh_client::input_model::multiline::BODY_LIMIT;
-use hoh_client::input_model::paste::{END_MARKER, HELD_LIMIT};
 use sha2::{Digest, Sha256};
 
+/// AC-015-03's numbers, written out here and not taken from the product: the final body's 1 MiB, one byte over it, and
+/// what an unfinished paste may hold (the body and a begun end marker of six bytes).
+const BODY_LIMIT: usize = 1_048_576;
+const OVER_BODY_LIMIT: usize = 1_048_577;
+const HELD_LIMIT: u64 = 1_048_582;
 const START: &[u8] = b"\x1b[200~";
+const END_MARKER: &[u8] = b"\x1b[201~";
 /// ADR-014 S3 decision 3: an unfinished `ESC [` sequence, a paste start marker included, is settled
 /// 500 ms after the decoder first saw it (the client's `SEQUENCE_LIMIT`, not exported).
 const SEQUENCE_LIMIT: Duration = Duration::from_millis(500);
@@ -220,10 +224,10 @@ pub(crate) fn s5_paste_final_body_exactly_one_mib_waits_for_enter_and_one_byte_m
     c.send("甲".as_bytes())?;
     c.escaped()?;
     let fixed = "甲".len() + "乙\n".len() + "\n末行".len();
-    let filler = "x".repeat(BODY_LIMIT + 1 - fixed);
+    let filler = "x".repeat(OVER_BODY_LIMIT - fixed);
     assert_eq!(
         "甲".len() + format!("乙\n{filler}\n末行").len(),
-        BODY_LIMIT + 1
+        OVER_BODY_LIMIT
     );
     let from = c.decoded()?.len();
     stream_until_drawn(
@@ -303,7 +307,7 @@ pub(crate) fn s5_unfinished_paste_then_signal_exits_without_sending() -> R {
     // Over the body limit, then what would be a slash command and Ctrl+C as keys.
     let over = [
         START,
-        "x".repeat(BODY_LIMIT + 1).as_bytes(),
+        "x".repeat(OVER_BODY_LIMIT).as_bytes(),
         b"\r/resume\r\x03",
     ]
     .concat();
@@ -345,10 +349,7 @@ pub(crate) fn s5_unfinished_paste_then_signal_exits_without_sending() -> R {
             c.fence()?;
             let held = held_since(&c, from)?;
             let peak = held.iter().copied().max().unwrap_or(0);
-            assert!(
-                peak <= HELD_LIMIT as u64,
-                "{label}: held {peak} > {HELD_LIMIT}"
-            );
+            assert!(peak <= HELD_LIMIT, "{label}: held {peak} > {HELD_LIMIT}");
             assert_eq!(held.last(), Some(&0), "{label}: dropped to the signal");
         }
         no_keys_since(&c, from, label)?;
@@ -404,7 +405,7 @@ pub(crate) fn s5_unfinished_64_mib_paste_holds_at_most_the_limit() -> R {
     let peak = held.iter().copied().max().unwrap_or(0);
     eprintln!("S5a 64 MiB: {} held records, peak {peak}", held.len());
     assert!(
-        peak <= HELD_LIMIT as u64,
+        peak <= HELD_LIMIT,
         "unfinished paste held {peak} > {HELD_LIMIT}"
     );
     assert_eq!(held.last(), Some(&0), "the tail is dropped, not held");
