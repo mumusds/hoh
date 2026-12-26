@@ -72,12 +72,25 @@ fn body_rows(rows: &[String], head: &str) -> R<Vec<String>> {
     Ok(body)
 }
 
-/// How many rows at the start of `page` are the last rows of the page before it.
-fn overlap(before: &[String], page: &[String]) -> usize {
-    (0..=page.len())
-        .rev()
-        .find(|n| before.ends_with(&page[..*n]))
-        .unwrap_or(0)
+/// The text of the pages of a body of `lines` numbered lines, as PageDown showed them, and of the page it showed after the
+/// text's end: every line once, each in its place. PageDown starts at the row after the page's last one, so no page
+/// repeats a row of the page before it; only at the text's end it stays, on the last row (T07S5B-R-200).
+pub(crate) fn read_through(pages: &[Vec<String>], after: &[String], lines: usize) -> R<String> {
+    let shown = pages.concat();
+    let out_of_place = shown
+        .iter()
+        .enumerate()
+        .find(|(n, row)| number(row) != Some(*n));
+    if let Some((n, row)) = out_of_place {
+        return Err(format!("row {n} is out of its place: {:?}", &row[..7]).into());
+    }
+    if shown.len() != lines {
+        return Err(format!("{} rows of {lines} lines", shown.len()).into());
+    }
+    if after != &shown[lines - 1..] {
+        return Err(format!("{} rows after the text's end", after.len()).into());
+    }
+    Ok(shown.join("\n"))
 }
 
 pub(crate) struct Reader {
@@ -246,36 +259,18 @@ impl Reader {
         Ok(())
     }
 
-    /// The text of block `id` as fullscreen shows it, page by page in the order of the screen: `lines` numbered lines,
-    /// each once, and nothing after them.
+    /// The text of block `id` as fullscreen shows it, page by page in the order of the screen: `lines` numbered lines
+    /// ([`read_through`]).
     pub(crate) fn text(&mut self, id: &str, lines: usize) -> R<String> {
-        let mut page = self.fullscreen(id)?;
-        let mut shown = page.clone();
-        loop {
-            let (ended, last) = (shown.len() >= lines, page);
+        let mut pages = vec![self.fullscreen(id)?];
+        while pages.iter().map(Vec::len).sum::<usize>() < lines {
             self.key(PAGE_DOWN)?;
-            page = self.page(id)?;
-            let again = overlap(&last, &page);
-            if ended {
-                assert_eq!(again, page.len(), "rows after the text's {lines} lines");
-                break;
-            }
-            assert!(again < page.len(), "PageDown shows no new row");
-            shown.extend_from_slice(&page[again..]);
+            pages.push(self.page(id)?);
         }
+        self.key(PAGE_DOWN)?;
+        let after = self.page(id)?;
         self.fold()?;
-        let at = shown
-            .iter()
-            .enumerate()
-            .position(|(n, row)| number(row) != Some(n));
-        assert_eq!(
-            at,
-            None,
-            "the first row out of its place: {:?}",
-            at.map(|n| &shown[n][..7])
-        );
-        assert_eq!(shown.len(), lines, "every line once");
-        Ok(shown.join("\n"))
+        read_through(&pages, &after, lines)
     }
 
     /// The rows of block `id` when its whole body is one fullscreen page: in order, repeats included.
