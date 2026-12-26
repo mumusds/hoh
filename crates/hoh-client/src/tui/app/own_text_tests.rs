@@ -1847,8 +1847,8 @@ fn s5b_r350_every_text_in_memory_is_in_the_account_after_every_sequence() {
 }
 
 /// R-400: a block the user opens shows its whole body or says that nothing may leave for it, whatever fills the 4 MiB.
-/// `bOzbbO`: three texts of 1 MiB, the first opened and folded, the third opened. `ffmU`, `ffmfU`: event rows alone fill
-/// the bound, and a message at their end and one among them is opened.
+/// `bOzbbO`: three texts of 1 MiB, the first opened and folded, the third opened. `ffmU`, `ffmUf`: event rows alone fill
+/// the bound, and a message at their end is opened; `bfO`: the latest text is, whose event left.
 #[test]
 fn s5b_r400_an_opened_block_shows_its_whole_body_after_every_sequence() {
     let longer = [
@@ -1856,6 +1856,7 @@ fn s5b_r400_an_opened_block_shows_its_whole_body_after_every_sequence() {
         (true, "bbbO"),
         (false, "bbbU"),
         (false, "ffmU"),
+        (true, "bfO"),
         (true, "ffmUf"),
         (false, "bbbOf"),
         (true, "mUbbbbf"),
@@ -2049,33 +2050,45 @@ fn s5b_r400_an_event_on_the_screen_does_not_leave_for_an_opened_block() {
     assert_eq!(window_of(&model).1, before.1);
 }
 
-/// R-400: an open block that the reader does not look at takes nothing from the window. It is
-/// read when the reader is back at it.
+/// R-400: the reader leaves the block they opened before the event loop comes round. It is read all the same when enough
+/// events are older than its own. When not, nothing leaves: a hole at the end of the pane would be read again at once.
+/// It is read when the reader is back at it.
 #[test]
-fn s5b_r400_a_block_off_the_screen_takes_nothing() {
-    let mut model = Model::bytes(false);
-    model.step('f');
-    let event = model.message("o".repeat(BIG));
-    model.live(&event);
-    let id = event["payload"]["block_id"]
-        .as_str()
-        .expect("id")
-        .to_owned();
-    model.step('f');
-    open(&mut model, &id);
-    // Enter goes to the end of the pane before the event loop comes round.
-    model.submit();
-    let before = window_of(&model);
-    model.rest();
-    assert_eq!(model.app.blocks.anchored(), Some(id.clone()));
-    assert!(model.app.blocks.is_expanded(&id));
-    assert!(model.app.blocks.loaded_body(&id).is_none());
-    assert_eq!(window_of(&model), before);
-    model.body();
-    model.app.key(key(KeyCode::Down));
-    model.app.key(key(KeyCode::Up));
-    model.rest();
-    assert_eq!(model.app.blocks.loaded_body(&id).map(str::len), Some(BIG));
+fn s5b_r400_an_opened_block_off_the_screen_leaves_no_hole_at_the_end() {
+    for (newer, read) in [(60, true), (100, false)] {
+        let mut model = Model::bytes(false);
+        model.step('f');
+        let event = model.message("o".repeat(BIG));
+        model.live(&event);
+        let id = event["payload"]["block_id"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+        for _ in 0..newer {
+            let event = model.flood();
+            model.live(&event);
+        }
+        open(&mut model, &id);
+        // Enter goes to the end of the pane.
+        model.submit();
+        let before = window_of(&model);
+        model.rest();
+        assert_eq!(model.app.blocks.anchored(), Some(id.clone()));
+        assert!(model.app.blocks.is_expanded(&id));
+        assert_eq!(model.app.blocks.loaded_body(&id).is_some(), read);
+        let (from, to, left) = window_of(&model);
+        assert_eq!(to, before.1);
+        assert_eq!(left as i64, to - from + 1, "without a hole");
+        assert!(read || left == before.2);
+        assert!(model.app.history_query().is_none());
+        model.body();
+        model.app.key(key(KeyCode::Down));
+        model.app.key(key(KeyCode::Up));
+        model.rest();
+        assert_eq!(model.app.blocks.loaded_body(&id).map(str::len), Some(BIG));
+        model.away = true;
+        model.sees().expect("the end of the pane");
+    }
 }
 
 /// R-400: a check's observation lines, the row of a task and the window of a body above the bound need room as a body
