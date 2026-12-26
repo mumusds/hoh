@@ -2409,7 +2409,7 @@ fn test_015_03_legal_paste_ctrl_c_and_slash_are_data() -> R {
 // ---------------------------------------------------------------------------------------------
 // What the client shows and exports of an accepted text, and what a refused request leaves (S5b).
 
-use keyboard::blocks::{Reader, Refusing, numbered};
+use keyboard::blocks::{Reader, Refusing, numbered, read_through};
 
 /// The user block of command `c-<key>`.
 fn user_block(key: &str) -> String {
@@ -2422,6 +2422,39 @@ fn ignore_state(world: &world::World) -> R {
     std::fs::write(world.project().join(".gitignore"), ".hoh/\n")?;
     terminal(world.git(&["init", "-q"]))?;
     Ok(())
+}
+
+/// The reader's own judge: a row shown twice is one too many also where one page ends and the next begins, and a row that
+/// is missing there, or a second one after the end, is seen too (T07S5B-R-200).
+#[test]
+fn s5b_a_row_twice_across_two_pages_is_seen() {
+    let text = numbered(KIB);
+    let rows: Vec<String> = text.lines().map(str::to_owned).collect();
+    let n = rows.len();
+    let read = |pages: &[&[String]], after: &[String]| {
+        let pages: Vec<Vec<String>> = pages.iter().map(|p| p.to_vec()).collect();
+        read_through(&pages, after, n).map_err(|e| e.to_string())
+    };
+    let end = &rows[n - 1..];
+    assert_eq!(read(&[&rows], end).as_ref(), Ok(&text));
+    assert_eq!(read(&[&rows[..2], &rows[2..]], end).as_ref(), Ok(&text));
+    for (what, pages, after) in [
+        (
+            "a row twice across two pages",
+            [&rows[..2], &rows[1..]],
+            end,
+        ),
+        ("a row missing between them", [&rows[..2], &rows[3..]], end),
+        ("the first page again", [&rows[..2], &rows[..2]], end),
+        (
+            "two rows after the end",
+            [&rows[..2], &rows[2..]],
+            &rows[n - 2..],
+        ),
+        ("nothing after the end", [&rows[..2], &rows[2..]], &[]),
+    ] {
+        assert!(read(&pages, after).is_err(), "{what} passed");
+    }
 }
 
 /// The view's blocks hold `id` once, its fullscreen text is `text`, and so are the bytes `y` writes.
