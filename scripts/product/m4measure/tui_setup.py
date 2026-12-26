@@ -487,8 +487,11 @@ def windows_plan(decisions, prompt, wake):
             if payload['kind'] == 'create_tasks':
                 tasks = payload['plan']['tasks']
                 tool = next(t for t in tasks if t['task_id'] == wake['run_id'] + '-tool')
+                # A settled reader leaves its task IMPLEMENTED. A dependency would
+                # wait for ACCEPTED (join), which the Tool turn never produces.
+                # The burst files already order the train after the Tool block.
                 tasks.append(dict(tool, task_id=wake['run_id'] + '-windows', title='t10 merge windows',
-                                  depends_on=[tool['task_id']]))
+                                  depends_on=[]))
                 lines[i] = json.dumps(proposal)
     return '\n'.join(lines)
 

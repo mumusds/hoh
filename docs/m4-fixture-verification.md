@@ -1598,6 +1598,8 @@ setup 错误的详情（可能带有 `host.json` 的 token）既不进阶段日�
 
 M4-T10 S3-A P2 按 ADR-042 W2 判定 `tui-block` 的 `windows` 组件。只在完整轮次由 `tui_setup.py` 给既有
 Commander 计划增加只读 `-windows` 任务，使用 t10reader 与单独的 `t10-windows-result.jsonl`。
+只读 Tool 的 Attempt 结束后，任务处于 IMPLEMENTED，满足不了任务依赖要求的 ACCEPTED。
+两个任务都直接进入调度，窗口任务在 burst 文件出现后才发送增量。第一个文件在 Tool 块完整且其 Attempt 已结束后才创建。
 `t10_codex` 沿用 0.174.0 的握手和 commentary 帧，Tool 脚本和 `tool.jsonl` 保持原样。
 两个尺寸各在本次 burst 中发 20 轮，间隔 100 ms。每轮在 +0、+25 ms 发 8192 B 的增量，+30 ms 完成。
 另一项在 +35 ms 发 1024 B，+95 ms 完成。最后用两项的连续增量和完成分别触发换块与结束。每项都有开始，
