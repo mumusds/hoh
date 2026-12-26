@@ -981,84 +981,229 @@ fn test_015_03_each_adapter_sends_inline_up_to_256_kib_and_a_reference_for_1_mib
     Ok(())
 }
 
-/// The lines `agent` is sent and sends back for a user text: the request its driver's own builder makes (claude reads
-/// the plain text on stdin), and the echo frames recorded of the real agent (tests/fixtures/protocol) with this text
-/// in the place of the recorded one.
-fn adapter_lines(agent: &str, text: &str) -> R<Vec<String>> {
+/// What `agent` is really sent for a user text: each request's bytes and the text that its receiver reads out of them.
+/// codex's `turn/start` and `turn/steer` and pi's `prompt` are their drivers' own builders' at the longest ids, decoded
+/// again; claude reads its stdin as the text, so its own driver writes it to a recording process.
+fn adapter_requests(
+    runtime: &tokio::runtime::Runtime,
+    agent: &str,
+    text: &str,
+) -> R<Vec<(Vec<u8>, String)>> {
+    const ID: &str = "01a1a3ff-0661-7af2-b012-07f03f3c06dc";
+    let lines = match agent {
+        "codex" => {
+            use hoh_agents::codex::app_server::requests;
+            vec![
+                requests::turn_start(i64::MAX, Some(ID), text),
+                requests::turn_steer(i64::MAX, Some(ID), Some(ID), text),
+            ]
+        }
+        "pi" => vec![hoh_agents::pi::prompt_command(
+            &format!("hoh-prompt-{}", usize::MAX),
+            text,
+        )],
+        "claude" => {
+            let stdin = claude_stdin(runtime, text)?;
+            let read = String::from_utf8(stdin.clone())?;
+            return Ok(vec![(stdin, read)]);
+        }
+        _ => return Err(agent.into()),
+    };
+    lines
+        .iter()
+        .map(|line| -> R<(Vec<u8>, String)> {
+            let bytes = format!("{line}\n").into_bytes();
+            let request: Value = serde_json::from_slice(&bytes)?;
+            let read = if agent == "pi" {
+                assert_eq!(request["type"], "prompt");
+                &request["message"]
+            } else {
+                let input = request["params"]["input"].as_array().ok_or("no input")?;
+                assert_eq!((input.len(), &input[0]["type"]), (1, &json!("text")));
+                &input[0]["text"]
+            };
+            let read = read.as_str().ok_or("the request has no text")?.to_owned();
+            Ok((bytes, read))
+        })
+        .collect()
+}
+
+/// The bytes claude's driver writes to the agent's stdin for the prompt `text`, after its gate's own line. The gate
+/// here records them in the agent's place, so no agent runs.
+fn claude_stdin(runtime: &tokio::runtime::Runtime, text: &str) -> R<Vec<u8>> {
+    use hoh_agents::adapter::{AttemptRef, GateCommand};
+    use hoh_agents::claude::{Launch, Turn, start};
+    const HELP: &str = include_str!("../../../tests/fixtures/protocol/claude/2.1.318/help.txt");
+    let dir = tempfile::Builder::new().prefix("s5h-stdin-").tempdir()?;
+    let seen = dir.path().join("stdin");
+    let turn = Turn {
+        launch: Launch {
+            program: "claude".into(), // the gate's argument, never run
+            help: HELP.to_owned(),
+            cwd: dir.path().to_owned(),
+            profile: hoh_agents::Profile::Plain,
+            partial: false,
+            resume: None,
+            model: None,
+            root: false,
+            capabilities: Default::default(),
+        },
+        spawner: hoh_core::spawn::Direct::shared(),
+        prompt: text.as_bytes().to_vec(),
+        logs: dir.path().join("logs"),
+        escalation: Turn::default_escalation(),
+        deadline: None,
+        observe: None,
+        public: None,
+    };
+    let gate = GateCommand {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            "read -r go && [ \"$go\" = go ] && exec cat > \"$0\"".into(),
+            seen.clone().into(),
+        ],
+        env_remove: Vec::new(),
+        env: Vec::new(),
+        expect: None,
+        status: None,
+    };
+    let attempt = AttemptRef {
+        attempt_id: "A1".into(),
+        session_id: "sd".into(),
+        role: "developer".into(),
+        agent_version: "2.1.318".into(),
+    };
+    runtime.block_on(async {
+        let held = start(&attempt, &turn, &gate).map_err(|e| format!("{e:?}"))?;
+        held.open.send(()).map_err(|()| "the gate is closed")?;
+        tokio::time::timeout(WAIT, held.ended).await??;
+        R::Ok(())
+    })?;
+    Ok(std::fs::read(&seen)?)
+}
+
+/// The frames `agent` echoes a received text in: those recorded of the real agent (tests/fixtures/protocol) with this
+/// text in the place of the recorded one.
+fn adapter_echoes(agent: &str, received: &str) -> R<Vec<Vec<u8>>> {
     const CODEX: &str =
         include_str!("../../../tests/fixtures/protocol/codex/0.166.0/app-server-turn/stdout.jsonl");
     const PI: &str =
         include_str!("../../../tests/fixtures/protocol/pi/1.6.0/rpc-prompt/stdout.jsonl");
     const CLAUDE: &str =
         include_str!("../../../tests/fixtures/protocol/claude/2.1.318/tool-success/stdout.jsonl");
-    let recorded = |stdout: &str| -> R<Vec<Value>> {
-        Ok(stdout
-            .lines()
-            .map(serde_json::from_str)
-            .collect::<Result<_, _>>()?)
-    };
-    let id = "01a1a3ff-0661-7af2-b012-07f03f3c06dc";
-    let mut lines = Vec::new();
-    match agent {
-        "codex" => {
-            use hoh_agents::codex::app_server::requests;
-            lines.push(requests::turn_start(7, Some(id), text));
-            lines.push(requests::turn_steer(8, Some(id), Some(id), text));
-            for mut frame in recorded(CODEX)? {
-                if frame["params"]["item"]["type"] == "userMessage" {
-                    frame["params"]["item"]["content"][0]["text"] = json!(text);
-                    lines.push(frame);
-                }
-            }
-            assert_eq!(lines.len(), 4, "two requests, item/started, item/completed");
-        }
-        "pi" => {
-            lines.push(hoh_agents::pi::prompt_command("hoh-prompt-7", text));
-            for mut frame in recorded(PI)? {
-                if frame["message"]["role"] == "user" {
-                    frame["message"]["content"][0]["text"] = json!(text);
-                    lines.push(frame);
-                }
-            }
-            assert_eq!(lines.len(), 3, "the command, message_start, message_end");
-        }
-        "claude" => {
-            // The recorded user frame is a tool result's: its envelope, with a user text for its content.
-            let mut frame = recorded(CLAUDE)?
-                .into_iter()
-                .find(|f| f["type"] == "user")
-                .ok_or("no recorded user frame")?;
-            frame["message"]["content"] = json!([{"type": "text", "text": text}]);
-            lines.push(frame);
-        }
+    let (stdout, count) = match agent {
+        "codex" => (CODEX, 2), // item/started, item/completed
+        "pi" => (PI, 2),       // message_start, message_end
+        "claude" => (CLAUDE, 1),
         _ => return Err(agent.into()),
+    };
+    let mut echoes = Vec::new();
+    for line in stdout.lines() {
+        let mut frame: Value = serde_json::from_str(line)?;
+        if agent == "codex" && frame["params"]["item"]["type"] == "userMessage" {
+            frame["params"]["item"]["content"][0]["text"] = json!(received);
+        } else if agent == "pi" && frame["message"]["role"] == "user" {
+            frame["message"]["content"][0]["text"] = json!(received);
+        } else if agent == "claude" && frame["type"] == "user" && echoes.is_empty() {
+            // The recorded user frame is a tool result's: its envelope without the two keys that a tool result adds,
+            // with a user text for its content.
+            for key in ["tool_use_result", "tool_result_meta"] {
+                frame
+                    .as_object_mut()
+                    .and_then(|f| f.remove(key))
+                    .ok_or(key)?;
+            }
+            frame["message"]["content"] = json!([{"type": "text", "text": received}]);
+        } else {
+            continue;
+        }
+        echoes.push(format!("{frame}\n").into_bytes());
     }
-    Ok(lines.iter().map(Value::to_string).collect())
+    assert_eq!(echoes.len(), count, "{agent}: recorded echoes");
+    Ok(echoes)
 }
 
-/// Every one of [`adapter_lines`], its newline included, is at most the inline frame's 768 KiB, and the adapters' own
-/// reader takes it as one whole frame at its limit of 1 MiB. The longest of them.
+/// The longest request and the longest echo of `text`, in bytes, newlines included.
+fn longest(runtime: &tokio::runtime::Runtime, agent: &str, text: &str) -> R<(usize, usize)> {
+    let requests = adapter_requests(runtime, agent, text)?;
+    let echoes = adapter_echoes(agent, &requests[0].1)?;
+    Ok((
+        requests.iter().map(|(b, _)| b.len()).max().unwrap_or(0),
+        echoes.iter().map(Vec::len).max().unwrap_or(0),
+    ))
+}
+
+/// A text of NULs (six bytes each, encoded) and a few letters whose longest request is exactly the inline frame's limit
+/// and whose echo is over it; claude's request is the text itself, so there the echo is one byte over the limit.
+fn echo_over(runtime: &tokio::runtime::Runtime, agent: &str) -> R<String> {
+    let (request, echo) = longest(runtime, agent, "")?;
+    let room = match agent {
+        "claude" => INLINE_FRAME_BYTES + 1 - echo,
+        _ => INLINE_FRAME_BYTES - request,
+    };
+    let text = format!("{}{}", "\0".repeat(room / 6), "a".repeat(room % 6));
+    let (request, echo) = longest(runtime, agent, &text)?;
+    assert!(
+        text.len() <= INLINE_BYTES && request <= INLINE_FRAME_BYTES && echo > INLINE_FRAME_BYTES,
+        "{agent}: {} bytes, request {request}, echo {echo}",
+        text.len()
+    );
+    Ok(text)
+}
+
+/// `agent` really gets `text`, byte for byte, in every request it is sent; each of those requests, and each echo of what
+/// it got, is at most the inline frame's 768 KiB, and the adapters' own reader takes it as one whole frame at its limit
+/// of 1 MiB. The product's budget says so too: its limits are these, and its frame is no shorter than any of them. The
+/// longest of them.
 fn frames_fit(runtime: &tokio::runtime::Runtime, agent: &str, text: &str) -> R<usize> {
-    use hoh_agents::frame::{Frame, FrameReader};
+    use hoh_agents::frame::{FRAME_LIMIT, Frame, FrameReader};
+    use hoh_agents::input_budget::{INLINE_FRAME_LIMIT, frame_bytes};
+    let mut frames = Vec::new();
+    for (bytes, received) in adapter_requests(runtime, agent, text)? {
+        let differs = received
+            .bytes()
+            .zip(text.bytes())
+            .position(|(got, sent)| got != sent);
+        assert!(
+            received == text,
+            "{agent}: got {} bytes of {}, the first other at {differs:?}",
+            received.len(),
+            text.len()
+        );
+        frames.extend(adapter_echoes(agent, &received)?);
+        if agent != "claude" {
+            frames.push(bytes); // claude's stdin is no frame
+        }
+    }
     let mut longest = 0;
-    for line in adapter_lines(agent, text)? {
-        let bytes = format!("{line}\n");
+    for bytes in frames {
         assert!(
             bytes.len() <= INLINE_FRAME_BYTES,
             "{agent}: {} bytes: {}",
             bytes.len(),
-            line.chars().take(80).collect::<String>()
+            String::from_utf8_lossy(&bytes[..80])
         );
         longest = longest.max(bytes.len());
         let frame = runtime
-            .block_on(FrameReader::new(bytes.as_bytes(), FRAME_BYTES, 64 * KIB).next())?
+            .block_on(FrameReader::new(bytes.as_slice(), FRAME_BYTES, 64 * KIB).next())?
             .ok_or("no frame")?;
         assert!(
-            matches!(&frame, Frame::Line(read) if read == line.as_bytes()),
+            matches!(&frame, Frame::Line(read) if *read == bytes[..bytes.len() - 1]),
             "{agent}: the reader refuses {} bytes",
             bytes.len()
         );
     }
+    let named = hoh_core::config::Agent::named(agent).ok_or("agent")?;
+    let budget = frame_bytes(named, text);
+    assert_eq!(
+        (INLINE_FRAME_LIMIT, FRAME_LIMIT),
+        (INLINE_FRAME_BYTES, FRAME_BYTES)
+    );
+    assert!(
+        longest <= budget && budget <= INLINE_FRAME_LIMIT && budget < FRAME_LIMIT,
+        "{agent}: {budget} bytes of frame budgeted, {longest} made"
+    );
     Ok(longest)
 }
 
@@ -1077,8 +1222,8 @@ fn no_refused_frame(world: &world::World) -> R {
 fn test_015_03_worst_case_escaping_under_256_kib_goes_to_a_file_and_quotes_stay_inline() -> R {
     // `(key, text, inline)`: the text's limit and one byte over it; two bytes a character (quotes, backslashes) and
     // six (NUL). 131,072 NULs are 768 KiB encoded, so no frame of them fits; 130,901 leave 1,026 bytes for the
-    // wrapper, which every adapter's needs less of.
-    let cases = [
+    // wrapper, which every adapter's needs less of. Between them, each adapter's own: its request fits, its echo not.
+    let fixed = [
         ("nuls", "\0".repeat(INLINE_BYTES), false),
         ("nuls-768-kib", "\0".repeat(131_072), false),
         ("nuls-under", "\0".repeat(130_901), true),
@@ -1089,6 +1234,8 @@ fn test_015_03_worst_case_escaping_under_256_kib_goes_to_a_file_and_quotes_stay_
     ];
     for agent in ["claude", "codex", "pi"] {
         let runtime = runtime()?;
+        let mut cases = fixed.to_vec();
+        cases.push(("echo-over", echo_over(&runtime, agent)?, false));
         let (world, mut host, recording) =
             running_attempt(&runtime, "s5h-escaping", agent, None, None)?;
         let _cleanup = Cleanup(recording.clone());
