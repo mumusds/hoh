@@ -1,10 +1,14 @@
 //! `python3 -c SCRIPT ARGS..` with an input, for the many short scripts by which the tests read and seed a store. Each
-//! runs in a process of its own, as a started `python3` would, and ends with it; but that process is forked by an
-//! interpreter that already waits and has the script's own `import`s behind it, which takes about 3 ms where a start
-//! takes about 22 ms (INT-SPEED-2, docs/22-tooling.md).
+//! runs in a process of its own, forked by an interpreter that already waits and has the script's own `import`s behind
+//! it, which takes about 3 ms where a start takes about 22 ms (INT-SPEED-2, docs/22-tooling.md).
+//!
+//! The same as with a started `python3`: the script's arguments and stdin, and of the process that runs it the status,
+//! the stdout and the stderr. Not the same, so not for a script to which it matters: the hash seed is the waiting
+//! interpreter's, so `hash` of a text is equal in two scripts; the script's process alone is waited for, so what a process
+//! it leaves behind writes later is lost; environment and working directory are those of the interpreter's start.
 
 use std::ffi::OsStr;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Error, Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
@@ -23,8 +27,8 @@ for line in ask:
         for node in ast.parse(script).body:
             for name in node.names if isinstance(node, ast.Import) else []:
                 importlib.import_module(name.name)
-    except (SyntaxError, ImportError):
-        pass  # the script's own process says so
+    except BaseException:
+        pass  # whatever it is, the script's own process meets it again and says so
     files = [os.memfd_create(name) for name in ('stdin', 'stdout', 'stderr')]
     with open(files[0], 'wb', closefd=False) as f:
         f.write(given)
@@ -67,18 +71,19 @@ fn idle() -> std::sync::MutexGuard<'static, Vec<Waiting>> {
     IDLE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What `python3 -c script args..` gives, `input` on its stdin.
+/// What `python3 -c script args..` gives, `input` on its stdin; the interpreter is the one of a world's tools.
 pub fn run(script: &str, args: &[&OsStr], input: &str) -> std::io::Result<Output> {
     let taken = idle().pop();
     let mut waiting = match taken {
         Some(waiting) => waiting,
         None => {
-            let mut process = Command::new("python3")
+            let python3 = super::found("python3").map_err(|e| Error::other(e.to_string()))?;
+            let mut process = Command::new(python3)
                 .args(["-c", WAITING])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()?;
-            let missing = || std::io::Error::other("a pipe of python3");
+            let missing = || Error::other("a pipe of python3");
             Waiting {
                 input: process.stdin.take().ok_or_else(missing)?,
                 output: BufReader::new(process.stdout.take().ok_or_else(missing)?),
@@ -96,11 +101,11 @@ pub fn run(script: &str, args: &[&OsStr], input: &str) -> std::io::Result<Output
     waiting.output.read_line(&mut line)?;
     let numbers: Vec<usize> = line.split_whitespace().flat_map(str::parse).collect();
     let [status, out, err] = numbers[..] else {
-        return Err(std::io::Error::other(format!(
+        return Err(Error::other(format!(
             "the waiting python3 answered {line:?}"
         )));
     };
-    let status = i32::try_from(status).map_err(std::io::Error::other)?;
+    let status = i32::try_from(status).map_err(Error::other)?;
     let (mut stdout, mut stderr) = (vec![0; out], vec![0; err]);
     waiting.output.read_exact(&mut stdout)?;
     waiting.output.read_exact(&mut stderr)?;
