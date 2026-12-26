@@ -2977,7 +2977,7 @@ fn t10s2b_proxy_records_an_event_inside_an_unfinished_chunk() -> R {
     let raw_request = get("/v1/events");
     let (mut client, mut server) = host.pair(&raw_request)?;
     take(&mut server, raw_request.len())?;
-    let event = b"id: 6\ndata: {\"payload\":{\"text\":\"replayed\"}}\n\n";
+    let event = b"id: 6\ndata: {\"seq\":6,\"payload\":{\"text\":\"replayed\"}}\n\n";
     let wire = [SSE_HEAD, b"1000\r\n", event].concat();
     server.write_all(&wire)?;
     // The barrier is the client's receipt (the event's facts are recorded right after its write).
@@ -2992,7 +2992,8 @@ fn t10s2b_proxy_records_an_event_inside_an_unfinished_chunk() -> R {
     assert_eq!(
         view["events"],
         json!([{"request": request["seq"], "seq": 6, "text_bytes": 8, "at": e[0]["mono_ns"],
-                "since": request["start"], "by": lines_of(&view, "body")[0]["mono_ns"]}])
+                "since": request["start"], "by": lines_of(&view, "body")[0]["mono_ns"],
+                "run": null, "attempt": null, "kind": null, "native": null, "marker": null}])
     );
     assert_eq!(
         (&e[0]["id"], &e[0]["json"]),
@@ -3011,7 +3012,7 @@ fn t10s2b_proxy_reads_each_event_once_across_byte_splits() -> R {
     let raw = get("/v1/events");
     let (mut client, mut server) = host.pair(&raw)?;
     take(&mut server, raw.len())?;
-    let data = ": upto 40\r\n\r\nid: 41\r\ndata: {\"payload\":\r\ndata: {\"text\":\"中a\"}}\r\n\r\nid: 42\ndata: {\"payload\":{\"text\":\"x\"}}\n\n"
+    let data = ": upto 40\r\n\r\nid: 41\r\ndata: {\"seq\":41,\"payload\":\r\ndata: {\"text\":\"中a\"}}\r\n\r\nid: 42\ndata: {\"seq\":42,\"payload\":{\"text\":\"x\"}}\n\n"
         .as_bytes();
     let wire = [
         SSE_HEAD,
@@ -3203,7 +3204,8 @@ fn t10s2b_fix2_proxy_an_event_that_is_not_json_makes_its_request_invalid() -> R 
     let raw_request = get("/v1/events");
     let (mut client, mut server) = host.pair(&raw_request)?;
     take(&mut server, raw_request.len())?;
-    let events = b"id: 6\ndata: {\"payload\":{\"text\":\"ok\"}}\n\nid: 7\ndata: {not json\n\n";
+    let events =
+        b"id: 6\ndata: {\"seq\":6,\"payload\":{\"text\":\"ok\"}}\n\nid: 7\ndata: {not json\n\n";
     let wire = [SSE_HEAD, &chunk(events), b"0\r\n\r\n"].concat();
     server.write_all(&wire)?;
     // The barrier is the client's receipt of the last chunk (its facts are recorded right after its write).
@@ -3580,7 +3582,7 @@ def driver(proxy, k, enter, stable):
     attach = add('attach', attach_at, of=release)
     child = add('child', attach_at, of=attach, pid=tui['pid'])
     parsed = lines[add('out', stable, read_ns=stable, offset=1)]['mono_ns']
-    frame = add('frame', stable, of=phase, end='show_cup', size='80x24', cursor=[22, 2], editor='>')
+    frame = add('frame', stable, of=phase, end='show_cup', size='80x24', cursor=[22, 2], editor='>', event_seq=None)
     add('outcome', stable, of=frame, status='seen')
     add('settle', stable, of=attach, outcome='quiet', stable_mono_ns=parsed)
     published = add('tui', stable, of=child, **tui)
@@ -3835,7 +3837,8 @@ fn cache_run(drop_stream: bool, keep: &Path) -> R<(PathBuf, i64)> {
         &json_response(r#"{"items":[1,2,3]}"#),
     )?;
     let event = |id: u32| {
-        format!("id: {id}\ndata: {{\"payload\":{{\"text\":\"t{id}\"}}}}\n\n").into_bytes()
+        format!("id: {id}\ndata: {{\"seq\":{id},\"payload\":{{\"text\":\"t{id}\"}}}}\n\n")
+            .into_bytes()
     };
     let (mut client, mut server) = host.pair(&get("/v1/events?after=5"))?;
     take(&mut server, get("/v1/events?after=5").len())?;
