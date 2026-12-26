@@ -3893,7 +3893,9 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
     use std::time::Instant;
     let world = world::World::named("pending-mode")?;
     world.commit_project(&world::fixture_spec())?;
-    let team = world::Team::holding(
+    // The writer is at work until step 4 needs its end, the safe point (90 s at most).
+    let writer_end = world.root().join("writer-end");
+    let team = world::Team::holding_until(
         |turn| {
             if turn.state != "CREATED" {
                 return Vec::new();
@@ -3925,6 +3927,7 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
             None => None,
         },
         Duration::from_secs(90),
+        Some(writer_end.clone()),
     );
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -4221,7 +4224,13 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
             "retried 202 command_id must be accepted into commands"
         );
 
-        // 4. Safe point settles pending PLAN -> BUILD becomes PLAN.
+        // 4. Safe point settles pending PLAN -> BUILD becomes PLAN. Until then it was pending: the writer still ran.
+        assert_eq!(world.query(&writer)?, "1", "the writer ended before step 4");
+        assert_eq!(
+            world.query(&format!("SELECT mode FROM runs WHERE run_id = '{run}'"))?,
+            "BUILD"
+        );
+        std::fs::write(&writer_end, b"")?;
         world.wait(
             &format!("SELECT mode FROM runs WHERE run_id = '{run}'"),
             "PLAN",
@@ -5398,11 +5407,36 @@ fn test_007_01_pty_resume_picker_owns_enter_from_team_and_focus() -> R {
     outcome
 }
 
-/// One at a time: these PTY tests share no process environment, but each holds an in-process host.
+/// Four at a time: these PTY tests share nothing (each has a project, a home and a host of its own), but each keeps a host
+/// and a TUI at work and looks at them in bounded times.
 #[cfg(debug_assertions)]
-fn s4_slot() -> std::sync::MutexGuard<'static, ()> {
-    static SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    SLOT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+fn s4_slot() -> S4Slot {
+    let poisoned = std::sync::PoisonError::into_inner;
+    let mut taken = S4_TAKEN.lock().unwrap_or_else(poisoned);
+    while *taken == 4 {
+        taken = S4_FREED.wait(taken).unwrap_or_else(poisoned);
+    }
+    *taken += 1;
+    S4Slot
+}
+
+#[cfg(debug_assertions)]
+static S4_TAKEN: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+#[cfg(debug_assertions)]
+static S4_FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// One of the four, given back when dropped, a panic's unwind included.
+#[cfg(debug_assertions)]
+struct S4Slot;
+
+#[cfg(debug_assertions)]
+impl Drop for S4Slot {
+    fn drop(&mut self) {
+        *S4_TAKEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
+        S4_FREED.notify_one();
+    }
 }
 
 #[cfg(debug_assertions)]
