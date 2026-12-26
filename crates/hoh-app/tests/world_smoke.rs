@@ -152,29 +152,40 @@ fn a_worlds_scripts_run_on_its_own_python3_not_on_the_one_of_path() -> R {
     Ok(())
 }
 
-/// INTSPD2-R-201: an interpreter that ends under a script leaves no process behind, and the next script has another one.
+/// INTSPD2-R-201, R-300: an interpreter that ends under a script leaves no process behind, not the script's either, and
+/// the next script has another one.
 #[test]
-fn an_interpreter_that_ends_under_a_script_is_waited_for() -> R {
+fn an_interpreter_that_ends_under_a_script_ends_the_script_and_is_waited_for() -> R {
     let dir = tempfile::tempdir()?;
-    let named = dir.path().join("interpreter");
+    let (named, after) = (dir.path().join("named"), dir.path().join("after"));
+    // The signal goes by a descriptor of the parent, which is still the parent once that is open.
     let ended = world::python::run(
-        "import os, signal, sys
-open(sys.argv[1], 'w').write(str(os.getppid()))
-os.kill(os.getppid(), signal.SIGKILL)",
-        &[named.as_os_str()],
+        "import os, signal, sys, time
+parent = os.getppid()
+its = os.pidfd_open(parent)
+assert os.getppid() == parent
+open(sys.argv[1], 'w').write(f'{parent} {os.getpid()}')
+signal.pidfd_send_signal(its, signal.SIGKILL)
+time.sleep(1)
+open(sys.argv[2], 'w').close()",
+        &[named.as_os_str(), after.as_os_str()],
         "",
     );
     assert!(ended.is_err(), "{ended:?}");
-    let pid = std::fs::read_to_string(&named)?;
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+    let pids = std::fs::read_to_string(&named)?;
+    let (interpreter, _script) = pids.split_once(' ').ok_or("two pids")?;
+    let stat = std::fs::read_to_string(format!("/proc/{interpreter}/stat"));
     assert!(stat.is_err(), "still there: {stat:?}");
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(!after.exists(), "the script went on after its error");
     let next = world::python::run("print('NEXT')", &[], "")?;
     assert_eq!(next.stdout, b"NEXT\n", "{next:?}");
     Ok(())
 }
 
-/// INTSPD2-R-153, R-250, R-251: whatever an `import` does (it raises, ends the process, writes, moves it), it does in
-/// the script's own process, as with a started `python3 -c`, and the next script knows nothing of it.
+/// INTSPD2-R-153, R-250, R-251, R-301 to R-303: whatever an `import` does (it raises, ends the process, writes, moves
+/// it), of a module of any name, it does in the script's own process, as with a started `python3 -c`, and the next script
+/// knows nothing of it nor of the script before.
 #[test]
 fn an_exception_of_a_scripts_import_is_the_scripts_own_end() -> R {
     const CHILD: &str = "HOH_WORLD_PYTHON_IMPORTS";
@@ -186,6 +197,8 @@ fn an_exception_of_a_scripts_import_is_the_scripts_own_end() -> R {
         )?;
         std::fs::write(dir.path().join("ends.py"), "raise SystemExit(7)\n")?;
         std::fs::write(dir.path().join("dies.py"), "import os; os._exit(4)\n")?;
+        // The name of a standard module.
+        std::fs::write(dir.path().join("statistics.py"), "import dies\n")?;
         std::fs::write(dir.path().join("moves.py"), "import os; os.chdir('/')\n")?;
         std::fs::write(
             dir.path().join("says.py"),
@@ -208,6 +221,14 @@ fn an_exception_of_a_scripts_import_is_the_scripts_own_end() -> R {
         ("import says; print('NEXT')", 0, "UserWarning: a warning"),
         ("import moves, os; print(os.getcwd())", 0, ""),
         ("import os; print(os.getcwd())", 0, ""),
+        ("import statistics", 4, ""),
+        ("import this", 0, ""),
+        ("import sys; print('NEXT', 'this' in sys.modules)", 0, ""),
+        (
+            "import __main__; print([n for n in vars(__main__) if n[:2] != '__'])",
+            0,
+            "",
+        ),
         ("raise SystemExit('bye')", 1, "bye"),
         ("1 +", 1, "SyntaxError: invalid syntax"),
     ] {
