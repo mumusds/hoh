@@ -627,9 +627,10 @@ class T10S2CCloneChain(unittest.TestCase):
         known = {'hashlib', 'http.client', 'importlib.machinery', 'importlib.util', 'json', 'os', 'pathlib', 're', 'shutil',
                  'subprocess', 'sys', 'threading', 'time', 'urllib.parse', 'uuid',
                  'candidate_readback', 'collect', 'contextlib', 'deadline', 'judge', 'lifecycle', 'owned', 'phases', 'private',
-                 'proc', 'release', 'rss_poll', 'setup', 'signal', 'socket', 'tui_bind', 'tui_chain', 'tui_event', 'tui_judge',
-                 'tui_path', 'tui_setup', 'tui_windows', 'backfill_log'}
-        for name in ('tui_setup.py', 'tui_round.py', 'tui_windows.py', 'fixtures/t10_claude.py', 'fixtures/t10_codex'):
+                 'proc', 'release', 'rss_poll', 'setup', 'signal', 'socket', 'tui_bind', 'tui_chain', 'tui_detach', 'tui_event',
+                 'tui_judge', 'tui_path', 'tui_setup', 'tui_windows', 'backfill_log', 'ctypes', 'gc'}
+        for name in ('tui_setup.py', 'tui_round.py', 'tui_windows.py', 'tui_detach.py', 'lock_poll.py', 'fixtures/t10_claude.py',
+                     'fixtures/t10_codex'):
             source = PKG / name
             if name == 'tui_round.py' and not source.exists():
                 continue
@@ -1416,14 +1417,16 @@ class T10S2CRound(unittest.TestCase):
         """The round's subcase, its files' digests checked (the stand-in T05 record is no whole one)."""
         return self.collect._read_subcase(ev, ev / 'm4/tui-block/record.json')
 
-    def record(self, ev, deferred='S3-A'):
+    def record(self, ev, deferred='S3-A', detach=None):
+        """The round's record; its `detach` is not run, for the round's first failure if it has one, unless one is given."""
         import tui_judge
         record = self.sub(ev)['record']
         self.assertEqual(tui_judge.record_problems(record), [])
         self.assertEqual((record['gate'], record['mode']), (False, 'component'))
         for clause in DEFERRED:
             self.assertEqual(record['clauses'][clause], dict(status='NOT_RUN', reason=deferred))
-        self.assertEqual(record['detach'], dict(status='NOT_RUN', reason='S3-A'))
+        why = deferred if deferred != 'S3-A' else [*record['failures'], 'NOT_REACHED'][0].partition(':')[0]
+        self.assertEqual(record['detach'], detach or dict(status='NOT_RUN', reason=why))
         return record
 
     def reasons(self, record):
@@ -1965,17 +1968,38 @@ class T10S2CRound(unittest.TestCase):
         self.assertEqual([r['stop_error'] for r in json.loads(text)['resources']], ['SetupError'])
         self.assertNotIn('SECRET', text + ' '.join(self.said))
 
-    def test_s2c_the_session_goes_step_by_step_and_an_unbound_run_passes_no_clause(self):
+    def session(self, ev, left=()):
+        """The round's own session with a fake host, the eight detaches' steps noted (`left`: what they say is left of them) and the
+        main attach stood in for: (the round, what was asked, the steps)."""
         import tui_path, tui_setup
-        ev = self.evidence()
         host = FakeHost(self)
         host.history()
         priv = FakePrivate(self, host)
-        asked = {}
+        asked, steps = dict(commands=host.commands), []
 
         def plan(**kw):
             asked.update(kw, first=kw['served'](PART - 2, 4))
             return {}
+
+        class Eight:
+            """tui_detach.Eight: which of its steps the session takes, and when."""
+            def __init__(self, chain, _ledger):
+                self.chain, self.left = chain, left
+
+            def hold(self):
+                steps.append(('hold', self.chain.run_id))
+
+            def attach(self):
+                steps.append(('attach', self.chain.run_id))
+
+            def leave(self):
+                steps.append(('leave', self.chain.parts))
+
+            def bind(self, *_a):
+                steps.append(('bind', len(self.chain.parts)))
+
+            def files(self):
+                return {'detach.json': b'{}'}
 
         def drive(chain, d, _plan, _ledger, seen, _files):
             d.mkdir()
@@ -1988,23 +2012,44 @@ class T10S2CRound(unittest.TestCase):
                 mock.patch.object(tui_setup, 'slice_state', lambda *_a: 'populated' if priv.host_pid else 'empty'), \
                 mock.patch.object(self.round, '_given', lambda *_a: (project, FIXTURE_RUN)), \
                 mock.patch.object(tui_setup.CloneChain, 'command', lambda _self, argv, **_k: said_by_tool20(argv)), \
-                mock.patch.object(tui_path, 'block_expectations', plan), mock.patch.object(self.round, 'drive', drive):
+                mock.patch.object(tui_path, 'block_expectations', plan), mock.patch.object(self.round, 'drive', drive), \
+                mock.patch.object(self.round.tui_detach, 'Eight', Eight), \
+                mock.patch.object(self.round.tui_detach, 'verdict', lambda evidence, files: dict(
+                    status='PASS', on=[str(evidence), sorted(files)])):
             self.enterContext(hearing())
             this.guard.own()
             self.addCleanup(this.guard.release)
             this.run([], priv, '/b/hoh', '/b/m4', '/b/helper', owned.Owned('test-tui-block'))
+        return this, asked, steps
+
+    def test_t10s3a_what_is_left_of_the_eight_ends_the_round_before_the_main_attach(self):
+        ev = self.evidence()
+        this, asked, steps = self.session(ev, left=['the socket names'])
+        self.assertEqual([s[0] for s in steps], ['hold', 'attach', 'leave'])
+        self.assertNotIn('host', asked, 'the main attach was made')
         record = self.record(ev)
+        self.assertEqual(record['failures'], [
+            'TUI_STEP_FAILED: detach: something of the eight detaches did not end'], record['failures'])
+        self.assertTrue(this.blocked)
+
+    def test_s2c_the_session_goes_step_by_step_and_an_unbound_run_passes_no_clause(self):
+        ev = self.evidence()
+        this, asked, steps = self.session(ev)
+        # The eight are gone before the main attach; their verdict is the record's, and passes no more than another one does.
+        record = self.record(ev, detach=dict(status='FAIL', reason='RUN_NOT_BOUND', on=[str(ev), ['detach.json']]))
+        self.assertEqual(steps, [('hold', None), ('attach', RUN), ('leave', []), ('bind', this.seen['chain']['block']['parts'])])
+        self.assertIn('m4/tui-block/detach.json', [f['path'] for f in self.sub(ev)['files']])
         self.assertEqual((asked['block_id'], asked['run'], asked['reader_role'], asked['inputs'], asked['first']),
                          (BLOCK, RUN, 't10reader', 1000, b'AABB'))
         # Even with another Codex member before the Tool, the driver asks for Focus by role.
-        team = next(c['payload']['bindings'] for c in host.commands if c['kind'] == 'ConfigureTeam')
+        team = next(c['payload']['bindings'] for c in asked['commands'] if c['kind'] == 'ConfigureTeam')
         self.assertEqual(team.get('t10windows'), dict(agent='codex', prompt='builtin:reviewer'))
         self.assertEqual(team[asked['reader_role']], team['t10windows'])
         # /proc's start time is text, the judges' a number.
         self.assertEqual(record['identities']['host'], dict(pid=asked['host']['pid'],
                                                             start_time=int(asked['host']['start_time'])))
-        self.assertEqual(list(record['seconds']), ['prepare', 'producer', 'host', 'team', 'run', 'block', 'plan', 'driver',
-                                                   'bind', 'judge', 'other', 'cleanup'])
+        self.assertEqual(list(record['seconds']), ['prepare', 'producer', 'host', 'team', 'run', 'detach_attach', 'detach', 'block',
+                                                   'plan', 'driver', 'bind', 'judge', 'detach_judge', 'other', 'cleanup'])
         # No measured binary is there to replay the run: bound as invalid, and no clause passes on it.
         self.assertEqual(record['failures'], ['RUN_NOT_BOUND'])
         self.assertTrue(this.blocked)

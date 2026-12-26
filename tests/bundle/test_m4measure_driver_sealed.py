@@ -96,8 +96,7 @@ class T10S2BR6BFix1ClosedFields(unittest.TestCase):
         for kind, names in fields.items():
             self.assertEqual(names, declared[kind], kind)
             self.assertFalse(names & set(tui_path.BASE), kind)
-        # The kinds no driver writes yet are the detach's (S3-A).
-        self.assertEqual(set(declared) - set(fields), {'enter', 'restore', 'lock_held', 'lock_free'})
+        self.assertEqual(set(declared), set(fields))
         self.assertEqual(fields['registered'], {f.name for f in tui_path.REGISTRATION})
         # Each row names the line of tui.rs, or of its scenario's module, that writes the kind.
         for kind, name, at, _ in rows:

@@ -46,6 +46,9 @@ use std::time::{Duration, Instant};
 
 mod m4measure_bound;
 use m4measure_bound::BOUND;
+#[allow(clippy::unwrap_used, clippy::expect_used)] // as its two other users allow it
+mod m4measure_sweep;
+use m4measure_sweep::{Capture, Half, Verdict, all_edits, verdicts};
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -1001,18 +1004,35 @@ const BLOCK: &str = include_str!("m4measure_t10/component.py");
 
 /// What [`BLOCK`] says of one session with `inputs` a size on a block of `bytes`, its idle window `idle_s` seconds.
 fn block(inputs: u32, bytes: u64, idle_s: &str) -> R<Value> {
+    small_project(BLOCK, &[&inputs.to_string(), &bytes.to_string(), idle_s])
+}
+
+/// What `script` (after [`BOUND`]; argv: repo root hoh exe and `args`; m4measure_t10) says of its session on a small project.
+fn small_project(script: &str, args: &[&str]) -> R<Value> {
+    small_project_in(&std::env::temp_dir(), script, args)
+}
+
+/// [`small_project`] on the target's disk, as the round's is: a commit's flush is most of the time the host holds its writer
+/// (in the block a median of 19 ms of the holds from 3 ms on; on a tmpfs about 3 ms).
+fn small_project_on_disk(script: &str, args: &[&str]) -> R<Value> {
+    small_project_in(Path::new(env!("CARGO_TARGET_TMPDIR")), script, args)
+}
+
+fn small_project_in(dir: &Path, script: &str, args: &[&str]) -> R<Value> {
     let _one = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let root = tempfile::Builder::new().prefix("m4t10s2c-").tempdir()?;
+    let root = tempfile::Builder::new()
+        .prefix("m4t10s2c-")
+        .tempdir_in(dir)?;
     let output = Command::new("python3")
         .arg("-c")
-        .arg(format!("{BOUND}{BLOCK}"))
+        .arg(format!("{BOUND}{script}"))
         .arg(repository())
         .arg(root.path())
         .arg(env!("CARGO_BIN_EXE_hoh"))
         .arg(example()?)
-        .args([&inputs.to_string(), &bytes.to_string(), idle_s])
+        .args(args)
         .env(
             "PYTHONPATH",
             repository().join("crates/hoh-app/tests/m4measure_t10"),
@@ -1284,6 +1304,144 @@ fn t10s2c_the_rounds_sizes_on_a_small_project_are_recorded() -> R {
     for size in ["80x24", "180x40"] {
         assert_eq!(judged["input"]["paced"][size]["inputs"], 1000, "{size}");
     }
+    Ok(())
+}
+
+/// The eight detaches of S3-A R4 (after [`BOUND`]; argv: repo root hoh exe bytes keep).
+const DETACH: &str = include_str!("m4measure_t10/detach.py");
+
+/// S3-A R4, a record and no verdict: the eight detaches inside the round's own block (100 MiB) on a small project. Written
+/// under `HOH_M4T10_RECORD` when it is set.
+#[test]
+#[ignore = "the lead's record-only probe of the eight detaches (S3-A R4): release build, some minutes"]
+fn t10s3a_the_eight_detaches_on_a_small_project_are_recorded() -> R {
+    let own = tempfile::Builder::new().prefix("m4t10s3a-").tempdir()?;
+    let keep = std::env::var_os("HOH_M4T10_RECORD").map_or(own.path().to_owned(), PathBuf::from);
+    let at = keep.to_str().ok_or("a path")?;
+    let out = small_project_on_disk(DETACH, &[&(100u64 << 20).to_string(), at])?;
+    std::fs::write(keep.join("detach.json"), serde_json::to_vec_pretty(&out)?)?;
+    println!("detach: {out}");
+    assert_eq!(out["failure"], Value::Null, "{}", out["said"]);
+    detach_records_are_sealed(&keep.join("detach/1"))
+}
+
+/// Every edit (m4measure_sweep) of what only a detach writes, its three calls and its four lines, on one real run: the
+/// replay refuses it, or it is the call's own stamps, which no line has.
+fn detach_records_are_sealed(dir: &Path) -> R {
+    const STAMPS: &[m4measure_sweep::Equivalent] = &[
+        ("*", "ns", "the call's own stamp between its neighbours'"),
+        ("*", "pre", "the clock before the call: in no line"),
+    ];
+    const KINDS: [&str; 7] = [
+        "arm", "edge", "leave", "enter", "entered", "restore", "left",
+    ];
+    let cap = Capture {
+        name: "a detach",
+        dir: dir.to_owned(),
+        calls: "driver-calls.jsonl",
+        half: Half::Driver,
+    };
+    let recs = lines(&dir.join(cap.calls));
+    let kind = |r: &Value| {
+        let name = if r["k"] == "line" { "jk" } else { "k" };
+        r[name].as_str().unwrap_or_default().to_owned()
+    };
+    let (mut edits, _) = all_edits(&recs, STAMPS, 1)?;
+    edits.retain(|e| KINDS.contains(&kind(&recs[e.at]).as_str()));
+    for k in KINDS {
+        assert!(edits.iter().any(|e| kind(&recs[e.at]) == k), "no {k}");
+    }
+    let found = verdicts(&cap, &edits, &example()?)?;
+    let refused = found.iter().filter(|v| **v == Verdict::Refused).count();
+    println!(
+        "a detach's records: {} edits, {refused} refused",
+        edits.len()
+    );
+    let open: Vec<String> = edits
+        .iter()
+        .zip(&found)
+        .filter_map(|(e, v)| match v {
+            Verdict::Open(why) => Some(format!("{}: {why}", e.what)),
+            _ => None,
+        })
+        .collect();
+    assert!(open.is_empty(), "{}", open.join("\n"));
+    Ok(())
+}
+
+/// The round's own session and record (tui_round.py) on a small project, the eight detaches in it (after [`BOUND`]; argv: repo
+/// root hoh exe bytes inputs, then what is done to the eight).
+const ROUND: &str = include_str!("m4measure_t10/round.py");
+
+/// What [`ROUND`] says of one round with 40 inputs a size on the 100 MiB block, written under `HOH_M4T10_RECORD` when it is set.
+fn round(eight: &str) -> R<Value> {
+    let out = small_project_on_disk(ROUND, &[&(100u64 << 20).to_string(), "40", eight])?;
+    if let Some(record) = std::env::var_os("HOH_M4T10_RECORD") {
+        let to = Path::new(&record).join(format!("round-{eight}.json"));
+        std::fs::write(to, serde_json::to_vec_pretty(&out)?)?;
+    }
+    assert_eq!(out["problems"], json!([]), "{out}");
+    assert_eq!(out["slice"], "empty", "{out}");
+    let resources = out["resources"].as_array().ok_or("no resources")?;
+    assert!(resources.iter().all(|r| r["ended"] == true), "{out}");
+    // Whatever became of the eight, the main attach finds nothing of them, and the names of the socket as they were.
+    let before = &out["before_main"];
+    for nothing in ["alive", "units", "left"] {
+        assert_eq!(before[nothing], json!([]), "{nothing}: {before}");
+    }
+    assert_eq!(before["socket"]["m4px.sock"], Value::Null, "{before}");
+    if eight != "without" {
+        assert_eq!(before["socket"], before["of_host"], "{before}");
+    }
+    // It then runs to its end, and the sampler of the host and its TUI takes its first tick in its first slot.
+    assert_eq!(out["rss"]["first"]["slot"], 0, "{out}");
+    let record = &out["record"];
+    assert_eq!(record["failures"], json!([]), "{record}");
+    for clause in ["markers", "anchors", "cache"] {
+        assert_eq!(record["clauses"][clause]["status"], "PASS", "{record}");
+    }
+    // The record's decision is on published bytes, each named by its digest.
+    for (name, sha256) in out["published"].as_object().ok_or("no files")? {
+        assert_eq!(out["files"][name], *sha256, "{name}");
+    }
+    Ok(out)
+}
+
+/// S3-A R4, the whole chain: the round's eight detaches inside its block, judged with the round's other clauses.
+#[test]
+#[ignore = "the lead's round on a small project (S3-A R4): release build, some minutes"]
+fn t10s3a_the_round_judges_its_eight_detaches_on_a_small_project() -> R {
+    let out = round("all")?;
+    let detach = &out["record"]["detach"];
+    println!("detach: {detach}");
+    println!("seconds: {}", out["record"]["seconds"]);
+    assert_eq!(detach["status"], "PASS", "{detach}");
+    assert_eq!(detach["samples"], 8, "{detach}");
+    assert!(out["record"]["clocks"]["lock_poller"].is_object(), "{out}");
+    Ok(())
+}
+
+/// S3-A R4: one attach of the eight that fails fails that decision alone; nothing of the other seven is left, and the main
+/// attach is as it is without them.
+#[test]
+#[ignore = "the lead's round on a small project (S3-A R4): release build, some minutes"]
+fn t10s3a_one_failed_attach_of_the_eight_fails_their_decision_alone() -> R {
+    let out = round("fifth")?;
+    let detach = &out["record"]["detach"];
+    println!("detach: {detach}");
+    println!("seconds: {}", out["record"]["seconds"]);
+    assert_eq!(detach["status"], "FAIL", "{detach}");
+    assert_eq!(detach["reason"], "DETACH_NOT_MADE", "{detach}");
+    Ok(())
+}
+
+/// The same round with none of the eight: what the main attach and the host's memory are without them.
+#[test]
+#[ignore = "the lead's round on a small project (S3-A R4): release build, some minutes"]
+fn t10s3a_the_round_without_the_eight_is_the_measure_of_them() -> R {
+    let out = round("without")?;
+    println!("seconds: {}", out["record"]["seconds"]);
+    println!("rss: {}", out["rss"]);
     Ok(())
 }
 
@@ -3685,13 +3843,12 @@ fn t10s2b_fix3_proxy_a_command_body_after_an_early_response_is_read() -> R {
 
 // ---- DC-T10S2B-OBS r4: P4 and the real baselines of the detach and cache verdicts (R-500, R-508) -----------------
 
-/// A run's driver log built around a REAL proxy log (argv: repo spec): S2-B's driver has no detach step and no lock
-/// poller (S3-A writes the Enter, the restore and the lock window), so the driver half of these baselines is a log
-/// that conforms to the grammar, written here around the proxy's own lines: its begin at the proxy's, the proxy line
-/// naming the real proxy, the attach just before the first accept, the first screen and the stable instant at
-/// `stable`, and with `enter` the lock held from 50 ms before it, the Enter, the restore 300 ms and the TUI's exit
-/// 400 ms after it. Each run has its own driver and TUI identity (k). The spec: {runs: [{proxy, k, enter, stable}]};
-/// out: every run's model (invalid), cache verdict and detach sample, and the round's detach verdict (tuple of models).
+/// A run's driver log built around a REAL proxy log (argv: repo spec), written here by the grammar around the proxy's own lines:
+/// its begin at the proxy's, the proxy line naming the real proxy, the attach just before the first accept, the first screen and
+/// the stable instant at `stable`, and with `enter` the detach's lines (the Enter, the restore 3 ms and the TUI's own end 4 ms
+/// after it). Each run has its own driver and TUI identity (k); `tui`: the pid of its TUI instead, the process whose
+/// connections are its own. The spec: {runs: [{proxy, k, enter, stable, tui}]}; out: every run's model (invalid), cache verdict,
+/// detach sample and commands.
 /// A model is read_run's alone (Amendment 8 C15), so the two logs are placed in a bound directory, as every synthetic log of
 /// tests/bundle is (test_m4measure_rebound.placed): no run wrote these driver logs, and these models are no evidence.
 const SYNTH: &str = r##"
@@ -3701,7 +3858,7 @@ sys.path[:0] = [sys.argv[1] + '/scripts/product/m4measure', sys.argv[1] + '/test
 import tui_path
 from test_m4measure_rebound import placed
 MS = 1_000_000
-def driver(proxy, k, enter, stable):
+def driver(proxy, k, enter, stable, pid):
     p0 = proxy[0]
     accepts = [l['mono_ns'] for l in proxy if l['kind'] == 'accept']
     lines = []
@@ -3714,7 +3871,7 @@ def driver(proxy, k, enter, stable):
         return line['seq']
     t0 = p0['mono_ns']
     attach_at = min(accepts) - 1 if accepts else t0
-    tui = {'unit': f'hoh-m4-tui-synth-{k}.scope', 'pid': 2_100_000 + k, 'start_time': 1 + k}
+    tui = {'unit': f'hoh-m4-tui-synth-{k}.scope', 'pid': pid or 2_100_000 + k, 'start_time': 1 + k}
     add('begin', t0, pid=2_000_000 + k, start_time=1 + k, boot_id=p0['boot_id'], time_ns=p0['time_ns'],
         capture_cap=tui_path.DRIVER_CAPTURE_CAP, cap_option=False, capture='on')
     add('plan', t0, of=0, bound_ns=2000 * MS, settle_ns=300 * MS)
@@ -3733,35 +3890,32 @@ def driver(proxy, k, enter, stable):
     add('settle', stable, of=phase, outcome='quiet', stable_mono_ns=parsed)
     end = stable
     if enter is not None:
-        held = add('lock_held', enter - 50 * MS, of=0)
-        add('enter', enter, of=phase)
-        add('restore', enter + 300 * MS, of=child)
-        end = enter + 400 * MS
+        add('entered', enter, of=add('enter', enter, of=frame, choice='脱离', poll=0))
+        add('restore', enter + 3 * MS, of=child)
+        end = enter + 4 * MS
+        add('left', end, of=child, exit=0, signal=None, start_time=tui['start_time'])
     add('hangup', end - 1, of=0, master_closed=True)
     add('tui_exit', end, of=child, exit=0, signal=None, killed=False)
-    if enter is not None:
-        add('lock_free', end + 50 * MS, of=held)
     add('proxy_exit', max(end + 50 * MS, proxy[-1]['mono_ns']), of=proxy_line, exit=0, signal=None, killed=False)
     add('exit', 0, status=0)
     return lines
 spec = json.loads(sys.argv[2])
-models, out = [], {'runs': []}
+out = {'runs': []}
 for r in spec['runs']:
     proxy, refused = tui_path.read_proxy(Path(r['proxy']).parent)
     if refused:
         sys.exit(f'{r["proxy"]}: {refused}')
-    m = placed(proxy, driver(proxy, r['k'], r['enter'], r['stable']))
-    models.append(m)
+    m = placed(proxy, driver(proxy, r['k'], r['enter'], r['stable'], r['tui']))
     out['runs'].append({'invalid': list(m.invalid), 'cache': tui_path.cache_verdict(m),
                         'detach': tui_path.detach_sample(m), 'commands': tui_path.command_facts(m)})
-out['detach'] = tui_path.detach_verdict(tuple(models))
 print(json.dumps(out))
 "##;
 
-/// The SYNTH view of the runs (each: its proxy log, k, the Enter or none, the stable instant).
-fn synth(runs: &[(PathBuf, i64, Option<i64>, i64)]) -> R<Value> {
-    let spec = json!({"runs": runs.iter().map(|(p, k, enter, stable)| json!({
-        "proxy": p, "k": k, "enter": enter, "stable": stable})).collect::<Vec<_>>()});
+/// The SYNTH view of the runs (each: its proxy log, k, the Enter or none, the stable instant, its TUI's pid or none).
+type Synth = (PathBuf, i64, Option<i64>, i64, Option<u32>);
+fn synth(runs: &[Synth]) -> R<Value> {
+    let spec = json!({"runs": runs.iter().map(|(p, k, enter, stable, tui)| json!({
+        "proxy": p, "k": k, "enter": enter, "stable": stable, "tui": tui})).collect::<Vec<_>>()});
     let out = Command::new("python3")
         .args(["-c", SYNTH])
         .arg(repository())
@@ -3778,7 +3932,7 @@ fn synth(runs: &[(PathBuf, i64, Option<i64>, i64)]) -> R<Value> {
     if let Some(record) = std::env::var_os("HOH_M4T10_RECORD") {
         let to = Path::new(&record).join("synth");
         std::fs::create_dir_all(&to)?;
-        for (p, k, _, _) in runs {
+        for (p, k, ..) in runs {
             let name = format!(
                 "{}-{k}.jsonl",
                 p.parent()
@@ -3792,25 +3946,24 @@ fn synth(runs: &[(PathBuf, i64, Option<i64>, i64)]) -> R<Value> {
     Ok(view)
 }
 
-/// One detach run's proxy evidence on a real proxy (scripted host): a SendInput's client, with the host's ends in the
-/// writer's `shape`: `busy` (the host reads the command, the Enter, then its response 200 ms later), `idle` (the
-/// response before the Enter) or `fin` (round 4's fin.py: the host reads one byte and shuts its write side, the client
-/// sees the end and closes, the Enter, then the host drains the rest). The proxy log's path (kept in `keep`) and the
-/// Enter's instant on the shared CLOCK_MONOTONIC.
-fn detach_run(shape: &str, k: usize, keep: &Path) -> R<(PathBuf, i64)> {
+/// One command on a real proxy (scripted host): a SendInput's client, with the host's ends in `shape`: `answered` or `fin`
+/// (round 4's fin.py: the host reads one byte and shuts its write side, the client sees the end and closes, an instant, then the
+/// host drains the rest). The proxy log's path (kept in `keep`) and an instant on the shared CLOCK_MONOTONIC: after the answer,
+/// or between the client's close and the drain.
+fn command_run(shape: &str, keep: &Path) -> R<(PathBuf, i64)> {
     let host = Host::start()?;
-    let log = keep.join(format!("{shape}{k}")).join("proxy.jsonl");
+    let log = keep.join(shape).join("proxy.jsonl");
     std::fs::create_dir_all(log.parent().unwrap_or(keep))?;
     let proxy = Proxy::start_with_log(host.project(), &log, log.parent().unwrap_or(keep))?;
     let raw_request = big_command(
-        &format!("m4-{shape}-{k}"),
+        &format!("m4-{shape}"),
         if shape == "fin" { 300_000 } else { 200 },
     );
     let mut client = UnixStream::connect(host.project().join(".hoh/host.sock"))?;
     client.set_read_timeout(Some(Duration::from_secs(10)))?;
     client.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut server = host.accept()?;
-    let enter;
+    let at;
     if shape == "fin" {
         client.write_all(&raw_request)?;
         assert_eq!(take(&mut server, 1)?, raw_request[..1]);
@@ -3823,114 +3976,72 @@ fn detach_run(shape: &str, k: usize, keep: &Path) -> R<(PathBuf, i64)> {
         );
         drop(client);
         std::thread::sleep(Duration::from_millis(100));
-        enter = mono_ns();
+        at = mono_ns();
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(take(&mut server, raw_request.len() - 1)?, raw_request[1..]);
     } else {
         client.write_all(&raw_request)?;
         assert_eq!(take(&mut server, raw_request.len())?, raw_request);
         let answer = response(b"{}");
-        if shape == "idle" {
-            server.write_all(&answer)?;
-            assert_eq!(take(&mut client, answer.len())?, answer);
-            std::thread::sleep(Duration::from_millis(50));
-            enter = mono_ns();
-        } else {
-            std::thread::sleep(Duration::from_millis(50));
-            enter = mono_ns();
-            std::thread::sleep(Duration::from_millis(200));
-            server.write_all(&answer)?;
-            assert_eq!(take(&mut client, answer.len())?, answer);
-        }
+        server.write_all(&answer)?;
+        assert_eq!(take(&mut client, answer.len())?, answer);
+        at = mono_ns();
         drop(client);
     }
     drop(server);
-    // The driver stops its proxy after the TUI's exit (B8, R4 `run.stop_order`): here that exit is SYNTH's `tui_exit`,
-    // 400 ms after the Enter.
-    while mono_ns() <= enter + 400 * MS {
-        std::thread::sleep(Duration::from_millis(5));
+    // The driver stops its proxy after the TUI's exit (B8, R4 `run.stop_order`): here that exit is SYNTH's `tui_exit`, 4 ms
+    // after the instant.
+    while mono_ns() <= at + 5 * MS {
+        std::thread::sleep(Duration::from_millis(1));
     }
     let view = proxy.stop()?;
     assert_derived(&view);
-    Ok((log, enter))
+    Ok((log, at))
 }
 
-/// The five runs of one writer shape through SYNTH: the round's detach verdict.
-fn detach_round(shape: &str) -> R<Value> {
-    let keep = tempfile::Builder::new().prefix("m4t10s2b-dt-").tempdir()?;
-    let mut runs = Vec::new();
-    for k in 0..5 {
-        let (log, enter) = detach_run(shape, k, keep.path())?;
-        let first = lines(&log)
-            .iter()
-            .find(|l| l["kind"] == "accept")
-            .map_or(0, |l| int(&l["mono_ns"]));
-        runs.push((log, i64::try_from(k)?, Some(enter), first + MS));
-    }
-    let view = synth(&runs)?;
-    for r in view["runs"].as_array().into_iter().flatten() {
+/// The instant one millisecond after a proxy log's first connection.
+fn settled(log: &Path) -> i64 {
+    let first = lines(log).into_iter().find(|l| l["kind"] == "accept");
+    first.map_or(0, |l| int(&l["mono_ns"])) + MS
+}
+
+/// S3-A R4: the proxy names the process at the other end of each connection (SO_PEERCRED), and a detach's sample has every
+/// command of its own TUI and no other one's: the same real log, read for the process that sent the command and for another.
+#[test]
+fn t10s3a_a_command_is_the_tuis_whose_connection_sent_it() -> R {
+    let keep = tempfile::Builder::new().prefix("m4t10s3a-dt-").tempdir()?;
+    let (log, at) = command_run("answered", keep.path())?;
+    let stable = settled(&log);
+    let me = std::process::id();
+    let view = synth(&[
+        (log.clone(), 0, Some(at), stable, Some(me)),
+        (log, 1, Some(at), stable, None),
+    ])?;
+    let own = json!([{"name": "SendInput", "command_id": "m4-answered"}]);
+    for (k, commands) in [(0, own), (1, json!([]))] {
+        let r = &view["runs"][k];
         assert_eq!(r["invalid"], json!([]), "{r}");
+        assert_eq!(r["detach"]["commands"], commands, "{r}");
+        assert_eq!(r["detach"]["choice"], "脱离", "{r}");
     }
-    Ok(view)
-}
-
-/// R-508 (real baseline, busy writer): a SendInput the host answers 200 ms after the Enter is outstanding at it; five
-/// real proxy runs (one command each) with the S3-A instants around them: the detach verdict is PASS.
-#[test]
-fn t10s2b_fix4_detach_baseline_a_busy_writer_passes() -> R {
-    let view = detach_round("busy")?;
-    assert_eq!(view["detach"]["status"], "PASS", "{}", view["detach"]);
-    for r in view["runs"].as_array().into_iter().flatten() {
-        assert!(
-            r["detach"]["send_input"]["response_mono_ns"].is_i64(),
-            "{r}"
-        );
-        assert_eq!(r["commands"]["attempts"][0]["ended_by"], "body", "{r}");
-    }
-    Ok(())
-}
-
-/// R-508 (real baseline, idle writer): the host answered the SendInput before the Enter: no SendInput outstanding, the
-/// detach verdict is OBSERVATION_INVALID (the busy proof fails), never a PASS.
-#[test]
-fn t10s2b_fix4_detach_baseline_an_idle_writer_is_not_busy() -> R {
-    let view = detach_round("idle")?;
-    let verdict = &view["detach"];
-    assert_eq!(
-        (&verdict["status"], &verdict["reason"], &verdict["busy"]),
-        (
-            &json!("FAIL"),
-            &json!("OBSERVATION_INVALID"),
-            &json!("no SendInput outstanding at the Enter")
-        ),
-        "{verdict}"
-    );
     Ok(())
 }
 
 /// P4 (R-500, round 4's fin.py): the host's FIN first, passed on to the client, then the client's full close, then the
-/// Enter, then the drain: no response can still come after the FIN passed on, so the request ends there (`host_close`)
-/// and the drain is only its upload's completion; at the Enter no SendInput is outstanding and the five runs' detach
-/// verdict is not PASS (the round-4 candidate ended the request at the drain: PASS).
+/// drain: no response can still come after the FIN passed on, so the request ends there (`host_close`) and the drain is
+/// only its upload's completion (the round-4 candidate ended the request at the drain).
 #[test]
-fn t10s2b_fix4_p4_a_command_nobody_can_await_is_not_a_busy_writer() -> R {
-    let view = detach_round("fin")?;
-    for r in view["runs"].as_array().into_iter().flatten() {
-        let a = &r["commands"]["attempts"][0];
-        assert_eq!(a["ended_by"], "host_close", "{r}");
-        assert!(
-            int(&a["end_mono_ns"]) < int(&r["detach"]["enter_mono_ns"]),
-            "{r}"
-        );
-        assert!(
-            int(&a["upload_done_mono_ns"]) > int(&r["detach"]["enter_mono_ns"]),
-            "{r}"
-        );
-        assert!(r["detach"]["send_input"].is_null(), "{r}");
-    }
-    let verdict = &view["detach"];
-    assert_ne!(verdict["status"], "PASS", "{verdict}");
-    assert_eq!(verdict["reason"], "OBSERVATION_INVALID", "{verdict}");
+fn t10s2b_fix4_p4_a_command_nobody_can_await_ends_at_the_hosts_fin() -> R {
+    let keep = tempfile::Builder::new().prefix("m4t10s2b-dt-").tempdir()?;
+    let (log, at) = command_run("fin", keep.path())?;
+    let stable = settled(&log);
+    let view = synth(&[(log, 0, Some(at), stable, None)])?;
+    let r = &view["runs"][0];
+    assert_eq!(r["invalid"], json!([]), "{r}");
+    let a = &r["commands"]["attempts"][0];
+    assert_eq!(a["ended_by"], "host_close", "{r}");
+    assert!(int(&a["end_mono_ns"]) < at, "{r}");
+    assert!(int(&a["upload_done_mono_ns"]) > at, "{r}");
     Ok(())
 }
 
@@ -4022,7 +4133,10 @@ fn t10s2b_fix4_cache_baselines_pass_and_an_sse_drop_replays() -> R {
         .tempdir()?;
     let (log, stable) = cache_run(false, keep.path())?;
     let (drop_log, drop_stable) = cache_run(true, keep.path())?;
-    let view = synth(&[(log, 0, None, stable), (drop_log, 1, None, drop_stable)])?;
+    let view = synth(&[
+        (log, 0, None, stable, None),
+        (drop_log, 1, None, drop_stable, None),
+    ])?;
     let runs = view["runs"].as_array().cloned().unwrap_or_default();
     assert_eq!(runs.len(), 2, "{view}");
     for r in &runs {

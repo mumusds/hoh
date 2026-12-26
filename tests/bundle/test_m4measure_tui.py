@@ -471,23 +471,70 @@ def command(name, command_id):
     return {'name': name, 'command_id': command_id}
 
 
-def send_id(enter):
-    return f'send@{enter}'
+LOCK_HOST, LOCK_FILE = 4000, '00:25:131843411'
+PARTS = list(range(101, 501))                     # the seqs of the block's parts
 
 
-def detach_sample(enter=10 * S, took=400 * MS, restore=None, lock=None, send=None, commands=None):
-    """One detach sample: its own id and fresh TUI (pid, start_time) (R-107), and the one logical SendInput by its
-    command id (strict reading 3 refined); all derived from the Enter's time, so a replaced sample keeps its slot."""
-    return {'id': f'detach@{enter}', 'tui': {'pid': 1000 + enter // S, 'start_time': 10_000 + enter // S},
-            'enter_mono_ns': enter, 'exit_mono_ns': enter + took, 'restore_mono_ns': enter + (took if restore is None else restore),
-            'lock': {'held_from_mono_ns': enter - 200 * MS, 'held_until_mono_ns': enter + 2 * S} if lock is None else lock,
-            'send_input': {'command_id': send_id(enter), 'start_mono_ns': enter - 50 * MS, 'response_mono_ns': None}
-            if send is None else send,
-            'commands': [command('SendInput', send_id(enter))] if commands is None else commands}
+def lock_text(pid=LOCK_HOST, kind='WRITE', file=LOCK_FILE, start=120, end=120, waits=False):
+    """A line of /proc/locks without its running number (fs/locks.c lock_get_status)."""
+    return f'{"-> " if waits else ""}POSIX  ADVISORY  {kind} {pid} {file} {start} {end}'
 
 
-def detach_samples(n=5):
-    return [detach_sample(enter=(10 + 5 * k) * S) for k in range(n)]
+def detach_sample(k=0, enter=None, took=4 * MS, restore=MS, commands=()):
+    """One of the eight (S3-A R4): its own TUI, the Enter on the menu's choice, the TUI's own end and the screen's, and the
+    Run's watermark read before its turn and after its end (ten parts of the block between them). `lock_rows` gives it `poll`."""
+    enter = (10 + k) * S if enter is None else enter
+    end = enter + max(took, restore)
+    return {'id': f'detach-{k}', 'tui': {'pid': 1000 + k, 'start_time': 10_000 + k}, 'choice': '脱离', 'poll': None,
+            'enter_mono_ns': enter, 'entered_mono_ns': enter + 10_000, 'exit_mono_ns': enter + took,
+            'restore_mono_ns': enter + restore, 'exit': 0, 'signal': None, 'commands': list(commands),
+            'before': {'start_mono_ns': enter - 300 * MS, 'end_mono_ns': enter - 299 * MS, 'watermark': 110 + 20 * k},
+            'after': {'start_mono_ns': end + MS, 'end_mono_ns': end + 2 * MS, 'watermark': 120 + 20 * k}}
+
+
+def detach_samples(n=8):
+    return [detach_sample(k) for k in range(n)]
+
+
+HOLD = (-4 * MS, 2 * MS)      # the lock held from 4 ms before the Enter until 2 ms after it
+
+
+def lock_rows(samples, holds=None, text=None, step=500_000, without=lambda k, at: False):
+    """lock_poll.py's journal of these samples, whose `poll` it sets: a poll every `step` from 6 ms before each Enter to 6 ms
+    after it, 20 us long; the lock held in each sample's `holds` (HOLD, from the Enter; None: never) by the owner `text`
+    says; each TUI armed 5 ms before its Enter. `without(k, at)`: a poll that was not made."""
+    holds, text = holds or {}, text or {}
+    rows, sets, polls, waiting = [], {}, [], []
+    times = {}
+    for k, s in enumerate(samples):
+        for j in range(-12, 13):
+            if not without(k, j * step):
+                times.setdefault(s['enter_mono_ns'] + j * step, k)
+    armed, since = set(), None
+    for a in sorted(times):
+        owner = None
+        for k, s in enumerate(samples):
+            hold, at = holds.get(k, HOLD), a - s['enter_mono_ns']
+            if hold is not None and hold[0] <= at and at + 20_000 <= hold[1]:
+                owner = text.get(k, lock_text())
+        held = () if owner is None else (owner,)
+        if held not in sets:
+            sets[held] = len(sets)
+            rows.append({'set': sets[held], 'locks': list(held)})
+        n = len(polls)
+        polls.append(a)
+        rows.append([a, a + 20_000, sets[held]])
+        for k, s in enumerate(samples):
+            if k not in armed and -6 * MS <= a - s['enter_mono_ns'] and a - s['enter_mono_ns'] >= -5 * MS:
+                armed.add(k)
+                waiting.append(k)
+        since = None if not held else a if since is None else since
+        if waiting and since is not None and a - since >= 3 * MS:
+            k = waiting.pop(0)
+            tui = samples[k]['tui']['pid']
+            rows += [{'arm': tui, 'mono_ns': a + 21_000}, {'edge': tui, 'poll': n, 'mono_ns': a + 22_000}]
+            samples[k]['poll'] = n
+    return {'host': LOCK_HOST, 'file': LOCK_FILE, 'rows': rows}
 
 
 DETACH_CLOCKS = {'driver': CLOCK, 'lock_poller': CLOCK, 'proxy': CLOCK}   # every source of a round without a load agent
@@ -501,6 +548,12 @@ def starts(kind, reader, n=3):
 
 READERS = {'timer': TIMER, 'renderer': TUI, 'agent': AGENT}   # a round that declares a load agent
 NO_AGENT = {'timer': TIMER, 'renderer': TUI}                  # a round that declares none
+
+
+def detach_clause(samples, clocks=DETACH_CLOCKS, readers=NO_AGENT, *, parts=PARTS, **locks):
+    """tui_judge.detach_clause on `samples` with the poller's journal of them (of eight others when there is none)."""
+    held = [s for s in samples if isinstance(s.get('tui'), dict) and s['tui'].get('pid')] or detach_samples()
+    return tui_judge.detach_clause(samples, lock_rows(held, **locks), list(parts), clocks, readers)
 
 
 class T10S2TuiJudge(unittest.TestCase):
@@ -966,56 +1019,46 @@ class T10S2TuiJudge(unittest.TestCase):
         self.assertEqual(self.reason(tui_judge.cache_clause(cache([bad]))), ('FAIL', 'OBSERVATION_INVALID'))
         self.assertEqual(self.reason(tui_judge.cache_clause({'requests': []})), ('FAIL', 'OBSERVATION_INVALID'))
 
-    # -- P11 (Q11)
+    # -- P11 (S3-A R4; its busy proof and its other rules: test_m4measure_detach.py)
     def test_s3_detach_above_one_second_fails(self):
-        self.assertEqual(tui_judge.detach_clause(detach_samples(), DETACH_CLOCKS, NO_AGENT)['status'], 'PASS')
-        at_limit = detach_samples()
-        at_limit[2] = detach_sample(enter=20 * S, took=S)   # "≤1s": inclusive
-        got = tui_judge.detach_clause(at_limit, DETACH_CLOCKS, NO_AGENT)
-        self.assertEqual((got['status'], got['max_ns']), ('PASS', S), got)
-        for sample in (detach_sample(enter=20 * S, took=S + 1),
-                       detach_sample(enter=20 * S, took=300 * MS, restore=S + 1)):   # the later of exit and restore
-            with self.subTest(sample=sample):
+        self.assertEqual(detach_clause(detach_samples())['status'], 'PASS', detach_clause(detach_samples()))
+        for at_limit in (dict(took=S), dict(restore=S)):   # "≤1s": inclusive
+            samples = detach_samples()
+            samples[7] = detach_sample(7, **at_limit)
+            got = detach_clause(samples)
+            self.assertEqual((got['status'], got['max_ns']), ('PASS', S), got)
+        for over in (dict(took=S + 1), dict(took=300 * MS, restore=S + 1)):   # the later of exit and restore
+            with self.subTest(over=over):
                 samples = detach_samples()
-                samples[2] = sample
-                got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
-                self.assertEqual((self.reason(got), got['sample'], got['duration_ns']), (('FAIL', 'DETACH_LATENCY'), 2, S + 1), got)
+                samples[7] = detach_sample(7, **over)
+                got = detach_clause(samples)
+                self.assertEqual((self.reason(got), got['sample'], got['duration_ns']), (('FAIL', 'DETACH_LATENCY'), 7, S + 1), got)
 
-    def test_s3_detach_without_the_lock_held_is_observation_invalid(self):
-        enter = 20 * S
-        for kw in ({'lock': {'held_from_mono_ns': enter - MS, 'held_until_mono_ns': enter + 399 * MS}},   # released early
-                   {'lock': {'held_from_mono_ns': enter + 1, 'held_until_mono_ns': enter + 2 * S}},       # taken late
-                   {'lock': {}},
-                   {'send': {'command_id': send_id(enter), 'start_mono_ns': enter - 50 * MS, 'response_mono_ns': enter}},  # answered by then
-                   {'send': {'command_id': send_id(enter), 'start_mono_ns': enter + 1, 'response_mono_ns': None}},         # sent after
-                   {'send': {}}):
-            with self.subTest(kw=kw):
-                samples = detach_samples()
-                samples[2] = detach_sample(enter=enter, **kw)
-                got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
-                self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'OBSERVATION_INVALID'), 2), got)
-
-    def test_s3_detach_that_sent_pause_or_cancel_fails(self):
-        send = command('SendInput', send_id(30 * S))
-        for commands in ([send, command('PauseRun', 'pause-1')], [send, command('CancelRun', 'cancel-1')],
-                         [command('CancelRun', 'cancel-1')], []):
+    def test_s3_a_detach_that_sent_a_command_fails(self):
+        for commands in ([command('SendInput', 'send-1')], [command('PauseRun', 'pause-1')], [command('CancelRun', 'cancel-1')]):
             with self.subTest(commands=commands):
                 samples = detach_samples()
-                samples[4] = detach_sample(enter=30 * S, commands=commands)
-                got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
+                samples[4] = detach_sample(4, commands=commands)
+                got = detach_clause(samples)
                 self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'DETACH_COMMAND'), 4), got)
+        for commands in (['SendInput'], [{'name': 'SendInput'}], [command('SendInput', '')], [command('', 'send-1')], None):
+            with self.subTest(commands=commands):
+                samples = detach_samples()
+                samples[2]['commands'] = commands
+                got = detach_clause(samples)
+                self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'SAMPLE_INVALID'), 2), got)
 
     def test_s3_fewer_detach_samples_than_ruled_fail(self):
-        for n in (0, 4, 6):
+        for n in (0, 7, 9):
             with self.subTest(n=n):
-                got = tui_judge.detach_clause(detach_samples(n), DETACH_CLOCKS, NO_AGENT)
-                self.assertEqual((self.reason(got), got['count'], got['required']), (('FAIL', 'DETACH_SAMPLE_COUNT'), n, 5), got)
+                got = detach_clause(detach_samples(n))
+                self.assertEqual((self.reason(got), got['count'], got['required']), (('FAIL', 'DETACH_SAMPLE_COUNT'), n, 8), got)
 
     def test_s2_detach_times_on_another_clock_fail_clock_identity(self):
         for clocks in (dict(DETACH_CLOCKS, lock_poller=dict(CLOCK, boot_id='b2')), dict(DETACH_CLOCKS, proxy=None),
                        {'lock_poller': CLOCK}):
             with self.subTest(clocks=clocks):
-                self.assertEqual(self.reason(tui_judge.detach_clause(detach_samples(), clocks, NO_AGENT)), ('FAIL', 'CLOCK_IDENTITY'))
+                self.assertEqual(self.reason(detach_clause(detach_samples(), clocks, NO_AGENT)), ('FAIL', 'CLOCK_IDENTITY'))
 
     def test_s3_detach_needs_the_clock_of_every_source(self):
         # S2A-R-106: the clock identities of the driver, the proxy and the lock poller each present and all equal (the
@@ -1026,20 +1069,20 @@ class T10S2TuiJudge(unittest.TestCase):
                                 (NO_AGENT, {'driver': CLOCK, 'lock_poller': CLOCK}), (NO_AGENT, {'proxy': CLOCK, 'lock_poller': CLOCK}),
                                 (READERS, dict(DETACH_CLOCKS, agent=None)), (READERS, dict(DETACH_CLOCKS, agent=dict(CLOCK, boot_id='b2')))):
             with self.subTest(clocks=clocks):
-                self.assertEqual(self.reason(tui_judge.detach_clause(detach_samples(), clocks, readers)), ('FAIL', 'CLOCK_IDENTITY'))
-        self.assertEqual(tui_judge.detach_clause(detach_samples(), dict(DETACH_CLOCKS, agent=dict(CLOCK)), READERS)['status'], 'PASS')
+                self.assertEqual(self.reason(detach_clause(detach_samples(), clocks, readers)), ('FAIL', 'CLOCK_IDENTITY'))
+        self.assertEqual(detach_clause(detach_samples(), dict(DETACH_CLOCKS, agent=dict(CLOCK)), READERS)['status'], 'PASS')
 
     def test_s3_detach_end_points_come_after_the_enter(self):
         # S2A-R-106: the TUI's exit and the screen's restore each come after t_enter; the later of the two hid an end
         # point at or before the Enter (Codex's exitBeforeEnter, restoreBeforeEnter): CLOCK_ORDER.
-        enter = 20 * S
+        enter = 12 * S
         for exit_ns, restore_ns, want in ((enter - 1, enter + 300 * MS, 'FAIL'), (enter + 300 * MS, enter - 1, 'FAIL'),
                                           (enter, enter + 300 * MS, 'FAIL'), (enter + 300 * MS, enter, 'FAIL'),
                                           (enter + 1, enter + 1, 'PASS')):
             with self.subTest(exit_ns=exit_ns, restore_ns=restore_ns):
                 samples = detach_samples()
-                samples[2] = dict(detach_sample(enter=enter), exit_mono_ns=exit_ns, restore_mono_ns=restore_ns)
-                got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
+                samples[2] = dict(detach_sample(2), exit_mono_ns=exit_ns, restore_mono_ns=restore_ns)
+                got = detach_clause(samples)
                 self.assertEqual(self.reason(got), (want, None if want == 'PASS' else 'CLOCK_ORDER'), got)
                 if want == 'FAIL':
                     self.assertEqual(got['sample'], 2, got)
@@ -1047,23 +1090,23 @@ class T10S2TuiJudge(unittest.TestCase):
     def test_s3_detach_exit_and_restore_both_at_the_enter_fail_clock_order(self):
         # S2A-R-304, kills X13 (both end points equal to the Enter accepted): an exit and a restore at the Enter's own
         # instant are not after it: CLOCK_ORDER, as either one alone.
-        enter = 20 * S
+        enter = 12 * S
         samples = detach_samples()
-        samples[2] = dict(detach_sample(enter=enter), exit_mono_ns=enter, restore_mono_ns=enter)
-        got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
+        samples[2] = dict(detach_sample(2), exit_mono_ns=enter, restore_mono_ns=enter)
+        got = detach_clause(samples)
         self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'CLOCK_ORDER'), 2), got)
 
     def test_s3_detach_samples_are_distinct_observations(self):
-        # S2A-R-107: five copies of one sample are one observation (Codex's repeated: PASS, samples=5). Each sample
+        # S2A-R-107: copies of one sample are one observation (Codex's repeated: PASS). Each sample
         # carries its own id and its fresh TUI's (pid, start_time); an equal id or an equal TUI is DETACH_SAMPLE_DUPLICATE.
-        one = detach_sample(enter=10 * S)
-        got = tui_judge.detach_clause([copy.deepcopy(one) for _ in range(5)], DETACH_CLOCKS, NO_AGENT)
+        one = detach_sample()
+        got = detach_clause([copy.deepcopy(one) for _ in range(8)])
         self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'DETACH_SAMPLE_DUPLICATE'), 1), got)
         for key in ('id', 'tui'):
             with self.subTest(same=key):
                 samples = detach_samples()
                 samples[3][key] = copy.deepcopy(samples[1][key])
-                got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
+                got = detach_clause(samples)
                 self.assertEqual((self.reason(got), got['sample'], got['of'], got['same']),
                                  (('FAIL', 'DETACH_SAMPLE_DUPLICATE'), 3, 1, key), got)
         # Without its id or its TUI identity a sample is no observation of its own.
@@ -1071,61 +1114,25 @@ class T10S2TuiJudge(unittest.TestCase):
                        lambda s: s.update(tui=None), lambda s: s.update(tui={'pid': 0, 'start_time': 1})):
             samples = detach_samples()
             change(samples[2])
-            got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
+            got = detach_clause(samples)
             self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'SAMPLE_INVALID'), 2), got)
 
     def test_s3_detach_a_reused_pid_with_another_start_time_is_another_tui(self):
         # S2A-R-304, kills X07 (a duplicate by pid alone): a TUI is (pid, start_time), so a later TUI that got an earlier
-        # one's pid back is another process and its sample counts: five samples, PASS.
+        # one's pid back is another process and its sample counts: eight samples, PASS.
         samples = detach_samples()
         samples[3]['tui'] = {'pid': samples[1]['tui']['pid'], 'start_time': samples[1]['tui']['start_time'] + 1}
-        got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
-        self.assertEqual((got['status'], got['samples']), ('PASS', 5), got)
+        got = detach_clause(samples)
+        self.assertEqual((got['status'], got['samples']), ('PASS', 8), got)
 
     def test_s3_detach_samples_with_equal_enter_times_both_count(self):
         # S2A-R-304, kills X18 (samples merged on equal times): a sample is its own id and its own TUI, not its times;
-        # two samples of distinct id and TUI with the same Enter instant both count: five samples, PASS.
+        # two samples of distinct id and TUI with the same Enter instant both count: eight samples, PASS.
         samples = detach_samples()
-        samples[3] = dict(detach_sample(enter=samples[1]['enter_mono_ns']), id='detach@again',
+        samples[3] = dict(detach_sample(3, enter=samples[1]['enter_mono_ns']), id='detach-again',
                           tui={'pid': 4321, 'start_time': 98765})
-        got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
-        self.assertEqual((got['status'], got['samples']), ('PASS', 5), got)
-
-    def test_s3_detach_counts_one_logical_sendinput_by_command_id(self):
-        # Strict reading 3 refined: exactly one logical SendInput, the one outstanding at t_enter (by command id);
-        # transport retries of that id count once; two command ids, or a SendInput of another id, are DETACH_COMMAND
-        # (kills N20: a duplicate SendInput accepted).
-        enter = 20 * S
-        own = command('SendInput', send_id(enter))
-        samples = detach_samples()
-        samples[2] = detach_sample(enter=enter, commands=[own, dict(own), dict(own)])
-        self.assertEqual(tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)['status'], 'PASS')
-        for commands in ([own, command('SendInput', 'send-other')], [command('SendInput', 'send-other')],
-                         [own, command('PauseRun', send_id(enter))]):
-            with self.subTest(commands=commands):
-                samples = detach_samples()
-                samples[2] = detach_sample(enter=enter, commands=commands)
-                got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
-                self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'DETACH_COMMAND'), 2), got)
-        for commands in (['SendInput'], [{'name': 'SendInput'}], [command('SendInput', '')], [command('', send_id(enter))]):
-            with self.subTest(commands=commands):
-                samples = detach_samples()
-                samples[2] = detach_sample(enter=enter, commands=commands)
-                got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
-                self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'SAMPLE_INVALID'), 2), got)
-        samples = detach_samples()
-        samples[2] = detach_sample(enter=enter, send={'start_mono_ns': enter - MS, 'response_mono_ns': None})   # no id
-        got = tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)
-        self.assertEqual((self.reason(got), got['sample']), (('FAIL', 'OBSERVATION_INVALID'), 2), got)
-
-    def test_s3_detach_busy_proof_is_inclusive_at_both_ends(self):
-        # Kills N02 (a lock released exactly at the end refused) and N03 (a SendInput sent exactly at the Enter
-        # refused): the lock held over [t_enter, end] and the SendInput started at or before the Enter include equality.
-        enter, took = 20 * S, 400 * MS
-        samples = detach_samples()
-        samples[2] = detach_sample(enter=enter, took=took, lock={'held_from_mono_ns': enter, 'held_until_mono_ns': enter + took},
-                                   send={'command_id': send_id(enter), 'start_mono_ns': enter, 'response_mono_ns': None})
-        self.assertEqual(tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT)['status'], 'PASS')
+        got = detach_clause(samples)
+        self.assertEqual((got['status'], got['samples']), ('PASS', 8), got)
 
     # -- R-106
     def test_s2_roles_of_one_process_fail_role_identity(self):
@@ -1179,10 +1186,10 @@ class T10S2TuiJudge(unittest.TestCase):
 
     def both(self, clocks, readers):
         """start_identity('input') and detach_clause on ONE clocks table and ONE readers dict, each on facts that pass
-        otherwise (the timer read every start; five distinct detach samples); neither changes them."""
+        otherwise (the timer read every start; eight distinct detach samples); neither changes them."""
         before = copy.deepcopy((clocks, readers))
         start = tui_judge.start_identity('input', starts('input', TIMER), readers, clocks)
-        detach = tui_judge.detach_clause(detach_samples(), clocks, readers)
+        detach = detach_clause(detach_samples(), clocks, readers)
         self.assertEqual((clocks, readers), before)
         return start, detach
 
@@ -1349,7 +1356,7 @@ class T10S2TuiJudge(unittest.TestCase):
         # DC-T10S2A-CLOCKS D3: the identities declare the load agent (null: none in this round) and the clocks carry a
         # key for every required source of those identities.
         return {'gate': False, 'mode': 'component', 'clauses': clauses,
-                'detach': tui_judge.detach_clause(detach_samples(), DETACH_CLOCKS, NO_AGENT),
+                'detach': detach_clause(detach_samples()),
                 'identities': {'timer': TIMER, 'renderer': TUI, 'host': None, 'agent': None},
                 'clocks': {'driver': CLOCK, 'proxy': CLOCK, 'lock_poller': CLOCK, 'sampler': CLOCK, 'agent': None},
                 'seconds': {'attach': 1.25, 'session': 0}, 'failures': []}
@@ -1512,7 +1519,7 @@ class T10S2TuiJudge(unittest.TestCase):
                      'markers': lambda: tui_judge.marker_clause({'nonce': NONCE, 'reaches': rs}),
                      'anchors': lambda: tui_judge.anchor_clause(facts),
                      'cache': lambda: tui_judge.cache_clause(cache([page('body', 0, MS, headers=bad)])),
-                     'detach': lambda: tui_judge.detach_clause(samples, DETACH_CLOCKS, NO_AGENT),
+                     'detach': lambda: detach_clause(samples),
                      'start': lambda: tui_judge.start_identity('input', starts_nan, READERS, {'driver': CLOCK})}
             for name, call in calls.items():
                 with self.subTest(bad=bad, evaluator=name):
@@ -1661,8 +1668,9 @@ class ProxyLog(Log):
 
     HEAD = 60   # a synthetic response head's wire bytes (B4: a response's wire_bytes are its head and its body)
 
-    def __init__(self, at=1 * S, ident=PROXY_ID):
+    def __init__(self, at=1 * S, ident=PROXY_ID, peer=500):
         super().__init__()
+        self.peer = peer                 # the process that connects: DriverLog's first TUI
         self.read, self.written = {}, {}
         self.conn_of, self.decoded, self.open, self.sums = {}, {}, {}, {}
         self.add('begin', at, pid=ident[0], start_time=ident[1], boot_id=BOOT_ID, time_ns=TIME_NS)
@@ -1674,6 +1682,8 @@ class ProxyLog(Log):
             fields.setdefault('capture_cap', tui_path.CAPTURE_CAP)
             fields.setdefault('cap_option', False)
             fields.setdefault('capture', 'on')
+        elif kind == 'accept':
+            fields.setdefault('peer', self.peer)
         elif kind == 'response':
             fields.setdefault('framing', 'chunked')
             fields.setdefault('declared_len', None)
@@ -1706,8 +1716,8 @@ class ProxyLog(Log):
             self.sums[self.conn_of[of]]['wire'] += fields['wire_bytes']
         return seq
 
-    def conn(self, at=None):
-        c = self.add('accept', at)
+    def conn(self, at=None, **peer):
+        c = self.add('accept', at, **peer)
         self.add('connect', of=c)
         self.read[c] = self.written[c] = 0
         return c
@@ -1763,14 +1773,15 @@ class ProxyLog(Log):
 
 class DriverLog(Log):
     """tui.rs's log: the driver, its plan and proxy, the release, phases, the attach and first screen, the TUI
-    published and registered, inputs with their chunks, frames, outcomes, settles and checks, the detach's instants
-    (S3-A's), the teardown."""
+    published and registered, inputs with their chunks, frames, outcomes, settles and checks, the detach's lines
+    (tui/detach.rs), the teardown."""
 
-    def __init__(self, k=0, at=500 * MS, bound=2 * S, proxy=PROXY_ID, tui=None):
+    def __init__(self, k=0, at=500 * MS, bound=2 * S, proxy=PROXY_ID, tui=None, driver=None):
         super().__init__()
         self.tui = tui or {'unit': 'hoh-m4-tui-x1-1', 'pid': 500 + k, 'start_time': 77 + k}
         self.bound, self.offset = bound, 0
-        self.add('begin', at, pid=300 + k, start_time=40 + k, boot_id=BOOT_ID, time_ns=TIME_NS,
+        pid, start = driver or (300 + k, 40 + k)
+        self.add('begin', at, pid=pid, start_time=start, boot_id=BOOT_ID, time_ns=TIME_NS,
                  capture_cap=tui_path.DRIVER_CAPTURE_CAP, cap_option=False, capture='on')
         self.add('plan', of=0, bound_ns=bound, settle_ns=300 * MS)
         self.proxy = self.add('proxy', 1050 * MS, of=0, pid=proxy[0], start_time=proxy[1])
@@ -1827,11 +1838,17 @@ class DriverLog(Log):
     def end_phase(self, at):
         self.settle(at, self.phase_line)
 
-    def detach(self, enter, took=400 * MS):
-        self.add('lock_held', enter - 50 * MS, of=0)
-        self.add('enter', enter, of=self.phase_line)
-        self.add('restore', enter + 300 * MS, of=self.child)
-        self.exit_at = enter + took
+    def detach(self, enter, took=400 * MS, restore=300 * MS, poll=70, choice='脱离'):
+        """The Enter on the last frame, the restore in the TUI's last chunk, its own end."""
+        frame = [x['seq'] for x in self.lines if x['kind'] == 'frame'][-1]
+        e = self.add('enter', enter, of=frame, choice=choice, poll=poll)
+        self.add('entered', enter + 10_000, of=e)
+        steps = [(restore, lambda: (self.chunk(enter + restore), self.add('restore', of=self.child))),
+                 (took, lambda: self.add('left', enter + took, of=self.child, exit=0, signal=None,
+                                         start_time=self.tui['start_time']))]
+        for _, step in sorted(steps, key=lambda x: x[0]):
+            step()
+        self.exit_at = self.t + MS
 
     def finish(self, proxy_end):
         """The teardown in B8's order (R4 `run.stop_order`): a proxy log that ends where this one stands stops no earlier than
@@ -1839,8 +1856,6 @@ class DriverLog(Log):
         at = getattr(self, 'exit_at', None) or self.t
         self.add('hangup', max(at - MS, self.t), of=0, master_closed=True)
         self.add('tui_exit', at, of=self.child, exit=0, signal=None, killed=False)
-        if any(line['kind'] == 'lock_held' for line in self.lines):
-            self.add('lock_free', at + 50 * MS, of=next(x['seq'] for x in self.lines if x['kind'] == 'lock_held'))
         self.add('proxy_exit', max(proxy_end, self.t) + MS, of=self.proxy, exit=0, signal=None, killed=False)
         self.add('exit', status=0)
 
@@ -1848,13 +1863,12 @@ class DriverLog(Log):
 ENTER = 9 * S
 
 
-def valid_run(k=0, inputs=2, enter=ENTER, send='busy', ident=PROXY_ID):
+def valid_run(k=0, inputs=2, enter=ENTER, send=True, ident=PROXY_ID):
     """One run's two logs (k: the run's own driver and TUI): attach 1.2 s, first screen 1.3 s, stable 1.7 s; the
     getRun (watermark 5), a body page, a descriptor page and the event stream (events 6 and 7) in the attach window;
-    `inputs` keys per size (80x24 then 180x40, the first of 180x40 its resize); the detach's Enter at `enter`, the
-    lock held across it, and a SendInput started 100 ms before it answered 200 ms after (`send` busy), 300 ms before
-    (idle) or never sent (None)."""
-    p, d = ProxyLog(ident=ident), DriverLog(k=k, proxy=ident)
+    `inputs` keys per size (80x24 then 180x40, the first of 180x40 its resize); the detach's Enter at `enter`,
+    and a SendInput started 100 ms before it and answered 200 ms after, unless `send` is false."""
+    p, d = ProxyLog(ident=ident, peer=500 + k), DriverLog(k=k, proxy=ident)
     d.attach()
     a = p.conn(1250 * MS)
     r = p.request(a, '/v1/runs/r1')
@@ -1886,10 +1900,10 @@ def valid_run(k=0, inputs=2, enter=ENTER, send='busy', ident=PROXY_ID):
         d.end_phase(at)
         at += 400 * MS
     enter = max(enter, at + 200 * MS)
-    if send is not None:
+    if send:
         s = p.conn(enter - 100 * MS)
         r = p.request(s, '/v1/commands', method='POST', length=180, command=('SendInput', f'c{k}'))
-        p.response(r, enter + (200 if send == 'busy' else -50) * MS, body=2)
+        p.response(r, enter + 200 * MS, body=2)
         p.close(s, enter + 250 * MS)
     d.detach(enter)
     p.end(enter + 600 * MS, open_conns=(e,))
@@ -1951,7 +1965,7 @@ def is_invalid(test, m, *words):
 PINNED_GRAMMAR = {
     'proxy': {'begin': (['pid', 'start_time', 'boot_id', 'time_ns', 'capture_cap', 'cap_option',
                          'capture'], ()),
-              'accept': ([], ()),
+              'accept': (['peer'], ()),
               'connect': ([], ('accept',)), 'connect_failed': (['why'], ('accept',)),
               'client_read': (['offset'], ('accept',)), 'host_write': (['offset'], ('accept',)),
               'request': (['method', 'path', 'query', 'query_repeated'], ('accept',)),
@@ -1980,8 +1994,8 @@ PINNED_GRAMMAR = {
                'outcome': (['status'], ('frame',)), 'timeout': ([], ('input',)),
                'settle': (['outcome', 'stable_mono_ns'], ('attach', 'input', 'phase')), 'check': (['ok'], ('attach', 'input')),
                'sight': (['what', 'view', 'via', 'name', 'row', 'text', 'block', 'grapheme_offset', 'event_seq'], ('frame',)),
-               'enter': ([], ('phase',)), 'restore': ([], ('child',)), 'lock_held': ([], ('begin',)),
-               'lock_free': ([], ('lock_held',)), 'hangup': (['master_closed'], ('begin',)),
+               'enter': (['choice', 'poll'], ('frame',)), 'entered': ([], ('enter',)), 'restore': ([], ('child',)),
+               'left': (['exit', 'signal', 'start_time'], ('child',)), 'hangup': (['master_closed'], ('begin',)),
                'tui_exit': (['exit', 'signal', 'killed'], ('child',)),
                'proxy_exit': (['exit', 'signal', 'killed'], ('proxy',)), 'stop': (['why'], ()),
                'exit': (['status'], ())},
@@ -2174,10 +2188,10 @@ class T10S2BFix4Derivation(unittest.TestCase):
         # R-504: frames are indexed over the whole round (the first screen's is 1).
         self.assertEqual([s.frame_index for s in samples], [2, 3, 4, 5])
         enter = nth(driver, 'enter')['mono_ns']
-        self.assertEqual(m.detach, tui_path.Detach(enter=enter, exit=enter + 400 * MS, restore=enter + 300 * MS,
-                                                   lock_from=enter - 50 * MS, lock_until=enter + 450 * MS,
-                                                   commands=(('SendInput', 'c0'),),
-                                                   send_input=('c0', enter - 100 * MS, enter + 200 * MS)))
+        self.assertEqual(m.detach, tui_path.Detach(
+            enter=enter, entered=enter + 10_000, choice='脱离', poll=70, restore=enter + 300 * MS, left=enter + 400 * MS,
+            code=0, signal=None, exit=enter + 401 * MS))
+        self.assertEqual((m.peers, {r.peer for r in m.requests}), ((500,), {500}))
 
     def test_s2b_fix4_the_model_is_immutable_and_binds_its_run(self):
         # R-503: the run binding is the model's value; the "binding assignable" mutant (a model not frozen) fails.
@@ -2190,7 +2204,7 @@ class T10S2BFix4Derivation(unittest.TestCase):
                     setattr(value, field, None)
         for name in ('requests', 'events', 'sent', 'samples'):
             self.assertIsInstance(getattr(m, name), tuple)
-        self.assertEqual(tui_path.detach_sample(m)['id'], f'{BOOT_ID}/300/40')
+        self.assertEqual(tui_path.detach_sample(m)['id'], f'{BOOT_ID}/500/77')
         self.assertEqual(tui_path.detach_sample(m)['tui'], {'pid': 500, 'start_time': 77})
 
     def test_s2b_fix4_the_registered_tui_is_the_child_spawned(self):
@@ -2361,12 +2375,33 @@ class T10S2BFix4Derivation(unittest.TestCase):
 
 
 CONVERTERS = {'attach_window': 'm', 'cache_facts': 'm', 'cache_verdict': 'm', 'command_facts': 'm',
-              'detach_sample': 'm', 'detach_verdict': 'runs', 'input_samples': 'm', 'input_verdict': 'm'}
+              'detach_sample': 'm', 'input_samples': 'm', 'input_verdict': 'm'}
 
 
-def five(**kw):
-    """Five runs, each with its own driver, TUI and proxy (r5 M4)."""
-    return tuple(model(*valid_run(k=k, ident=(900 + k, 91 + k), **kw)) for k in range(5))
+def eight(n=8, enters=None, change=None, **locks):
+    """A round's eight detaches as their journals tell them (S3-A R4): (the runs' models, the block's evidence). One driver and
+    one proxy, whose log has every TUI's connections; the Enters 600 ms apart, ten parts of the block between two; the lock as
+    `lock_rows` has it. `change(p, drivers, samples, block)` edits the logs and the evidence first."""
+    enters = enters or [ENTER + 600 * MS * k for k in range(n)]
+    samples = [dict(detach_sample(k, enter=enter), tui={'pid': 500 + k, 'start_time': 77 + k}) for k, enter in enumerate(enters)]
+    block = {'locks': lock_rows(samples, **locks), 'clock': {'boot_id': BOOT_ID, 'time_ns': TIME_NS}, 'parts': list(PARTS),
+             'turns': [{k: s[k] for k in ('tui', 'before', 'after')} for s in samples]}
+    p, drivers = ProxyLog(), []
+    for k in range(n):
+        c = p.conn((1250 + 10 * k) * MS, peer=500 + k)
+        p.response(p.request(c, '/v1/runs/r1'), (1252 + 10 * k) * MS, body=40, watermark=5)
+        p.close(c, (1254 + 10 * k) * MS)
+    p.end(enters[-1] + 600 * MS)
+    for k, (enter, sample) in enumerate(zip(enters, samples)):
+        d = DriverLog(k=k, driver=(300, 40))
+        d.attach()
+        d.detach(enter, took=4 * MS, restore=MS, poll=sample['poll'])
+        d.finish(p.t)
+        drivers.append(d.lines)
+    logs = {'proxy': p.lines, 'drivers': drivers}
+    if change is not None:
+        change(logs, block)
+    return tuple(model(logs['proxy'], d) for d in logs['drivers']), block
 
 
 class T10S2BFix4Converters(unittest.TestCase):
@@ -2381,7 +2416,8 @@ class T10S2BFix4Converters(unittest.TestCase):
                 self.assertEqual(list(sig.parameters), [param])
                 p = sig.parameters[param]
                 self.assertEqual((p.kind, p.default), (p.POSITIONAL_OR_KEYWORD, p.empty))
-                self.assertEqual(p.annotation, 'tuple' if param == 'runs' else 'Model')
+                self.assertEqual(p.annotation, 'Model')
+        self.assertEqual(list(inspect.signature(tui_path.detach_verdict).parameters), ['runs', 'block'])
 
     def test_s2b_fix4_the_converters_on_the_valid_model(self):
         proxy, driver = valid_run()
@@ -2416,10 +2452,9 @@ class T10S2BFix4Converters(unittest.TestCase):
         sample = tui_path.detach_sample(m)
         enter = m.detach.enter
         self.assertEqual(sample, {
-            'id': f'{BOOT_ID}/300/40', 'tui': {'pid': 500, 'start_time': 77}, 'enter_mono_ns': enter,
-            'exit_mono_ns': enter + 400 * MS, 'restore_mono_ns': enter + 300 * MS,
-            'lock': {'held_from_mono_ns': enter - 50 * MS, 'held_until_mono_ns': enter + 450 * MS},
-            'send_input': {'command_id': 'c0', 'start_mono_ns': enter - 100 * MS, 'response_mono_ns': enter + 200 * MS},
+            'id': f'{BOOT_ID}/500/77', 'tui': {'pid': 500, 'start_time': 77}, 'choice': '脱离', 'poll': 70,
+            'enter_mono_ns': enter, 'entered_mono_ns': enter + 10_000, 'exit_mono_ns': enter + 400 * MS,
+            'restore_mono_ns': enter + 300 * MS, 'exit': 0, 'signal': None,
             'commands': [{'name': 'SendInput', 'command_id': 'c0'}]})
 
     def test_s2b_fix4_input_verdict_passes_1000_per_size_and_a_lost_sample_is_lost(self):
@@ -2454,31 +2489,6 @@ class T10S2BFix4Converters(unittest.TestCase):
         m = model(p.lines, late.lines)
         self.assertEqual((m.invalid, m.sent[0][1], m.samples[0][1]), ((), ('80x24/1',), ()))
 
-    def test_s2b_fix4_detach_verdict_judges_the_rounds_models(self):
-        self.assertEqual(tui_path.detach_verdict(five())['status'], 'PASS', tui_path.detach_verdict(five()))
-        cases = {
-            'DETACH_SAMPLE_COUNT': five()[:4],
-            'OBSERVATION_INVALID': five(send='idle'),     # an idle writer: the SendInput answered before the Enter
-        }
-        for reason, runs in cases.items():
-            with self.subTest(reason=reason):
-                got = tui_path.detach_verdict(runs)
-                self.assertEqual((got['status'], got['reason']), ('FAIL', reason), got)
-        twice = tui_path.detach_verdict((model(*valid_run(k=0)),) * 2 + five()[2:])
-        self.assertEqual(twice['reason'], 'OBSERVATION_INVALID', twice)
-        self.assertIn('not two runs', ' '.join(twice['error']), twice)
-        bad = list(five())
-        bad[3] = model(*valid_run(k=3, ident=(903, 94), send=None))
-        got = tui_path.detach_verdict(tuple(bad))
-        self.assertEqual(got['reason'], 'OBSERVATION_INVALID', got)
-        for runs in (list(five()), five()[:1] + (dict(),) + five()[2:], ()):
-            self.assertEqual(tui_path.detach_verdict(runs)['reason'], 'OBSERVATION_INVALID')
-        other = list(five())
-        proxy, driver = valid_run(k=4, ident=(904, 95))
-        boot = '5b1c0000-0000-4000-8000-0000000000ff'
-        other[4] = model(edit(proxy, 'begin', boot_id=boot), edit(driver, 'begin', boot_id=boot))
-        self.assertEqual(tui_path.detach_verdict(tuple(other))['reason'], 'CLOCK_IDENTITY')
-
     def test_s2b_fix4_every_converter_refuses_an_invalid_model(self):
         # Round 4's RP3 (`if True:` in attach_window) fails the positive test above; an invalid model fails here.
         proxy, driver = valid_run()
@@ -2490,7 +2500,7 @@ class T10S2BFix4Converters(unittest.TestCase):
         self.assertEqual(tui_path.command_facts(m)['attempts'], [])
         self.assertEqual(tui_path.detach_sample(m)['id'], None)
         self.assertEqual(tui_path.input_samples(m)['samples'], [])
-        for verdict in (tui_path.cache_verdict(m), tui_path.input_verdict(m), tui_path.detach_verdict((m,) * 5)):
+        for verdict in (tui_path.cache_verdict(m), tui_path.input_verdict(m), tui_path.detach_verdict((m,) * 8, eight()[1])):
             self.assertEqual((verdict['status'], verdict['reason']), ('FAIL', 'OBSERVATION_INVALID'), verdict)
 
 
@@ -2694,33 +2704,25 @@ class T10S2BFix4Fix1Properties(unittest.TestCase):
         m = run([(6 * S, 'c1', 'CancelRun')])
         is_invalid(self, m, 'two names', 'R-304')
         self.assertEqual(tui_path.command_facts(m)['attempts'], [])
-        self.assertEqual(tui_path.detach_verdict((m,) * 5)['reason'], 'OBSERVATION_INVALID')
+        self.assertEqual(tui_path.detach_verdict((m,) * 8, eight()[1])['reason'], 'OBSERVATION_INVALID')
 
         # Y4: the first attempt cut (the client's full close, no response head), the retry spanning the Enter: the
-        # attempt has no response time; the sample's SendInput starts at the first attempt and is answered after the
-        # Enter; five such runs pass the detach clause.
-        def y4(k):
-            ident = (900 + k, 91 + k)   # five runs, five proxies (r5 M4)
-            p, d = ProxyLog(ident=ident), DriverLog(k=k, proxy=ident)
-            d.attach()
-            d.end_phase(2 * S)
-            enter = ENTER
-            post(p, enter - 300 * MS, f'c{k}', answer=None, close=100 * MS)
-            post(p, enter - 100 * MS, f'c{k}', answer=300 * MS, close=350 * MS)
-            d.detach(enter)
-            p.end(enter + 600 * MS)
-            d.finish(p.t)
-            return model(p.lines, d.lines)
-        m = y4(0)
+        # attempt has no response time; the two are one command of the detach's sample.
+        p, d = ProxyLog(), DriverLog()
+        d.attach()
+        d.end_phase(2 * S)
+        post(p, ENTER - 300 * MS, 'c0', answer=None, close=100 * MS)
+        post(p, ENTER - 100 * MS, 'c0', answer=300 * MS, close=350 * MS)
+        d.detach(ENTER)
+        p.end(ENTER + 600 * MS)
+        d.finish(p.t)
+        m = model(p.lines, d.lines)
         self.assertEqual(m.invalid, ())
         attempts = tui_path.command_facts(m)['by_id']['c0']['attempts']
         self.assertEqual([(a['response_mono_ns'], a['ended_by']) for a in attempts],
                          [(None, 'client_close'), (ENTER + 200 * MS, 'body')])
         self.assertEqual(attempts[0]['end_mono_ns'], ENTER - 200 * MS)
-        self.assertEqual(tui_path.detach_sample(m)['send_input'],
-                         {'command_id': 'c0', 'start_mono_ns': ENTER - 300 * MS, 'response_mono_ns': ENTER + 200 * MS})
-        got = tui_path.detach_verdict(tuple(y4(k) for k in range(5)))
-        self.assertEqual(got['status'], 'PASS', got)
+        self.assertEqual(tui_path.detach_sample(m)['commands'], [{'name': 'SendInput', 'command_id': 'c0'}])
 
 
 class FakePrivate:
