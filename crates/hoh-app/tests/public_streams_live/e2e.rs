@@ -809,13 +809,9 @@ fn forgeries(
     read: &Read,
 ) -> Vec<String> {
     let parts = &read.judged.parts;
-    let forged = |parts: Vec<Part>| judge_forged(project, whole, snap, run, read, parts);
-    let mut problems: Vec<String> = Vec::new();
-    let note = |problems: &mut Vec<String>, r: R| {
-        if let Err(e) = r {
-            problems.push(e.to_string());
-        }
-    };
+    // The forged parts, the check that must refuse them, and what was forged; or what there was not to forge.
+    type Forged = (Vec<Part>, &'static str, &'static str);
+    let mut forged: Vec<Result<Forged, String>> = Vec::new();
     let frames = read
         .judged
         .sources
@@ -831,13 +827,13 @@ fn forgeries(
     {
         let mut moved = parts.clone();
         moved[message].received_offset = Some(if at + 1 < frames { at + 1 } else { at - 1 });
-        note(
-            &mut problems,
-            forged(moved)
-                .and_then(|c| refused(&c, "frame_identity", "a message moved to another frame")),
-        );
+        forged.push(Ok((
+            moved,
+            "frame_identity",
+            "a message moved to another frame",
+        )));
     } else {
-        problems.push("no assistant message to move".to_owned());
+        forged.push(Err("no assistant message to move".to_owned()));
     }
     // A part dropped: the mapped activity frame has no persisted part.
     if let Some(usage) = parts
@@ -846,29 +842,25 @@ fn forgeries(
     {
         let mut dropped = parts.clone();
         dropped.remove(usage);
-        note(
-            &mut problems,
-            forged(dropped).and_then(|c| refused(&c, "raw_usage", "an activity part dropped")),
-        );
+        forged.push(Ok((dropped, "raw_usage", "an activity part dropped")));
     } else {
-        problems.push("no activity part to drop".to_owned());
+        forged.push(Err("no activity part to drop".to_owned()));
     }
     if read.case.family == "codex-app-server-v2" {
         match parts
             .iter()
             .find(|p| p.native_item_id.starts_with("withheld/"))
         {
-            None => problems.push("no held answer registration".to_owned()),
+            None => forged.push(Err("no held answer registration".to_owned())),
             Some(registration) => {
                 // The held answer's whole message dropped: its registration ends with no complete part, no gap.
                 let mut dropped = parts.clone();
                 dropped.retain(|p| !(p.block_id == registration.block_id && p.complete));
-                note(
-                    &mut problems,
-                    forged(dropped).and_then(|c| {
-                        refused(&c, "frame_identity", "the held answer's message dropped")
-                    }),
-                );
+                forged.push(Ok((
+                    dropped,
+                    "frame_identity",
+                    "the held answer's message dropped",
+                )));
                 // An extra withheld id: a registration of a message the raw stream never opened at that frame.
                 let mut extra = parts.clone();
                 let mut more = registration.clone();
@@ -876,15 +868,32 @@ fn forgeries(
                 more.block_id = format!("{}-forged", more.block_id);
                 more.seq = parts.iter().map(|p| p.seq).max().unwrap_or_default() + 1;
                 extra.push(more);
-                note(
-                    &mut problems,
-                    forged(extra)
-                        .and_then(|c| refused(&c, "frame_identity", "an extra withheld id")),
-                );
+                forged.push(Ok((extra, "frame_identity", "an extra withheld id")));
             }
         }
     }
-    problems
+    // Each is judged by itself, from its first frame to its last: on a thread each.
+    std::thread::scope(|scope| {
+        let judged: Vec<_> = forged
+            .into_iter()
+            .map(|forged| {
+                scope.spawn(move || {
+                    let (parts, named, what) = forged?;
+                    judge_forged(project, whole, snap, run, read, parts)
+                        .and_then(|checks| refused(&checks, named, what))
+                        .map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        judged
+            .into_iter()
+            .filter_map(|one| {
+                one.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    .err()
+            })
+            .collect()
+    })
 }
 
 /// Every reader and the judge on one run of `cases`: its reads, its verdicts and its forgeries; what does not hold.
