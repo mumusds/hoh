@@ -2544,6 +2544,15 @@ const UNREACHED: &[&str] = &[
     "reader read err",
     "reader send closed",
     "reader send end closed",
+    // A detach's calls (S3-A R4): m4measure_tui.rs runs one, and tui_env.rs's unit test drives each row.
+    "section arm ok",
+    "section arm err",
+    "section edge edge",
+    "section edge timeout",
+    "section edge err",
+    "section leave ok",
+    "section leave timeout",
+    "section leave err",
 ];
 
 /// C9.1: every record, the end record and every journal line the driver writes on each of its paths (a complete run, the
@@ -2565,7 +2574,7 @@ fn t10s2b_r6b_fix2_the_drivers_records_are_the_schemas() -> R {
         .filter(|r| !reached.contains(r) && !UNREACHED.contains(&r.as_str()))
         .collect();
     assert!(missed.is_empty(), "rows no run reaches: {missed:?}");
-    assert_eq!(line_kinds(&table, Half::Driver), 22);
+    assert_eq!(line_kinds(&table, Half::Driver), 26);
     Ok(())
 }
 
