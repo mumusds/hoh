@@ -1597,26 +1597,31 @@ setup 错误的详情（可能带有 `host.json` 的 token）既不进阶段日�
 ## W2 增量合并窗口
 
 M4-T10 S3-A P2 按 ADR-042 W2 判定 `tui-block` 的 `windows` 组件。只在完整轮次由 `tui_setup.py` 给既有
-Commander 计划增加只读 `-windows` 任务，使用 t10reader 与单独的 `t10-windows-result.jsonl`。
+Commander 计划增加只读 `-windows` 任务，由独立的 Codex 成员 `t10windows` 执行，结果写到 `t10-windows-result.jsonl`。
+驱动按成员名聚焦 `t10reader`，其最新 Attempt 仍属于 Tool。
 只读 Tool 的 Attempt 结束后，任务处于 IMPLEMENTED，满足不了任务依赖要求的 ACCEPTED。
-两个任务都直接进入调度，窗口任务在 burst 文件出现后才发送增量。第一个文件在 Tool 块完整且其 Attempt 已结束后才创建。
+两个任务都直接进入调度。窗口任务逐个尺寸等待驱动的 `burst-<尺寸>.on`。本轮观察到该次负载的第三个事件才写出此文件。
 `t10_codex` 沿用 0.174.0 的握手和 commentary 帧，Tool 脚本和 `tool.jsonl` 保持原样。
 两个尺寸各在本次 burst 中发 20 轮，间隔 100 ms。每轮在 +0、+25 ms 发 8192 B 的增量，+30 ms 完成。
 另一项在 +35 ms 发 1024 B，+95 ms 完成。最后用两项的连续增量和完成分别触发换块与结束。每项都有开始，
-增量以 LF 结束，完成全文相等。两尺寸合计预期 size 40、time 40、boundary 2、end 2。
+增量以 LF 结束，完成全文与增量拼接结果相等。调度延迟可能拆开一个项，或使其在计时器到期前结束。
 
-host 的 `ui.normalizer.flush` 每个非空取出一行。行内为 host 的 pid、start、boot、时间命名空间、Attempt、
-原生流、原生块键的 SHA-256、流内序号、原始字节区间 [first,last)、开闭时间、字节数、最后一份字节数、
-原因、丢弃标记及窗口内容的 SHA-256。行内没有原文。单次写出小于 4096 B，使用原有 host.log 的 8 MiB × 5 轮换。
-100 MiB Tool 块本身为零行，同轮另有一条短 commentary 在完成时通常产生一行。每个刺激项只有一个窗口。
-任意输入无法同时保证逐次取出记录和每项每 50 ms 至多一行。连续达到 16 KiB 或更早的边界均可在 50 ms 内
-多次触发。100 MiB 若全为紧邻、整齐对齐的 16 KiB 文本增量，大小触发共 6400 行，按每行小于 4096 B 计
-小于 25 MiB。轮换可能淘汰既有诊断，Attempt 原始日志及其保留策略独立。缺行不能补算。
+只有完整测量轮次为该项目的 host unit 设置 `HOH_LOG_MERGE_WINDOWS=1`，轮次记录的 `chain.merge_windows` 标明选择。
+host 启动时只认精确值 `1`，默认关闭。启用时在 host.log 说明一次，每次非空取出写一行 `ui.normalizer.flush`。
+行内为 host 的 pid、start、boot、时间命名空间、Attempt、原生流、原生块键的 SHA-256、流内序号、
+原始字节区间 [first,last)、开闭时间、字节数、最后一份字节数、原因和丢弃标记。行内没有正文或正文摘要。
+每行小于 4096 B，使用原有 host.log 的 8 MiB × 5 轮换。短窗口也会写行，可能淘汰既有诊断。缺行不能补算。
+100 MiB Tool 块本身为零行。若没有待合并文本，结束快照独有的后缀立即发布，无窗口也无诊断行。本轮不发送这种后缀。
 
 `tui_windows.py` 将本次执行的计划摘要、已绑定的 replay 摘要、项目、Run、任务、Attempt、epoch、规格、
 主机身份与轮换段绑定在 `m4/tui-windows/record.json`。三个文件各至多 2 MiB。按登记路径与摘要重读
 `sends.jsonl` 的计划和实际发送、`takes.jsonl` 的 host 原始行及 `messages.jsonl` 的独立 SSE 已提交消息投影。
-仅保留已核对的合成文本。按流内顺序逐项检查偏移连续、完整结束、长度、每片和整项内容，窗口与已提交文本
-相应切片的摘要一致。开闭读数必须在发送和收到相应已提交消息之间。时长与字节触发分别判
-`WINDOW_TIME`、`WINDOW_BYTES`，丢样、错序、身份或内容不符为 `OBSERVATION_INVALID`。
+仅保留已核对的合成文本。独立流逐片核对摘要，完整结束时逐字节比对发送全文。每项的窗口须按顺序连续覆盖全文，
+边界对齐增量。每窗都要满足时长 ≤50 ms、字节数减最后一份 <16 KiB。超限分别为 `WINDOW_TIME`、`WINDOW_BYTES`。
+开闭读数须在对应发送和已提交字节的首次读取之间。相邻窗口只要求开启读数非递减，允许先收到新帧再取出上一窗。
+
+逐窗核实原因。`size` 达到 16 KiB，`time` 未达到且持续至少 40 ms。`boundary` 须有换块，`end` 须有该项的完成帧。
+丢样、错序、原因失实、身份或内容不符为 `OBSERVATION_INVALID`。按尺寸记录四种原因的次数和命中计划的项数。
+每次负载的 20 个大小项至少 10 个以 `size` 关闭，20 个时间项至少 10 个以 `time` 关闭，另需至少一次 `boundary`。
+未达到任一项即 `FAIL / STIMULUS_MISSED`，保留计数。刺激命中数不影响逐窗上限。
 这里不宣告工具、决策和验收事件计数或整条 AC 通过。旧的 S0 纯函数仍按其输入模型测试，正式轮次采用 W2 的触发语义。

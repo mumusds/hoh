@@ -908,7 +908,7 @@ class T10S2CAgents(unittest.TestCase):
         source = ROOT / 'tests/fixtures/protocol/codex/0.174.0'
         frames = (source / 'app-server-read-file-success/stdout.jsonl').read_bytes()
         for role, task, ok in (('t10reader', 'L-tool', True), ('t05reader', 'L-tool', False),
-                               ('t10windows', 'L-tool', False), ('t10reader', 'L-x', False)):
+                               ('t10windows', 'L-tool', False), ('t10reader', 'L-windows', False), ('t10reader', 'L-x', False)):
             with self.subTest(role=role, task=task), tempfile.TemporaryDirectory(prefix='m4t10c2-') as d:
                 (Path(d) / 'tool.jsonl').write_bytes(frames)
                 prompt = ('x\n#### 本次 Attempt\n' + ''.join(f'- {k}：{v}\n' for k, v in (

@@ -117,7 +117,7 @@ class Windows(unittest.TestCase):
         self.item = sha(b'message/m')
         self.line = dict(stream='codex-app-server', item_sha256=self.item, ordinal=1,
                          first=0, last=16384, bytes=16384, last_delta_bytes=8192, reason='size',
-                         opened_ns=10, closed_ns=50_000_010, discarded=False, sha256=sha(self.body))
+                         opened_ns=10, closed_ns=50_000_010, discarded=False)
 
     def check(self, *lines, body=None):
         return self.w.coverage(lines, {self.item: self.body if body is None else body})
@@ -129,16 +129,16 @@ class Windows(unittest.TestCase):
 
     def test_first_crossing_not_a_split(self):
         longer = self.body + b'!'
-        row = dict(self.line, bytes=16385, last=16385, sha256=sha(longer))
+        row = dict(self.line, bytes=16385, last=16385)
         self.assertEqual(self.check(row, body=longer)['status'], 'PASS')
         self.assertEqual(self.check(dict(row, last_delta_bytes=1), body=longer)['reason'], 'WINDOW_BYTES')
 
-    def test_offset_digest_and_missing_final(self):
-        first = dict(self.line, last=8192, bytes=8192, sha256=sha(self.body[:8192]), reason='time')
+    def test_offsets_forbidden_window_digest_and_missing_final(self):
+        first = dict(self.line, last=8192, bytes=8192, reason='time')
         last = dict(first, ordinal=2, first=8192, last=16384, opened_ns=60_000_000, closed_ns=61_000_000,
-                    reason='end', sha256=sha(self.body[8192:]))
+                    reason='end')
         self.assertEqual(self.check(first, last)['status'], 'PASS')
-        for rows in ((first,), (first, dict(last, first=8193)), (first, dict(last, sha256=first['sha256'])),
+        for rows in ((first,), (first, dict(last, first=8193)), (first, dict(last, sha256=sha(self.body[:8192]))),
                      (first, dict(last, discarded=True)), (last, first)):
             self.assertEqual(self.check(*rows)['reason'], 'OBSERVATION_INVALID')
 
@@ -146,9 +146,10 @@ class Windows(unittest.TestCase):
         self.assertEqual(self.check(self.line, self.line)['reason'], 'OBSERVATION_INVALID')
 
     def test_closed_after_drain_is_not_a_valid_reading(self):
-        row = dict(self.line, closed_ns=60_000_010, opened_ns=60_000_000)
-        self.assertEqual(self.w.correlate([row], [(self.item, 1, 50_000_010, 'size', 8192)]),
-                         'CLOCK_ORDER')
+        context, records, windows, messages = self.train()
+        windows[0]['window']['closed_ns'] = messages[0]['at'] + 1
+        verdict = self.w.judge_raw(list(map(dump, [records, windows, messages])), context)
+        self.assertEqual(verdict['detail'], 'CLOCK_ORDER')
 
     def test_strict_log(self):
         for change in (dict(first=False), dict(opened_ns=-1), dict(closed_ns=2**63), dict(reason='unknown'),
@@ -158,22 +159,22 @@ class Windows(unittest.TestCase):
             self.w.decode(b'{"first":0,"first":1}')
 
     def test_opened_may_precede_the_previous_close_but_never_its_open(self):
-        first = dict(self.line, last=8192, bytes=8192, sha256=sha(self.body[:8192]), reason='time')
+        first = dict(self.line, last=8192, bytes=8192, reason='time')
         second = dict(first, ordinal=2, first=8192, last=16384, opened_ns=50_000_000,
-                      closed_ns=51_000_000, reason='end', sha256=sha(self.body[8192:]))
+                      closed_ns=51_000_000, reason='end')
         self.assertEqual(self.check(first, second)['status'], 'PASS')
         self.assertEqual(self.check(first, dict(second, opened_ns=9))['detail'], 'CLOCK_ORDER')
 
     def test_size_needs_16384(self):
         body = self.body[:-1]
-        row = dict(self.line, last=len(body), bytes=len(body), sha256=sha(body))
+        row = dict(self.line, last=len(body), bytes=len(body))
         self.assertEqual(self.check(row, body=body)['status'], 'FAIL')
 
     def test_time_needs_less_than_16384(self):
         self.assertEqual(self.check(dict(self.line, reason='time'))['status'], 'FAIL')
 
     def test_time_cannot_precede_the_timer(self):
-        row = dict(self.line, last=8192, bytes=8192, reason='time', sha256=sha(self.body[:8192]))
+        row = dict(self.line, last=8192, bytes=8192, reason='time')
         self.assertEqual(self.check(dict(row, closed_ns=40_000_010), body=self.body[:8192])['status'], 'PASS')
         self.assertEqual(self.check(dict(row, closed_ns=40_000_009), body=self.body[:8192])['status'], 'FAIL')
 
@@ -207,7 +208,8 @@ class Windows(unittest.TestCase):
         context, records = self.sample()
         items = self.w.sends(dump(records), context)
         rows = []
-        for i, (item, (_, _, body)) in enumerate(items.items(), 1):
+        for i, (item, sent) in enumerate(items.items(), 1):
+            body = sent['body']
             if i == 1:
                 body = b'X' + body[1:]
             rows.append(dict(seq=i, at=i, item=item, block=item, first=0, text=body.decode(),
@@ -221,12 +223,14 @@ class Windows(unittest.TestCase):
         windows, messages = [], []
         identity = {k: context[k] for k in ("pid", "start", "boot", "time_ns", "attempt")}
         items = w.sends(dump(records), context)
-        for i, (item, (opened, tail, body)) in enumerate(items.items(), 1):
+        for i, (item, sent) in enumerate(items.items(), 1):
+            body, deltas = sent['body'], sent['deltas']
+            opened, tail = deltas[0][0], deltas[max(deltas)][1]
             reason = w.KINDS[item[2]]
             if item.startswith('w1s') and int(item[3:]) < split:
                 windows.append(dict(identity, window=dict(self.line, item_sha256=w.item_key(item),
                                     ordinal=len(windows) + 1, last=8192, bytes=8192, opened_ns=opened,
-                                    closed_ns=opened + 41_000_000, reason='time', sha256=sha(body[:8192]))))
+                                    closed_ns=opened + 41_000_000, reason='time')))
                 opened, reason = opened + 40_000_000, 'end'
             if item.startswith('w1t') and int(item[3:]) < early:
                 opened, reason = opened + 60_000_000, 'end'
@@ -237,7 +241,7 @@ class Windows(unittest.TestCase):
             first = 8192 if reason == 'end' and item[2] == 's' else 0
             windows.append(dict(identity, window=dict(self.line, item_sha256=w.item_key(item), ordinal=len(windows) + 1,
                                 first=first, last=len(body), bytes=len(body) - first, opened_ns=opened, closed_ns=closed,
-                                reason=reason, last_delta_bytes=tail, sha256=sha(body[first:]))))
+                                reason=reason, last_delta_bytes=tail)))
             closed = max(closed, messages[-1]['at'] if messages else 0)
             messages.append(dict(seq=i, at=closed + 100, item=item, block='block/' + item, first=0,
                                  text=body.decode(), sha256=sha(body), complete=True))
@@ -246,6 +250,33 @@ class Windows(unittest.TestCase):
     def verdict(self, **changes):
         context, *parts = self.train(**changes)
         return self.w.judge_raw(list(map(dump, parts)), context)
+
+    def test_boundary_and_end_must_match_the_actual_next_frame(self):
+        context, records, windows, messages = self.train()
+        for index, reason in ((40, 'end'), (41, 'boundary')):
+            changed = copy.deepcopy(windows)
+            changed[index]['window']['reason'] = reason
+            verdict = self.w.judge_raw(list(map(dump, [records, changed, messages])), context)
+            self.assertEqual(verdict['detail'], 'TRIGGER')
+
+    def test_split_needs_the_second_delta_and_a_separate_read_deadline(self):
+        context, records, windows, messages = self.train(split=1)
+        # Two distinct committed parts. A later take may close after the first read, never after its own.
+        first = messages.pop(0)
+        for i in range(2):
+            body = first['text'][i * 8192:(i + 1) * 8192]
+            messages.insert(i, dict(first, first=i * 8192, text=body, sha256=sha(body.encode()),
+                                    at=windows[i]['window']['closed_ns'] + 1, complete=i == 1))
+        for i, row in enumerate(messages, 1):
+            row['seq'] = i
+        raw = [dump(records), dump(windows), dump(messages)]
+        self.assertEqual(self.w.judge_raw(raw, context)['status'], 'PASS')
+        for key, value in (('opened_ns', records[3]['before'] - 1), ('closed_ns', messages[1]['at'] + 1)):
+            bad = copy.deepcopy(windows)
+            bad[1]['window'][key] = value
+            self.assertEqual(self.w.judge_raw([raw[0], dump(bad), raw[2]], context)['detail'], 'CLOCK_ORDER')
+        windows[0]['window']['closed_ns'] = messages[0]['at'] + 1
+        self.assertEqual(self.w.judge_raw([raw[0], dump(windows), raw[2]], context)['detail'], 'CLOCK_ORDER')
 
     def test_ten_per_burst_and_each_legal_split(self):
         got = self.verdict(split=10, early=10)
@@ -256,12 +287,13 @@ class Windows(unittest.TestCase):
 
     def test_nine_size_items_in_one_burst_is_missed(self):
         got = self.verdict(split=11)
-        self.assertEqual(got['reason'], 'STIMULUS_MISSED')
+        self.assertEqual((got['status'], got.get('reason')), ('FAIL', 'STIMULUS_MISSED'))
         self.assertEqual([b['size_hits'] for b in got['bursts'].values()], [9, 20])
 
     def test_time_on_size_items_cannot_replace_the_time_train_or_boundary(self):
         for changes in (dict(split=10, early=11), dict(no_boundary=True)):
-            self.assertEqual(self.verdict(**changes)['reason'], 'STIMULUS_MISSED')
+            got = self.verdict(**changes)
+            self.assertEqual((got['status'], got.get('reason')), ('FAIL', 'STIMULUS_MISSED'))
 
     def test_full_plan_bound_reread_and_refusals(self):
         w = self.w
@@ -271,7 +303,9 @@ class Windows(unittest.TestCase):
             ev = Path(d)
             ref = w.bind(ev, context, raw)
             self.assertEqual(w.reread(ev, ref, context), dict(status='PASS', count=84, max_ns=41_000_000,
-                             max_bytes=16384, reasons=dict(size=40, time=40, boundary=2, end=2)))
+                             max_bytes=16384, reasons=dict(size=40, time=40, boundary=2, end=2),
+                             bursts={size: dict(size_hits=20, time_hits=20, reasons=dict(size=20, time=20, boundary=1, end=1))
+                                     for size in ('80x24', '180x40')}))
             with self.assertRaises(ValueError):
                 w.reread(ev, ref, dict(context, attempt='another'))
             path = ev / 'm4' / w.NAME / w.FILES[1]

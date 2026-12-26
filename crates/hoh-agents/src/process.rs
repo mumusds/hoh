@@ -1272,6 +1272,7 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                         if report.public_gap.is_none() {
                             report.public_gap = Some(receive_offset);
                         }
+                        normalizer.windows = None;
                         public = None;
                     }
                 }
@@ -1380,6 +1381,7 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                                 if report.public_gap.is_none() {
                                     report.public_gap = Some(receive_offset);
                                 }
+                                normalizer.windows = None;
                                 public = None;
                             }
                         }

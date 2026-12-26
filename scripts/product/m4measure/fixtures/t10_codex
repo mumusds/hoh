@@ -18,14 +18,15 @@ def identity(params):
         if line.startswith('- ') and '：' in line:
             name, value = line[2:].split('：', 1)
             fields[name.split('（', 1)[0].strip()] = value.strip()
-    if fields['role'] != 't10reader' or fields['task_id'] not in {fields['run_id'] + s for s in ('-tool', '-windows')}:
+    roles = {fields['run_id'] + '-tool': 't10reader', fields['run_id'] + '-windows': 't10windows'}
+    if fields['role'] != roles.get(fields['task_id']):
         raise SystemExit('unexpected t10 role or task')
     return fields
 
 
 def deliver(fields, path, summary):
     result = dict(schema_version='1.0', run_id=fields['run_id'], task_id=fields['task_id'],
-                  attempt_id=fields['attempt_id'], role='t10reader', role_epoch=int(fields['role_epoch']),
+                  attempt_id=fields['attempt_id'], role=fields['role'], role_epoch=int(fields['role_epoch']),
                   status='COMPLETED', summary=summary, candidate_id=None,
                   evidence=[], issues=[], next_action='read public output')
     line = json.dumps(result) + '\n'
@@ -52,16 +53,15 @@ def train(fields, source):
                               boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                               time_ns=os.readlink('/proc/self/ns/time'))), file=record)
         for n, size in enumerate(('80x24', '180x40'), 1):
-            barrier = root / f't10-burst-{n}'
+            # The driver gets this signal only after the third event was observed.
+            barrier = root.parent / 'driver' / f'burst-{size}.on'
             while not barrier.exists():
                 if time.monotonic() >= deadline:
                     raise SystemExit('missing burst')
                 time.sleep(.01)
             if json.loads(barrier.read_bytes())['size'] != size:
                 raise SystemExit('unexpected burst size')
-            # Give the appender time to publish the first three markers. The
-            # observer checks actual containment, even on a late start.
-            start = time.monotonic_ns() + 250_000_000
+            start = time.monotonic_ns()
 
             def send(ms, sequence, name, text=''):
                 when = start + ms * 1_000_000
@@ -117,8 +117,7 @@ def serve():
                     if request.get('method') == 'initialized':
                         continue
                     if n == 4 and request.get('method') == 'thread/resume':
-                        # Same reader role after its settled Tool turn. The recorded
-                        # thread is the only one this fixture can resume.
+                        # The only thread this fixture can resume is the recorded one.
                         if request['params']['threadId'] != json.loads(raw)['result']['thread']['id']:
                             raise SystemExit('unexpected t10 thread')
                     elif request.get('method') != replies[n]:

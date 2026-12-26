@@ -209,7 +209,6 @@ pub struct MergeWindow {
     pub last_delta_bytes: usize,
     pub reason: &'static str,
     pub discarded: bool,
-    pub sha256: String,
 }
 
 /// Synchronous, on the sole stdout reader, before publication can wait for storage.
@@ -321,7 +320,7 @@ pub struct Normalizer {
     native_seen: BTreeSet<String>,
     coalescing: bool,
     pending_text: Option<CoalescedText>,
-    windows: Option<Arc<dyn WindowSink>>,
+    pub(crate) windows: Option<Arc<dyn WindowSink>>,
     ordinal: u64,
     frame_entry_ns: u64,
     unmapped: BTreeMap<(String, String), UnmappedSummary>,
@@ -885,10 +884,6 @@ impl Normalizer {
             if bytes != 0 {
                 self.ordinal += 1;
                 let last = self.streams[&pending.block_key].received_len;
-                let digest = Sha256::new()
-                    .chain_update(&pending.raw_text)
-                    .chain_update(remaining)
-                    .finalize();
                 sink.record(MergeWindow {
                     stream: self.mode.name(),
                     item_sha256: crate::frame::hex(&Sha256::digest(&pending.block_key)),
@@ -905,7 +900,6 @@ impl Normalizer {
                     },
                     reason,
                     discarded,
-                    sha256: crate::frame::hex(&digest),
                 });
             }
         }

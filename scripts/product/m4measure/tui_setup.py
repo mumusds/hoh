@@ -36,6 +36,7 @@ CODEX = setup.REPO / 'tests/fixtures/protocol/codex/0.174.0'
 ROUND = 'tui-block'
 REQUIREMENT = 'REQ-900'             # the million-event fixture's one requirement (fixture/m4_fixture.rs)
 READER = 't10reader'                # a read-only role of its own: Focus's member, the block's author
+WINDOWS = 't10windows'             # its newest Attempt must not replace the Tool in Focus
 APPENDER = 'researcher'             # its Attempt runs the event bursts
 BYTES, PART = 100 << 20, 256 << 10  # the block, and one part of it as the product stores it
 CLIENTS = 300                       # client numbers: service 0+, scope 100+, t05 200+
@@ -174,6 +175,7 @@ class CloneChain(setup.Chain):
             (self.bin / name).symlink_to(found)
         # Only the two full bursts run the train. Short component and perturbation
         # sessions keep their original plan and barrier count.
+        self.facts['merge_windows'] = windows
         planner = Path(__file__) if windows else HERE / 't10_claude.py'
         self._launcher('claude', planner, HERE / 'claude', self.requirement, self.agent, setup.RECORDINGS,
                        self.m4_measure, 'hold')
@@ -182,7 +184,7 @@ class CloneChain(setup.Chain):
 
     def install(self):
         """The clone as one more project of the installation the service path made."""
-        self.p.dropin(self.project)
+        self.p.dropin(self.project, merge_windows=self.facts['merge_windows'])
         self.record['install'] = self.p.enable(self.project)
         self.hoh = Path(self.record['install']['installed'])
 
@@ -285,6 +287,9 @@ class CloneChain(setup.Chain):
         bindings = {'commander': dict(agent='claude'), APPENDER: dict(agent='claude'),
                     READER: dict(agent='codex', prompt='builtin:reviewer')}
 
+        if self.facts['merge_windows']:
+            bindings[WINDOWS] = bindings[READER].copy()
+
         def sent():
             revision = self.snapshot(self.fixture_run)['projection']['team_revision']
             key = f'{ROUND}-team-{revision}'
@@ -316,7 +321,8 @@ class CloneChain(setup.Chain):
         adopted = self.wait('specification', 'the adopted specification', lambda: self.matching('spec.changed', run))
         check('specification', adopted[0]['payload']['cause'] == 'adopted', "not the fixture's specification")
         team = {m['role']: m['agent'] for m in self.get(f'/v1/runs/{run}/team')['items']}
-        check('team', team.get(READER) == 'codex' and team.get('commander') == team.get(APPENDER) == 'claude',
+        check('team', team.get(READER) == 'codex' and (not self.facts['merge_windows'] or team.get(WINDOWS) == 'codex')
+              and team.get('commander') == team.get(APPENDER) == 'claude',
               'unexpected bindings')
         self.wait('running', 'Run L RUNNING', lambda: self.snapshot(run)['state'] == 'RUNNING', RUNNING_S)
         tasks = {t['task_id'] for t in self.tasks(run)}
@@ -491,7 +497,7 @@ def windows_plan(decisions, prompt, wake):
                 # wait for ACCEPTED (join), which the Tool turn never produces.
                 # The burst files already order the train after the Tool block.
                 tasks.append(dict(tool, task_id=wake['run_id'] + '-windows', title='t10 merge windows',
-                                  depends_on=[]))
+                                  role=WINDOWS, depends_on=[]))
                 lines[i] = json.dumps(proposal)
     return '\n'.join(lines)
 

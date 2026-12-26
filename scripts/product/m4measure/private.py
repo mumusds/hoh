@@ -315,12 +315,12 @@ class Private:
         self.records['slice'] = rec
         return rec
 
-    def dropin(self, project: Path, trace2: Path | None = None) -> dict:
+    def dropin(self, project: Path, trace2: Path | None = None, *, merge_windows=False) -> dict:
         """The service path's instance drop-in: within the envelope, nothing else of the template changed. With
         `trace2` (M4-T10 S1, DC-T10S1-CHILDREN rule 1a: the backfill normal clone's instance only), one more line sets
         GIT_TRACE2_EVENT to that file: a declared observation aid that changes what git writes (git(1): a file target
         is appended to; git-config(1) trace2.destinationDebug: an unopenable target disables tracing silently), not a
-        code path of the host; every other drop-in's text is the one before S1, byte for byte."""
+        code path of the host. Only the full TUI round opts its host into merge-window diagnostics."""
         name = f'hoh-host@{instance(project)}.service'
         d = self.runtime / 'systemd/user' / f'{name}.d'
         d.mkdir(parents=True, exist_ok=True)
@@ -332,6 +332,8 @@ class Private:
             if not target.startswith('/') or any(not (c.isascii() and (c.isalnum() or c in '/._-')) for c in target):
                 raise SetupError('ENVELOPE_SETUP', {'trace2_target': target, 'why': 'not a plain absolute path'})
             text += f'Environment=GIT_TRACE2_EVENT={target}\n'
+        if merge_windows:
+            text += 'Environment=HOH_LOG_MERGE_WINDOWS=1\n'
         (d / 'm4.conf').write_text(text)
         self.reload('drop-in ' + name)
         rec = {'unit': name, 'file': str(d / 'm4.conf'), 'text': text}
