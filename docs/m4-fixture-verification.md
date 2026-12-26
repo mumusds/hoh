@@ -1386,7 +1386,7 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
 `bash <root>/bundle/hoh/install.sh --project <克隆>`（`Private.enable`）、`hoh attach <fixture 的 Run>` 启动 host、`ConfigureTeam`、`hoh -p … --detach`。没有 SQL，没有调试钩子，不打开数据库，不碰 git。
 事件流从克隆自己的水位（`after=<head>`）读起，不请求之前的一百万个事件。Run L 采用 fixture 已批准的规格（REQ-900），它的脚本化 Commander
 （`fixtures/t10_claude.py`）计划两个只读 Task：`t10reader`（`fixtures/t10_codex`，产出 100 MiB 的 Tool 块，400 个 256 KiB 的分片）与 `researcher`
-（按本轮的请求运行事件负载）。每次负载运行有自己的消息编号（`m4_measure agent --mode load --load-id <1..9999>`，S2C1-R1）：两个尺寸的负载是同一 Attempt 的两次运行，
+（按本轮的请求运行事件负载）。S3-A 的完整轮次另加 W2 段所述的第三个只读任务。每次负载运行有自己的消息编号（`m4_measure agent --mode load --load-id <1..9999>`，S2C1-R1）：两个尺寸的负载是同一 Attempt 的两次运行，
 编号相同的消息会被产品当作重复。
 负载进程先把自己的身份与时钟写进 `t10-load.jsonl`，然后等 `--release` 指的文件（至多 30 s）；编排者（`CloneChain.ask_burst`）从 `/proc` 读到同一个 pid 的
 start_time、时钟、可执行文件与 cgroup 之后才写这个文件，所以这些事实都早于它的第一行（S3-A R2）。最后一行写出之后，它把每行的 `[k, deadline, emit, flushed]` 写进 `--ledger`。
@@ -1436,7 +1436,8 @@ host 的结束有三个答案，只由 `CloneChain.process_ended` 给出：从�
 | `rss` | `rss_windows` 的两个窗口（下段），再经 `rss_phase_ticks` 与 `judge.rss_bounds`；另记 `events_in_idle`：转发时刻一定在 idle 窗口内（`surely`）与可能在其内（`possibly`）的事件数，按 E7 的 (`since`, `by`] 计，只报告 |
 | `markers`、`anchors` | S2-A 的两个判定函数，nonce 由本轮给出 |
 | `cache` | `cache_verdict` 加 `search`：搜索请求数、搜索的在途峰值、搜索与页合计的在途峰值，只报告（Q12；合计峰值大于 2 是交给 lead 的发现） |
-| `windows`、`start_identity`、`detach` | `NOT_RUN`，原因 `S3-A` |
+| `windows` | 由 W2 独立读取 host 诊断、负载发送与已提交消息 |
+| `start_identity`、`detach` | `NOT_RUN`，原因 `S3-A` |
 
 **事件子句（S3-A R1、R2；`tui_event.py`）。** 一个读者、一个判定，本轮的记录与带负载的扰动对照共用。
 
@@ -1592,3 +1593,28 @@ setup 错误的详情（可能带有 `host.json` 的 token）既不进阶段日�
 **正式尺寸的探测（S2C1-R2，`t10s2c_the_rounds_sizes_on_a_small_project_are_recorded`，`#[ignore]`）。** 组件会话换成本轮自己的尺寸（100 MiB、每个尺寸 1000 个输入、
 10.5 s 静置），在小项目上以 release 运行一次，只记录 `t10-block-1000.json`：正式运行之前看定时输入迟到多少、负载是否仍盖住它们。盖不住时增加事件数；每秒 40 个、
 30 ms、输入数与各界限不变。它不含百万事件的历史，不能代替本轮。
+
+## W2 增量合并窗口
+
+M4-T10 S3-A P2 按 ADR-042 W2 判定 `tui-block` 的 `windows` 组件。只在完整轮次由 `tui_setup.py` 给既有
+Commander 计划增加只读 `-windows` 任务，使用 t10reader 与单独的 `t10-windows-result.jsonl`。
+`t10_codex` 沿用 0.174.0 的握手和 commentary 帧，Tool 脚本和 `tool.jsonl` 保持原样。
+两个尺寸各在本次 burst 中发 20 轮，间隔 100 ms。每轮在 +0、+25 ms 发 8192 B 的增量，+30 ms 完成。
+另一项在 +35 ms 发 1024 B，+95 ms 完成。最后用两项的连续增量和完成分别触发换块与结束。每项都有开始，
+增量以 LF 结束，完成全文相等。两尺寸合计预期 size 40、time 40、boundary 2、end 2。
+
+host 的 `ui.normalizer.flush` 每个非空取出一行。行内为 host 的 pid、start、boot、时间命名空间、Attempt、
+原生流、原生块键的 SHA-256、流内序号、原始字节区间 [first,last)、开闭时间、字节数、最后一份字节数、
+原因、丢弃标记及窗口内容的 SHA-256。行内没有原文。单次写出小于 4096 B，使用原有 host.log 的 8 MiB × 5 轮换。
+100 MiB Tool 块本身为零行，同轮另有一条短 commentary 在完成时通常产生一行。每个刺激项只有一个窗口。
+任意输入无法同时保证逐次取出记录和每项每 50 ms 至多一行。连续达到 16 KiB 或更早的边界均可在 50 ms 内
+多次触发。100 MiB 若全为紧邻、整齐对齐的 16 KiB 文本增量，大小触发共 6400 行，按每行小于 4096 B 计
+小于 25 MiB。轮换可能淘汰既有诊断，Attempt 原始日志及其保留策略独立。缺行不能补算。
+
+`tui_windows.py` 将本次执行的计划摘要、已绑定的 replay 摘要、项目、Run、任务、Attempt、epoch、规格、
+主机身份与轮换段绑定在 `m4/tui-windows/record.json`。三个文件各至多 2 MiB。按登记路径与摘要重读
+`sends.jsonl` 的计划和实际发送、`takes.jsonl` 的 host 原始行及 `messages.jsonl` 的独立 SSE 已提交消息投影。
+仅保留已核对的合成文本。按流内顺序逐项检查偏移连续、完整结束、长度、每片和整项内容，窗口与已提交文本
+相应切片的摘要一致。开闭读数必须在发送和收到相应已提交消息之间。时长与字节触发分别判
+`WINDOW_TIME`、`WINDOW_BYTES`，丢样、错序、身份或内容不符为 `OBSERVATION_INVALID`。
+这里不宣告工具、决策和验收事件计数或整条 AC 通过。旧的 S0 纯函数仍按其输入模型测试，正式轮次采用 W2 的触发语义。

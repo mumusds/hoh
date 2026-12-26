@@ -39,6 +39,7 @@ import tui_event
 import tui_judge
 import tui_path
 import tui_setup
+import tui_windows
 from deadline import Deadline
 from judge import result
 
@@ -53,7 +54,7 @@ IDLE_S = 10.5
 PHASE_RESERVE_S, CLEANUP_S = 20, 90  # the phase's own end; this round's cleanup (a cancellation waits up to 60 s)
 INTERRUPTED_S = 3                    # a stopped phase gives its leader 5 s (phases.STOP_GRACE)
 LEAST_S = 120                        # plan section 7's lower estimate: with less left nothing starts
-JUDGED = ('input', 'event', 'rss', 'markers', 'anchors', 'cache')
+JUDGED = ('input', 'event', 'windows', 'rss', 'markers', 'anchors', 'cache')
 
 
 class Refused(Exception):
@@ -321,7 +322,7 @@ def _given(evidence, failed):
 # -- the session --------------------------------------------------------------------------------------------------------------
 def _session(this, chain, ledger):
     seen = this.seen
-    chain.prepare()
+    chain.prepare(windows=True)
     this.mark('prepare')
     chain.produce()
     seen['producer'] = chain.producer
@@ -347,7 +348,9 @@ def _session(this, chain, ledger):
     bound = tui_bind.bind_run(this.evidence, d, BOUND_RUN, chain.end, this.say)
     seen['binding'] = {k: bound.get(k) for k in ('valid', 'reasons', 'replay_sha256')}
     this.mark('bind')
-    this.judge(tui_path.read_run(this.evidence, BOUND_RUN), chain.nonce)
+    model = tui_path.read_run(this.evidence, BOUND_RUN)
+    this.judge(model, chain.nonce)
+    this.clauses['windows'] = tui_windows.measure(this, chain, model)
     this.mark('judge')
     if seen['driver_exit'] != 0 or bound.get('valid') is not True:
         this.fail('DRIVER_EXIT' if seen['driver_exit'] != 0 else 'RUN_NOT_BOUND')
