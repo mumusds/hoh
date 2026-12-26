@@ -1884,8 +1884,13 @@ fn a_manager_that_does_not_answer_after_the_deadline_is_not_read_as_no_start() -
     let said = std::thread::scope(|scope| {
         answers
             .map(|answer| {
-                scope
-                    .spawn(move || after_the_deadline(answer).map_err(|e| format!("{answer}: {e}")))
+                // Its name is what a panic says of it.
+                std::thread::Builder::new()
+                    .name(answer.to_owned())
+                    .spawn_scoped(scope, move || {
+                        after_the_deadline(answer).map_err(|e| format!("{answer}: {e}"))
+                    })
+                    .expect("a thread")
             })
             .map(|asked| {
                 asked

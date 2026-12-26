@@ -2104,7 +2104,15 @@ mod chain {
             let judged: Vec<Result<Vec<String>, String>> = std::thread::scope(|scope| {
                 let running: Vec<_> = cases
                     .iter()
-                    .map(|one| scope.spawn(move || case(one).map_err(|e| e.to_string())))
+                    .map(|one| {
+                        // Its name is what a panic says of it.
+                        std::thread::Builder::new()
+                            .name(one.0.to_owned())
+                            .spawn_scoped(scope, move || {
+                                case(one).map_err(|e| format!("{}: {e}", one.0))
+                            })
+                            .expect("a thread")
+                    })
                     .collect();
                 running
                     .into_iter()
