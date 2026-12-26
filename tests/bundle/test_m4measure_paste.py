@@ -320,6 +320,28 @@ class Collector(unittest.TestCase):
         self.assertEqual(self.derived({'driver_exit': 1}, match='mismatch'), (1, ('FAIL', 'OBSERVATION_INVALID')))
 
 
+class DebugRows(unittest.TestCase):
+    """T07S5B-R-112: every obligation's debug test counts by its whole name, in exactly one record."""
+    def test_s5b_a_debug_row_is_one_record_of_the_whole_name(self):
+        from test_m4measure import S0DeriveUnchanged
+        debug, release = S0DeriveUnchanged().inputs()
+        derived = lambda rows: derive.derive(rows, release, **S0DeriveUnchanged.WRAPPED)
+        self.assertEqual(derived(debug)[1], 0)
+        names = [(tid, name) for tid, req in derive.REQUIRED.items() for name in req['debug']]
+        self.assertEqual([(r['test_id'], r['name']) for r in debug], names)
+        for n, (tid, name) in enumerate(names):
+            for change, rows, reason in (
+                    ('another module', [dict(debug[n], name='elsewhere::' + name)], 'DEBUG_ROW_MISSING'),
+                    ('twice', [debug[n], debug[n]], 'DUPLICATE_ROW'),
+                    ('ignored once', [debug[n], dict(debug[n], status='SKIPPED')], 'DUPLICATE_ROW'),
+                    ('ignored', [dict(debug[n], status='SKIPPED')], 'DEBUG_ROW_MISSING')):
+                with self.subTest(name, change=change):
+                    out, code = derived(debug[:n] + rows + debug[n + 1:])
+                    said = [json.loads(r['detail'])['reason'] for r in out
+                            if (r['test_id'], r['name']) == (tid, 'm4_measure::required_debug::' + name)]
+                    self.assertEqual((code, said), (1, [reason]))
+
+
 class Dispatcher(unittest.TestCase):
     """measure.run: the round after T05's, its identity from the machine lock, its failure the phase's."""
     def dispatch(self, *, t05='PASS', paste='PASS', gate=True, setup_only=False):
