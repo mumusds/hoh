@@ -3263,14 +3263,24 @@ fn guard_testmod_acceptance_walker_returns_the_classifier_error_and_reads_its_pr
     let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .ok_or("crates")?;
-    let mut got = acceptance_source_files(crates)?;
+    // Each side reads the sources by itself; the two, and the classifier's four crates, at the same time.
+    let (got, expect) = std::thread::scope(|scope| {
+        let got = scope.spawn(|| acceptance_source_files(crates).map_err(|e| e.to_string()));
+        let expect = ["hoh-app", "hoh-agents", "hoh-client", "hoh-core"].map(|name| {
+            scope.spawn(move || {
+                common::source_tree::product_files(&crates.join(name).join("src"))
+                    .map_err(|e| e.to_string())
+            })
+        });
+        let panicked = |panic| std::panic::resume_unwind(panic);
+        (
+            got.join().unwrap_or_else(panicked),
+            expect.map(|files| files.join().unwrap_or_else(panicked)),
+        )
+    });
+    let mut got = got?;
     got.sort();
-    let mut expect = Vec::new();
-    for name in ["hoh-app", "hoh-agents", "hoh-client", "hoh-core"] {
-        expect.extend(common::source_tree::product_files(
-            &crates.join(name).join("src"),
-        )?);
-    }
+    let mut expect: Vec<PathBuf> = expect.into_iter().collect::<Result<Vec<_>, _>>()?.concat();
     expect.sort();
     assert_eq!(
         got, expect,
