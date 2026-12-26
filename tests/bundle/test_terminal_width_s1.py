@@ -694,7 +694,8 @@ if 'tui_matrix' in args:
                 record.write(json.dumps({'path': path, 'pane_reports': {
                     'columns': columns, 'cases': entry['pane_reports']['cases']}}) + '\n')
             whole = dict.fromkeys(('items', 'drawn', 'judged', 'unique'), entry['corpus']['items'])
-            record.write(json.dumps({'path': path, 'corpus': {**whole, 'findings': 0, 'seconds': 30.0}}) + '\n')
+            fit = dict.fromkeys(('planned', 'drawn', 'rulers', 'judged'), 123032)
+            record.write(json.dumps({'path': path, 'corpus': {**whole, 'findings': 0, 'seconds': 30.0}, 'exact_fit': fit}) + '\n')
             for clause in entry['clauses']:
                 record.write(json.dumps({'path': path, 'clause': clause, 'cases': [clause]}) + '\n')
     raise SystemExit(plan.get('matrix_exit', 0))
