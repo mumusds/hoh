@@ -1789,6 +1789,33 @@ print(json.dumps({"attempts": attempts, "reconcile": reconcile, "dispatches": di
 /// and the reconcile started within 30 s of the kill.
 #[test]
 fn test_041_01_kill_at_each_point_of_a_dispatch_never_runs_an_effect_twice() -> R {
+    let points = [
+        "BeforeSend",
+        "AfterSend",
+        "AfterAck",
+        "AfterEffectStarted",
+        "AfterEffectCommitted",
+    ];
+    // Each point has a project and hosts of its own: the five go at the same time, the rounds of each in turn.
+    let ran = std::thread::scope(|scope| {
+        points
+            .map(|point| scope.spawn(move || killed_dispatches(point).map_err(|e| e.to_string())))
+            .map(|ran| {
+                ran.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+    });
+    let runs = ran.into_iter().collect::<Result<Vec<_>, _>>()?.concat();
+    assert_eq!(runs.len(), 50);
+    keep(
+        "test-041-01.json",
+        &json!({"runs": runs, "count": runs.len()}),
+    )?;
+    Ok(())
+}
+
+/// The ten rounds of one point of the test above.
+fn killed_dispatches(point: &str) -> R<Vec<Value>> {
     let dir = tempfile::tempdir()?;
     let project = dir.path().join("p");
     std::fs::create_dir_all(&project)?;
@@ -1798,170 +1825,156 @@ fn test_041_01_kill_at_each_point_of_a_dispatch_never_runs_an_effect_twice() -> 
     let template = dir.path().join("template");
     copy_db(&project.join(".hoh"), &template)?;
     let decision = start_run().to_string();
-    let points = [
-        "BeforeSend",
-        "AfterSend",
-        "AfterAck",
-        "AfterEffectStarted",
-        "AfterEffectCommitted",
-    ];
     let mut runs = Vec::new();
-    for point in points {
-        for round in 0..10 {
-            copy_db(&template, &project.join(".hoh"))?;
-            let work = dir.path().join(format!("work-{point}-{round}"));
-            std::fs::create_dir_all(work.join("markers"))?;
-            let killed = ChildGuard(
-                child(&project)?
-                    .env(CHILD_RUNNER_KILL, point)
-                    .env(CHILD_WORK, &work)
-                    .env(CHILD_DECIDE, &decision)
-                    .spawn()?,
-            );
-            let (status, stderr) = wait(killed, Duration::from_secs(90))?;
-            let t0 = std::time::SystemTime::now();
-            assert_eq!(
-                status.signal(),
-                Some(9),
-                "{point} #{round}: not killed at its point ({status:?}): {stderr}"
-            );
-            let db = db(&project);
-            let restart = std::time::SystemTime::now();
-            let (code, stderr, stable) = serve_until(
-                &project,
-                &[(CHILD_WORK, work.as_os_str())],
-                Duration::from_secs(60),
-                || {
-                    python(&db, &format!("import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute({STABLE:?}).fetchone()[0])"), "")
-                    .is_ok_and(|n| n.trim() == "0")
-                },
-            )?;
-            assert_eq!(code, 0, "{point} #{round}: the restarted host: {stderr}");
+    for round in 0..10 {
+        copy_db(&template, &project.join(".hoh"))?;
+        let work = dir.path().join(format!("work-{point}-{round}"));
+        std::fs::create_dir_all(work.join("markers"))?;
+        let killed = ChildGuard(
+            child(&project)?
+                .env(CHILD_RUNNER_KILL, point)
+                .env(CHILD_WORK, &work)
+                .env(CHILD_DECIDE, &decision)
+                .spawn()?,
+        );
+        let (status, stderr) = wait(killed, Duration::from_secs(90))?;
+        let t0 = std::time::SystemTime::now();
+        assert_eq!(
+            status.signal(),
+            Some(9),
+            "{point} #{round}: not killed at its point ({status:?}): {stderr}"
+        );
+        let db = db(&project);
+        let restart = std::time::SystemTime::now();
+        let (code, stderr, stable) = serve_until(
+            &project,
+            &[(CHILD_WORK, work.as_os_str())],
+            Duration::from_secs(60),
+            || {
+                python(&db, &format!("import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute({STABLE:?}).fetchone()[0])"), "")
+                .is_ok_and(|n| n.trim() == "0")
+            },
+        )?;
+        assert_eq!(code, 0, "{point} #{round}: the restarted host: {stderr}");
+        assert!(
+            stable,
+            "{point} #{round}: the run did not reach a stable point: {stderr}"
+        );
+        let read: Value = serde_json::from_str(&python(&db, READ_RUN, "")?)?;
+        let counted = std::fs::read_to_string(work.join("counter")).unwrap_or_default();
+        let mut keys: Vec<&str> = counted.lines().collect();
+        keys.sort_unstable();
+        let before = keys.len();
+        keys.dedup();
+        assert_eq!(
+            keys.len(),
+            before,
+            "{point} #{round}: an effect ran twice: {counted}"
+        );
+        // The killed host's epoch is the one before the restarted host's.
+        let killed_epoch = read["host_epoch"].as_i64().ok_or("no epoch")? - 1;
+        let attempts = read["attempts"].as_array().ok_or("no attempts")?;
+        let restart_reconcile: Vec<&Value> = read["reconcile"]
+            .as_array()
+            .ok_or("no reconcile")?
+            .iter()
+            .collect();
+        // The restarted host's reconcile (its epoch), not any other.
+        let epoch = read["host_epoch"].as_i64();
+        let started = restart_reconcile
+            .iter()
+            .find(|e| {
+                e["kind"] == "reconcile.started" && e["payload"]["host_epoch"].as_i64() == epoch
+            })
+            .ok_or("no reconcile.started of the restarted host")?;
+        let completed = restart_reconcile
+            .iter()
+            .find(|e| {
+                e["kind"] == "reconcile.completed" && e["payload"]["host_epoch"].as_i64() == epoch
+            })
+            .ok_or("no reconcile.completed of the restarted host")?;
+        let dispositions: std::collections::BTreeMap<&str, &str> = restart_reconcile
+            .iter()
+            .filter(|e| {
+                e["kind"] == "reconcile.attempt" && e["seq"].as_i64() > started["seq"].as_i64()
+            })
+            .filter_map(|e| {
+                Some((
+                    e["payload"]["attempt_id"].as_str()?,
+                    e["payload"]["disposition"].as_str()?,
+                ))
+            })
+            .collect();
+        for a in attempts
+            .iter()
+            .filter(|a| a["host_epoch"].as_i64() == Some(killed_epoch))
+        {
+            let state = a["state"].as_str().unwrap_or_default();
             assert!(
-                stable,
-                "{point} #{round}: the run did not reach a stable point: {stderr}"
+                ["SETTLED", "CANCELLED", "UNKNOWN_EFFECT"].contains(&state),
+                "{point} #{round}: old attempt {a}"
             );
-            let read: Value = serde_json::from_str(&python(&db, READ_RUN, "")?)?;
-            let counted = std::fs::read_to_string(work.join("counter")).unwrap_or_default();
-            let mut keys: Vec<&str> = counted.lines().collect();
-            keys.sort_unstable();
-            let before = keys.len();
-            keys.dedup();
-            assert_eq!(
-                keys.len(),
-                before,
-                "{point} #{round}: an effect ran twice: {counted}"
-            );
-            // The killed host's epoch is the one before the restarted host's.
-            let killed_epoch = read["host_epoch"].as_i64().ok_or("no epoch")? - 1;
-            let attempts = read["attempts"].as_array().ok_or("no attempts")?;
-            let restart_reconcile: Vec<&Value> = read["reconcile"]
-                .as_array()
-                .ok_or("no reconcile")?
-                .iter()
-                .collect();
-            // The restarted host's reconcile (its epoch), not any other.
-            let epoch = read["host_epoch"].as_i64();
-            let started = restart_reconcile
-                .iter()
-                .find(|e| {
-                    e["kind"] == "reconcile.started" && e["payload"]["host_epoch"].as_i64() == epoch
-                })
-                .ok_or("no reconcile.started of the restarted host")?;
-            let completed = restart_reconcile
-                .iter()
-                .find(|e| {
-                    e["kind"] == "reconcile.completed"
-                        && e["payload"]["host_epoch"].as_i64() == epoch
-                })
-                .ok_or("no reconcile.completed of the restarted host")?;
-            let dispositions: std::collections::BTreeMap<&str, &str> = restart_reconcile
-                .iter()
-                .filter(|e| {
-                    e["kind"] == "reconcile.attempt" && e["seq"].as_i64() > started["seq"].as_i64()
-                })
-                .filter_map(|e| {
-                    Some((
-                        e["payload"]["attempt_id"].as_str()?,
-                        e["payload"]["disposition"].as_str()?,
-                    ))
-                })
-                .collect();
-            for a in attempts
-                .iter()
-                .filter(|a| a["host_epoch"].as_i64() == Some(killed_epoch))
-            {
-                let state = a["state"].as_str().unwrap_or_default();
-                assert!(
-                    ["SETTLED", "CANCELLED", "UNKNOWN_EFFECT"].contains(&state),
-                    "{point} #{round}: old attempt {a}"
-                );
-            }
-            for task in ["T1", "T2", "T3", "T4", "T5"] {
-                let of: Vec<&Value> = attempts.iter().filter(|a| a["task"] == task).collect();
-                for pair in of.windows(2) {
-                    let earlier = pair[0]["id"].as_str().unwrap_or_default();
-                    assert_ne!(
-                        pair[0]["state"], "UNKNOWN_EFFECT",
-                        "{point} #{round}: {task} got another attempt"
-                    );
-                    assert_eq!(
-                        (
-                            pair[0]["state"].as_str(),
-                            dispositions.get(earlier).copied()
-                        ),
-                        (Some("CANCELLED"), Some("ended")),
-                        "{point} #{round}: {task} got another attempt without a never-started judgement"
-                    );
-                }
-            }
-            let after: Vec<i64> = read["dispatches"]
-                .as_array()
-                .ok_or("no dispatches")?
-                .iter()
-                .filter_map(Value::as_i64)
-                .filter(|seq| Some(*seq) > started["seq"].as_i64())
-                .collect();
-            if let Some(first) = after.first() {
-                assert!(
-                    completed["seq"].as_i64() < Some(*first),
-                    "{point} #{round}: a dispatch before the reconcile completed"
-                );
-            }
-            let ms = |t: std::time::SystemTime| {
-                t.duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            };
-            let (killed_ms, restart_ms) = (ms(t0), ms(restart));
-            let reconcile_ms = started["payload"]["at_ms"].as_u64().ok_or("no at_ms")?;
-            assert!(
-                restart_ms - killed_ms <= 1000,
-                "{point} #{round}: restarted after {} ms",
-                restart_ms - killed_ms
-            );
-            // Not before the kill, and within 30 s of it.
-            assert!(
-                reconcile_ms >= killed_ms,
-                "{point} #{round}: reconcile before the kill"
-            );
-            let delay = Duration::from_millis(reconcile_ms - killed_ms);
-            assert!(
-                delay <= Duration::from_secs(30),
-                "{point} #{round}: reconcile after {delay:?}"
-            );
-            runs.push(json!({
-                "point": point, "round": round, "signal": 9, "counted": counted.lines().count(),
-                "keys": keys.len(), "killed_ms": killed_ms, "restart_ms": restart_ms, "reconcile_ms": reconcile_ms,
-                "reconcile_after_ms": delay.as_millis(), "dispositions": dispositions,
-                "attempts": attempts, "tasks": read["tasks"],
-            }));
         }
+        for task in ["T1", "T2", "T3", "T4", "T5"] {
+            let of: Vec<&Value> = attempts.iter().filter(|a| a["task"] == task).collect();
+            for pair in of.windows(2) {
+                let earlier = pair[0]["id"].as_str().unwrap_or_default();
+                assert_ne!(
+                    pair[0]["state"], "UNKNOWN_EFFECT",
+                    "{point} #{round}: {task} got another attempt"
+                );
+                assert_eq!(
+                    (
+                        pair[0]["state"].as_str(),
+                        dispositions.get(earlier).copied()
+                    ),
+                    (Some("CANCELLED"), Some("ended")),
+                    "{point} #{round}: {task} got another attempt without a never-started judgement"
+                );
+            }
+        }
+        let after: Vec<i64> = read["dispatches"]
+            .as_array()
+            .ok_or("no dispatches")?
+            .iter()
+            .filter_map(Value::as_i64)
+            .filter(|seq| Some(*seq) > started["seq"].as_i64())
+            .collect();
+        if let Some(first) = after.first() {
+            assert!(
+                completed["seq"].as_i64() < Some(*first),
+                "{point} #{round}: a dispatch before the reconcile completed"
+            );
+        }
+        let ms = |t: std::time::SystemTime| {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        };
+        let (killed_ms, restart_ms) = (ms(t0), ms(restart));
+        let reconcile_ms = started["payload"]["at_ms"].as_u64().ok_or("no at_ms")?;
+        assert!(
+            restart_ms - killed_ms <= 1000,
+            "{point} #{round}: restarted after {} ms",
+            restart_ms - killed_ms
+        );
+        // Not before the kill, and within 30 s of it.
+        assert!(
+            reconcile_ms >= killed_ms,
+            "{point} #{round}: reconcile before the kill"
+        );
+        let delay = Duration::from_millis(reconcile_ms - killed_ms);
+        assert!(
+            delay <= Duration::from_secs(30),
+            "{point} #{round}: reconcile after {delay:?}"
+        );
+        runs.push(json!({
+            "point": point, "round": round, "signal": 9, "counted": counted.lines().count(),
+            "keys": keys.len(), "killed_ms": killed_ms, "restart_ms": restart_ms, "reconcile_ms": reconcile_ms,
+            "reconcile_after_ms": delay.as_millis(), "dispositions": dispositions,
+            "attempts": attempts, "tasks": read["tasks"],
+        }));
     }
-    keep(
-        "test-041-01.json",
-        &json!({"runs": runs, "count": runs.len()}),
-    )?;
-    Ok(())
+    Ok(runs)
 }
 
 /// A clock the test moves forward (CR-006 F2: a clock swapped by test code): the system time plus a jump the test

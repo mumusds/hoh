@@ -273,10 +273,15 @@ fn test_008_02_s8_git_init_started_is_observed_after_host_kill() -> R {
 }
 #[test]
 fn test_008_02_first_draft_kill9_then_approve_and_late_adopt() -> R {
-    for point in ["received", "spawn", "observed"] {
-        recovery(point)?;
-    }
-    Ok(())
+    // Each point has a world and hosts of its own; the three go at the same time, and each one's end is looked at.
+    std::thread::scope(|scope| {
+        let points = ["received", "spawn", "observed"]
+            .map(|point| scope.spawn(move || recovery(point).map_err(|e| format!("{point}: {e}"))));
+        for ended in points.map(std::thread::ScopedJoinHandle::join) {
+            ended.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        }
+        Ok(())
+    })
 }
 fn recovery(point: &str) -> R {
     let world = World::named("p")?;
