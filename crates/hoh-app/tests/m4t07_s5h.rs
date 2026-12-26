@@ -2759,11 +2759,22 @@ fn test_015_03_equal_segments_at_two_offsets_are_shown_and_exported_by_offset() 
                 agent: None,
             }),
     )?;
-    // One block of three segments: the first and the third have the same bytes, the second is what an order by
-    // content would move. Each is over the 16 KiB inline limit, so each is a sealed object.
+    // One block of four segments: the first and the third have the same bytes, and no other order of them, reversed or
+    // by content, gives this text. Each is over the 16 KiB inline limit, so each is a sealed object.
     let same = format!("{}\n", numbered(18 * KIB));
     let middle = same.replace("L0000", "L0009");
-    let segments = [&same, &middle, &same];
+    let last = same.replace("L0000", "L0005");
+    let segments = [&same, &middle, &same, &last];
+    // Each segment's own offset and digest, in their order.
+    let mut offset = 0;
+    let placed: Vec<Value> = segments
+        .iter()
+        .map(|text| {
+            let row = json!({"at": offset, "sha256": sha256(text.as_bytes())});
+            offset += text.len();
+            row
+        })
+        .collect();
     let part = |n: usize| {
         let offset = segments[..n].iter().map(|s| s.len() as u64).sum();
         PublicPart {
@@ -2798,26 +2809,26 @@ fn test_015_03_equal_segments_at_two_offsets_are_shown_and_exported_by_offset() 
     record(&host)?;
     let id = PublicPart::block_id("A1", "claude", "m1");
     let facts = |what: &str| -> R {
-        for (sql, want) in [
-            (
-                "SELECT count(*) FROM events WHERE kind='public.message'",
-                "3",
-            ),
-            ("SELECT count(*) FROM public_segments", "3"),
-            (
-                "SELECT count(DISTINCT first_offset) FROM public_segments",
-                "3",
-            ),
-            (
-                "SELECT count(DISTINCT artifact_id) FROM public_segments",
-                "2",
-            ),
+        for sql in [
+            "SELECT json_extract(payload_json,'$.first_offset') AS at, json_extract(payload_json,'$.sha256') AS sha256 \
+             FROM events WHERE kind='public.message' ORDER BY seq",
+            "SELECT first_offset AS at, sha256 FROM public_segments ORDER BY first_offset",
         ] {
-            assert_eq!(world.query(sql)?, want, "{what}: {sql}");
+            assert_eq!(terminal(world.rows(sql))?, placed, "{what}: {sql}");
         }
+        // The two equal ones share their object; the others have their own.
+        let objects = terminal(
+            world.rows("SELECT artifact_id AS id FROM public_segments ORDER BY first_offset"),
+        )?;
+        let first = |n: usize| objects.iter().position(|o| *o == objects[n]);
+        assert_eq!(
+            [first(0), first(1), first(2), first(3)],
+            [Some(0), Some(1), Some(0), Some(3)],
+            "{what}: {objects:?}"
+        );
         Ok(())
     };
-    let whole = [same.as_str(), &middle, &same].concat();
+    let whole = segments.map(String::as_str).concat();
     for round in ["first", "reopened"] {
         if round == "reopened" {
             assert!(host.stop(), "the first host stopped");
@@ -2836,11 +2847,19 @@ fn test_015_03_equal_segments_at_two_offsets_are_shown_and_exported_by_offset() 
             let blocks = terminal(reader.blocks())?;
             assert_eq!(blocks.iter().filter(|b| **b == id).count(), 1, "{what}");
             let rows = terminal(reader.one_page(&id))?;
-            assert!(
-                rows.iter().eq(whole.lines()),
-                "{what}: {} rows shown of {}, or in another order",
-                rows.len(),
-                whole.lines().count()
+            let mut shown = rows.as_slice();
+            for (n, text) in segments.iter().enumerate() {
+                let (these, rest) = shown.split_at(text.lines().count().min(shown.len()));
+                assert!(
+                    these.iter().eq(text.lines()),
+                    "{what}: segment {n} is not at its place"
+                );
+                shown = rest;
+            }
+            assert_eq!(
+                shown,
+                [] as [String; 0],
+                "{what}: rows after the last segment"
             );
             let copy = terminal(reader.export(&id, &sha256(whole.as_bytes())))?;
             assert!(copy == whole.as_bytes(), "{what}: the export's bytes");
