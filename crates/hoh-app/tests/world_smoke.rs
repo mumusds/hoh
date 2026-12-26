@@ -32,10 +32,12 @@ async fn test_047_01_world_hosts_use_the_world_global_root() -> R {
         let global = dir.path().join(".config/hoh/prompts");
         std::fs::create_dir_all(&global)?;
         std::fs::write(global.join("commander.md"), "PROCESS_GLOBAL_SENTINEL\n")?;
-        // The two children run at the same time: each makes worlds of its own and only reads `dir`.
+        // The two children run at the same time: each makes worlds of its own and only reads `dir`. Nothing returns
+        // before every started one is waited for, a failed start of the other included.
+        let this = std::env::current_exe()?;
         let mut children = Vec::new();
         for xdg in [false, true] {
-            let mut child = std::process::Command::new(std::env::current_exe()?);
+            let mut child = std::process::Command::new(&this);
             child
                 .args([
                     "--exact",
@@ -52,12 +54,11 @@ async fn test_047_01_world_hosts_use_the_world_global_root() -> R {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
-            children.push((xdg, child.spawn()?));
+            children.push((xdg, child.spawn()));
         }
-        // Both are waited for before either is judged.
         let ended: Vec<_> = children
             .into_iter()
-            .map(|(xdg, child)| (xdg, child.wait_with_output()))
+            .map(|(xdg, child)| (xdg, child.and_then(std::process::Child::wait_with_output)))
             .collect();
         for (xdg, output) in ended {
             let output = output?;
