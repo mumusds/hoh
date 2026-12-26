@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod m4measure_bound;
 use m4measure_bound::BOUND;
@@ -1162,6 +1162,16 @@ fn t10s2c_reaches_in_workspace_and_focus_on_a_real_pty() -> R {
     assert!(int(&out["judged"]["cache"]["search"]["requests"]) > 0);
     let paced = &out["judged"]["input"]["paced"]["180x40"];
     assert_eq!(paced["inputs"], 40, "{paced}");
+    // S3-A R1, R2: the stream, the status field and the two agents are in order, and every event of both loads was seen on a
+    // frame of its size. 400 events are no 1000, and that is all the clause says against them.
+    let event = &out["judged"]["event"];
+    assert_eq!(event["reason"], "SAMPLE_COUNT", "{event}");
+    for size in ["80x24", "180x40"] {
+        let measured = &event["measured"][size];
+        assert_eq!(measured["sent"], 400, "{event}");
+        assert!(int(&measured["frames"]) > 100, "{event}");
+        assert!(int(&measured["read_p95_ns"]) > 0, "{event}");
+    }
     Ok(())
 }
 
@@ -1181,6 +1191,7 @@ fn t10s2c_the_rounds_sizes_on_a_small_project_are_recorded() -> R {
     let judged = &out["judged"];
     println!("paced: {}", judged["input"]["paced"]);
     println!("pace: {}", judged["input"]["pace"]);
+    println!("event: {}", judged["event"]);
     println!("rss: {}", judged["rss"]);
     println!("cache: {}", judged["cache"]);
     assert_eq!(out["exit"], 0, "the driver's exit");
@@ -1245,6 +1256,62 @@ fn t10s2c_a_load_run_has_the_message_ids_of_its_argument() -> R {
     // Not the default's own id, and no other word for one.
     for refused in ["0", "10000", "-1", "two", ""] {
         assert!(load(Some(refused)).is_err(), "--load-id {refused:?}");
+    }
+    Ok(())
+}
+
+/// S3-A R2: a run of the load says who it is and writes no line until its release file is there; its ledger has each line's
+/// deadline, the emit its marker names and the time after its flush, on one absolute schedule.
+#[test]
+fn t10s3a_a_load_waits_for_its_release_and_leaves_its_ledger() -> R {
+    let dir = tempfile::Builder::new().prefix("m4t10s3a-").tempdir()?;
+    let at = |name: &str| dir.path().join(name);
+    let mut run = Command::new(example()?)
+        .args(["agent", "--mode", "load", "--rate", "200", "--count", "5"])
+        .args(["--bytes", "64", "--session", "s1", "--load-id", "1"])
+        .args(["--ident", "{\"burst\": 1}", "--record"])
+        .arg(at("load.jsonl"))
+        .arg("--release")
+        .arg(at("release"))
+        .arg("--ledger")
+        .arg(at("ledger"))
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(at("out"))?)
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let record: Value = loop {
+        let text = std::fs::read_to_string(at("load.jsonl")).unwrap_or_default();
+        if text.ends_with('\n') {
+            break serde_json::from_str(&text)?;
+        }
+        assert!(Instant::now() < deadline, "no record");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(record["process"]["pid"], run.id());
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(run.try_wait()?.is_none());
+    assert_eq!(
+        std::fs::metadata(at("out"))?.len(),
+        0,
+        "a line before the release"
+    );
+    let released = mono_ns();
+    std::fs::write(at("release"), "{}")?;
+    assert!(run.wait()?.success());
+    let ledger: Vec<[i64; 4]> = serde_json::from_slice(&std::fs::read(at("ledger"))?)?;
+    let lines = std::fs::read_to_string(at("out"))?;
+    assert_eq!((ledger.len(), lines.lines().count()), (5, 5));
+    let mut last = released;
+    for (n, (row, line)) in ledger.iter().zip(lines.lines()).enumerate() {
+        let [k, deadline_ns, emit, flushed] = *row;
+        assert_eq!(k, i64::try_from(n)? + 1);
+        assert_eq!(deadline_ns, ledger[0][1] + (k - 1) * 5_000_000);
+        assert!(
+            last < emit && deadline_ns <= emit && emit <= flushed,
+            "{ledger:?}"
+        );
+        assert!(line.contains(&format!("m4s:{k}:{emit} ")), "{line}");
+        last = flushed;
     }
     Ok(())
 }
@@ -1543,9 +1610,16 @@ fn t10s2c_both_arms_of_the_loaded_perturbation_run() -> R {
             previous = watch;
         }
         assert!(int(&arm["paging"]["pages"]) >= 16, "{arm}");
-        for not_yet in ["event_p95", "merge_windows"] {
-            assert_eq!(arm[not_yet], json!({"status": "NOT_RUN", "reason": "S3-A"}));
+        // The session's events, each line of both loads, by the round's own reader.
+        for size in ["80x24", "180x40"] {
+            let event = &arm["event_p95"][size];
+            assert_eq!(event["count"], 400, "{arm}");
+            assert!(int(&event["p95_ns"]) > 0, "{arm}");
         }
+        assert_eq!(
+            arm["merge_windows"],
+            json!({"status": "NOT_RUN", "reason": "S3-A"})
+        );
     }
     Ok(())
 }

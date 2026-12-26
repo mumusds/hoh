@@ -12,6 +12,7 @@ import private
 import proc
 import setup
 import t10_chain
+import tui_event
 import tui_judge
 import tui_round
 import tui_rules
@@ -62,7 +63,7 @@ def view(d, exe, seen, files, nonce, out, sweep):
         sampled=sorted({s['input'] for s in facts['samples']}), reached=sorted(reaches),
         slowest_ms=sorted(round(s['latency_ns'] / 1e6, 1) for s in facts['samples'])[-5:],
         corruptions=swept(d) if sweep else None, windows=windows, ticks=len(ticks), sampled_by=facts_of,
-        judged=tui_round.judged(model, seen, sampled, nonce))
+        judged=tui_round.judged(model, seen, sampled, nonce, tui_event.read(files)))
 
 
 def component(root, hoh, exe, inputs, size, idle_s):
