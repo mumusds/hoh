@@ -6045,6 +6045,34 @@ async fn s5b_f1_an_ask_is_in_the_timeline_of_each_turn_that_carried_it_before_an
     let clock = std::sync::Arc::new(TestClock::default());
     let (store, path) = open(&dir, &clock)?;
     exec(&path, WORLD)?;
+    // The Commander's session as a dispatch grants it: the Timeline names a turn's session from this fact, not from the
+    // Attempt's row (R-100).
+    exec(
+        &path,
+        "UPDATE role_bindings SET session_id=NULL WHERE run_id='R' AND role='commander'",
+    )?;
+    let granted = store
+        .bind_session(crate::persistence::SessionGrant {
+            run_id: "R".into(),
+            role: "commander".into(),
+            role_epoch: 1,
+            agent: "codex".into(),
+            agent_version: "1".into(),
+            capabilities: json!({}),
+            identity: crate::staffing::AgentIdentity {
+                launcher_path: "/opt/agent/bin/agent".into(),
+                launcher_sha256: "1".repeat(64),
+                implementation_path: "/opt/agent/lib/agent".into(),
+                implementation_sha256: "2".repeat(64),
+            },
+        })
+        .await?;
+    assert!(granted, "the binding had no session");
+    let session = value(
+        &path,
+        "SELECT session_id FROM role_bindings WHERE run_id='R' AND role='commander'",
+    )?;
+    let session = session.as_str().ok_or("session")?.to_owned();
     let revision = value(&path, "SELECT revision FROM runs WHERE run_id='R'")?
         .as_i64()
         .ok_or("revision")?;
@@ -6107,7 +6135,7 @@ async fn s5b_f1_an_ask_is_in_the_timeline_of_each_turn_that_carried_it_before_an
                     role: Some("commander".into()),
                     role_epoch: Some(1),
                     attempt_id: Some(attempt.into()),
-                    session_id: Some("sc".into()),
+                    session_id: Some(session.clone()),
                     watermark: Some(h),
                     limit: 100,
                     ..Default::default()

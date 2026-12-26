@@ -21,6 +21,8 @@ const TIMELINE_WINDOW_ENTRIES: usize = 768;
 /// tuple matching) rejects candidates; hitting this cap returns a continuation cursor rather than
 /// scanning unbounded history.
 const POST_DECODE_SCAN_CAP: usize = 256;
+/// Supervision turns of a Commander's inputs looked at per page before its cursor goes on inside one input (T07S5B-R-103).
+const TURN_SCAN_CAP: usize = 768;
 
 /// Query parameters for `/v1/timeline` and `/v1/runs/{run_id}/timeline`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -188,7 +190,7 @@ fn query_in_tx(
     let digest = filter_digest(filter);
     // Validate cursor binding, watermark upper bound (<= current_max), and position syntax BEFORE
     // checking index readiness so invalid/future-H cursors never masquerade as retryable 503 DB_BUSY.
-    let (h, parsed_cursor, cursor_seq) = if let Some(raw_cursor) = &filter.cursor {
+    let (h, parsed_cursor, position) = if let Some(raw_cursor) = &filter.cursor {
         let parsed = Cursor::decode(raw_cursor).map_err(|e| QueryError::Invalid {
             param: "cursor",
             message: e.to_string(),
@@ -208,14 +210,14 @@ fn query_in_tx(
                 ),
             });
         }
-        let pos = parsed
-            .position
-            .parse::<i64>()
-            .map_err(|_| QueryError::Invalid {
-                param: "cursor",
-                message: "cursor position is invalid".to_owned(),
-            })?;
-        if pos < 0 || pos > parsed.h {
+        let pos = Position::parse(&parsed.position).ok_or_else(|| QueryError::Invalid {
+            param: "cursor",
+            message: "cursor position is invalid".to_owned(),
+        })?;
+        if pos.seq < 0
+            || pos.seq > parsed.h
+            || pos.turn.is_some_and(|turn| turn < 0 || turn > parsed.h)
+        {
             return Err(QueryError::Invalid {
                 param: "cursor",
                 message: "cursor position out of watermark range".to_owned(),
@@ -265,7 +267,6 @@ fn query_in_tx(
 
     // Cross-Run rejection for iteration_id and attempt_id (CR-028 §2).
     let attempt_run = validate_cross_run(conn, idx.generation, filter, &mut stats)?;
-    let delivery_run = delivery_run(conn, filter, attempt_run, &mut stats)?;
 
     if filter.before_seq == Some(0) || h == 0 {
         return Ok((
@@ -283,8 +284,8 @@ fn query_in_tx(
         through: filter.before_seq.map_or(h, |before| h.min(before - 1)),
         descending: filter.descending,
     };
-    if let Some(pos) = cursor_seq {
-        window.consume(pos);
+    if let Some(pos) = &position {
+        window.consume(pos.seq);
     }
     if window.empty() {
         return Ok((
@@ -336,7 +337,8 @@ fn query_in_tx(
     let decode_cap = POST_DECODE_SCAN_CAP.max(filter.limit);
     let mut items: Vec<BlockDescriptor> = Vec::new();
     let mut body_bytes: usize = 2; // "[]"
-    let mut cursor_pos: Option<i64> = None;
+    let mut cursor_pos: Option<Position> = None;
+    let mut deliveries = Deliveries::new(filter, attempt_run, idx.generation, h, position);
     let mut entries_visited: usize = 0;
     let mut post_decode_checked: usize = 0;
     let mut batch_win: usize = filter.limit.saturating_add(1).min(window_cap);
@@ -351,13 +353,13 @@ fn query_in_tx(
         if post_decode_checked > 0 {
             take = take.min(decode_cap - post_decode_checked);
         }
-        let batch = fetch_window(
+        let (batch, unfinished) = fetch_window(
             conn,
             idx.generation,
             filter,
             h,
             single_run_hidden,
-            delivery_run.as_deref(),
+            &mut deliveries,
             window.after,
             window.through,
             i64::try_from(take).unwrap_or(TIMELINE_WINDOW_ENTRIES as i64),
@@ -365,6 +367,7 @@ fn query_in_tx(
         )?;
         let batch_len = batch.len();
         if batch_len == 0 {
+            cursor_pos = unfinished;
             break;
         }
         let last_seq = batch.last().map(|row| row.seq);
@@ -413,7 +416,7 @@ fn query_in_tx(
                 filter,
             ) {
                 if post_decode_checked >= decode_cap && !window.empty() {
-                    cursor_pos = Some(row.seq);
+                    cursor_pos = Some(Position::at(row.seq));
                     overflowed = true;
                     break;
                 }
@@ -427,7 +430,7 @@ fn query_in_tx(
                 || (!items.is_empty()
                     && body_bytes.saturating_add(encoded_len) > MAX_PAGE_BODY_BYTES)
             {
-                cursor_pos = items.last().map(|last| last.seq);
+                cursor_pos = items.last().map(|last| Position::at(last.seq));
                 overflowed = true;
                 break;
             }
@@ -435,13 +438,18 @@ fn query_in_tx(
             items.push(desc);
 
             if post_decode_checked >= decode_cap && !window.empty() {
-                cursor_pos = Some(row.seq);
+                cursor_pos = Some(Position::at(row.seq));
                 overflowed = true;
                 break;
             }
         }
 
         if overflowed {
+            break;
+        }
+        // The turns of the next input are not all looked at: the page ends before it.
+        if unfinished.is_some() {
+            cursor_pos = unfinished;
             break;
         }
         // A short union means every branch exhausted its remaining range.
@@ -451,7 +459,7 @@ fn query_in_tx(
         // A scan or decode cap can stop either direction before the remaining range is empty.
         // Continue at the last consumed seq, including rejected rows.
         if (entries_visited >= window_cap || post_decode_checked >= decode_cap) && !window.empty() {
-            cursor_pos = last_seq;
+            cursor_pos = last_seq.map(Position::at);
             break;
         }
         batch_win = (batch_win * 2).min(window_cap);
@@ -539,27 +547,318 @@ fn validate_cross_run(
     Ok(att_run)
 }
 
-/// The Run whose accepted texts the Timeline of an Attempt or a session adds by their delivery (S5B-F1); `None` where
-/// neither is named, or the one named is of no Run.
-fn delivery_run(
+/// Where a page ended: the last seq consumed, and with `turn` the allocation of the next input's last supervision turn
+/// looked at (T07S5B-R-103).
+struct Position {
+    seq: i64,
+    turn: Option<i64>,
+}
+
+impl Position {
+    fn at(seq: i64) -> Self {
+        Self { seq, turn: None }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let (seq, turn) = match text.split_once('/') {
+            Some((seq, turn)) => (seq, Some(turn.parse().ok()?)),
+            None => (text, None),
+        };
+        Some(Self {
+            seq: seq.parse().ok()?,
+            turn,
+        })
+    }
+}
+
+impl std::fmt::Display for Position {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.turn {
+            Some(turn) => write!(f, "{}/{turn}", self.seq),
+            None => write!(f, "{}", self.seq),
+        }
+    }
+}
+
+/// A stretch of an Attempt's events between two that name its session: a delivery in `from..to` has `session`.
+struct SessionSpan {
+    from: i64,
+    to: i64,
+    session: Option<String>,
+}
+
+/// The deliveries a Timeline of an Attempt or a session adds (S5B-F1), and what one page has found out about them.
+struct Deliveries<'a> {
+    filter: &'a TimelineFilter,
+    generation: i64,
+    h: i64,
+    /// The Run of the named Attempt, else the one named; without either a session's texts are those of every Run.
+    run: Option<String>,
+    /// The input the named Attempt's supervision turn carries and the turn's start, once asked.
+    named_turn: Option<Option<(String, i64)>>,
+    /// Supervision turns this page can still look at.
+    turns_left: usize,
+    /// The input the cursor stopped inside of, by the seq of its message, and its last turn looked at.
+    resume: Option<(i64, i64)>,
+    sessions: HashMap<String, Vec<SessionSpan>>,
+}
+
+/// What the turns of one input say: the Attempt that got it in the named session and that session, no one, or not yet
+/// known, with the last turn looked at.
+enum Carried {
+    By(String, Option<String>),
+    NoOne,
+    Unfinished(Option<i64>),
+}
+
+impl<'a> Deliveries<'a> {
+    fn new(
+        filter: &'a TimelineFilter,
+        attempt_run: Option<String>,
+        generation: i64,
+        h: i64,
+        position: Option<Position>,
+    ) -> Self {
+        // The message the page before ended at is the next one in its direction.
+        let resume = position.and_then(|pos| {
+            let next = pos.seq + if filter.descending { -1 } else { 1 };
+            pos.turn.map(|turn| (next, turn))
+        });
+        Self {
+            filter,
+            generation,
+            h,
+            run: attempt_run.or_else(|| filter.run_id.clone()),
+            named_turn: None,
+            turns_left: TURN_SCAN_CAP,
+            resume,
+            sessions: HashMap::new(),
+        }
+    }
+
+    /// The registered window to read, if the filter names an Attempt of a Run or a session.
+    fn window_id(&self) -> Option<StmtId> {
+        let named = match (&self.filter.attempt_id, &self.filter.session_id) {
+            (Some(_), _) => self.run.is_some(),
+            (None, session) => session.is_some(),
+        };
+        named.then_some(match (self.run.is_some(), self.filter.descending) {
+            (true, false) => StmtId::DeliveredInputs,
+            (true, true) => StmtId::DeliveredInputsDesc,
+            (false, false) => StmtId::DeliveredInputsProject,
+            (false, true) => StmtId::DeliveredInputsProjectDesc,
+        })
+    }
+
+    /// Whether the filter's session, if it names one, is `session`.
+    fn in_session(&self, session: Option<&str>) -> bool {
+        self.filter.session_id.is_none() || self.filter.session_id.as_deref() == session
+    }
+}
+
+/// The session of a text delivered to `attempt` at `seq`, by what the index names at H (T07S5B-R-100): the Attempt's
+/// latest row at or below the delivery that names one, else its first after it, else the session bound to its role
+/// at its epoch. Never `attempts.session_id`: a later move of the Attempt changes that column.
+fn delivered_session(
     conn: &Connection,
-    filter: &TimelineFilter,
-    attempt_run: Option<String>,
+    page: &mut Deliveries<'_>,
+    attempt: &str,
+    seq: i64,
     stats: &mut QueryStats,
-) -> Result<Option<String>, QueryError> {
-    if filter.attempt_id.is_some() {
-        return Ok(attempt_run);
+) -> Result<Option<String>, PersistError> {
+    if let Some(known) = page
+        .sessions
+        .get(attempt)
+        .and_then(|spans| spans.iter().find(|s| s.from <= seq && seq < s.to))
+    {
+        return Ok(known.session.clone());
     }
-    match (&filter.session_id, &filter.run_id) {
-        (None, _) => Ok(None),
-        (Some(_), Some(run)) => Ok(Some(run.clone())),
-        (Some(session), None) => Ok(stats.registered_row_optional(
+    let named = |r: &rusqlite::Row<'_>| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?));
+    let before = stats.registered_row_optional(
+        conn,
+        StmtId::AttemptSessionBefore,
+        params![page.generation, attempt, seq],
+        named,
+    )?;
+    let after = stats.registered_row_optional(
+        conn,
+        StmtId::AttemptSessionAfter,
+        params![page.generation, attempt, seq, page.h],
+        named,
+    )?;
+    let from = before.as_ref().map_or(0, |(at, _)| *at);
+    let to = after.as_ref().map_or(i64::MAX, |(at, _)| *at);
+    let session = match before.or(after) {
+        Some((_, session)) => Some(session),
+        None => stats.registered_row_optional(
             conn,
-            StmtId::SessionRun,
-            params![session],
+            StmtId::AttemptSessionBound,
+            params![page.generation, attempt, page.h],
             |r| r.get(0),
-        )?),
+        )?,
+    };
+    page.sessions
+        .entry(attempt.to_owned())
+        .or_default()
+        .push(SessionSpan {
+            from,
+            to,
+            session: session.clone(),
+        });
+    Ok(session)
+}
+
+/// The Attempt of the filter that got the text of `input`: `direct` is its `input.delivered`, by Attempt and seq.
+fn delivered_by(
+    conn: &Connection,
+    page: &mut Deliveries<'_>,
+    input: &str,
+    message: i64,
+    direct: Option<(String, i64)>,
+    allocated: bool,
+    stats: &mut QueryStats,
+) -> Result<Carried, PersistError> {
+    let direct = direct.filter(|(attempt, _)| {
+        page.filter
+            .attempt_id
+            .as_ref()
+            .is_none_or(|want| want == attempt)
+    });
+    if let Some((attempt, at)) = direct {
+        let session = delivered_session(conn, page, &attempt, at, stats)?;
+        if page.in_session(session.as_deref()) {
+            return Ok(Carried::By(attempt, session));
+        }
     }
+    if !allocated {
+        return Ok(Carried::NoOne);
+    }
+    if let Some(want) = &page.filter.attempt_id {
+        let want = want.clone();
+        if page.named_turn.is_none() {
+            let turn: Option<(String, Option<i64>)> = stats.registered_row_optional(
+                conn,
+                StmtId::AttemptTurn,
+                params![page.generation, want, page.h],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            page.named_turn = Some(turn.and_then(|(input, at)| at.map(|at| (input, at))));
+        }
+        let Some((_, at)) = page.named_turn.clone().flatten().filter(|t| t.0 == input) else {
+            return Ok(Carried::NoOne);
+        };
+        let session = delivered_session(conn, page, &want, at, stats)?;
+        return Ok(if page.in_session(session.as_deref()) {
+            Carried::By(want, session)
+        } else {
+            Carried::NoOne
+        });
+    }
+    // The first turn that started in the session, over as many of the input's turns as the page has left.
+    let mut last = page
+        .resume
+        .filter(|(at, _)| *at == message)
+        .map(|(_, turn)| turn);
+    let mut statement = stmt(conn, StmtId::InputTurns)?;
+    let mut rows = statement
+        .query(params![
+            page.generation,
+            input,
+            page.h,
+            last.unwrap_or(0),
+            i64::try_from(page.turns_left).unwrap_or(i64::MAX)
+        ])
+        .map_err(sqlite_error)?;
+    let mut found = Carried::NoOne;
+    while let Some(row) = rows.next().map_err(sqlite_error)? {
+        page.turns_left -= 1;
+        last = Some(row.get(0).map_err(sqlite_error)?);
+        let attempt: Option<String> = row.get(1).map_err(sqlite_error)?;
+        let started: Option<i64> = row.get(2).map_err(sqlite_error)?;
+        if let (Some(attempt), Some(at)) = (attempt, started) {
+            let session = delivered_session(conn, page, &attempt, at, stats)?;
+            if page.in_session(session.as_deref()) {
+                found = Carried::By(attempt, session);
+                break;
+            }
+        }
+    }
+    drop(rows);
+    stats.record_stmt(&statement);
+    if page.turns_left == 0 && matches!(found, Carried::NoOne) {
+        found = Carried::Unfinished(last);
+    }
+    Ok(found)
+}
+
+/// The window's accepted texts, each with the Attempt and the session it was delivered to, or without a payload: it
+/// keeps its place there and moves the frontier. With them, where the page ends if it has no turns left to look at.
+fn delivered_window(
+    conn: &Connection,
+    page: &mut Deliveries<'_>,
+    args: &[SqlValue],
+    window: std::ops::RangeInclusive<i64>,
+    stats: &mut QueryStats,
+) -> Result<(Vec<RawIndexRow>, Option<Position>), PersistError> {
+    let Some(id) = page.window_id() else {
+        return Ok((Vec::new(), None));
+    };
+    let mut args = args.to_vec();
+    args.extend(page.run.clone().map(SqlValue::from));
+    let mut statement = stmt(conn, id)?;
+    let inputs = statement
+        .query_map(params_from_iter(args.iter()), |row| {
+            let entry = RawIndexRow {
+                seq: row.get(0)?,
+                run_id: row.get(1)?,
+                raw_iteration_key: row.get(2)?,
+                close_seq: row.get(3)?,
+                attempt_id: None,
+                role: row.get(5)?,
+                role_epoch: row.get(6)?,
+                session_id: None,
+                project_id: row.get(7)?,
+                kind: row.get(8)?,
+                payload_json: None,
+                delivered: false,
+            };
+            let direct = row
+                .get::<_, Option<String>>(4)?
+                .zip(row.get::<_, Option<i64>>(10)?);
+            Ok((
+                entry,
+                row.get::<_, Option<String>>(9)?,
+                direct,
+                row.get(11)?,
+            ))
+        })
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
+    stats.record_stmt(&statement);
+    let mut rows = Vec::new();
+    for (mut entry, input, direct, allocated) in inputs {
+        // The window reads one input past each of its edges: its message can be on the other side.
+        if !window.contains(&entry.seq) {
+            continue;
+        }
+        // An input without a message has no kind.
+        if let Some(input) = input.filter(|_| !entry.kind.is_empty()) {
+            match delivered_by(conn, page, &input, entry.seq, direct, allocated, stats)? {
+                Carried::By(attempt, session) => {
+                    (entry.attempt_id, entry.session_id) = (Some(attempt), session);
+                    entry.delivered = true;
+                }
+                Carried::NoOne => {}
+                Carried::Unfinished(turn) => {
+                    let seq = entry.seq + if page.filter.descending { 1 } else { -1 };
+                    return Ok((rows, Some(Position { seq, turn })));
+                }
+            }
+        }
+        rows.push(entry);
+    }
+    Ok((rows, None))
 }
 
 /// SQL reads (after, through]. Move only the consumed edge so H still controls
@@ -589,8 +888,9 @@ impl SeqWindow {
 /// are consumed. The common seq cursor is every branch's consumed frontier; prefetched
 /// entries beyond it are re-read next time. Thus overlapping members neither skip nor repeat.
 ///
-/// `delivery_run` adds the Run's accepted texts by their delivery (S5B-F1) as one more such window; a text without a
-/// delivery that matches is an entry without a payload there, so an empty stretch still moves the frontier.
+/// `deliveries` adds the accepted texts by their delivery (S5B-F1) as one more such window; a text without a delivery
+/// that matches is an entry without a payload there, so an empty stretch still moves the frontier. Where it has a
+/// position, the page ends there once it has consumed the rows returned: the next input's turns are not all looked at.
 #[allow(clippy::too_many_arguments)]
 fn fetch_window(
     conn: &Connection,
@@ -598,13 +898,13 @@ fn fetch_window(
     filter: &TimelineFilter,
     h: i64,
     single_run_hidden: Option<bool>,
-    delivery_run: Option<&str>,
+    deliveries: &mut Deliveries<'_>,
     after_seq: i64,
     max_seq: i64,
     win_limit: i64,
     stats: &mut QueryStats,
-) -> Result<Vec<RawIndexRow>, PersistError> {
-    let mut args: Vec<SqlValue> = vec![
+) -> Result<(Vec<RawIndexRow>, Option<Position>), PersistError> {
+    let args: Vec<SqlValue> = vec![
         generation.into(),
         after_seq.into(),
         max_seq.into(),
@@ -654,8 +954,8 @@ fn fetch_window(
         &[(StmtId::TimelineProject, StmtId::TimelineProjectDesc)]
     };
     let mut rows = Vec::new();
-    let mut read = |id: StmtId, args: &[SqlValue], delivered: bool| -> Result<(), PersistError> {
-        let mut statement = stmt(conn, id)?;
+    for &(asc, desc) in ids {
+        let mut statement = stmt(conn, if filter.descending { desc } else { asc })?;
         let branch = statement
             .query_map(params_from_iter(args.iter()), |row| {
                 Ok(RawIndexRow {
@@ -670,7 +970,7 @@ fn fetch_window(
                     project_id: row.get(8)?,
                     kind: row.get(9)?,
                     payload_json: row.get(10)?,
-                    delivered,
+                    delivered: false,
                 })
             })
             .map_err(sqlite_error)?
@@ -678,30 +978,35 @@ fn fetch_window(
             .map_err(sqlite_error)?;
         stats.record_stmt(&statement);
         rows.extend(branch);
-        Ok(())
-    };
-    for &(asc, desc) in ids {
-        read(if filter.descending { desc } else { asc }, &args, false)?;
     }
-    if let Some(run) = delivery_run {
-        args.push(run.to_owned().into());
-        let id = if filter.descending {
-            StmtId::DeliveredInputsDesc
-        } else {
-            StmtId::DeliveredInputs
-        };
-        read(id, &args, true)?;
-        // The branch reads one input past each edge of the window: its message can be on the other side.
-        rows.retain(|r| r.seq > after_seq && r.seq <= max_seq);
+    let (delivered, mut unfinished) =
+        delivered_window(conn, deliveries, &args, after_seq + 1..=max_seq, stats)?;
+    rows.extend(delivered);
+    if let Some(end) = &unfinished {
+        rows.retain(|r| {
+            if filter.descending {
+                r.seq >= end.seq
+            } else {
+                r.seq <= end.seq
+            }
+        });
     }
     // Of two entries of one event the one with its payload counts: a Run's window has a delivered text without it.
-    rows.sort_unstable_by_key(|r| (r.seq, r.payload_json.is_none()));
+    rows.sort_unstable_by_key(|r| (r.seq, !r.delivered && r.payload_json.is_none()));
     rows.dedup_by_key(|r| r.seq);
     if filter.descending {
         rows.reverse();
     }
-    rows.truncate(win_limit as usize);
-    Ok(rows)
+    // A full window says nothing of what is after its last row: the other branches stop there too.
+    if rows.len() >= win_limit as usize {
+        rows.truncate(win_limit as usize);
+        unfinished = None;
+    }
+    for row in rows.iter_mut().filter(|r| r.delivered) {
+        row.payload_json =
+            stats.registered_row(conn, StmtId::DeliveredPayload, [row.seq], |r| r.get(0))?;
+    }
+    Ok((rows, unfinished))
 }
 
 fn matches_cheap_filters(
