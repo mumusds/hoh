@@ -1423,13 +1423,10 @@ fn t10s3a_the_round_judges_its_eight_detaches_on_a_small_project() -> R {
     let poller = int(&out["detach"]["poller_ended_mono_ns"]);
     let main = int(&out["main_attach_mono_ns"]);
     assert!(0 < poller && poller < main, "{poller} {main}");
-    // T10S3P3-R-111: the block's author waited for the eight and was let go by the round.
+    // T10S3P3-R-111, R-200: the block's author waited for the eight and said that the round let it go.
     let author = out["detach"]["author"].as_array().ok_or("no author")?;
     assert!(!author.is_empty(), "{out}");
-    assert!(
-        author.iter().all(|w| w["let_go_mono_ns"].is_null()),
-        "{out}"
-    );
+    assert!(author.iter().all(|w| w["how"] == "released"), "{out}");
     Ok(())
 }
 
