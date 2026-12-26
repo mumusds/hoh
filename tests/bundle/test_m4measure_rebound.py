@@ -31,11 +31,11 @@ sys.path.insert(0, str(PKG))
 import collect, derive, owned, tui_chain, tui_path, tui_rules  # noqa: E402
 from test_m4measure_bound import CONVERTERS, NAME, SEALED, Run, invalid, outputs, sha  # noqa: E402
 from test_m4measure_captured import captured  # noqa: E402
-from test_m4measure_tui import five, renumber, valid_run  # noqa: E402
+from test_m4measure_tui import eight, renumber, valid_run  # noqa: E402
 
 ALL = SEALED['proxy'] + SEALED['driver']
 MARKERS = ('token-verdict.json', 'driver-invalid.json', 'proxy-invalid.json')
-RESERVED = ('enter', 'restore', 'lock_held', 'lock_free')     # S3-A's kinds (A1.10): an S2-B run has none
+DETACH = ('enter', 'entered', 'restore', 'left')     # the detach's lines (S3-A R4): no other run has one
 
 
 def line_text(line):
@@ -280,7 +280,7 @@ class T10S2BR6CF2SealIdentity(unittest.TestCase):
     def test_s2b_r6cf2_r2000_a_forged_model_is_not_sealed(self):
         good = placed(*valid_run())
         proxy, driver = valid_run()
-        plain = placed(proxy, renumber([x for x in driver if x['kind'] not in RESERVED]))
+        plain = placed(proxy, renumber([x for x in driver if x['kind'] not in DETACH]))
         with Placed.alone():
             missing = tui_path.read_run(_PLACED[0].ev, 'tui-none-1')
         self.assertEqual((good.invalid, plain.invalid, bool(missing.invalid)), ((), (), True))
@@ -308,9 +308,9 @@ class T10S2BR6CF2SealIdentity(unittest.TestCase):
         # The round's models are read more than once: what they are read from gives the same ones each time.
         class Round(tuple):
             pass
-        runs = five()
-        self.assertEqual(tui_path.detach_verdict(runs)['status'], 'PASS')
-        got = tui_path.detach_verdict(Round(runs))
+        runs, block = eight()
+        self.assertEqual(tui_path.detach_verdict(runs, block)['status'], 'PASS')
+        got = tui_path.detach_verdict(Round(runs), block)
         self.assertEqual(got.get('error'), ['detach.runs: a tuple of the runs\' models'], got)
 
 
@@ -767,7 +767,7 @@ class T10S2BR6CF1BindTime(unittest.TestCase):
 
 # -- C18 ------------------------------------------------------------------------------------------------------------------
 S = 1_000_000_000
-# Each bound: its row, the line its clock starts after, the line that ends it, the bound (proxy.rs:104, tui.rs:1626, :1581,
+# Each bound: its row, the line its clock starts after, the line that ends it, the bound (proxy.rs:104, tui.rs:1681, :1581,
 # :1657, :1668).
 BOUNDS = (('proxy.stop_bound', ('proxy', 'stop'), ('proxy', 'relay_end'), 5 * S),
           ('driver.ready_bound', ('driver', 'plan'), ('driver', 'proxy'), 30 * S),
@@ -820,7 +820,7 @@ class T10S2BR6CF1Bounds(unittest.TestCase):
                 self.assertTrue(m.invalid[0].startswith(f'R4 {row}: '), m.invalid)
 
     def test_s2b_r6cf1_r1905_a_killed_tui_is_refused(self):
-        # end_child (tui.rs:1708): past the bound the child is killed and its line says so, whatever the stamps say.
+        # end_child (tui.rs:1782): past the bound the child is killed and its line says so, whatever the stamps say.
         proxy, driver = ([dict(x) for x in log] for log in valid_run())
         next(x for x in driver if x['kind'] == 'tui_exit').update(exit=None, signal=9, killed=True)
         m = placed(proxy, driver)
@@ -857,8 +857,8 @@ class T10S2BR6CF1Bounds(unittest.TestCase):
 
 # -- C22 ------------------------------------------------------------------------------------------------------------------
 # B8's stop, each step's line, and the producer's line that writes it (schema.rs LINES).
-STEPS = (('driver', 'hangup', 'tui.rs:1325'), ('driver', 'tui_exit', 'tui.rs:1658'), ('proxy', 'stop', 'proxy.rs:328'),
-         ('proxy', 'swap_back', 'proxy.rs:343'), ('proxy', 'exit', 'proxy.rs:362'), ('driver', 'proxy_exit', 'tui.rs:1669'))
+STEPS = (('driver', 'hangup', 'tui.rs:1329'), ('driver', 'tui_exit', 'tui.rs:1729'), ('proxy', 'stop', 'proxy.rs:329'),
+         ('proxy', 'swap_back', 'proxy.rs:344'), ('proxy', 'exit', 'proxy.rs:363'), ('driver', 'proxy_exit', 'tui.rs:1722'))
 
 
 def stopped(logs, stamps):
@@ -948,7 +948,7 @@ class T10S2BR6CF2StopOrder(unittest.TestCase):
         report = json.loads((captured(self) / 'replay.json').read_bytes())
         logs = {'proxy': report['journal'], 'driver': report['driver']['journal']}
         at = [next(x for x in logs[half] if x['kind'] == kind)['mono_ns'] for half, kind, _ in STEPS]
-        self.assertEqual([b - a for a, b in zip(at, at[1:])], [10_168_899, 74_695, 63_344, 8_544_631, 11_657_611])
+        self.assertEqual([b - a for a, b in zip(at, at[1:])], [10_155_482, 95_819, 128_187, 10_912_117, 9_123_088])
         self.assertEqual(placed(logs['proxy'], logs['driver']).invalid, ())
 
     def test_s2b_r6cf2_r2051_the_docs_name_each_step_at_its_producers_line(self):

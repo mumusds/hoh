@@ -369,6 +369,12 @@ class T05(unittest.TestCase):
         old = placed(proxy, driver)
         self.assertTrue(any('driver' in issue and 'event_seq' in issue for issue in old.invalid), old.invalid)
         self.assertNotIn('event', {line['kind'] for line in proxy})
+        # Nor did a connection's line say whose it is (S3-A R4): the one TUI's, this proxy's only client.
+        self.assertTrue(any('proxy' in issue and 'peer' in issue for issue in old.invalid), old.invalid)
+        tui, = [line['pid'] for line in driver if line['kind'] == 'child']
+        for line in proxy:
+            if line['kind'] == 'accept':
+                line['peer'] = tui
         for line in driver:
             if line['kind'] == 'frame':
                 line['event_seq'] = None

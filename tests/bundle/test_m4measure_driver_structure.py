@@ -8,7 +8,7 @@ Amendment 1 A1.6, Amendment 2 B9, Amendment 3 C1.3, C2.3 and C3), on test_m4meas
   Every listed call kind (test_m4measure_proxy_structure's WATCHED and families, plus EXTRA: the driver's file, /proc
   and PTY helpers, the flag store, a thread's join) made there is a hit unless
   ALLOWED_SECTION names it with its reason.
-- A scenario's program (tui/t05.rs, tui/t10.rs; S2C1-R-153) runs inside the section over its Env: every function of the
+- A scenario's program (tui/detach.rs, tui/t05.rs, tui/t10.rs; S2C1-R-153) runs inside the section over its Env: every function of the
   file is scanned, reached or not. Its Env is `<x>.section.env`, `section` the one field of that name in the file, typed
   `Section<.., E>`; a call of the file's own method on `self`, on its `plan`, on `script` or on a block `b` of the plan is
   scanned in that body.
@@ -33,13 +33,16 @@ ROOTS = (('Section', 'new'), ('Section', 'run'), ('', 'reader'))
 # The driver's own coarse helpers and the flag and thread calls, watched beside the proxy test's WATCHED: each reads or
 # changes the world (files, /proc, the PTY), so the section makes it through the Env only.
 EXTRA = frozenset({'wait_json', 'write_json', 'read_identity', 'open_pty', 'start_time', 'store', 'join', 'openpt',
-                   'tcsetpgrp', 'kill_process', 'try_wait', 'wait_timeout', 'exists', 'metadata'})
+                   'tcsetpgrp', 'kill_process', 'try_wait', 'wait_timeout', 'exists', 'metadata',
+                   'poller_word', 'child_end', 'waitid', 'pidfd_open'})
 # `file:fn:token` -> why the section's call is not the Env's: the section makes no nondeterministic call of its own.
 ALLOWED_SECTION = {
     'tui.rs:Draft::text:join': 'the draft\'s lines joined into one string (slice::join), not a thread\'s join',
 }
-# The scenarios' programs: every module under tui/.
-SCENARIOS = ('tui/t05.rs', 'tui/t10.rs')
+# The scenarios' programs: every module under tui/ but EIGHT, the `detach` command around its sections and the detach's system
+# calls, which only the Env module makes (EXTRA).
+SCENARIOS = ('tui/detach.rs', 'tui/t05.rs', 'tui/t10.rs')
+EIGHT = 'tui/eight.rs'
 # Each planted in a method of each program, with the token its hit names.
 SCENARIO_MUTANTS = {
     'a file looked for past the Env': ('if std::path::Path::new("unlisted.json").exists() { return Ok(()); }', 'exists'),
@@ -257,13 +260,16 @@ class T10S2BR6DriverStructure(unittest.TestCase):
 
     def test_s2c_every_scenario_program_is_scanned_and_has_no_hit(self):
         # S2C1-R-153: a scenario runs inside the replayed section; a call past the Env in one is a call of the section.
-        self.assertEqual(sorted(f'tui/{p.name}' for p in (DIR / 'tui').glob('*.rs')), sorted(SCENARIOS))
+        self.assertEqual(sorted(f'tui/{p.name}' for p in (DIR / 'tui').glob('*.rs')), sorted((*SCENARIOS, EIGHT)))
+        # Of EIGHT the Env module takes the poller's link and these two calls, and no section and no program takes anything.
+        used = {n: re.findall(r'\beight::(\{[^}]*\}|\w+)', parsed(n).code) for n in (*SCENARIOS, TUI, ENV)}
+        self.assertEqual({n: u for n, u in used.items() if u}, {ENV: ['{Link, child_end, poller_word}']})
         methods = set(trait_methods(Source(ENV)))
         for name in SCENARIOS:
             with self.subTest(program=name):
                 hits, env = scenario_hits(name)
                 self.assertEqual(hits, [])
-                self.assertLessEqual({'clock', 'line', 'term', 'write_file'}, set(env))
+                self.assertLessEqual({'clock', 'line', 'term'} | ({'arm', 'edge', 'leave'} if 'detach' in name else {'write_file'}), set(env))
                 self.assertLessEqual(set(env), methods)
 
     def test_s2c_a_call_past_the_env_in_a_scenario_is_a_named_hit(self):
@@ -326,7 +332,7 @@ class T10S2BR6DriverStructure(unittest.TestCase):
         tui = Source(TUI)
         tests = tui.text.index('#[cfg(test)]\nmod tests')
         written, inside = [], []
-        for m in re.finditer(r'(\w+)(?:\s*)\.line\(\s*"([a-z_]+)"|append_line\(&d\.store, &journal, "([a-z_]+)"',
+        for m in re.finditer(r'(\w+)(?:\s*)\.line\(\s*"([a-z_]+)"|append_line\(&self\.store, &journal, "([a-z_]+)"',
                              tui.text):
             if m.start() > tests:
                 continue
@@ -356,7 +362,7 @@ class T10S2BR6DriverStructure(unittest.TestCase):
 
         self.assertEqual([f for f in callers(env, 'line')], ['Live::line', 'Replay::line'])
         self.assertEqual(re.findall(r'self\.store\.line\(', tui.code), ['self.store.line('])
-        self.assertEqual(callers(tui, 'append_line'), ['run'])
+        self.assertEqual(callers(tui, 'append_line'), ['Driver::finish'])
         for src in (tui, env, Source(SCREEN)):
             self.assertEqual(callers(src, 'journal_line') + callers(src, 'writeln') + callers(src, 'write_all'), [])
         self.assertNotIn('.line("', Source(SCREEN).text)
@@ -387,7 +393,8 @@ class T10S2BR6DriverStructure(unittest.TestCase):
         methods = set(trait_methods(env))
         self.assertLessEqual(set(INVENTORY.values()), methods)
         # Beyond the inventory: the starting state and the plan file (B9), and the dry replay's scan (C1.3).
-        self.assertEqual(methods - set(INVENTORY.values()), {'start', 'read_plan', 'scanning', 'decoded'})
+        self.assertEqual(methods - set(INVENTORY.values()), {'start', 'read_plan', 'scanning', 'decoded',
+                                                             'arm', 'edge', 'leave'})     # S3-A R4: the detach's
         for owner in ('Live', 'Replay'):
             self.assertEqual({f[4] for f in env.fns if (f[2], f[3]) == (owner, 'Env')}, methods, owner)
         # The replay consumes a record for every call but the scan's two.

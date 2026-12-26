@@ -23,11 +23,11 @@ import derive, tui_bind, tui_path, tui_rules  # noqa: E402
 from test_m4measure_bound import CONVERTERS, outputs  # noqa: E402
 from test_m4measure_t10 import block_run  # noqa: E402
 from test_m4measure_rebound import BOUNDS, binding, late  # noqa: E402
-from test_m4measure_tui import (MS, S, DriverLog, ProxyLog, derived, drop, edit, five, insert, model, nth,  # noqa: E402
+from test_m4measure_tui import (MS, S, DriverLog, ProxyLog, derived, drop, edit, eight, insert, model, nth,  # noqa: E402
                                 renumber, valid_run)
 
 RECORDS = ('Model', 'Source', 'Attach', 'Request', 'Event', 'Sample', 'Sight', 'Shown', 'Detach')
-RESERVED = ('enter', 'restore', 'lock_held', 'lock_free')     # S3-A's (A1.10)
+DETACH = ('enter', 'entered', 'restore', 'left')     # the detach's lines (S3-A R4)
 
 
 def classes():
@@ -65,7 +65,7 @@ def flat(value, path=()):
     out = {}
 
     def walk(v, at):
-        if '.'.join(at) in ('sent', 'timer', 'renderer', 'samples.timer', 'samples.start_reader', 'send_input', 'commands') \
+        if '.'.join(at) in ('sent', 'timer', 'renderer', 'samples.timer', 'samples.start_reader', 'commands') \
                 and not (at == ('commands',) and v and 'detach' not in path):
             out.setdefault('.'.join(at), []).append(v)
         elif isinstance(v, dict):
@@ -101,7 +101,7 @@ class T10S2BR6CSealed(unittest.TestCase):
             else:
                 why = got.get('invalid')
             self.assertIn("not the derivation's", ' '.join(why or []), name)
-        got = tui_path.detach_verdict((m,) * 5)
+        got = tui_path.detach_verdict((m,) * 8, eight()[1])
         self.assertEqual((got.get('status'), got.get('reason')), ('FAIL', 'OBSERVATION_INVALID'))
         self.assertIn("not the derivation's", ' '.join(got['error']))
 
@@ -161,8 +161,9 @@ class T10S2BR6CSealed(unittest.TestCase):
         # mutable global, a look-back constant read here) fails.
         # Nor what an object says of itself (C20): no repr, no str() of one, no isinstance.
         functions = {'_why', 'sealed', '_digest', '_canonical', '_attempt', 'cache_facts', 'detach_sample', 'input_samples',
-                     'load_under', 'event_rows'}
-        pinned = functions | {'Model', 'result', 'judge', 'tui_judge', '_DERIVED', '_RECORDS', 'hashlib', 'fields',
+                     'load_under', 'event_rows', '_relay'}
+        # SEALED: the declaration of a run's sealed files (tui_chain), by which two runs are behind one proxy.
+        pinned = functions | {'Model', 'SEALED', 'result', 'judge', 'tui_judge', '_DERIVED', '_RECORDS', 'hashlib', 'fields',
                               'all', 'any', 'bool', 'dict', 'enumerate', 'getattr', 'int', 'len', 'list', 'map', 'next', 'set',
                               'sorted', 'str', 'tuple', 'type', 'vars', 'zip', 'TypeError'}
         seen, loaded, todo = set(), set(), list(CONVERTERS) + ['detach_verdict']
@@ -190,45 +191,23 @@ class T10S2BR6CSealed(unittest.TestCase):
                   and any(p.annotation == 'Model' for p in inspect.signature(f).parameters.values()) and not n.startswith('_')}
         self.assertEqual(public, set(CONVERTERS))
 
-    def test_s2b_r6c_the_detach_sample_takes_the_commands_of_its_window(self):
-        # r5 M6: an attempt is the sample's when it overlaps [Enter - 1 s, the TUI's exit], both instants included.
-        def run(enter):
-            p, d = ProxyLog(), DriverLog()
-            d.attach()
-            d.end_phase(2 * S)
-            c = p.conn(5 * S)
-            p.response(p.request(c, '/v1/commands', method='POST', length=180, command=('CancelRun', 'c9')), 5 * S + MS, body=2)
-            p.close(c, 5 * S + 2 * MS)
-            d.detach(enter)
-            p.end(max(enter, 5 * S) + 600 * MS)
-            d.finish(p.t)
-            m = model(p.lines, d.lines)
-            self.assertEqual(m.invalid, ())
-            return m
-        [r] = [r for r in run(6 * S).requests if r.command is not None]
-        for what, enter, taken in (('ended 1 s before the Enter', r.end + S, True), ('1 ns earlier', r.end + S + 1, False),
-                                   ('started at the exit', r.start - 400 * MS, True), ('1 ns later', r.start - 400 * MS - 1, False)):
-            with self.subTest(attempt=what):
-                self.assertEqual(tui_path.detach_sample(run(enter))['commands'],
+    def test_t10s3a_the_detach_sample_takes_every_command_of_its_own_tui(self):
+        # Of its whole run, not of a window (R4: zero), and of no other process of the shared proxy's.
+        for what, peer, at, taken in (('its own, long before the Enter', 500, 3 * S, True), ('across it', 500, 6 * S - MS, True),
+                                      ('another TUI\'s', 501, 6 * S - MS, False), ('nobody\'s', None, 6 * S - MS, False)):
+            with self.subTest(command=what):
+                p, d = ProxyLog(), DriverLog()
+                d.attach()
+                c = p.conn(at, peer=peer)
+                p.response(p.request(c, '/v1/commands', method='POST', length=180, command=('CancelRun', 'c9')), at + 2 * MS, body=2)
+                p.close(c, at + 3 * MS)
+                d.detach(6 * S)
+                p.end(7 * S)
+                d.finish(p.t)
+                m = model(p.lines, d.lines)
+                self.assertEqual((m.invalid, m.peers), ((), (peer,)))
+                self.assertEqual(tui_path.detach_sample(m)['commands'],
                                  [{'name': 'CancelRun', 'command_id': 'c9'}] if taken else [])
-
-    def test_s2b_r6c_one_process_is_in_one_run_of_the_round(self):
-        # r5 M4: each producer's identity repeated alone, before any other field of the sample is read.
-        self.assertEqual(tui_path.detach_verdict(five())['status'], 'PASS')
-        for role, change in (('proxy', dict(ident=(900, 91))), ('driver', dict()), ('TUI', dict())):
-            with self.subTest(role=role):
-                runs = list(five())
-                proxy, driver = valid_run(k=1, ident=change.get('ident', (901, 92)))
-                if role == 'driver':
-                    driver = edit(driver, 'begin', pid=300, start_time=40)
-                if role == 'TUI':
-                    driver = edit(edit(edit(driver, 'tui', pid=500, start_time=77), 'registered', pid=500, start_time=77),
-                                  'child', pid=500)
-                runs[1] = model(proxy, driver)
-                self.assertEqual(runs[1].invalid, ())
-                got = tui_path.detach_verdict(tuple(runs))
-                self.assertEqual(got.get('reason'), 'OBSERVATION_INVALID', got)
-                self.assertEqual(got['error'], [f'detach.runs: runs 0 and 1 are not two runs: one {role}'])
 
 
 class T10S2BR6CTrace(unittest.TestCase):
@@ -251,7 +230,7 @@ class T10S2BR6CTrace(unittest.TestCase):
                     declared = tui_path.GRAMMAR[half][kind]
                     self.assertIn(field, {f.name for f in declared.fields} | {'mono_ns', 'seq'} | ({'of'} if declared.of else set()))
                     if place in row.of:
-                        self.assertEqual(row.class_, 'S3-A' if kind in RESERVED else table[f'{half}:{kind}'])
+                        self.assertEqual(row.class_, table[f'{half}:{kind}'])
                 if row.of[0].startswith('record:'):
                     self.assertEqual(row.class_, 'D')
 
@@ -429,7 +408,8 @@ class T10S2BR6CTrace(unittest.TestCase):
 # line's place in its log (its seq, the order).
 FIXED = {'Source.replay_sha256', 'Source.executable_sha256', 'Source.captures', 'Model.tui', 'Model.proxy', 'Model.boot',
          'Attach.child_pid', 'Attach.stable', 'Model.sent', 'Sample.size', 'Sample.id', 'Sample.frame_index', 'Sight.size',
-         'Request.conn', 'Request.seq', 'Request.ended_by', 'Event.request', 'Event.seq', 'Sight.event', 'Shown.size'}
+         'Request.conn', 'Request.seq', 'Request.ended_by', 'Event.request', 'Event.seq', 'Sight.event', 'Shown.size',
+         'Detach.code', 'Detach.signal'}
 
 
 # The lines of a section that a row of R4 holds to a lifecycle line: the release (the section's first line of a released
@@ -449,7 +429,7 @@ class T10S2BR6CProtocol(unittest.TestCase):
         self.assertEqual(len({rule.name for rule in tui_rules.R4}), len(tui_rules.R4))
         for rule in tui_rules.R4:
             self.assertTrue(rule.says.strip(), rule.name)
-            self.assertFalse(any(line.split(':')[1] in RESERVED for line in rule.lines), rule.name)
+            self.assertFalse(any(line.split(':')[1] in DETACH for line in rule.lines), rule.name)
 
     def test_s2b_r6cf1_r1908_each_row_names_lines_its_check_reads(self):
         read = []
@@ -487,7 +467,7 @@ class T10S2BR6CProtocol(unittest.TestCase):
         yield 'proxy.stop', 'two stops', insert(p, stop, {'kind': 'stop'}), d
         yield 'proxy.accept', 'a connection after the stop', self.late_accept(p, stop), d
         yield 'proxy.relay', 'no end of a relay', drop_one(p, last['seq']), d
-        yield 'proxy.relay', 'an accept alone', insert(p, accept[-1]['seq'], {'kind': 'accept'}), d
+        yield 'proxy.relay', 'an accept alone', insert(p, accept[-1]['seq'], {'kind': 'accept', 'peer': 500}), d
         yield 'proxy.relay', 'two ends', insert(p, last['seq'], dict(last)), d
         yield 'proxy.swap_back', 'the names not exchanged back', edit(p, 'swap_back', restored=False), d
         yield 'proxy.swap_back', 'no exchange', drop_one(p, swap), d
@@ -513,8 +493,6 @@ class T10S2BR6CProtocol(unittest.TestCase):
         yield 'driver.proxy_exit', 'killed', p, edit(d, 'proxy_exit', killed=True)
         yield 'driver.proxy_exit', 'a signal', p, edit(d, 'proxy_exit', signal=9)
         yield 'driver.exit', 'a failure', p, edit(d, 'exit', status=1)
-        yield 'driver.exit', 'not after the proxy\'s', p, insert(d, nth(d, 'proxy_exit')['seq'], {'kind': 'lock_free', 'of': nth(
-            d, 'lock_held')['seq']})
         yield 'run.capture', 'the proxy without its capture', edit(p, 'begin', capture='off'), d
         yield 'run.capture', 'the driver without its capture', p, edit(d, 'begin', capture='off')
         yield 'run.boot', 'another boot', edit(p, 'begin', boot_id=boot), d
@@ -537,7 +515,7 @@ class T10S2BR6CProtocol(unittest.TestCase):
         """A connection accepted, served and ended after the stop."""
         t = p[stop]['mono_ns']
         n = len(p)
-        conn = [{'kind': 'accept', 'seq': n}, {'kind': 'connect', 'seq': n + 1, 'of': n},
+        conn = [{'kind': 'accept', 'seq': n, 'peer': 500}, {'kind': 'connect', 'seq': n + 1, 'of': n},
                 {'kind': 'relay_end', 'seq': n + 2, 'of': n, 'client_read': 0, 'host_written': 0, 'host_read': 0,
                  'client_written': 0, 'unfinished_response': 0, 'unfinished_request': 0}]
         return renumber(p[:stop + 1] + [dict(x, mono_ns=t) for x in conn] + p[stop + 1:])
@@ -574,17 +552,20 @@ class T10S2BR6CProtocol(unittest.TestCase):
                                              'A/B\'s arm, never acceptance (B7)',))
                 for name in ('attach_window', 'cache_facts', 'command_facts', 'detach_sample', 'input_samples'):
                     self.assertEqual(getattr(tui_path, name)(m)['invalid'], list(m.invalid), name)
-                for verdict in (tui_path.cache_verdict(m), tui_path.input_verdict(m), tui_path.detach_verdict((m,))):
+                for verdict in (tui_path.cache_verdict(m), tui_path.input_verdict(m), tui_path.detach_verdict((m,) * 8, eight()[1])):
                     self.assertEqual((verdict['status'], verdict['reason']), ('FAIL', 'OBSERVATION_INVALID'))
 
-    def test_s2b_r6c_the_detachs_kinds_stay_reserved(self):
-        # A1.10: an S2-B run has none of S3-A's lines: its model is valid, its detach sample refused by name.
+    def test_s2b_r6c_a_run_without_the_detachs_lines_has_no_sample_of_one(self):
         proxy, driver = valid_run()
-        m = model(proxy, drop(driver, lambda x: x['kind'] in RESERVED))
-        self.assertEqual(m.invalid, ())
-        self.assertEqual((m.detach.enter, m.detach.commands, m.detach.send_input), (None, (), None))
-        self.assertIn('S3-A', ' '.join(tui_path.detach_sample(m)['invalid']))
-        self.assertEqual(tui_path.detach_verdict((m,)).get('reason'), 'SAMPLE_INVALID')
+        for kinds in (DETACH, DETACH[1:], DETACH[2:], DETACH[3:], ('restore',)):
+            with self.subTest(without=kinds):
+                m = model(proxy, drop(driver, lambda x: x['kind'] in kinds))
+                if m.invalid:                       # a line after one that is missing: refused by its name
+                    self.assertIn('before', ' '.join(m.invalid))
+                    continue
+                self.assertEqual(m.detach.enter is None, 'enter' in kinds)
+                self.assertIn('detach', ' '.join(tui_path.detach_sample(m)['invalid']))
+                self.assertEqual(tui_path.detach_verdict((m,) * 8, eight()[1])['reason'], 'OBSERVATION_INVALID')
 
 
 DOCS = ROOT / 'docs/m4-fixture-verification.md'

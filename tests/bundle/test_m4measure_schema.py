@@ -75,9 +75,7 @@ class T10S2BR6BFix2Schema(unittest.TestCase):
             name, line = at.split(':')
             near = '\n'.join(source(name).split('\n')[int(line) - 1:int(line) + 3])
             self.assertIn(f'"{key[1]}"', near, f'{key}: {at}')
-        # The kinds no driver writes yet are the detach's (S3-A).
-        self.assertEqual(set(declared) - set(table),
-                         {('driver', k) for k in ('enter', 'restore', 'lock_held', 'lock_free')})
+        self.assertEqual(set(declared), set(table))
         self.assertEqual(table['driver', 'registered'][1], {f.name for f in tui_path.REGISTRATION})
 
     def test_s2b_r6b_fix2_the_recording_code_writes_the_tables_keys(self):
