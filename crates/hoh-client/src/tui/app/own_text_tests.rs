@@ -618,6 +618,8 @@ fn account(app: &App) -> Option<[usize; 3]> {
 struct Host {
     log: std::sync::Mutex<Vec<Value>>,
     objects: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// How often the first page of a body was asked for.
+    reads: std::sync::atomic::AtomicUsize,
 }
 
 fn absent(detail: &str) -> crate::block_cache::ReaderError {
@@ -634,6 +636,10 @@ impl blocks::SegmentFetch for Host {
         start: u64,
         end: u64,
     ) -> Result<Vec<u8>, crate::block_cache::ReaderError> {
+        if start == 0 {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let objects = self.objects.lock().expect("objects");
         let body = objects.get(&segment.artifact_id);
         let range = usize::try_from(start).expect("start")..=usize::try_from(end).expect("end");
@@ -660,6 +666,19 @@ impl blocks::SegmentFetch for Host {
     }
 }
 
+/// The blocks `event` brings.
+fn blocks_of(event: &Value) -> Vec<String> {
+    let kind = event["kind"].as_str().expect("kind");
+    let seq = event["seq"].as_i64().expect("seq");
+    let blocks = crate::block_kinds::blocks_of("p", seq, kind, &event["payload"]);
+    blocks.into_iter().map(|(_, id)| id).collect()
+}
+
+/// The places `event` takes in the window.
+fn slots(event: &Value) -> usize {
+    blocks_of(event).len().max(1)
+}
+
 /// The host and the terminal the model's steps are applied to, through the App's own entry points.
 struct Model {
     dir: tempfile::TempDir,
@@ -678,6 +697,10 @@ struct Model {
     /// The text the user selected and opened, and whether its anchor is still being read after a reconnect.
     opened: Option<usize>,
     reading: bool,
+    /// The keys opened a block and did not fold it.
+    open: bool,
+    /// What a step itself found wrong.
+    fault: Option<String>,
 }
 
 /// Every small text of the model has this body: no text tells one from another (I3).
@@ -685,6 +708,15 @@ const SAME: &str = "same words";
 const CAP: usize = 4;
 /// The largest text a submission can carry.
 const BIG: usize = 1 << 20;
+
+/// A text of [`BIG`] bytes that starts with `name`: few graphemes of many bytes, so that a debug build lays it out fast.
+fn big(name: &str) -> String {
+    let cluster = format!("e{}", "\u{e0100}".repeat(16));
+    let rest = BIG - 8;
+    let text = name.repeat(8 + rest % cluster.len()) + &cluster.repeat(rest / cluster.len());
+    assert_eq!(text.len(), BIG);
+    text
+}
 /// `2` the 202; `e` the echo live; `p` PageUp and its page; `s` the window slides past everything in it; `w` a
 /// reconnect whose tail has no echo; `W` one whose tail ends with the echo; `T` the same text again; `o` select and
 /// open the latest text with a block; `a` the late reply of the anchor's read; `x` the refusal after acceptance.
@@ -697,6 +729,9 @@ const BROWSING: [char; 9] = ['2', 'e', 'T', 'u', 'p', 'c', 'v', 'r', 'w'];
 /// `B` one whose echo has not come; `f` a flood of messages of 16 KiB, which turns the 4 MiB over; `t` a small text
 /// sent, accepted and echoed.
 const BYTES: [char; 5] = ['b', 'B', 'f', 't', 'w'];
+/// The fourth, there too: `m` a message of 1 MiB of an agent, by reference; `O` the keys select the last block of the
+/// list and Enter opens it; `U` the one before it; `z` Space folds it again.
+const OPENING: [char; 7] = ['O', 'U', 'z', 'b', 'm', 'f', 't'];
 
 impl Model {
     fn new(remint: bool, cap: usize) -> Self {
@@ -723,6 +758,8 @@ impl Model {
             read: None,
             opened: None,
             reading: false,
+            open: false,
+            fault: None,
         };
         let first = model.filler();
         model.app.install_window(window(1, vec![first]));
@@ -776,6 +813,7 @@ impl Model {
     }
 
     fn submit_text(&mut self, body: String) {
+        self.leave();
         let n = self.texts.len();
         let bound = format!("C{n}");
         let exchange = submit(&mut self.app, &body, &bound);
@@ -799,16 +837,93 @@ impl Model {
         let seq = i64::try_from(self.log.len()).expect("seq") + 1;
         let mut event = echo(seq, &command, &body);
         if body.len() > 16 * 1024 {
-            let sha = hoh_core::specindex::digest(body.as_bytes());
-            let id = format!("a-{sha}");
-            event["payload"]["refs"] = json!([{"artifact_id":id,"sha256":sha,"bytes":body.len(),
-                "mime":"text/plain; charset=utf-8","kind":"public_segment","text_kind":"text","name":"public text"}]);
-            let payload = event["payload"].as_object_mut().expect("payload");
-            payload.remove("text");
-            self.host.objects.lock().expect("objects").insert(id, body);
+            self.by_reference(&mut event, body);
         }
         self.texts[at].seq = Some(seq);
         Some(self.record(event))
+    }
+
+    /// The host stores `body` and `event` names it.
+    fn by_reference(&self, event: &mut Value, body: String) {
+        let sha = digest(&body);
+        let id = format!("a-{sha}");
+        let payload = event["payload"].as_object_mut().expect("payload");
+        payload.remove("text");
+        payload.insert("sha256".into(), json!(sha));
+        payload.insert("refs".into(), json!([{"artifact_id":id,"sha256":sha,"bytes":body.len(),
+            "mime":"text/plain; charset=utf-8","kind":"public_segment","text_kind":"text","name":"public text"}]));
+        self.host.objects.lock().expect("objects").insert(id, body);
+    }
+
+    /// An agent's message of `body`, by reference.
+    fn message(&mut self, body: String) -> Value {
+        let seq = i64::try_from(self.log.len()).expect("seq") + 1;
+        let mut event = event(
+            seq,
+            "public.message",
+            json!({"speaker":"assistant","role":"cto","block_id":format!("m{seq}"),"stream":"text",
+                "first_offset":0,"complete":true}),
+        );
+        self.by_reference(&mut event, body);
+        self.record(event)
+    }
+
+    /// The record of one check: one block.
+    fn check(&mut self) -> Value {
+        let id = format!("V{}", self.log.len());
+        self.commit(
+            "evidence.recorded",
+            json!({"evidence_id":id,"check_id":"unit","candidate_id":"K","kind":"check","outcome":"PASS"}),
+        )
+    }
+
+    /// The Focus shows the block `id`.
+    fn focus(&mut self, id: &str) {
+        let page = json!({"watermark":13,"next_cursor":null,"items":[
+            {"seq":11,"event_id":"E11","kind":"public.message","level":"agent","role":"developer","role_epoch":1,
+             "session_id":"S1","attempt_id":"A1","run_id":"R","block_id":id,"summary":"text","refs":[]}]});
+        let page: hoh_core::persistence::TimelinePage = serde_json::from_value(page).expect("page");
+        let view = crate::focus::fold_focus_pages(&[page], Some("A1")).expect("view");
+        assert_eq!(view.blocks.len(), 1);
+        let query = crate::focus::FocusQuery::for_attempt("R", "developer", 1, "A1", None);
+        self.app.focus_view = Some((query, Ok(view)));
+    }
+
+    /// A message of 16 KiB in its event.
+    fn flood(&mut self) -> Value {
+        let text = "p".repeat(16 * 1024);
+        let (id, sha) = (format!("m{}", self.log.len() + 1), digest(&text));
+        self.commit(
+            "public.message",
+            json!({"text":text,"speaker":"assistant","role":"cto","block_id":id,
+                "stream":"text","first_offset":0,"complete":true,"sha256":sha}),
+        )
+    }
+
+    /// The App is given `event` live and the event loop goes round once.
+    fn live(&mut self, event: &Value) {
+        self.app.event(event);
+        self.app.poll_blocks();
+    }
+
+    /// The event loop goes round until nothing changes any more.
+    fn rest(&mut self) {
+        let mut still = 0;
+        for _ in 0..200 {
+            still = if self.app.poll_blocks() { 0 } else { still + 1 };
+            if still == 3 {
+                return;
+            }
+        }
+        self.fault = Some("I5 the reads of a block do not end".to_owned());
+    }
+
+    /// The keys go back to the editor: at the end of the pane when they left it there.
+    fn leave(&mut self) {
+        if self.app.stack.last() == Some(&Layer::Body) {
+            self.app.key(key(KeyCode::Tab));
+            self.away = self.app.body_scroll > 0;
+        }
     }
 
     /// The App is given `events`: the input log names every text whose echo is among them.
@@ -854,11 +969,33 @@ impl Model {
         let more = all.len() > query.limit;
         let items: Vec<_> = all.into_iter().take(query.limit).collect();
         let doc = json!({"items":items,"watermark":query.h,"next_cursor":more.then_some("more")});
+        // Small older events that come to free places must be taken, the nearest first: nothing has to leave for them.
+        // In a page towards the tail the later ones may push out the earlier.
+        let free = self.cap.saturating_sub(self.places());
+        let small = if self.crowded() || !query.older {
+            0
+        } else {
+            free
+        };
+        let must = items.iter().scan(0, |taken, event| {
+            *taken += slots(event);
+            Some(*taken)
+        });
+        let must = must.take_while(|taken| *taken <= small).count();
         self.app.install_history(doc, query);
-        // The far part of a page that the window has no place for is not read: the next step asks for it again.
         let seqs = &self.app.run.as_ref().expect("run").folded.seqs;
         let resident = |e: &Value| e["seq"].as_i64().is_some_and(|seq| seqs.contains_key(&seq));
-        let taken = items.iter().rposition(resident).map_or(0, |at| at + 1);
+        if let Some(event) = items[..must].iter().find(|e| !resident(e)) {
+            let (seq, kind) = (&event["seq"], &event["kind"]);
+            self.fault = Some(format!(
+                "C {free} places were free for {query:?}, and #{seq} {kind} is not in the window"
+            ));
+        }
+        // The far part of a page that the window has no place for is not read: the next step asks for it again.
+        let taken = items
+            .iter()
+            .rposition(resident)
+            .map_or(must, |at| must.max(at + 1));
         self.given(&items[..taken]);
     }
 
@@ -897,7 +1034,7 @@ impl Model {
                     return false;
                 };
                 let accepted = self.latest();
-                self.app.event(&event);
+                self.live(&event);
                 self.given(&[event]);
                 self.away &= self.latest() == accepted;
             }
@@ -956,24 +1093,49 @@ impl Model {
                 }
             }
             'f' => {
-                let text = "p".repeat(16 * 1024);
-                let sha = digest(&text);
                 for _ in 0..100 {
-                    let id = format!("m{}", self.log.len());
-                    let event = self.commit(
-                        "public.message",
-                        json!({"text":text,"speaker":"assistant","role":"cto","block_id":id,
-                            "stream":"text","first_offset":0,"complete":true,"sha256":sha}),
-                    );
-                    self.app.event(&event);
+                    let event = self.flood();
+                    self.live(&event);
                 }
+            }
+            'm' => {
+                let event = self.message(big("m"));
+                self.live(&event);
+            }
+            'O' | 'U' => {
+                let up = usize::from(step == 'U');
+                let ids = self.app.block_view_ids();
+                if self.open || ids.len() <= up {
+                    return false;
+                }
+                self.draw();
+                self.body();
+                for _ in 0..ids.len() {
+                    self.app.key(key(KeyCode::Down));
+                }
+                for _ in 0..up {
+                    self.app.key(key(KeyCode::Up));
+                }
+                self.app.key(key(KeyCode::Enter));
+                self.open = true;
+                self.away = self.app.body_scroll > 0;
+            }
+            'z' => {
+                if !self.open {
+                    return false;
+                }
+                self.draw();
+                self.body();
+                self.app.key(key(KeyCode::Char(' ')));
+                self.leave();
+                self.open = false;
             }
             'b' | 'B' | 't' => {
                 if self.accepted(last) {
                     let body = if step == 't' {
                         SAME.to_owned()
                     } else {
-                        "b".repeat(BIG)
+                        big("b")
                     };
                     self.submit_text(body);
                 } else if step != 't' {
@@ -991,7 +1153,9 @@ impl Model {
                 self.echo();
                 self.filler();
                 self.filler();
+                self.leave();
                 self.reconnect(2);
+                self.open = false;
             }
             'W' => {
                 if self.echo().is_none() {
@@ -1059,6 +1223,7 @@ impl Model {
             }
             _ => unreachable!("a step of an alphabet"),
         }
+        self.rest();
         for at in 0..self.texts.len() {
             let latest = self.latest() == Some(at);
             let resident = self.resident(at);
@@ -1098,16 +1263,37 @@ impl Model {
     /// The one judge: I1 to I4 of ADR-041 decision 45 and the end of the pane, from the input log, the screen, the
     /// hit map, the list, the keys and what is held in memory. It uses the App up.
     fn judge(mut self) -> Result<(), String> {
+        self.sees()?;
+        self.works()
+    }
+
+    /// The judge without the keys and copies of [`Self::works`].
+    fn sees(&mut self) -> Result<(), String> {
         // Enter and an acceptance go to the end of the pane, whatever was read there; an opened block is shown in view.
         if !self.away && self.opened.is_none() && self.app.body_scroll > 0 {
             return Err("C the pane is not at its end and nobody scrolled".to_owned());
         }
         self.held()?;
         self.looks()?;
+        self.opens()?;
         self.at_the_end()?;
         self.held()?;
         self.looks()?;
-        self.works()
+        self.opens()?;
+        self.held()?;
+        self.fault.take().map_or(Ok(()), Err)
+    }
+
+    /// The places taken in the window: by its events' blocks, and by the texts' that are known without their events.
+    fn places(&self) -> usize {
+        let seqs = &self.app.run.as_ref().expect("run").folded.seqs;
+        let resident = self.log.iter().zip(1..);
+        let resident = resident.filter(|(_, seq)| seqs.contains_key(seq));
+        let texts = self.texts.iter().enumerate();
+        let alone = texts.filter(|(at, text)| {
+            !self.resident(*at) && self.app.blocks.knows(&block(&text.command))
+        });
+        resident.map(|(event, _)| slots(event)).sum::<usize>() + alone.count()
     }
 
     /// I4 and rule A, measured on the structures: every block of a resident event is known, descriptors and bytes are
@@ -1117,16 +1303,12 @@ impl Model {
         use crate::block_action::{MAX_CACHED_BODY_BYTES, MAX_CACHED_DESCRIPTORS};
         let app = &self.app;
         let seqs = &app.run.as_ref().expect("run").folded.seqs;
-        let mut slots = 0;
         for event in &self.log {
             let seq = event["seq"].as_i64().expect("seq");
             if !seqs.contains_key(&seq) {
                 continue;
             }
-            let kind = event["kind"].as_str().expect("kind");
-            let blocks = crate::block_kinds::blocks_of("p", seq, kind, &event["payload"]);
-            slots += blocks.len().max(1);
-            for (_, id) in blocks {
+            for id in blocks_of(event) {
                 if !app.blocks.knows(&id) {
                     return Err(format!(
                         "A block {id} of the resident event {seq} is unknown"
@@ -1134,15 +1316,11 @@ impl Model {
                 }
             }
         }
-        let alone =
-            self.texts.iter().enumerate().filter(|(at, text)| {
-                !self.resident(*at) && app.blocks.knows(&block(&text.command))
-            });
-        let alone = alone.count();
         let [listed, blocks, bytes] = account(app).unwrap_or([0, 0, usize::MAX]);
-        if slots + alone > self.cap || listed > MAX_CACHED_DESCRIPTORS {
+        let places = self.places();
+        if places > self.cap || listed > MAX_CACHED_DESCRIPTORS {
             return Err(format!(
-                "I4 {slots} blocks of events, {alone} without one, {listed} in the list, in a window of {}",
+                "I4 {places} blocks with an event and without one, {listed} in the list, in a window of {}",
                 self.cap
             ));
         }
@@ -1154,7 +1332,8 @@ impl Model {
         let facts: usize = facts.flatten().map(String::len).sum();
         let sent = app.submissions.iter().filter(|s| s.state != State::Pending);
         let drafts: usize = sent.map(|s| s.draft.len()).sum();
-        let bodies = app.blocks.resident_bytes();
+        // Counted from the structures, not from the list's ledger.
+        let bodies = app.blocks.real_bytes();
         let sum = rows + folds + users + facts + drafts + bodies;
         if sum > MAX_CACHED_BODY_BYTES {
             return Err(format!(
@@ -1209,7 +1388,10 @@ impl Model {
         for (at, text) in self.texts.iter().enumerate() {
             let id = block(&text.command);
             let rows = owned(&self.app, &shown, &id);
-            let mine = rows.iter().filter(|row| text_row(row)).count();
+            // While a long text is read from its start, the last row of the pane is its result and its first words.
+            let summary = |row: &str| big && row.contains(" · ");
+            let mine = rows.iter().filter(|row| text_row(row) && !summary(row));
+            let mine = mine.count();
             let heads = rows
                 .iter()
                 .filter(|row| row.contains(&format!("展开 message {id}")))
@@ -1294,9 +1476,79 @@ impl Model {
         Ok(())
     }
 
+    /// The bytes the host has for the block `id`: what its newest event brought or names.
+    fn body_of(&self, id: &str) -> Option<String> {
+        let mut log = self.log.iter().rev();
+        let payload = &log.find(|e| e["payload"]["block_id"] == id)?["payload"];
+        let object = |id: &str| {
+            let objects = self.host.objects.lock().expect("objects");
+            objects.get(id).cloned()
+        };
+        let text = payload["text"].as_str().map(str::to_owned);
+        text.or_else(|| object(payload["refs"][0]["artifact_id"].as_str()?))
+    }
+
+    /// I5: a block that is open and on the screen shows its whole body, byte for byte what the host has, or says how
+    /// many bytes it needs and how many are free, and then nothing beside what the reader sees could leave.
+    fn opens(&mut self) -> Result<(), String> {
+        use crate::block_action::MAX_CACHED_BODY_BYTES;
+        self.rest();
+        let Some(id) = self.app.blocks.anchored() else {
+            return Ok(());
+        };
+        let shown = self.draw();
+        if !self.app.blocks.is_expanded(&id) || owned(&self.app, &shown, &id).is_empty() {
+            return Ok(());
+        }
+        let Some(body) = self.body_of(&id) else {
+            return Ok(());
+        };
+        if self.app.blocks.loaded_body(&id) == Some(body.as_str()) {
+            return Ok(());
+        }
+        let room = blocks::Room {
+            width: 100,
+            rows: 12,
+        };
+        let told = self.app.blocks.rows(&id, room).join("\n");
+        let number = |after: &str| {
+            let digits = told.split(after).nth(1)?;
+            digits.split(' ').next()?.parse::<usize>().ok()
+        };
+        let (Some(needed), Some(free)) = (number("需要 "), number("可用 ")) else {
+            return Err(format!(
+                "I5 {id} is open, {} bytes of {} are there and it does not say what is missing:\n{told}",
+                self.app.blocks.loaded_body(&id).map_or(0, str::len),
+                body.len()
+            ));
+        };
+        if needed != body.len() || free >= needed {
+            return Err(format!("I5 {id} of {} bytes says:\n{told}", body.len()));
+        }
+        // What is on the screen or next to it, and the latest text.
+        let on_screen = |id: &str| !owned(&self.app, &shown, id).is_empty();
+        let texts = self.texts.iter().enumerate();
+        let texts = texts.filter(|(at, t)| {
+            self.latest() == Some(*at) || on_screen(&block(&t.command)) || t.waits
+        });
+        let mut stays: usize = texts.map(|(_, t)| t.body.len()).sum();
+        for event in &self.log {
+            if event["payload"]["block_id"].as_str().is_some_and(on_screen) {
+                stays += 2 * event["payload"]["text"].as_str().map_or(0, str::len);
+            }
+        }
+        if needed + stays + 80_000 <= MAX_CACHED_BODY_BYTES {
+            return Err(format!(
+                "I5 {id} has no room for {needed} bytes and only {stays} must stay:\n{told}"
+            ));
+        }
+        Ok(())
+    }
+
     /// Rule C: the end of the pane shows the newest events without a hole. What is missing there is being read, each
     /// answer brings it nearer, and the reads end. A reader who paged up comes back by PageDown first.
     fn at_the_end(&mut self) -> Result<(), String> {
+        self.leave();
         self.draw();
         let mut left = 8 * self.log.len() + 8;
         let mut paged = false;
@@ -1447,12 +1699,14 @@ fn press(app: &mut App, block: &str) {
 }
 
 /// What the judge says after `steps`; `None` when they are not a legal sequence.
-fn judged(mut model: Model, steps: &str) -> Option<Result<(), String>> {
+fn judged(mut model: Model, steps: &str, judge: Judge) -> Option<Result<(), String>> {
     steps
         .chars()
         .all(|step| model.step(step))
-        .then(|| model.judge())
+        .then(|| judge(model))
 }
+
+type Judge = fn(Model) -> Result<(), String>;
 
 /// Every legal sequence of up to `depth` steps of `alphabet` after a submission, each judged after its last step (its
 /// shorter prefixes are sequences of their own), and the `longer` ones. The shortest failing one of each kind is told.
@@ -1462,6 +1716,7 @@ fn explore(
     depth: usize,
     longer: &[(bool, &str)],
     model: impl Fn(bool) -> Model + Sync,
+    judge: Judge,
 ) {
     let start = Instant::now();
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
@@ -1474,7 +1729,7 @@ fn explore(
                     scope.spawn(move || {
                         let mine = level.iter().enumerate().skip(worker).step_by(workers);
                         mine.filter_map(|(i, (remint, steps))| {
-                            let told = judged(model(*remint), steps);
+                            let told = judged(model(*remint), steps, judge);
                             let illegal = || Err("not a legal sequence".to_owned());
                             Some((
                                 i,
@@ -1542,9 +1797,8 @@ fn s5b_r250_r251_r252_one_owner_draws_a_users_text_after_every_sequence() {
         (false, "2wTexp"),
         (false, "esToWa"),
     ];
-    explore("own texts", &STEPS, 5, &longer, |remint| {
-        Model::new(remint, CAP)
-    });
+    let model = |remint| Model::new(remint, CAP);
+    explore("own texts", &STEPS, 5, &longer, model, Model::judge);
 }
 
 /// `eoT2wap`: the settled text is open, a reconnect brings its anchor's view and a page its row beside it (R-252).
@@ -1559,9 +1813,8 @@ fn s5b_r252_an_open_text_survives_reconnects() {
         (false, "eoT2wwpa"),
         (true, "2eoT2wwpa"),
     ];
-    explore("open texts", &[], 0, &longer, |remint| {
-        Model::new(remint, 2 * CAP)
-    });
+    let model = |remint| Model::new(remint, 2 * CAP);
+    explore("open texts", &[], 0, &longer, model, Model::judge);
 }
 
 /// R-351, R-352: a window that is higher than the screen, read back while events come that bring one block, two, or the
@@ -1577,7 +1830,8 @@ fn s5b_r351_r352_the_end_of_the_pane_and_the_descriptors_after_every_sequence() 
         (false, "2wcvup"),
         (true, "2wvcpp"),
     ];
-    explore("browsing", &BROWSING, 4, &longer, Model::browsing);
+    let model = Model::browsing;
+    explore("browsing", &BROWSING, 4, &longer, model, Model::judge);
 }
 
 /// R-350: texts of 1 MiB beside a window full of long messages.
@@ -1589,7 +1843,475 @@ fn s5b_r350_every_text_in_memory_is_in_the_account_after_every_sequence() {
         (false, "BBBBBfb"),
         (true, "bbbbbf"),
     ];
-    explore("bytes", &BYTES, 2, &longer, Model::bytes);
+    explore("bytes", &BYTES, 2, &longer, Model::bytes, Model::judge);
+}
+
+/// R-400: a block the user opens shows its whole body or says that nothing may leave for it, whatever fills the 4 MiB.
+/// `bOzbbO`: three texts of 1 MiB, the first opened and folded, the third opened. `ffmU`, `ffmfU`: event rows alone fill
+/// the bound, and a message at their end and one among them is opened.
+#[test]
+fn s5b_r400_an_opened_block_shows_its_whole_body_after_every_sequence() {
+    let longer = [
+        (false, "bOzbbO"),
+        (true, "bbbO"),
+        (false, "bbbU"),
+        (false, "ffmU"),
+        (true, "ffmUf"),
+        (false, "bbbOf"),
+        (true, "mUbbbbf"),
+        (false, "bbOfzbO"),
+        (false, "bbmUwO"),
+    ];
+    let judge = |mut model: Model| model.sees();
+    explore("opening", &OPENING, 2, &longer, Model::bytes, judge);
+}
+
+/// The first and the last event of the window, and how many there are.
+fn window_of(model: &Model) -> (i64, i64, usize) {
+    let seqs = &model.app.run.as_ref().expect("run").folded.seqs;
+    let ends = seqs.keys().next().zip(seqs.keys().next_back());
+    let (first, last) = ends.expect("events");
+    (*first, *last, seqs.len())
+}
+
+/// The keys select the block `id` and Enter opens it; the body keeps the keys.
+fn open(model: &mut Model, id: &str) {
+    model.draw();
+    model.body();
+    for _ in 0..=model.app.block_view_ids().len() {
+        if model.app.blocks.anchored().as_deref() == Some(id) {
+            break;
+        }
+        model.app.key(key(KeyCode::Up));
+    }
+    assert_eq!(model.app.blocks.anchored().as_deref(), Some(id));
+    if !model.app.blocks.is_expanded(id) {
+        model.app.key(key(KeyCode::Enter));
+    }
+    model.away = model.app.body_scroll > 0;
+}
+
+/// R-400: event rows alone fill the 4 MiB. At the end of the pane the oldest leave for an opened block, no more than it
+/// needs; while older rows are read the farthest from them do, on both sides. What the reader sees stays, and what left
+/// is not read again until the reader goes there.
+#[test]
+fn s5b_r400_event_rows_give_way_to_an_opened_block() {
+    use crate::block_action::MAX_CACHED_BODY_BYTES;
+    for browsing in [false, true] {
+        let mut model = Model::bytes(false);
+        model.step('f');
+        let old = model.message("o".repeat(BIG));
+        model.live(&old);
+        model.step('f');
+        let new = model.message("n".repeat(BIG));
+        model.live(&new);
+        let (first, last, count) = window_of(&model);
+        assert!(
+            model.app.external() + 40_000 > MAX_CACHED_BODY_BYTES,
+            "full"
+        );
+        let event = if browsing { &old } else { &new };
+        let id = event["payload"]["block_id"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+        let seq = event["seq"].as_i64().expect("seq");
+        open(&mut model, &id);
+        assert_eq!(model.app.body_scroll > 0, browsing);
+        let seen = model.app.reading_bounds().expect("a reader");
+        model.rest();
+        assert_eq!(
+            model.app.blocks.loaded_body(&id).map(str::len),
+            Some(BIG),
+            "browsing: {browsing}"
+        );
+        let (from, to, left) = window_of(&model);
+        let gone = count - left;
+        assert!((20..=33).contains(&gone), "{gone} events of 33 KiB left");
+        assert!(from <= seen.0 && seen.1 <= to, "{seen:?} in {from}..={to}");
+        assert!((from..=to).contains(&seq));
+        if browsing {
+            assert!(
+                from == first && to < last,
+                "the newest are farther: {from}..={to}"
+            );
+        } else {
+            assert_eq!(to, last);
+            assert_eq!(left as i64, to - from + 1, "without a hole");
+        }
+        assert!(model.app.history_query().is_none(), "nothing is read again");
+        model.rest();
+        assert_eq!(
+            window_of(&model),
+            (from, to, left),
+            "and nothing more leaves"
+        );
+        model.sees().expect("the end of the pane");
+    }
+}
+
+/// R-400: when what the reader sees and the latest text leave no room, the block says how much it needs and how much is
+/// free, nothing leaves for it, and it is read by itself once there is room.
+#[test]
+fn s5b_r400_a_block_without_room_says_so_and_is_read_when_room_comes() {
+    let mut model = Model::bytes(false);
+    model.step('b');
+    for _ in 0..3 {
+        let event = model.flood();
+        model.live(&event);
+    }
+    let body = "x".repeat(3 * BIG);
+    let event = model.message(body.clone());
+    model.live(&event);
+    let event = model.flood();
+    model.live(&event);
+    let id = &format!("m{}", model.log.len() - 1);
+    let before = window_of(&model);
+    open(&mut model, id);
+    model.rest();
+    let shown = model.draw().join("\n");
+    assert!(
+        shown.contains("没有空间读取正文：需要 3145728 字节"),
+        "{shown}"
+    );
+    assert!(!shown.contains("读取槽位"), "{shown}");
+    assert_eq!(
+        window_of(&model),
+        before,
+        "a plan that does not get there takes nothing"
+    );
+    // The latest text stays in fullscreen too.
+    model.app.key(key(KeyCode::Char('f')));
+    model.rest();
+    let shown = model.draw().join("\n");
+    assert!(
+        shown.contains("没有空间读取正文：需要 3145728 字节"),
+        "{shown}"
+    );
+    assert_eq!(window_of(&model), before);
+    model.app.key(key(KeyCode::Esc));
+    model.leave();
+    // The next text takes the place of the latest one, which can leave with its event.
+    model.submit();
+    model.step('2');
+    model.step('e');
+    model.rest();
+    open(&mut model, id);
+    model.app.key(key(KeyCode::Char('f')));
+    model.rest();
+    assert_eq!(model.app.blocks.loaded_body(id), Some(body.as_str()));
+    model.app.key(key(KeyCode::Esc));
+    model.away = true;
+    model.sees().expect("the end of the pane");
+}
+
+/// R-400: an event on the screen beside the opened block does not leave for it. The block says so, and is read once the
+/// reader looks at nothing else.
+#[test]
+fn s5b_r400_an_event_on_the_screen_does_not_leave_for_an_opened_block() {
+    let mut model = Model::bytes(false);
+    let body = "x".repeat(4 * BIG - 20_000);
+    let event = model.message(body.clone());
+    model.live(&event);
+    let event = model.flood();
+    model.live(&event);
+    let id = &format!("m{}", model.log.len() - 1);
+    let before = window_of(&model);
+    open(&mut model, id);
+    model.rest();
+    let shown = model.draw();
+    assert!(!owned(&model.app, &shown, &format!("m{}", model.log.len())).is_empty());
+    let shown = shown.join("\n");
+    assert!(
+        shown.contains("没有空间读取正文：需要 4174304 字节"),
+        "{shown}"
+    );
+    assert_eq!(window_of(&model), before, "nothing leaves");
+    // In fullscreen the block is all there is to see.
+    model.app.key(key(KeyCode::Char('f')));
+    model.rest();
+    assert_eq!(model.app.blocks.fullscreen(), Some(id.as_str()));
+    assert_eq!(model.app.blocks.loaded_body(id), Some(body.as_str()));
+    let (_, to, left) = window_of(&model);
+    let seq = i64::try_from(model.log.len()).expect("seq") - 1;
+    assert_eq!((to, left), (seq, 1), "its own event stays");
+    assert!(model.app.history_query().is_none(), "nobody sees the hole");
+    // Back among the rows it stays whole. The reader's own way to the end of the pane reads the event again.
+    model.app.key(key(KeyCode::Esc));
+    model.rest();
+    assert_eq!(model.app.blocks.loaded_body(id), Some(body.as_str()));
+    assert!(
+        model.app.history_query().is_none(),
+        "nothing is read by itself"
+    );
+    model.away = true;
+    model.sees().expect("the end of the pane");
+    assert_eq!(window_of(&model).1, before.1);
+}
+
+/// R-400: an open block that the reader does not look at takes nothing from the window. It is
+/// read when the reader is back at it.
+#[test]
+fn s5b_r400_a_block_off_the_screen_takes_nothing() {
+    let mut model = Model::bytes(false);
+    model.step('f');
+    let event = model.message("o".repeat(BIG));
+    model.live(&event);
+    let id = event["payload"]["block_id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    model.step('f');
+    open(&mut model, &id);
+    // Enter goes to the end of the pane before the event loop comes round.
+    model.submit();
+    let before = window_of(&model);
+    model.rest();
+    assert_eq!(model.app.blocks.anchored(), Some(id.clone()));
+    assert!(model.app.blocks.is_expanded(&id));
+    assert!(model.app.blocks.loaded_body(&id).is_none());
+    assert_eq!(window_of(&model), before);
+    model.body();
+    model.app.key(key(KeyCode::Down));
+    model.app.key(key(KeyCode::Up));
+    model.rest();
+    assert_eq!(model.app.blocks.loaded_body(&id).map(str::len), Some(BIG));
+}
+
+/// R-400: a check's observation lines, the row of a task and the window of a body above the bound need room as a body
+/// does. Event rows fill the bound: they give way, instead of what came being taken back at once.
+#[test]
+fn s5b_r400_event_rows_give_way_to_lines_a_task_row_and_a_window() {
+    let row = "r".repeat(60 * 1024);
+    let mut missing = Vec::new();
+    for what in ["lines", "row", "window"] {
+        let mut model = Model::bytes(false);
+        model.step('f');
+        let event = match what {
+            "lines" => {
+                let observations: Vec<Value> = (0..64)
+                    .map(|n| json!({"test_id":format!("{n:02}{}", "x".repeat(1022)),"status":"PASS"}))
+                    .collect();
+                model.commit(
+                    "evidence.recorded",
+                    json!({"evidence_id":"V","record_id":"V","check_id":"unit","candidate_id":"K",
+                        "kind":"check","outcome":"PASS","observations":observations}),
+                )
+            }
+            "row" => model.commit("task.moved", json!({"task_id":"T"})),
+            _ => model.message("w".repeat(5 * BIG)),
+        };
+        let id = blocks_of(&event).pop().expect("a block");
+        model.live(&event);
+        for _ in 0..60 {
+            let event = model.flood();
+            model.live(&event);
+        }
+        open(&mut model, &id);
+        for _ in 0..4 {
+            model.rest();
+            for job in model.app.blocks.take_jobs() {
+                let blocks::Job::Resolve { tag, need } = job else {
+                    panic!("a copy nobody asked for");
+                };
+                let result = blocks::resolve_with(&*model.host, &tag, &need).unwrap_or_else(|| {
+                    let text = row.clone();
+                    Ok((vec![blocks::Piece::Text { offset: 0, text }], Vec::new()))
+                });
+                let done = blocks::JobDone::Resolved { tag, result };
+                model.app.blocks.done(done);
+            }
+        }
+        let room = blocks::Room {
+            width: 100,
+            rows: 12,
+        };
+        let told = model.app.blocks.rows(&id, room).join("\n");
+        let body = model.app.blocks.loaded_body(&id);
+        let whole = match what {
+            "lines" => told.contains("  观测 63xxx"),
+            "row" => body == Some(row.as_str()),
+            _ => body.is_some_and(|window| window.len() == 256 * 1024),
+        };
+        if !whole {
+            missing.push(format!("{what}:\n{told}"));
+        }
+        assert!(model.app.history_query().is_none());
+        assert!(model.app.blocks.take_jobs().is_empty());
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+
+/// R-400, rule D point 3: events stream at the bound while a block is open. Its body stays while older events can leave
+/// for them; an event that has no room beside it takes its bytes, and it is read again once, when there is room.
+#[test]
+fn s5b_r400_a_stream_beside_an_opened_block_reads_it_again_at_most_once_an_event() {
+    use std::sync::atomic::Ordering::Relaxed;
+    // (the body, the texts of a round's events, the most reads of the body)
+    for (len, round, most) in [
+        (BIG, &[16 * 1024][..], 1),
+        (3 * BIG - 30_000, &[16 * 1024, 100][..], 5),
+    ] {
+        let mut model = Model::bytes(false);
+        model.step('b');
+        let body = "y".repeat(len);
+        let event = model.message(body.clone());
+        let id = event["payload"]["block_id"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+        model.live(&event);
+        open(&mut model, &id);
+        model.rest();
+        assert_eq!(model.host.reads.load(Relaxed), 1);
+        for _ in 0..12 * BIG / len {
+            for size in round {
+                let n = model.log.len() + 1;
+                let event = model.commit(
+                    "public.message",
+                    json!({"text":"s".repeat(*size),"speaker":"assistant","role":"cto","block_id":format!("m{n}"),
+                        "stream":"text","first_offset":0,"complete":true}),
+                );
+                model.live(&event);
+            }
+        }
+        model.held().expect("the bounds");
+        open(&mut model, &id);
+        model.rest();
+        let reads = model.host.reads.load(Relaxed);
+        eprintln!("{len} bytes open beside {round:?}: {reads} reads");
+        assert_eq!(model.app.blocks.loaded_body(&id), Some(body.as_str()));
+        assert!(reads <= most, "{reads} reads");
+    }
+}
+
+/// R-401: the peak is one moment's: a kept block whose event comes in counts once.
+#[test]
+#[cfg(debug_assertions)]
+fn s5b_r401_the_peak_of_the_descriptors_is_what_was_there_at_one_time() {
+    let mut model = Model::new(false, 1000);
+    assert!(model.step('2'));
+    let check = |model: &mut Model| {
+        let event = model.check();
+        model.app.event(&event);
+    };
+    for _ in 1..=498 {
+        check(&mut model);
+    }
+    for _ in 0..2 {
+        let event = model.filler();
+        model.app.event(&event);
+    }
+    // Its block is known from an echo whose event left, before the event comes in again.
+    assert!(model.step('e'));
+    let peak = |model: &Model| {
+        let sample = model.app.owner_sample([0; 4], (0, 0)).expect("a sample");
+        [&sample["resident"][0], &sample["peak"][0]].map(|n| n.as_u64().expect("a number"))
+    };
+    let [now, high] = peak(&model);
+    assert!(high <= 1000 && now <= high, "{now} now, {high} at most");
+    for _ in 0..8 {
+        check(&mut model);
+        let [now, high] = peak(&model);
+        assert!(high <= 1000 && now <= high, "{now} now, {high} at most");
+    }
+}
+
+/// R-401: a kept block that the Focus shows counts by the Focus, in the plan of a reservation too: when its event leaves
+/// at the bound, no more leave than without it.
+#[test]
+fn s5b_r401_the_plan_counts_a_kept_block_the_focus_shows_once() {
+    let windows = |kept: bool| {
+        let mut model = Model::new(false, 1000);
+        assert!(model.step('2'));
+        let mut windows = Vec::new();
+        for n in 0..520 {
+            let event = model.check();
+            model.app.event(&event);
+            if n == 5 {
+                let id = blocks_of(&event).remove(0);
+                model.focus(&id);
+                if kept {
+                    model.app.blocks.select(&id);
+                    assert_eq!(model.app.blocks.anchored(), Some(id));
+                }
+                // One place, not two: the bound is filled to the last.
+                let event = model.filler();
+                model.app.event(&event);
+            }
+            windows.push(window_of(&model));
+        }
+        windows
+    };
+    let without = windows(false);
+    assert!(without.last().expect("events").0 > 20, "the bound is full");
+    assert_eq!(windows(true), without);
+}
+
+/// R-402: the reader who left the end of the pane and comes back asks again for what a failed read did not bring,
+/// whatever polls came between; at rest nothing is asked.
+#[test]
+fn s5b_r402_coming_back_to_the_end_asks_again_after_a_failed_read() {
+    for polls in [0, 2] {
+        let mut model = Model::browsing(false);
+        assert!(model.step('u'));
+        for _ in 0..3 {
+            let event = model.filler();
+            model.app.event(&event);
+        }
+        assert!(model.step('2'), "the 202 goes to the end of the pane");
+        assert!(model.app.history_query().is_some());
+        model.app.tail_failed();
+        for _ in 0..50 {
+            assert!(model.app.history_query().is_none(), "at rest");
+        }
+        model.draw();
+        for code in [KeyCode::Tab, KeyCode::PageUp] {
+            model.app.key(key(code));
+        }
+        assert!(model.app.body_scroll > 0);
+        for _ in 0..polls {
+            let _ = model.app.history_query();
+        }
+        model.app.key(key(KeyCode::Esc));
+        assert_eq!(model.app.body_scroll, 0);
+        assert!(model.app.history_query().is_some(), "{polls} polls between");
+    }
+}
+
+/// R-404 (round 3's first sequence, turned to what rule A says): beside 499 check records the first text is there whole;
+/// with the 500th it has left whole. What stays is the opening a late result quotes (ADR-041 decision 45).
+#[test]
+fn s5b_r404_a_settled_text_leaves_whole_with_the_500th_check() {
+    let mut model = Model::new(false, 1000);
+    for step in "2eT2e".chars() {
+        assert!(model.step(step));
+    }
+    let id = block("C0");
+    let line = format!("你：{SAME}").len();
+    for n in 1..=500 {
+        let event = model.commit(
+            "evidence.recorded",
+            json!({"evidence_id":format!("V{n}"),"check_id":"unit",
+            "candidate_id":"K","kind":"check","outcome":"PASS"}),
+        );
+        model.app.event(&event);
+        if n < 499 {
+            continue;
+        }
+        let there = n == 499;
+        let exchange = &model.app.exchanges[0];
+        let rows = model.app.messages.iter();
+        let rows = rows.filter(|row| exchange.rows.contains(&row.id)).count();
+        assert_eq!(model.resident(0), there, "its event, {n}");
+        assert_eq!(rows > 0, there, "its rows, {n}");
+        assert_eq!(model.app.blocks.knows(&id), there, "its block, {n}");
+        assert_eq!(model.app.block_view_ids().contains(&id), there, "{n}");
+        assert_eq!(exchange.row_bytes, if there { line } else { 0 }, "{n}");
+        assert_eq!(exchange.user, format!("你：{SAME}"), "the opening, {n}");
+        assert_eq!(exchange.held(), exchange.row_bytes + line, "{n}");
+        model.held().expect("the bounds and the blocks");
+    }
 }
 
 /// R-351 at the product's bound: plans, checks, tasks and streamed parts, more blocks than the window has room for.

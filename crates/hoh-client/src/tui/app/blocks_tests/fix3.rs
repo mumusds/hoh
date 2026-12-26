@@ -705,7 +705,7 @@ fn s5a_fix3_m03_a_background_follow_up_never_evicts_the_drawn_anchor() {
         blocks
             .rows("entity:task:T", ROOM)
             .join("\n")
-            .contains("等待读取槽位"),
+            .contains("没有空间读取正文"),
         "{:?}",
         blocks.rows("entity:task:T", ROOM)
     );

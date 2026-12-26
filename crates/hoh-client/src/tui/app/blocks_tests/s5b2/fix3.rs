@@ -388,7 +388,7 @@ fn s5b12_fix3_r155_home_refused_for_room_keeps_the_view() {
     assert_eq!(place(&blocks), before, "the view did not move");
     let shown = text_of(&blocks, "big");
     assert!(
-        shown.contains("等待读取槽位") && shown.contains(MARK),
+        shown.contains("没有空间读取正文") && shown.contains(MARK),
         "the old window is shown while Home waits:\n{shown}"
     );
     // Room again: Home is read.
