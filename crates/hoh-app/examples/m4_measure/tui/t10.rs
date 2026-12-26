@@ -450,16 +450,23 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
 
     /// The orchestrator's file, while the screen goes on (S3-A R1: a wait that parses nothing gives every frame drawn in it the
     /// wait's end for its time): one look at it (`Env::wait_file` with no time to wait), then the frames of [`LOOK_NS`], until
-    /// it is there or `limit_ns` is over. The last input's state must hold on them as on any frame after it.
-    fn barrier(&mut self, file: &str, limit_ns: i64) -> R<Value> {
+    /// it is there or `limit_ns` is over. The last input's state must hold on them as on any frame after it. What it says is
+    /// `want` (`what`: whose answer), and it was there by the limit: the clock is read after each look (T10S3P1-R-106).
+    fn barrier(&mut self, file: &str, limit_ns: i64, what: &str, want: &Value) -> R {
         let end = self.section.env.clock().saturating_add(limit_ns);
         loop {
-            match self.section.wait_file(file, 0) {
-                Ok(value) => return Ok(value),
+            let found = match self.section.wait_file(file, 0) {
+                Ok(value) => Some(value),
                 Err(e) if e.is::<Stop>() => return Err(e),
-                Err(_) => {}
-            }
+                Err(_) => None,
+            };
             let now = self.section.env.clock();
+            if let Some(value) = found.filter(|_| now <= end) {
+                if value == *want {
+                    return Ok(());
+                }
+                return Err(Stop::Invalid(format!("wrong T10 {what} answer")).into());
+            }
             if now >= end {
                 return Err(format!("{file} did not appear within {limit_ns} ns").into());
             }
@@ -903,7 +910,8 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         )?;
         // The two signals order the run, no more: that the load covered the inputs is the proxy's event lines' to say
         // (tui_judge.pace_clause; S2C1-R-100, R-101).
-        self.barrier(&burst_file(size, "on"), 30 * SECOND)?;
+        let answer = json!({"size": size.name()});
+        self.barrier(&burst_file(size, "on"), 30 * SECOND, "burst", &answer)?;
         self.loaded = true;
         let mut origin = None;
         for k in 0..self.plan.inputs {
@@ -923,6 +931,8 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         self.barrier(
             &burst_file(size, "off"),
             i64::try_from(self.plan.events() / RATE)?.saturating_mul(SECOND) + 30 * SECOND,
+            "burst",
+            &answer,
         )?;
         Ok(())
     }
@@ -997,9 +1007,7 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         self.section
             .env
             .write_file(&hold_file(&k, "json"), &json!({"id": IDLE, "hold_ms": 0}))?;
-        if self.barrier(&hold_file(&k, "on"), IDLE_NS)? != json!({"id": IDLE}) {
-            return Err(Stop::Invalid("wrong T10 idle answer".into()).into());
-        }
+        self.barrier(&hold_file(&k, "on"), IDLE_NS, "idle", &json!({"id": IDLE}))?;
         self.check()
     }
 
@@ -1753,7 +1761,7 @@ mod tests {
                 draft: "",
                 loaded: false,
             };
-            let got = script.barrier(file, 10_000_000);
+            let got = script.barrier(file, 10_000_000, "burst", &json!({"size": "80x24"}));
             assert_eq!(got.is_ok(), ok, "at {at}: {got:?}");
             let ran = env.finish();
             assert!(
