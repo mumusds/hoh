@@ -279,7 +279,7 @@ class T10S2CPerturb(unittest.TestCase):
     are test_m4measure_t10.py's: 40 inputs a size, 30 ms apart, each seen after 2 ms, under an event every 25 ms."""
 
     def arm(self, capture='on', unpaced=None, session=None, inputs=40, logged=lambda at: at, second=None,
-            wrong_order=False, design='judge'):
+            wrong_order=False, design='judge', events=120):
         import test_m4measure_event as t10e
         import test_m4measure_t10 as t10
 
@@ -310,7 +310,8 @@ class T10S2CPerturb(unittest.TestCase):
                                                        driver=nth(d, 'proxy_exit')['mono_ns'] + MS),
                                     memory_peak_bytes=1, rss_peak_bytes=dict(proxy=2, driver=3), loadavg={})
             return tui_perturb.loaded_facts([dirs['unpaced-1'], dirs['unpaced-2']], dirs['session'], capture,
-                                            watches, inputs, witness, arm=1 if capture == 'on' else 2, design=design)
+                                            watches, inputs, witness, arm=1 if capture == 'on' else 2, design=design,
+                                            load=dict(t10e.MARKED, events=events))
 
     def test_unpaced_windows_only_in_the_study(self):
         # Keep the fixture's load and paced session. Give each unpaced journal two complete groups,
@@ -405,7 +406,7 @@ class T10S2CPerturb(unittest.TestCase):
             d.sight('workspace', 'page', 'first')
         p, d = t10.paced_run(loads, before=before, after=t10e.drawn_on(loads))
         witness = t10e.marked(p, d)
-        want = tui_event.p95s(tui_path.event_facts(model(p, d)), witness)
+        want = tui_event.p95s(tui_path.event_facts(model(p, d)), witness, t10e.MARKED)
         self.assertEqual({s: v['count'] for s, v in want.items()}, dict.fromkeys(judge.TERMINAL_SIZES, 120))
         for capture in ('on', 'off'):
             self.assertEqual(self.arm(capture)['event_p95'], want)
@@ -426,7 +427,9 @@ class T10S2CPerturb(unittest.TestCase):
         for run, lead in (('unpaced', 250 * MS), ('second', 250 * MS), ('session', 0)):
             whole = {size: [t - lead for t in t10.every_25_ms(size)] for size in t10.SIZES}
             late = lambda at: at + 65_508  # noqa: E731
-            self.arm(**{run: dict(whole, **{'180x40': whole['180x40'] + [answer + 90 * MS]})}, logged=late)
+            # One more at each size: the scenario's load is one number.
+            control = {'80x24': whole['80x24'] + [whole['80x24'][-1] + 25 * MS], '180x40': whole['180x40'] + [answer + 90 * MS]}
+            self.arm(**{run: control}, logged=late, events=121 if run == 'session' else 120)
             whole['180x40'] = [t for t in whole['180x40'] if t < answer - MS] + [answer - 64_385]
             with self.subTest(run), self.assertRaisesRegex(tui_perturb.Unusable, 'LOAD_NOT_COVERING'):
                 self.arm(**{run: whole}, logged=late)

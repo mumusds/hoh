@@ -45,6 +45,7 @@ from judge import result
 ROUND = tui_setup.ROUND
 TUI_N = 2                            # the t05 round's TUI has the execution's first unit name
 BOUND_RUN = 'tui-block-1'
+EVENTS = 'tui-block-events'          # where the raw side files of the event clause are bound (tui_event.bind)
 CLONE = 'backfill-normal'            # never the kill clone: its host was killed on purpose
 INPUTS = 1000                        # the paced inputs of a size
 ON_EVENT = 3                         # `.on` once so many events of a burst were seen (S2C1-R4)
@@ -133,7 +134,7 @@ class Round:
     def judge(self, model, nonce):
         """The clauses on the bound run, the round's identities and clocks as the run's logs give them."""
         sampled = None if model.invalid else _sampled(self.files, self.seen.get('host'), _process(*model.tui))
-        self.clauses.update(judged(model, self.seen, sampled, nonce, tui_event.read(self.files)))
+        self.clauses.update(judged(model, self.seen, sampled, nonce, tui_event.read(self.evidence, EVENTS)))
         if not model.invalid:
             clock = dict(zip(('boot_id', 'time_ns'), model.boot))
             self.clocks.update(driver=clock, proxy=clock, sampler=sampled and sampled[1]['clock'])
@@ -342,6 +343,7 @@ def _session(this, chain, ledger):
     d = chain.base / 'driver'
     drive(chain, d, plan, ledger, seen, this.files)
     this.mark('driver')
+    chain.witness(this.evidence, EVENTS)    # the Run's stream and its loads as this process saw them, for the event clause
     bound = tui_bind.bind_run(this.evidence, d, BOUND_RUN, chain.end, this.say)
     seen['binding'] = {k: bound.get(k) for k in ('valid', 'reasons', 'replay_sha256')}
     this.mark('bind')
@@ -358,7 +360,6 @@ def drive(chain, d, plan, ledger, seen, files, idle_s=IDLE_S, **kw):
             for n, size in enumerate(judge.TERMINAL_SIZES, 1)]
     todo.append((f'hold-{judge.TERMINAL_SIZES[-1]}-1.json', lambda: idle(chain, d, done, seen, idle_s)))
     attach(chain, d, todo, ledger, seen, files, scenario='t10-block', expectations=plan, **kw)
-    files.update(chain.witness())           # the Run's stream and its loads as this process saw them, for the event clause
 
 
 def attach(chain, d, todo, ledger, seen, files, n=TUI_N, watch=None, **options):
@@ -610,16 +611,16 @@ def search_facts(cache) -> dict:
     return dict(requests=len(search), in_flight_peak=peak(search), with_pages_in_flight_peak=peak(search + pages), invalid=[])
 
 
-def judged(model, seen, sampled, nonce, witness) -> dict:
-    """The six clauses of this round on the sealed model; `witness`: tui_event.read of the round's files. A run the driver did
-    not end well passes none."""
+def judged(model, seen, sampled, nonce, witness, inputs=INPUTS) -> dict:
+    """The six clauses of this round on the sealed model; `witness`: tui_event.read of the round's side files; `inputs`: the
+    plan's, which say how large its loads are. A run the driver did not end well passes none."""
     pace = tui_judge.pace_clause(tui_path.pace_facts(model))
     given = tui_path.input_verdict(model)
     if given['status'] == 'PASS' and pace['status'] != 'PASS':
         given = dict(given, status='FAIL', reason=pace['reason'])
     out = dict(
         input=dict(given, pace=pace, paced=tui_judge.paced_figures(model.paced if not model.invalid else ())),
-        event=tui_event.clause(tui_path.event_facts(model), witness),
+        event=tui_event.clause(tui_path.event_facts(model), witness, tui_event.load_of(inputs)),
         rss=rss_clause(model, seen, sampled),
         markers=tui_judge.marker_clause(dict(tui_path.marker_facts(model), nonce=nonce)),
         anchors=tui_judge.anchor_clause(tui_path.anchor_facts(model)),

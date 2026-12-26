@@ -20,6 +20,9 @@ import tui_setup
 from deadline import Deadline
 
 
+WITNESS = 'events'
+
+
 def swept(d):
     """The generated corruptions of the run's sight lines, each derived with the other log unchanged."""
     proxy, driver = tui_path.read_proxy(d)[0], tui_path.read_driver(d)[0]
@@ -40,7 +43,7 @@ def corruptions_at(log, at):
     return (c for c in tui_path.corruptions(log, 'driver') if c[0].startswith(wanted))
 
 
-def view(d, exe, seen, files, nonce, out, sweep):
+def view(d, exe, seen, files, nonce, out, sweep, ev, inputs):
     """What the assertions read: the bound model's converters and the clauses on them."""
     model, said = bound(d, str(exe))
     rows, errors = tui_path.read_driver(d)
@@ -53,6 +56,9 @@ def view(d, exe, seen, files, nonce, out, sweep):
     facts = tui_path.input_samples(model)
     sampled = tui_round._sampled(files, seen['host'], tui_round._process(*model.tui))
     ticks, facts_of = sampled
+    began = time.monotonic()
+    witness = tui_event.read(ev, WITNESS)
+    out['events']['read_s'] = round(time.monotonic() - began, 3)
     windows = tui_round.rss_windows(model, seen['idle'])
     keys = {r['key'] for r in rows if r['kind'] == 'input'}
     reaches = {k for k in keys if tui_rules.T10_KEYS.get(k) == 'reach'}
@@ -63,11 +69,11 @@ def view(d, exe, seen, files, nonce, out, sweep):
         sampled=sorted({s['input'] for s in facts['samples']}), reached=sorted(reaches),
         slowest_ms=sorted(round(s['latency_ns'] / 1e6, 1) for s in facts['samples'])[-5:],
         corruptions=swept(d) if sweep else None, windows=windows, ticks=len(ticks), sampled_by=facts_of,
-        judged=tui_round.judged(model, seen, sampled, nonce, tui_event.read(files)))
+        judged=tui_round.judged(model, seen, sampled, nonce, witness, inputs))
 
 
 def component(root, hoh, exe, inputs, size, idle_s):
-    out = {}
+    out, ev = {}, evidence(root / 'events', exe)
     p = private.Private(root, uuid.uuid4().hex[:16], register=[].append)
     try:
         p.start()
@@ -96,6 +102,10 @@ def component(root, hoh, exe, inputs, size, idle_s):
                 d = chain.base / 'driver'
                 tui_round.drive(chain, d, plan, ledger, seen, files, idle_s=idle_s)
                 out['drive_s'] = round(time.monotonic() - began, 1)
+                began = time.monotonic()
+                chain.witness(ev, WITNESS)
+                out['events'] = dict(bind_s=round(time.monotonic() - began, 3), bytes={
+                    f.name: f.stat().st_size for f in sorted((ev / 'm4' / WITNESS).iterdir())})
             finally:
                 out.update(exit=seen.get('driver_exit'), bursts=seen.get('bursts'), idle=seen.get('idle'),
                            facts=chain.facts, load_runs=chain.load_runs())
@@ -112,8 +122,9 @@ def component(root, hoh, exe, inputs, size, idle_s):
             shutil.copytree(d, Path(record) / 't10-block', dirs_exist_ok=True,
                             ignore=lambda _, names: [n for n in names if not n.endswith(
                                 ('.jsonl', '.bin', '.json', '.stderr', '.out'))])
+            shutil.copytree(ev, Path(record) / WITNESS, dirs_exist_ok=True)
         began = time.monotonic()
-        view(d, exe, seen, files, chain.nonce, out, sweep=size == t10_chain.BYTES)
+        view(d, exe, seen, files, chain.nonce, out, sweep=size == t10_chain.BYTES, ev=ev, inputs=inputs)
         out['view_s'] = round(time.monotonic() - began, 1)
     finally:
         out['problems'] = p.close()['problems']

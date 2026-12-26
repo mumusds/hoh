@@ -552,8 +552,8 @@ class T10S2CCloneChain(unittest.TestCase):
         known = {'hashlib', 'http.client', 'importlib.machinery', 'importlib.util', 'json', 'os', 'pathlib', 're', 'shutil',
                  'subprocess', 'sys', 'threading', 'time', 'urllib.parse', 'uuid',
                  'candidate_readback', 'collect', 'contextlib', 'deadline', 'judge', 'lifecycle', 'owned', 'phases', 'private',
-                 'proc', 'release', 'rss_poll', 'setup', 'signal', 'socket', 'tui_bind', 'tui_event', 'tui_judge', 'tui_path',
-                 'tui_setup'}
+                 'proc', 'release', 'rss_poll', 'setup', 'signal', 'socket', 'tui_bind', 'tui_chain', 'tui_event', 'tui_judge',
+                 'tui_path', 'tui_setup'}
         for name in ('tui_setup.py', 'tui_round.py', 'fixtures/t10_claude.py', 'fixtures/t10_codex'):
             source = PKG / name
             if name == 'tui_round.py' and not source.exists():
