@@ -3036,7 +3036,8 @@ fn t10s2b_proxy_records_an_event_inside_an_unfinished_chunk() -> R {
         view["events"],
         json!([{"request": request["seq"], "seq": 6, "text_bytes": 8, "at": e[0]["mono_ns"],
                 "since": request["start"], "by": lines_of(&view, "body")[0]["mono_ns"],
-                "run": null, "attempt": null, "kind": null, "native": null, "marker": null}])
+                "run": null, "attempt": null, "kind": null, "native": null, "marker": null, "data_bytes": 39,
+                "data_sha256": "3113e20afc9b33874265894a1340f2e6ee484e8b475a0018c8523f1df6c1dffb"}])
     );
     assert_eq!(
         (&e[0]["id"], &e[0]["json"]),

@@ -437,7 +437,7 @@ S2-B 修复 4 的两次槽位会话共 10 次，全绿；修复 2 时 30 个测�
 
 | 生产者 | 种类（字段） |
 | --- | --- |
-| 代理（24 种，48 个字段，含 r6 阶段 A 的 B4 字段，见下） | `begin`（pid、start_time、boot_id、time_ns、capture_cap、cap_option、capture：`on` 或 `off`，B7，见 r6 阶段 C）；`accept`；`connect`、`connect_failed`（why）；`client_read`（offset：已从客户端接受的字节）、`host_write`（offset：其中已写给 host 的字节）；`request`（method、path、query：解码后每键一值、query_repeated：解码后重复的键）、`request_head`（length：头部与声明正文的字节、range：`bytes=a-b` 为 `[a, b]` 或 null）、`command`（name、command_id，`POST /v1/commands` 的正文读完时）；`response`（status、media：json/sse/other，响应头完整转发时）、`body`（offset：已写给客户端的正文字节，去分块，trailer 不算）、`event`（id、data_bytes、json、text_bytes，以及数据自己说的 event_seq、run、attempt、event、native、marker：公开文字开头的负载标记 `[k, emit]`，没有则 null；完成它的字节转发时）、`body_end`（items：JSON 页的 `items` 数、watermark：getRun 的水位，正文最后一个字节及 trailer 转发时）；`invalid`（why，连接、请求或响应的事实不可读）；`stray`（side、bytes）；`client_eof`、`client_close`（客户端完全关闭，代理看到挂断时）、`host_shut`（客户端的 EOF 传给 host）、`host_eof`、`client_shut`（host 的 EOF 传给客户端）、`relay_end`；`stop`；`swap_back`（restored）；`exit`（status） |
+| 代理（24 种，49 个字段，含 r6 阶段 A 的 B4 字段，见下） | `begin`（pid、start_time、boot_id、time_ns、capture_cap、cap_option、capture：`on` 或 `off`，B7，见 r6 阶段 C）；`accept`；`connect`、`connect_failed`（why）；`client_read`（offset：已从客户端接受的字节）、`host_write`（offset：其中已写给 host 的字节）；`request`（method、path、query：解码后每键一值、query_repeated：解码后重复的键）、`request_head`（length：头部与声明正文的字节、range：`bytes=a-b` 为 `[a, b]` 或 null）、`command`（name、command_id，`POST /v1/commands` 的正文读完时）；`response`（status、media：json/sse/other，响应头完整转发时）、`body`（offset：已写给客户端的正文字节，去分块，trailer 不算）、`event`（id、data_bytes、data_sha256、json、text_bytes，以及数据自己说的 event_seq、run、attempt、event、native、marker：公开文字开头的负载标记 `[k, emit]`，没有则 null；完成它的字节转发时）、`body_end`（items：JSON 页的 `items` 数、watermark：getRun 的水位，正文最后一个字节及 trailer 转发时）；`invalid`（why，连接、请求或响应的事实不可读）；`stray`（side、bytes）；`client_eof`、`client_close`（客户端完全关闭，代理看到挂断时）、`host_shut`（客户端的 EOF 传给 host）、`host_eof`、`client_shut`（host 的 EOF 传给客户端）、`relay_end`；`stop`；`swap_back`（restored）；`exit`（status） |
 | 驱动（26 种，51 个字段） | `begin`（pid、start_time、boot_id、time_ns、capture_cap、cap_option、capture）；`plan`（bound_ns、settle_ns）；`proxy`（pid、start_time）；`release`；`phase`（size）；`attach`；`child`（pid）；`tui`（unit、pid、start_time）；`registered`（unit、pid、start_time）；`input`（key、expected、single_line，写入之前）；`out`（read_ns：读时刻、offset：已解析的输出字节，解析之后）；`frame`（end：show_cup/hide、size、cursor、editor、event_seq：状态栏字段 `事件 N · #S` 的 S，字段不完整则 null，该块输出里的每个帧结束）；`outcome`（status：seen/late/premature）；`timeout`；`settle`（outcome：quiet/cap/eof；stable_mono_ns：quiet 的稳定时刻，否则 null）；`check`（ok）；`sight`（what：marker/anchor、view：workspace/focus、via：search/page/round_trip/edit、name：first/middle/last 或 null、row、text、block、grapheme_offset、event_seq：该帧状态行 `事件 N · #seq` 中的 seq，场景 `t10-block` 在 `of` 指的帧上看到的大块位置，见 S2-C C1）；`enter`、`restore`、`lock_held`、`lock_free`（S3-A 的脱离时刻与锁窗口，S2-B 的驱动不写）；`hangup`（master_closed）；`tui_exit`、`proxy_exit`（exit、signal、killed）；`stop`（why：signal、`predicate: …`、`observation_invalid: …`、`error: …`）；`exit`（status） |
 
 运行身份、登记的 TUI、锁窗口与 Enter/退出/恢复时刻都是驱动日志的行；`D/ready.json`、`D/tui.json` 只供编排的读回，判定不读。
@@ -1048,6 +1048,7 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   | `Request.kind` | R | `proxy:request.method`、`proxy:request.path` | — |
   | `Request.method` | R | `proxy:request.method` | — |
   | `Request.path` | R | `proxy:request.path` | — |
+  | `Request.run` | R | `proxy:request.path`、`proxy:request.query` | `proxy:request.method` |
   | `Request.start` | R | `proxy:request.mono_ns` | — |
   | `Request.head` | R | `proxy:response.mono_ns` | — |
   | `Request.status` | R | `proxy:response.status` | — |
@@ -1071,6 +1072,8 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   | `Event.kind` | R | `proxy:event.event` | — |
   | `Event.native` | R | `proxy:event.native` | — |
   | `Event.marker` | R | `proxy:event.marker` | — |
+  | `Event.data_bytes` | R | `proxy:event.data_bytes` | — |
+  | `Event.data_sha256` | R | `proxy:event.data_sha256` | — |
   | `Model.sent` | R | `driver:phase.size` | `driver:input.seq`、`driver:phase.seq`、`driver:input.key` |
   | `Sample.size`、`Sample.id` | R | `driver:phase.size` | `driver:input.seq`、`driver:input.single_line`、`driver:phase.seq`、`driver:outcome.status`、`driver:check.ok`、`driver:plan.bound_ns`、`driver:input.key` |
   | `Sample.start` | R | `driver:input.mono_ns` | `driver:outcome.status`、`driver:check.ok`、`driver:input.single_line`、`driver:plan.bound_ns`、`driver:input.key` |
@@ -1242,6 +1245,10 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
     | `event_facts.events.marker` | `Event.marker` | 事件数据自己的 公开文字开头的 `m4s:k:emit`（没有则 null）；由重放的代理从捕获的字节重算；一个连接的事件只由它的 relay 线程按流的次序写，次序被重新执行 |
     | `event_facts.events.since_mono_ns` | `Event.since` | 完成它的那次写出之前一条 `body` 行（或 `request` 行）的戳；同一 relay 线程写，跨线程只比较时刻（E7） |
     | `event_facts.events.by_mono_ns` | `Event.by` | 完成它的那条 `body` 行的戳；同一 relay 线程写，跨线程只比较时刻（E7） |
+    | `event_facts.events.bytes` | `Event.data_bytes` | `data` 行自己的长度；由重放的代理从捕获的字节重算；一个连接的事件只由它的 relay 线程按流的次序写，次序被重新执行 |
+    | `event_facts.events.sha256` | `Event.data_sha256` | `data` 行自己的 SHA-256；由重放的代理从捕获的字节重算；一个连接的事件只由它的 relay 线程按流的次序写，次序被重新执行 |
+    | `event_facts.asked.kind` | `Request.kind` | 每个 getRun 与事件流请求；由重放的代理从捕获的请求字节重算 |
+    | `event_facts.asked.run` | `Request.run`、`Request.kind` | getRun 路径里的 Run，或事件流查询里的 `run_id`；由重放的代理从捕获的请求字节重算 |
     | `event_facts.frames.size` | `Shown.size` | 主线程写的 `frame` 行：由重放的 Screen 从捕获的字节重算，次序被重新执行；没有别的线程写这种行 |
     | `event_facts.frames.mono_ns` | `Shown.frame` | 该行自己的戳，解析之后取；主线程写的 `frame` 行：由重放的 Screen 从捕获的字节重算，次序被重新执行；没有别的线程写这种行 |
     | `event_facts.frames.read_mono_ns` | `Shown.read` | 该帧所在块的 `out.read_ns`，同 `input_samples.samples.read_mono_ns`；只作诊断，也用来拒绝早于转发的帧 |

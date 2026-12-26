@@ -192,8 +192,8 @@ def _events(both, run, witness) -> dict:
     """{size: {count, p95_ns}} of the session's events, or Unusable with the reader's own reason."""
     requests, events = _proxy(both).model()
     start, _, _, stable, _ = run['attach']
-    got = tui_event.p95s(tui_path.event_rows(events, run['shown'], tui_path.watermark(requests, start, stable), run['driver'],
-                                             run['tui'], run['proxy'], run['boot']), witness)
+    got = tui_event.p95s(tui_path.event_rows(events, requests, run['shown'], tui_path.watermark(requests, start, stable),
+                                             run['driver'], run['tui'], run['proxy'], run['boot']), witness)
     if 'broken' in got:
         raise Unusable(f'the events: {got["broken"]}')
     return got

@@ -414,7 +414,7 @@ def paced_run(loads, last='seen', logged=lambda at: at, split=(), before=lambda 
     d.attach()
     before(p, d)
     e = p.conn(1400 * MS)
-    stream = p.response(p.request(e, '/v1/events?after=5'), 1410 * MS, media='sse', end=False)
+    stream = p.response(p.request(e, '/v1/events?run_id=r1&after=5'), 1410 * MS, media='sse', end=False)
     for k, at in enumerate(sorted(t for load in loads.values() for t in load)):
         if at in split:
             p.bytes += 20
@@ -560,7 +560,7 @@ class T10S2CPace(unittest.TestCase):
         stream = p.response(r, 1410 * MS, media='sse', end=False)
         p.event(stream, '6', 2 * S)
         p.event(stream, '7', 3 * S)
-        p.add('event', 3 * S + MS, of=stream, id='8', data_bytes=1, json=True, text_bytes=0, event_seq=8, run='r1',
+        p.add('event', 3 * S + MS, of=stream, id='8', data_bytes=1, data_sha256='0' * 64, json=True, text_bytes=0, event_seq=8, run='r1',
               attempt=None, event='run.changed', native=None, marker=None)
         d = BlockLog()
         d.attach()
