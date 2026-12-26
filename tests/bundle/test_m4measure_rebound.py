@@ -767,8 +767,8 @@ class T10S2BR6CF1BindTime(unittest.TestCase):
 
 # -- C18 ------------------------------------------------------------------------------------------------------------------
 S = 1_000_000_000
-# Each bound: its row, the line its clock starts after, the line that ends it, the bound (proxy.rs:104, tui.rs:1681, :1581,
-# :1657, :1668).
+# Each bound: its row, the line its clock starts after, the line that ends it, the bound (proxy.rs:104, tui.rs:1681, :1636,
+# :1728, :1743).
 BOUNDS = (('proxy.stop_bound', ('proxy', 'stop'), ('proxy', 'relay_end'), 5 * S),
           ('driver.ready_bound', ('driver', 'plan'), ('driver', 'proxy'), 30 * S),
           ('driver.release_bound', ('driver', 'proxy'), ('driver', 'release'), 600 * S),
