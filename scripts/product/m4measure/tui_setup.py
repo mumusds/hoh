@@ -390,13 +390,17 @@ class CloneChain(setup.Chain):
         proc.write_json_new(self.agent / f't10-load-{n}.release', dict(run=self.run_id, attempt=self.appender, burst=n, **process))
 
     def record_of(self, n):
-        """The record the process of the `n`th burst wrote of itself, the `n`th of the file; None before it is there whole."""
+        """The record the process of the `n`th burst wrote of itself, the `n`th line of the file, as the witness's reader has it;
+        None before that line is there whole. One that is there and is no such record is refused."""
+        path = self.agent / tui_event.LOADS
+        *lines, _half = path.read_bytes().split(b'\n') if path.exists() else [b'']
+        check('agent', len(lines) <= n, 'more processes than bursts')
+        if len(lines) < n:
+            return None
         try:
-            rows = self.fixture_rows(tui_event.LOADS)
-        except ValueError:
-            return None                          # its writer is at it
-        check('agent', len(rows) <= n, 'more processes than bursts')
-        return rows[n - 1] if len(rows) == n else None
+            return tui_event.record_of(lines[n - 1])
+        except ValueError as exc:
+            check('agent', False, f'burst {n}: the record of the load\'s process: {exc}')
 
     def agent_of(self, n):
         """(who runs the `n`th burst by its own record, what /proc says of it, all from one directory of it): its identity, its

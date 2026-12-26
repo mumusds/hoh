@@ -218,6 +218,28 @@ def _whole(value, lo, hi, **where) -> int:
     return value
 
 
+def record_of(raw: bytes) -> dict:
+    """What a process of the load wrote of itself, one whole line of LOADS, by the reader of the side files and with the fields
+    that say who it is; a ValueError names what it has not."""
+    record = _json(raw)
+    if type(record) is not dict:
+        raise ValueError('no object')
+    text = lambda v: type(v) is str and v != ''  # noqa: E731
+    for place, fields in (('process', dict(pid=lambda v: _is(v, 2, PID_MAX),
+                                           start_time=lambda v: text(v) and re.fullmatch('[1-9][0-9]{0,18}', v))),
+                          ('clock', dict(boot_id=text, time_ns=text)),
+                          ('ident', dict(burst=lambda v: _is(v, 1), run_id=text, attempt_id=text))):
+        said = record.get(place)
+        if type(said) is not dict:
+            raise ValueError(place)
+        for field, holds in fields.items():
+            if not holds(said.get(field)):
+                raise ValueError(f'{place}.{field}')
+    if not _is(record.get('started_mono_ns'), 1):
+        raise ValueError('started_mono_ns')
+    return record
+
+
 def _ordered(rows, source):
     """Every seq once and rising, or where it is not."""
     last = 0
