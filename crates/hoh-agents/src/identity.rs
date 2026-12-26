@@ -1347,8 +1347,21 @@ mod tests {
     fn a_group_that_churns_is_never_seen_empty_until_it_is() -> io::Result<()> {
         // M2T05R-300: its members relay (each starts the next, then exits), so at every instant one is in the group
         // while no pid lasts: a scan of /proc can miss them all, the kernel's look-up of the group cannot.
+        // A machine that runs this thread less often than every HELD_FOR loses track of the group, as decision 8 of
+        // ADR-019 means it to: such a try, measured here, says nothing and is made again.
+        for _ in 0..10 {
+            if looks_at_a_churning_group()? {
+                return Ok(());
+            }
+        }
+        panic!("ten tries, in each this thread was not run for longer than HELD_FOR");
+    }
+
+    /// Whether this thread was run often enough to say something.
+    fn looks_at_a_churning_group() -> io::Result<bool> {
         let mut relay = Relay::start()?;
         let leader = relay.pid();
+        let mut seen = Instant::now();
         let found = found(leader)?;
         relay.go()?;
         relay.leader_ended()?;
@@ -1356,7 +1369,13 @@ mod tests {
         let (mut looks, mut scans_empty) = (0, 0);
         let end = Instant::now() + Duration::from_secs(1);
         while Instant::now() < end {
-            assert_eq!(found.look(), Group::Held);
+            let before = Instant::now();
+            let group = found.look();
+            if group == Group::Lost && seen.elapsed() > HELD_FOR {
+                return Ok(false);
+            }
+            assert_eq!(group, Group::Held);
+            seen = before;
             looks += 1;
             if group_left(leader, leader).is_ok_and(|left| left.is_empty()) {
                 scans_empty += 1;
@@ -1368,7 +1387,7 @@ mod tests {
         let stopped = found.stop(Duration::from_secs(2), Duration::from_secs(5));
         assert!(stopped.reaped, "{stopped:?}");
         assert_eq!(found.look(), Group::Empty);
-        Ok(())
+        Ok(true)
     }
 
     #[test]

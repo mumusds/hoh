@@ -4179,11 +4179,24 @@ impl hoh_app::host::HostHooks for SlowWritesWhileSettling {
 /// ignores SIGTERM stays. Its group is looked at from the inspection to the end of the stop with no write in between,
 /// however slow the writes are, so it stays known as A1's: the member gets SIGTERM and SIGKILL, the group is seen
 /// empty, and A1 lets its slot go (UNKNOWN_EFFECT: its work cannot be confirmed). In the /proc mode, whatever cgroup the
-/// test runs in. Watched, not a defect: a machine that does not run the stop's thread for longer than HELD_FOR right
+/// test runs in. Not a defect (FLAKE-14): a machine that does not run the stop's thread for longer than HELD_FOR right
 /// after the leader's reap makes the group lost track of, as ADR-019 decision 8 means it to be (unreaped, the slot
 /// kept); stopping this process 300 ms at the native cancel does so every time (docs/adr/ADR-021.md decision 8d, F2).
+/// Such a try is made again, three in all: what this test is there for, a write between two looks, takes 200 ms every
+/// time and loses track in every one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_group_is_watched_through_its_settle_however_slow_the_writes() -> R {
+    for tried in 1..=3 {
+        if settles_with_slow_writes().await? {
+            return Ok(());
+        }
+        eprintln!("try {tried}: lost track of the group");
+    }
+    Err("lost track of the group in each of three tries".into())
+}
+
+/// Whether the settle kept track of the group (`lease.lost_track` did not come); every other outcome is an error.
+async fn settles_with_slow_writes() -> R<bool> {
     let dir = tempfile::tempdir()?;
     let project = dir.path().join("p");
     std::fs::create_dir_all(&project)?;
@@ -4237,13 +4250,24 @@ async fn a_group_is_watched_through_its_settle_however_slow_the_writes() -> R {
     )?
     .parse()?;
     clock.advance(Duration::from_secs(300));
-    assert!(
-        wait_for(
-            &db,
-            &format!("SELECT state FROM attempts WHERE attempt_id = '{a1}'"),
-            "UNKNOWN_EFFECT",
-            Duration::from_secs(30)
-        )?,
+    let state = format!(
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM events WHERE kind = 'lease.lost_track' AND json_extract(payload_json, '$.attempt_id') = '{a1}') THEN 'LOST' ELSE state END FROM attempts WHERE attempt_id = '{a1}'"
+    );
+    let end = Instant::now() + Duration::from_secs(30);
+    let settled = loop {
+        let now = query(&db, &state)?;
+        if now == "LOST" {
+            host.shutdown().await;
+            return Ok(false);
+        }
+        if now == "UNKNOWN_EFFECT" || Instant::now() >= end {
+            break now;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        settled,
+        "UNKNOWN_EFFECT",
         "{}",
         query(
             &db,
@@ -4264,7 +4288,7 @@ async fn a_group_is_watched_through_its_settle_however_slow_the_writes() -> R {
     assert_eq!(group_now(pid), nothing_left());
     host.shutdown().await;
     drop(executor);
-    Ok(())
+    Ok(true)
 }
 
 /// A stuck agent's world for the cgroup mode's end of a group lost track of (F2): its host in this process, its
