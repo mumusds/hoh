@@ -1107,16 +1107,15 @@ fn test_011_05_s2bp_fix1_d_every_held_frame_ending_leaves_one_withheld_gap_throu
     // its one withheld gap when the attempt ended, never complete. The probe's cancel run started four reviewer
     // attempts at once and waited for the third's registration, but only two reader slots exist
     // (hoh_core::decision READER_SLOTS = 2): the third never started. Here a cancel run has two attempts.
-    // Two slots also mean that a run works through its cases two by two: each ending is a run of its own, and the
-    // five runs, a host, a project and a thread each, go at the same time.
-    let mut runs: Vec<Vec<(String, &str, usize)>> = ["EOF", "KILL", "TURN"]
-        .iter()
-        .map(|e| {
-            (1..=4)
-                .map(|cut| (format!("S2BP-FXD-{e}-{cut}"), *e, cut))
-                .collect()
-        })
-        .collect();
+    // The twelve other endings are of one run, whose readers then have twelve registrations before them (INTSPD2-R-100).
+    // The three runs, a host, a project and a thread each, go at the same time.
+    let mut runs: Vec<Vec<(String, &str, usize)>> = Vec::new();
+    runs.push(
+        ["EOF", "KILL", "TURN"]
+            .iter()
+            .flat_map(|e| (1..=4).map(move |cut| (format!("S2BP-FXD-{e}-{cut}"), *e, cut)))
+            .collect(),
+    );
     runs.push(
         (1..=2)
             .map(|cut| (format!("S2BP-FXD-CANCEL-{cut}"), "CANCEL", cut))
@@ -1132,14 +1131,19 @@ fn test_011_05_s2bp_fix1_d_every_held_frame_ending_leaves_one_withheld_gap_throu
             .iter()
             .enumerate()
             .map(|(n, cases)| {
-                scope.spawn(move || {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|e| e.to_string())?
-                        .block_on(held_frame_endings(n, cases))
-                        .map_err(|e| format!("run {n}: {e}"))
-                })
+                // Its name is what a panic says of it.
+                let name = format!("held frame endings, run {n}");
+                std::thread::Builder::new()
+                    .name(name.clone())
+                    .spawn_scoped(scope, move || {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|e| format!("{name}: {e}"))?
+                            .block_on(held_frame_endings(n, cases))
+                            .map_err(|e| format!("{name}: {e}"))
+                    })
+                    .expect("a thread")
             })
             .collect();
         running
@@ -1150,7 +1154,7 @@ fn test_011_05_s2bp_fix1_d_every_held_frame_ending_leaves_one_withheld_gap_throu
             })
             .collect()
     });
-    assert_eq!(ran.len(), 5);
+    assert_eq!(ran.len(), 3);
     ran.into_iter().collect::<Result<(), _>>()?;
     Ok(())
 }
