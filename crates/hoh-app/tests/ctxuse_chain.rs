@@ -1981,11 +1981,12 @@ mod chain {
             .worker_threads(2)
             .enable_all()
             .build()?;
-        let mut bad = Vec::new();
-        for (label, http_ctx, screen_text) in host_cases {
+        // A case has a project, a home, a host and a client of its own.
+        let case = |(label, http_ctx, screen_text): &(&str, Value, &str)| -> R<Vec<String>> {
+            let mut bad = Vec::new();
             let row = rows
                 .iter()
-                .find(|row| row["case"] == label)
+                .find(|row| row["case"] == *label)
                 .ok_or_else(|| format!("missing hand case {label}"))
                 .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
             let frames = row["frames"]
@@ -2043,7 +2044,7 @@ mod chain {
                     runtime.block_on(http_req(&host, "GET", &format!("/v1/runs/{run}"), None))?;
                 assert_eq!(status, 200, "{label} getRun");
                 let dev = binding(&http, "developer")?;
-                if dev["context"] != http_ctx {
+                if dev["context"] != *http_ctx {
                     bad.push(format!(
                         "{label} HTTP context: got {} want {http_ctx}",
                         dev["context"]
@@ -2093,7 +2094,32 @@ mod chain {
             if let Err(why) = outcome {
                 bad.push(format!("{label} host: {why}"));
             }
+            Ok(bad)
+        };
+        let case = &case;
+        // Four at a time.
+        let mut bad = Vec::new();
+        let mut ran = 0;
+        for cases in host_cases.chunks(4) {
+            let judged: Vec<Result<Vec<String>, String>> = std::thread::scope(|scope| {
+                let running: Vec<_> = cases
+                    .iter()
+                    .map(|one| scope.spawn(move || case(one).map_err(|e| e.to_string())))
+                    .collect();
+                running
+                    .into_iter()
+                    .map(|one| {
+                        one.join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect()
+            });
+            for found in judged {
+                bad.extend(found?);
+                ran += 1;
+            }
         }
+        assert_eq!(ran, 8);
         assert!(
             bad.is_empty(),
             "J6c host chain mismatches:\n{}",
