@@ -10,12 +10,18 @@ The round (tui_round._session) calls, in this order:
 - `bind`, after the main attach: each TUI's run bound as every other one's (tui_bind).
 - `files`, then `verdict`: what was seen beside the runs, as the bytes the round publishes, and the decision on those bytes.
 
-The author's wait is in its launcher (bin/codex, tui_setup's own), nowhere in its fixture: only its `app-server` waits, and at
-most HOLD_S, less than the product's own bound of 60 s on that first exchange (crates/hoh-app/src/host/agents.rs).
+The author's wait is in its launcher (bin/codex, tui_setup's own), nowhere in its fixture: only its `app-server` waits, and to
+one instant of its own clock, HOLD_S after its start, less than the product's own bound of 60 s on that first exchange
+(crates/hoh-app/src/host/agents.rs). It writes that instant down as it begins (WAITED) and once more if it came to it. What
+is waited for on this side ends MARGIN_S before the author's instant, so the author goes on because this side is ready; one
+that let itself go went on while the eight were not, and the round has no busy proof (T10S3P3-R-111).
 
-What fails here fails the detach alone: `failure` says it, everything of it is ended and read back, and the round goes on. Two
-things are not its own to swallow: a signal or the round's bound (deadline.Late), and a socket or a process that did not come
-back (`left`), which the main attach after it would meet.
+Every wait here has one end more than its bound (`over`): the driver, the lock poller, the host or its event stream has ended,
+and brings nothing any more (T10S3P3-R-112).
+
+What fails here fails the detach alone, whatever it raises: `failure` says it, everything of it is ended and read back, and the
+round goes on. Two things are not its own to swallow: a signal or the round's bound (deadline.Late), and a socket or a process
+that did not come back (`left`), which the main attach after it would meet.
 """
 import hashlib
 import json
@@ -41,21 +47,39 @@ from judge import result
 SAMPLES = 8
 FIRST_UNIT = 3                       # the t05 round has the execution's first TUI unit, the main attach the second
 SCENARIO = 't10-detach'
-HOLD_S, SETTLED_S, END_S, EXIT_S = 45, 30, 25, 60
+HOLD_S, MARGIN_S, SETTLED_S, END_S, EXIT_S = 45, 5, 30, 25, 60
 PARTS_BEFORE = 2                     # the first turn comes once so many parts are committed
 BOUND = 'tui-detach-{}'
 ROUND = tui_setup.ROUND + '-detach'
 LOCKS, POLLER, SAID = 'detach-locks.jsonl', 'detach-poller.json', 'detach.json'   # beside record.json, hashed in it
 PART = 'public.tool_completed'       # the kind of a part's event
+WAITED = ('pid', 'end_mono_ns', 'let_go_mono_ns')     # a row of the author's wait: let_go null as it begins, set if it came to its end
+# The author's wait (argv: the file it waits on, the file of its rows, its seconds), a process of its launcher before the author.
+WAIT = '''import json, os, sys, time
+held, rows, seconds = sys.argv[1:]
+end = time.monotonic_ns() + int(seconds) * 10**9
+def say(let_go):
+    fd = os.open(rows, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    os.write(fd, json.dumps(dict(pid=os.getpid(), end_mono_ns=end, let_go_mono_ns=let_go)).encode() + b"\\n")
+    os.close(fd)
+say(None)
+while os.path.exists(held):
+    now = time.monotonic_ns()
+    if now >= end:
+        say(now)
+        break
+    time.sleep(0.01)
+'''
 
 
 class Eight:
     def __init__(self, chain, ledger):
         self.chain, self.ledger = chain, ledger.child(ROUND)
         self.d = chain.base / 'detach'
-        self.held, self.done = chain.base / 'block.hold', self.d / 'driver.exit'
+        self.held, self.waited, self.done = chain.base / 'block.hold', chain.base / 'block.waits', self.d / 'driver.exit'
         self.turns, self.processes, self.seconds = [], [], {}
-        self.failure = self.original = self.poller = self.scripts = None
+        self.failure = self.detail = self.original = self.poller = self.watch = self.scripts = None
+        self.poller_ended = None
         self.left, self.runs = [], []
 
     # -- each step, contained -----------------------------------------------------------------------------------------------
@@ -68,8 +92,9 @@ class Eight:
             fn()
         except deadline.Late:
             raise
-        except (setup.StepFailed, private.SetupError, OSError, ValueError, KeyError, TypeError) as exc:
+        except Exception as exc:  # noqa: BLE001 -- whatever it is, it is this decision's (T10S3P3-R-103); a signal is none
             self.failure = f'{name}: {getattr(exc, "step", None) or getattr(exc, "reason", None) or type(exc).__name__}'
+            self.detail = getattr(exc, 'public_detail', None)
             self.close()
         self.seconds[name] = round(time.monotonic() - began, 3)
 
@@ -82,19 +107,62 @@ class Eight:
     def leave(self):
         self.step('leave', self._leave)
 
+    # -- what is waited for ----------------------------------------------------------------------------------------------------
+    def over(self):
+        """Why nothing more comes of what is waited for, or None."""
+        for ended, what in ((self.done.exists(), 'the driver ended'),
+                            (self.watch is not None and self.watch.poll() is not None, 'the lock poller ended'),
+                            (tui_setup.gone(self.chain.host) is True, 'the host ended'),
+                            (self.chain.event_error, 'the event stream ended'),
+                            (any(self._short(w) for w in self.waits()), 'the author goes on by itself')):
+            if ended:
+                return what
+        return None
+
+    def _short(self, wait):
+        """Whether this wait of the author, not let go yet, ends within MARGIN_S."""
+        return self.held.exists() and not Deadline(wait['end_mono_ns'] / 1e9 - MARGIN_S).remaining()
+
+    def until(self, step, probe, seconds, what, pace=0.002, end=None):
+        """What `probe` says once it is true, within `seconds` and by `end`; else this step's failure, with its reason. What
+        ended is looked at first, so that what it still brought is seen."""
+        def seen():
+            over = self.over()
+            value = probe()
+            return (value, over) if value or over else None
+        got = Deadline.after(seconds).earliest(self.chain.end).earliest(end).wait(seen, pace)
+        value, over = got.value or (None, None)
+        tui_setup.check(step, got.ok and value, f'{what}: {over or "not in time"}')
+        return value
+
     # -- the author ------------------------------------------------------------------------------------------------------------
     def _hold(self):
         codex = self.chain.bin / 'codex'
-        own = codex.with_name('codex.author')
-        codex.rename(own)
-        quoted = setup.shell_quote
-        codex.write_text(
-            '#!/bin/sh\n'
-            'if [ "$1" = app-server ] && [ "$2" != --help ] && [ "$2" != generate-json-schema ]; then\n'
-            f'  n=0; while [ -e {quoted(str(self.held))} ] && [ $n -lt {HOLD_S * 100} ]; do /bin/sleep 0.01; n=$((n+1)); done\n'
-            f'fi\nexec {quoted(str(own))} "$@"\n')
-        codex.chmod(0o755)
-        self.held.write_text('')
+        own, made = codex.with_name('codex.author'), codex.with_name('codex.made')
+        self.ledger.register('hold', str(self.held), stop=lambda: self.held.unlink(missing_ok=True),
+                             ended=lambda: not self.held.exists())
+        q = setup.shell_quote
+        wait = ' '.join(q(str(a)) for a in (sys.executable, '-I', '-S', '-c', WAIT, self.held, self.waited, HOLD_S))
+        try:
+            made.write_text(
+                '#!/bin/sh\n'
+                f'if [ "$1" = app-server ] && [ "$2" != --help ] && [ "$2" != generate-json-schema ] && [ -e {q(str(self.held))} ]\n'
+                f'then {wait} </dev/null\nfi\nexec {q(str(own))} "$@"\n')
+            made.chmod(0o755)
+            self.held.write_text('')
+            os.link(codex, own)
+            os.replace(made, codex)             # the entry is the old one or the new one, never none (T10S3P3-R-104)
+        finally:
+            made.unlink(missing_ok=True)
+
+    def waits(self) -> list:
+        """The author's waits: the last row of each."""
+        try:
+            raw = self.waited.read_bytes()
+        except OSError:
+            return []
+        rows = [json.loads(line) for line in raw[:raw.rfind(b'\n') + 1].splitlines()]
+        return list({(r['pid'], r['end_mono_ns']): r for r in rows}.values())
 
     # -- the attaches ------------------------------------------------------------------------------------------------------------
     def _attach(self):
@@ -115,7 +183,7 @@ class Eight:
         end = Deadline.after(SETTLED_S).earliest(chain.end)
 
         def over():
-            return end.expired() or self.done.exists()
+            return end.expired() or self.over()
         scopes = [tui_path.scope_duty(p, self.ledger, unit) for unit in units]
         driver = self.ledger.child(f'{ROUND}-driver')
         for scope in scopes:
@@ -132,7 +200,8 @@ class Eight:
             tui = tui_path.tui_readback(p, one, chain.hoh, until=over)['tui']
             self.turns.append(dict(tui=self._confirm(tui)[0], before=None, after=None))
         tui_setup.check('detach', not end.expired(), 'the eight attaches did not settle in time')
-        self._poll(fifos)
+        self._poll(fifos, end)
+        self.until('author', self.waits, SETTLED_S, 'the author\'s wait', 0.01, end)
         self.held.unlink()
 
     def _confirm(self, *rows):
@@ -140,16 +209,15 @@ class Eight:
         self.processes += got
         return got
 
-    def _poll(self, fifos):
+    def _poll(self, fifos, end):
         self.scripts = [self.d / name for name in ('lock-polls.jsonl', 'lock-facts.json', 'lock-ready.json')]
         argv = [sys.executable, '-I', '-B', setup.PKG / 'lock_poll.py', self.chain.host['pid'],
                 self.chain.project / '.hoh/state.db-shm', *fifos, *self.scripts, os.getpid()]
         quiet = dict.fromkeys(('stdin', 'stdout', 'stderr'), subprocess.DEVNULL)
         self.poller = self.ledger.child(f'{ROUND}-locks')
-        deadline.held(lambda: self.poller.popen([*map(str, argv)], kind='lock-poller', **quiet))
+        self.watch = deadline.held(lambda: self.poller.popen([*map(str, argv)], kind='lock-poller', **quiet))
         self.chain.look()
-        tui_setup.check('locks', Deadline.after(tui_setup.READY_S).earliest(self.chain.end).wait(
-            self.scripts[2].exists, 0.01).ok, 'the lock poller took no poll')
+        self.until('locks', self.scripts[2].exists, SETTLED_S, 'the lock poller\'s first poll', 0.01, end)
 
     # -- the detaches ----------------------------------------------------------------------------------------------------------------
     def watermark(self):
@@ -159,20 +227,19 @@ class Eight:
 
     def _leave(self):
         chain = self.chain
-        begun = Deadline.after(tui_setup.BLOCK_S).earliest(chain.end).wait(lambda: len(chain.matching(
-            PART, chain.run_id)) >= PARTS_BEFORE, 0.005)
-        tui_setup.check('block', begun.ok, 'the first parts of the block')
+        self.until('block', lambda: len(chain.matching(PART, chain.run_id)) >= PARTS_BEFORE, tui_setup.BLOCK_S,
+                   'the first parts of the block', 0.005)
         read = self.watermark()
         for k, turn in enumerate(self.turns, 1):
             turn['before'] = read
             proc.write_json(self.d / str(k) / 'turn.json', {'turn': k})
-            tui_setup.check('detach', Deadline.after(END_S).earliest(chain.end).wait(
-                lambda turn=turn: tui_setup.gone(turn['tui']) is True, 0.002, until=self.done.exists).ok,
-                'a TUI did not end in its turn')
+            self.until('detach', lambda turn=turn: tui_setup.gone(turn['tui']) is True, END_S,
+                       'the end of a TUI in its turn')
             turn['after'] = read = self.watermark()
+        self.watch = None                       # from here on its end is what is asked of it
         self.poller.close()
-        tui_setup.check('detach', Deadline.after(EXIT_S).earliest(chain.end).wait(self.done.exists, 0.01).ok,
-                        'the driver did not end')
+        self.poller_ended = time.monotonic_ns() if self.poller.ended() else None
+        self.until('detach', self.done.exists, EXIT_S, 'the driver\'s end', 0.01)
         self.driver_exit = int(self.done.read_text())
         self.close()
 
@@ -181,15 +248,12 @@ class Eight:
     # -- the end -----------------------------------------------------------------------------------------------------------------------
     def close(self):
         """Everything of the detach ended, and read back: `left` names what is not as it was before it."""
-        try:
-            self.ledger.close()
-            self.left = [str(r['identity'])[:120] for r in self.ledger.rows() if r.get('ended') is not True]
-            self.left += [f'process {r["pid"]}' for r in self.processes if tui_setup.gone(r) is not True]
-            if self.original is not None and tui_setup.socket_names(self.chain.project) != dict(self.original, **{
-                    'm4px.sock': None}):
-                self.left.append('the socket names')
-        finally:
-            self.held.unlink(missing_ok=True)
+        self.watch = None
+        self.ledger.close()
+        self.left = [str(r['identity'])[:120] for r in self.ledger.rows() if r.get('ended') is not True]
+        self.left += [f'process {r["pid"]}' for r in self.processes if tui_setup.gone(r) is not True]
+        if self.original is not None and tui_setup.socket_names(self.chain.project) != dict(self.original, **{'m4px.sock': None}):
+            self.left.append('the socket names')
 
     # -- its evidence ------------------------------------------------------------------------------------------------------------------
     def bind(self, evidence, say):
@@ -215,7 +279,8 @@ class Eight:
                 continue
         host = {k: int(self.chain.host[k]) for k in ('pid', 'start_time')}
         held[SAID] = json.dumps(dict(
-            failure=self.failure, host=host, run=self.chain.run_id, runs=self.runs, turns=self.turns, driver_exit=self.driver_exit,
+            failure=self.failure, detail=self.detail, author=self.waits(), poller_ended_mono_ns=self.poller_ended,
+            host=host, run=self.chain.run_id, runs=self.runs, turns=self.turns, driver_exit=self.driver_exit,
             parts=[e['seq'] for e in self.chain.parts],
             attempt=self.chain.parts[0]['payload']['attempt_id'] if self.chain.parts else None, seconds=self.seconds)).encode()
         return held
@@ -228,11 +293,11 @@ def verdict(evidence, files) -> dict:
     A step that failed is DETACH_NOT_MADE; evidence that is not there, not whole or not of this round's host is
     OBSERVATION_INVALID."""
     try:
-        said = json.loads(files[SAID])
+        said = json.loads(files[SAID], object_pairs_hook=tui_event._object)
         if said['failure'] is not None:
             return result('FAIL', 'DETACH_NOT_MADE', step=said['failure'])
-        raw, facts = files[LOCKS], json.loads(files[POLLER])
-        rows = [json.loads(line) for line in raw.splitlines()]
+        raw, facts = files[LOCKS], json.loads(files[POLLER], object_pairs_hook=tui_event._object)
+        rows = [json.loads(line, object_pairs_hook=tui_event._object) for line in raw.splitlines()]
         parts = [r['seq'] for r in map(json.loads, files[tui_event.COMMITTED].splitlines())
                  if (r['run'], r['attempt'], r['event']) == (said['run'], said['attempt'], PART)]
         for ok, what in ((facts['errors'] == [] and facts['ended_by'] == 'stop', 'the lock poller did not end well'),
@@ -241,11 +306,12 @@ def verdict(evidence, files) -> dict:
                          (facts['polls'] == sum(type(r) is list for r in rows), 'the lock journal has not every poll'),
                          (facts['host'] == said['host']['pid'], 'the lock poller looked for another host'),
                          (said['parts'] == parts, 'the block\'s parts are not those of the round\'s stream'),
+                         (said['author'] and all(set(w) == set(WAITED) and w['let_go_mono_ns'] is None for w in said['author']),
+                          'the block\'s author did not wait for the round to let it go'),
                          (said['driver_exit'] == 0, 'the driver did not exit 0')):
             if not ok:
                 return result('FAIL', 'OBSERVATION_INVALID', error=[f'detach.evidence: {what}'])
-        block = dict(locks=dict(host=facts['host'], file=facts['file'], rows=rows), clock=facts['clock'], turns=said['turns'],
-                     parts=parts)
+        block = dict(locks=dict(host=facts['host'], file=facts['file'], rows=rows), clock=facts['clock'], turns=said['turns'], parts=parts)
         runs = tuple(tui_path.read_run(evidence, name) for name in said['runs'])
     except (KeyError, TypeError, ValueError, OSError) as exc:
         return result('FAIL', 'OBSERVATION_INVALID', error=[f'detach.evidence: {type(exc).__name__}'])
