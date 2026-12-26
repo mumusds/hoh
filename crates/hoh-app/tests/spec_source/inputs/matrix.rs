@@ -274,10 +274,12 @@ async fn test_017_03_generated_input_kind_state_control_matrix() -> R {
             }
         }
     }
-    // A cell has a world and a database of its own and takes most of a second, so several run at a time: one for every
-    // four processors, because the other tests of this binary run beside them and some wait for a bounded time. A
-    // worker takes the next cell until none is left; what it ran comes back with the cell's place.
-    let workers = (std::thread::available_parallelism().map_or(1, usize::from) / 4).max(1);
+    // A cell has a world and a database of its own and takes most of a second, but it mostly waits: for its short scripts
+    // and commits, and for its world, which looks once more 250 ms after its directory is gone (`world::removed`). It
+    // takes less than a fifth of a second of a processor, so one for every two processors runs at a time and leaves the
+    // other tests of this binary, some of which wait for a bounded time, most of the machine. A worker takes the next
+    // cell until none is left; what it ran comes back with the cell's place.
+    let workers = (std::thread::available_parallelism().map_or(1, usize::from) / 2).max(1);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let work = || -> Result<Vec<(usize, Option<String>)>, String> {
         let runtime = tokio::runtime::Builder::new_current_thread()
