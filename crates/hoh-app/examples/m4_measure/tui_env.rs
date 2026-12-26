@@ -1400,6 +1400,42 @@ mod tests {
         }
     }
 
+    /// T10S3P3-R-102: a process ended by an exit code or by a signal, never by both or neither; a number no wait status has is
+    /// refused and does not become the null beside it.
+    #[test]
+    fn t10s3a_the_end_of_a_tui_is_a_code_or_a_signal() {
+        let ended = |exit: Value, signal: Value| {
+            let rec = json!({"g": 9, "ns": 5, "c": 0, "k": "leave", "limit": 7, "r": "ok",
+                "exit": exit, "signal": signal, "start_time": 9});
+            record_problem(Half::Driver, &rec)
+        };
+        for (exit, signal) in [
+            (json!(0), Value::Null),
+            (json!(255), Value::Null),
+            (Value::Null, json!(1)),
+            (Value::Null, json!(64)),
+        ] {
+            assert!(
+                ended(exit.clone(), signal.clone()).is_none(),
+                "{exit} {signal}"
+            );
+        }
+        for (exit, signal) in [
+            (json!(0), json!(2_147_483_648_u64)),
+            (json!(4_294_967_296_u64), Value::Null),
+            (json!(256), Value::Null),
+            (Value::Null, json!(65)),
+            (Value::Null, json!(0)),
+            (json!(0), json!(15)),
+            (Value::Null, Value::Null),
+        ] {
+            assert!(
+                ended(exit.clone(), signal.clone()).is_some(),
+                "{exit} {signal}"
+            );
+        }
+    }
+
     /// The driver's records no whole run of the component tests reaches, or only by a chunk's timing
     /// (tests/m4measure_driver.rs `UNREACHED`), each with its exact key set, written out (C13.6).
     const REACHED_HERE: [(&str, &str); 30] = [

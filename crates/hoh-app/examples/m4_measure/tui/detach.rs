@@ -222,7 +222,8 @@ mod tests {
     struct Terminal {
         now: Cell<i64>,
         lines: RefCell<Vec<(String, Option<u64>, Value)>>,
-        queue: RefCell<VecDeque<(i64, Vec<u8>)>>,
+        /// What the PTY's reader has read, each at its time; None: its end.
+        queue: RefCell<VecDeque<(i64, Option<Vec<u8>>)>>,
         writes: RefCell<Vec<Vec<u8>>>,
         armed: RefCell<Vec<u32>>,
         /// The choice the menu opens on; the one it stands on once the word comes.
@@ -231,8 +232,17 @@ mod tests {
         /// How many whole frames of the menu the PTY's reader gets in one read.
         frames: usize,
         word: (u64, u64),
-        closes: Vec<u8>,
+        /// What the TUI writes after the Enter, a chunk each; how long after the Enter it is read, and whether an end follows.
+        closes: Vec<Vec<u8>>,
+        read_after: i64,
+        ends: bool,
         left: Option<Left>,
+        /// Without a turn the round's file never comes. `flood`: from then on, or from the poller's question on, something is
+        /// ready at each look, so long after the one before. `term`: when the driver is told to stop.
+        turn: bool,
+        flood: Option<i64>,
+        term: i64,
+        looks: Cell<u32>,
     }
 
     impl Default for Terminal {
@@ -247,7 +257,13 @@ mod tests {
                 moves: None,
                 frames: 1,
                 word: (WHO.into(), 77),
-                closes: CLOSE.to_vec(),
+                closes: vec![CLOSE.to_vec()],
+                read_after: MS,
+                ends: true,
+                turn: true,
+                flood: None,
+                term: i64::MAX,
+                looks: Cell::new(0),
                 left: Some(Left {
                     exit: Some(0),
                     signal: None,
@@ -260,7 +276,12 @@ mod tests {
     impl Terminal {
         fn draws(&self, bytes: Vec<u8>) {
             let at = self.now.get() + MS;
-            self.queue.borrow_mut().push_back((at, bytes));
+            self.queue.borrow_mut().push_back((at, Some(bytes)));
+        }
+
+        fn floods(&self) -> Option<i64> {
+            let from = !self.turn || !self.armed.borrow().is_empty();
+            self.flood.filter(|_| from)
         }
 
         /// One turn: how it ended, and the kinds of the journal's lines from the menu's key on.
@@ -313,7 +334,7 @@ mod tests {
             (u64::try_from(lines.len()).unwrap() - 1, self.now.get())
         }
         fn term(&self) -> bool {
-            false
+            self.now.get() >= self.term
         }
         fn try_recv(&self) -> Recv {
             self.recv(0)
@@ -323,7 +344,13 @@ mod tests {
             let due = self.queue.borrow_mut().pop_front_if(|q| q.0 <= until);
             if let Some((at, bytes)) = due {
                 self.now.set(self.now.get().max(at));
-                return Recv::Chunk(Chunk::Bytes(at, bytes));
+                return Recv::Chunk(bytes.map_or(Chunk::End(at), |b| Chunk::Bytes(at, b)));
+            }
+            if let Some(step) = self.floods() {
+                self.looks.set(self.looks.get() + 1);
+                assert!(self.looks.get() < 40_000, "it reads on past every end");
+                self.now.set(self.now.get() + step);
+                return Recv::Chunk(Chunk::Bytes(self.now.get(), b"x".to_vec()));
             }
             self.now.set(until);
             Recv::Nothing
@@ -332,7 +359,20 @@ mod tests {
             self.writes.borrow_mut().push(bytes.to_vec());
             match bytes {
                 CTRL_C => self.draws(menu(&CHOICES, self.opens).repeat(self.frames)),
-                b"\r" => self.draws(self.closes.clone()),
+                b"\r" => {
+                    // What the driver says it does next, it says before it does it.
+                    let lines = self.lines.borrow();
+                    let last = lines.last().map(|l| l.0.as_str());
+                    assert_eq!(last, Some("enter"), "the CR before its line");
+                    let mut queue = self.queue.borrow_mut();
+                    let at = self.now.get() + self.read_after;
+                    for bytes in &self.closes {
+                        queue.push_back((at, Some(bytes.clone())));
+                    }
+                    if self.ends {
+                        queue.push_back((at.max(self.now.get()), None));
+                    }
+                }
                 other => panic!("a key the detach has not: {other:?}"),
             }
             Ok(bytes.len())
@@ -346,7 +386,7 @@ mod tests {
             if let Some(at) = self.moves {
                 self.queue
                     .borrow_mut()
-                    .push_back((self.now.get(), menu(&CHOICES, at)));
+                    .push_back((self.now.get(), Some(menu(&CHOICES, at))));
             }
             Ok(Some(self.word))
         }
@@ -355,7 +395,11 @@ mod tests {
         }
         fn wait_file(&self, name: &str, _: i64) -> Result<Value, Wait> {
             assert_eq!(name, TURN);
-            Ok(json!({"turn": 1}))
+            if self.turn {
+                Ok(json!({"turn": 1}))
+            } else {
+                Err(Wait::Failed("not yet".into()))
+            }
         }
 
         fn scanning(&self) -> bool {
@@ -480,7 +524,7 @@ mod tests {
         }
         assert!(!restored(b"\x1b[?25h\x1b[?1049l"), "shown before the leave");
         let t = Terminal {
-            closes: CLOSE[..CLOSE.len() - 1].to_vec(),
+            closes: vec![CLOSE[..CLOSE.len() - 1].to_vec()],
             ..Terminal::default()
         };
         let (ended, kinds) = t.turn();
@@ -490,6 +534,102 @@ mod tests {
         );
         assert!(!kinds.iter().any(|k| k == "restore"), "{kinds:?}");
         assert!(kinds.iter().any(|k| k == "left"), "{kinds:?}");
+    }
+
+    /// T10S3P3-R-105: the PTY's reader may cut the restore anywhere, and something may follow it: its line is after the chunk
+    /// that has its last byte, and what follows is read before the run ends.
+    #[test]
+    fn t10s3a_a_restore_in_any_pieces_is_whole_with_its_last_byte() {
+        let whole = CLOSE.len();
+        for n in 1..whole {
+            let t = Terminal {
+                closes: vec![CLOSE[..n].to_vec(), CLOSE[n..].to_vec()],
+                ..Terminal::default()
+            };
+            let (ended, kinds) = t.turn();
+            ended.unwrap();
+            let want = "enter entered out out restore left";
+            assert!(kinds.join(" ").ends_with(want), "cut at {n}: {kinds:?}");
+        }
+        let mut closes: Vec<Vec<u8>> = CLOSE.iter().map(|b| vec![*b]).collect();
+        closes.push(b"\x1b[0m\r\nbye".to_vec());
+        let t = Terminal {
+            closes,
+            ..Terminal::default()
+        };
+        let (ended, kinds) = t.turn();
+        ended.unwrap();
+        let want = format!("entered {}restore left out", "out ".repeat(whole));
+        assert!(kinds.join(" ").ends_with(&want), "{kinds:?}");
+    }
+
+    /// T10S3P3-R-107: bytes the reader had before the Enter are no restore of it, also when they are taken after it.
+    #[test]
+    fn t10s3a_a_restore_read_before_the_enter_is_none() {
+        let t = Terminal {
+            read_after: -1,
+            ..Terminal::default()
+        };
+        let (ended, kinds) = t.turn();
+        assert_eq!(
+            ended.unwrap_err(),
+            "predicate: required input the restored screen not seen"
+        );
+        assert!(!kinds.iter().any(|k| k == "restore"), "{kinds:?}");
+        let t = Terminal {
+            read_after: 0,
+            ..Terminal::default()
+        };
+        t.turn().0.unwrap();
+    }
+
+    /// T10S3P3-R-108: the last byte is the last one once the reader says that there is no more: time running out says nothing.
+    #[test]
+    fn t10s3a_an_output_without_its_end_is_no_sample() {
+        let t = Terminal {
+            ends: false,
+            ..Terminal::default()
+        };
+        let (ended, kinds) = t.turn();
+        let why = ended.unwrap_err();
+        assert!(why.starts_with("observation_invalid"), "{why}");
+        assert!(why.contains("the TUI's output did not end"), "{why}");
+        assert!(kinds.iter().any(|k| k == "left"), "{kinds:?}");
+    }
+
+    /// T10S3P3-R-113: a TUI that writes without a pause keeps no wait of the turn from its deadline, nor from the driver's stop.
+    #[test]
+    fn t10s3a_a_tui_that_writes_on_ends_no_later() {
+        let stop = 3 * SECOND;
+        for (turn, term, step, why, latest) in [
+            (
+                true,
+                i64::MAX,
+                MS,
+                "predicate: required input a hold of the writer not seen",
+                11 * SECOND,
+            ),
+            (true, stop, MS, "signal", stop + SECOND),
+            (
+                false,
+                i64::MAX,
+                100 * MS,
+                "predicate: required input the turn not seen",
+                TURN_NS + SECOND,
+            ),
+            (false, stop, 100 * MS, "signal", stop + SECOND),
+        ] {
+            let t = Terminal {
+                turn,
+                term,
+                flood: Some(step),
+                ..Terminal::default()
+            };
+            let (ended, kinds) = t.turn();
+            assert_eq!(ended.unwrap_err(), why, "{turn} {term}");
+            assert!(t.now.get() <= latest, "{why}: {}", t.now.get());
+            assert!(!kinds.iter().any(|k| k == "enter"), "{kinds:?}");
+        }
     }
 
     /// How the TUI ended is written as it was, a signal too; one that did not end leaves no `left`.

@@ -15,6 +15,7 @@ import proc
 import setup
 import t10_chain
 import tui_detach
+import tui_path
 import tui_round
 import tui_setup
 from deadline import Deadline
@@ -62,6 +63,7 @@ def component(root, hoh, exe, size, inputs, fault):
                 units = [private.tui_unit(p.exec_id, tui_detach.FIRST_UNIT + k) for k in range(tui_detach.SAMPLES)]
                 out['before_main'] = dict(
                     alive=alive(kept[0].processes), units=[u for u in units if not p.unit_ended(u + '.scope')],
+                    poller=[r['ended'] for r in kept[0].poller.rows()] if kept[0].poller else [],
                     socket=tui_setup.socket_names(project), of_host=kept[0].original, left=kept[0].left,
                     children=len(proc.all_children()), host_kib=rss(chain.host['pid']))
                 return drive(*a, **kw)
@@ -85,6 +87,7 @@ def component(root, hoh, exe, size, inputs, fault):
             path = at / name
             out.setdefault('published', {})[name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
         out['detach'] = json.loads((at / tui_detach.SAID).read_text())
+        out['main_attach_mono_ns'] = tui_path.attach_window(tui_path.read_run(ev, tui_round.BOUND_RUN)).get('start_mono_ns')
         ticks = [json.loads(x) for x in this.files['rss-ticks.jsonl'].splitlines()]
         out['rss'] = dict(ticks=len(ticks), first=ticks[0], peak_kib=max(t['host']['vm_rss_kib'] for t in ticks))
         if os.environ.get('HOH_M4T10_RECORD'):
