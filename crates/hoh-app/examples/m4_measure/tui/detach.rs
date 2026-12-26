@@ -58,18 +58,27 @@ struct Script<'s, 'e, E: Env> {
 }
 
 impl<E: Env> Script<'_, '_, E> {
-    /// What was read by now; the TUI's end, or a signal, ends the turn.
-    fn drain(&mut self) -> R {
-        while let Some((read, bytes)) = self.section.next_ready() {
-            self.section.feed(read, &bytes);
+    /// What was read by now; the TUI's end, a signal or the deadline of what is waited for ends the turn. The last two are
+    /// asked after each chunk: a TUI that writes on without a pause has always one ready.
+    fn drain(&mut self, end: i64, what: &str) -> R {
+        loop {
+            let ready = self.section.next_ready();
+            if let Some((read, bytes)) = &ready {
+                self.section.feed(*read, bytes);
+            }
+            if self.section.ended_at.is_some() {
+                return Err(Stop::Invalid("the TUI ended before its Enter".into()).into());
+            }
+            if self.section.env.term() {
+                return Err(Stop::Signal.into());
+            }
+            if ready.is_none() {
+                return Ok(());
+            }
+            if self.section.env.clock() >= end {
+                return Err(Stop::Required(what.into()).into());
+            }
         }
-        if self.section.ended_at.is_some() {
-            return Err(Stop::Invalid("the TUI ended before its Enter".into()).into());
-        }
-        if self.section.env.term() {
-            return Err(Stop::Signal.into());
-        }
-        Ok(())
     }
 
     fn run(&mut self, who: u32) -> R {
@@ -84,17 +93,16 @@ impl<E: Env> Script<'_, '_, E> {
         let outcome = self.section.outcome(input, start, &menu)?;
         self.section.after(input, "the menu", &outcome, true)?;
         let poll = self.hold(who)?;
-        self.drain()?;
         let shown = self.section.screen.frame().and_then(menu_choice);
         if shown != Some(DETACH) {
             return Err(Stop::Invalid("the menu's cursor left the detach".into()).into());
         }
         let choice = json!({"choice": shown, "poll": poll});
         let of = self.section.last_frame;
-        let (enter, _) = self.section.env.line("enter", of, choice);
+        let (enter, entering) = self.section.env.line("enter", of, choice);
         self.section.write_input(b"\r")?;
         let (_, written) = self.section.env.line("entered", Some(enter), json!({}));
-        self.leave(written.saturating_add(LEAVE_NS))
+        self.leave(entering, written.saturating_add(LEAVE_NS))
     }
 
     fn turn(&mut self) -> R {
@@ -112,23 +120,27 @@ impl<E: Env> Script<'_, '_, E> {
             while let Some((read, bytes)) = self.section.next(now.saturating_add(LOOK_NS))? {
                 self.section.feed(read, &bytes);
             }
-            self.drain()?;
+            self.drain(end, "the turn")?;
         }
     }
 
-    /// The poll at which the poller saw the hold long enough: its word, for this TUI.
+    /// The poll at which the poller saw the hold long enough: its word, for this TUI, and what was read by then.
     fn hold(&mut self, who: u32) -> R<u64> {
         self.section.env.arm(who)?;
         let end = self.section.env.clock().saturating_add(HOLD_NS);
+        let what = "a hold of the writer";
         loop {
-            self.drain()?;
+            self.drain(end, what)?;
             match self.section.env.edge(EDGE_NS)? {
                 Some((other, _)) if other != u64::from(who) => {
                     return Err(Stop::Invalid("the poller's word is for another TUI".into()).into());
                 }
-                Some((_, poll)) => return Ok(poll),
+                Some((_, poll)) => {
+                    self.drain(end, what)?;
+                    return Ok(poll);
+                }
                 None if self.section.env.clock() >= end => {
-                    return Err(Stop::Required("a hold of the writer".into()).into());
+                    return Err(Stop::Required(what.into()).into());
                 }
                 None => {}
             }
@@ -136,14 +148,17 @@ impl<E: Env> Script<'_, '_, E> {
     }
 
     /// The end the TUI makes for itself: the outer screen's restore as its bytes are parsed, its process's exit as the kernel
-    /// says it, then whatever its terminal still held.
-    fn leave(&mut self, end: i64) -> R {
+    /// says it, then whatever its terminal still held, to the reader's own end of it: a deadline says nothing of what may
+    /// still come. A chunk that was read before the Enter (`entering`) is no part of the restore, whenever it is taken.
+    fn leave(&mut self, entering: i64, end: i64) -> R {
         let child = self.section.child_line;
         let mut since = Vec::new();
         let mut whole = false;
         while !whole && let Some((read, bytes)) = self.section.next(end)? {
             self.section.feed(read, &bytes);
-            since.extend_from_slice(&bytes);
+            if read >= entering {
+                since.extend_from_slice(&bytes);
+            }
             whole = restored(&since);
             if whole {
                 self.section.env.line("restore", child, json!({}));
@@ -160,6 +175,9 @@ impl<E: Env> Script<'_, '_, E> {
         }
         if !whole {
             return Err(Stop::Required("the restored screen".into()).into());
+        }
+        if self.section.ended_at.is_none() {
+            return Err(Stop::Invalid("the TUI's output did not end".into()).into());
         }
         Ok(())
     }

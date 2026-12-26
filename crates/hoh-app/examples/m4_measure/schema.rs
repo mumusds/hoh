@@ -442,8 +442,18 @@ pub const RECORDS: &[Record] = &[
         &[
             &[
                 OK,
-                f("exit", OrNull(&U64), V, RESULT),
-                f("signal", OrNull(&U64), V, RESULT),
+                f(
+                    "exit",
+                    OrNull(&U64),
+                    V,
+                    "the kernel's result: 0 to 255, or null when a signal ended it",
+                ),
+                f(
+                    "signal",
+                    OrNull(&U64),
+                    V,
+                    "the kernel's result: 1 to 64, or null when it exited",
+                ),
                 f("start_time", U64, V, RESULT),
             ],
             &[f("r", Is("timeout"), V, RESULT)],
@@ -725,10 +735,10 @@ pub const LINES: &[Line] = &[
     line(Half::Driver, "settle", "tui.rs:1142", R, Of::Yes, &[("outcome", Str), ("stable_mono_ns", OrNull(&U64))]),
     line(Half::Driver, "check", "tui.rs:1168", R, Of::Yes, &[("ok", Bool)]),
     line(Half::Driver, "sight", "tui/t10.rs:634", R, Of::Yes, &[("what", Str), ("view", Str), ("via", Str), ("name", OrNull(&Str)), ("row", U64), ("text", Str), ("block", Str), ("grapheme_offset", U64), ("event_seq", U64)]),
-    line(Half::Driver, "enter", "tui/detach.rs:94", R, Of::Yes, &[("choice", OrNull(&Str)), ("poll", U64)]),
-    line(Half::Driver, "entered", "tui/detach.rs:96", R, Of::Yes, &[]),
-    line(Half::Driver, "restore", "tui/detach.rs:149", R, Of::Yes, &[]),
-    line(Half::Driver, "left", "tui/detach.rs:157", R, Of::Yes, &[("exit", OrNull(&U64)), ("signal", OrNull(&U64)), ("start_time", U64)]),
+    line(Half::Driver, "enter", "tui/detach.rs:102", R, Of::Yes, &[("choice", OrNull(&Str)), ("poll", U64)]),
+    line(Half::Driver, "entered", "tui/detach.rs:104", R, Of::Yes, &[]),
+    line(Half::Driver, "restore", "tui/detach.rs:164", R, Of::Yes, &[]),
+    line(Half::Driver, "left", "tui/detach.rs:172", R, Of::Yes, &[("exit", OrNull(&U64)), ("signal", OrNull(&U64)), ("start_time", U64)]),
     line(Half::Driver, "stop", "tui.rs:852", R, Of::No, &[("why", Str)]),
     line(Half::Driver, "hangup", "tui.rs:1329", R, Of::Yes, &[("master_closed", Bool)]),
 ];
@@ -1564,6 +1574,18 @@ fn out_of_bounds(half: Half, rec: &Value) -> Option<&'static str> {
         .find(|name| n(name).is_some_and(|v| v > STAMP_MAX))
     {
         return Some(name);
+    }
+    if k == "leave" && r == Some("ok") {
+        // A wait status is an exit code or a signal's number, never both (T10S3P3-R-102).
+        let held = |name: &str, most: std::ops::RangeInclusive<u64>| {
+            rec[name].is_null() || n(name).is_some_and(|v| most.contains(&v))
+        };
+        if !held("exit", 0..=255) {
+            return Some("exit");
+        }
+        if !held("signal", 1..=64) || rec["exit"].is_null() == rec["signal"].is_null() {
+            return Some("signal");
+        }
     }
     let transfer = k == "read" || k == "write";
     if transfer && r == Some("n") {

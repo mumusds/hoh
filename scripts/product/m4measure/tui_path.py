@@ -1318,6 +1318,8 @@ class _Driver:
 
     def on_restore(self, line):
         self.need(line, 'entered')
+        if self.last_out['read_ns'] < self.one['enter'].mono_ns:
+            self.bad(line, 'a restore whose last byte was read before the Enter')
         self.once(line)
 
     def on_left(self, line):
@@ -1721,14 +1723,16 @@ def detach_sample(m: Model) -> dict:
 def detach_verdict(runs: tuple, block: dict | None = None) -> dict:
     """tui_judge.detach_clause on the round (S3-A R4): `runs` the eight runs' models, each sample built here from its own model (no
     sample travels apart from its run, R-402, R-503); `block` what the round saw beside them: {locks {host, file, rows}, clock
-    (the lock poller's), turns [{tui, before, after}] (the Run's watermark read before each turn and after each end), parts}.
+    (the lock poller's), reader (the clock of the process that read the watermarks), turns [{tui, before, after}] (the Run's
+    watermark read before each turn and after each end), parts}.
     OBSERVATION_INVALID when `runs` is not a tuple of models, a run is invalid or has no whole detach, one TUI is in two runs
     (r5 M4), the runs are not one driver's behind one proxy (its identity and its sealed files), a connection of that proxy
-    was made by no TUI of the round, or a run has not exactly one turn. The clocks are the runs', the driver's own proxy's and
-    the poller's, so a run on another boot fails CLOCK_IDENTITY; the readers are the driver and the first run's TUI, no agent."""
+    was made by no TUI of the round, or a run has not exactly one turn. The clocks are the runs', the driver's own proxy's, the
+    poller's and the watermark reader's, so a run on another boot fails CLOCK_IDENTITY; the readers are the driver and the
+    first run's TUI, no agent."""
     if type(runs) is not tuple or not runs or any(type(m) is not Model for m in runs):
         return result('FAIL', 'OBSERVATION_INVALID', error=['detach.runs: a tuple of the runs\' models'])
-    if type(block) is not dict or set(block) != {'locks', 'clock', 'turns', 'parts'} or type(block['turns']) is not list:
+    if type(block) is not dict or set(block) != {'locks', 'clock', 'reader', 'turns', 'parts'} or type(block['turns']) is not list:
         return result('FAIL', 'OBSERVATION_INVALID', error=['detach.block: no evidence of the block'])
     samples = [detach_sample(m) for m in runs]
     problems = [f'detach.runs: run {k}: ' + '; '.join(s['invalid'])[:200] for k, s in enumerate(samples) if 'invalid' in s]
@@ -1751,7 +1755,8 @@ def detach_verdict(runs: tuple, block: dict | None = None) -> dict:
     if problems:
         return result('FAIL', 'OBSERVATION_INVALID', error=problems[:10])
     clock = {'boot_id': runs[0].boot[0], 'time_ns': runs[0].boot[1]}
-    clocks = {'driver': clock, 'proxy': clock, 'lock_poller': block['clock']}
+    clocks = {'driver': clock, 'proxy': clock, 'lock_poller': block['clock'],
+              'watermarks': block['reader'] or {}}      # required: a null one is none, not one unused
     for k, m in enumerate(runs):
         clocks[f'run-{k}'] = {'boot_id': m.boot[0], 'time_ns': m.boot[1]}
     readers = {'timer': {'pid': runs[0].driver[0], 'start_time': runs[0].driver[1]},

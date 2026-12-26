@@ -536,8 +536,10 @@ def detach_clause(samples: list[dict], locks: dict, parts: list, clocks: dict, r
 
     A journal that is no poller's, or no part, is OBSERVATION_INVALID. A sample without its id or a valid tui identity, or
     with a malformed fact, is SAMPLE_INVALID; one whose id or TUI identity an earlier sample has is DETACH_SAMPLE_DUPLICATE
-    (S2A-R-107). The end points come after the Enter, else CLOCK_ORDER; the end is the later of the two. The poller's word
-    was for this TUI, before the Enter, after a hold of HOLD_NS, else OBSERVATION_INVALID. The choice is 脱离, else
+    (S2A-R-107). The end points come after the Enter, and each watermark read ends no earlier than it began, else
+    CLOCK_ORDER; the end is the later of the two; a watermark that goes back is SAMPLE_INVALID. The poller's word was for
+    this TUI, begun before the Enter, after HOLD_NS inside one run of positive polls as (a) below has them, else
+    OBSERVATION_INVALID. The choice is 脱离, else
     DETACH_CHOICE; the TUI exited 0 and by no signal, else DETACH_EXIT; it sent no command, else DETACH_COMMAND; end - Enter
     <= 1 s (inclusive), else DETACH_LATENCY: each of these for EVERY sample, busy or not. Exactly DETACH_SAMPLES samples, else
     DETACH_SAMPLE_COUNT. At least DETACH_BUSY of them busy, else OBSERVATION_INVALID. Busy is both: (a) one run of positive
@@ -559,25 +561,28 @@ def _writes(text: str, host: int, file: str) -> bool:
 
 
 def _lock_journal(locks) -> tuple:
-    """lock_poll.py's journal read again: ([(begin, end, held)] of its polls, {poll: (the TUI it gave its word for, when)})."""
+    """lock_poll.py's journal read again: ([(begin, end, held)] of its polls, {poll: (the TUI it gave its word for, when it began
+    to)}). The poller has one clock and does one thing after the other: over its polls, questions and words the time never
+    goes back (T10S3P3-R-152), and a word names the last poll before it."""
     host, file, rows = locks['host'], locks['file'], locks['rows']
     if not _int(host) or not _text(file) or not isinstance(rows, list):
         raise ValueError('lock journal: a host, a file and rows')
-    sets, polls, words, armed = [], [], {}, None
+    sets, polls, words, armed, last = [], [], {}, None, 0
     for index, row in enumerate(rows):
-        last = polls[-1][1] if polls else 0
         if isinstance(row, list) and len(row) == 3 and all(map(_int, row)) and last <= row[0] <= row[1] \
                 and 0 <= row[2] < len(sets):
             polls.append((row[0], row[1], sets[row[2]]))
+            last = row[1]
         elif isinstance(row, dict) and set(row) == {'set', 'locks'} and _int(row['set']) and row['set'] == len(sets) \
                 and isinstance(row['locks'], list) and all(isinstance(x, str) for x in row['locks']):
             sets.append(any(_writes(x, host, file) for x in row['locks']))
-        elif isinstance(row, dict) and set(row) == {'arm', 'mono_ns'} and _int(row['arm']) and _int(row['mono_ns']) \
-                and armed is None:
-            armed = row['arm']
-        elif isinstance(row, dict) and set(row) == {'edge', 'poll', 'mono_ns'} and _int(row['mono_ns']) and armed is not None \
-                and row['edge'] == armed and row['poll'] == len(polls) - 1 and row['mono_ns'] >= last:
-            words[row['poll']], armed = (armed, row['mono_ns']), None
+        elif isinstance(row, dict) and set(row) == {'arm', 'mono_ns'} and _int(row['arm']) and row['arm'] > 0 \
+                and armed is None and _int(row['mono_ns']) and last <= row['mono_ns']:
+            armed, last = row['arm'], row['mono_ns']
+        elif isinstance(row, dict) and set(row) == {'edge', 'poll', 'mono_ns', 'said_mono_ns'} \
+                and all(map(_int, row.values())) and armed is not None and row['edge'] == armed \
+                and polls and row['poll'] == len(polls) - 1 and last <= row['mono_ns'] <= row['said_mono_ns']:
+            words[row['poll']], armed, last = (armed, row['mono_ns']), None, row['said_mono_ns']
         else:
             raise ValueError(f'lock journal: row {index} is none of the poller\'s')
     if not polls:
@@ -596,16 +601,13 @@ def _holds(polls) -> list:
     return runs
 
 
-def _worded(sample, polls, words) -> bool:
-    """Whether the poller gave its word for this TUI at the poll the driver's Enter names, before that Enter, the lock seen held at
-    each poll of HOLD_NS before it."""
+def _worded(sample, polls, words, runs) -> bool:
+    """Whether the poller gave its word for this TUI at the poll the driver's Enter names, before that Enter, the lock seen held for
+    HOLD_NS before it: that long inside the one run of `_holds` which has this poll."""
     who, at = words.get(sample['poll'], (None, None))
     if who != sample['tui']['pid'] or at > sample['enter_mono_ns']:
         return False
-    first = sample['poll']
-    while first > 0 and polls[first - 1][2]:
-        first -= 1
-    return polls[sample['poll']][2] and polls[sample['poll']][0] - polls[first][0] >= HOLD_NS
+    return any(i <= sample['poll'] <= j and polls[sample['poll']][0] - polls[i][0] >= HOLD_NS for i, j in runs)
 
 
 def _observed(sample, polls, runs, parts) -> dict:
@@ -633,7 +635,7 @@ def _sample_shaped(s) -> bool:
         and all(s.get(k) is None or _int(s[k]) for k in ('exit', 'signal')) and isinstance(s.get('commands'), list) \
         and all(isinstance(c, dict) and _text(c.get('name')) and _text(c.get('command_id')) for c in s['commands']) \
         and all(isinstance(s.get(k), dict) and all(_int(s[k].get(x)) for x in ('start_mono_ns', 'end_mono_ns', 'watermark'))
-                for k in ('before', 'after'))
+                for k in ('before', 'after')) and 0 <= s['before']['watermark'] <= s['after']['watermark']
 
 
 def _detach_clause(samples, locks, parts, clocks, readers):
@@ -645,6 +647,7 @@ def _detach_clause(samples, locks, parts, clocks, readers):
     if not isinstance(parts, list) or not parts or not all(map(_int, parts)) or any(a >= b for a, b in zip(parts, parts[1:])):
         raise ValueError('parts: the block\'s seqs in order')
     polls, words = _lock_journal(locks)
+    runs = _holds(polls)
     ids, tuis = {}, {}
     for index, s in enumerate(samples):
         if not _sample_shaped(s):
@@ -655,11 +658,11 @@ def _detach_clause(samples, locks, parts, clocks, readers):
                 return result('FAIL', 'DETACH_SAMPLE_DUPLICATE', sample=index, of=seen[key], same=same)
         ids[s['id']], tuis[tui] = index, index
         enter = s['enter_mono_ns']
-        if s['exit_mono_ns'] <= enter or s['restore_mono_ns'] <= enter or s['entered_mono_ns'] < enter:
+        if s['exit_mono_ns'] <= enter or s['restore_mono_ns'] <= enter or s['entered_mono_ns'] < enter \
+                or any(s[k]['end_mono_ns'] < s[k]['start_mono_ns'] for k in ('before', 'after')):
             return result('FAIL', 'CLOCK_ORDER', sample=index)
-        if not _worded(s, polls, words):
+        if not _worded(s, polls, words, runs):
             return result('FAIL', 'OBSERVATION_INVALID', sample=index, error='no word of the lock poller for this Enter')
-    runs = _holds(polls)
     observed = [_observed(s, polls, runs, parts) for s in samples]
     for index, (s, seen) in enumerate(zip(samples, observed)):
         if s['choice'] != DETACH_CHOICE:

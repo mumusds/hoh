@@ -468,8 +468,8 @@ class T10S3ALockPoll(unittest.TestCase):
         held = f'1: {lock_text()}\n2: {lock_text(pid=9, start=124, end=124)}\n'.encode()
         free = f'7: {lock_text(pid=9, start=124, end=124)}\n8: {lock_text(file="00:25:7")}\n'.encode()
         said, t = [], [0]
-        script = [free, held, held, held, held, free, *[held] * 6]
-        asks = {0: 41, 6: 42}
+        script = [free, *[held] * 5, free, *[held] * 7]
+        asks = {0: 41, 7: 42}
 
         def clock():
             t[0] += 1000
@@ -478,16 +478,16 @@ class T10S3ALockPoll(unittest.TestCase):
                                   said.append, clock)
         for _ in script:
             poller.poll()
-            t[0] += MS
-        # Held from poll 1: 3 ms at poll 4, the word; free at 5; held from 6: 3 ms at poll 9; nobody asks again.
-        self.assertEqual(said, [b'41 4\n', b'42 9\n'])
+            t[0] += 760_000                     # neighbours less than a millisecond apart, as one hold's are
+        # Held from poll 1: 3 ms at poll 5, the word; free at 6; held from 7: 3 ms at poll 11; nobody asks again.
+        self.assertEqual(said, [b'41 5\n', b'42 11\n'])
         rows = [json.loads(line) for line in poller.journal().splitlines()]
         polls = [r for r in rows if isinstance(r, list)]
-        self.assertEqual([r[2] for r in polls], [0, 1, 1, 1, 1, 0, *[1] * 6])
+        self.assertEqual([r[2] for r in polls], [0, *[1] * 5, 0, *[1] * 7])
         self.assertEqual([r for r in rows if isinstance(r, dict) and 'set' in r], [
             {'set': 0, 'locks': [lock_text(pid=9, start=124, end=124)]},
             {'set': 1, 'locks': [lock_text(), lock_text(pid=9, start=124, end=124)]}])
-        self.assertEqual([(r['edge'], r['poll']) for r in rows if isinstance(r, dict) and 'edge' in r], [(41, 4), (42, 9)])
+        self.assertEqual([(r['edge'], r['poll']) for r in rows if isinstance(r, dict) and 'edge' in r], [(41, 5), (42, 11)])
         self.assertEqual([r['arm'] for r in rows if isinstance(r, dict) and 'arm' in r], [41, 42])
 
     def poller(self, polls, say):
@@ -684,7 +684,7 @@ class T10S3AOwedStops(unittest.TestCase):
 
     def test_t10s3a_a_cut_stop_is_owed_and_a_made_one_is_not(self):
         # The bound's Late comes in a stop as a signal does; an ordinary error is a stop that came back: it is not made again.
-        for error, raised, stops in ((KeyboardInterrupt(), True, 2), (deadline.Late('bound'), False, 2), (OSError('no'), False, 1)):
+        for error, raised, stops in ((release.Interrupted(15), True, 2), (deadline.Late('bound'), False, 2), (OSError('no'), False, 1)):
             with self.subTest(error=type(error).__name__):
                 ledger = owned.Owned('t')
                 made, stop, ended = self.cuts(OSError(), times=0)
@@ -709,22 +709,22 @@ class T10S3AOwedStops(unittest.TestCase):
 
         def stop():
             state.stops += 1
-            raise KeyboardInterrupt
+            raise release.Interrupted(15)
         ledger.register('unit', 'u', stop=stop, ended=lambda: True)
-        with self.assertRaises(KeyboardInterrupt):
+        with self.assertRaises(release.Interrupted):
             ledger.close()
         self.assertEqual(([r['ended'] for r in ledger.close()], state.stops), ([True], 1))
 
     def test_t10s3a_a_cut_end_and_a_cut_child_are_made_by_the_owners_close(self):
         ledger = owned.Owned('t')
-        cut, stop, ended = self.cuts(KeyboardInterrupt())
+        cut, stop, ended = self.cuts(release.Interrupted(15))
         duty = ledger.register('unit', 'u', stop=stop, ended=ended)
-        with self.assertRaises(KeyboardInterrupt):
+        with self.assertRaises(release.Interrupted):
             ledger.end(duty)
-        inner, stop, ended = self.cuts(KeyboardInterrupt())
+        inner, stop, ended = self.cuts(release.Interrupted(15))
         kid = ledger.child('a').child('b')
         kid.register('unit', 'v', stop=stop, ended=ended)
-        with self.assertRaises(KeyboardInterrupt):
+        with self.assertRaises(release.Interrupted):
             kid.close()
         self.assertEqual([r['ended'] for r in ledger.close()], [True, True])
         self.assertEqual((cut.stops, inner.stops), (2, 2))
@@ -733,9 +733,9 @@ class T10S3AOwedStops(unittest.TestCase):
         # The creator's end comes first in the next close too (DC-R23d): what it can make reads ended only after it.
         ledger, order = owned.Owned('t'), []
         made = ledger.register('scope', 'made', stop=lambda: order.append('made'), ended=lambda: 'made' in order)
-        state, stop, ended = self.cuts(KeyboardInterrupt())
+        state, stop, ended = self.cuts(release.Interrupted(15))
         ledger.register('launcher', 'creator', stop=lambda: (stop(), order.append('creator')), ended=ended, creates=[made], stop_s=0.05)
-        with self.assertRaises(KeyboardInterrupt):
+        with self.assertRaises(release.Interrupted):
             ledger.close()
         self.assertEqual(order, ['made'])
         self.assertEqual([r['ended'] for r in ledger.close()], [True, True])
@@ -746,7 +746,7 @@ class T10S3AOwedStops(unittest.TestCase):
         ledger = owned.Owned('t')
         state, stop, ended = self.cuts(OSError(), times=0)
         ledger.register('unit', 'u', stop=stop, ended=ended)
-        with mock.patch.object(ledger, '_halt', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(ledger, '_halt', side_effect=release.Interrupted(15)), self.assertRaises(release.Interrupted):
             ledger.close()
         self.assertEqual(([r['ended'] for r in ledger.close()], state.stops), ([True], 1))
 
@@ -958,7 +958,7 @@ class T10S3AEight(unittest.TestCase):
                      sha256=hashlib.sha256(raw).hexdigest(), ended_by='stop', clock=block['clock'])
         said = dict(failure=None, host=dict(pid=LOCK_HOST, start_time=9), run='R', turns=block['turns'], driver_exit=0,
                     parts=block['parts'], attempt='R-tool/attempt-1', runs=[f'tui-detach-{k}' for k in range(1, 9)], seconds={},
-                    author=[dict(pid=1, end_mono_ns=5, let_go_mono_ns=None)], clock=block.get('reader', block['clock']))
+                    author=[dict(pid=1, end_mono_ns=5, let_go_mono_ns=None)], clock=block['reader'])
         part = dict(run='R', attempt='R-tool/attempt-1', event='public.tool_completed')
         stream = [dict(part, seq=s) for s in block['parts']]
         # Another kind, another Run's and the load's own Tool results are no parts of the block.

@@ -35,6 +35,7 @@ import deadline
 import owned
 import private
 import proc
+import rss_poll
 import setup
 import tui_bind
 import tui_chain
@@ -79,7 +80,7 @@ class Eight:
         self.held, self.waited, self.done = chain.base / 'block.hold', chain.base / 'block.waits', self.d / 'driver.exit'
         self.turns, self.processes, self.seconds = [], [], {}
         self.failure = self.detail = self.original = self.poller = self.watch = self.scripts = None
-        self.poller_ended = None
+        self.clock = self.poller_ended = None
         self.left, self.runs = [], []
 
     # -- each step, contained -----------------------------------------------------------------------------------------------
@@ -227,6 +228,7 @@ class Eight:
 
     def _leave(self):
         chain = self.chain
+        self.clock = rss_poll.clock_identity()
         self.until('block', lambda: len(chain.matching(PART, chain.run_id)) >= PARTS_BEFORE, tui_setup.BLOCK_S,
                    'the first parts of the block', 0.005)
         read = self.watermark()
@@ -279,7 +281,7 @@ class Eight:
                 continue
         host = {k: int(self.chain.host[k]) for k in ('pid', 'start_time')}
         held[SAID] = json.dumps(dict(
-            failure=self.failure, detail=self.detail, author=self.waits(), poller_ended_mono_ns=self.poller_ended,
+            failure=self.failure, detail=self.detail, author=self.waits(), clock=self.clock, poller_ended_mono_ns=self.poller_ended,
             host=host, run=self.chain.run_id, runs=self.runs, turns=self.turns, driver_exit=self.driver_exit,
             parts=[e['seq'] for e in self.chain.parts],
             attempt=self.chain.parts[0]['payload']['attempt_id'] if self.chain.parts else None, seconds=self.seconds)).encode()
@@ -311,7 +313,8 @@ def verdict(evidence, files) -> dict:
                          (said['driver_exit'] == 0, 'the driver did not exit 0')):
             if not ok:
                 return result('FAIL', 'OBSERVATION_INVALID', error=[f'detach.evidence: {what}'])
-        block = dict(locks=dict(host=facts['host'], file=facts['file'], rows=rows), clock=facts['clock'], turns=said['turns'], parts=parts)
+        block = dict(locks=dict(host=facts['host'], file=facts['file'], rows=rows), clock=facts['clock'], reader=said['clock'],
+                     turns=said['turns'], parts=parts)
         runs = tuple(tui_path.read_run(evidence, name) for name in said['runs'])
     except (KeyError, TypeError, ValueError, OSError) as exc:
         return result('FAIL', 'OBSERVATION_INVALID', error=[f'detach.evidence: {type(exc).__name__}'])

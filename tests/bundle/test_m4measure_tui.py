@@ -532,7 +532,8 @@ def lock_rows(samples, holds=None, text=None, step=500_000, without=lambda k, at
         if waiting and since is not None and a - since >= 3 * MS:
             k = waiting.pop(0)
             tui = samples[k]['tui']['pid']
-            rows += [{'arm': tui, 'mono_ns': a + 21_000}, {'edge': tui, 'poll': n, 'mono_ns': a + 22_000}]
+            rows += [{'arm': tui, 'mono_ns': a + 21_000},
+                     {'edge': tui, 'poll': n, 'mono_ns': a + 22_000, 'said_mono_ns': a + 23_000}]
             samples[k]['poll'] = n
     return {'host': LOCK_HOST, 'file': LOCK_FILE, 'rows': rows}
 
@@ -2385,7 +2386,7 @@ def eight(n=8, enters=None, change=None, **locks):
     enters = enters or [ENTER + 600 * MS * k for k in range(n)]
     samples = [dict(detach_sample(k, enter=enter), tui={'pid': 500 + k, 'start_time': 77 + k}) for k, enter in enumerate(enters)]
     block = {'locks': lock_rows(samples, **locks), 'clock': {'boot_id': BOOT_ID, 'time_ns': TIME_NS}, 'parts': list(PARTS),
-             'turns': [{k: s[k] for k in ('tui', 'before', 'after')} for s in samples]}
+             'reader': {'boot_id': BOOT_ID, 'time_ns': TIME_NS}, 'turns': [{k: s[k] for k in ('tui', 'before', 'after')} for s in samples]}
     p, drivers = ProxyLog(), []
     for k in range(n):
         c = p.conn((1250 + 10 * k) * MS, peer=500 + k)

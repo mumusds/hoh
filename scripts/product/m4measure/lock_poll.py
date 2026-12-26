@@ -16,11 +16,16 @@ things happened.
 - `[a, b, s]`: a poll, its number the count of the polls before it: CLOCK_MONOTONIC just before and just after the read, and
   its set.
 - `{"arm": pid, "mono_ns": t}`: the driver asked for the detach of the TUI `pid`.
-- `{"edge": pid, "poll": n, "mono_ns": t}`: the word was given, after poll n.
+- `{"edge": pid, "poll": n, "mono_ns": t, "said_mono_ns": u}`: the word was given, after poll n: the clock just before its
+  write began and just after it had gone, whole (T10S3P3-R-101: the driver may have it, and have pressed its key, before
+  this process runs again, so only the first one is before what the driver did; the second one is a diagnostic). A word
+  that did not go whole has no row: the poller ends with its error.
 Facts: its identity and clock, the pinned file, the length and digest of the journal, what ended it, its errors.
 
 What it says: asked once, one word, at the first poll from then on at which the host has been seen holding the lock without a
-break for HOLD_NS, the time between the start of the first positive poll and the start of this one. Nothing here judges:
+break for HOLD_NS, the time between the start of the first positive poll and the start of this one. Without a break: no
+negative poll between them, and no two neighbours more than POLL_GAP_NS apart, from the start of one to the end of the next
+(tui_judge._holds' rule: what was not looked at was not seen held, T10S3P3-R-109, R-150). Nothing here judges:
 tui_judge.detach_clause reads the polls again.
 """
 import ctypes
@@ -37,6 +42,7 @@ from rss_poll import clock_identity, die_with_starter, line, write  # noqa: E402
 
 POLL_NS = 200_000                # the ruling's 1 ms with room for a late wake-up
 HOLD_NS = 3_000_000              # R4: armed when a hold has lasted 3 ms
+POLL_GAP_NS = 1_000_000          # R4: neighbouring polls of one hold
 WRITE_BYTE = 120
 PRODUCT_CPUS = frozenset(range(4))
 PR_SET_TIMERSLACK = 29           # linux/prctl.h: a sleep's own lateness, 50 us by default
@@ -79,7 +85,7 @@ class Poller:
     def __init__(self, host, file, read, asked, say, clock=time.monotonic_ns):
         self.host, self.file, self.read, self.asked, self.say, self.clock = host, file, read, asked, say, clock
         self.rows, self.sets, self.polls = [], {}, 0
-        self.since = self.armed = None
+        self.since = self.armed = self.before = None
 
     def poll(self):
         a = self.clock()
@@ -91,14 +97,19 @@ class Poller:
             known = self.sets[held] = len(self.sets), any(writes(x, self.host) for x in text)
             self.rows.append({'set': known[0], 'locks': text})
         self.rows.append((a, b, known[0]))
-        self.since = (a if self.since is None else self.since) if known[1] else None
+        if self.since is None or b - self.before > POLL_GAP_NS:
+            self.since = a
+        if not known[1]:
+            self.since = None
+        self.before = a
         if self.armed is None:
             self.armed = self.asked()
             if self.armed is not None:
                 self.rows.append({'arm': self.armed, 'mono_ns': self.clock()})
         if self.armed is not None and self.since is not None and a - self.since >= HOLD_NS:
+            began = self.clock()
             self.say(f'{self.armed} {self.polls}\n'.encode())
-            self.rows.append({'edge': self.armed, 'poll': self.polls, 'mono_ns': self.clock()})
+            self.rows.append({'edge': self.armed, 'poll': self.polls, 'mono_ns': began, 'said_mono_ns': self.clock()})
             self.armed = None
         self.polls += 1
 
@@ -126,6 +137,14 @@ def asked_on(fd):
     return asked
 
 
+def tell_on(fd):
+    """A word written on the FIFO, whole or not at all said."""
+    def tell(word):
+        if os.write(fd, word) != len(word):
+            raise OSError('the word did not go whole')
+    return tell
+
+
 def main(argv):
     host, shm, arm, edge, out, facts, ready, starter = argv
     ended, errors, poller, clock = [], [], None, None
@@ -145,13 +164,13 @@ def main(argv):
         os.sched_setaffinity(0, cpus)
         ctypes.CDLL(None).prctl(PR_SET_TIMERSLACK, ctypes.c_ulong(1), 0, 0, 0)
         file = pinned(shm)
-        said.update(host=int(host), file=file, cpus=sorted(cpus), poll_ns=POLL_NS, hold_ns=HOLD_NS)
+        said.update(host=int(host), file=file, cpus=sorted(cpus), poll_ns=POLL_NS, hold_ns=HOLD_NS, gap_ns=POLL_GAP_NS)
         # Both ends of each FIFO are open here, so neither open waits for the driver and neither end is ever closed under it.
         with open('/proc/locks', 'rb', 0) as locks, open(arm, 'r+b', 0) as ask, open(edge, 'r+b', 0) as tell:
             for fifo in (ask, tell):
                 os.set_blocking(fifo.fileno(), False)
             poller = Poller(int(host), file, lambda: read_whole(locks.fileno()), asked_on(ask.fileno()),
-                            lambda word: os.write(tell.fileno(), word))
+                            tell_on(tell.fileno()))
             gc.collect()
             gc.disable()
             if follows:
