@@ -151,7 +151,7 @@ def refused(k, name, d, exe, capture, facts, witness, load):
 
 
 def loaded(root, hoh, exe, pairs, inputs, design):
-    arms, wrong = [], []
+    arms, wrong, failed = [], [], None
     repeats = tui_perturb.loaded_repeats() if design == 'judge' else int(design)
     design = 'judge' if design == 'judge' else 'study'
     count = tui_perturb.unpaced_inputs(repeats, inputs)
@@ -162,11 +162,17 @@ def loaded(root, hoh, exe, pairs, inputs, design):
         dirs, watches, seconds, ev = arm(at, hoh, exe, settings, inputs, unpaced_plan)
         groups = [dirs[f'unpaced-{i}'] for i in range(1, 2 * repeats + 1)]
         witness = tui_event.read(ev, WITNESS)
-        facts = tui_perturb.loaded_facts(groups, dirs['session'], capture, watches, inputs, witness, arm=index, design=design)
-        arms.append(dict(facts, seconds=seconds))
-        for (name, d), setting in zip(dirs.items(), settings, strict=True):
-            wrong += refused(index, name, d, exe, setting, facts, witness, tui_event.load_of(inputs))
+        try:
+            facts = tui_perturb.loaded_facts(groups, dirs['session'], capture, watches, inputs, witness, arm=index, design=design)
+            arms.append(dict(facts, seconds=seconds))
+            for (name, d), setting in zip(dirs.items(), settings, strict=True):
+                wrong += refused(index, name, d, exe, setting, facts, witness, tui_event.load_of(inputs))
+        except tui_perturb.Unusable as error:
+            wrong.append(f'arm {index}: {error}')  # No later arm mends the row: the arms so far and the reason are its record.
+            failed = index
         shutil.rmtree(at)                        # the arm's own directory, made above
+        if failed:
+            break
     study = verdict = None
     if not wrong and design == 'judge':
         try:
@@ -176,7 +182,7 @@ def loaded(root, hoh, exe, pairs, inputs, design):
     elif not wrong and pairs == tui_perturb.PAIRS:
         study = tui_perturb.loaded_study(arms, repeats)
     print(json.dumps(dict(design=design, pairs=pairs, inputs=inputs, unpaced_inputs=count, repeats=repeats,
-                          arms=arms, wrong=wrong, study=study, verdict=verdict)))
+                          arms=arms, wrong=wrong, failed_arm=failed, study=study, verdict=verdict)))
 
 
 try:
