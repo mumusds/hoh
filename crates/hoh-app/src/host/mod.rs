@@ -105,6 +105,8 @@ pub struct HostConfig {
     /// The inactivity watchdog of the attempts its runner runs (docs/adr/ADR-022.md decision 19): a host constant,
     /// not a configuration key; tests shorten it.
     pub watchdog: Watchdog,
+    /// The product host's startup choice for merge-window diagnostics.
+    pub log_merge_windows: bool,
     /// When the backfill may write its first `ui.backfill.*` line (docs/adr/ADR-042.md decision 3): [`run_ready`] sets it
     /// and opens it once its ready callback has run, so the lines go to where that callback moved stderr (host.log);
     /// `None`, a host [`Host::start`] alone started, writes them at once.
@@ -153,6 +155,7 @@ impl HostConfig {
             config: hoh_core::config::Config::default(),
             stop_bound: STOP_BOUND,
             watchdog: Watchdog::default(),
+            log_merge_windows: false,
             backfill_after: None,
             subreaper: false,
         }
@@ -205,13 +208,16 @@ impl HostConfig {
             ..hoh_core::cancel::GRACES
         };
         let resources = (*host.store.resource_bundle).clone();
+        host.log_merge_windows =
+            log::Windows::enabled(std::env::var_os("HOH_LOG_MERGE_WINDOWS").as_deref());
+        let mut executor =
+            product::ProductExecutor::new(registry, project.to_path_buf(), gate, graces)
+                .with_global_root(global_root)
+                .with_resources(resources)
+                .with_min_free_bytes(config.observability.min_free_bytes);
+        executor.log_merge_windows = host.log_merge_windows;
         host.runner = Some(RunnerConfig {
-            executor: Arc::new(
-                product::ProductExecutor::new(registry, project.to_path_buf(), gate, graces)
-                    .with_global_root(global_root)
-                    .with_resources(resources)
-                    .with_min_free_bytes(config.observability.min_free_bytes),
-            ),
+            executor: Arc::new(executor),
             context: hoh_core::decision::Context {
                 reader_slots: Some(execution.reader_slots),
                 // The supervisor's own slot, or a reader slot (docs/adr/ADR-025.md decision 3).
@@ -1035,6 +1041,7 @@ pub async fn run_ready(config: HostConfig, ready: impl FnOnce()) -> u8 {
         backfill_after: Some(announced),
         ..config
     };
+    let log_merge_windows = config.log_merge_windows;
     let host = match Host::start(config).await {
         Ok(host) => host,
         // On one line: a client that started it reads its reason from its last line (docs/09 fault matrix item 7).
@@ -1046,6 +1053,13 @@ pub async fn run_ready(config: HostConfig, ready: impl FnOnce()) -> u8 {
         }
     };
     ready();
+    if log_merge_windows {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "ui.normalizer merge window logging enabled"
+        );
+    }
     // The backfill's lines may start now: stderr is where the callback put it (docs/adr/ADR-042.md decision 3).
     let _ = announce.send(true);
     let signals = async {

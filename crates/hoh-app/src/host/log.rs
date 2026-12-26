@@ -40,11 +40,15 @@ pub(super) struct Windows {
 }
 
 impl Windows {
-    pub(super) fn for_attempt(_setting: Option<&std::ffi::OsStr>, attempt: &str) -> Option<Self> {
-        Some(Self::new(attempt))
+    pub(super) fn enabled(setting: Option<&std::ffi::OsStr>) -> bool {
+        setting == Some("1".as_ref())
     }
 
-    pub(super) fn new(attempt: &str) -> Self {
+    pub(super) fn for_attempt(enabled: bool, attempt: &str) -> Option<Self> {
+        enabled.then(|| Self::new(attempt))
+    }
+
+    fn new(attempt: &str) -> Self {
         Self {
             attempt: attempt.chars().take(hoh_core::ids::MAX_ID).collect(),
             start: hoh_agents::identity::start_id(std::process::id())
@@ -397,15 +401,15 @@ impl Drop for StderrLog {
 
 #[test]
 fn test_015_05_no_sink_without_switch() {
-    assert!(Windows::for_attempt(None, "attempt").is_none());
+    assert!(Windows::for_attempt(Windows::enabled(None), "attempt").is_none());
 }
 
 #[test]
 fn test_015_05_only_exact_opt_in_enables_sink() {
     for value in ["", "0", "true", "01", "1 ", " 1", "2"] {
-        assert!(Windows::for_attempt(Some(value.as_ref()), "attempt").is_none());
+        assert!(Windows::for_attempt(Windows::enabled(Some(value.as_ref())), "attempt").is_none());
     }
-    assert!(Windows::for_attempt(Some("1".as_ref()), "attempt").is_some());
+    assert!(Windows::for_attempt(Windows::enabled(Some("1".as_ref())), "attempt").is_some());
 }
 
 #[test]
@@ -423,7 +427,6 @@ fn test_015_05_one_bounded_host_line() {
         last_delta_bytes: 1,
         reason: "size",
         discarded: false,
-        sha256: "b".repeat(64),
     };
     let line = sink.line(window);
     assert!(line.len() < 4096 && line.ends_with('\n'));

@@ -20,6 +20,7 @@ use tokio::sync::{Notify, oneshot};
 /// The product's executor: the agents of the roles through the host's registry.
 #[derive(Debug)]
 pub struct ProductExecutor {
+    pub(super) log_merge_windows: bool,
     registry: Arc<Registry>,
     /// The project: the agents' working directory, where prompt overrides are looked for.
     project: PathBuf,
@@ -109,6 +110,7 @@ impl ProductExecutor {
         graces: (Duration, Duration),
     ) -> ProductExecutor {
         ProductExecutor {
+            log_merge_windows: false,
             registry,
             project,
             gate,
@@ -1462,7 +1464,9 @@ impl Executor for ProductExecutor {
             self.recheck_skills(work, &inputs, turn, &mut record)?;
         }
         let (mut public, receiver) = public_channel(&prepared, &admission);
-        if let Some(sink) = super::log::Windows::for_attempt(None, &attempt.attempt_id) {
+        if let Some(sink) =
+            super::log::Windows::for_attempt(self.log_merge_windows, &attempt.attempt_id)
+        {
             public.observe_windows(Arc::new(sink));
         }
         match &mut prepared {
