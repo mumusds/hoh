@@ -106,6 +106,87 @@ async fn test_047_01_world_hosts_use_the_world_global_root() -> R {
     Ok(())
 }
 
+/// The test `name` of this binary in a process of its own, with `env` over this one's: it passes there.
+fn passes_in_a_child(name: &str, env: &[(&str, &OsStr)]) -> R {
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", name, "--nocapture"])
+        .envs(env.iter().copied())
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+/// INTSPD2-R-105, R-150: the waiting interpreter is the one a world's tools are, whatever PATH names.
+#[test]
+fn a_worlds_scripts_run_on_its_own_python3_not_on_the_one_of_path() -> R {
+    const CHILD: &str = "HOH_WORLD_PYTHON_DECOY";
+    let Some(decoy) = std::env::var_os(CHILD) else {
+        let dir = tempfile::tempdir()?;
+        let python3 = dir.path().join("python3");
+        std::fs::write(&python3, "#!/bin/sh\nexit 3\n")?;
+        std::fs::set_permissions(
+            &python3,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )?;
+        let dir = dir.path().as_os_str();
+        return passes_in_a_child(
+            "a_worlds_scripts_run_on_its_own_python3_not_on_the_one_of_path",
+            &[(CHILD, dir), ("PATH", dir)],
+        );
+    };
+    let out = world::python::run("import sys; print(sys.executable)", &[], "")?;
+    assert!(out.status.success(), "{out:?}");
+    let ran = String::from_utf8(out.stdout)?;
+    let ran = std::path::Path::new(ran.trim());
+    assert!(
+        ran.ends_with("python3") && !ran.starts_with(decoy),
+        "{ran:?}"
+    );
+    Ok(())
+}
+
+/// INTSPD2-R-153: whatever an `import` raises, the script's own process ends with it, as `python3 -c` does, and the next
+/// script still runs.
+#[test]
+fn an_exception_of_a_scripts_import_is_the_scripts_own_end() -> R {
+    const CHILD: &str = "HOH_WORLD_PYTHON_IMPORTS";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("raises.py"),
+            "raise RuntimeError('of the import')\n",
+        )?;
+        std::fs::write(dir.path().join("ends.py"), "raise SystemExit(7)\n")?;
+        return passes_in_a_child(
+            "an_exception_of_a_scripts_import_is_the_scripts_own_end",
+            &[
+                (CHILD, OsStr::new("1")),
+                ("PYTHONPATH", dir.path().as_os_str()),
+            ],
+        );
+    }
+    for (script, code, said) in [
+        ("import raises", 1, "RuntimeError: of the import"),
+        ("import ends", 7, ""),
+    ] {
+        let out = world::python::run(script, &[], "").map_err(|e| format!("{script}: {e}"))?;
+        assert_eq!(out.status.code(), Some(code), "{script}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(said),
+            "{script}: {out:?}"
+        );
+    }
+    let out = world::python::run("print(input())", &[], "after")?;
+    assert_eq!(out.stdout, b"after\n", "{out:?}");
+    Ok(())
+}
+
 #[test]
 fn the_screen_snapshot_shows_only_what_erases_and_overwrites_left() -> R {
     // Decision 14: the snapshot executes cursor moves, erases and overwrites, so text that is no longer on the screen
