@@ -1,7 +1,15 @@
 //! DC-T10 call-site inventory, checked against all product persistence sources.
 use super::*;
+/// The product's sources as a copy of its own for each test, which may change it; the tree itself, which no test changes,
+/// is read and its test code told apart once.
 fn sources() -> R<Vec<(String, String)>> {
-    sources_in(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../hoh-core/src/persistence"))
+    static READ: std::sync::OnceLock<Result<Vec<(String, String)>, String>> =
+        std::sync::OnceLock::new();
+    let read = READ.get_or_init(|| {
+        sources_in(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../hoh-core/src/persistence"))
+            .map_err(|e| e.to_string())
+    });
+    Ok(read.clone()?)
 }
 
 /// [`sources`] of the persistence directory `root` (a fixture tree in the guards' own test).
