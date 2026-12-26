@@ -429,6 +429,74 @@ class T10S2CCloneChain(unittest.TestCase):
         self.assertFalse((chain.agent / 't10-load-2.release').exists())
         ledger.close()
 
+    def looked(self, chain, n):
+        """(what the refusal of the `n`th burst says, whether /proc was asked for its process)."""
+        import proc
+        with mock.patch.object(proc, 'proc_dir', wraps=proc.proc_dir) as look, self.assertRaises(setup.StepFailed) as refused:
+            chain.ask_burst(n, dict(size='80x24', events=1300, rate=40))
+        self.assertEqual(refused.exception.step, 'agent')
+        self.assertFalse((chain.agent / f't10-load-{n}.release').exists(), 'it was let go')
+        return str(refused.exception), bool(look.call_count)
+
+    def test_s3a_f2_a_process_that_is_gone_is_refused_by_what_proc_says(self):
+        # R-155: the count of the records refused it first.
+        import shutil
+        chain, host, priv, ledger, _ = self.build()
+        chain.m4_measure = shutil.which('sleep')
+        child, _ = self.loads(chain, 1)
+        child.kill()
+        child.wait(60)
+        for n in (2, 2, 2):
+            self.loads(chain, n)
+        said, asked = self.looked(chain, 1)
+        self.assertTrue(asked, said)
+        self.assertIn('was not read', said)
+        ledger.close()
+
+    def test_s3a_f2_the_record_of_a_process_is_whole_before_proc_is_asked(self):
+        # R-154: a pid that is text, and an ident given twice, were let go; a missing one ended in a KeyError.
+        import shutil
+        chain, host, priv, ledger, _ = self.build()
+        chain.m4_measure = shutil.which('sleep')
+        child, row = self.loads(chain, 1)
+        at, line = chain.agent / 't10-load.jsonl', json.dumps(row)
+
+        def without(place, key=None):
+            bad = json.loads(line)
+            del (bad[place] if key else bad)[key or place]
+            return bad
+
+        def other(place, **kw):
+            return dict(row, **{place: dict(row[place], **kw)})
+        pid = row['process']['pid']
+        cases = [('process.pid', other('process', pid=v)) for v in (str(pid), float(pid), True, 1, 2 ** 31, None)]
+        cases += [('process.start_time', other('process', start_time=v)) for v in (int(row['process']['start_time']), '', '-5', '0', None)]
+        cases += [(f'{place}.{key}', without(place, key)) for place in ('process', 'clock', 'ident') for key in row[place]]
+        cases += [(place, value) for place in ('process', 'clock', 'ident') for value in (without(place), dict(row, **{place: None}))]
+        cases += [('clock.boot_id', other('clock', boot_id=7)), ('ident.burst', other('ident', burst=True)),
+                  ('ident.burst', other('ident', burst='1')), ('ident.run_id', other('ident', run_id=None)),
+                  ('started_mono_ns', dict(row, started_mono_ns='1')), ('started_mono_ns', dict(row, started_mono_ns=0)),
+                  ('started_mono_ns', without('started_mono_ns')), ('a repeated key', '{"ident": {"burst": 9}, ' + line[1:]),
+                  ('NaN', line.replace('"descendant": null', '"descendant": NaN')), ('no object', [row]), ('no object', None),
+                  ('line 1 column', line[:-1])]
+        with self.tracked(chain, child):
+            for field, bad in cases:
+                with self.subTest(field=field, bad=str(bad)[:90]):
+                    (chain.agent / 't10-load-1.release').unlink(missing_ok=True)
+                    at.write_text((bad if isinstance(bad, str) else json.dumps(bad)) + '\n')
+                    said, asked = self.looked(chain, 1)
+                    self.assertIn('burst 1', said)
+                    self.assertIn(field, said)
+                    self.assertFalse(asked, '/proc was asked for it')
+            # A last line that is half there is its writer's, not a bad one; whole, it is let go.
+            for half in ('', line[:9], line):
+                at.write_text(half)
+                self.assertIsNone(chain.record_of(1))
+            at.write_text(line + '\n')
+            chain.ask_burst(1, dict(size='80x24', events=1300, rate=40))
+        self.assertTrue((chain.agent / 't10-load-1.release').exists())
+        ledger.close()
+
     def test_s3a_f1_no_process_is_let_go_that_differs_from_its_record_in_anything(self):
         # R-104: each was told in the witness, and its load had already run.
         import shutil
