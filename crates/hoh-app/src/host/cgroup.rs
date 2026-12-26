@@ -875,7 +875,10 @@ mod tests {
         let looks = looks_at_once();
         assert_eq!(looks.len(), 400);
         assert!(
-            looks.iter().all(|look| look.is_ok() == looks[0].is_ok()),
+            looks.iter().all(|look| look.is_ok() == looks[0].is_ok()
+                && !look.as_ref().is_err_and(|why| {
+                    why.contains("File exists") || why.contains("cannot be removed")
+                })),
             "{looks:?}"
         );
         Ok(())
