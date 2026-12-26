@@ -14,8 +14,10 @@ The author's wait is in its launcher (bin/codex, tui_setup's own), nowhere in it
 one instant of its own clock, HOLD_S after its start, less than the product's own bound of 60 s on that first exchange
 (crates/hoh-app/src/host/agents.rs). It writes that instant down as it begins (WAITED), and as it ends how: the file was gone
 ('released') or it came to its own end. What is waited for on this side ends MARGIN_S before the author's instant, so the author
-goes on because this side is ready. A wait whose last row does not say that it was released before its instant is no busy proof:
-one that let itself go, was killed or could not write (T10S3P3-R-111, R-200); the author itself goes on in every case.
+goes on because this side is ready. The proof is taken from instants alone, by `verdict` alone (T10S3P3-R-111, R-200, R-300,
+R-301): this side writes down when it lets the author go, just before it takes the file away, and the last row of every wait says
+that it was released, not before that and before its own instant, which was MARGIN_S away or more. A wait that went on early, let
+itself go, was killed or could not write is no busy proof; the author itself goes on in every case.
 
 Every wait here has one end more than its bound (`over`): the driver, its launcher, the lock poller, the host or its event stream
 has ended, and brings nothing any more (T10S3P3-R-112, R-205).
@@ -61,15 +63,23 @@ RELEASED = 'released'
 WAIT = '''import json, os, sys, time
 held, rows, seconds = sys.argv[1:]
 end = time.monotonic_ns() + int(seconds) * 10**9
+def gone():
+    try:
+        os.stat(held)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass                    # no answer is not "gone"
+    return False
 def say(let_go, how):
     fd = os.open(rows, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     os.write(fd, json.dumps(dict(pid=os.getpid(), end_mono_ns=end, let_go_mono_ns=let_go, how=how)).encode() + b"\\n")
     os.close(fd)
 say(None, None)
 while True:
-    gone, now = not os.path.exists(held), time.monotonic_ns()
-    if gone or now >= end:
-        say(now, "released" if gone else "own end")
+    went, now = gone(), time.monotonic_ns()
+    if went or now >= end:
+        say(now, "released" if went else "own end")
         break
     time.sleep(0.01)
 '''
@@ -82,7 +92,7 @@ class Eight:
         self.held, self.waited, self.done = chain.base / 'block.hold', chain.base / 'block.waits', self.d / 'driver.exit'
         self.turns, self.processes, self.seconds = [], [], {}
         self.failure = self.detail = self.original = self.poller = self.watch = self.scripts = None
-        self.clock = self.poller_ended = self.shell = None
+        self.clock = self.poller_ended = self.shell = self.let_go_ns = None
         self.left, self.runs, self.author = [], [], []
 
     # -- each step, contained -----------------------------------------------------------------------------------------------
@@ -125,7 +135,7 @@ class Eight:
 
     def _short(self, wait):
         """Whether this wait of the author, not let go yet, ends within MARGIN_S."""
-        return self.held.exists() and not Deadline(wait['end_mono_ns'] / 1e9 - MARGIN_S).remaining()
+        return self.let_go_ns is None and not Deadline(wait['end_mono_ns'] / 1e9 - MARGIN_S).remaining()
 
     def until(self, step, probe, seconds, what, pace=0.002, end=None):
         """What `probe` says once it is true, within `seconds` and by `end`; else this step's failure, with its reason. What
@@ -160,12 +170,13 @@ class Eight:
             made.unlink(missing_ok=True)
 
     def waits(self) -> list:
-        """The author's waits: the last row of each; `author` keeps them as last read whole."""
+        """The author's waits: the last row of each; `author` keeps them as last read whole. None is there before the file is;
+        any other failure to read them is the step's (T10S3P3-R-301)."""
         try:
             raw = self.waited.read_bytes()
-        except OSError:
+        except FileNotFoundError:
             return []
-        rows = [json.loads(line) for line in raw[:raw.rfind(b'\n') + 1].splitlines()]
+        rows = _rows(raw[:raw.rfind(b'\n') + 1])
         self.author = list({(r['pid'], r['end_mono_ns']): r for r in rows}.values())
         return self.author
 
@@ -209,6 +220,11 @@ class Eight:
         self.until('author', self.waits, SETTLED_S, 'the author\'s wait', 0.01, end)
         late = self.over()                      # once more: what was waited for may be there and this side late all the same
         tui_setup.check('author', late is None, f'the author\'s wait: {late}')
+        self._let_go()
+
+    def _let_go(self):
+        """The author goes on: the instant is taken before the file goes, so no wait that saw it gone ended before it."""
+        self.let_go_ns = time.monotonic_ns()
         self.held.unlink()
 
     def _confirm(self, *rows):
@@ -292,11 +308,27 @@ class Eight:
                 continue
         host = {k: int(self.chain.host[k]) for k in ('pid', 'start_time')}
         held[SAID] = json.dumps(dict(
-            failure=self.failure, detail=self.detail, author=self.author, clock=self.clock, poller_ended_mono_ns=self.poller_ended,
-            host=host, run=self.chain.run_id, runs=self.runs, turns=self.turns, driver_exit=self.driver_exit,
+            failure=self.failure, detail=self.detail, author=self.author, let_go_mono_ns=self.let_go_ns, clock=self.clock,
+            poller_ended_mono_ns=self.poller_ended, host=host, run=self.chain.run_id, runs=self.runs, turns=self.turns,
+            driver_exit=self.driver_exit,
             parts=[e['seq'] for e in self.chain.parts],
             attempt=self.chain.parts[0]['payload']['attempt_id'] if self.chain.parts else None, seconds=self.seconds)).encode()
         return held
+
+
+def _rows(raw) -> list:
+    """The rows of a journal, read in one way on the running side and in the verdict: a repeated key is refused."""
+    return [tui_event._json(line) for line in raw.splitlines()]
+
+
+def _released(waits, let_go) -> bool:
+    """Whether each of the author's waits says that it ended because this side let it go at `let_go`, MARGIN_S or more before
+    the end it would have come to by itself."""
+    return bool(waits) and len({w['pid'] for w in waits}) == len(waits) and all(
+        set(w) == set(WAITED) and w['how'] == RELEASED
+        and all(type(ns) is int and ns > 0 for ns in (let_go, w['pid'], w['let_go_mono_ns'], w['end_mono_ns']))
+        and deadline.ordered(let_go, w['let_go_mono_ns']) and deadline.before(w['let_go_mono_ns'], w['end_mono_ns'])
+        and deadline.ordered(let_go + MARGIN_S * 10**9, w['end_mono_ns']) for w in waits)
 
 
 def verdict(evidence, files, witness) -> dict:
@@ -306,11 +338,11 @@ def verdict(evidence, files, witness) -> dict:
     A step that failed is DETACH_NOT_MADE; evidence that is not there, not whole or not of this round's host is
     OBSERVATION_INVALID."""
     try:
-        said = json.loads(files[SAID], object_pairs_hook=tui_event._object)
+        said = tui_event._json(files[SAID])
         if said['failure'] is not None:
             return result('FAIL', 'DETACH_NOT_MADE', step=said['failure'])
-        raw, facts = files[LOCKS], json.loads(files[POLLER], object_pairs_hook=tui_event._object)
-        rows = [json.loads(line, object_pairs_hook=tui_event._object) for line in raw.splitlines()]
+        raw, facts = files[LOCKS], tui_event._json(files[POLLER])
+        rows = _rows(raw)
         parts = [r['seq'] for r in witness['rows']                  # a witness that was refused has none
                  if (r['run'], r['attempt'], r['event']) == (said['run'], said['attempt'], PART)]
         for ok, what in ((facts['errors'] == [] and facts['ended_by'] == 'stop', 'the lock poller did not end well'),
@@ -319,8 +351,7 @@ def verdict(evidence, files, witness) -> dict:
                          (facts['polls'] == sum(type(r) is list for r in rows), 'the lock journal has not every poll'),
                          (facts['host'] == said['host']['pid'], 'the lock poller looked for another host'),
                          (said['parts'] == parts, 'the block\'s parts are not those of the round\'s stream'),
-                         (said['author'] and all(set(w) == set(WAITED) and w['how'] == RELEASED and type(w['let_go_mono_ns']) is int
-                                                 and deadline.before(w['let_go_mono_ns'], w['end_mono_ns']) for w in said['author']),
+                         (_released(said['author'], said['let_go_mono_ns']),
                           'the block\'s author did not wait for the round to let it go'),
                          (said['driver_exit'] == 0, 'the driver did not exit 0')):
             if not ok:
