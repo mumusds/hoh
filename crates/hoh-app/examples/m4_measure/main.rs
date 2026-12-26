@@ -212,8 +212,16 @@ fn agent(args: &Args) -> R {
     file.write_all(format!("{record}\n").as_bytes())?;
     drop(file);
     if args.flag("release") {
-        // S3-A R2: the orchestrator reads from /proc who this process is before its first line, then lets it go.
-        wait_file(Path::new(args.get("release")?), Duration::from_secs(30))?;
+        // S3-A R2: the orchestrator reads from /proc who this process is before its first line, then lets it go, by name
+        // (T10S3P1-R-104).
+        let given = wait_file(Path::new(args.get("release")?), Duration::from_secs(30))?;
+        let mine = json!({"burst": load, "pid": record["process"]["pid"], "start_time": record["process"]["start_time"]});
+        if ["burst", "pid", "start_time"]
+            .iter()
+            .any(|k| given[k] != mine[k])
+        {
+            return Err(format!("another process's release: {given}, not {mine}").into());
+        }
     }
     let mut out = std::io::stdout().lock();
     let emitted = parts::emit_load(

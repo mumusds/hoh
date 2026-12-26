@@ -139,7 +139,7 @@ def unpaced_order(arm: int, repeats: int) -> list[str]:
 
 
 def loaded_facts(unpaced: list[Path], session: Path, capture: str, watches: dict, inputs: int, witness, *,
-                 arm: int, design: str) -> dict:
+                 arm: int, design: str, load: dict | None = None) -> dict:
     """The numbers of one arm of the loaded A/B (S2-C, plan section 6), from the live journals of all its runs, or Unusable:
 
     - `unpaced`: whole edit units, each input sent once the one before it was seen, inside one burst a size:
@@ -148,7 +148,7 @@ def loaded_facts(unpaced: list[Path], session: Path, capture: str, watches: dict
     - `paging`: the same run's attach to its first screen, its Home and End before the load, its page keys under it: one p95
       over all of them;
     - `event_p95`: the same run's events, emit to first frame that shows them, a size, by the round's own reader
-      (tui_event.p95s) with that session's `witness`.
+      (tui_event.p95s) with that session's `witness`; `load`: the scenario's own for `inputs` when none is given.
 
     All runs' inputs of a size lie inside their load by the proxy's event lines (tui_judge.pace_clause's own rule). The merge
     windows are not run before their own package."""
@@ -185,15 +185,16 @@ def loaded_facts(unpaced: list[Path], session: Path, capture: str, watches: dict
         raise Unusable('no page of the session')
     screen = run['attach'][1] - run['attach'][0]
     out['paging'] = dict(first_screen_ns=screen, pages=len(pages), p95_ns=judge.p95([screen, *pages]))
-    return dict(out, watched=session_watch, event_p95=_events(both, run, witness), merge_windows=dict(NOT_YET))
+    return dict(out, watched=session_watch, event_p95=_events(both, run, witness, load or tui_event.load_of(inputs)),
+                merge_windows=dict(NOT_YET))
 
 
-def _events(both, run, witness) -> dict:
+def _events(both, run, witness, load) -> dict:
     """{size: {count, p95_ns}} of the session's events, or Unusable with the reader's own reason."""
     requests, events = _proxy(both).model()
     start, _, _, stable, _ = run['attach']
     got = tui_event.p95s(tui_path.event_rows(events, requests, run['shown'], tui_path.watermark(requests, start, stable),
-                                             run['driver'], run['tui'], run['proxy'], run['boot']), witness)
+                                             run['driver'], run['tui'], run['proxy'], run['boot']), witness, load)
     if 'broken' in got:
         raise Unusable(f'the events: {got["broken"]}')
     return got
@@ -301,9 +302,9 @@ def _row(pair, scenario, size, on, off, **extra):
 
 
 def _event_row(pair, size, on, off):
-    """One pair's event p95 at one size, both arms' over a whole load."""
+    """One pair's event p95 at one size, both arms' over the design's whole load."""
     for x in (on, off):
-        if type(x['count']) is not int or x['count'] < judge.MIN_SAMPLES_PER_SIZE \
+        if type(x['count']) is not int or x['count'] != tui_event.load_of(1000)['events'] \
                 or type(x['p95_ns']) is not int or x['p95_ns'] < 0:
             raise Unusable('event: invalid p95')
     diff = on['p95_ns'] - off['p95_ns']

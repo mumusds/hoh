@@ -26,6 +26,19 @@ def native(n, k):
     return f'00000000-{n:04}-4000-8000-{k:012}'
 
 
+DESIGN = dict(events=COUNT, rate=40)
+SPACE = dict(execution='x1', host=dict(pid=200, start_time=20), run=RUN, attempt=ATTEMPT)
+
+
+def stream_of(rows, head=HEAD, space=SPACE):
+    """The independent read's header and its frames: `rows` in the order they came, a load line's text as the agent wrote it."""
+    header = dict(peer=['127.0.0.1', 7000], local_port=40000, path=f'/v1/events?after={head}', run='fixture', host=space['host'],
+                  execution=space['execution'], mono_ns=S)
+    return dict(stream=header, rows=[
+        dict(n=n, read_mono_ns=2 * S + n, id=str(r['seq']), sha256=f'{r["seq"]:064x}', **{'bytes': 400 + r['seq'] % 7, **r},
+             text=tui_event.line_of(*r['marker'])[1] if r['marker'] else None) for n, r in enumerate(rows, 1)])
+
+
 def load_of(n, size, ledger, rate=40, clock=CLOCK):
     """The `n`th run of the load as the round's witness has it."""
     who = dict(pid=900 + 10 * n, start_time=90 + n)
@@ -45,15 +58,16 @@ def round_of(latency=lambda _size, _k: 100 * MS, count=COUNT):
             deadline = STARTS[size] + (k - 1) * PERIOD
             emit, seq = deadline + 5000, seq + 1
             ledger.append([k, deadline, emit, emit + 10_000])
-            events.append(dict(seq=seq, run=RUN, attempt=ATTEMPT, event='public.message', native=native(n, k), marker=(k, emit),
-                               since_mono_ns=emit + MS, by_mono_ns=emit + 3 * MS))
+            events.append(dict(seq=seq, run=RUN, attempt=ATTEMPT, event=tui_event.line_of(k, emit)[0], native=native(n, k),
+                               marker=(k, emit), since_mono_ns=emit + MS, by_mono_ns=emit + 3 * MS, bytes=400 + seq % 7,
+                               sha256=f'{seq:064x}'))
             shown = emit + latency(size, k)
             frames.append(dict(size=size, mono_ns=shown, read_mono_ns=shown - MS, event_seq=seq))
         loads.append(load_of(n, size, ledger))
     facts = dict(head=HEAD, events=events, frames=frames, timer=TIMER, renderer=RENDERER, proxy=PROXY, clock=dict(CLOCK),
                  invalid=[], asked=[dict(kind='run', run=RUN), dict(kind='events', run=RUN), dict(kind='run', run=RUN)])
     rows = [{**{k: e[k] for k in tui_event.ROW}, 'marker': list(e['marker'])} for e in events]
-    return facts, dict(run=RUN, attempt=ATTEMPT, through=seq, loads=loads, rows=rows)
+    return facts, dict(SPACE, through=seq, loads=loads, **stream_of(rows))
 
 
 def files_of(witness):
@@ -68,7 +82,8 @@ def files_of(witness):
 
 def marked(proxy, driver):
     """The logs of a paced_run made whole for this clause, in place: each event is a line of its size's load, forwarded 3 ms
-    after its emit, and each frame (a sight of it too) names the last event forwarded before its bytes were read. Their witness."""
+    after its emit, and each frame (a sight of it too) names the last event forwarded before its bytes were read. Their witness;
+    `MARKED` is the design of such a load."""
     events, ledgers, forwarded = [line for line in proxy if line['kind'] == 'event'], {}, []
     for line in events:
         body = proxy[line['seq'] - 1]
@@ -77,7 +92,8 @@ def marked(proxy, driver):
         k = len(ledger) + 1
         # A schedule of one nanosecond: the loads of these runs have the times the pace clause needs, not a rate.
         ledger.append([k, (ledger[0][1] if ledger else emit) + k - 1, emit, emit + 10_000])
-        line.update(run=RUN, attempt=ATTEMPT, native=native(n, k), marker=[k, emit])
+        line.update(run=RUN, attempt=ATTEMPT, event=tui_event.line_of(k, emit)[0], native=native(n, k), marker=[k, emit],
+                    data_sha256=f'{line["event_seq"]:064x}')
         forwarded.append((body['mono_ns'], line['event_seq']))
     read, at, last, named = 0, 0, 5, {}                  # head_read's watermark until the first event
     for line in driver:
@@ -89,9 +105,13 @@ def marked(proxy, driver):
             line['event_seq'] = named[line['seq']] = last
         elif line['kind'] == 'sight':
             line['event_seq'] = named[line['of']]
-    return dict(run=RUN, attempt=ATTEMPT, through=events[-1]['event_seq'],
+    return dict(SPACE, through=events[-1]['event_seq'],
                 loads=[load_of(n, SIZES[n - 1], ledgers[n], rate=10**9) for n in sorted(ledgers)],
-                rows=[{k: line['event_seq'] if k == 'seq' else line[k] for k in tui_event.ROW} for line in events])
+                **stream_of([dict({k: line['event_seq'] if k == 'seq' else line[k] for k in tui_event.ROW}, bytes=line['data_bytes'])
+                             for line in events], head=5))
+
+
+MARKED = dict(events=120, rate=10**9)
 
 
 def head_read(p, _d):
@@ -123,7 +143,7 @@ class Case(unittest.TestCase):
         self.facts, self.witness = copy.deepcopy(self.whole)
 
     def clause(self):
-        return tui_event.clause(self.facts, self.witness)
+        return tui_event.clause(self.facts, self.witness, DESIGN)
 
 
 class S3AEventClause(Case):
@@ -135,12 +155,12 @@ class S3AEventClause(Case):
         for size in SIZES:
             for over in (0, 1):
                 with self.subTest(size=size, over=over):
-                    got = tui_event.clause(*round_of(lambda s, _k: LIMIT + (over if s == size else 0)))
+                    got = tui_event.clause(*round_of(lambda s, _k: LIMIT + (over if s == size else 0)), DESIGN)
                     self.assertEqual((got['status'], got.get('reason')), ('FAIL', 'LATENCY') if over else ('PASS', None))
                     self.assertEqual(got['latency'], 'emit_to_visible_upper_bound')
                     self.assertEqual(got['measured'][size], dict(sent=COUNT, late_at_source_ns=5000, frames=COUNT,
                                                                  read_p95_ns=LIMIT + over - MS))
-                    self.assertEqual({s: tui_event.p95s(*round_of(lambda s, _k: LIMIT + over))[s] for s in SIZES},
+                    self.assertEqual({s: tui_event.p95s(*round_of(lambda s, _k: LIMIT + over), DESIGN)[s] for s in SIZES},
                                      {s: dict(count=COUNT, p95_ns=LIMIT + over) for s in SIZES})
 
     def test_s3a_one_tail_of_a_nanosecond_moves_the_p95(self):
@@ -148,7 +168,7 @@ class S3AEventClause(Case):
         for size in SIZES:
             for slow in (65, 66):
                 with self.subTest(size=size, slow=slow):
-                    got = tui_event.clause(*round_of(lambda s, k: LIMIT + (1 if s == size and k <= slow else 0)))
+                    got = tui_event.clause(*round_of(lambda s, k: LIMIT + (1 if s == size and k <= slow else 0)), DESIGN)
                     self.assertEqual(got['status'], 'PASS' if slow == 65 else 'FAIL', got)
 
     def test_s3a_a_frame_ends_every_event_it_has_applied_and_none_before_its_emit(self):
@@ -159,16 +179,16 @@ class S3AEventClause(Case):
         self.facts['frames'][3:3] = [dict(self.facts['frames'][2], event_seq=None)]
         got = self.clause()
         self.assertEqual((got['status'], [got['measured'][s]['frames'] for s in SIZES]), ('PASS', [COUNT - 39] * 2), got)
-        self.assertEqual(tui_event.p95s(self.facts, self.witness)['80x24']['p95_ns'], 100 * MS)
+        self.assertEqual(tui_event.p95s(self.facts, self.witness, DESIGN)['80x24']['p95_ns'], 100 * MS)
         # 39 waited longer than 100 ms, the first 39 * 25 ms more.
-        samples = [s['latency_ns'] for s in tui_event._measured(self.facts, self.witness)['samples'][:40]]
+        samples = [s['latency_ns'] for s in tui_event._measured(self.facts, self.witness, DESIGN)['samples'][:40]]
         self.assertEqual(samples, [100 * MS + (39 - i) * PERIOD for i in range(40)])
 
     def test_s3a_every_event_of_a_size_is_a_sample_or_the_run_is_lost(self):
         # No frame ever shows the last one: it is not dropped from the size's number.
         self.facts['frames'].pop()
         self.assertEqual(self.clause().get('reason'), 'SAMPLE_LOST')
-        self.assertEqual(tui_event.p95s(self.facts, self.witness).get('broken', {}).get('reason'), 'SAMPLE_LOST')
+        self.assertEqual(tui_event.p95s(self.facts, self.witness, DESIGN).get('broken', {}).get('reason'), 'SAMPLE_LOST')
 
     def test_s3a_an_event_shown_first_at_the_other_size_is_lost_not_counted(self):
         self.facts['frames'][COUNT]['size'] = SIZES[1]
@@ -176,9 +196,10 @@ class S3AEventClause(Case):
         self.assertEqual((got['status'], got.get('reason'), got.get('size')), ('FAIL', 'SAMPLE_LOST', SIZES[0]), got)
 
     def test_s3a_a_size_needs_its_thousand_events(self):
-        self.assertEqual(tui_event.clause(*round_of(count=1000))['status'], 'PASS')
-        self.assertEqual(tui_event.clause(*round_of(count=999))['status'], 'FAIL')
-        self.assertEqual(tui_event.p95s(*round_of(count=999))[SIZES[0]]['count'], 999)
+        for count, status in ((1000, 'PASS'), (999, 'FAIL')):
+            design = dict(DESIGN, events=count)
+            self.assertEqual(tui_event.clause(*round_of(count=count), design)['status'], status)
+            self.assertEqual(tui_event.p95s(*round_of(count=count), design)[SIZES[0]]['count'], count)
 
 
 class S3AEventOrder(Case):
@@ -190,7 +211,7 @@ class S3AEventOrder(Case):
             change()
             got = self.clause()
             self.assertEqual(said(got), ('FAIL', *want), got)
-            self.assertEqual(tui_event.p95s(self.facts, self.witness)['broken'], got)
+            self.assertEqual(tui_event.p95s(self.facts, self.witness, DESIGN)['broken'], got)
 
     def test_s3a_a_seq_the_client_never_had_is_a_lost_sample(self):
         self.refused(('SAMPLE_LOST', 'MISSING'), lambda: self.facts['events'].pop(700))
@@ -198,7 +219,7 @@ class S3AEventOrder(Case):
 
         def both():
             seq = self.facts['events'].pop(700)['seq']
-            self.witness['rows'] = [r for r in self.witness['rows'] if r['seq'] != seq]
+            self.witness['rows'] = [dict(r, n=n) for n, r in enumerate((r for r in self.witness['rows'] if r['seq'] != seq), 1)]
             for f in self.facts['frames']:
                 if f['event_seq'] == seq:
                     f['event_seq'] = None
@@ -232,6 +253,8 @@ class S3AEventOrder(Case):
         last = rows[-1]['seq']
         rows += [dict(rows[-1], seq=last + 1, native=None, marker=None, event='attempt.moved'), dict(rows[-1], seq=last + 2, run='r2')]
         self.witness['through'] = last + 2
+        for n, r in enumerate(rows, 1):
+            r.update(n=n, id=str(r['seq']), read_mono_ns=2 * S + n)
         self.assertEqual(self.clause()['status'], 'PASS')
 
     def test_s3a_a_status_that_falls_is_no_observation(self):
@@ -290,7 +313,7 @@ class S3AEventAgents(Case):
         def loads():                          # each size with the other's load
             a, b = (load['asked'] for load in self.witness['loads'])
             a['size'], b['size'] = b['size'], a['size']
-        self.refused(('OBSERVATION_INVALID', 'MISSING'), loads)
+        self.refused(('OBSERVATION_INVALID', 'FOREIGN'), loads)
 
         def nobody():
             for item in (self.facts['events'][7], self.witness['rows'][7]):
@@ -475,6 +498,23 @@ class S3AEventFix1(Case):
         self.refused(('OBSERVATION_INVALID', 'NEW_WINDOW'), lambda: asked().append(dict(kind='events', run=RUN)))
 
 
+    def test_s3a_f1_the_independent_read_is_one_whole_connection_of_this_round(self):
+        # R-102: its header, its ordinals and its own times.
+        head = lambda **kw: lambda: self.witness['stream'].update(kw)  # noqa: E731
+        for change in (head(path=f'/v1/events?after={HEAD + 1}'), head(path='/v1/events'), head(peer=['10.0.0.1', 7000]),
+                       head(host=dict(pid=201, start_time=20)), head(execution='x2')):
+            self.refused(('OBSERVATION_INVALID', 'FOREIGN'), change)
+        self.setUp()
+        self.witness['stream'].update(path=f'/v1/events?after={HEAD - 1}')
+        self.assertEqual(self.clause()['status'], 'PASS')
+        row = lambda **kw: lambda: self.witness['rows'][9].update(kw)  # noqa: E731
+        self.refused(('OBSERVATION_INVALID', 'REORDERED'), row(n=11))
+        self.refused(('OBSERVATION_INVALID', 'REORDERED'), row(id='9'))
+        self.refused(('OBSERVATION_INVALID', 'CLOCK_ORDER'), row(read_mono_ns=2 * S))
+        # It stopped before the watermark: what it has not is not known.
+        self.refused(('OBSERVATION_INVALID', 'TRUNCATED'), lambda: self.witness.update(through=self.witness['through'] + 1))
+
+
 class S3AEventWitness(unittest.TestCase):
     """The independent read's own rows, and the two files of the round."""
 
@@ -498,14 +538,14 @@ class S3AEventWitness(unittest.TestCase):
             one, two = (json.dumps(dict(seq=n, kind='public.message', payload=dict(text=t))).encode()
                         for n, t in ((101, 'm4s:1:9 x'), (102, 'plain')))
             lines = [b': keep-alive\n', b'\n', b'id: 101\r\n', b'data: ' + one + b'\r\n', b'\r\n', b'data:' + two + b'\n', b'\n']
-            got = [e for e in map(stream.line, lines) if e is not None]
+            got = [e for at_ns, line in enumerate(lines, 1) if (e := stream.line(line, at_ns)) is not None]
             self.assertEqual([e['seq'] for e in got], [101, 102])
             head, *rows = [json.loads(line) for line in at.read_bytes().splitlines()]
             self.assertEqual((head, stream.held()), (dict(path='/v1/events?after=100'), at.read_bytes()))
             self.assertEqual([(r['n'], r['id'], r['bytes'], r['sha256'], r['marker'], r['text']) for r in rows], [
                 (1, '101', len(one), hashlib.sha256(one).hexdigest(), [1, 9], 'm4s:1:9 x'),
                 (2, None, len(two), hashlib.sha256(two).hexdigest(), None, None)])
-            self.assertTrue(0 < rows[0]['read_mono_ns'] <= rows[1]['read_mono_ns'])
+            self.assertEqual([r['read_mono_ns'] for r in rows], [5, 7])          # when the line that ends each was read
             # The product writes one id and one data line an event, and no key twice.
             for n, bad in enumerate(([b'id: 5\n', b'id: 6\n'], [b'data: {}\n', b'data: {}\n'], [b'data: nothing\n', b'\n'],
                                      [b'data: {"seq": 1, "seq": 2}\n', b'\n'], [b'data: {"seq": 1, "p": {"a": 1, "a": 1}}\n', b'\n'],
@@ -513,13 +553,13 @@ class S3AEventWitness(unittest.TestCase):
                 with self.subTest(bad), self.assertRaises(ValueError):
                     stream = tui_event.Stream(Path(d) / f'bad-{n}', {})
                     for line in bad:
-                        stream.line(line)
+                        stream.line(line, 1)
             with self.assertRaises(FileExistsError):
                 tui_event.Stream(at, {})
 
 
     def test_s3a_f1_a_line_of_the_load_is_the_text_the_agent_writes(self):
-        # Three lines of the recorded release row of 2026-12-26, one of each kind.
+        # Lines of the recorded release row of 2026-12-26: one of each kind, and the last.
         for k, emit, event, text in (
                 (1, 280338908339426, 'public.tool_started', 'command: m4s:1:280338908339426 m4 load filler m4 load filler m4 '),
                 (2, 280338933311539, 'public.tool_completed', 'm4s:2:280338933311539 m4 load filler m4 load filler m4 load fill'),
@@ -585,6 +625,11 @@ class S3AEventFiles(unittest.TestCase):
                 (self.at / 'record.json').write_text(json.dumps(dict(record, record=longer)))
                 self.refused(name)
                 (self.at / 'record.json').write_text(json.dumps(record))
+        # R-103: the processes are paired with their records by the files' order, not by the number each gives itself.
+        swapped = dict(self.files, **{tui_event.LOADS: b''.join(self.files[tui_event.LOADS].splitlines(True)[::-1])})
+        tui_event.bind(self.ev, 'swapped', swapped, **self.said)
+        got = tui_event.clause(round_of(count=3)[0], tui_event.read(self.ev, 'swapped'), dict(events=3, rate=40))
+        self.assertEqual((got['code'], got['source'], got['field']), ('FOREIGN', 'load', 'ident'))
         (self.at / 'more.json').write_text('{}')
         more = dict(path='m4/one/more.json', sha256=hashlib.sha256(b'{}').hexdigest())
         (self.at / 'record.json').write_text(json.dumps(dict(record, files=[*record['files'], more])))
@@ -628,16 +673,16 @@ class S3AEventModel(unittest.TestCase):
                          (5, TIMER, RENDERER, PROXY, CLOCK, []))
         # By hand: an event of the paced inputs waits for the first frame (2 ms after each input, 30 ms apart; the second
         # size's resize too) read after it was forwarded; a later one's own frame comes 6 ms after it. The emit is 3 ms earlier.
-        got = tui_event.p95s(facts, witness)
+        got = tui_event.p95s(facts, witness, MARKED)
         for size in SIZES:
             frames = [k * 30 * MS + 2 * MS for k in range(INPUTS)]
             waits = [min(f for f in frames if f - MS >= at) - at if at <= frames[-1] - MS else 6 * MS
                      for at in (t - FIRST_AT[size] for t in load[size])]
             self.assertEqual(got[size], dict(count=120, p95_ns=judge.p95([w + 3 * MS for w in waits])), size)
-        self.assertEqual(tui_event.clause(facts, witness)['status'], 'FAIL')          # 120 events are no 1000
+        self.assertEqual(tui_event.clause(facts, witness, MARKED)['status'], 'FAIL')          # 120 events are no 1000
         # R-109: the same watermark, answered for another Run.
         other = [dict(line, path='/v1/runs/r2') if line.get('path') == '/v1/runs/r1' else line for line in p]
-        got = tui_event.p95s(tui_path.event_facts(derived(other, d)), witness)
+        got = tui_event.p95s(tui_path.event_facts(derived(other, d)), witness, MARKED)
         self.assertEqual(said(got.get('broken', dict(status='PASS'))), ('FAIL', 'OBSERVATION_INVALID', 'FOREIGN'))
         # A model that is no observation gives no event at all.
         bad = tui_path.event_facts(derived(p[:-1], d))

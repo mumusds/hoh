@@ -18,6 +18,7 @@ import tui_round
 from deadline import Deadline
 
 LOAD_EVENTS, RATE = 320, 40      # 8 s a size: the driver waits at most 10 s for a hold's answer
+WITNESS = 'session-events'
 
 
 def plan_of(inputs):
@@ -68,11 +69,12 @@ def unpaced(chain, d, plan, first):
 
 
 def arm(root, hoh, exe, settings, inputs, unpaced_plan):
-    """The session followed by the unpaced attaches in execution order: directories, watches, durations and the files that
-    witness the session's events."""
+    """The session followed by the unpaced attaches in execution order: directories, watches, durations and the evidence
+    directory in which the raw files that witness the session's events are bound."""
     root.mkdir()
+    ev = evidence(root / 'events', exe)
     p = private.Private(root, uuid.uuid4().hex[:16], register=[].append)
-    dirs, watches, seconds, files = {}, {}, {}, {}
+    dirs, watches, seconds = {}, {}, {}
     try:
         p.start()
         p.start_slice()
@@ -89,7 +91,7 @@ def arm(root, hoh, exe, settings, inputs, unpaced_plan):
                                                                      ('proxy', ready['proxy']))})
                     watches[name].start()
                 dirs[name] = chain.base / name
-                return dict(ledger=ledger, seen=seen, files=files if name == 'session' else {}, watch=start)
+                return dict(ledger=ledger, seen=seen, files={}, watch=start)
             try:
                 chain.prepare()
                 chain.produce()
@@ -106,6 +108,7 @@ def arm(root, hoh, exe, settings, inputs, unpaced_plan):
                             block_id=block['block_id'], size=block['bytes'], nonce=chain.nonce, inputs=inputs,
                             served=chain.served)
                         tui_round.drive(chain, chain.base / name, plan, idle_s=0.1, n=n, extra=extra, **watched(name))
+                        chain.witness(ev, WITNESS)
                     else:
                         d = chain.base / name
                         d.mkdir()
@@ -126,10 +129,10 @@ def arm(root, hoh, exe, settings, inputs, unpaced_plan):
     finally:
         problems = p.close()['problems']
     setup.check('close', not problems, problems)
-    return dirs, watches, seconds, files
+    return dirs, watches, seconds, ev
 
 
-def refused(k, name, d, exe, capture, facts, witness):
+def refused(k, name, d, exe, capture, facts, witness, load):
     """What is wrong between an arm's facts and its run's Model: the on arm's are the converters' own, the off arm has none."""
     model, said = bound(d, str(exe))
     if capture == 'off':
@@ -139,7 +142,7 @@ def refused(k, name, d, exe, capture, facts, witness):
     if name == 'session':
         mine = tui_judge.paced_figures(model.paced)
         said = [] if mine == facts['paced'] else [f'arm {k}: {name}: the converter gives {mine}']
-        events = tui_event.p95s(tui_path.event_facts(model), witness)
+        events = tui_event.p95s(tui_path.event_facts(model), witness, load)
         return said + ([] if events == facts['event_p95'] else [f'arm {k}: {name}: the events of the model give {events}'])
     samples = tui_path.input_samples(model)['samples']
     sizes = facts['unpaced'][int(name.removeprefix('unpaced-')) - 1]['sizes']
@@ -156,13 +159,13 @@ def loaded(root, hoh, exe, pairs, inputs, design):
     for index, capture in enumerate(tui_perturb.order(pairs), 1):
         at = root / f'arm{index}'
         settings = [capture, *tui_perturb.unpaced_order(index, repeats)]
-        dirs, watches, seconds, files = arm(at, hoh, exe, settings, inputs, unpaced_plan)
+        dirs, watches, seconds, ev = arm(at, hoh, exe, settings, inputs, unpaced_plan)
         groups = [dirs[f'unpaced-{i}'] for i in range(1, 2 * repeats + 1)]
-        facts = tui_perturb.loaded_facts(groups, dirs['session'], capture, watches, inputs, tui_event.read(files), arm=index,
-                                         design=design)
+        witness = tui_event.read(ev, WITNESS)
+        facts = tui_perturb.loaded_facts(groups, dirs['session'], capture, watches, inputs, witness, arm=index, design=design)
         arms.append(dict(facts, seconds=seconds))
         for (name, d), setting in zip(dirs.items(), settings, strict=True):
-            wrong += refused(index, name, d, exe, setting, facts, tui_event.read(files))
+            wrong += refused(index, name, d, exe, setting, facts, witness, tui_event.load_of(inputs))
         shutil.rmtree(at)                        # the arm's own directory, made above
     study = verdict = None
     if not wrong and design == 'judge':

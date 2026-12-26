@@ -1142,6 +1142,21 @@ fn t10s2c_reaches_in_workspace_and_focus_on_a_real_pty() -> R {
         );
         assert_eq!(out["load_runs"][k]["ident"]["burst"], n, "{out}");
     }
+    // T10S3P1-R-102: the raw side files of the event clause, each bound before it was judged.
+    let bound = out["events"]["bytes"].as_object().ok_or("no side files")?;
+    let names: Vec<&String> = bound.keys().collect();
+    assert_eq!(
+        names,
+        [
+            "event-proc.jsonl",
+            "event-stream.jsonl",
+            "record.json",
+            "t10-load-1.json",
+            "t10-load-2.json",
+            "t10-load.jsonl"
+        ]
+    );
+    assert!(bound.values().all(|bytes| int(bytes) > 0), "{out}");
     // The idle window (plan 3.6): the load's Attempt ended, then no input between two reads of the ready index; the sampler
     // read both processes on the driver's clock until its stop. 1 s is no idle window of the formal round, and the clause
     // says so: that is all it says against this one.
