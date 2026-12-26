@@ -47,14 +47,14 @@ use crate::tui_env::{
 /// `hangup` are lifecycle lines only of a driver that failed before the release (no `start` record); after it they are
 /// the section's.
 pub const MAIN_KINDS: [(&str, &str); 8] = [
-    ("begin", "tui.rs:1489"),
-    ("plan", "tui.rs:1495"),
-    ("proxy", "tui.rs:1632"),
-    ("stop", "tui.rs:1510"),
-    ("hangup", "tui.rs:1511"),
-    ("tui_exit", "tui.rs:1658"),
-    ("proxy_exit", "tui.rs:1669"),
-    ("exit", "tui.rs:1533"),
+    ("begin", "tui.rs:1525"),
+    ("plan", "tui.rs:1531"),
+    ("proxy", "tui.rs:1713"),
+    ("stop", "tui.rs:1552"),
+    ("hangup", "tui.rs:1553"),
+    ("tui_exit", "tui.rs:1729"),
+    ("proxy_exit", "tui.rs:1722"),
+    ("exit", "tui.rs:1578"),
 ];
 pub const SCHEMA: &str = "m4_measure.driver_replay/1";
 

@@ -21,8 +21,10 @@
 //!   err with t), `reader_start` (r), `spawn` (r: ok with pid | err with t), `tui` (pid; the published identity: r: ok
 //!   with unit, start_time | err with t), `publish` (tui.json written; r), `recv` (pre, wait; r: chunk with i, its
 //!   index | end with i | timeout | disconnected), `try_recv` (pre; r: the same with empty), `write` (off, len; r: n
-//!   with n | again | intr | err with e), `winsize` (size, at: the PTY-out bytes parsed at the call; r), `stop_store`
-//!   (pre), `join` (r), `close` (r: the master's last descriptor closed).
+//!   with n | again | intr | err with e), `winsize` (size, at: the PTY-out bytes parsed at the call; r), a detach's
+//!   `arm` (who; r), `edge` (wait; r: edge with who, poll | timeout | err with t) and `leave` (limit; r: ok with exit,
+//!   signal, start_time | timeout | err with t), `stop_store` (pre), `join` (r), `close` (r: the master's last descriptor
+//!   closed).
 //! - the reader thread (`c` 1): `stop` (pre, r), `poll` (ev; r: the count | err with e; rv: the revents), `read` (len;
 //!   r: n with n, off | eof | again | intr | err with e), `clock` (the chunk's read time, or the end's), `send` (pre, i,
 //!   at, then n: the chunk's length or end: true; r).
@@ -45,6 +47,7 @@ use crate::proxy_env::{
 use crate::proxy_replay::digest;
 use crate::schema::{Diag, Key};
 use crate::screen::Size;
+use crate::tui::eight::{Link, child_end, poller_word};
 use crate::tui::{Wait, read_identity, wait_json, winsize};
 
 /// The driver's capture cap (A1.4): calls, PTY-out bytes and journal together.
@@ -62,6 +65,8 @@ pub const READY: &str = "ready.json";
 pub const TUI: &str = "tui.json";
 pub const RELEASE: &str = "release";
 pub const REGISTERED: &str = "tui-registered.json";
+/// The orchestrator's word that it is this TUI's turn to be detached (tui/detach.rs).
+pub const TURN: &str = "turn.json";
 /// What the driver has its proxy write in D: its ready file, its journal, its two streams.
 pub const PROXY_READY: &str = "proxy-ready.json";
 pub const PROXY_STDOUT: &str = "proxy.stdout";
@@ -95,6 +100,7 @@ pub const PROTOCOL: &[Name] = &[
     Name::Exact(RELEASE),
     Name::Exact(TUI),
     Name::Exact(REGISTERED),
+    Name::Exact(TURN),
     Name::Hold("json"),
     Name::Hold("on"),
     Name::Hold("off"),
@@ -168,11 +174,11 @@ pub const READER: u64 = 1;
 /// The driver's decoders (Amendment 3 C1.3 (ii)), a closed list: the dry replay scans every value one yields for the
 /// host token. Each call site carries a `C1.3 decoder` comment; the table in docs/m4-fixture-verification.md names the
 /// same lines.
-/// - `Text`: the printable bytes of the PTY output outside its escape sequences, one stream (tui.rs:1023,
+/// - `Text`: the printable bytes of the PTY output outside its escape sequences, one stream (tui.rs:1027,
 ///   `Section::decoded`; `Screen::text`).
-/// - `Rows`: the screen's rows joined without a break, at every frame end and after every chunk (tui.rs:1026,
+/// - `Rows`: the screen's rows joined without a break, at every frame end and after every chunk (tui.rs:1030,
 ///   `Section::decoded`).
-/// - `Json`: the strings of a file the section waited for (the registration, the hold files: tui.rs:890,
+/// - `Json`: the strings of a file the section waited for (the registration, the hold files: tui.rs:893,
 ///   `Section::wait_file`).
 /// - `Journal`: the strings of the journal lines the replay publishes (tui_replay.rs:332, `replay_buffers`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +225,14 @@ pub enum Recv {
     Chunk(Chunk),
     Nothing,
     Disconnected,
+}
+
+/// How the TUI ended, of the process still there to be reaped: its exit code or its signal, and its start time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Left {
+    pub exit: Option<i32>,
+    pub signal: Option<i32>,
+    pub start_time: u64,
 }
 
 /// The section's starting state at the release (B9): the plan file by digest, the options, the first size. (The log's
@@ -286,6 +300,12 @@ pub trait Env {
     fn try_recv(&self) -> Recv;
     /// One write of the PTY-in stream's next bytes.
     fn write(&self, bytes: &[u8]) -> rustix::io::Result<usize>;
+    /// A detach (tui/detach.rs): the lock poller asked for its word on a hold, for the TUI `who`.
+    fn arm(&self, who: u32) -> Result<(), String>;
+    /// The poller's word, waited for at most `wait_ns`: (the TUI it is for, the poll it was said at).
+    fn edge(&self, wait_ns: i64) -> Result<Option<(u64, u64)>, String>;
+    /// The TUI's own end, waited for at most `limit_ns` and left for the teardown to reap. None: it did not end.
+    fn leave(&self, limit_ns: i64) -> Result<Option<Left>, String>;
     /// TIOCSWINSZ, with `parsed` PTY-out bytes parsed.
     fn set_winsize(&self, size: Size, parsed: u64) -> rustix::io::Result<()>;
     /// The store of the reader's stop flag.
@@ -334,6 +354,8 @@ pub struct Live {
     reader: RefCell<Option<std::thread::JoinHandle<()>>>,
     child: RefCell<Option<Child>>,
     identity: RefCell<Option<Value>>,
+    /// A detach's ends of the FIFOs to the lock poller.
+    link: Option<Link>,
     /// The chunks sent (the reader's) and the PTY-in bytes written (the main thread's) so far.
     sent: Cell<u64>,
     written: Cell<u64>,
@@ -390,6 +412,7 @@ impl Live {
             reader: RefCell::new(None),
             child: RefCell::new(None),
             identity: RefCell::new(None),
+            link: None,
             sent: Cell::new(0),
             written: Cell::new(0),
             #[cfg(test)]
@@ -420,6 +443,7 @@ impl Live {
             reader: RefCell::new(None),
             child: RefCell::new(None),
             identity: RefCell::new(None),
+            link: None,
             sent: Cell::new(0),
             written: Cell::new(0),
             #[cfg(test)]
@@ -427,6 +451,12 @@ impl Live {
             #[cfg(test)]
             write_delay: Cell::new(Duration::ZERO),
         }
+    }
+
+    /// With the FIFOs to the lock poller: a detach's.
+    pub fn linked(mut self, link: Link) -> Live {
+        self.link = Some(link);
+        self
     }
 
     /// The TUI's child, for the teardown after the section.
@@ -691,6 +721,61 @@ impl Env for Live {
             "write",
             &format!(",\"off\":{off},\"len\":{}{}", bytes.len(), count(&r)),
         );
+        r
+    }
+
+    fn arm(&self, who: u32) -> Result<(), String> {
+        let word = format!("{who}\n");
+        let r = match &self.link {
+            None => Err("no lock poller".to_owned()),
+            Some(link) => match rustix::io::write(&link.arm, word.as_bytes()) {
+                Ok(n) if n == word.len() => Ok(()),
+                Ok(_) => Err("the lock poller was not asked whole".to_owned()),
+                Err(e) => Err(e.to_string()),
+            },
+        };
+        self.rec(
+            "arm",
+            &format!(
+                ",\"who\":{who}{}",
+                r.as_ref()
+                    .map_or_else(|e| text(e), |()| ",\"r\":\"ok\"".to_owned())
+            ),
+        );
+        r
+    }
+
+    fn edge(&self, wait_ns: i64) -> Result<Option<(u64, u64)>, String> {
+        let r = match &self.link {
+            None => Err("no lock poller".to_owned()),
+            Some(link) => poller_word(&link.edge, wait_ns),
+        };
+        let body = match &r {
+            Ok(Some((who, poll))) => format!(",\"r\":\"edge\",\"who\":{who},\"poll\":{poll}"),
+            Ok(None) => ",\"r\":\"timeout\"".to_owned(),
+            Err(e) => text(e),
+        };
+        self.rec("edge", &format!(",\"wait\":{wait_ns}{body}"));
+        r
+    }
+
+    fn leave(&self, limit_ns: i64) -> Result<Option<Left>, String> {
+        let r = match self.child.borrow().as_ref() {
+            None => Err("no TUI".to_owned()),
+            Some(child) => child_end(child.id(), limit_ns),
+        };
+        let number = |n: Option<i32>| Value::from(n);
+        let body = match &r {
+            Ok(Some(left)) => format!(
+                ",\"r\":\"ok\",\"exit\":{},\"signal\":{},\"start_time\":{}",
+                number(left.exit),
+                number(left.signal),
+                left.start_time
+            ),
+            Ok(None) => ",\"r\":\"timeout\"".to_owned(),
+            Err(e) => text(e),
+        };
+        self.rec("leave", &format!(",\"limit\":{limit_ns}{body}"));
         r
     }
 
@@ -1104,6 +1189,49 @@ impl Env for Replay<'_> {
         }
     }
 
+    fn arm(&self, who: u32) -> Result<(), String> {
+        let r = self.calls.take("arm");
+        if let Some(r) = r
+            && !self.calls.arg(r, "who", &json!(who))
+        {
+            return Err(Replay::why(None));
+        }
+        Replay::ok(r).map(|_| ())
+    }
+
+    fn edge(&self, wait_ns: i64) -> Result<Option<(u64, u64)>, String> {
+        let r = self
+            .calls
+            .take("edge")
+            .filter(|r| self.calls.arg(r, "wait", &json!(wait_ns)));
+        match r {
+            Some(r) if r["r"] == "timeout" => Ok(None),
+            Some(r) if r["r"] == "edge" => {
+                let word = r["who"].as_u64().zip(r["poll"].as_u64());
+                self.field(r, "poll", word).map(Some)
+            }
+            r => Err(Replay::why(r)),
+        }
+    }
+
+    fn leave(&self, limit_ns: i64) -> Result<Option<Left>, String> {
+        let r = self
+            .calls
+            .take("leave")
+            .filter(|r| self.calls.arg(r, "limit", &json!(limit_ns)));
+        if r.is_some_and(|r| r["r"] == "timeout") {
+            return Ok(None);
+        }
+        let r = Replay::ok(r)?;
+        let number = |name: &str| r[name].as_i64().and_then(|n| i32::try_from(n).ok());
+        let start_time = self.field(r, "start_time", r["start_time"].as_u64())?;
+        Ok(Some(Left {
+            exit: number("exit"),
+            signal: number("signal"),
+            start_time,
+        }))
+    }
+
     fn set_winsize(&self, size: Size, parsed: u64) -> rustix::io::Result<()> {
         let Some(r) = self.calls.take("winsize") else {
             return Err(rustix::io::Errno::IO);
@@ -1274,7 +1402,7 @@ mod tests {
 
     /// The driver's records no whole run of the component tests reaches, or only by a chunk's timing
     /// (tests/m4measure_driver.rs `UNREACHED`), each with its exact key set, written out (C13.6).
-    const REACHED_HERE: [(&str, &str); 22] = [
+    const REACHED_HERE: [(&str, &str); 30] = [
         ("section plan err", "c g k ns r t"),
         ("section wait_file err", "c file g k limit ns r t"),
         ("section wait_file signal", "c file g k limit ns r"),
@@ -1297,6 +1425,18 @@ mod tests {
         ("reader read err", "c e g k len ns r"),
         ("reader send closed", "at c g i k n ns pre r"),
         ("reader send end closed", "at c end g i k ns pre r"),
+        // A detach's, which no run of that file makes (S3-A R4).
+        ("section arm ok", "c g k ns r who"),
+        ("section arm err", "c g k ns r t who"),
+        ("section edge edge", "c g k ns poll r wait who"),
+        ("section edge timeout", "c g k ns r wait"),
+        ("section edge err", "c g k ns r t wait"),
+        (
+            "section leave ok",
+            "c exit g k limit ns r signal start_time",
+        ),
+        ("section leave timeout", "c g k limit ns r"),
+        ("section leave err", "c g k limit ns r t"),
     ];
     /// The ones nothing can trigger, with the reason.
     const UNTRIGGERED: [(&str, &str); 2] = [
@@ -1337,7 +1477,7 @@ mod tests {
         let store = Arc::new(Store::new(CAP, false, b"synthetic-token-0123456789"));
         let term = Arc::new(AtomicBool::new(false));
         let unit = "t10s2b-l".to_owned();
-        let live = Live::new(
+        let mut live = Live::new(
             Arc::clone(&store),
             dir.path(),
             start,
@@ -1389,6 +1529,38 @@ mod tests {
         assert_eq!(live.try_recv(), Recv::Chunk(Chunk::End(1)));
         assert_eq!(live.try_recv(), Recv::Chunk(Chunk::Bytes(1, vec![1])));
         while live.write(&[b'x'; 1 << 12]).is_ok() {}
+        // A detach's calls: no poller and no TUI, then a poller that is asked and answers and a TUI that is there and ends.
+        is_err(live.arm(5), "no poller");
+        is_err(live.edge(1).map(|_| ()), "no poller");
+        is_err(live.leave(1).map(|_| ()), "no TUI");
+        let fifos = ["arm", "edge"].map(|name| dir.path().join(name));
+        let made = Command::new("mkfifo").args(&fifos).status().unwrap();
+        assert!(made.success());
+        let poller = Link::open(&fifos[0], &fifos[1]).unwrap();
+        live.link = Some(Link::open(&fifos[0], &fifos[1]).unwrap());
+        assert_eq!((live.arm(5), live.edge(1)), (Ok(()), Ok(None)));
+        let n = rustix::io::read(&poller.arm, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"5\n");
+        rustix::io::write(&poller.edge, b"5 77\n").unwrap();
+        assert_eq!(live.edge(1), Ok(Some((5, 77))));
+        for word in [b"5 77".as_slice(), b"5\n", b"5 77\n6 78\n"] {
+            rustix::io::write(&poller.edge, word).unwrap();
+            is_err(live.edge(1).map(|_| ()), "no whole word");
+        }
+        let sleep = Command::new("sleep").arg("60").spawn().unwrap();
+        let (pid, start_time) = (sleep.id(), crate::tui::start_time(sleep.id()).unwrap());
+        *live.child.borrow_mut() = Some(sleep);
+        assert_eq!(live.leave(1), Ok(None));
+        let own = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+        rustix::process::kill_process(own, rustix::process::Signal::TERM).unwrap();
+        let left = Left {
+            exit: None,
+            signal: Some(15),
+            start_time,
+        };
+        assert_eq!(live.leave(10_000_000_000), Ok(Some(left)));
+        let mut child = live.child.borrow_mut().take().unwrap();
+        assert!(!child.wait().unwrap().success(), "still to be reaped");
         live.close();
         is_err(live.start_reader(), "the master closed");
         is_err(live.tui_identity(1).map(|_| ()), "the master closed");

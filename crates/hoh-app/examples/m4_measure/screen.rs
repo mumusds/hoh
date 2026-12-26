@@ -428,6 +428,33 @@ pub enum Predicate {
         line: String,
         after_clear: Option<u64>,
     },
+    /// Ctrl+C on an empty draft: the menu is open with the terminal's cursor on this choice.
+    Choice(String),
+}
+
+/// The title of the TUI's menu (app.rs draw_menu; its last blank does not fit the panel).
+const MENU: [&str; 2] = ["┌ Enter 选择 ", " Esc 返回┐"];
+
+/// The choice of the open menu that is selected, by both of its marks: the `> ` before the label and the terminal's cursor on
+/// that very `>`, below a row with the menu's title. None: no menu, or its two marks do not agree.
+pub fn menu_choice(frame: &Frame) -> Option<&str> {
+    use unicode_width::UnicodeWidthChar as _;
+    if frame.end != End::ShowCup {
+        return None;
+    }
+    let (row, col) = (usize::from(frame.cursor.0), usize::from(frame.cursor.1));
+    let title = frame.rows[..row.min(frame.rows.len())]
+        .iter()
+        .any(|r| MENU.iter().all(|t| r.contains(t)));
+    let text = frame.rows.get(row).filter(|_| title)?;
+    let mut at = 0;
+    let (byte, _) = text.char_indices().find(|(_, c)| {
+        let here = at == col;
+        at += c.width().unwrap_or(0);
+        here
+    })?;
+    let (label, _) = text[byte..].strip_prefix("> ")?.split_once('│')?;
+    Some(label.trim_end())
 }
 
 impl Predicate {
@@ -465,6 +492,7 @@ impl Predicate {
                         .is_some_and(|status| STATUS_TOKENS.iter().all(|t| status.contains(t)))
                     && editor_done(frame, line)
             }
+            Predicate::Choice(label) => menu_choice(frame) == Some(label),
         }
     }
 
@@ -475,6 +503,7 @@ impl Predicate {
             Predicate::Editor(line) => format!("{PROMPT}{line}"),
             Predicate::TopRow { row, text, .. } => format!("row {row}: {text}"),
             Predicate::Frame { size, .. } => format!("frame {}", size.name()),
+            Predicate::Choice(label) => format!("menu {label}"),
         }
     }
 }
@@ -633,6 +662,19 @@ pub(crate) mod testing {
         }
     }
 
+    /// The TUI's open menu (app.rs draw_menu: 24 columns, a row per choice), its mark and the terminal's cursor on choice `at`.
+    pub(crate) fn menu(choices: &[&str], at: usize) -> Vec<u8> {
+        use unicode_width::UnicodeWidthStr as _;
+        let mut out = String::from("\x1b[10;29H┌ Enter 选择 · Esc 返回┐");
+        for (i, choice) in choices.iter().enumerate() {
+            let text = format!("{} {choice}", if i == at { ">" } else { " " });
+            let blank = " ".repeat(22 - text.width());
+            out.push_str(&format!("\x1b[{};29H│{text}{blank}│", 11 + i));
+        }
+        out.push_str(&format!("\x1b[?25h\x1b[{};30H", 11 + at));
+        out.into_bytes()
+    }
+
     /// A redraw of the editor row with `line` and the cursor after it (the cells of one key's frame), ending as
     /// ratatui ends a frame: `CSI ?25h` and the CUP (r2 F1).
     pub(crate) fn editor(size: Size, line: &str) -> Vec<u8> {
@@ -657,6 +699,41 @@ mod tests {
             Size::parse("80x24").unwrap(),
             Size::parse("180x40").unwrap(),
         )
+    }
+
+    /// S3-A R4: the choice is the one both marks are on, in an open menu alone.
+    #[test]
+    fn t10s3a_the_menus_choice_is_where_both_its_marks_are() {
+        use super::testing::menu;
+        const CHOICES: [&str; 3] = ["脱离", "保留运行并退出", "取消 Run"];
+        let (small, _) = sizes();
+        let shown = |bytes: &[&[u8]]| {
+            let mut s = Screen::new(small).unwrap();
+            s.feed(&ratatui_frame(small, ""));
+            for b in bytes {
+                s.feed(b);
+            }
+            let choice = s.frame().and_then(menu_choice).map(str::to_owned);
+            for c in CHOICES {
+                let held = Predicate::Choice(c.into()).holds(&s);
+                assert_eq!(held, choice.as_deref() == Some(c), "{c}: {choice:?}");
+            }
+            choice
+        };
+        for (at, choice) in CHOICES.iter().enumerate() {
+            assert_eq!(shown(&[&menu(&CHOICES, at)]).as_deref(), Some(*choice));
+        }
+        assert_eq!(shown(&[]), None, "no menu");
+        // The mark on one row and the cursor on another, or in another column: no choice.
+        for cursor in ["\x1b[?25h\x1b[12;30H", "\x1b[?25h\x1b[11;31H"] {
+            let moved = shown(&[&menu(&CHOICES, 0), cursor.as_bytes()]);
+            assert_eq!(moved, None, "{cursor:?}");
+        }
+        // The rows of a menu without its title are text of another panel.
+        let untitled = shown(&[&menu(&CHOICES, 0), b"\x1b[10;1H\x1b[2K\x1b[?25h\x1b[11;30H"]);
+        assert_eq!(untitled, None);
+        // A frame that ended with the cursor hidden places nothing.
+        assert_eq!(shown(&[&menu(&CHOICES, 0), b"\x1b[?25l"]), None);
     }
 
     /// O2: `ab` and `ab ` show one row text; the cursor's column tells them apart.

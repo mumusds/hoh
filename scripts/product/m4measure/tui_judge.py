@@ -19,11 +19,10 @@ cache_clause: AC-064-02 "在途页≤2" and "初始不回放百万正文" as a c
     and attach to the first stable screen reads at most one getRun, <= 1000 descriptors and <= 4 MiB of body pages in
     all (re-reads after an eviction count: Q6 as S2A-R-104 states it), with no SSE replay that carries a body of an
     event at or before the attach head (Q6), the head a valid watermark (S2A-R-105).
-detach_clause: done_when "writer忙时脱离≤1s" (lead ruling Q11): 5 distinct samples (own id, own TUI: S2A-R-107), each
-    <= 1 s from the Enter on 脱离 to the later of the TUI's exit and the outer screen's restore, both after the Enter, on
-    the round's clocks (clock_check; S2A-R-106, DC-T10S2A-CLOCKS); each with its busy proof (the writer's lock held
-    across the sample, a SendInput outstanding at the Enter), else OBSERVATION_INVALID; no command but that one logical
-    SendInput (by command id; strict reading 3 as the lead refined it).
+detach_clause: done_when "writer忙时脱离≤1s" (S3-A ruling R4): eight distinct samples (own id, own TUI: S2A-R-107), each
+    <= 1 s from the Enter on 脱离 to the later of the TUI's own exit and the outer screen's restore, both after the Enter, on
+    the round's clocks (clock_check; S2A-R-106, DC-T10S2A-CLOCKS), with no command; at least five of them while the batch
+    task occupied the writer, read from the lock poller's raw journal and the block's parts, else OBSERVATION_INVALID.
 start_identity: lead ruling R-106: the reader of each sample's start_mono_ns is the outer timer (input) or the load
     agent (event), never the renderer; the timer, the renderer and the agent are three processes (S2A-R-101); the
     round's clocks pass clock_check, for both kinds (DC-T10S2A-CLOCKS).
@@ -50,6 +49,7 @@ derive.REQUIRED keeps TEST-015-05 and TEST-064-02 release None (NOT_DELIVERED), 
 fact that never becomes a test row; every result stays inside m4/tui-block/record.json until S4 wires the clauses.
 """
 from __future__ import annotations
+import bisect
 import itertools
 import math
 import judge
@@ -73,11 +73,16 @@ MAX_PAGE_LIMIT = 500
 PAGE_KINDS = ('descriptors', 'body')   # every page request counts toward the in-flight bound ("2 个在途页面请求")
 REQUEST_KINDS = PAGE_KINDS + ('run', 'events', 'command', 'other')
 
-# M4-T10 done_when "参考测量含writer忙时脱离≤1s"; CR-028 §5.1 "writer busy期间脱离 ≤1s"; lead ruling Q11: 5 samples, the
-# limit applies to each (max, not p95), a sample without busy proof is OBSERVATION_INVALID (FAIL, no retry over it).
+# M4-T10 done_when "参考测量含writer忙时脱离≤1s"; CR-028 §5.1 "writer busy期间脱离 ≤1s"; S3-A ruling R4: the limit applies to
+# each of the eight (max, not p95), DETACH_BUSY of them have both busy proofs, and no ninth is taken.
 DETACH_LIMIT_NS = 1_000_000_000
-DETACH_SAMPLES = 5
-DETACH_COMMAND = 'SendInput'   # the one logical command a detach sample carries: its outstanding SendInput
+DETACH_SAMPLES = 8
+DETACH_BUSY = 5
+DETACH_CHOICE = '脱离'
+# The poller's: state.db's WAL_WRITE_LOCK is byte 120 of the -shm file; polls of one hold at most 1 ms apart; the word at 3 ms.
+WRITE_BYTE = 120
+POLL_GAP_NS = 1_000_000
+HOLD_NS = 3_000_000
 
 # DC-T10S2A-CLOCKS D1 (lead ruling R-106's list): the outer timer (the driver), the counting proxy and the lock poller;
 # the load agent too when the round declares one (required_clock_sources). D2: names listed cut and capped.
@@ -517,42 +522,132 @@ def _clock_check(clocks, readers):
     return result('PASS', sources=sorted(k for k, v in clocks.items() if v is not None))
 
 
-# -- P11: writer-busy detach -----------------------------------------------------------------------------------------
-def detach_clause(samples: list[dict], clocks: dict, readers: dict) -> dict:
-    """The done_when "writer忙时脱离≤1s" reference samples (lead ruling Q11), each {id (the sample's own), tui {pid,
-    start_time} (the fresh TUI of this sample), enter_mono_ns (the Enter on 脱离), exit_mono_ns (the TUI's exit),
-    restore_mono_ns (the outer screen's ESC[?1049l), lock {held_from_mono_ns, held_until_mono_ns} (the lock poller's
-    contiguous span of the host's write lock), send_input {command_id, start_mono_ns, response_mono_ns or null} (the
-    logical SendInput: its command id, its first request's start, its first response), commands [{name, command_id}]
-    (every command request the TUI sent during the sample, transport retries included)}. `clocks`, `readers`: the
-    round's clock identities and the roles start_identity gets; the first check is clock_check(clocks, readers), its
-    FAIL returned as is (S2A-R-106, DC-T10S2A-CLOCKS D3: the round's clock sources in the module docstring).
+# -- P11: writer-busy detach (S3-A R4) ------------------------------------------------------------------------------
+def detach_clause(samples: list[dict], locks: dict, parts: list, clocks: dict, readers: dict) -> dict:
+    """The done_when "writer忙时脱离≤1s" reference samples (S3-A R4), each {id (the sample's own), tui {pid, start_time} (the
+    fresh TUI of this sample), choice (the menu's, under the cursor in the last complete frame before the Enter), poll (the
+    poll after which the poller gave its word), enter_mono_ns and entered_mono_ns (before and after the write of the Enter),
+    exit_mono_ns (the TUI's own end seen), restore_mono_ns (the outer screen's ESC[?1049l and the last byte after it), exit,
+    signal (how it ended), commands [{name, command_id}] (every command request this TUI ever sent), before and after
+    {start_mono_ns, end_mono_ns, watermark} (the Run's watermark read before its turn and after its end)}. `locks`: {host
+    (the host's pid), file (state.db-shm as /proc/locks names it), rows (lock_poll.py's journal, its values in order)};
+    `parts`: the seqs of the block's parts in the independent stream. `clocks`, `readers`: the round's clock identities and
+    the roles start_identity gets; the first check is clock_check(clocks, readers), its FAIL returned as is.
 
-    A sample without its id or a valid tui identity, or with a malformed time or command, is SAMPLE_INVALID. Distinct
-    observations (S2A-R-107): a sample whose id or TUI identity an earlier sample has is DETACH_SAMPLE_DUPLICATE and is
-    not counted. Both end points come after the Enter (exit > enter and restore > enter), else CLOCK_ORDER; the end is
-    the later of the two. Busy proof, else OBSERVATION_INVALID (FAIL; never skipped or retried over): the lock held from
-    at or before the Enter to at or after the end, and the SendInput started at or before the Enter and not answered by
-    then. Its commands are one logical command, that SendInput (strict reading 3 as the lead refined it: requests of
-    one command id count once, so a transport retry is no second command; a second command id or another command,
-    PauseRun or CancelRun, fails), else DETACH_COMMAND. Each sample's end - Enter <= 1 s (inclusive), else
-    DETACH_LATENCY. Exactly DETACH_SAMPLES samples, else DETACH_SAMPLE_COUNT. A reference sample of the release run
-    only: a debug run is never judged against the 1 s (done_when "普通debug不以1s抖动判失败")."""
-    return _guarded(_detach_clause, samples, clocks, readers)
+    A journal that is no poller's, or no part, is OBSERVATION_INVALID. A sample without its id or a valid tui identity, or
+    with a malformed fact, is SAMPLE_INVALID; one whose id or TUI identity an earlier sample has is DETACH_SAMPLE_DUPLICATE
+    (S2A-R-107). The end points come after the Enter, else CLOCK_ORDER; the end is the later of the two. The poller's word
+    was for this TUI, before the Enter, after a hold of HOLD_NS, else OBSERVATION_INVALID. The choice is 脱离, else
+    DETACH_CHOICE; the TUI exited 0 and by no signal, else DETACH_EXIT; it sent no command, else DETACH_COMMAND; end - Enter
+    <= 1 s (inclusive), else DETACH_LATENCY: each of these for EVERY sample, busy or not. Exactly DETACH_SAMPLES samples, else
+    DETACH_SAMPLE_COUNT. At least DETACH_BUSY of them busy, else OBSERVATION_INVALID. Busy is both: (a) one run of positive
+    polls, neighbours at most POLL_GAP_NS from the start of one to the end of the next, has a poll that ended by the Enter's
+    write and one that began after it; (b) a part of the block had committed before the Enter and another one did after the
+    end: at or below a watermark read before the one, above a watermark read after the other.
+    `observed` says of each sample its times, its holds and the poll gaps above POLL_GAP_NS from the Enter to the end, in ns
+    from the Enter. A reference sample of the release run only: a debug run is never judged against the 1 s (done_when
+    "普通debug不以1s抖动判失败")."""
+    return _guarded(_detach_clause, samples, locks, parts, clocks, readers)
 
 
-def _detach_clause(samples, clocks, readers):
+def _writes(text: str, host: int, file: str) -> bool:
+    """Whether a line of /proc/locks is the host's own granted, exclusive POSIX lock over the write byte of the file (a waiter's
+    line begins with `->`)."""
+    words = text.split()
+    return len(words) == 7 and words[:5] == ['POSIX', 'ADVISORY', 'WRITE', str(host), file] and words[5].isdigit() \
+        and int(words[5]) <= WRITE_BYTE and (words[6] == 'EOF' or (words[6].isdigit() and int(words[6]) >= WRITE_BYTE))
+
+
+def _lock_journal(locks) -> tuple:
+    """lock_poll.py's journal read again: ([(begin, end, held)] of its polls, {poll: (the TUI it gave its word for, when)})."""
+    host, file, rows = locks['host'], locks['file'], locks['rows']
+    if not _int(host) or not _text(file) or not isinstance(rows, list):
+        raise ValueError('lock journal: a host, a file and rows')
+    sets, polls, words, armed = [], [], {}, None
+    for index, row in enumerate(rows):
+        last = polls[-1][1] if polls else 0
+        if isinstance(row, list) and len(row) == 3 and all(map(_int, row)) and last <= row[0] <= row[1] \
+                and 0 <= row[2] < len(sets):
+            polls.append((row[0], row[1], sets[row[2]]))
+        elif isinstance(row, dict) and set(row) == {'set', 'locks'} and _int(row['set']) and row['set'] == len(sets) \
+                and isinstance(row['locks'], list) and all(isinstance(x, str) for x in row['locks']):
+            sets.append(any(_writes(x, host, file) for x in row['locks']))
+        elif isinstance(row, dict) and set(row) == {'arm', 'mono_ns'} and _int(row['arm']) and _int(row['mono_ns']) \
+                and armed is None:
+            armed = row['arm']
+        elif isinstance(row, dict) and set(row) == {'edge', 'poll', 'mono_ns'} and _int(row['mono_ns']) and armed is not None \
+                and row['edge'] == armed and row['poll'] == len(polls) - 1 and row['mono_ns'] >= last:
+            words[row['poll']], armed = (armed, row['mono_ns']), None
+        else:
+            raise ValueError(f'lock journal: row {index} is none of the poller\'s')
+    if not polls:
+        raise ValueError('lock journal: no poll')
+    return polls, words
+
+
+def _holds(polls) -> list:
+    """The runs of positive polls, each (its first poll, its last one)."""
+    runs = []
+    for k, (_, end, held) in enumerate(polls):
+        if held and runs and runs[-1][1] == k - 1 and end - polls[k - 1][0] <= POLL_GAP_NS:
+            runs[-1][1] = k
+        elif held:
+            runs.append([k, k])
+    return runs
+
+
+def _worded(sample, polls, words) -> bool:
+    """Whether the poller gave its word for this TUI at the poll the driver's Enter names, before that Enter, the lock seen held at
+    each poll of HOLD_NS before it."""
+    who, at = words.get(sample['poll'], (None, None))
+    if who != sample['tui']['pid'] or at > sample['enter_mono_ns']:
+        return False
+    first = sample['poll']
+    while first > 0 and polls[first - 1][2]:
+        first -= 1
+    return polls[sample['poll']][2] and polls[sample['poll']][0] - polls[first][0] >= HOLD_NS
+
+
+def _observed(sample, polls, runs, parts) -> dict:
+    enter, entered = sample['enter_mono_ns'], sample['entered_mono_ns']
+    end = max(sample['exit_mono_ns'], sample['restore_mono_ns'])
+    spans = [(polls[i][0], polls[j][1]) for i, j in runs]
+    across = [span for (i, j), span in zip(runs, spans) if polls[i][1] <= enter and polls[j][0] >= entered]
+    apart = [(polls[k - 1][0], polls[k][1]) for k in range(1, len(polls)) if polls[k][1] >= enter and polls[k - 1][0] <= end]
+    before, after = sample['before'], sample['after']
+    done = bisect.bisect_right(parts, before['watermark']) if before['end_mono_ns'] <= enter else 0
+    left = len(parts) - bisect.bisect_right(parts, after['watermark']) if after['start_mono_ns'] >= end else 0
+
+    def since(spans):
+        return [[a - enter, b - enter] for a, b in spans]
+    return dict(id=sample['id'], duration_ns=end - enter, exit_ns=sample['exit_mono_ns'] - enter,
+                restore_ns=sample['restore_mono_ns'] - enter, busy=bool(across) and done > 0 and left > 0,
+                hold=since(across)[0] if across else None, holds=since([s for s in spans if s[1] >= enter and s[0] <= end]),
+                gaps=since([g for g in apart if g[1] - g[0] > POLL_GAP_NS]), max_gap_ns=max((b - a for a, b in apart), default=None),
+                parts_before=done, parts_after=left)
+
+
+def _sample_shaped(s) -> bool:
+    return isinstance(s, dict) and _text(s.get('id')) and _identity(s.get('tui')) is not None \
+        and all(_int(s.get(k)) for k in ('poll', 'enter_mono_ns', 'entered_mono_ns', 'exit_mono_ns', 'restore_mono_ns')) \
+        and all(s.get(k) is None or _int(s[k]) for k in ('exit', 'signal')) and isinstance(s.get('commands'), list) \
+        and all(isinstance(c, dict) and _text(c.get('name')) and _text(c.get('command_id')) for c in s['commands']) \
+        and all(isinstance(s.get(k), dict) and all(_int(s[k].get(x)) for x in ('start_mono_ns', 'end_mono_ns', 'watermark'))
+                for k in ('before', 'after'))
+
+
+def _detach_clause(samples, locks, parts, clocks, readers):
     check = clock_check(clocks, readers)
     if check['status'] != 'PASS':
         return check
     if not isinstance(samples, list):
         raise TypeError('samples: a list')
-    durations, ids, tuis = [], {}, {}
+    if not isinstance(parts, list) or not parts or not all(map(_int, parts)) or any(a >= b for a, b in zip(parts, parts[1:])):
+        raise ValueError('parts: the block\'s seqs in order')
+    polls, words = _lock_journal(locks)
+    ids, tuis = {}, {}
     for index, s in enumerate(samples):
-        if not isinstance(s, dict) or not _text(s.get('id')) or _identity(s.get('tui')) is None \
-                or any(not _int(s.get(k)) for k in ('enter_mono_ns', 'exit_mono_ns', 'restore_mono_ns')) \
-                or not isinstance(s.get('commands'), list) \
-                or any(not isinstance(c, dict) or not _text(c.get('name')) or not _text(c.get('command_id')) for c in s['commands']):
+        if not _sample_shaped(s):
             return result('FAIL', 'SAMPLE_INVALID', sample=index)
         tui = _identity(s['tui'])
         for same, seen, key in (('id', ids, s['id']), ('tui', tuis, tui)):
@@ -560,27 +655,30 @@ def _detach_clause(samples, clocks, readers):
                 return result('FAIL', 'DETACH_SAMPLE_DUPLICATE', sample=index, of=seen[key], same=same)
         ids[s['id']], tuis[tui] = index, index
         enter = s['enter_mono_ns']
-        if s['exit_mono_ns'] <= enter or s['restore_mono_ns'] <= enter:
+        if s['exit_mono_ns'] <= enter or s['restore_mono_ns'] <= enter or s['entered_mono_ns'] < enter:
             return result('FAIL', 'CLOCK_ORDER', sample=index)
-        end = max(s['exit_mono_ns'], s['restore_mono_ns'])
-        lock, send = s.get('lock'), s.get('send_input')
-        if not isinstance(lock, dict) or not _int(lock.get('held_from_mono_ns')) or not _int(lock.get('held_until_mono_ns')) \
-                or not (lock['held_from_mono_ns'] <= enter and lock['held_until_mono_ns'] >= end):
-            return result('FAIL', 'OBSERVATION_INVALID', sample=index, busy='lock not held across the sample')
-        if not isinstance(send, dict) or not _text(send.get('command_id')) or not _int(send.get('start_mono_ns')) \
-                or not (send.get('response_mono_ns') is None or _int(send['response_mono_ns'])) \
-                or not (send['start_mono_ns'] <= enter and (send['response_mono_ns'] is None or send['response_mono_ns'] > enter)):
-            return result('FAIL', 'OBSERVATION_INVALID', sample=index, busy='no SendInput outstanding at the Enter')
-        logical = {(c['name'], c['command_id']) for c in s['commands']}
-        if logical != {(DETACH_COMMAND, send['command_id'])}:
-            return result('FAIL', 'DETACH_COMMAND', sample=index,
-                          commands=sorted(f'{n[:40]}:{i[:80]}' for n, i in logical)[:10])
-        if end - enter > DETACH_LIMIT_NS:
-            return result('FAIL', 'DETACH_LATENCY', sample=index, duration_ns=end - enter, limit_ns=DETACH_LIMIT_NS)
-        durations.append(end - enter)
+        if not _worded(s, polls, words):
+            return result('FAIL', 'OBSERVATION_INVALID', sample=index, error='no word of the lock poller for this Enter')
+    runs = _holds(polls)
+    observed = [_observed(s, polls, runs, parts) for s in samples]
+    for index, (s, seen) in enumerate(zip(samples, observed)):
+        if s['choice'] != DETACH_CHOICE:
+            return result('FAIL', 'DETACH_CHOICE', sample=index, choice=str(s['choice'])[:40], observed=observed)
+        if (s['exit'], s['signal']) != (0, None):
+            return result('FAIL', 'DETACH_EXIT', sample=index, exit=s['exit'], signal=s['signal'], observed=observed)
+        if s['commands']:
+            return result('FAIL', 'DETACH_COMMAND', sample=index, observed=observed, commands=sorted(
+                {f"{c['name'][:40]}:{c['command_id'][:80]}" for c in s['commands']})[:10])
+        if seen['duration_ns'] > DETACH_LIMIT_NS:
+            return result('FAIL', 'DETACH_LATENCY', sample=index, duration_ns=seen['duration_ns'], limit_ns=DETACH_LIMIT_NS,
+                          observed=observed)
     if len(samples) != DETACH_SAMPLES:
-        return result('FAIL', 'DETACH_SAMPLE_COUNT', count=len(samples), required=DETACH_SAMPLES)
-    return result('PASS', samples=len(durations), max_ns=max(durations), limit_ns=DETACH_LIMIT_NS)
+        return result('FAIL', 'DETACH_SAMPLE_COUNT', count=len(samples), required=DETACH_SAMPLES, observed=observed)
+    busy = sum(o['busy'] for o in observed)
+    facts = dict(samples=len(samples), busy=busy, observed=observed)
+    if busy < DETACH_BUSY:
+        return result('FAIL', 'OBSERVATION_INVALID', required=DETACH_BUSY, **facts)
+    return result('PASS', max_ns=max(o['duration_ns'] for o in observed), limit_ns=DETACH_LIMIT_NS, **facts)
 
 
 # -- R-106: who read start_mono_ns ----------------------------------------------------------------------------------

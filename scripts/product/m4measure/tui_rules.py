@@ -4,8 +4,8 @@ A1.9, C9): the reduced run protocol, and where each Model field and each convert
 R4: the lines outside the replayed sections (schema.rs LINES' class D, and `stop` and `hangup` of a driver that never got
 its release) are written by the producers' main threads; the replay holds each to its record's bytes but re-executes no
 code that orders them. `R4` is the one table of what they must be: each row names the lines it covers and is a named
-refusal (`R4 <name>: ...`). Inside a section nothing is restated here: its control flow is re-executed (A1.9). The
-detach's kinds (enter, restore, lock_held, lock_free) stay reserved for S3-A (A1.10): no row asks for one.
+refusal (`R4 <name>: ...`). Inside a section nothing is restated here: its control flow is re-executed (A1.9),
+the detach's (enter, entered, restore, left: S3-A R4) as every other one's.
 
 BOUNDS: the time each producer allows a step of its lifecycle (Amendment 8 C18), each a row of R4. The producer's clock starts
 after the line the row counts from, so a step that ended just before the producer's deadline may be a run to the producer and
@@ -66,10 +66,10 @@ class Bound:
 
 BOUNDS = {
     'proxy.stop_bound': Bound('proxy:stop', 'proxy:relay_end', 5 * SECOND, 'proxy.rs:104'),
-    'driver.ready_bound': Bound('driver:plan', 'driver:proxy', 30 * SECOND, 'tui.rs:1626'),
-    'driver.release_bound': Bound('driver:proxy', 'driver:release', 600 * SECOND, 'tui.rs:1581'),
-    'driver.tui_exit_bound': Bound('driver:hangup', 'driver:tui_exit', 10 * SECOND, 'tui.rs:1657'),
-    'driver.proxy_exit_bound': Bound('driver:tui_exit', 'driver:proxy_exit', 60 * SECOND, 'tui.rs:1668'),
+    'driver.ready_bound': Bound('driver:plan', 'driver:proxy', 30 * SECOND, 'tui.rs:1681'),
+    'driver.release_bound': Bound('driver:proxy', 'driver:release', 600 * SECOND, 'tui.rs:1636'),
+    'driver.tui_exit_bound': Bound('driver:hangup', 'driver:tui_exit', 10 * SECOND, 'tui.rs:1728'),
+    'driver.proxy_exit_bound': Bound('driver:tui_exit', 'driver:proxy_exit', 60 * SECOND, 'tui.rs:1743'),
 }
 
 
@@ -98,9 +98,9 @@ class Step:
 # B8: the hangup, the TUI's end, the proxy's stop on the driver's signal, the socket's names back, the proxy's exit line
 # after its write-out, and the driver's line once it reaped the proxy. Each step causes the next one, so on one
 # CLOCK_MONOTONIC (run.boot) no stamp is before the one of the step it follows.
-STOP_ORDER = (Step('driver:hangup', 'tui.rs:1325'), Step('driver:tui_exit', 'tui.rs:1658'), Step('proxy:stop', 'proxy.rs:328'),
-              Step('proxy:swap_back', 'proxy.rs:343'), Step('proxy:exit', 'proxy.rs:362'),
-              Step('driver:proxy_exit', 'tui.rs:1669'))
+STOP_ORDER = (Step('driver:hangup', 'tui.rs:1329'), Step('driver:tui_exit', 'tui.rs:1729'), Step('proxy:stop', 'proxy.rs:329'),
+              Step('proxy:swap_back', 'proxy.rs:344'), Step('proxy:exit', 'proxy.rs:363'),
+              Step('driver:proxy_exit', 'tui.rs:1722'))
 
 
 @dataclass(frozen=True)
@@ -173,7 +173,7 @@ def _registered(logs):
         raise at('driver', seen, 'the registered TUI is not the one published (R-509)')
 
 
-AFTER_HANGUP = ('tui_exit', 'lock_free', 'proxy_exit', 'exit')   # lock_free: S3-A's poller may see the release late
+AFTER_HANGUP = ('tui_exit', 'proxy_exit', 'exit')
 
 
 def _hangup(logs):
@@ -224,7 +224,7 @@ def _bounded(name: str) -> Callable:
 def _tui_exit_bound(logs):
     line = logs.one('driver', 'tui_exit')
     if line['killed'] is not False:
-        raise at('driver', line, 'the TUI was killed: it did not end within its bound (tui.rs:1657)')
+        raise at('driver', line, 'the TUI was killed: it did not end within its bound (tui.rs:1728)')
     _bounded('driver.tui_exit_bound')(logs)
 
 
@@ -255,9 +255,11 @@ def _run_window(logs):
     if not (logs.one('driver', 'begin').mono_ns <= first.mono_ns <= logs.one('driver', 'proxy').mono_ns
             and last.mono_ns <= logs.one('driver', 'proxy_exit').mono_ns):
         raise Refused("run.window: the proxy log lies outside the driver's start and its proxy's exit")
-    spawned = logs.one('driver', 'attach').mono_ns
+    spawned, others = logs.one('driver', 'attach').mono_ns, set()
+    if logs.all('driver', 'enter'):                 # the eight detached share one proxy: another TUI may be there before
+        others = {line['peer'] for line in logs.all('proxy', 'accept')} - {logs.one('driver', 'registered')['pid'], None}
     for line in logs.all('proxy', 'accept'):
-        if line.mono_ns < spawned:
+        if line.mono_ns < spawned and line['peer'] not in others:
             raise Refused(f'run.window: proxy line {line.seq} (accept): a connection before the TUI was spawned')
 
 
@@ -348,9 +350,6 @@ _INPUT = ('driver:input.seq', 'driver:phase.seq')
 # An input that is no reach, seen and confirmed.
 _CONFIRMED = ('driver:outcome.status', 'driver:check.ok', 'driver:input.single_line', 'driver:plan.bound_ns',
               'driver:input.key')
-_COMMANDS = ('proxy:request.method', 'proxy:request.path', 'proxy:request.mono_ns', 'proxy:response.mono_ns',
-             'proxy:body_end.mono_ns', 'proxy:client_close.mono_ns', 'proxy:client_shut.mono_ns',
-             'proxy:relay_end.mono_ns', 'driver:enter.mono_ns', 'driver:tui_exit.mono_ns', 'driver:restore.mono_ns')
 TRACE = {
     'Source.replay_sha256': From('D', ('record:replay_sha256',)),
     'Source.executable_sha256': From('D', ('record:executable_sha256',)),
@@ -359,6 +358,7 @@ TRACE = {
     'Model.tui': From('R', ('driver:registered.pid', 'driver:registered.start_time')),
     'Model.proxy': From('D', ('driver:proxy.pid', 'driver:proxy.start_time')),
     'Model.boot': From('D', ('driver:begin.boot_id', 'driver:begin.time_ns')),
+    'Model.peers': From('D', ('proxy:accept.peer',)),
     'Attach.start': From('R', ('driver:attach.mono_ns',)),
     'Attach.first_screen': From('R', ('driver:frame.mono_ns',), ('driver:outcome.of',)),
     'Attach.first_screen_read': From('R', ('driver:out.read_ns',), ('driver:outcome.of',)),
@@ -366,7 +366,7 @@ TRACE = {
     'Attach.child_pid': From('R', ('driver:child.pid',)),
     'Attach.head_seq': From('R', ('proxy:body_end.watermark',), (
         'proxy:request.method', 'proxy:request.path', 'proxy:request.mono_ns', 'proxy:response.status',
-        'driver:attach.mono_ns', 'driver:settle.stable_mono_ns')),
+        'driver:attach.mono_ns', 'driver:settle.stable_mono_ns', 'proxy:accept.peer', 'driver:registered.pid')),
     'Request.conn': From('D', ('proxy:accept.seq',)),
     'Request.seq': From('R', ('proxy:request.seq',)),
     'Request.kind': From('R', ('proxy:request.method', 'proxy:request.path')),
@@ -389,6 +389,7 @@ TRACE = {
     'Request.command': From('R', ('proxy:command.name', 'proxy:command.command_id')),
     'Request.upload_done': From('R', ('proxy:host_write.mono_ns',), ('proxy:host_write.offset',
                                                                      'proxy:request_head.length')),
+    'Request.peer': From('D', ('proxy:accept.peer',)),
     'Event.request': From('R', ('proxy:request.seq',), ('proxy:event.of',)),
     'Event.seq': From('R', ('proxy:event.id',), ('proxy:event.event_seq',)),
     'Event.text_bytes': From('R', ('proxy:event.text_bytes',)),
@@ -429,14 +430,15 @@ TRACE = {
     'Model.paced': From('R', ('driver:phase.size', 'driver:input.mono_ns', 'driver:frame.mono_ns'), (
         'driver:input.key', 'driver:outcome.of')),
     'Detach.exit': From('D', ('driver:tui_exit.mono_ns',)),
-    # S3-A's kinds: no S2-B run writes them, so each is None (A1.10); their class is theirs to declare with the line.
-    'Detach.enter': From('S3-A', ('driver:enter.mono_ns',)),
-    'Detach.restore': From('S3-A', ('driver:restore.mono_ns',)),
-    'Detach.lock_from': From('S3-A', ('driver:lock_held.mono_ns',), ('driver:lock_free.seq',)),
-    'Detach.lock_until': From('S3-A', ('driver:lock_free.mono_ns',), ('driver:lock_held.seq',)),
-    'Detach.commands': From('R', ('proxy:command.name', 'proxy:command.command_id'), _COMMANDS),
-    'Detach.send_input': From('R', ('proxy:command.command_id', 'proxy:request.mono_ns', 'proxy:response.mono_ns'),
-                              _COMMANDS + ('proxy:command.name',)),
+    # The detach's lines (S3-A R4): None in a run without one.
+    'Detach.enter': From('R', ('driver:enter.mono_ns',)),
+    'Detach.entered': From('R', ('driver:entered.mono_ns',)),
+    'Detach.choice': From('R', ('driver:enter.choice',)),
+    'Detach.poll': From('R', ('driver:enter.poll',)),
+    'Detach.restore': From('R', ('driver:restore.mono_ns', 'driver:out.mono_ns')),
+    'Detach.left': From('R', ('driver:left.mono_ns',)),
+    'Detach.code': From('R', ('driver:left.exit',)),
+    'Detach.signal': From('R', ('driver:left.signal',)),
 }
 
 # Each converter's outputs (list places and id or size keys left out), each with the Model fields it is computed from. A
@@ -465,11 +467,12 @@ OUTPUTS = {
            for group in ('attempts', 'by_id.attempts') for k, v in _ATTEMPT.items()},
         'by_id.name': _WHEN, 'by_id.command_id': _WHEN},
     'detach_sample': {
-        'id': ('Model.boot', 'Model.driver'), 'tui.pid': ('Model.tui',), 'tui.start_time': ('Model.tui',),
-        'enter_mono_ns': ('Detach.enter',), 'exit_mono_ns': ('Detach.exit',), 'restore_mono_ns': ('Detach.restore',),
-        'lock.held_from_mono_ns': ('Detach.lock_from',), 'lock.held_until_mono_ns': ('Detach.lock_until',),
-        'send_input': ('Detach.send_input',), 'commands': ('Detach.commands',)},
-    'detach_verdict': {'detach_clause': ('detach_sample()', 'Model.driver', 'Model.tui', 'Model.proxy', 'Model.boot')},
+        'id': ('Model.boot', 'Model.tui'), 'tui.pid': ('Model.tui',), 'tui.start_time': ('Model.tui',),
+        'choice': ('Detach.choice',), 'poll': ('Detach.poll',), 'enter_mono_ns': ('Detach.enter',),
+        'entered_mono_ns': ('Detach.entered',), 'exit_mono_ns': ('Detach.left',), 'restore_mono_ns': ('Detach.restore',),
+        'exit': ('Detach.code',), 'signal': ('Detach.signal',), 'commands': _WHEN + ('Request.peer', 'Model.tui')},
+    'detach_verdict': {'detach_clause': ('detach_sample()', 'Model.driver', 'Model.tui', 'Model.proxy', 'Model.boot',
+                                         'Model.peers', 'Source.captures')},
     'input_samples': {
         'samples.kind': (), 'samples.clock': (), 'samples.size': ('Sample.size',), 'samples.id': ('Sample.id',),
         'samples.start_mono_ns': ('Sample.start',), 'samples.visible_mono_ns': ('Sample.visible',),

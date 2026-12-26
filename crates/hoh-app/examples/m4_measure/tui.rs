@@ -51,7 +51,7 @@
 //! fields, `of` the earlier line it belongs to. No line stores a duration, an end, a total, a count or a summary; the kinds and fields
 //! are listed in docs/m4-fixture-verification.md and declared in `tui_path.GRAMMAR['driver']`: begin (identity, boot
 //! id, time namespace), plan, proxy, release, phase, attach, child, out, frame, outcome, timeout, settle, check, tui,
-//! registered, input, hangup, tui_exit, proxy_exit, stop, exit (enter, restore, lock_held and lock_free are S3-A's).
+//! registered, input, hangup, tui_exit, proxy_exit, stop, exit, and a detach's enter, entered, restore, left.
 //!
 //! Plans (O5): edit units on ASCII text. Without `--plan`, per size whole units until `--inputs N` inputs (the resize
 //! counts as the second size's first): `m4in:<u>` typed, Ctrl+J, Backspace (rejoins the line: a doubled Ctrl+J shows
@@ -792,6 +792,8 @@ pub struct Section<'e, E: Env> {
     phase_line: Option<u64>,
     /// The input whose outcome is pending: frames are its (else the current phase's).
     awaiting: Option<u64>,
+    /// The last complete frame's line.
+    last_frame: Option<u64>,
     draft: Draft,
     expect: Option<Expect>,
 }
@@ -835,6 +837,7 @@ impl<'e, E: Env> Section<'e, E> {
             child_pid: None,
             phase_line: None,
             awaiting: None,
+            last_frame: None,
             draft: Draft::default(),
             expect: None,
         })
@@ -1011,6 +1014,7 @@ impl<'e, E: Env> Section<'e, E> {
                 json!({"end": frame.end.name(), "size": frame.size.name(),
                        "cursor": [frame.cursor.0, frame.cursor.1], "editor": frame.editor_row(), "event_seq": frame.event_seq()}),
             );
+            self.last_frame = Some(seq);
             out.push((frame, seq, at));
         }
         out
@@ -1339,6 +1343,9 @@ struct Driver {
     proxy_line: Option<u64>,
     /// The PTY was opened (a failure before the release closed it again).
     opened: bool,
+    /// The measured host's token, and the plan's bytes.
+    token: Vec<u8>,
+    plan: Vec<u8>,
 }
 
 /// A plan file that holds the token, as bytes or in a string, is refused before measuring (B3: the plan file is an
@@ -1394,7 +1401,38 @@ const INPUTS_MAX: u64 = 1_000_000;
 /// The `tui` command ([`OPTIONS`]).
 pub fn run(argv: &[String]) -> R<i32> {
     let opts = Opts::parse(argv, &OPTIONS)?;
-    // B3: no core dump of the buffers; a panic names its place only.
+    let term = process()?;
+    let dir = PathBuf::from(opts.get("dir")?);
+    let project = PathBuf::from(opts.get("project")?);
+    // B9: the plan is a file before the release, a generated one too; the section reads it back by its digest.
+    let plan = || match opts.opt("plan") {
+        Some(plan) => Ok(std::fs::read(plan)?),
+        None => {
+            let sizes = opts
+                .opt("sizes")
+                .unwrap_or("80x24,180x40")
+                .split(',')
+                .map(Size::parse)
+                .collect::<Result<Vec<_>, _>>()?;
+            let inputs = usize::try_from(opts.num("inputs", 20))?;
+            let phases = default_plan(&sizes, inputs, opts.given("submits"));
+            Ok(plan_value(&phases).to_string().into_bytes())
+        }
+    };
+    let (mut d, start) = Driver::admitted(&opts, dir, &project, term, plan)?;
+    let live = d.prepare(&opts, &project, start);
+    let (code, child) = d.attend(live)?;
+    d.tear_down(child);
+    let refused = std::fs::read(d.dir.join(proxy_env::TOKEN_VERDICT)).unwrap_or_default();
+    Ok(d.finish(code, &refused, opts.opt("pause-write-out").map(Path::new)))
+}
+
+/// The TUI's child still to be reaped, and its `child` line.
+type Spawned = (Child, Option<u64>);
+
+/// What every driver process is: no core dump of the buffers and a panic that names its place only (B3), a flag its signals
+/// raise.
+fn process() -> R<Arc<AtomicBool>> {
     rustix::process::setrlimit(
         rustix::process::Resource::Core,
         rustix::process::Rlimit {
@@ -1416,147 +1454,152 @@ pub fn run(argv: &[String]) -> R<i32> {
     ] {
         signal_hook::flag::register(signal, Arc::clone(&term))?;
     }
-    let dir = PathBuf::from(opts.get("dir")?);
-    let project = PathBuf::from(opts.get("project")?);
-    // C12.3: no report of an earlier replay stands beside this run, and none is left by it: the driver and its proxy
-    // (`--no-report`) write none, whole or not; the orchestrator's `m4_measure replay` after a whole run does.
-    removed(&dir.join(proxy_env::REPLAY))?;
-    // B3: the measured host's token, from the file its client reads it from; an unusable one is refused here.
-    let token = read_token(&project.join(".hoh/host.json"))?;
-    let cap = usize::try_from(opts.num("capture-cap", tui_env::CAP as u64))?;
-    // B9: the plan is a file before the release, a generated one too; the section reads it back by its digest.
-    let plan = match opts.opt("plan") {
-        Some(plan) => std::fs::read(plan)?,
-        None => {
-            let sizes = opts
-                .opt("sizes")
-                .unwrap_or("80x24,180x40")
-                .split(',')
-                .map(Size::parse)
-                .collect::<Result<Vec<_>, _>>()?;
-            let inputs = usize::try_from(opts.num("inputs", 20))?;
-            let phases = default_plan(&sizes, inputs, opts.given("submits"));
-            plan_value(&phases).to_string().into_bytes()
+    Ok(term)
+}
+
+impl Driver {
+    /// One attach before its terminal: its plan admitted and sealed, its first two lines.
+    fn admitted(
+        opts: &Opts,
+        dir: PathBuf,
+        project: &Path,
+        term: Arc<AtomicBool>,
+        plan: impl FnOnce() -> R<Vec<u8>>,
+    ) -> R<(Driver, Start)> {
+        // C12.3: no report of an earlier replay stands beside this run, and none is left by it: the driver and its proxy
+        // (`--no-report`) write none, whole or not; the orchestrator's `m4_measure replay` after a whole run does.
+        removed(&dir.join(proxy_env::REPLAY))?;
+        // B3: the measured host's token, from the file its client reads it from; an unusable one is refused here.
+        let token = read_token(&project.join(".hoh/host.json"))?;
+        let cap = usize::try_from(opts.num("capture-cap", tui_env::CAP as u64))?;
+        let plan = plan()?;
+        let value = serde_json::from_slice(&plan)?;
+        // The option's use is a fact of its own (R-1600): its value may equal the production cap. The parser's presence bit
+        // (R-1703), never derived from a value.
+        let cap_option = opts.given("capture-cap");
+        let off = opts.given("no-capture");
+        let store = Arc::new(Store::new(cap, cap_option, &token).without_capture(off));
+        // C7.4: a refusal before anything is measured leaves its verdict, the only file.
+        let refuse = |why: &str| -> R<(Driver, Start)> {
+            store.protocol_hit(Reason::TokenInPlan, tui_env::PLAN, None);
+            store.refuse(&dir, Some("driver"))?;
+            Err(format!("token_in_plan: {why}").into())
+        };
+        // Before the parse: its refusals name the value they refuse.
+        if plan_holds(&token, &plan, &value) {
+            return refuse("the plan holds the host's token");
         }
-    };
-    let value = serde_json::from_slice(&plan)?;
-    // The option's use is a fact of its own (R-1600): its value may equal the production cap. The parser's presence bit
-    // (R-1703), never derived from a value.
-    let cap_option = opts.given("capture-cap");
-    let off = opts.given("no-capture");
-    let store = Arc::new(Store::new(cap, cap_option, &token).without_capture(off));
-    // C7.4: a refusal before anything is measured leaves its verdict, the only file.
-    let refuse = |why: &str| -> R<i32> {
-        store.protocol_hit(Reason::TokenInPlan, tui_env::PLAN, None);
-        store.refuse(&dir, Some("driver"))?;
-        Err(format!("token_in_plan: {why}").into())
-    };
-    // Before the parse: its refusals name the value they refuse.
-    if plan_holds(&token, &plan, &value) {
-        return refuse("the plan holds the host's token");
-    }
-    let program = Program::parse(&plan, &value)?;
-    program.validate_options(&opts, &project)?;
-    if program.types(&token) {
-        return refuse("the plan types the host's token");
-    }
-    // Each at most STAMP_MAX by its option's row.
-    let duration = |name: &str, default: u64, unit: u64| {
-        i64::try_from(opts.num(name, default).saturating_mul(unit))
-    };
-    let start = Start {
-        plan_len: plan.len() as u64,
-        plan_sha256: digest(&plan),
-        bound_ns: duration("bound-ms", 2000, NS_OF_MS)?,
-        settle_ns: duration("settle-ms", 300, NS_OF_MS)?,
-        first_screen_ns: duration("first-screen-s", 60, NS_OF_S)?,
-        size: program.first()?,
-    };
-    if let Err(e) = store.write_proved(&dir.join(tui_env::PLAN), &plan) {
-        store.refuse(&dir, Some("driver"))?;
-        return Err(e.into());
-    }
-    let mut d = Driver {
-        store,
-        term,
-        timer: identity(std::process::id())?,
-        proxy: None,
-        proxy_line: None,
-        opened: false,
-        dir,
-    };
-    let c = clock()?;
-    d.line(
+        let program = Program::parse(&plan, &value)?;
+        program.validate_options(opts, project)?;
+        if program.types(&token) {
+            return refuse("the plan types the host's token");
+        }
+        // Each at most STAMP_MAX by its option's row.
+        let duration = |name: &str, default: u64, unit: u64| {
+            i64::try_from(opts.num(name, default).saturating_mul(unit))
+        };
+        let start = Start {
+            plan_len: plan.len() as u64,
+            plan_sha256: digest(&plan),
+            bound_ns: duration("bound-ms", 2000, NS_OF_MS)?,
+            settle_ns: duration("settle-ms", 300, NS_OF_MS)?,
+            first_screen_ns: duration("first-screen-s", 60, NS_OF_S)?,
+            size: program.first()?,
+        };
+        if let Err(e) = store.write_proved(&dir.join(tui_env::PLAN), &plan) {
+            store.refuse(&dir, Some("driver"))?;
+            return Err(e.into());
+        }
+        let d = Driver {
+            store,
+            term,
+            timer: identity(std::process::id())?,
+            proxy: None,
+            proxy_line: None,
+            opened: false,
+            dir,
+            token,
+            plan,
+        };
+        let c = clock()?;
+        d.line(
         "begin",
         None,
         json!({"pid": d.timer["pid"], "start_time": d.timer["start_time"], "boot_id": c["boot_id"],
                "time_ns": c["time_ns"], "capture": d.store.arm(), "capture_cap": cap, "cap_option": cap_option}),
     );
-    d.line(
-        "plan",
-        Some(0),
-        json!({"bound_ns": start.bound_ns, "settle_ns": start.settle_ns}),
-    );
-    let (code, child) = match d.prepare(&opts, &project, start) {
-        Ok(live) => {
-            let ended = Section::new(&live)?.run();
-            (
-                ended.code,
-                live.take_child().map(|child| (child, ended.child_line)),
-            )
-        }
-        Err(e) => {
-            let (why, code) = stopped(&*e);
-            d.line("stop", None, json!({"why": why}));
-            d.line("hangup", Some(0), json!({"master_closed": d.opened}));
-            (code, None)
-        }
-    };
-    d.tear_down(child);
-    // C9.5 (R-1605): the proxy has ended; a file it refused for the token leaves no content of the driver's either.
-    let refused = std::fs::read(d.dir.join(proxy_env::TOKEN_VERDICT)).unwrap_or_default();
-    d.store.adopt_refusal(&refused);
-    // B8: the write-out after the TUI's and the proxy's ends; then the exit line, the last (proxy_env.rs, C5.2).
-    let journal = d.dir.join(tui_env::JOURNAL);
-    let output = Output {
-        producer: Some("driver"),
-        files: &[(tui_env::PTY, tui_env::PTY_NAME)],
-        calls: tui_env::CALLS,
-        report: None,
-        statuses: [code, if code == 0 { 1 } else { code }],
-        complete: true,
-        pause: opts.opt("pause-write-out").map(Path::new),
-        dry: &|calls, files, live, scan| {
-            crate::tui_replay::dry(calls, &files[0], &plan, live, scan)
-        },
-    };
-    let (out, exit) = proxy_env::append_line(&d.store, &journal, "exit", |line| {
-        let out = proxy_env::write_out_as(&output, &d.store, &token, &d.dir, &journal, line);
-        let exit = out.exit.clone();
-        (out, exit)
-    });
-    let status = proxy_env::unsealed(&d.dir, proxy_env::DRIVER_INVALID, None, &out, &exit, &token);
-    drop(token);
-    if status != code || !out.errors.is_empty() || !matches!(exit, Ok(true)) {
-        eprintln!(
-            "m4_measure tui: incomplete evidence: exit status {}, the run's {code}, write-out errors {:?}, exit line \
-             appended {:?}, capture overflow {}, token verdict {:?} (occurrences {}, decoded {}, files {}), dry replay \
-             refused by {:?}",
-            status,
-            out.errors,
-            exit.map_err(|e| e.kind()),
-            out.overflow,
-            tags(&out.reasons),
-            out.masked.elsewhere + out.masked.residual,
-            out.masked.decoded,
-            out.masked.protocol,
-            out.invalid,
+        d.line(
+            "plan",
+            Some(0),
+            json!({"bound_ns": start.bound_ns, "settle_ns": start.settle_ns}),
         );
+        Ok((d, start))
     }
-    Ok(status)
-}
 
-impl Driver {
+    /// The section over the prepared terminal, or the lines of an attach that never got its release: the run's exit code, and
+    /// the TUI's child with its `child` line, still to be reaped.
+    fn attend(&self, live: R<Live>) -> R<(i32, Option<Spawned>)> {
+        match live {
+            Ok(live) => {
+                let ended = Section::new(&live)?.run();
+                Ok((
+                    ended.code,
+                    live.take_child().map(|child| (child, ended.child_line)),
+                ))
+            }
+            Err(e) => {
+                let (why, code) = stopped(&*e);
+                self.line("stop", None, json!({"why": why}));
+                self.line("hangup", Some(0), json!({"master_closed": self.opened}));
+                Ok((code, None))
+            }
+        }
+    }
+
+    /// The write-out after the TUI's and the proxy's ends (B8), then the exit line, the last (proxy_env.rs, C5.2): the
+    /// process's exit status. `refused`: the proxy's token verdict; a file it refused for the token leaves no content of the
+    /// driver's either (C9.5, R-1605).
+    fn finish(self, code: i32, refused: &[u8], pause: Option<&Path>) -> i32 {
+        self.store.adopt_refusal(refused);
+        let journal = self.dir.join(tui_env::JOURNAL);
+        let output = Output {
+            producer: Some("driver"),
+            files: &[(tui_env::PTY, tui_env::PTY_NAME)],
+            calls: tui_env::CALLS,
+            report: None,
+            statuses: [code, if code == 0 { 1 } else { code }],
+            complete: true,
+            pause,
+            dry: &|calls, files, live, scan| {
+                crate::tui_replay::dry(calls, &files[0], &self.plan, live, scan)
+            },
+        };
+        let (dir, token) = (&self.dir, &self.token);
+        let (out, exit) = proxy_env::append_line(&self.store, &journal, "exit", |line| {
+            let out = proxy_env::write_out_as(&output, &self.store, token, dir, &journal, line);
+            let exit = out.exit.clone();
+            (out, exit)
+        });
+        let status = proxy_env::unsealed(dir, proxy_env::DRIVER_INVALID, None, &out, &exit, token);
+        if status != code || !out.errors.is_empty() || !matches!(exit, Ok(true)) {
+            eprintln!(
+                "m4_measure tui: incomplete evidence: exit status {}, the run's {code}, write-out errors {:?}, exit \
+                 line appended {:?}, capture overflow {}, token verdict {:?} (occurrences {}, decoded {}, files {}), \
+                 dry replay refused by {:?}",
+                status,
+                out.errors,
+                exit.map_err(|e| e.kind()),
+                out.overflow,
+                tags(&out.reasons),
+                out.masked.elsewhere + out.masked.residual,
+                out.masked.decoded,
+                out.masked.protocol,
+                out.invalid,
+            );
+        }
+        status
+    }
+
     /// A lifecycle line: outside the replayed section, sealed by its record's bytes (C5.1).
     fn line(&self, kind: &str, of: Option<u64>, fields: Value) -> u64 {
         self.store.line(None, kind, of, fields).0
@@ -1569,6 +1612,18 @@ impl Driver {
         let unit = opts.get("tui-unit")?.to_owned();
         let command = tui_command(opts, project, &unit, slave)?;
         let ready = self.start_proxy(opts, project)?;
+        self.released(start, master, command, unit, &ready)
+    }
+
+    /// `ready.json` with the proxy's own, the wait for the release.
+    fn released(
+        &self,
+        start: Start,
+        master: Master,
+        command: Command,
+        unit: String,
+        ready: &Value,
+    ) -> R<Live> {
         self.store.write_proved(
             &self.dir.join(tui_env::READY),
             &proxy_env::pretty(&json!({
@@ -1628,12 +1683,7 @@ impl Driver {
             if let Ok(text) = std::fs::read_to_string(&ready)
                 && let Ok(value) = serde_json::from_str::<Value>(&text)
             {
-                let process = &value["process"];
-                self.proxy_line = Some(self.line(
-                    "proxy",
-                    Some(0),
-                    json!({"pid": process["pid"], "start_time": process["start_time"]}),
-                ));
+                self.proxy_ready(&value);
                 return Ok(value);
             }
             if let Some(proxy) = self.proxy.as_mut()
@@ -1652,12 +1702,37 @@ impl Driver {
     }
 
     /// After the hangup: wait for the TUI, stop the proxy: on every path, each a line (`tui_exit`, `proxy_exit`).
-    fn tear_down(&mut self, child: Option<(Child, Option<u64>)>) {
+    fn tear_down(&mut self, child: Option<Spawned>) {
+        self.reap(child);
+        let ended = self.stop_proxy();
+        self.proxy_ended(ended);
+    }
+
+    fn proxy_ready(&mut self, ready: &Value) {
+        let process = &ready["process"];
+        self.proxy_line = Some(self.line(
+            "proxy",
+            Some(0),
+            json!({"pid": process["pid"], "start_time": process["start_time"]}),
+        ));
+    }
+
+    fn proxy_ended(&self, ended: Option<Value>) {
+        if let Some(ended) = ended {
+            self.line("proxy_exit", self.proxy_line, ended);
+        }
+    }
+
+    fn reap(&self, child: Option<Spawned>) {
         if let Some((mut tui, line)) = child {
             let ended = end_child(&mut tui, 10);
             self.line("tui_exit", line, ended);
         }
-        if let Some(mut proxy) = self.proxy.take() {
+    }
+
+    /// The proxy this driver started, stopped: how it ended.
+    fn stop_proxy(&mut self) -> Option<Value> {
+        self.proxy.take().map(|mut proxy| {
             let pid = rustix::process::Pid::from_raw(i32::try_from(proxy.id()).unwrap_or(0));
             if let Some(pid) = pid
                 && proxy.try_wait().ok().flatten().is_none()
@@ -1665,9 +1740,8 @@ impl Driver {
                 let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
             }
             // B8: the proxy's masked write-out runs before its exit (A1.4: its time is in its capture's end record).
-            let ended = end_child(&mut proxy, 60);
-            self.line("proxy_exit", self.proxy_line, ended);
-        }
+            end_child(&mut proxy, 60)
+        })
     }
 }
 
@@ -1724,6 +1798,8 @@ fn end_child(child: &mut Child, seconds: i64) -> Value {
     }
 }
 
+mod detach;
+pub mod eight;
 mod t05;
 mod t10;
 
@@ -1742,12 +1818,14 @@ enum Program {
     Editor(Vec<Phase>),
     Blocks(Box<t05::Plan>),
     Block(Box<t10::Plan>),
+    Detach(Box<detach::Plan>),
 }
 
 impl Program {
     fn parse(raw: &[u8], value: &Value) -> R<Self> {
         if value.is_object() {
             return match value["scenario"].as_str() {
+                Some(detach::NAME) => Ok(Self::Detach(Box::new(detach::Plan::parse(raw)?))),
                 Some(t10::NAME) => Ok(Self::Block(Box::new(t10::Plan::parse(raw)?))),
                 // The T05 parser checks its own tag, and words every refusal of its plan.
                 Some("t05-blocks") => Ok(Self::Blocks(Box::new(t05::Plan::parse(raw)?))),
@@ -1764,6 +1842,7 @@ impl Program {
             Self::Editor(p) => Ok(p.first().ok_or("an empty plan")?.size),
             Self::Blocks(_) => Ok(t05::SIZE),
             Self::Block(_) => Ok(t10::SIZES[0]),
+            Self::Detach(_) => Ok(detach::SIZE),
         }
     }
 
@@ -1773,6 +1852,7 @@ impl Program {
             Self::Editor(_) => Err("scenario requires a matching plan".into()),
             Self::Blocks(plan) => plan.validate_options(opts, project),
             Self::Block(plan) => plan.validate_options(opts, project),
+            Self::Detach(plan) => plan.validate_options(opts, project),
         }
     }
 
@@ -1781,6 +1861,7 @@ impl Program {
             Self::Editor(p) => plan_types(token, p),
             Self::Blocks(plan) => plan.types(token),
             Self::Block(plan) => plan.types(token),
+            Self::Detach(_) => false,
         }
     }
 
@@ -1789,6 +1870,7 @@ impl Program {
             Self::Editor(p) => section.plan(&p),
             Self::Blocks(plan) => plan.execute(section),
             Self::Block(plan) => plan.execute(section),
+            Self::Detach(plan) => plan.execute(section),
         }
     }
 }

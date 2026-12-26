@@ -439,10 +439,10 @@ pub fn digest(bytes: &[u8]) -> String {
 /// outside every relay is one of these or `foreign_line`.
 pub const MAIN_KINDS: [(&str, &str); 5] = [
     ("begin", "proxy.rs:277"),
-    ("accept", "proxy.rs:312"),
-    ("stop", "proxy.rs:328"),
-    ("swap_back", "proxy.rs:343"),
-    ("exit", "proxy.rs:362"),
+    ("accept", "proxy.rs:313"),
+    ("stop", "proxy.rs:329"),
+    ("swap_back", "proxy.rs:344"),
+    ("exit", "proxy.rs:363"),
 ];
 
 /// A journal line's `line` record: the thread that wrote it (a connection, or the main thread), its kind, its stamp,

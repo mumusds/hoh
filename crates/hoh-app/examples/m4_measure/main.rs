@@ -22,6 +22,8 @@
 //! - `m4_measure tui --dir D --project P --run RUN --hoh HOH --tui-unit U --slice S ...`: the release TUI driver (M4-T10
 //!   S2-B, [`tui`]): the outer terminal of `hoh attach RUN` in its own literal scope, closed-loop input samples on the
 //!   driver's clock, the screen record; it records its section's calls ([`tui_env`]).
+//! - `m4_measure detach --dir D --project P --run RUN --hoh HOH --tui-units U1,..,U8 --slice S ... --arm FIFO --edge FIFO`:
+//!   eight such TUIs behind one proxy, detached one after the other while the product's writer is busy ([`tui::eight`]).
 //! - `m4_measure proxy --project P --log L --capture DIR --token-file T --ready F --parent PID`: the counting proxy on
 //!   the TUI's host socket ([`proxy`]), started by the TUI driver; it records its relays' calls ([`proxy_env`]).
 //! - `m4_measure replay --dir D [--log L] [--out F] [--seed N]`: re-runs the proxy's relays and the driver's section
@@ -1362,6 +1364,7 @@ fn main() -> std::process::ExitCode {
         Some("agent") => Args::parse(&args[1..]).and_then(|a| agent(&a)).map(|()| 0),
         Some("drive") => Args::parse(&args[1..]).and_then(|a| drive(&a)),
         Some("tui") => tui::run(&args[1..]),
+        Some("detach") => tui::eight::run(&args[1..]),
         Some("proxy") => proxy::run(&args[1..]),
         Some("replay") => proxy_replay::run(&args[1..]),
         Some("schema") if args.len() == 1 => {
@@ -1369,7 +1372,7 @@ fn main() -> std::process::ExitCode {
             Ok(0)
         }
         _ => Err(
-            "usage: m4_measure spec-index | agent ... | drive ... | tui ... | proxy ... | replay ... | schema".into(),
+            "usage: m4_measure spec-index | agent ... | drive ... | tui ... | detach ... | proxy ... | replay ... | schema".into(),
         ),
     };
     match done {
