@@ -424,10 +424,12 @@ def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None,
         for r in release) else None
     for tid, req in REQUIRED.items():
         for name in req['debug']:
-            found = [r for r in debug if r['test_id'] == tid
-                     and (r['name'] if tid == T05 else r['name'].split('::')[-1]) == name]
+            # One record by its whole name: another module's test of the same last name is not it (T07S5B-R-112).
+            found = [r for r in debug if r['test_id'] == tid and r['name'] == name]
             if not found or all(r['status'] == 'SKIPPED' for r in found):
                 out.append(row(tid, 'm4_measure::required_debug::' + name, 'FAIL', 'DEBUG_ROW_MISSING'))
+            elif len(found) > 1:
+                out.append(row(tid, 'm4_measure::required_debug::' + name, 'FAIL', 'DUPLICATE_ROW'))
             if tid == T05 and (len(found) != 1 or found[0]['status'] != 'PASS'):
                 block_failure = 'DUPLICATE_ROW' if len(found) > 1 else 'DEBUG_ROW_MISSING'
     failed = [p for p in phases if p.get('status') == 'FAIL']
