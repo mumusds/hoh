@@ -570,55 +570,156 @@ fn s5b_r250_the_latest_text_is_in_the_byte_bound_without_its_event() {
     );
 }
 
-/// One text of the model: what the host made of it and what the client has seen.
+/// One text of the model: what the host made of it and what the client was given.
 struct Sent1 {
     exchange: String,
     /// The command the host accepts it under: the bound one, or the one a retry minted.
     command: String,
+    body: String,
     seq: Option<i64>,
     answered: bool,
     rejected: bool,
-    /// A row, a page, a window or an anchor's read gave this client the block of the text.
+    /// The input log: an event, a page, a window or an anchor's read with its echo was given to the App.
     named: bool,
-    /// The settled row of a text whose echo has not come, until a window replaces it.
+    /// The settled row of a text whose echo is not in the window yet, until it is or a window replaces the row.
     waits: bool,
+}
+
+/// The digest of `text`; the same large texts come again and again.
+fn digest(text: &str) -> String {
+    static LARGE: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let of = || hoh_core::specindex::digest(text.as_bytes());
+    if text.len() < 1024 {
+        return of();
+    }
+    let mut known = LARGE.lock().expect("digests");
+    known.entry(text.to_owned()).or_insert_with(of).clone()
+}
+
+/// The number of blocks in the list, and the numbers of blocks and bytes the App accounts for. Only a debug build has
+/// them.
+fn account(app: &App) -> Option<[usize; 3]> {
+    #[cfg(debug_assertions)]
+    {
+        let sample = app.owner_sample([0; 4], (0, 0))?;
+        let count = |at: usize| Some(sample["resident"][at].as_u64()? as usize);
+        Some([app.blocks.owner_counts()[0], count(0)?, count(1)?])
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+/// What the host can be asked: the log's events and the bodies of the artifacts they name.
+#[derive(Debug, Default)]
+struct Host {
+    log: std::sync::Mutex<Vec<Value>>,
+    objects: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+}
+
+fn absent(detail: &str) -> crate::block_cache::ReaderError {
+    crate::block_cache::ReaderError {
+        kind: crate::block_cache::ReaderErrorKind::Transport,
+        detail: detail.to_owned(),
+    }
+}
+
+impl blocks::SegmentFetch for Host {
+    fn range(
+        &self,
+        segment: &crate::artifact::BodySegment,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, crate::block_cache::ReaderError> {
+        let objects = self.objects.lock().expect("objects");
+        let body = objects.get(&segment.artifact_id);
+        let range = usize::try_from(start).expect("start")..=usize::try_from(end).expect("end");
+        body.and_then(|body| Some(body.as_bytes().get(range)?.to_vec()))
+            .ok_or_else(|| absent("no such range"))
+    }
+
+    fn immediate(&self) -> bool {
+        true
+    }
+
+    fn replay(
+        &self,
+        _run_id: Option<&str>,
+        seqs: &[u64],
+        take: &mut dyn FnMut(&Value) -> Result<(), crate::block_cache::ReaderError>,
+    ) -> Result<(), crate::block_cache::ReaderError> {
+        let log = self.log.lock().expect("log");
+        for seq in seqs {
+            let at = usize::try_from(*seq).expect("seq") - 1;
+            take(log.get(at).ok_or_else(|| absent("no such event"))?)?;
+        }
+        Ok(())
+    }
 }
 
 /// The host and the terminal the model's steps are applied to, through the App's own entry points.
 struct Model {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     app: App,
+    host: std::sync::Arc<Host>,
     log: Vec<Value>,
     texts: Vec<Sent1>,
     remint: bool,
-    /// The events the window holds.
+    /// The descriptors the window holds.
     cap: usize,
+    /// The terminal, in cells.
+    size: (u16, u16),
+    /// The reader paged up and has not come back to the end of the pane.
+    away: bool,
     read: Option<transcript::Bookmark>,
     /// The text the user selected and opened, and whether its anchor is still being read after a reconnect.
     opened: Option<usize>,
     reading: bool,
 }
 
-/// Every text of the model has this body: no text tells one from another (I3).
+/// Every small text of the model has this body: no text tells one from another (I3).
 const SAME: &str = "same words";
 const CAP: usize = 4;
+/// The largest text a submission can carry.
+const BIG: usize = 1 << 20;
 /// `2` the 202; `e` the echo live; `p` PageUp and its page; `s` the window slides past everything in it; `w` a
 /// reconnect whose tail has no echo; `W` one whose tail ends with the echo; `T` the same text again; `o` select and
 /// open the latest text with a block; `a` the late reply of the anchor's read; `x` the refusal after acceptance.
 const STEPS: [char; 10] = ['2', 'e', 'p', 's', 'w', 'W', 'T', 'o', 'a', 'x'];
+/// The second alphabet, in a window larger than its low screen: `u` PageUp to the top of what is loaded, so that a live
+/// event is refused; `c` a burst of check records, two blocks each, that turns the descriptors over; `v` one task
+/// moved twice, whose two rows show one block; `r` the host answers the read the App asks for.
+const BROWSING: [char; 9] = ['2', 'e', 'T', 'u', 'p', 'c', 'v', 'r', 'w'];
+/// The third, in the product's window: `b` a text of 1 MiB sent, accepted and echoed as the host does it, by reference;
+/// `B` one whose echo has not come; `f` a flood of messages of 16 KiB, which turns the 4 MiB over; `t` a small text
+/// sent, accepted and echoed.
+const BYTES: [char; 5] = ['b', 'B', 'f', 't', 'w'];
 
 impl Model {
     fn new(remint: bool, cap: usize) -> Self {
+        Self::sized(remint, cap, (100, 40))
+    }
+
+    fn sized(remint: bool, cap: usize, size: (u16, u16)) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join(".hoh/exports")).expect("exports");
         let mut app = app(dir.path());
         app.set_transcript_capacity(cap);
+        let host = std::sync::Arc::new(Host::default());
+        app.set_block_fetch(host.clone());
         let mut model = Model {
-            _dir: dir,
+            dir,
             app,
+            host,
             log: Vec::new(),
             texts: Vec::new(),
             remint,
             cap,
+            size,
+            away: false,
             read: None,
             opened: None,
             reading: false,
@@ -627,6 +728,27 @@ impl Model {
         model.app.install_window(window(1, vec![first]));
         model.submit();
         model
+    }
+
+    /// The model of the second alphabet: a full window that is higher than the screen.
+    fn browsing(remint: bool) -> Self {
+        let mut model = Self::sized(remint, 16, (100, 14));
+        for _ in 0..16 {
+            let event = model.filler();
+            model.app.event(&event);
+        }
+        model
+    }
+
+    /// The model of the third alphabet: the product's window, the first text sent and echoed.
+    fn bytes(remint: bool) -> Self {
+        let mut model = Self::new(remint, crate::block_action::MAX_CACHED_DESCRIPTORS);
+        assert!(model.step('2') && model.step('e'));
+        model
+    }
+
+    fn draw(&self) -> Vec<String> {
+        draw(&self.app, self.size.0, self.size.1)
     }
 
     fn filler(&mut self) -> Value {
@@ -640,18 +762,28 @@ impl Model {
 
     fn commit(&mut self, kind: &str, payload: Value) -> Value {
         let seq = i64::try_from(self.log.len()).expect("seq") + 1;
-        let event = event(seq, kind, payload);
+        self.record(event(seq, kind, payload))
+    }
+
+    fn record(&mut self, event: Value) -> Value {
+        self.host.log.lock().expect("log").push(event.clone());
         self.log.push(event.clone());
         event
     }
 
     fn submit(&mut self) {
+        self.submit_text(SAME.to_owned());
+    }
+
+    fn submit_text(&mut self, body: String) {
         let n = self.texts.len();
         let bound = format!("C{n}");
-        let exchange = submit(&mut self.app, SAME, &bound);
+        let exchange = submit(&mut self.app, &body, &bound);
+        self.away = false;
         self.texts.push(Sent1 {
             exchange,
             command: if self.remint { format!("R{n}") } else { bound },
+            body,
             seq: None,
             answered: false,
             rejected: false,
@@ -660,25 +792,44 @@ impl Model {
         });
     }
 
-    /// The host commits the echo of the oldest text it has not echoed.
+    /// The host commits the echo of the oldest text it has not echoed: a long body by reference.
     fn echo(&mut self) -> Option<Value> {
         let at = self.texts.iter().position(|t| t.seq.is_none())?;
-        let command = self.texts[at].command.clone();
+        let (command, body) = (self.texts[at].command.clone(), self.texts[at].body.clone());
         let seq = i64::try_from(self.log.len()).expect("seq") + 1;
-        let event = echo(seq, &command, SAME);
-        self.log.push(event.clone());
+        let mut event = echo(seq, &command, &body);
+        if body.len() > 16 * 1024 {
+            let sha = hoh_core::specindex::digest(body.as_bytes());
+            let id = format!("a-{sha}");
+            event["payload"]["refs"] = json!([{"artifact_id":id,"sha256":sha,"bytes":body.len(),
+                "mime":"text/plain; charset=utf-8","kind":"public_segment","text_kind":"text","name":"public text"}]);
+            let payload = event["payload"].as_object_mut().expect("payload");
+            payload.remove("text");
+            self.host.objects.lock().expect("objects").insert(id, body);
+        }
         self.texts[at].seq = Some(seq);
-        Some(event)
+        Some(self.record(event))
+    }
+
+    /// The App is given `events`: the input log names every text whose echo is among them.
+    fn given(&mut self, events: &[Value]) {
+        for text in &mut self.texts {
+            text.named |= events
+                .iter()
+                .any(|e| text.seq.is_some() && e["seq"].as_i64() == text.seq);
+        }
     }
 
     fn reconnect(&mut self, tail: usize) {
+        let from = self.log.len().saturating_sub(tail);
+        let events = self.log[from..].to_vec();
+        self.given(&events);
         let app = &mut self.app;
         app.set_connection(Some("host answered 403"));
         app.reset_blocks();
         app.set_connection(None);
-        let from = self.log.len().saturating_sub(tail);
         let h = i64::try_from(self.log.len()).expect("seq");
-        let mut window = window(h, self.log[from..].to_vec());
+        let mut window = window(h, events);
         window.older = from > 0;
         app.install_window(window);
         for text in &mut self.texts {
@@ -686,6 +837,25 @@ impl Model {
         }
         self.read = app.take_anchor();
         self.reading = self.read.is_some();
+    }
+
+    /// The host answers `query`.
+    fn answer(&mut self, query: &transcript::HistoryRead) {
+        let past = |e: &&Value| {
+            let seq = e["seq"].as_i64().expect("seq");
+            seq <= query.h && seq > query.boundary
+        };
+        let before = |e: &&Value| e["seq"].as_i64().expect("seq") < query.boundary;
+        let all: Vec<_> = if query.older {
+            self.log.iter().rev().filter(before).cloned().collect()
+        } else {
+            self.log.iter().filter(past).cloned().collect()
+        };
+        let more = all.len() > query.limit;
+        let items: Vec<_> = all.into_iter().take(query.limit).collect();
+        self.given(&items);
+        let doc = json!({"items":items,"watermark":query.h,"next_cursor":more.then_some("more")});
+        self.app.install_history(doc, query);
     }
 
     fn accepted(&self, at: usize) -> bool {
@@ -714,19 +884,25 @@ impl Model {
                     self.texts[last].exchange.clone(),
                     self.texts[last].command.clone(),
                 );
+                // A 202 of a text that an event accepted already brings nobody back to the end.
+                self.away &= self.accepted(last);
                 answered(&mut self.app, &id, &command);
             }
             'e' => {
                 let Some(event) = self.echo() else {
                     return false;
                 };
+                let accepted = self.latest();
                 self.app.event(&event);
+                self.given(&[event]);
+                self.away &= self.latest() == accepted;
             }
             'p' => {
                 let mut query = None;
                 for _ in 0..4 {
-                    draw(&self.app, 100, 40);
+                    self.draw();
                     self.app.key(key(KeyCode::PageUp));
+                    self.away = true;
                     query = self.app.history_query();
                     if query.is_some() {
                         break;
@@ -735,13 +911,71 @@ impl Model {
                 let Some(query) = query.filter(|q| q.older) else {
                     return false;
                 };
-                let before = |e: &&Value| e["seq"].as_i64().expect("seq") < query.boundary;
-                let older: Vec<_> = self.log.iter().rev().filter(before).cloned().collect();
-                let more = older.len() > query.limit;
-                let items: Vec<_> = older.into_iter().take(query.limit).collect();
-                let doc =
-                    json!({"items":items,"watermark":query.h,"next_cursor":more.then_some("more")});
-                self.app.install_history(doc, &query);
+                self.answer(&query);
+            }
+            'u' => {
+                self.draw();
+                if self.away || self.app.frame_body.borrow().scroll_max == 0 {
+                    return false;
+                }
+                self.away = true;
+                for _ in 0..4 * self.cap {
+                    self.app.key(key(KeyCode::PageUp));
+                    self.draw();
+                    if self.app.body_scroll >= self.app.frame_body.borrow().scroll_max {
+                        break;
+                    }
+                }
+            }
+            'r' => {
+                let Some(query) = self.app.history_query() else {
+                    return false;
+                };
+                self.answer(&query);
+            }
+            'c' => {
+                for _ in 0..=self.cap / 2 {
+                    let id = format!("V{}", self.log.len());
+                    let event = self.commit(
+                        "evidence.recorded",
+                        json!({"evidence_id":id,
+                        "check_id":"unit","candidate_id":"K","kind":"check","outcome":"PASS"}),
+                    );
+                    self.app.event(&event);
+                }
+            }
+            'v' => {
+                for (from, to) in [("READY", "RUNNING"), ("RUNNING", "REVIEW")] {
+                    let event =
+                        self.commit("task.moved", json!({"task_id":"T1","from":from,"to":to}));
+                    self.app.event(&event);
+                }
+            }
+            'f' => {
+                let text = "p".repeat(16 * 1024);
+                let sha = digest(&text);
+                for _ in 0..100 {
+                    let id = format!("m{}", self.log.len());
+                    let event = self.commit(
+                        "public.message",
+                        json!({"text":text,"speaker":"assistant","role":"cto","block_id":id,
+                            "stream":"text","first_offset":0,"complete":true,"sha256":sha}),
+                    );
+                    self.app.event(&event);
+                }
+            }
+            'b' | 'B' | 't' => {
+                if self.accepted(last) {
+                    let body = if step == 't' {
+                        SAME.to_owned()
+                    } else {
+                        "b".repeat(BIG)
+                    };
+                    self.submit_text(body);
+                } else if step != 't' {
+                    return false;
+                }
+                return self.step('2') && (step == 'B' || self.step('e'));
             }
             's' => {
                 for _ in 0..self.cap {
@@ -775,7 +1009,7 @@ impl Model {
                 self.submit();
             }
             'o' => {
-                let shown = draw(&self.app, 100, 40);
+                let shown = self.draw();
                 let named = |t: &Sent1| {
                     let id = block(&t.command);
                     !owned(&self.app, &shown, &id).is_empty()
@@ -803,12 +1037,11 @@ impl Model {
                     return false;
                 };
                 let at = usize::try_from(read.version).expect("seq") - 1;
-                self.app.restore_anchor(&read, Some(&self.log[at]));
+                let event = self.log[at].clone();
+                self.app.restore_anchor(&read, Some(&event));
                 self.app.poll_blocks();
                 self.reading = false;
-                for text in &mut self.texts {
-                    text.named |= self.app.blocks.knows(&block(&text.command));
-                }
+                self.given(&[event]);
             }
             'x' => {
                 let text = &self.texts[last];
@@ -820,17 +1053,30 @@ impl Model {
                 let event = self.commit("input.rejected", payload);
                 self.app.event(&event);
             }
-            _ => unreachable!("a step of STEPS"),
+            _ => unreachable!("a step of an alphabet"),
         }
         for at in 0..self.texts.len() {
             let latest = self.latest() == Some(at);
             let resident = self.resident(at);
             let text = &mut self.texts[at];
-            text.named |= resident;
             // Settled before its echo came here: its own row shows it until the echo or a window takes the place.
             text.waits |= before == Some(at) && !latest && !text.named;
+            text.waits &= !resident;
         }
         true
+    }
+
+    /// Whether the newest event is in the window.
+    fn at_the_newest(&self) -> bool {
+        let seqs = &self.app.run.as_ref().expect("run").folded.seqs;
+        seqs.keys().next_back() == i64::try_from(self.log.len()).ok().as_ref()
+    }
+
+    /// Whether the rows of the window are more than a screen can show.
+    fn crowded(&self) -> bool {
+        let mut texts = self.log.iter().map(|event| &event["payload"]["text"]);
+        self.texts.iter().any(|text| text.body.len() == BIG)
+            || texts.any(|text| text.as_str().is_some_and(|text| text.len() >= 16 * 1024))
     }
 
     /// The text at the bottom of the pane: the newest accepted one.
@@ -845,20 +1091,112 @@ impl Model {
         }
     }
 
-    /// The one judge: I1 to I4 of ADR-041 decision 45 from the screen, the hit map and the list. It uses the App up.
+    /// The one judge: I1 to I4 of ADR-041 decision 45 and the end of the pane, from the input log, the screen, the
+    /// hit map, the list, the keys and what is held in memory. It uses the App up.
     fn judge(mut self) -> Result<(), String> {
-        let shown = draw(&self.app, 100, 40);
+        self.held()?;
+        self.looks()?;
+        self.at_the_end()?;
+        self.held()?;
+        self.looks()?;
+        self.works()
+    }
+
+    /// I4 and rule A, measured on the structures: every block of a resident event is known, descriptors and bytes are
+    /// inside their bounds, the bytes of the user's own texts are in the account, and only the row that shows a text
+    /// holds it.
+    fn held(&self) -> Result<(), String> {
+        use crate::block_action::{MAX_CACHED_BODY_BYTES, MAX_CACHED_DESCRIPTORS};
+        let app = &self.app;
+        let seqs = &app.run.as_ref().expect("run").folded.seqs;
+        let mut slots = 0;
+        for event in &self.log {
+            let seq = event["seq"].as_i64().expect("seq");
+            if !seqs.contains_key(&seq) {
+                continue;
+            }
+            let kind = event["kind"].as_str().expect("kind");
+            let blocks = crate::block_kinds::blocks_of("p", seq, kind, &event["payload"]);
+            slots += blocks.len().max(1);
+            for (_, id) in blocks {
+                if !app.blocks.knows(&id) {
+                    return Err(format!(
+                        "A block {id} of the resident event {seq} is unknown"
+                    ));
+                }
+            }
+        }
+        let alone =
+            self.texts.iter().enumerate().filter(|(at, text)| {
+                !self.resident(*at) && app.blocks.knows(&block(&text.command))
+            });
+        let alone = alone.count();
+        let [listed, blocks, bytes] = account(app).unwrap_or([0, 0, usize::MAX]);
+        if slots + alone > self.cap || listed > MAX_CACHED_DESCRIPTORS {
+            return Err(format!(
+                "I4 {slots} blocks of events, {alone} without one, {listed} in the list, in a window of {}",
+                self.cap
+            ));
+        }
+        let rows: usize = app.messages.iter().map(|row| row.text.len()).sum();
+        let folds: usize = seqs.values().map(|view| view.text.len()).sum();
+        let users: usize = app.exchanges.iter().map(|e| e.user.len()).sum();
+        let facts = app.exchanges.iter();
+        let facts = facts.flat_map(|e| [&e.answer, &e.error, &e.error_title]);
+        let facts: usize = facts.flatten().map(String::len).sum();
+        let sent = app.submissions.iter().filter(|s| s.state != State::Pending);
+        let drafts: usize = sent.map(|s| s.draft.len()).sum();
+        let bodies = app.blocks.resident_bytes();
+        let sum = rows + folds + users + facts + drafts + bodies;
+        if sum > MAX_CACHED_BODY_BYTES {
+            return Err(format!(
+                "I4 {sum} bytes held: rows {rows}, folds {folds}, texts {users}, results {facts}, drafts {drafts}, \
+                 bodies {bodies}"
+            ));
+        }
+        let settled = app.exchanges.iter().flat_map(|e| {
+            let rows = app.messages.iter();
+            rows.filter(|row| e.rows.contains(&row.id))
+                .map(|row| row.text.len())
+        });
+        let own = users + drafts + settled.sum::<usize>();
+        if blocks > self.cap || bytes < own + bodies {
+            return Err(format!(
+                "I4 the account says {blocks} descriptors of {} and {bytes} bytes, {own} of own texts and {bodies} of bodies held",
+                self.cap
+            ));
+        }
+        let latest = self.latest().map(|at| &self.texts[at].exchange);
+        let rest = app.exchanges.iter().filter(|e| Some(&e.id) != latest);
+        for user in rest.map(|e| e.user.len()).chain([drafts]) {
+            if user > 4096 {
+                return Err(format!(
+                    "I4 {user} bytes of a text beside the row that shows it"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// I1 to I3 from the drawn screen, the hit map and the list.
+    fn looks(&self) -> Result<(), String> {
+        // Everything loaded is on this screen, except beside a text of 1 MiB or a flood: then the latest text alone is.
+        let big = self.crowded();
+        let height = if big { self.size.1 } else { 60 };
+        let shown = draw(&self.app, 100, height);
         let screen = shown.join("\n");
+        let start = &"b".repeat(8);
         let text_row = |row: &str| {
             let row = row.trim_end().trim_start_matches("> ");
             row == format!("你：{SAME}")
+                || row.contains(&format!("你：{start}"))
                 || (row.starts_with('#') && row.ends_with(&format!("public.message {SAME}")))
                 || (row.starts_with("锚点 #") && row.ends_with(SAME))
         };
         let all = shown.iter().filter(|row| text_row(row)).count();
         let ids = self.app.block_view_ids();
         let latest = self.latest();
-        let (mut attributed, mut nameless, mut outliving) = (0, 0, 0);
+        let (mut attributed, mut nameless) = (0, 0);
         let mut bottom = None;
         for (at, text) in self.texts.iter().enumerate() {
             let id = block(&text.command);
@@ -875,8 +1213,19 @@ impl Model {
             if mine > 1 {
                 return Err(format!("I1 text {at} is drawn {mine} times:\n{screen}"));
             }
+            if latest == Some(at) && text.named {
+                bottom = Some(id.clone());
+            }
             let must = latest == Some(at) || self.resident(at);
-            outliving += usize::from(mine == 1 && !self.resident(at));
+            let listed = ids.iter().filter(|known| **known == id).count();
+            if text.named && must && listed != 1 {
+                return Err(format!(
+                    "I2 text {at} is {listed} times in {ids:?}:\n{screen}"
+                ));
+            }
+            if big {
+                continue;
+            }
             if text.named && must {
                 if mine == 0 && all > 0 {
                     return Err(format!(
@@ -887,27 +1236,25 @@ impl Model {
                     return Err(format!("I1 text {at} is not drawn:\n{screen}"));
                 }
             }
-            if mine == 1 && ids.iter().filter(|known| **known == id).count() != 1 {
+            if mine == 1 && listed != 1 {
                 return Err(format!("I2 text {at} is not once in {ids:?}:\n{screen}"));
             }
-            if mine == 0 && ids.contains(&id) {
+            if mine == 0 && listed > 0 {
                 return Err(format!(
                     "I2 text {at} is in {ids:?} and not drawn:\n{screen}"
                 ));
             }
-            nameless += usize::from(mine == 0 && !text.named && (must || text.waits));
-            if latest == Some(at) && text.named {
-                bottom = Some(id);
-            }
+            nameless += usize::from(mine == 0 && (must && !text.named || text.waits));
         }
-        if all != attributed + nameless {
+        if !big && all != attributed + nameless {
             return Err(format!(
                 "I1 {all} rows of a text, {attributed} of a block and {nameless} without one wanted:\n{screen}"
             ));
         }
         if let Some(id) = bottom {
             let frame = self.app.frame_body.borrow();
-            let last = shown.iter().rposition(|row| text_row(row)).expect("a row");
+            let last = shown.iter().rposition(|row| text_row(row));
+            let last = last.ok_or_else(|| format!("I1 the latest text is not drawn:\n{screen}"))?;
             let at = frame
                 .hits
                 .iter()
@@ -917,13 +1264,6 @@ impl Model {
                     "I3 the row at the bottom is {at:?}, not the latest text {id}:\n{screen}"
                 ));
             }
-        }
-        let events = self.app.run.as_ref().expect("run").folded.seqs.len();
-        if events + outliving > self.cap {
-            return Err(format!(
-                "I4 {events} events and {outliving} texts beside them in a window of {}:\n{screen}",
-                self.cap
-            ));
         }
         if let Some(at) = self.opened
             && !self.reading
@@ -943,32 +1283,123 @@ impl Model {
                 ));
             }
         }
-        // Every row of a block answers a click, a copy and the keys.
-        let blocks: Vec<_> = self.texts.iter().map(|t| block(&t.command)).collect();
-        for id in blocks {
-            if !ids.contains(&id) || self.app.blocks.anchored().as_deref() == Some(id.as_str()) {
+        Ok(())
+    }
+
+    /// Rule C: the end of the pane shows the newest events without a hole. What is missing there is being read, each
+    /// answer brings it nearer, and the reads end. A reader who paged up comes back by PageDown first.
+    fn at_the_end(&mut self) -> Result<(), String> {
+        self.draw();
+        let mut left = 8 * self.log.len() + 8;
+        let mut paged = false;
+        loop {
+            // A step of the reader first, then what the end of the pane asks for.
+            let query = self.app.history_query();
+            if let Some(query) = query.or_else(|| self.app.history_query()) {
+                self.answer(&query);
+                self.draw();
+                paged = false;
+            } else if (self.away || self.app.body_scroll > 0)
+                && !(paged && self.app.body_scroll == 0)
+            {
+                self.app.key(key(KeyCode::PageDown));
+                paged = true;
+                self.draw();
+            } else {
+                break;
+            }
+            left -= 1;
+            if left == 0 {
+                return Err("C the reads at the end do not end".to_owned());
+            }
+        }
+        self.away = false;
+        let seqs = &self.app.run.as_ref().expect("run").folded.seqs;
+        let kept: Vec<i64> = seqs.keys().copied().collect();
+        let newest = i64::try_from(self.log.len()).expect("seq");
+        let whole = kept.windows(2).all(|pair| pair[0] + 1 == pair[1]);
+        if kept.last() != Some(&newest) || !whole {
+            return Err(format!(
+                "C the end of the pane shows {kept:?}, the newest event is {newest}, and nothing is being read"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Every row of a text answers a click and a copy with that text's own bytes; every Up and Down goes to the next
+    /// block of the list.
+    fn works(&mut self) -> Result<(), String> {
+        let ids = self.app.block_view_ids();
+        let big = self.crowded();
+        self.draw();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.body();
+        // Down to the last block, wherever the selection is, then up through all of them and back.
+        for _ in 0..ids.len() {
+            self.app.key(key(KeyCode::Down));
+        }
+        let up = ids.iter().rev().map(|id| (KeyCode::Up, id));
+        let down = ids.iter().map(|id| (KeyCode::Down, id));
+        for (n, (code, id)) in up.chain(down).enumerate() {
+            // The first of each way is where the selection stands already.
+            if n % ids.len() != 0 {
+                self.app.key(key(code));
+            }
+            let now = self.app.blocks.anchored();
+            if now.as_ref() != Some(id) {
+                return Err(format!(
+                    "I2 {code:?} goes to {now:?}, not to {id} of {ids:?}"
+                ));
+            }
+        }
+        for at in 0..self.texts.len() {
+            let id = block(&self.texts[at].command);
+            let Some(place) = ids.iter().position(|known| *known == id) else {
                 continue;
+            };
+            if big {
+                // Its row is in view once the keys selected it.
+                self.app.blocks.select(&ids[place]);
+                self.app.reveal_block(&id);
+            }
+            let shown = self.draw();
+            if owned(&self.app, &shown, &id).is_empty() {
+                self.app.blocks.select(&id);
+                self.app.reveal_block(&id);
+                self.draw();
             }
             press(&mut self.app, &id);
             if self.app.blocks.anchored().as_deref() != Some(id.as_str()) {
-                return Err(format!("I2 a click does not select {id}:\n{screen}"));
+                return Err(format!(
+                    "I2 a click does not select {id}:\n{}",
+                    shown.join("\n")
+                ));
             }
             self.body();
-            let copies = self.app.blocks.copy_records();
+            self.app.blocks.take_jobs();
             self.app.key(key(KeyCode::Char('y')));
-            if self.app.blocks.copy_records() != copies + 1 {
-                return Err(format!("I2 no copy is made from {id}:\n{screen}"));
+            let jobs = self.app.blocks.take_jobs();
+            let copy = jobs.iter().find_map(|job| match job {
+                blocks::Job::Copy { tag, source, .. } => Some((tag, source)),
+                blocks::Job::Resolve { .. } => None,
+            });
+            let Some((tag, source)) = copy else {
+                return Err(format!("I2 no copy is made from {id}: {jobs:?}"));
+            };
+            let spawn = hoh_core::spawn::Direct::shared();
+            let lines = blocks::run_copy(self.dir.path(), &*self.host, spawn, source);
+            let file = lines
+                .iter()
+                .find_map(|line| line.strip_prefix("copied to file "));
+            let bytes = file.map(|path| std::fs::read(path).expect("the export"));
+            if bytes.as_deref() != Some(self.texts[at].body.as_bytes()) {
+                return Err(format!("I2 the copy of {id} is not its text: {lines:?}"));
             }
-        }
-        if !ids.is_empty() {
-            self.body();
-            for id in ids.iter().rev().skip(1) {
-                self.app.key(key(KeyCode::Up));
-                let now = self.app.blocks.anchored();
-                if now.is_none() {
-                    return Err(format!("I2 no selection at {id} by keys:\n{screen}"));
-                }
-            }
+            let tag = tag.clone();
+            self.app
+                .block_job_done(blocks::JobDone::Copied { tag, lines });
         }
         Ok(())
     }
@@ -994,58 +1425,43 @@ fn press(app: &mut App, block: &str) {
 }
 
 /// What the judge says after `steps`; `None` when they are not a legal sequence.
-fn judged(remint: bool, cap: usize, steps: &str) -> Option<Result<(), String>> {
-    let mut model = Model::new(remint, cap);
+fn judged(mut model: Model, steps: &str) -> Option<Result<(), String>> {
     steps
         .chars()
         .all(|step| model.step(step))
         .then(|| model.judge())
 }
 
-/// ADR-041 decision 45: every legal sequence of up to [`DEPTH`] steps after a submission, each judged after its last
-/// step (its shorter prefixes are sequences of their own). The shortest failing one of each kind is printed.
-const DEPTH: usize = 5;
-/// Longer ones, each with the window it needs, the second of a pair under a new id of the 202.
-/// `eTwps2` failed once: the second text's block was forgotten between the settling of the first and its own place at
-/// the bottom.
-/// `eoT2wap`: the settled text is open, a reconnect brings its anchor's view and a page its row beside it (R-252).
-/// `eoT2wwp`, `eoT2wwpa`: a second reconnect comes before the anchor is read; it is asked again and still restored.
-const LONGER: [(bool, usize, &str); 8] = [
-    (false, CAP, "eTwps2"),
-    (true, CAP, "2eTwps2"),
-    (false, 2 * CAP, "eoT2wap"),
-    (true, 2 * CAP, "2eoT2wap"),
-    (false, 2 * CAP, "eoT2wwp"),
-    (true, 2 * CAP, "2eoT2wwp"),
-    (false, 2 * CAP, "eoT2wwpa"),
-    (true, 2 * CAP, "2eoT2wwpa"),
-];
-
-#[test]
-fn s5b_r250_r251_r252_one_owner_draws_a_users_text_after_every_sequence() {
+/// Every legal sequence of up to `depth` steps of `alphabet` after a submission, each judged after its last step (its
+/// shorter prefixes are sequences of their own), and the `longer` ones. The shortest failing one of each kind is told.
+fn explore(
+    name: &str,
+    alphabet: &[char],
+    depth: usize,
+    longer: &[(bool, &str)],
+    model: impl Fn(bool) -> Model + Sync,
+) {
     let start = Instant::now();
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
-    let mut level = vec![(false, String::new()), (true, String::new())];
     let (mut count, mut failures) = (0, Vec::<(String, String)>::new());
-    for (remint, cap, steps) in LONGER {
-        let judged = judged(remint, cap, steps);
-        if let Err(why) = judged.unwrap_or_else(|| Err("not a legal sequence".to_owned())) {
-            failures.push((steps.to_owned(), format!("submit, {steps}: {why}")));
-        }
-    }
-    for _ in 0..DEPTH {
-        let next: Vec<(bool, String)> = level
-            .iter()
-            .flat_map(|(remint, steps)| STEPS.map(|step| (*remint, format!("{steps}{step}"))))
-            .collect();
+    let mut run = |level: Vec<(bool, String)>, must: bool| {
         let found = std::thread::scope(|scope| {
-            let next = &next;
+            let (level, model) = (&level, &model);
             let handles: Vec<_> = (0..workers)
                 .map(|worker| {
                     scope.spawn(move || {
-                        let mine = next.iter().enumerate().skip(worker).step_by(workers);
+                        let mine = level.iter().enumerate().skip(worker).step_by(workers);
                         mine.filter_map(|(i, (remint, steps))| {
-                            Some((i, judged(*remint, CAP, steps)?))
+                            let told = judged(model(*remint), steps);
+                            let illegal = || Err("not a legal sequence".to_owned());
+                            Some((
+                                i,
+                                if must {
+                                    told.unwrap_or_else(illegal)
+                                } else {
+                                    told?
+                                },
+                            ))
                         })
                         .collect::<Vec<_>>()
                     })
@@ -1057,25 +1473,262 @@ fn s5b_r250_r251_r252_one_owner_draws_a_users_text_after_every_sequence() {
             found
         });
         count += found.len();
-        level.clear();
+        let mut legal = Vec::new();
         for (i, result) in found {
-            let (remint, steps) = next[i].clone();
+            let (remint, steps) = level[i].clone();
             if let Err(why) = result {
                 // A kind is the start of the sentence without its numbers.
                 let head = why.lines().next().unwrap_or_default().chars();
                 let kind: String = head.filter(|c| !c.is_ascii_digit()).take(36).collect();
-                if !failures.iter().any(|(known, _)| *known == kind) {
+                if must || !failures.iter().any(|(known, _)| *known == kind) {
                     let minted = if remint { " (202 under a new id)" } else { "" };
                     failures.push((kind, format!("submit, {steps}{minted}: {why}")));
                 }
             }
-            level.push((remint, steps));
+            legal.push((remint, steps));
         }
+        legal
+    };
+    let mut level = vec![(false, String::new()), (true, String::new())];
+    for _ in 0..depth {
+        let next = level.iter().flat_map(|(remint, steps)| {
+            let steps = alphabet.iter().map(move |step| format!("{steps}{step}"));
+            steps.map(|steps| (*remint, steps))
+        });
+        level = run(next.collect(), false);
     }
+    let longer = longer.iter().map(|(remint, s)| (*remint, (*s).to_owned()));
+    run(longer.collect(), true);
     eprintln!(
-        "{count} sequences of up to {DEPTH} steps in {:?}",
+        "{name}: {count} sequences, all of up to {depth} steps, in {:?}",
         start.elapsed()
     );
     let told: Vec<_> = failures.into_iter().map(|(_, why)| why).collect();
     assert!(told.is_empty(), "{}", told.join("\n\n"));
+}
+
+/// ADR-041 decision 45, five steps deep in a window of four, and longer ones, the second of a pair under a new id of
+/// the 202.
+/// `eTwps2` failed once: the second text's block was forgotten between the settling of the first and its own place at
+/// the bottom.
+#[test]
+fn s5b_r250_r251_r252_one_owner_draws_a_users_text_after_every_sequence() {
+    let longer = [(false, "eTwps2"), (true, "2eTwps2")];
+    explore("own texts", &STEPS, 5, &longer, |remint| {
+        Model::new(remint, CAP)
+    });
+}
+
+/// `eoT2wap`: the settled text is open, a reconnect brings its anchor's view and a page its row beside it (R-252).
+/// `eoT2wwp`, `eoT2wwpa`: a second reconnect comes before the anchor is read; it is asked again and still restored.
+#[test]
+fn s5b_r252_an_open_text_survives_reconnects() {
+    let longer = [
+        (false, "eoT2wap"),
+        (true, "2eoT2wap"),
+        (false, "eoT2wwp"),
+        (true, "2eoT2wwp"),
+        (false, "eoT2wwpa"),
+        (true, "2eoT2wwpa"),
+    ];
+    explore("open texts", &[], 0, &longer, |remint| {
+        Model::new(remint, 2 * CAP)
+    });
+}
+
+/// R-351, R-352: a window that is higher than the screen, read back while events come that bring one block, two, or the
+/// newer version of one that is there.
+#[test]
+fn s5b_r351_r352_the_end_of_the_pane_and_the_descriptors_after_every_sequence() {
+    let longer = [
+        (false, "2eTue2"),
+        (true, "2eTue2r"),
+        (true, "2eTuce2"),
+        (false, "2eT2evpc"),
+        (false, "2eucvT2ec"),
+    ];
+    explore("browsing", &BROWSING, 4, &longer, Model::browsing);
+}
+
+/// R-350: texts of 1 MiB beside a window full of long messages.
+#[test]
+fn s5b_r350_every_text_in_memory_is_in_the_account_after_every_sequence() {
+    let longer = [
+        (false, "bfbfbft"),
+        (true, "BBBBB"),
+        (false, "BBBBBfb"),
+        (true, "bbbbbf"),
+    ];
+    explore("bytes", &BYTES, 2, &longer, Model::bytes);
+}
+
+/// R-351 at the product's bound: plans, checks, tasks and streamed parts, more blocks than the window has room for.
+#[test]
+fn s5b_r351_a_resident_event_keeps_every_block_it_brought() {
+    let mut model = Model::bytes(false);
+    for n in 0..120 {
+        let tasks: Vec<_> = (0..30)
+            .map(|t| json!({"task_id":format!("P{n}-{t}"),"title":"t","state":"READY"}))
+            .collect();
+        let mut events = vec![("plan.imported", json!({"tasks":tasks}))];
+        for c in 0..4 {
+            events.push((
+                "evidence.recorded",
+                json!({"evidence_id":format!("V{n}-{c}"),"check_id":"unit",
+                "candidate_id":"K","kind":"check","outcome":"PASS"}),
+            ));
+        }
+        for (part, text) in ["one ", "two"].into_iter().enumerate() {
+            events.push(("public.message", json!({"text":text,"speaker":"assistant","role":"cto",
+                "block_id":format!("m{}", n / 2),"stream":"text","first_offset":8 * (n % 2) + 4 * part,"complete":false})));
+        }
+        for (kind, payload) in events {
+            let event = model.commit(kind, payload);
+            model.app.event(&event);
+            assert!(
+                model
+                    .app
+                    .transcript
+                    .has(event["seq"].as_i64().expect("seq")),
+                "{kind} is shown"
+            );
+        }
+        if n % 10 == 9 {
+            model.held().expect("the bound and the blocks");
+        }
+    }
+    // The other end of the window leaves too: an older row of a block outlives the newer one.
+    for _ in 0..3 {
+        let query = (0..100).find_map(|_| {
+            model.draw();
+            model.app.key(key(KeyCode::PageUp));
+            model.app.history_query()
+        });
+        model.answer(&query.expect("an older page"));
+        model.held().expect("the bound and the blocks after a page");
+    }
+}
+
+/// R-352 in the product's window: what came while the user read older rows is there after the next Enter, another
+/// user's text too, in reads of the tail one after the other; what comes meanwhile stays.
+#[test]
+fn s5b_r352_the_end_of_the_pane_reads_what_the_reader_kept_out() {
+    let mut model = Model::bytes(false);
+    model.step('s');
+    model.step('u');
+    let refused = model.log.len();
+    for n in 0..250 {
+        let event = if n == 40 {
+            let seq = i64::try_from(model.log.len()).expect("seq") + 1;
+            model.record(echo(seq, "other", "from another terminal"))
+        } else {
+            model.filler()
+        };
+        model.app.event(&event);
+    }
+    let newest = |model: &Model| {
+        let seqs = &model.app.run.as_ref().expect("run").folded.seqs;
+        *seqs.keys().next_back().expect("a tail")
+    };
+    assert_eq!(newest(&model), refused as i64, "the reader's window stays");
+    assert!(!model.app.block_view_ids().contains(&block("other")));
+    model.submit();
+    let live = model.filler();
+    model.app.event(&live);
+    let mut reads = 0;
+    while let Some(query) = model.app.history_query() {
+        if query.older {
+            // What PageUp asked for before the Enter.
+            model.answer(&query);
+            continue;
+        }
+        assert!(query.limit <= 100);
+        // One at a time: the next is asked for when this one is there.
+        model.answer(&query);
+        reads += 1;
+        assert!(reads <= 3, "250 events are three reads");
+    }
+    assert_eq!(reads, 3);
+    assert!(model.app.block_view_ids().contains(&block("other")));
+    assert_eq!(newest(&model), model.log.len() as i64);
+    model.judge().expect("the end of the pane");
+}
+
+/// R-352: a read of the tail that failed is said, waits a moment and is asked again once a newer
+/// event came.
+#[test]
+fn s5b_r352_a_failed_read_of_the_tail_is_said_and_asked_again() -> crate::tui::t10tx_tests::R {
+    use crate::tui::pages;
+    use crate::tui::t10tx_tests::{Peer, reply};
+    let peer = Peer::found_again()?;
+    let mut model = Model::browsing(false);
+    assert!(model.step('u'));
+    for _ in 0..3 {
+        let event = model.filler();
+        model.app.event(&event);
+    }
+    assert!(model.step('2'), "the 202 goes to the end of the pane");
+    pages::poll(&mut model.app, &peer.conn);
+    let tail_read = |peer: &Peer| loop {
+        let (socket, path) = peer.accept()?;
+        if path.contains("order=asc&after_seq=") {
+            return crate::tui::t10tx_tests::R::Ok((socket, path));
+        }
+    };
+    let (mut socket, _) = tail_read(&peer)?;
+    reply(&mut socket, 503, json!({"code":"DB_BUSY"}))?;
+    let start = Instant::now();
+    while !pages::poll(&mut model.app, &peer.conn) {
+        assert!(start.elapsed().as_secs() < 6);
+    }
+    let mut rows = model.app.messages.iter();
+    assert!(rows.any(|row| row.text.contains("暂不可用")));
+    let failed = Instant::now();
+    let event = model.filler();
+    model.app.event(&event);
+    let asks = model.app.history_query().is_some();
+    assert!(failed.elapsed().as_millis() > 900 || !asks, "it waits");
+    while failed.elapsed().as_millis() < 1100 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    pages::poll(&mut model.app, &peer.conn);
+    let (mut socket, again) = tail_read(&peer)?;
+    let after = again.split("after_seq=").nth(1).expect("the boundary");
+    let after: usize = after.split('&').next().expect("a number").parse()?;
+    let items = &model.log[after..];
+    reply(
+        &mut socket,
+        200,
+        json!({"items":items,"next_cursor":null,"watermark":model.log.len()}),
+    )?;
+    while !model.at_the_newest() {
+        pages::poll(&mut model.app, &peer.conn);
+        assert!(start.elapsed().as_secs() < 12);
+    }
+    model.judge().map_err(Into::into)
+}
+
+/// R-354: a submission withdrawn before its POST keeps no block of the echoes that came after its Enter.
+#[test]
+fn s5b_r354_a_withdrawn_submission_keeps_no_block() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app(dir.path());
+    app.paste("@claude which one");
+    app.key(key(KeyCode::Enter));
+    let (id, _) = app
+        .take_held_requests()
+        .into_iter()
+        .next()
+        .expect("the target");
+    app.target(&id, "claude", "which one", "@claude which one", false);
+    assert_eq!(app.stack.last(), Some(&Layer::Target));
+    app.event(&echo(11, "other", "from another terminal"));
+    app.evict_transcript_seq(11);
+    assert!(app.blocks.knows(&block("other")), "its 202 could name it");
+    app.key(key(KeyCode::Esc));
+    assert!(
+        !app.blocks.knows(&block("other")),
+        "nothing can name it now"
+    );
+    assert_eq!(app.editor.text(), "@claude which one");
 }
