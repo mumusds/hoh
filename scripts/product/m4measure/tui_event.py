@@ -159,10 +159,16 @@ def read(evidence, name: str) -> dict:
     at, raw = 'record.json', {}
     try:
         bound = collect.read_bound(Path(evidence), Path(evidence) / 'm4' / name / at)
-        said, refs = bound['record'], {ref['path'].rpartition('/')[2]: ref for ref in bound['files']}
+        said, refs = bound['record'], {}
+        for ref in bound['files']:                   # each by its whole path, before a name can stand for two of them
+            at = ref['path']
+            file = at.removeprefix(f'm4/{name}/')
+            if file == at or '/' in file or file in refs:
+                raise ValueError('foreign, or there twice')
+            refs[file] = ref
         for at in sorted({STREAM, LOADS, PROCS, *refs, *said['bytes']}):
             ref = refs.get(at)
-            if at not in (STREAM, LOADS, PROCS) and not _LEDGER.fullmatch(at) or ref and ref['path'] != f'm4/{name}/{at}':
+            if at not in (STREAM, LOADS, PROCS) and not _LEDGER.fullmatch(at):
                 raise ValueError('foreign')
             if ref is None:
                 raise ValueError('not in the record')
@@ -222,33 +228,56 @@ def _ordered(rows, source):
 
 
 def _attach(facts, witness):
-    """Both sides are of the plan's Run and reach from the attach's head to the watermark; the client asked for its stream
-    once."""
+    """Both sides are of the plan's Run and reach from the attach's head to the watermark; the client's events are of the one
+    window that attach opened; the independent connection is one that can be. (the seq it came after, when it was there)."""
     head, through, stream = facts['head'], witness['through'], witness['stream']
     if not _is(head) or not _is(through):
         _bad('TRUNCATED', source='head or through', head=head, through=through)
     for asked in facts['asked']:
         if asked['run'] != witness['run']:
             _bad('FOREIGN', source='client', request=asked['kind'], run=asked['run'])
-    if sum(asked['kind'] == 'events' for asked in facts['asked']) > 1:
-        # Behind by more than 1000 events the client drops its window and reads a new one: its order is then not shown.
-        _bad('NEW_WINDOW', source='client')
-    after = _PATH.fullmatch(stream['path'])
-    for field, holds in (('path', after and int(after[1]) <= head), ('peer', stream['peer'][0] == '127.0.0.1'),
-                         ('host', stream['host'] == witness['host']), ('execution', stream['execution'] == witness['execution'])):
+    streams = [i for i, asked in enumerate(facts['asked']) if asked['kind'] == 'events']
+    if len(streams) > 1:
+        # A stream that gave no event is opened again after the same seq: one window. After an event, or with a getRun between
+        # them (it comes after no seq; a backlog above 1000 events makes the client read its window anew), it is another one:
+        # no order is shown.
+        window = facts['asked'][streams[0]:streams[-1] + 1]
+        if any(asked['after'] != head for asked in window) or any(asked['delivered'] for asked in window[:-1]):
+            _bad('NEW_WINDOW', source='client')
+    after, peer, where = _PATH.fullmatch(stream['path']), stream['peer'], dict(source='committed')
+    if type(peer) is not list or len(peer) != 2:
+        _bad('MALFORMED', **where, field='peer', value=repr(peer)[:40])
+    _whole(peer[1], 1, 65535, **where, field='peer')
+    _whole(stream['local_port'], 1, 65535, **where, field='local_port')
+    for field, holds in (('path', after and int(after[1]) <= head), ('peer', peer[0] == '127.0.0.1'),
+                         ('host', tui_chain.same(stream['host'], witness['host'])),
+                         ('execution', stream['execution'] == witness['execution'])):
         if not holds:
-            _bad('FOREIGN', source='committed', field=field)
+            _bad('FOREIGN', **where, field=field)
+    _process(stream['host'], stream['host']['start_time'], **where)
+    return int(after[1]), _whole(stream['mono_ns'], 1, I63, **where, field='mono_ns')
 
 
 def _stream(facts, witness) -> tuple:
     """The client's stream against the independent read, byte for byte by the digest of each data line: ({seq: the client's
     event}, the load's lines in the independent one)."""
-    _attach(facts, witness)
+    after, last = _attach(facts, witness)
     got, rows, head, through = facts['events'], witness['rows'], facts['head'], witness['through']
     if not got:
         _bad('MISSING', 'SAMPLE_LOST', source='client', events=0)
     _ordered(got, 'client')
     _ordered(rows, 'committed')
+    if rows and rows[0]['seq'] <= after:
+        _bad('FOREIGN', source='committed', ordinal=0, seq=rows[0]['seq'], after=after)
+    for i, r in enumerate(rows, 1):
+        # Not before the connection was there, nor before the line before it.
+        if not _is(r['read_mono_ns'], last):
+            _bad('CLOCK_ORDER', source='committed', ordinal=i, seq=r['seq'])
+        last = r['read_mono_ns']
+        _whole(r['bytes'], 1, I63, source='committed', ordinal=i, field='bytes')
+        mark = r['marker']
+        if mark is not None and not (type(mark) is list and len(mark) == 2 and _is(mark[0], 1) and _is(mark[1], 1)):
+            _bad('MALFORMED', source='committed', ordinal=i, field='marker')
     end = got[-1]['seq']
     if not rows or rows[-1]['seq'] < through or end > through:
         _bad('TRUNCATED', source='committed', seq=rows[-1]['seq'] if rows else None, through=through)
@@ -266,13 +295,9 @@ def _stream(facts, witness) -> tuple:
             value = seen[r['seq']][key]
             if (list(value) if isinstance(value, tuple) else value) != r[key]:
                 _bad('CONTENT_MISMATCH', source='client', ordinal=i, seq=r['seq'], field=key)
-    last = 0
     for i, r in enumerate(rows, 1):
-        if r['n'] != i or r['id'] != str(r['seq']):
+        if not _is(r['n'], i, i) or r['id'] != str(r['seq']):
             _bad('REORDERED', source='committed', ordinal=i, seq=r['seq'])
-        if not _is(r['read_mono_ns'], last):
-            _bad('CLOCK_ORDER', source='committed', ordinal=i, seq=r['seq'])
-        last = r['read_mono_ns']
     return seen, [r for r in mine if r['marker'] is not None]
 
 
@@ -347,7 +372,6 @@ def _load(load, size, design, facts, witness, seen, marked) -> tuple:
         for value in r:
             _whole(value, 1, I63, **where, ordinal=i)
     _each_once([r[0] for r in ledger], count, **where, field='ledger')
-    before += 1                                      # /proc was read before the first emit, not at it
     for k, deadline, emit, flushed in ledger:
         if deadline != ledger[0][1] + (k - 1) * period or not deadline <= emit <= flushed or emit < before:
             _bad('CLOCK_ORDER', **where, ordinal=k)
@@ -358,7 +382,7 @@ def _load(load, size, design, facts, witness, seen, marked) -> tuple:
         if int(_NATIVE.fullmatch(r['native'])[2]) != k or r['attempt'] != witness['attempt'] or emits.get(k) != emit \
                 or (r['event'], r['text']) != line_of(k, emit):
             _bad('CONTENT_MISMATCH', **where, seq=r['seq'], k=k)
-        if emit > seen[r['seq']]['by_mono_ns']:
+        if emit > seen[r['seq']]['by_mono_ns'] or emit >= r['read_mono_ns']:
             _bad('CLOCK_ORDER', **where, seq=r['seq'], k=k)
         mine.append((k, emit, r['seq']))
     _each_once([k for k, _, _ in mine], count, **where, field='marker')
