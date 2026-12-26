@@ -322,7 +322,8 @@ mod tests {
         );
         let statm = std::fs::read_to_string("/proc/self/statm")?;
         let rss: u64 = statm.split(' ').nth(1).ok_or("statm")?.parse()?;
-        let below = kib(&before)? * 1024 - (rss * rustix::param::page_size() as u64);
+        // The two are counted apart (per CPU): now and then the pages in use read as a little more than their peak.
+        let below = (kib(&before)? * 1024).saturating_sub(rss * rustix::param::page_size() as u64);
         let size = usize::try_from(below + 32 * MIB)?;
         drop(std::hint::black_box(vec![1u8; size]));
         let after = high_water(me)?;
