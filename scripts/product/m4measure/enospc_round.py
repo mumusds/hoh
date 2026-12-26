@@ -15,6 +15,7 @@ import backfill
 import candidate_readback
 import clone_project
 import collect
+import deadline
 import enospc
 import proc
 from deadline import Deadline, now
@@ -28,8 +29,8 @@ INTERRUPTS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 JUDGED = ('low_space', 'rotation', 'reference')   # one that was not reached is `not_observed`
 
 
-class Late(Exception):
-    """The bound of the round's work, or of its cleanup, ended."""
+class Late(deadline.Late):
+    """The bound of the round's work, or of its cleanup, ended: a stop it cuts is owed (owned.py, T10S3P3-R-204)."""
     code = 'ROUND_DEADLINE'
 
 
