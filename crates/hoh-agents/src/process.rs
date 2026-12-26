@@ -1146,10 +1146,16 @@ async fn wait_for_grant(
 
 use crate::public_stream::reread;
 
+/// What was found of the public queue; of two, the later one here is what the reader goes by.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PublishState {
-    Abandoned,
     Sent,
+    Abandoned,
     Closed,
+}
+
+fn latched(abandon: &watch::Receiver<bool>) -> bool {
+    *abandon.borrow() || abandon.has_changed().is_err()
 }
 
 /// Between positioned reads the stdout task yields. Once send has been
@@ -1164,7 +1170,7 @@ async fn publish_job(
     report.reread_jobs += 1;
     let mut job = job.begin();
     let result = loop {
-        if *abandon.borrow() || abandon.has_changed().is_err() {
+        if latched(abandon) {
             break PublishState::Abandoned;
         }
         match job.step() {
@@ -1205,35 +1211,77 @@ async fn publish_job(
     result
 }
 
-/// `wait`, for the reader's driver, with the open window still published when its time is over (AC-015-05 bounds every
-/// window). True beside its result if the public queue was found closed; the windows are observed no more then.
-async fn while_windows_close<T>(
+/// The one place where the reader waits with a merge window open: for room for `parts` (a frame's own, or a window's)
+/// and for `wait` (its driver), both at once, each with its own time. Meanwhile an open window is still taken when its time
+/// is over (AC-015-05 bounds every window, also one that the frame opened whose parts wait here); its parts go out
+/// after those before them. Returns when all is done: `wait`'s result, whatever came of the parts, and what was found of
+/// the public queue. Once found closed, the windows are observed no more and nothing else is offered.
+async fn publish_during<T>(
+    parts: Vec<hoh_core::public_output::PublicPart>,
     wait: impl Future<Output = T>,
     normalizer: Option<&mut crate::public_stream::Normalizer>,
     public: Option<&crate::public_stream::Publisher>,
     abandon: &watch::Receiver<bool>,
-) -> (T, bool) {
+) -> (T, PublishState) {
     let mut wait = std::pin::pin!(wait);
     let (Some(normalizer), Some(sender)) = (normalizer, public) else {
-        return (wait.await, false);
+        return (wait.await, PublishState::Sent);
+    };
+    let until = async |deadline: Option<Instant>| match deadline {
+        Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+        None => std::future::pending().await,
     };
     let mut abandon = abandon.clone();
-    while let Some(deadline) = normalizer.next_flush_deadline() {
-        tokio::select! {
-            biased;
-            done = &mut wait => return (done, false),
-            () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
-        }
-        let parts = normalizer.flush_due(Instant::now());
-        match publish_batch(sender, parts, &mut abandon).await {
-            PublishState::Closed => {
-                normalizer.windows = None;
-                return (wait.await, true);
+    let mut done = None;
+    let mut found = PublishState::Sent;
+    // A frame's own parts that meet a latched abandon are counted lost (M4T09R-501); a window's are still offered, as those
+    // of the reader's end are (M4T09R-305).
+    let (mut parts, mut of_window) = (parts, false);
+    loop {
+        let mut taken = Vec::new();
+        if of_window && latched(&abandon) {
+            crate::public_stream::try_publish(sender, parts);
+            found = found.max(PublishState::Abandoned);
+            if sender.closed() {
+                found = PublishState::Closed;
             }
-            PublishState::Sent | PublishState::Abandoned => {}
+        } else {
+            let mut publish = std::pin::pin!(publish_batch(sender, parts, &mut abandon));
+            let state = loop {
+                tokio::select! {
+                    biased;
+                    of_wait = &mut wait, if done.is_none() => done = Some(of_wait),
+                    state = &mut publish => break state,
+                    () = until(normalizer.next_flush_deadline()) => {
+                        taken.extend(normalizer.flush_due(Instant::now()));
+                    }
+                }
+            };
+            found = found.max(state);
         }
+        if found == PublishState::Closed {
+            normalizer.windows = None;
+            crate::public_stream::try_publish(sender, taken); // counted lost
+            let done = match done {
+                Some(done) => done,
+                None => wait.await,
+            };
+            return (done, found);
+        }
+        while taken.is_empty() {
+            if let Some(done) = done {
+                return (done, found);
+            }
+            tokio::select! {
+                biased;
+                of_wait = &mut wait => done = Some(of_wait),
+                () = until(normalizer.next_flush_deadline()) => {
+                    taken = normalizer.flush_due(Instant::now());
+                }
+            }
+        }
+        (parts, of_window) = (taken, true);
     }
-    (wait.await, false)
 }
 
 async fn publish_batch(
@@ -1296,6 +1344,7 @@ async fn read_stdout<R: AsyncRead + Unpin>(
         let Some(frame) = frame else {
             if let (Some(sender), Some(normalizer)) = (&public, normalizer.as_mut()) {
                 let parts = normalizer.flush_due(Instant::now());
+                // No window is open now, and nothing opens one before the next frame.
                 match publish_batch(sender, parts, &mut abandon).await {
                     PublishState::Abandoned => {
                         was_abandoned = true;
@@ -1337,6 +1386,7 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                         _ => None,
                     };
                     let mut grant = None;
+                    let mut found = PublishState::Sent;
                     if let Some(proposal) = proposal {
                         let (ask, answer) = tokio::sync::oneshot::channel();
                         let mut waiting = abandon.clone();
@@ -1361,15 +1411,16 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                                 .await,
                             )
                         };
-                        let (answer, closed) = while_windows_close(
+                        let (answer, state) = publish_during(
+                            Vec::new(),
                             answer,
                             Some(normalizer),
                             public.as_ref(),
                             &abandon,
                         )
                         .await;
-                        // The queue stays until this frame's own parts meet it closed: they and its job are counted there.
-                        if closed {
+                        found = state;
+                        if found == PublishState::Closed {
                             report.public_gap.get_or_insert(receive_offset);
                         }
                         let Some(answer) = answer else {
@@ -1406,7 +1457,16 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                         break;
                     }
                     if let Some(sender) = &public {
-                        let mut state = publish_batch(sender, parts, &mut abandon).await;
+                        let ((), state) = publish_during(
+                            parts,
+                            std::future::ready(()),
+                            Some(normalizer),
+                            public.as_ref(),
+                            &abandon,
+                        )
+                        .await;
+                        // What the wait above found holds though this frame has no parts: then its job does not start.
+                        let mut state = state.max(found);
                         if let Some(job) = job {
                             match state {
                                 PublishState::Sent => {
@@ -1446,10 +1506,15 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                 if let Some((frame, verdict)) = pending {
                     let sent =
                         events.send((Event::Frame(frame), verdict, Routing { seq, ask: None }));
-                    let (sent, closed) =
-                        while_windows_close(sent, normalizer.as_mut(), public.as_ref(), &abandon)
-                            .await;
-                    if closed {
+                    let (sent, state) = publish_during(
+                        Vec::new(),
+                        sent,
+                        normalizer.as_mut(),
+                        public.as_ref(),
+                        &abandon,
+                    )
+                    .await;
+                    if matches!(state, PublishState::Closed) {
                         report.public_gap.get_or_insert(receive_offset);
                         public = None;
                     }
