@@ -223,8 +223,6 @@ class T10S3ADetachClause(unittest.TestCase):
                 ('a question before its poll ended', put(0, mono_ns=lambda b, a: b - 1)),
                 ('a question at a time below zero', put(0, mono_ns=lambda b, a: -1)),
                 ('a question of a truth', put(0, arm=lambda b, a: True)),
-                # T10S3P3-R-252: the word answers it, so that nothing but the question is wrong.
-                ('a question of nobody', lambda r, i, b, a: (r[i].update(arm=0), r[i + 1].update(edge=0))),
                 ('a word before its question', lambda r, i, b, a: r[i + 1].update(mono_ns=r[i]['mono_ns'] - 1)),
                 ('a word said before it was begun', lambda r, i, b, a: r[i + 1].update(said_mono_ns=r[i + 1]['mono_ns'] - 1)),
                 ('a word after the next poll began', put(1, mono_ns=lambda b, a: a + 1, said_mono_ns=lambda b, a: a + 1)),
@@ -233,6 +231,11 @@ class T10S3ADetachClause(unittest.TestCase):
                 ('a word after an earlier poll', lambda r, i, b, a: r[i + 1].update(poll=r[i + 1]['poll'] - 1))):
             with self.subTest(case=what):
                 self.assertEqual(self.said(judged(change)), ('FAIL', 'OBSERVATION_INVALID'))
+        # T10S3P3-R-252: nobody asks and is answered: the question's own row is the wrong one.
+        with self.assertRaisesRegex(ValueError, 'row 2 is none of the poller'):
+            tui_judge._lock_journal({'host': LOCK_HOST, 'file': LOCK_FILE, 'rows': [
+                {'set': 0, 'locks': []}, [1, 2, 0], {'arm': 0, 'mono_ns': 3},
+                {'edge': 0, 'poll': 0, 'mono_ns': 4, 'said_mono_ns': 5}]})
         for what, poll in (('no poll at all', -1), ('a truth for the poll', False)):
             with self.subTest(case=what), self.assertRaisesRegex(ValueError, 'none of the poller'):
                 polls = [] if poll == -1 else [[1, 2, 0]]
@@ -887,6 +890,30 @@ class T10S3AOwedStops(unittest.TestCase):
         self.assertIsInstance(cut, release.Interrupted)
         self.assertEqual([r['ended'] for r in ledger.close()], [True])
         self.assertEqual(len(stops), 1)
+
+    def test_t10s3p3_r203_a_childs_stop_after_its_creators_end_is_made_once(self):
+        # `late`: the creator ends after the first pass of the stops, else a first close is cut in both stops.
+        for late in (True, False):
+            with self.subTest(late=late):
+                ledger, stops, reads = owned.Owned('t'), [], []
+
+                def cut_first(name, error):
+                    stops.append(name)
+                    if not late and stops.count(name) == 1:
+                        raise error
+                maker = ledger.register('unit', 'maker', stop=lambda: cut_first('maker', release.Interrupted(15)), stop_s=0.05,
+                                        ended=lambda: (reads.append(1), len(reads) > 1 if late else stops.count('maker') > 1)[1])
+                kid = ledger.child('kid', created_by=maker)
+                kid.register('unit', 'u', stop=lambda: cut_first('u', release.Interrupted(15)), ended=lambda: 'u' in stops)
+                if late:
+                    with mock.patch.object(maker, 'stop_s', 0):
+                        rows = ledger.close()
+                else:
+                    with mock.patch.object(kid.duties[0], 'ended', lambda: False), self.assertRaises(release.Interrupted):
+                        ledger.close()
+                    rows = ledger.close()
+                self.assertEqual([r['ended'] for r in rows], [True, True], rows)
+                self.assertEqual(stops.count('u'), 2, stops)        # one before the maker's proven end, one after it
 
     def test_t10s3p3_r204_a_stop_the_enospc_rounds_bound_cut_is_owed(self):
         this, stops = enospc_round.Round.__new__(enospc_round.Round), []
