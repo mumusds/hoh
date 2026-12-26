@@ -8295,3 +8295,6 @@ mod blocks_tests;
 
 #[cfg(test)]
 mod canvas_tests;
+
+#[cfg(test)]
+mod own_text_tests;

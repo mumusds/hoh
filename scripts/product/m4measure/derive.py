@@ -28,9 +28,12 @@ REQUIRED = {
         't05::test_012_01_seventh_role_and_eight_product_blocks'],
         'release': [['blocks_' + kind, 't05-blocks'] for kind in T05_KINDS]},
     'TEST-015-03': {'owner': 'M4-T07', 'debug': ['test_015_03_' + name for name in (
+        'a_later_session_of_an_attempt_moves_no_delivered_text_at_its_h',
         'a_non_send_input_command_padded_with_json_whitespace_to_3_mib_is_400_before_any_write',
         'a_prompt_text_that_would_overflow_its_frame_or_the_context_budget_is_carried_as_a_file',
         'a_refused_request_keeps_the_draft_and_writes_nothing',
+        'a_session_of_two_runs_has_the_delivered_texts_of_both',
+        'a_text_sent_from_this_terminal_is_the_block_a_reopened_one_and_the_focus_show',
         'an_8_mib_send_input_is_read_to_its_limit_and_one_byte_more_is_400',
         'an_attempts_timeline_has_a_text_from_its_delivery_on_and_keeps_its_pages',
         'an_open_focus_gets_each_delivered_text_once_as_a_reopened_one_shows_it',

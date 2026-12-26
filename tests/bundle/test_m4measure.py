@@ -6090,8 +6090,8 @@ def cmd_collect(a):
         summary=json.loads((ev/'m4-measurements.json').read_text())
         self.assertEqual(summary['phases'][0]['status'],'PASS')
         self.assertEqual(summary['phases'][0]['selector'],['--test','*'])
-        # Every debug name of derive.REQUIRED: 11, and 22 since TEST-015-03 is delivered (M4-T07 S5b).
-        self.assertEqual(summary['phases'][0]['tests']['count'],33)
+        # Every debug name of derive.REQUIRED: 11, and 25 since TEST-015-03 is delivered (M4-T07 S5b).
+        self.assertEqual(summary['phases'][0]['tests']['count'],36)
         results=map(json.loads,(ev/'test-results.jsonl').read_text().splitlines())
         blocks=[r for r in results if r['name'].startswith('m4_measure::test_012_01_blocks_')]
         self.assertEqual([(r['status'],json.loads(r['detail'])['reason']) for r in blocks],
@@ -6795,9 +6795,12 @@ class S0DeriveUnchanged(unittest.TestCase):
     every other row is still main's."""
     NOT_DELIVERED=('TEST-015-05','TEST-064-01','TEST-064-02')
     DELIVERED_015_03=tuple('test_015_03_'+n for n in (
+        'a_later_session_of_an_attempt_moves_no_delivered_text_at_its_h',
         'a_non_send_input_command_padded_with_json_whitespace_to_3_mib_is_400_before_any_write',
         'a_prompt_text_that_would_overflow_its_frame_or_the_context_budget_is_carried_as_a_file',
         'a_refused_request_keeps_the_draft_and_writes_nothing',
+        'a_session_of_two_runs_has_the_delivered_texts_of_both',
+        'a_text_sent_from_this_terminal_is_the_block_a_reopened_one_and_the_focus_show',
         'an_8_mib_send_input_is_read_to_its_limit_and_one_byte_more_is_400',
         'an_attempts_timeline_has_a_text_from_its_delivery_on_and_keeps_its_pages',
         'an_open_focus_gets_each_delivered_text_once_as_a_reopened_one_shows_it',

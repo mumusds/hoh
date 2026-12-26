@@ -708,7 +708,10 @@ fn seeded_developer_world(
          INSERT OR REPLACE INTO role_bindings(run_id, role, agent, session_id, role_epoch, config_revision, bound_at)
            VALUES ('R', 'developer', '{agent}', 'sd', 1, 1, '2026-11-22T00:00:00Z');
          INSERT INTO tasks(task_id, run_id, spec_id, state, revision, role, writer, created_seq, cost_estimate)
-           VALUES ('T1', 'R', 's1', 'READY', 1, 'developer', 1, 1, 1);"
+           VALUES ('T1', 'R', 's1', 'READY', 1, 'developer', 1, 1, 1);
+         -- The fact the store writes with every binding of a session (`bind_session`), in the same transaction.
+         INSERT INTO events(project_id, event_id, run_id, kind, payload_json, created_at) VALUES
+           ('{p}', 'sd/bound', 'R', 'team.session_bound', '{{\"run_id\": \"R\", \"role\": \"developer\", \"role_epoch\": 1, \"session_id\": \"sd\", \"agent\": \"{agent}\", \"agent_version\": \"1\"}}', '2026-11-22T00:00:00Z');"
     ))?;
     Ok(world)
 }
@@ -2968,6 +2971,268 @@ fn test_015_03_a_refused_request_keeps_the_draft_and_writes_nothing() -> R {
     );
     terminal(reader.close())?;
     drop(relay);
+    assert!(host.stop(), "the host stopped");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The session of a delivered text, and the text sent from this very terminal (S5b review 1).
+
+/// Two texts to the developer of `run`, accepted over HTTP and taken by the start of `attempt`, a new Attempt of
+/// `task` in session `sd`, which runs then.
+#[cfg(debug_assertions)]
+fn two_texts_delivered(
+    runtime: &tokio::runtime::Runtime,
+    world: &world::World,
+    host: &Host,
+    (run, task, attempt): (&str, &str, &str),
+) -> R {
+    use hoh_core::lifecycle::AttemptState::{Prepared, Running, Starting};
+    use hoh_core::persistence::{InputRouting, NewAttempt};
+    for n in 0..2 {
+        let revision = world.query(&format!("SELECT revision FROM runs WHERE run_id='{run}'"))?;
+        let mut body = send_input(
+            &format!("{run}-{n}"),
+            &format!("text {n} of {run}"),
+            Some("developer"),
+            revision.parse()?,
+        );
+        body["run_id"] = json!(run);
+        let (status, answer) =
+            runtime.block_on(world::exchange(host, "POST", "/v1/commands", Some(&body)))?;
+        assert_eq!(status, 202, "{answer}");
+    }
+    let store = host.store();
+    runtime.block_on(store.create_attempt(NewAttempt {
+        attempt_id: attempt.into(),
+        task_id: task.into(),
+        session_id: Some("sd".into()),
+        role_epoch: 1,
+        host_epoch: 1,
+        config_revision: 1,
+        agent: None,
+    }))?;
+    attempt_moves(runtime, host, attempt, (Prepared, Starting), None)?;
+    let taken = runtime.block_on(store.route_input(InputRouting::Take {
+        attempt: attempt.into(),
+    }))?;
+    assert_eq!(taken.inputs.len(), 2, "{run}");
+    attempt_moves(runtime, host, attempt, (Starting, Running), None)
+}
+
+/// The store's own move of `attempt`, with the session it names, if any.
+#[cfg(debug_assertions)]
+fn attempt_moves(
+    runtime: &tokio::runtime::Runtime,
+    host: &Host,
+    attempt: &str,
+    (from, to): (
+        hoh_core::lifecycle::AttemptState,
+        hoh_core::lifecycle::AttemptState,
+    ),
+    session: Option<&str>,
+) -> R {
+    use hoh_core::persistence::{AttemptFacts, AttemptMove};
+    let started = to == hoh_core::lifecycle::AttemptState::Starting;
+    runtime.block_on(host.store().move_attempt(AttemptMove {
+        attempt_id: attempt.into(),
+        from,
+        to,
+        facts: AttemptFacts {
+            session_id: session.map(str::to_owned),
+            started_at: started.then(|| "2026-12-01T00:00:00Z".to_owned()),
+            ..Default::default()
+        },
+    }))?;
+    Ok(())
+}
+
+/// What the session's timeline of `run` (of the project without one) and `attempt` holds at `h`, read one block a page.
+#[cfg(debug_assertions)]
+fn session_blocks(
+    host: &Host,
+    run: Option<&str>,
+    attempt: Option<&str>,
+    session: &str,
+    h: i64,
+) -> R<Vec<(i64, String)>> {
+    use hoh_core::persistence::TimelineFilter;
+    let (mut found, mut cursor) = (Vec::new(), None);
+    let route = run.map_or("project_timeline", |_| "run_timeline");
+    for _ in 0..64 {
+        let filter = TimelineFilter {
+            level: Some(hoh_core::kinds::Layer::Agent),
+            run_id: run.map(str::to_owned),
+            attempt_id: attempt.map(str::to_owned),
+            session_id: Some(session.to_owned()),
+            watermark: Some(h),
+            limit: 1,
+            cursor: cursor.take(),
+            ..Default::default()
+        };
+        let page = host
+            .store()
+            .reader()?
+            .timeline_page(route, &filter)
+            .map_err(|e| format!("{e:?}"))?;
+        for item in &page.items {
+            assert_eq!(item.session_id.as_deref(), Some(session), "{}", item.seq);
+            found.push((item.seq, item.block_id.clone()));
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(found);
+        }
+    }
+    Err("the session's pages do not end".into())
+}
+
+/// S5B R-100: the session of a delivered text is the one the index names at H. The Attempt's session column names
+/// another one later; every page at H stays, before and after a rebuild of the index.
+#[cfg(debug_assertions)] // the rebuild is a debug seam
+#[test]
+fn test_015_03_a_later_session_of_an_attempt_moves_no_delivered_text_at_its_h() -> R {
+    use hoh_core::lifecycle::AttemptState::{Running, Settled};
+    let runtime = runtime()?;
+    let world = seeded_developer_world(&runtime, "s5b3-later", "claude")?;
+    seed(
+        &world.project(),
+        "UPDATE tasks SET writer=0 WHERE task_id='T1';
+         INSERT INTO sessions VALUES('sd2','claude','developer',NULL,NULL,'1','{}');",
+    )?;
+    let mut host = Owner::start(&runtime, config(&world))?;
+    two_texts_delivered(&runtime, &world, host.host(), ("R", "T1", "A1"))?;
+    let h = host.host().store().reader()?.max_seq()?;
+    let pages = |host: &Owner, session: &str| {
+        session_blocks(host.host(), Some("R"), Some("A1"), session, h)
+    };
+    let before = pages(&host, "sd")?;
+    for n in 0..2 {
+        let id = user_block(&format!("R-{n}"));
+        assert_eq!(before.iter().filter(|b| b.1 == id).count(), 1, "{before:?}");
+    }
+    attempt_moves(&runtime, host.host(), "A1", (Running, Settled), Some("sd2"))?;
+    for round in ["after the move", "after a rebuild"] {
+        assert_eq!(pages(&host, "sd")?, before, "{round}");
+        assert_eq!(pages(&host, "sd2")?, [], "{round}: named by no fact at H");
+        runtime.block_on(host.host().store().debug_rebuild_ui_index(true))?;
+    }
+    assert!(host.stop(), "the host stopped");
+    Ok(())
+}
+
+/// S5B R-102: a session the store holds in two Runs has the texts of both in the project's timeline.
+#[cfg(debug_assertions)]
+#[test]
+fn test_015_03_a_session_of_two_runs_has_the_delivered_texts_of_both() -> R {
+    let runtime = runtime()?;
+    let world = seeded_developer_world(&runtime, "s5b3-runs", "claude")?;
+    seed(
+        &world.project(),
+        "UPDATE tasks SET writer=0 WHERE task_id='T1';
+         INSERT INTO runs(run_id, project_id,spec_id,state,mode,revision,created_at) VALUES
+           ('R2',:p,'s1','RUNNING','AUTO',1,'2026-11-07T00:00:00Z');
+         INSERT INTO role_bindings(run_id,role,agent,session_id,role_epoch,config_revision,bound_at) VALUES
+           ('R2','developer','claude','sd',1,1,'2026-11-22T00:00:00Z');
+         INSERT INTO tasks(task_id,run_id,spec_id,state,revision,role,writer,created_seq,cost_estimate) VALUES
+           ('T2','R2','s1','READY',1,'developer',0,1,1);",
+    )?;
+    let mut host = Owner::start(&runtime, config(&world))?;
+    two_texts_delivered(&runtime, &world, host.host(), ("R", "T1", "A1"))?;
+    two_texts_delivered(&runtime, &world, host.host(), ("R2", "T2", "A2"))?;
+    let h = host.host().store().reader()?.max_seq()?;
+    let mut both = Vec::new();
+    for run in ["R", "R2"] {
+        let own = session_blocks(host.host(), Some(run), None, "sd", h)?;
+        for n in 0..2 {
+            let id = user_block(&format!("{run}-{n}"));
+            assert_eq!(
+                own.iter().filter(|b| b.1 == id).count(),
+                1,
+                "{run}: {own:?}"
+            );
+        }
+        both.extend(own);
+    }
+    both.sort_unstable();
+    let mut project = session_blocks(host.host(), None, None, "sd", h)?;
+    project.sort_unstable();
+    assert_eq!(project, both, "the project's timeline of the session");
+    assert!(host.stop(), "the host stopped");
+    Ok(())
+}
+
+/// S5B R-101 (S5B-F2 on the local path): a text sent from this terminal is, in this terminal, the block that a
+/// reopened Workspace and the Focus show: selected, expanded, exported and folded, pinned and settled.
+#[test]
+fn test_015_03_a_text_sent_from_this_terminal_is_the_block_a_reopened_one_and_the_focus_show() -> R
+{
+    let runtime = runtime()?;
+    let (world, mut host, recording) =
+        running_attempt(&runtime, "s5b3-local", "claude", None, None)?;
+    let _cleanup = Cleanup(recording);
+    ignore_state(&world)?;
+    let users = "SELECT group_concat(id, ' ') FROM (SELECT json_extract(payload_json,'$.block_id') id FROM events \
+                 WHERE kind='public.message' AND json_extract(payload_json,'$.speaker')='user' ORDER BY seq)";
+    // One paste each, below what the terminal's queue takes while the client stands still (`Client::send`).
+    let texts = [numbered(3 * KIB), numbered(2 * KIB)];
+    let mut live = terminal(Reader::open(&world, "R", "s5b3-live"))?;
+    let mut want: Vec<String> = Vec::new();
+    for (n, text) in texts.iter().enumerate() {
+        let paste = format!("\x1b[200~@developer {text}\x1b[201~");
+        terminal(live.key(paste.as_bytes()))?;
+        terminal(live.key(b"\r"))?;
+        world.wait(
+            "SELECT count(*) FROM input_queue WHERE state='DELIVERED'",
+            &(n + 1).to_string(),
+            WAIT,
+        )?;
+        want = world.query(users)?.split(' ').map(str::to_owned).collect();
+        assert_eq!(want.len(), n + 1);
+        terminal(live.until("the accepted text", |rows| {
+            rows.iter().any(|row| row.contains("已接受"))
+                && rows
+                    .iter()
+                    .filter(|row| row.contains("你：@developer L000000"))
+                    .count()
+                    == n + 1
+        }))?;
+        terminal(live.list())?;
+        shows(&mut live, &want[n], text, "sent here, pinned")?;
+        terminal(live.key(b"\t"))?;
+    }
+    let own = |reader: &mut Reader| -> R<Vec<String>> {
+        let blocks = terminal(reader.blocks())?;
+        Ok(blocks.into_iter().filter(|id| want.contains(id)).collect())
+    };
+    terminal(live.list())?;
+    assert_eq!(own(&mut live)?, want, "sent here");
+    shows(&mut live, &want[0], &texts[0], "sent here, settled")?;
+    terminal(live.focus("developer"))?;
+    let mut reopened = Vec::new();
+    for view in ["workspace", "focus"] {
+        let mut reader = terminal(Reader::open(&world, "R", &format!("s5b3-{view}")))?;
+        if view == "focus" {
+            terminal(reader.focus("developer"))?;
+        } else {
+            terminal(reader.list())?;
+        }
+        reopened.push(own(&mut reader)?);
+        for (id, text) in want.iter().zip(&texts) {
+            shows(&mut reader, id, text, &format!("reopened {view}"))?;
+        }
+        terminal(reader.close())?;
+    }
+    assert_eq!(reopened, [want.clone(), want.clone()], "reopened");
+    assert_eq!(
+        own(&mut live)?,
+        want,
+        "this terminal's Focus after the delivery"
+    );
+    for (id, text) in want.iter().zip(&texts) {
+        shows(&mut live, id, text, "this terminal's Focus")?;
+    }
+    terminal(live.close())?;
     assert!(host.stop(), "the host stopped");
     Ok(())
 }
