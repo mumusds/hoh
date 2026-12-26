@@ -1738,11 +1738,11 @@ class ProxyLog(Log):
             self.add('body_end', of=p, items=items, watermark=watermark)
         return p
 
-    def event(self, p, ident, at=None, data=40, text=8, **said):
+    def event(self, p, ident, at=None, data=40, text=8, sha256='0' * 64, **said):
         """`said`: what the event's data says of itself, where it is no plain public message of the Run."""
         self.bytes += data + 10
         self.add('body', at, of=p, offset=self.bytes)
-        return self.add('event', of=p, id=ident, data_bytes=data, json=True, text_bytes=text, **{**dict(
+        return self.add('event', of=p, id=ident, data_bytes=data, data_sha256=sha256, json=True, text_bytes=text, **{**dict(
             event_seq=int(ident), run='r1', attempt='a1', event='public.message', native=None, marker=None), **said})
 
     def close(self, c, at=None):

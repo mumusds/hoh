@@ -89,7 +89,7 @@ use std::time::Duration;
 
 use crate::parts::{self, SseParser};
 use crate::proxy_env::{self, Decoder, Env, HeadEnd, Live, Side, Store, TICK};
-use crate::proxy_replay::removed;
+use crate::proxy_replay::{digest, removed};
 use crate::schema::tags;
 use crate::tui::{Opt, Opts, R, Takes, clock, identity};
 
@@ -1352,9 +1352,9 @@ impl<E: Env> Relay<E> {
     }
 }
 
-/// An `event` line's fields: the frame's id and sizes, and what its JSON says of itself (S3-A R1): its seq, its Run and
-/// Attempt, its kind, its item's native id, and the load marker `[k, emit]` a public event's text starts with; each null
-/// where there is none.
+/// An `event` line's fields: the frame's id and sizes, the sha256 of its data line (T10S3P1-R-103), and what its JSON says
+/// of itself (S3-A R1): its seq, its Run and Attempt, its kind, its item's native id, and the load marker `[k, emit]` a public
+/// event's text starts with; each null where there is none.
 fn event_fields(frame: &parts::Frame, event: Option<&Value>) -> Value {
     let json = event.is_some();
     let event = event.unwrap_or(&Value::Null);
@@ -1365,7 +1365,8 @@ fn event_fields(frame: &parts::Frame, event: Option<&Value>) -> Value {
         .filter(|kind| kind.starts_with("public."))
         .and_then(|_| parts::parse_marker(payload["text"].as_str()?))
         .filter(|(k, emit)| *k > 0 && *emit > 0);
-    json!({"id": frame.id, "data_bytes": frame.data.len(), "json": json, "text_bytes": text_bytes(event),
+    json!({"id": frame.id, "data_bytes": frame.data.len(), "data_sha256": digest(frame.data.as_bytes()), "json": json,
+           "text_bytes": text_bytes(event),
            "event_seq": event["seq"].as_u64(), "run": text(&event["run_id"]), "attempt": text(&event["attempt_id"]),
            "event": text(&event["kind"]), "native": text(&payload["native_item_id"]), "marker": marker.map(|(k, emit)| json!([k, emit]))})
 }
@@ -1373,7 +1374,6 @@ fn event_fields(frame: &parts::Frame, event: Option<&Value>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy_replay::digest;
 
     fn dechunk_all(pieces: &[&[u8]]) -> (Vec<u8>, usize, bool, bool) {
         let mut d = Dechunk::default();

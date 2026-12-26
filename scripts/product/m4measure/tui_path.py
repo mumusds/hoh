@@ -362,8 +362,9 @@ GRAMMAR = {
                           F('framing', 'enum', values=FRAMINGS), F('declared_len', 'int', nullable=True)),
                          REQUEST),                           # a response head forwarded whole (B4: its framing)
         'body': Kind((F('offset', 'int', lo=1),), RESPONSE),         # its body bytes forwarded so far (dechunked)
-        'event': Kind((F('id', 'str', nullable=True), F('data_bytes', 'int'), F('json', 'bool'),
-                       F('text_bytes', 'int'),              # an SSE event completed by the last forwarded bytes
+        'event': Kind((F('id', 'str', nullable=True), F('data_bytes', 'int'),    # an SSE event completed by the last
+                       F('data_sha256', 'str', grammar=re.compile('[0-9a-f]{64}')), F('json', 'bool'),    # forwarded bytes
+                       F('text_bytes', 'int'),
                        # What its JSON says of itself (S3-A R1): its seq, whose it is, and its load marker [k, emit].
                        F('event_seq', 'int', nullable=True, hi=I63), F('run', 'str', nullable=True),
                        F('attempt', 'str', nullable=True), F('event', 'str', nullable=True),
@@ -608,13 +609,15 @@ class Unplaced(Exception):
 @dataclass(frozen=True)
 class Request:
     """One request as the derivation placed it: its connection (the accept line's seq), its own line's seq, kind,
-    method, path, start (its line), response head (status, its instant) or none, end (P4), body bytes, a page's
-    limit and items, the getRun watermark, its Range, its command (name, id), its upload's completion."""
+    method, path, the Run it asks for (a getRun's path, an event stream's query; else none), start (its line), response head
+    (status, its instant) or none, end (P4), body bytes, a page's limit and items, the getRun watermark, its Range, its
+    command (name, id), its upload's completion."""
     conn: int
     seq: int
     kind: str
     method: str
     path: str
+    run: str | None
     start: int
     head: int | None
     status: int | None
@@ -633,7 +636,8 @@ class Request:
 class Event:
     """One SSE event inside its response's body bytes: its request, its seq (its id), the public text it carried, when the
     proxy logged it (after forwarding its last byte); whose event it is, its kind, its item's native id and the load marker
-    (k, emit) at the start of its public text, each None where the event has none (S3-A R1). The write that forwarded that
+    (k, emit) at the start of its public text, each None where the event has none (S3-A R1); the length and sha256 of its data
+    line's bytes. The write that forwarded that
     byte lies in (since, by]: a relay thread writes, then logs the `body` line, then the events that body completed, so `by`
     is that `body` line and `since` the one before it in the response, or the request's line for the first (E7)."""
     request: int
@@ -647,6 +651,8 @@ class Event:
     kind: str | None
     native: str | None
     marker: tuple | None
+    data_bytes: int
+    data_sha256: str
 
 
 @dataclass(frozen=True)
@@ -972,7 +978,8 @@ class _Proxy:
         p['last_event'] = seq
         self.events.append(Event(request=p['request'], seq=seq, text_bytes=line['text_bytes'], at=line.mono_ns,
                                  since=p['wrote'][0], by=p['wrote'][1], run=line['run'], attempt=line['attempt'],
-                                 kind=line['event'], native=line['native'], marker=line['marker']))
+                                 kind=line['event'], native=line['native'], marker=line['marker'],
+                                 data_bytes=line['data_bytes'], data_sha256=line['data_sha256']))
 
     def on_body_end(self, line):
         p = self.response_of(line)
@@ -1068,7 +1075,8 @@ class _Proxy:
                 raise Unplaced(f'proxy line {seq} (request): its upload never reached the host')
             end, ended_by = self.request_end(seq)
             p = self.responses.get(r['response'])
-            out.append(Request(conn=r['conn'], seq=seq, kind=kind, method=r['method'], path=r['path'],
+            of = {'run': r['path'].rpartition('/')[2], 'events': query.get('run_id')}.get(kind)
+            out.append(Request(conn=r['conn'], seq=seq, kind=kind, method=r['method'], path=r['path'], run=of,
                                start=r['start'], head=None if p is None else p['head'],
                                status=None if p is None else p['status'], end=end, ended_by=ended_by,
                                bytes=0 if p is None else p['bytes'], limit=limit,
@@ -1822,14 +1830,16 @@ def pace_facts(m: Model) -> dict:
     return {'sizes': sizes, 'invalid': why}
 
 
-def event_rows(events: tuple, shown: tuple, head, driver: tuple, tui: tuple, proxy: tuple, boot: tuple) -> dict:
+def event_rows(events: tuple, requests: tuple, shown: tuple, head, driver: tuple, tui: tuple, proxy: tuple, boot: tuple) -> dict:
     """What tui_event reads of one run, whichever arm of the A/B it is (tui_perturb has no Model): the events forwarded to
-    the client in log order, each with the bounds of its write, every complete frame, the attach's watermark, who the outer
-    timer, the renderer and the proxy are, and the clock both logs carry."""
+    the client in log order, each with the bounds of its write and the length and digest of its data line, every complete
+    frame, the attach's watermark, the Run of each getRun and event stream the client asked for, who the outer timer, the
+    renderer and the proxy are, and the clock both logs carry."""
     who = {name: {'pid': v[0], 'start_time': v[1]} for name, v in (('timer', driver), ('renderer', tui), ('proxy', proxy))}
     return {'head': head, 'events': [
         {'seq': e.seq, 'run': e.run, 'attempt': e.attempt, 'event': e.kind, 'native': e.native, 'marker': e.marker,
-         'since_mono_ns': e.since, 'by_mono_ns': e.by} for e in events], 'frames': [
+         'since_mono_ns': e.since, 'by_mono_ns': e.by, 'bytes': e.data_bytes, 'sha256': e.data_sha256} for e in events],
+        'asked': [{'kind': r.kind, 'run': r.run} for r in requests if r.kind in ('run', 'events')], 'frames': [
         {'size': f.size, 'mono_ns': f.frame, 'read_mono_ns': f.read, 'event_seq': f.event} for f in shown],
         **who, 'clock': {'boot_id': boot[0], 'time_ns': boot[1]}, 'invalid': []}
 
@@ -1839,6 +1849,6 @@ def event_facts(m: Model) -> dict:
     these logs: they come from the caller (tui_setup.CloneChain.witness)."""
     why = _why(m)
     if why:
-        return {'head': None, 'events': [], 'frames': [], 'timer': None, 'renderer': None, 'proxy': None, 'clock': None,
-                'invalid': why}
-    return event_rows(m.events, m.shown, m.attach.head_seq, m.driver, m.tui, m.proxy, m.boot)
+        return {'head': None, 'events': [], 'asked': [], 'frames': [], 'timer': None, 'renderer': None, 'proxy': None,
+                'clock': None, 'invalid': why}
+    return event_rows(m.events, m.requests, m.shown, m.attach.head_seq, m.driver, m.tui, m.proxy, m.boot)

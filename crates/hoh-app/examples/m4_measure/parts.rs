@@ -224,7 +224,7 @@ pub struct Frame {
     pub data: String,
 }
 
-/// text/event-stream decoding: `id:` and `data:` fields, comments (keep-alives) ignored, a blank line ends a frame.
+/// text/event-stream decoding: `id:` (once an event) and `data:` fields, comments (keep-alives) ignored, a blank line ends one.
 #[derive(Debug, Default)]
 pub struct SseParser {
     buf: Vec<u8>,
@@ -259,7 +259,11 @@ impl SseParser {
             let (field, value) = line.split_once(':').unwrap_or((line, ""));
             let value = value.strip_prefix(' ').unwrap_or(value);
             match field {
-                "id" => self.id = Some(value.to_owned()),
+                "id" => {
+                    if self.id.replace(value.to_owned()).is_some() {
+                        return Err("a second id line in one event".to_owned());
+                    }
+                }
                 "data" => self.data.push(value.to_owned()),
                 _ => {}
             }
