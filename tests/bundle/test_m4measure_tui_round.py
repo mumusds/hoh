@@ -620,8 +620,8 @@ class T10S2CCloneChain(unittest.TestCase):
                  'subprocess', 'sys', 'threading', 'time', 'urllib.parse', 'uuid',
                  'candidate_readback', 'collect', 'contextlib', 'deadline', 'judge', 'lifecycle', 'owned', 'phases', 'private',
                  'proc', 'release', 'rss_poll', 'setup', 'signal', 'socket', 'tui_bind', 'tui_chain', 'tui_event', 'tui_judge',
-                 'tui_path', 'tui_setup'}
-        for name in ('tui_setup.py', 'tui_round.py', 'fixtures/t10_claude.py', 'fixtures/t10_codex'):
+                 'tui_path', 'tui_setup', 'tui_windows', 'backfill_log'}
+        for name in ('tui_setup.py', 'tui_round.py', 'tui_windows.py', 'fixtures/t10_claude.py', 'fixtures/t10_codex'):
             source = PKG / name
             if name == 'tui_round.py' and not source.exists():
                 continue
@@ -917,8 +917,8 @@ class T10S2CAgents(unittest.TestCase):
                     self.assertEqual(json.loads((Path(d) / 'out.jsonl').read_text())['role'], 't10reader')
 
 
-JUDGED = ('input', 'event', 'rss', 'markers', 'anchors', 'cache')
-DEFERRED = ('windows', 'start_identity')
+JUDGED = ('input', 'event', 'windows', 'rss', 'markers', 'anchors', 'cache')
+DEFERRED = ('start_identity',)
 
 
 STEPS = ('children', 'ledger', 'session', 'files', 'slice', 'diagnostics', 'proofs')          # of the end, in order
@@ -2873,7 +2873,8 @@ class T10S2CWindows(unittest.TestCase):
             inputs=1, timeouts=1, p95_ns=None, late_ns=dict(p50=0, p95=0, max=0, over_one_slot=0), span_ns=0,
             rate_hz=None))
         clauses = self.round.judged(self.model, dict(driver_exit=0, idle=None), None, self.t10.NONCE, None)
-        self.assertEqual(sorted(clauses), sorted(JUDGED))
+        # The windows clause also needs the independent stream and host log in _session.
+        self.assertEqual(sorted([*clauses, 'windows']), sorted(JUDGED))
         self.assertEqual(clauses['cache']['search'], search)
         self.assertEqual(clauses['input']['pace']['status'], 'PASS')
         self.assertEqual(clauses['input']['paced']['80x24']['inputs'], 40)

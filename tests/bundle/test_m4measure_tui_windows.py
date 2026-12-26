@@ -1,0 +1,197 @@
+"""M4-T10 S3-A W2 component and adversarial checks. Synthetic, never acceptance."""
+import copy
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from helpers import ROOT
+
+PKG = ROOT / 'scripts/product/m4measure'
+sys.path.insert(0, str(PKG))
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+class Train(unittest.TestCase):
+    def test_own_task_two_trains_no_tool(self):
+        self.trains(resume=False)
+
+    def test_resume_turn_of_the_same_reader(self):
+        self.trains(resume=True)
+
+    def trains(self, *, resume):
+        source = ROOT / 'tests/fixtures/protocol/codex/0.174.0'
+        frames = (source / 'app-server-read-file-success/stdout.jsonl').read_bytes()
+        with tempfile.TemporaryDirectory(prefix='t10s3a2-') as directory:
+            root = Path(directory)
+            (root / 'tool.jsonl').write_bytes(frames)
+            for n, size in enumerate(('80x24', '180x40'), 1):
+                (root / f't10-burst-{n}').write_text(json.dumps(dict(size=size, rate=40, events=1300)))
+            prompt = 'x\n#### 本次 Attempt\n' + ''.join(f'- {k}：{v}\n' for k, v in (
+                ('role', 't10reader'), ('task_id', 'L-windows'), ('run_id', 'L'), ('attempt_id', 'A'),
+                ('role_epoch', '1'), ('输出文件', root / 'out.jsonl')))
+            thread = dict(id=2, method='thread/start')
+            if resume:
+                previous = json.loads(frames.splitlines()[3])['result']['thread']['id']
+                thread = dict(id=2, method='thread/resume', params=dict(threadId=previous, excludeTurns=True))
+            asked = [dict(id=1, method='initialize'), thread,
+                     dict(id=3, method='turn/start', params=dict(input=[dict(text=prompt)]))]
+            ran = subprocess.run([sys.executable, '-B', str(PKG / 'fixtures/t10_codex'), root, source, 'app-server'],
+                                 input=''.join(json.dumps(x) + '\n' for x in asked), capture_output=True,
+                                 text=True, timeout=30)
+            self.assertEqual(ran.returncode, 0, ran.stderr[-200:])
+            self.assertEqual((root / 'tool.jsonl').read_bytes(), frames)
+            self.assertFalse((root / 't10-result.jsonl').exists())
+            self.assertEqual((root / 'out.jsonl').read_bytes(), (root / 't10-windows-result.jsonl').read_bytes())
+            bodies, complete = {}, []
+            for line in ran.stdout.splitlines():
+                frame = json.loads(line)
+                method, params = frame.get('method'), frame.get('params')
+                if method == 'item/started':
+                    item = params['item']
+                    self.assertEqual((item['type'], item['phase']), ('agentMessage', 'commentary'))
+                    self.assertNotIn(item['id'], bodies)
+                    bodies[item['id']] = []
+                elif method == 'item/agentMessage/delta':
+                    self.assertTrue(params['delta'].endswith('\n'))
+                    bodies[params['itemId']].append(params['delta'])
+                elif method == 'item/completed':
+                    item = params['item']
+                    self.assertEqual(item['text'], ''.join(bodies[item['id']]))
+                    complete.append(item['id'])
+            self.assertCountEqual(complete, bodies.keys())
+            self.assertEqual(len(complete), 84)
+            self.assertEqual(sum([len(x) for x in body] == [8192, 8192] for body in bodies.values()), 40)
+            self.assertEqual(sum([len(x) for x in body] == [1024] for body in bodies.values()), 40)
+            import tui_windows
+            raw = (root / 't10-windows.jsonl').read_bytes()
+            import rss_poll
+            clock = rss_poll.clock_identity()
+            context = dict(attempt='A', task='L-windows', run_id='L', epoch=1,
+                           boot=clock['boot_id'], time_ns=clock['time_ns'], bursts=[(0, 2**62)] * 2)
+            self.assertEqual(len(tui_windows.sends(raw, context)), 84)
+            with self.assertRaises(ValueError):
+                tui_windows.sends(raw, dict(context, boot='another'))
+
+
+class Windows(unittest.TestCase):
+    def setUp(self):
+        import tui_windows
+        self.w = tui_windows
+        self.body = b'a' * 8191 + b'\n' + b'b' * 8191 + b'\n'
+        self.item = sha(b'message/m')
+        self.line = dict(stream='codex-app-server', item_sha256=self.item, ordinal=1,
+                         first=0, last=16384, bytes=16384, last_delta_bytes=8192, reason='size',
+                         opened_ns=10, closed_ns=50_000_010, discarded=False, sha256=sha(self.body))
+
+    def check(self, *lines, body=None):
+        return self.w.coverage(lines, {self.item: self.body if body is None else body})
+
+    def test_50000001_ns_is_late(self):
+        self.assertEqual(self.check(self.line)['status'], 'PASS')
+        late = self.check(dict(self.line, closed_ns=50_000_011))
+        self.assertEqual((late['reason'], late['max_ns']), ('WINDOW_TIME', 50_000_001))
+
+    def test_first_crossing_not_a_split(self):
+        longer = self.body + b'!'
+        row = dict(self.line, bytes=16385, last=16385, sha256=sha(longer))
+        self.assertEqual(self.check(row, body=longer)['status'], 'PASS')
+        self.assertEqual(self.check(dict(row, last_delta_bytes=1), body=longer)['reason'], 'WINDOW_BYTES')
+
+    def test_offset_digest_and_missing_final(self):
+        first = dict(self.line, last=8192, bytes=8192, sha256=sha(self.body[:8192]), reason='time')
+        last = dict(first, ordinal=2, first=8192, last=16384, opened_ns=60_000_000, closed_ns=61_000_000,
+                    reason='end', sha256=sha(self.body[8192:]))
+        self.assertEqual(self.check(first, last)['status'], 'PASS')
+        for rows in ((first,), (first, dict(last, first=8193)), (first, dict(last, sha256=first['sha256'])),
+                     (first, dict(last, discarded=True)), (last, first)):
+            self.assertEqual(self.check(*rows)['reason'], 'OBSERVATION_INVALID')
+
+    def test_line_twice(self):
+        self.assertEqual(self.check(self.line, self.line)['reason'], 'OBSERVATION_INVALID')
+
+    def test_closed_after_drain_is_not_a_valid_reading(self):
+        row = dict(self.line, closed_ns=60_000_010, opened_ns=60_000_000)
+        self.assertEqual(self.w.correlate([row], [(self.item, 1, 50_000_010, 'size', 8192)]),
+                         'CLOCK_ORDER')
+
+    def test_strict_log(self):
+        for change in (dict(first=False), dict(opened_ns=-1), dict(closed_ns=2**63), dict(reason='unknown'),
+                       dict(last_delta_bytes=0), dict(text='x'), dict(ordinal=2)):
+            self.assertEqual(self.check(dict(self.line, **change))['reason'], 'OBSERVATION_INVALID')
+        with self.assertRaises(ValueError):
+            self.w.decode(b'{"first":0,"first":1}')
+
+    def test_full_plan_bound_reread_and_refusals(self):
+        w = self.w
+        identity = dict(pid=123, start='55', boot='boot', time_ns='time:[22]', attempt='A')
+        context = dict(identity, task='L-windows', run_id='L', epoch=1, bursts=[[0, 4_000_000_000], [5_000_000_000, 9_000_000_000]])
+        records = [dict(identity, task='L-windows', run_id='L', epoch=1, pid=124)]
+        for n, (start, _) in enumerate(context['bursts'], 1):
+            for ms, item, method, text in w.plan(n):
+                when = start + 1_000_000_000 + ms * 1_000_000
+                records.append(dict(item=item, method=method, attempt='A', bytes=len(text), sha256=sha(text.encode()),
+                                    scheduled=when, before=when, after=when))
+
+        def dump(seq):
+            return b''.join(json.dumps(r).encode() + b'\n' for r in seq)
+        windows, messages = [], []
+        items = w.sends(dump(records), context)
+        for i, (item, (opened, tail, body)) in enumerate(items.items(), 1):
+            reason = w.KINDS[item[2]]
+            closed = opened + dict(size=25_000_000, time=41_000_000, boundary=0, end=0)[reason]
+            windows.append(dict(identity, window=dict(self.line, item_sha256=w.item_key(item), ordinal=i, first=0,
+                                last=len(body), bytes=len(body), opened_ns=opened, closed_ns=closed, reason=reason,
+                                last_delta_bytes=tail, sha256=sha(body))))
+            messages.append(dict(seq=i, at=closed + 100, item=item, block='block/' + item, first=0,
+                                 text=body.decode(), sha256=sha(body), complete=True))
+        raw = [dump(records), dump(windows), dump(messages)]
+        with tempfile.TemporaryDirectory(prefix='t10s3a2-') as d:
+            ev = Path(d)
+            ref = w.bind(ev, context, raw)
+            self.assertEqual(w.reread(ev, ref, context), dict(status='PASS', count=84, max_ns=41_000_000,
+                             max_bytes=16384, reasons=dict(size=40, time=40, boundary=2, end=2)))
+            with self.assertRaises(ValueError):
+                w.reread(ev, ref, dict(context, attempt='another'))
+            path = ev / 'm4' / w.NAME / w.FILES[1]
+            path.write_bytes(raw[1][:-1])
+            with self.assertRaises(w.collect.CollectError):
+                w.reread(ev, ref, context)
+            (ev / ref['path']).write_text('{}')
+            with self.assertRaises(w.collect.CollectError):
+                w.reread(ev, ref, context)
+        for index, changed in ((0, raw[0][:-1]), (0, dump(records[:-1])),
+                               (1, dump([dict(windows[0], attempt='B'), *windows[1:]])),
+                               (2, dump(messages[:-1])), (2, dump(messages[::-1])),
+                               (2, dump([dict(messages[0], sha256='wrong'), *messages[1:]]))):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                w.judge_raw([*raw[:index], changed, *raw[index + 1:]], context)
+        for key, value in (('reason', 'boundary'), ('last_delta_bytes', 1), ('closed_ns', 1_025_000_101)):
+            bad = copy.deepcopy(windows)
+            bad[0]['window'][key] = value
+            self.assertEqual(w.judge_raw([raw[0], dump(bad), raw[2]], context)['status'], 'FAIL')
+
+    def test_plan_adds_only_the_new_reader(self):
+        import tui_setup
+        from test_m4measure_tui_round import fixture
+        agent = fixture('t10_claude.py')
+        agent.REQUIREMENT = 'REQ-900'
+        wake = {'Run 状态': 'CREATED', 'run_id': 'L', 'attempt_id': 'A', 'nonce': 'n', 'task_id': 't',
+                'role_epoch': '1', 'expected_revision': '1'}
+        before = agent.decisions('m4 load tui-block', wake)
+        after = tui_setup.windows_plan(agent.decisions, 'm4 load tui-block', wake)
+        old, new = ([json.loads(line) for line in text.splitlines() if line.startswith('{')] for text in (before, after))
+        task = new[2]['message']['payload']['plan']['tasks'].pop()
+        self.assertEqual(task, dict(task_id='L-windows', title='t10 merge windows', role='t10reader', writer=False,
+                                    depends_on=['L-tool'], requirement_ids=['REQ-900']))
+        self.assertEqual(old, new)
+
+
+if __name__ == '__main__':
+    unittest.main()

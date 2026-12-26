@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""The 0.174.0 Tool turn of the t10-block round's reader (tui_setup.py), the frames of tool.jsonl as they are. No exec
-fallback and no command execution."""
+"""Scripted 0.174.0 reader. Replay the Tool wire or send the separate commentary train."""
+import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
+import time
 
 
-def deliver(params):
+def identity(params):
     prompt = '\n'.join(piece.get('text', '') for piece in params['input'])
     fields = {}
     for line in prompt.split('\n#### 本次 Attempt', 1)[1].splitlines()[1:]:
@@ -16,17 +18,92 @@ def deliver(params):
         if line.startswith('- ') and '：' in line:
             name, value = line[2:].split('：', 1)
             fields[name.split('（', 1)[0].strip()] = value.strip()
-    if fields['role'] != 't10reader' or fields['task_id'] != fields['run_id'] + '-tool':
+    if fields['role'] != 't10reader' or fields['task_id'] not in {fields['run_id'] + s for s in ('-tool', '-windows')}:
         raise SystemExit('unexpected t10 role or task')
+    return fields
+
+
+def deliver(fields, path, summary):
     result = dict(schema_version='1.0', run_id=fields['run_id'], task_id=fields['task_id'],
                   attempt_id=fields['attempt_id'], role='t10reader', role_epoch=int(fields['role_epoch']),
-                  status='COMPLETED', summary='scripted t10-block Tool turn', candidate_id=None,
+                  status='COMPLETED', summary=summary, candidate_id=None,
                   evidence=[], issues=[], next_action='read public output')
     line = json.dumps(result) + '\n'
     with Path(fields['输出文件']).open('a') as output:
         output.write(line)
-    with (root / 't10-result.jsonl').open('x') as record:
+    with (root / path).open('x') as record:
         record.write(line)
+
+
+def emit(frame):
+    sys.stdout.buffer.write((json.dumps(frame) + '\n').encode())
+    sys.stdout.buffer.flush()
+
+
+def train(fields, source):
+    """Only the recorded handshake, turn and commentary shapes. No command or final answer."""
+    frames = [json.loads(raw) for raw in (source / 'app-server-read-file-success/stdout.jsonl').read_bytes().splitlines()]
+    emit(frames[9])
+    deadline = time.monotonic() + 1200
+    with (root / 't10-windows.jsonl').open('x') as record:
+        print(json.dumps(dict(attempt=fields['attempt_id'], task=fields['task_id'], run_id=fields['run_id'],
+                              epoch=int(fields['role_epoch']), pid=os.getpid(),
+                              start=Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19],
+                              boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                              time_ns=os.readlink('/proc/self/ns/time'))), file=record)
+        for n, size in enumerate(('80x24', '180x40'), 1):
+            barrier = root / f't10-burst-{n}'
+            while not barrier.exists():
+                if time.monotonic() >= deadline:
+                    raise SystemExit('missing burst')
+                time.sleep(.01)
+            if json.loads(barrier.read_bytes())['size'] != size:
+                raise SystemExit('unexpected burst size')
+            # Give the appender time to publish the first three markers. The
+            # observer checks actual containment, even on a late start.
+            start = time.monotonic_ns() + 250_000_000
+
+            def send(ms, sequence, name, text=''):
+                when = start + ms * 1_000_000
+                template = frames[sequence - 1]
+                params = template['params'].copy()
+                if sequence == 16:
+                    params.update(itemId=name, delta=text)
+                else:
+                    params.update(item=dict(params['item'], id=name, text=text))
+                time.sleep(max(0, when - time.monotonic_ns()) / 1e9)
+                before = time.monotonic_ns()
+                emit(dict(template, params=params))
+                after = time.monotonic_ns()
+                print(json.dumps(dict(attempt=fields['attempt_id'], item=name, method=template['method'],
+                                      bytes=len(text), sha256=hashlib.sha256(text.encode()).hexdigest(),
+                                      scheduled=when, before=before, after=after)), file=record)
+
+            for cycle in range(20):
+                ms = cycle * 100
+                large, small = f'w{n}s{cycle}', f'w{n}t{cycle}'
+                a, b = [(large + c).ljust(8191, c) + '\n' for c in 'ab']
+                body = small.ljust(1023, 't') + '\n'
+                send(ms, 15, large)
+                send(ms, 16, large, a)
+                send(ms + 25, 16, large, b)
+                send(ms + 30, 25, large, a + b)
+                send(ms + 35, 15, small)
+                send(ms + 35, 16, small, body)
+                send(ms + 95, 25, small, body)
+            # Switch blocks with a pending delta, then close the second by completion.
+            x, y = f'w{n}b', f'w{n}e'
+            send(2000, 15, x)
+            send(2000, 15, y)
+            send(2000, 16, x, x + '\n')
+            send(2000, 16, y, y + '\n')
+            send(2000, 25, y, y + '\n')
+            send(2000, 25, x, x + '\n')
+            record.flush()
+    deliver(fields, 't10-windows-result.jsonl', 'scripted t10-block windows')
+    end = frames[-1]
+    end['params']['turn']['items'] = []
+    emit(end)
 
 
 def serve():
@@ -39,7 +116,12 @@ def serve():
                     request = json.loads(line)
                     if request.get('method') == 'initialized':
                         continue
-                    if request.get('method') != replies[n]:
+                    if n == 4 and request.get('method') == 'thread/resume':
+                        # Same reader role after its settled Tool turn. The recorded
+                        # thread is the only one this fixture can resume.
+                        if request['params']['threadId'] != json.loads(raw)['result']['thread']['id']:
+                            raise SystemExit('unexpected t10 thread')
+                    elif request.get('method') != replies[n]:
                         raise SystemExit('unexpected t10 app-server request')
                     break
                 else:
@@ -48,11 +130,14 @@ def serve():
                 response['id'] = request['id']
                 raw = (json.dumps(response) + '\n').encode()
                 if n == 8:
-                    turn = request['params']
+                    turn = identity(request['params'])
             if n == 65:
-                deliver(turn)
+                deliver(turn, 't10-result.jsonl', 'scripted t10-block Tool turn')
             sys.stdout.buffer.write(raw)
             sys.stdout.buffer.flush()
+            if n == 8 and turn['task_id'] == turn['run_id'] + '-windows':
+                train(turn, source)
+                break
     # Remain available until the client closes its end, as the native server does.
     for _ in sys.stdin:
         pass

@@ -9,11 +9,14 @@ stream from the clone's head on, so the million events before it are never asked
 project. The caller owns the ledger; `end` is the round's bound, which its cleanup replaces by its own.
 """
 import hashlib
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 import http.client
 import json
 import os
 import shutil
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
@@ -94,6 +97,7 @@ class CloneChain(setup.Chain):
         self.parts, self.read_to, self.appended = [], 0, 0
         self.frames = None              # tui_event.Stream, the stream's raw file
         self.run_state = None
+        self.window_reads = {}
         self.facts = {}                 # what each step saw, for the record: public values only
         self.record.update(path=ROUND, mode='component', gate=False)
         self.look = lambda: None        # the round's guard's (deadline.Guard.look), where one has the signals
@@ -160,7 +164,7 @@ class CloneChain(setup.Chain):
         path.write_text('#!/bin/sh\nexec python3 -B ' + ' '.join(setup.shell_quote(str(a)) for a in args) + ' "$@"\n')
         path.chmod(0o755)
 
-    def prepare(self):
+    def prepare(self, *, windows=False):
         check('project', (self.project / '.hoh/state.db').is_file(), 'the clone has no database')
         for d in (self.agent, self.bin):
             d.mkdir(parents=True)
@@ -168,7 +172,10 @@ class CloneChain(setup.Chain):
             found = shutil.which(name, path='/usr/bin:/bin')
             check('tools', found is not None, 'a tool of the agents is not installed')
             (self.bin / name).symlink_to(found)
-        self._launcher('claude', HERE / 't10_claude.py', HERE / 'claude', self.requirement, self.agent, setup.RECORDINGS,
+        # Only the two full bursts run the train. Short component and perturbation
+        # sessions keep their original plan and barrier count.
+        planner = Path(__file__) if windows else HERE / 't10_claude.py'
+        self._launcher('claude', planner, HERE / 'claude', self.requirement, self.agent, setup.RECORDINGS,
                        self.m4_measure, 'hold')
         self._launcher('codex', HERE / 't10_codex', self.agent, CODEX)
         self.install()
@@ -224,8 +231,12 @@ class CloneChain(setup.Chain):
         def collect():
             try:
                 while line := response.readline():
-                    event = self.frames.line(line, time.monotonic_ns())
+                    at = time.monotonic_ns()
+                    event = self.frames.line(line, at)
                     if event is not None:
+                        if event.get('kind') == 'public.message' and (event.get('payload') or {}).get(
+                                'task_id') == f'{self.run_id}-windows':
+                            self.window_reads[event['seq']] = at
                         self.events.append(event)
                 if not self.stopping:
                     self.event_error = 'the event stream ended'
@@ -297,7 +308,7 @@ class CloneChain(setup.Chain):
         check('suites', set(got.values()) == {'PASS'}, 'a compatibility suite did not pass')
 
     def start_run(self):
-        """Run L on the fixture's own approved specification, to RUNNING: its Commander plans two reader Tasks."""
+        """Run L on the fixture's own approved specification, to RUNNING: its Commander plans the reader Tasks."""
         self.own_run()
         done = self._client('run', ['-p', 'm4 load ' + ROUND, '--detach'], (self.host_duty, self.run_duty))
         run = self.run_id = json.loads(done['stdout'])['run_id']
@@ -464,3 +475,37 @@ class CloneChain(setup.Chain):
             return self.fixture_rows(tui_event.LOADS)
         except (OSError, ValueError) as exc:
             return dict(unreadable=type(exc).__name__)
+
+
+def windows_plan(decisions, prompt, wake):
+    """Add one task to the fixture Commander's create_tasks, preserving every envelope and revision."""
+    lines = decisions(prompt, wake).splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith('{'):
+            proposal = json.loads(line)
+            payload = proposal['message']['payload']
+            if payload['kind'] == 'create_tasks':
+                tasks = payload['plan']['tasks']
+                tool = next(t for t in tasks if t['task_id'] == wake['run_id'] + '-tool')
+                tasks.append(dict(tool, task_id=wake['run_id'] + '-windows', title='t10 merge windows',
+                                  depends_on=[tool['task_id']]))
+                lines[i] = json.dumps(proposal)
+    return '\n'.join(lines)
+
+
+if __name__ == '__main__':
+    # The scripted Claude entry point for the full round. Use the existing appender
+    # and Commander, with just the extra reader in the plan.
+    def fixture(name, path):
+        spec = spec_from_loader(name, SourceFileLoader(name, str(path)))
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    agent = fixture('t10_agent', HERE / 't10_claude.py')
+    launcher, agent.REQUIREMENT = sys.argv.pop(1), sys.argv.pop(1)
+    agent.base = fixture('t10_base', launcher)
+    agent.original_turn = agent.base.turn
+    agent.base.turn = agent.turn
+    agent.base.commander = lambda text, wake: windows_plan(agent.decisions, text, wake)
+    agent.base.main()
