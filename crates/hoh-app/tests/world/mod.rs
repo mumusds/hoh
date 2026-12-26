@@ -2706,8 +2706,6 @@ pub struct Team {
     /// How long a work attempt runs when the Team takes work ([`Team::working`]); none: it takes none.
     work: Option<Duration>,
     work_gate: Option<(String, PathBuf)>,
-    /// The file that ends a work attempt before its time ([`Team::holding_until`]).
-    work_end: Option<PathBuf>,
     /// The project and the verdict of each specification review turn when the Team reviews ([`Team::reviewing`]).
     reviewer: Option<(PathBuf, Box<Reviewer>)>,
     /// A scripted specification drafter, restricted to this test project.
@@ -2749,7 +2747,6 @@ impl Team {
             script: Box::new(script),
             work: None,
             work_gate: None,
-            work_end: None,
             reviewer: None,
             drafter: None,
             draft_source: None,
@@ -2776,23 +2773,11 @@ impl Team {
         answer: impl Fn(&Turn) -> Option<String> + Send + Sync + 'static,
         hold: Duration,
     ) -> std::sync::Arc<Team> {
-        Self::holding_until(script, answer, hold, None)
-    }
-
-    /// [`Team::holding`] whose work attempts end as soon as the file `end` is there, `hold` after their start at the
-    /// latest: for a test that needs the attempt at work only until it has looked.
-    pub fn holding_until(
-        script: impl Fn(&Turn) -> Vec<Value> + Send + Sync + 'static,
-        answer: impl Fn(&Turn) -> Option<String> + Send + Sync + 'static,
-        hold: Duration,
-        end: Option<PathBuf>,
-    ) -> std::sync::Arc<Team> {
         std::sync::Arc::new(Team {
             answer: Box::new(answer),
             script: Box::new(script),
             work: Some(hold),
             work_gate: None,
-            work_end: end,
             reviewer: None,
             drafter: None,
             draft_source: None,
@@ -2815,7 +2800,6 @@ impl Team {
             script: Box::new(script),
             work: None,
             work_gate: None,
-            work_end: None,
             reviewer: Some((project, Box::new(verdict))),
             drafter: None,
             draft_source: None,
@@ -2833,7 +2817,6 @@ impl Team {
             answer: Box::new(|_| None),
             work: None,
             work_gate: None,
-            work_end: None,
             reviewer: None,
             drafter: Some(project),
             draft_source: None,
@@ -2868,7 +2851,6 @@ impl Team {
             answer: Box::new(|_| None),
             work: hold,
             work_gate,
-            work_end: None,
             reviewer: Some((project.clone(), Box::new(verdict))),
             drafter: Some(project),
             draft_source: Some(source),
@@ -2892,7 +2874,6 @@ impl Team {
             answer: Box::new(|_| None),
             work: None,
             work_gate: None,
-            work_end: None,
             reviewer: Some((project.clone(), Box::new(|_| Verdict::Pass))),
             drafter: Some(project),
             draft_source: Some(source),
@@ -3075,14 +3056,8 @@ impl Team {
             .as_ref()
             .filter(|(task, _)| task == &work.task_id)
             .map(|(_, path)| path);
-        let file = release.or(self.work_end.as_ref());
         let script = if release.is_some() {
             "read -r go || exit 1; while [ ! -f \"$WORK_RELEASE\" ]; do sleep 0.01; done".to_owned()
-        } else if self.work_end.is_some() {
-            format!(
-                "read -r go || exit 1; n={}; while [ $n -gt 0 ] && [ ! -f \"$WORK_RELEASE\" ]; do sleep 0.1; n=$((n-1)); done",
-                hold.as_millis() / 100
-            )
         } else {
             format!("read -r go || exit 1; sleep {}", hold.as_secs_f64())
         };
@@ -3090,7 +3065,7 @@ impl Team {
             .args(["-c", &script])
             .env(
                 "WORK_RELEASE",
-                file.map_or_else(String::new, |p| p.to_string_lossy().into_owned()),
+                release.map_or_else(String::new, |p| p.to_string_lossy().into_owned()),
             )
             .process_group(0)
             .env(hoh_app::host::ATTEMPT_ENV, work.marker())

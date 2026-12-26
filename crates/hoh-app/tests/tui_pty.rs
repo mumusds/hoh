@@ -3893,9 +3893,7 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
     use std::time::Instant;
     let world = world::World::named("pending-mode")?;
     world.commit_project(&world::fixture_spec())?;
-    // The writer is at work until step 4 needs its end, the safe point (90 s at most).
-    let writer_end = world.root().join("writer-end");
-    let team = world::Team::holding_until(
+    let team = world::Team::holding(
         |turn| {
             if turn.state != "CREATED" {
                 return Vec::new();
@@ -3927,7 +3925,6 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
             None => None,
         },
         Duration::from_secs(90),
-        Some(writer_end.clone()),
     );
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -4224,13 +4221,13 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
             "retried 202 command_id must be accepted into commands"
         );
 
-        // 4. Safe point settles pending PLAN -> BUILD becomes PLAN. Until then it was pending: the writer still ran.
+        // 4. Safe point settles pending PLAN -> BUILD becomes PLAN. Until then it is pending: the writer still runs, for
+        // the rest of its 90 s, and the change must last as long.
         assert_eq!(world.query(&writer)?, "1", "the writer ended before step 4");
         assert_eq!(
             world.query(&format!("SELECT mode FROM runs WHERE run_id = '{run}'"))?,
             "BUILD"
         );
-        std::fs::write(&writer_end, b"")?;
         world.wait(
             &format!("SELECT mode FROM runs WHERE run_id = '{run}'"),
             "PLAN",
