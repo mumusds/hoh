@@ -326,6 +326,28 @@ class Windows(unittest.TestCase):
             bad[0]['window'][key] = value
             self.assertEqual(w.judge_raw([raw[0], dump(bad), raw[2]], context)['status'], 'FAIL')
 
+    def test_a_late_window_is_that_whatever_the_stimulus_did(self):
+        # T10S3P2-R-250: nine of twenty size items of a burst hit AND one window is late: the product's fault is named.
+        def late(by):
+            context, records, windows, messages = self.train(split=11)
+            windows[0]['window']['closed_ns'] = windows[0]['window']['opened_ns'] + by
+            ends = {}
+            for row in windows:
+                item = row['window']['item_sha256']
+                ends[item] = max(ends.get(item, 0), row['window']['closed_ns'])
+            for row in messages:
+                row['at'] = ends[sha(b'message/' + row['item'].encode())] + 100
+            return self.w.judge_raw(list(map(dump, [records, windows, messages])), context)
+        for by, reason in ((50_000_001, 'WINDOW_TIME'), (50_000_000, 'STIMULUS_MISSED')):
+            got = late(by)
+            self.assertEqual((got['status'], got['reason']), ('FAIL', reason))
+            self.assertEqual([b['size_hits'] for b in got['bursts'].values()], [9, 20])
+
+    def test_a_host_that_logged_no_window_says_so(self):
+        # T10S3P2-R-251: no line at all is a switch that did not reach the host, not a log cut short.
+        with tempfile.TemporaryDirectory() as d, self.assertRaisesRegex(ValueError, 'NO_WINDOW_LOGGED'):
+            self.w.bind(Path(d), {}, [b'x\n', b'', b'x\n'])
+
     def test_plan_adds_only_the_new_reader_without_waiting_for_tool_acceptance(self):
         import tui_setup
         from test_m4measure_tui_round import fixture

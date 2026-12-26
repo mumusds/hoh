@@ -273,6 +273,8 @@ def bind(evidence, context, raw):
     out = evidence / 'm4' / NAME
     out.mkdir(parents=True)
     paths = []
+    # A host without HOH_LOG_MERGE_WINDOWS logs none at all; a log cut short has some.
+    require(raw[1] != b'', 'NO_WINDOW_LOGGED')
     for name, data in zip(FILES, raw, strict=True):
         path = out / name
         require(0 < len(data) <= LIMIT, 'MISSING')

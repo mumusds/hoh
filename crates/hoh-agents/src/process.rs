@@ -1205,6 +1205,54 @@ async fn publish_job(
     result
 }
 
+/// `wait`, for the reader's driver, with the open window still published when its time is over (AC-015-05 bounds every
+/// window). True beside its result if the public queue was found closed; the windows are observed no more then.
+async fn while_windows_close<T>(
+    wait: impl Future<Output = T>,
+    normalizer: Option<&mut crate::public_stream::Normalizer>,
+    public: Option<&crate::public_stream::Publisher>,
+    abandon: &watch::Receiver<bool>,
+) -> (T, bool) {
+    let mut wait = std::pin::pin!(wait);
+    let (Some(normalizer), Some(sender)) = (normalizer, public) else {
+        return (wait.await, false);
+    };
+    let mut abandon = abandon.clone();
+    while let Some(deadline) = normalizer.next_flush_deadline() {
+        tokio::select! {
+            biased;
+            done = &mut wait => return (done, false),
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+        }
+        let parts = normalizer.flush_due(Instant::now());
+        match publish_batch(sender, parts, &mut abandon).await {
+            PublishState::Closed => {
+                normalizer.windows = None;
+                return (wait.await, true);
+            }
+            PublishState::Sent | PublishState::Abandoned => {}
+        }
+    }
+    (wait.await, false)
+}
+
+async fn publish_batch(
+    sender: &crate::public_stream::Publisher,
+    parts: Vec<hoh_core::public_output::PublicPart>,
+    abandon: &mut watch::Receiver<bool>,
+) -> PublishState {
+    if parts.is_empty() {
+        return PublishState::Sent;
+    }
+    tokio::select! {
+        biased;
+        _ = abandoned(abandon) => PublishState::Abandoned,
+        result = crate::public_stream::publish(sender, parts) => {
+            if result.is_ok() { PublishState::Sent } else { PublishState::Closed }
+        }
+    }
+}
+
 async fn read_stdout<R: AsyncRead + Unpin>(
     mut reader: FrameReader<Tee<R>>,
     events: mpsc::Sender<Judged>,
@@ -1223,20 +1271,6 @@ async fn read_stdout<R: AsyncRead + Unpin>(
     let loss = public.as_ref().map(crate::public_stream::Publisher::loss);
     let mut receive_offset = 0u64;
     let mut settled = false;
-    let publish_batch = async |sender: &crate::public_stream::Publisher,
-                               parts: Vec<hoh_core::public_output::PublicPart>,
-                               abandon: &mut watch::Receiver<bool>| {
-        if parts.is_empty() {
-            return PublishState::Sent;
-        }
-        tokio::select! {
-            biased;
-            _ = abandoned(abandon) => PublishState::Abandoned,
-            result = crate::public_stream::publish(sender, parts) => {
-                if result.is_ok() { PublishState::Sent } else { PublishState::Closed }
-            }
-        }
-    };
     let mut was_abandoned = false;
     let mut abandoned_parts = Vec::new();
     loop {
@@ -1305,27 +1339,43 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                     let mut grant = None;
                     if let Some(proposal) = proposal {
                         let (ask, answer) = tokio::sync::oneshot::channel();
+                        let mut waiting = abandon.clone();
                         let routing = Routing {
                             seq,
                             ask: Some(ask),
                         };
                         // Backpressure, as for every other event. Only the reply wait is bounded.
-                        if events
-                            .send((Event::Frame(frame), None, routing))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                        match wait_for_grant(
+                        let answer = async {
+                            events
+                                .send((Event::Frame(frame), None, routing))
+                                .await
+                                .ok()?;
+                            Some(
+                                wait_for_grant(
+                                    answer,
+                                    &mut waiting,
+                                    &mut report,
+                                    receive_offset,
+                                    &proposal,
+                                )
+                                .await,
+                            )
+                        };
+                        let (answer, closed) = while_windows_close(
                             answer,
-                            &mut abandon,
-                            &mut report,
-                            receive_offset,
-                            &proposal,
+                            Some(normalizer),
+                            public.as_ref(),
+                            &abandon,
                         )
-                        .await
-                        {
+                        .await;
+                        // The queue stays until this frame's own parts meet it closed: they and its job are counted there.
+                        if closed {
+                            report.public_gap.get_or_insert(receive_offset);
+                        }
+                        let Some(answer) = answer else {
+                            break;
+                        };
+                        match answer {
                             Answer::Granted => {
                                 grant = raw_copy.clone().map(|copy| proposal.granted(copy));
                             }
@@ -1393,13 +1443,19 @@ async fn read_stdout<R: AsyncRead + Unpin>(
                     receive_offset += 1;
                 }
                 // Waiting here for the consumer is the backpressure; it is never abandoned.
-                if let Some((frame, verdict)) = pending
-                    && events
-                        .send((Event::Frame(frame), verdict, Routing { seq, ask: None }))
-                        .await
-                        .is_err()
-                {
-                    break;
+                if let Some((frame, verdict)) = pending {
+                    let sent =
+                        events.send((Event::Frame(frame), verdict, Routing { seq, ask: None }));
+                    let (sent, closed) =
+                        while_windows_close(sent, normalizer.as_mut(), public.as_ref(), &abandon)
+                            .await;
+                    if closed {
+                        report.public_gap.get_or_insert(receive_offset);
+                        public = None;
+                    }
+                    if sent.is_err() {
+                        break;
+                    }
                 }
                 if was_abandoned {
                     break;
@@ -3100,6 +3156,118 @@ pub(crate) mod toolstream_c2a {
             observe
         );
         assert!(report.eof);
+    }
+
+    #[derive(Debug, Default)]
+    struct Windows(std::sync::Mutex<Vec<public_stream::MergeWindow>>);
+    impl public_stream::WindowSink for Windows {
+        fn record(&self, window: public_stream::MergeWindow) {
+            self.0.lock().expect("windows").push(window);
+        }
+    }
+
+    const MESSAGE: &str = r#"{"method":"item/started","params":{"threadId":"T","turnId":"U","item":{"type":"agentMessage","phase":"commentary","text":"","id":"M"}}}"#;
+
+    fn delta(text: &str) -> String {
+        serde_json::json!({"method": "item/agentMessage/delta",
+            "params": {"threadId": "T", "turnId": "U", "itemId": "M", "delta": text}})
+        .to_string()
+    }
+
+    fn message_end(text: &str) -> String {
+        serde_json::json!({"method": "item/completed", "params": {"threadId": "T", "turnId": "U",
+            "item": {"type": "agentMessage", "phase": "commentary", "text": text, "id": "M"}}})
+        .to_string()
+    }
+
+    /// AC-015-05 bounds every window: its text goes out on time also while the reader waits for its driver. Here the
+    /// driver's queue is full for 300 ms; the answer about a Tool's completion is waited for by the same function.
+    #[tokio::test]
+    async fn test_015_05_a_window_closes_in_time_while_the_reader_waits_for_its_driver() {
+        let hold = Duration::from_millis(300);
+        let input = format!("{MESSAGE}\n{}\n{}\n", delta("hi\n"), message_end("hi\n"));
+        let (reader, copy) = copied(input.as_bytes());
+        let (mut publisher, mut parts) = v2();
+        let windows = Arc::new(Windows::default());
+        publisher.observe_windows(windows.clone());
+        let (events, mut driver) = mpsc::channel::<Judged>(1);
+        let (_stop, abandon) = watch::channel(false);
+        let drive = async move {
+            tokio::time::sleep(hold).await;
+            let mut seqs = Vec::new();
+            while let Some((_, _, routing)) = driver.recv().await {
+                seqs.push(routing.seq);
+            }
+            seqs
+        };
+        let drain = async move {
+            let mut text = String::new();
+            while let Some(pending) = parts.recv().await {
+                if pending.part.block_key == "message/M" {
+                    text.push_str(&pending.part.text);
+                }
+            }
+            text
+        };
+        let (report, seqs, text) = tokio::join!(
+            read_stdout(reader, events, abandon, Some(publisher), Some(copy)),
+            drive,
+            drain
+        );
+        assert!(report.eof && report.public_gap.is_none());
+        assert_eq!(seqs, [Some(0), Some(1), Some(2)]);
+        assert_eq!(text, "hi\n");
+        let windows = windows.0.lock().expect("windows");
+        let [window] = windows.as_slice() else {
+            panic!("{windows:?}");
+        };
+        let open = Duration::from_nanos(window.closed_ns - window.opened_ns);
+        assert_eq!(window.reason, "time", "open for {open:?}");
+        assert!(open < hold / 2, "open for {open:?}");
+    }
+
+    /// T10S3P2-R-200: a queue found closed by the timer ends the observation as one found closed by a frame does.
+    #[tokio::test]
+    async fn test_015_05_a_queue_the_timer_finds_closed_is_observed_no_more() {
+        use tokio::io::AsyncWriteExt as _;
+        let (mut write, read) = tokio::io::duplex(1 << 16);
+        let (reader, copy) = copied(read);
+        let (mut publisher, parts) = v2();
+        let windows = Arc::new(Windows::default());
+        publisher.observe_windows(windows.clone());
+        let (events, mut driver) = mpsc::channel::<Judged>(64);
+        let (_stop, abandon) = watch::channel(false);
+        let taken = windows.clone();
+        let feed = async move {
+            let lines = format!("{MESSAGE}\n{}\n", delta("hi\n"));
+            write
+                .write_all(lines.as_bytes())
+                .await
+                .expect("the reader reads");
+            while driver
+                .recv()
+                .await
+                .is_some_and(|(_, _, r)| r.seq != Some(1))
+            {}
+            drop(parts);
+            while taken.0.lock().expect("windows").is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let lines = format!("{}\n{}\n", delta("yo\n"), message_end("hi\nyo\n"));
+            write
+                .write_all(lines.as_bytes())
+                .await
+                .expect("the reader reads");
+            drop(write);
+            while driver.recv().await.is_some() {}
+        };
+        let (report, ()) = tokio::join!(
+            read_stdout(reader, events, abandon, Some(publisher), Some(copy)),
+            feed
+        );
+        assert_eq!(report.public_gap, Some(2));
+        let windows = windows.0.lock().expect("windows");
+        assert_eq!(windows.len(), 1, "{windows:?}");
     }
 
     enum Script {
