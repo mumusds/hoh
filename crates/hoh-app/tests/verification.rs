@@ -3265,12 +3265,20 @@ fn guard_testmod_acceptance_walker_returns_the_classifier_error_and_reads_its_pr
         .ok_or("crates")?;
     // Each side reads the sources by itself; the two, and the classifier's four crates, at the same time.
     let (got, expect) = std::thread::scope(|scope| {
-        let got = scope.spawn(|| acceptance_source_files(crates).map_err(|e| e.to_string()));
-        let expect = ["hoh-app", "hoh-agents", "hoh-client", "hoh-core"].map(|name| {
-            scope.spawn(move || {
-                common::source_tree::product_files(&crates.join(name).join("src"))
-                    .map_err(|e| e.to_string())
+        // A thread's name is what a panic says of it.
+        let named = |name: &str| std::thread::Builder::new().name(name.to_owned());
+        let got = named("the acceptance walker")
+            .spawn_scoped(scope, || {
+                acceptance_source_files(crates).map_err(|e| e.to_string())
             })
+            .expect("a thread");
+        let expect = ["hoh-app", "hoh-agents", "hoh-client", "hoh-core"].map(|name| {
+            named(name)
+                .spawn_scoped(scope, move || {
+                    common::source_tree::product_files(&crates.join(name).join("src"))
+                        .map_err(|e| format!("{name}: {e}"))
+                })
+                .expect("a thread")
         });
         let panicked = |panic| std::panic::resume_unwind(panic);
         (

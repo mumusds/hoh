@@ -877,20 +877,29 @@ fn forgeries(
         let judged: Vec<_> = forged
             .into_iter()
             .map(|forged| {
-                scope.spawn(move || {
-                    let (parts, named, what) = forged?;
-                    judge_forged(project, whole, snap, run, read, parts)
-                        .and_then(|checks| refused(&checks, named, what))
-                        .map_err(|e| e.to_string())
-                })
+                // Its name is what a panic says of it.
+                let name = match &forged {
+                    Ok((_, _, what)) => (*what).to_owned(),
+                    Err(missing) => missing.clone(),
+                };
+                std::thread::Builder::new()
+                    .name(name)
+                    .spawn_scoped(scope, move || {
+                        let (parts, named, what) = forged?;
+                        let checks = judge_forged(project, whole, snap, run, read, parts)
+                            .map_err(|e| format!("{what}: {e}"))?;
+                        refused(&checks, named, what).map_err(|e| e.to_string())
+                    })
             })
             .collect();
         judged
             .into_iter()
-            .filter_map(|one| {
-                one.join()
+            .filter_map(|started| match started {
+                Err(e) => Some(format!("a thread: {e}")),
+                Ok(one) => one
+                    .join()
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                    .err()
+                    .err(),
             })
             .collect()
     })
