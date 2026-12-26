@@ -552,6 +552,9 @@ class S3AEventFix2(Case):
             self.witness['stream'].update(peer=['127.0.0.1', port], local_port=port)
             self.assertEqual(self.clause()['status'], 'PASS')
         self.refused(('OBSERVATION_INVALID', 'FOREIGN'), head(host=dict(pid=200.0, start_time=20)))
+        for host in (dict(pid=True, start_time=20), dict(pid=200, start_time=0)):          # and on both sides of the record
+            self.refused(('OBSERVATION_INVALID', 'MALFORMED'),
+                         lambda h=host: [self.witness['stream'].update(host=h), self.witness.update(host=h)])
         # It was there before its first line was read.
         first = self.whole[1]['rows'][0]['read_mono_ns']
         self.refused(('OBSERVATION_INVALID', 'CLOCK_ORDER'), head(mono_ns=first + 1))
@@ -725,11 +728,17 @@ class S3AEventFiles(unittest.TestCase):
     def test_s3a_f2_every_side_file_of_the_manifest_is_one_of_this_record_and_there_once(self):
         # R-153: a second name of one basename was dropped before it was looked at.
         record = json.loads((self.at / 'record.json').read_text())
+        for other in ('m4/x', 'm4/one/sub'):             # the same bytes, there to be read
+            (self.ev / other).mkdir()
+            for name, raw in self.files.items():
+                (self.ev / other / name).write_bytes(raw)
         for ref in record['files']:
-            name = ref['path'].rpartition('/')[2]
+            name, others = ref['path'].rpartition('/')[2], [f for f in record['files'] if f is not ref]
             for path in (f'm4/x/{name}', ref['path'], f'm4/one/sub/{name}', f'm4/one/../one/{name}', f'/m4/one/{name}', name):
-                for files in ([dict(ref, path=path), *record['files']], [*record['files'], dict(ref, path=path)]):
-                    with self.subTest(path=path, first=files[0]['path'] == path):
+                bad = dict(ref, path=path)
+                instead = [[bad, *others]] if path != ref['path'] else []
+                for files in ([bad, *record['files']], [*record['files'], bad], *instead):
+                    with self.subTest(path=path, at=files.index(bad), of=len(files)):
                         (self.at / 'record.json').write_text(json.dumps(dict(record, files=files)))
                         self.refused(name)
         (self.at / 'record.json').write_text(json.dumps(record))

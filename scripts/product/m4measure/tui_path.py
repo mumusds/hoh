@@ -609,7 +609,8 @@ class Unplaced(Exception):
 @dataclass(frozen=True)
 class Request:
     """One request as the derivation placed it: its connection (the accept line's seq), its own line's seq, kind,
-    method, path, the Run it asks for (a getRun's path, an event stream's query; else none), start (its line), response head
+    method, path, the Run it asks for (a getRun's path, an event stream's query; else none), the seq an event stream comes after
+    (its query's; else none), start (its line), response head
     (status, its instant) or none, end (P4), body bytes, a page's limit and items, the getRun watermark, its Range, its
     command (name, id), its upload's completion."""
     conn: int
@@ -618,6 +619,7 @@ class Request:
     method: str
     path: str
     run: str | None
+    after: int | None
     start: int
     head: int | None
     status: int | None
@@ -1076,7 +1078,8 @@ class _Proxy:
             end, ended_by = self.request_end(seq)
             p = self.responses.get(r['response'])
             of = {'run': r['path'].rpartition('/')[2], 'events': query.get('run_id')}.get(kind)
-            out.append(Request(conn=r['conn'], seq=seq, kind=kind, method=r['method'], path=r['path'], run=of,
+            after = _raw_host_int(query['after']) if kind == 'events' and 'after' in query else None
+            out.append(Request(conn=r['conn'], seq=seq, kind=kind, method=r['method'], path=r['path'], run=of, after=after,
                                start=r['start'], head=None if p is None else p['head'],
                                status=None if p is None else p['status'], end=end, ended_by=ended_by,
                                bytes=0 if p is None else p['bytes'], limit=limit,
@@ -1833,13 +1836,14 @@ def pace_facts(m: Model) -> dict:
 def event_rows(events: tuple, requests: tuple, shown: tuple, head, driver: tuple, tui: tuple, proxy: tuple, boot: tuple) -> dict:
     """What tui_event reads of one run, whichever arm of the A/B it is (tui_perturb has no Model): the events forwarded to
     the client in log order, each with the bounds of its write and the length and digest of its data line, every complete
-    frame, the attach's watermark, the Run of each getRun and event stream the client asked for, who the outer timer, the
-    renderer and the proxy are, and the clock both logs carry."""
+    frame, the attach's watermark, each getRun and event stream the client asked for in log order (its Run, the seq a stream
+    comes after, whether it gave an event), who the outer timer, the renderer and the proxy are, and the clock both logs carry."""
     who = {name: {'pid': v[0], 'start_time': v[1]} for name, v in (('timer', driver), ('renderer', tui), ('proxy', proxy))}
     return {'head': head, 'events': [
         {'seq': e.seq, 'run': e.run, 'attempt': e.attempt, 'event': e.kind, 'native': e.native, 'marker': e.marker,
          'since_mono_ns': e.since, 'by_mono_ns': e.by, 'bytes': e.data_bytes, 'sha256': e.data_sha256} for e in events],
-        'asked': [{'kind': r.kind, 'run': r.run} for r in requests if r.kind in ('run', 'events')], 'frames': [
+        'asked': [{'kind': r.kind, 'run': r.run, 'after': r.after, 'delivered': any(e.request == r.seq for e in events)}
+                  for r in requests if r.kind in ('run', 'events')], 'frames': [
         {'size': f.size, 'mono_ns': f.frame, 'read_mono_ns': f.read, 'event_seq': f.event} for f in shown],
         **who, 'clock': {'boot_id': boot[0], 'time_ns': boot[1]}, 'invalid': []}
 

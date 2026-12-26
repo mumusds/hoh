@@ -1049,6 +1049,7 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   | `Request.method` | R | `proxy:request.method` | — |
   | `Request.path` | R | `proxy:request.path` | — |
   | `Request.run` | R | `proxy:request.path`、`proxy:request.query` | `proxy:request.method` |
+  | `Request.after` | R | `proxy:request.query` | `proxy:request.method`、`proxy:request.path` |
   | `Request.start` | R | `proxy:request.mono_ns` | — |
   | `Request.head` | R | `proxy:response.mono_ns` | — |
   | `Request.status` | R | `proxy:response.status` | — |
@@ -1249,6 +1250,8 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
     | `event_facts.events.sha256` | `Event.data_sha256` | `data` 行自己的 SHA-256；由重放的代理从捕获的字节重算；一个连接的事件只由它的 relay 线程按流的次序写，次序被重新执行 |
     | `event_facts.asked.kind` | `Request.kind` | 每个 getRun 与事件流请求；由重放的代理从捕获的请求字节重算 |
     | `event_facts.asked.run` | `Request.run`、`Request.kind` | getRun 路径里的 Run，或事件流查询里的 `run_id`；由重放的代理从捕获的请求字节重算 |
+    | `event_facts.asked.after` | `Request.after`、`Request.kind` | 事件流查询里的 `after`（没有则 null）；由重放的代理从捕获的请求字节重算 |
+    | `event_facts.asked.delivered` | `Event.request`、`Request.seq`、`Request.kind` | 这个请求的回答里有没有事件（`event` 行经 `of` 指到它）；由重放的代理从捕获的字节重算 |
     | `event_facts.frames.size` | `Shown.size` | 主线程写的 `frame` 行：由重放的 Screen 从捕获的字节重算，次序被重新执行；没有别的线程写这种行 |
     | `event_facts.frames.mono_ns` | `Shown.frame` | 该行自己的戳，解析之后取；主线程写的 `frame` 行：由重放的 Screen 从捕获的字节重算，次序被重新执行；没有别的线程写这种行 |
     | `event_facts.frames.read_mono_ns` | `Shown.read` | 该帧所在块的 `out.read_ns`，同 `input_samples.samples.read_mono_ns`；只作诊断，也用来拒绝早于转发的帧 |
