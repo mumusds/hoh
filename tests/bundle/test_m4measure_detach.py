@@ -1098,7 +1098,7 @@ class T10S3AEight(unittest.TestCase):
         self.assertEqual(waits.communicate(timeout=10)[0], 'author app-server\n')
         [wait] = this.waits()
         self.assertLess(wait['let_go_mono_ns'], wait['end_mono_ns'])
-        self.assertEqual((wait.get('how'), tui_detach.verdict('/ev', self.evidence(said=lambda s: dict(s, author=[wait])))['status']),
+        self.assertEqual((wait.get('how'), self.verdict(self.evidence(said=lambda s: dict(s, author=[wait])))['status']),
                          ('released', 'PASS'))
 
     def test_t10s3p3_r200_an_author_whose_wait_did_not_say_its_end_proves_nothing(self):
@@ -1119,7 +1119,7 @@ class T10S3AEight(unittest.TestCase):
                 self.assertEqual(author.communicate(timeout=20)[0], 'author app-server\n')     # the entry runs in every case
                 self.assertTrue(this.held.exists(), 'nobody let it go')
                 waits = this.waits()
-                got = tui_detach.verdict('/ev', self.evidence(said=lambda s, waits=waits: dict(s, author=waits)))
+                got = self.verdict(self.evidence(said=lambda s, waits=waits: dict(s, author=waits)))
                 self.assertEqual((len(waits), got['status'], got.get('reason')), (1, 'FAIL', 'OBSERVATION_INVALID'), got)
 
     def attaching(self, polled=lambda this: None):
@@ -1158,7 +1158,7 @@ class T10S3AEight(unittest.TestCase):
         scope(this, mock.Mock(side_effect=late))
         this.step('leave', this.close)
         self.assertEqual((this.left, this.failure), ([], 'close: TimeoutExpired'))
-        self.assertEqual(tui_detach.verdict(root, this.files()),
+        self.assertEqual(tui_detach.verdict(root, this.files(), None),
                          {'status': 'FAIL', 'reason': 'DETACH_NOT_MADE', 'step': 'close: TimeoutExpired'})
         # The later stop of one that was cut.
         this, _, _ = self.eight()
@@ -1199,7 +1199,7 @@ class T10S3AEight(unittest.TestCase):
         self.assertEqual((this.failure, this.left, this.held.exists()), ('leave: JSONDecodeError', [], False))
         files = this.files()
         self.assertEqual(json.loads(files[tui_detach.SAID])['author'], [whole])
-        self.assertEqual(tui_detach.verdict(root, files)['reason'], 'DETACH_NOT_MADE')
+        self.assertEqual(tui_detach.verdict(root, files, None)['reason'], 'DETACH_NOT_MADE')
 
     def test_t10s3a_what_waits_for_the_attaches_ends_before_the_author_lets_go(self):
         # T10S3P3-R-111: one end for the whole step, the poller's first poll in it, earlier than the author's own.

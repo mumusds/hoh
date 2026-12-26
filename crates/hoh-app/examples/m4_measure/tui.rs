@@ -3115,7 +3115,7 @@ mod tests {
     /// [`run_over`] the editor's echo.
     fn whole_run(plan: &Value, delays: &[(&'static str, u64)]) -> (View, Value) {
         let small = size("80x24");
-        let (view, report, _) = run_over(plan, delays, |slave, _| {
+        let (view, report, _) = run_over(plan, delays, move |slave, _| {
             echo_on(slave, small, Some(ratatui_frame(small, "")))
         });
         (view, report)
@@ -3127,7 +3127,7 @@ mod tests {
     pub(super) fn run_over(
         plan: &Value,
         delays: &[(&'static str, u64)],
-        fake: impl FnOnce(OwnedFd, &Path) -> std::thread::JoinHandle<()>,
+        fake: impl FnOnce(OwnedFd, &Path) -> std::thread::JoinHandle<()> + Send + 'static,
     ) -> (View, Value, tempfile::TempDir) {
         let small = size("80x24");
         let dir = tempfile::Builder::new()
@@ -3151,7 +3151,18 @@ mod tests {
             let delay = Duration::from_millis(*ms);
             live.line_delay.borrow_mut().insert(kind, delay);
         }
-        let fake = fake(slave, dir.path());
+        // A real TUI is started after the attach: what is read before it is none of its (FLAKE-128).
+        let (store, at) = (live.store(), dir.path().to_owned());
+        let fake = std::thread::spawn(move || {
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while View::of(&store.journal()).kind("attach").is_empty() {
+                if std::time::Instant::now() > end {
+                    return; // the run says what it did not come to
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            fake(slave, &at).join().unwrap();
+        });
         let ended = Section::new(live).unwrap().run();
         let mut child = live.take_child().unwrap();
         child.kill().unwrap();
@@ -3183,6 +3194,14 @@ mod tests {
         assert_eq!(ended.code, 0, "{}", report["journal"]);
         assert!(out.errors.is_empty() && matches!(exit, Ok(true)), "{out:?}");
         (View::of(&std::fs::read(journal).unwrap()), report, dir)
+    }
+
+    /// FLAKE-128: the scripted TUI draws only after the attach, as a real one does, however long the driver takes to it.
+    #[test]
+    fn t10s2b_the_scripted_tui_draws_after_the_attach() {
+        let plan = json!([{"size": "80x24", "steps": [{"key": "char", "text": "a"}]}]);
+        let (_, report) = whole_run(&plan, &[("attach", 50)]);
+        assert_eq!(report["verdict"]["valid"], true, "{}", report["verdict"]);
     }
 
     /// B1: an input's visible time is the stamp of its first satisfying `frame` line, not the `out` line's and not the
