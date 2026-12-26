@@ -51,6 +51,8 @@ pub const UNREVIEWED: &str = "unreviewed_native_shape";
 pub const OUTPUT_UNAVAILABLE: &str = "native_tool_output_unavailable";
 /// Maximum time and raw byte size for coalescing consecutive streaming text deltas (CR-028 §2.2).
 pub const COALESCE_WINDOW: Duration = Duration::from_millis(50);
+// Wake with room for Tokio's timer granularity and executor delay (ADR-042 W2).
+const COALESCE_TIMER: Duration = Duration::from_millis(40);
 pub const COALESCE_BYTES: usize = 16 << 10;
 /// The trailing bytes of an unterminated line that are never published before the line ends (M4T09R-400): a byte is
 /// published early only once this many keyword-free bytes follow it on its line.
@@ -188,6 +190,37 @@ struct CoalescedText {
     model: Option<String>,
     raw_text: String,
     started_at: Instant,
+    opened_ns: u64,
+    last_delta_bytes: usize,
+}
+
+/// One nonempty take of a live reader. Offsets are raw UTF-8 bytes within the native
+/// block, half open. Hash the key too: an agent controls its contents and length.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MergeWindow {
+    pub stream: &'static str,
+    pub item_sha256: String,
+    pub ordinal: u64,
+    pub first: usize,
+    pub last: usize,
+    pub opened_ns: u64,
+    pub closed_ns: u64,
+    pub bytes: usize,
+    pub last_delta_bytes: usize,
+    pub reason: &'static str,
+    pub discarded: bool,
+    pub sha256: String,
+}
+
+/// Synchronous, on the sole stdout reader, before publication can wait for storage.
+/// No body or public part crosses this boundary.
+pub trait WindowSink: std::fmt::Debug + Send + Sync {
+    fn record(&self, window: MergeWindow);
+}
+
+fn monotonic_ns() -> u64 {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
 #[derive(Debug, Default)]
@@ -288,6 +321,9 @@ pub struct Normalizer {
     native_seen: BTreeSet<String>,
     coalescing: bool,
     pending_text: Option<CoalescedText>,
+    windows: Option<Arc<dyn WindowSink>>,
+    ordinal: u64,
+    frame_entry_ns: u64,
     unmapped: BTreeMap<(String, String), UnmappedSummary>,
     /// The reviewed keys of the channel's family, checked against every frame before projection (docs/adr/ADR-043.md
     /// decisions 2 and 4); `None` only for the unguarded in-crate reference ([`gap`]).
@@ -415,6 +451,9 @@ impl Normalizer {
             native_seen: BTreeSet::new(),
             coalescing: false,
             pending_text: None,
+            windows: None,
+            ordinal: 0,
+            frame_entry_ns: 0,
             unmapped: BTreeMap::new(),
             keys,
             tainted: BTreeMap::new(),
@@ -484,7 +523,7 @@ impl Normalizer {
             .as_ref()
             .is_some_and(|p| under(&p.block_key, key))
         {
-            self.pending_text = None;
+            self.take_text("boundary", "", true);
         }
         let existing: Vec<String> = self
             .streams
@@ -830,8 +869,54 @@ impl Normalizer {
         p.complete = complete;
         Some(p)
     }
+    /// The only take, including a snapshot extension (already counted in received_len)
+    /// and an unpublished discard. Neither redaction nor splitting changes the sample.
+    fn take_text(
+        &mut self,
+        reason: &'static str,
+        remaining: &str,
+        discarded: bool,
+    ) -> Option<CoalescedText> {
+        use sha2::{Digest as _, Sha256};
+        let mut pending = self.pending_text.take()?;
+        if let Some(sink) = &self.windows {
+            let closed_ns = monotonic_ns();
+            let bytes = pending.raw_text.len() + remaining.len();
+            if bytes != 0 {
+                self.ordinal += 1;
+                let last = self.streams[&pending.block_key].received_len;
+                let digest = Sha256::new()
+                    .chain_update(&pending.raw_text)
+                    .chain_update(remaining)
+                    .finalize();
+                sink.record(MergeWindow {
+                    stream: self.mode.name(),
+                    item_sha256: crate::frame::hex(&Sha256::digest(&pending.block_key)),
+                    ordinal: self.ordinal,
+                    first: last - bytes,
+                    last,
+                    opened_ns: pending.opened_ns,
+                    closed_ns,
+                    bytes,
+                    last_delta_bytes: if remaining.is_empty() {
+                        pending.last_delta_bytes
+                    } else {
+                        remaining.len()
+                    },
+                    reason,
+                    discarded,
+                    sha256: crate::frame::hex(&digest),
+                });
+            }
+        }
+        pending.raw_text.push_str(remaining);
+        Some(pending)
+    }
     fn flush_pending_text(&mut self, out: &mut Vec<RedactedPart>) {
-        if let Some(pending) = self.pending_text.take() {
+        self.flush_for(out, "boundary");
+    }
+    fn flush_for(&mut self, out: &mut Vec<RedactedPart>, reason: &'static str) {
+        if let Some(pending) = self.take_text(reason, "", false) {
             out.extend(self.emit_stream_chunk(
                 StreamMeta {
                     id: pending.native_item_id,
@@ -849,7 +934,7 @@ impl Normalizer {
     /// The stream ends (process end, cancel or abandon) with blocks still open: their held tails are published,
     /// redacted as the batch path would, never complete (DC-M4T09b, M4T09R-305).
     fn flush_held_tails(&mut self, out: &mut Vec<RedactedPart>) {
-        self.flush_pending_text(out);
+        self.flush_for(out, "end");
         let open: Vec<String> = self
             .streams
             .iter()
@@ -919,12 +1004,17 @@ impl Normalizer {
             model: None,
             raw_text: String::new(),
             started_at: now,
+            opened_ns: self.frame_entry_ns,
+            last_delta_bytes: 0,
         });
+        if !delta.is_empty() {
+            pending.last_delta_bytes = delta.len();
+        }
         pending.raw_text.push_str(delta);
-        if pending.raw_text.len() >= COALESCE_BYTES
-            || now.saturating_duration_since(pending.started_at) >= COALESCE_WINDOW
-        {
-            self.flush_pending_text(out);
+        if pending.raw_text.len() >= COALESCE_BYTES {
+            self.flush_for(out, "size");
+        } else if now.saturating_duration_since(pending.started_at) >= COALESCE_TIMER {
+            self.flush_for(out, "time");
         }
     }
     fn finish_stream_text(
@@ -947,8 +1037,7 @@ impl Normalizer {
         let state = self.streams.entry(meta.block.clone()).or_default();
         let remaining = state.after_received(final_text).unwrap_or("");
         state.received(remaining);
-        if let Some(mut pending) = self.pending_text.take() {
-            pending.raw_text.push_str(remaining);
+        if let Some(pending) = self.take_text("end", remaining, false) {
             let model = meta.model.or(pending.model);
             out.extend(self.emit_stream_chunk(
                 StreamMeta {
@@ -969,16 +1058,16 @@ impl Normalizer {
     pub fn next_flush_deadline(&self) -> Option<Instant> {
         self.pending_text
             .as_ref()
-            .map(|p| p.started_at + COALESCE_WINDOW)
+            .map(|p| p.started_at + COALESCE_TIMER)
     }
     pub fn flush_due(&mut self, now: Instant) -> Vec<PublicPart> {
         let mut out = Vec::new();
         if self
             .pending_text
             .as_ref()
-            .is_some_and(|p| now.saturating_duration_since(p.started_at) >= COALESCE_WINDOW)
+            .is_some_and(|p| now.saturating_duration_since(p.started_at) >= COALESCE_TIMER)
         {
-            self.flush_pending_text(&mut out);
+            self.flush_for(&mut out, "time");
         }
         segments(out)
     }
@@ -1074,7 +1163,7 @@ impl Normalizer {
         offset: u64,
         now: Instant,
     ) -> (Vec<PublicPart>, Option<hold::Verdict>) {
-        let (parts, verdict, _) = self.judge_with(frame, offset, now, None);
+        let (parts, verdict, _) = self.judge_with(frame, offset, Some(now), None);
         (parts, verdict)
     }
 
@@ -1082,9 +1171,14 @@ impl Normalizer {
         &mut self,
         frame: &Value,
         offset: u64,
-        now: Instant,
+        now: Option<Instant>,
         grant: Option<reread::Granted>,
     ) -> Judgment {
+        // Bracket the scheduling clock as well as validation and due-before-feed.
+        if self.windows.is_some() {
+            self.frame_entry_ns = monotonic_ns();
+        }
+        let now = now.unwrap_or_else(Instant::now);
         let mut out = self.flush_due(now);
         let mut job = None;
         out.extend(segments(
@@ -2951,6 +3045,7 @@ pub struct Publisher {
     admission: Arc<Admission>,
     /// `admission`'s grant for `mode`'s transport.
     authorization: Authorization,
+    windows: Option<Arc<dyn WindowSink>>,
 }
 /// The public channel of a turn that runs on `mode`, admitted by `admission` (the fact F its prepare checked): its
 /// authorization is the admission's grant for `mode`'s transport, never a bare version.
@@ -2967,6 +3062,7 @@ pub fn channel(mode: Mode, admission: &Admission) -> (Publisher, Receiver) {
             mode,
             admission: Arc::new(admission.clone()),
             authorization: admission.grant(mode.transport()),
+            windows: None,
         },
         Receiver {
             inner,
@@ -2984,6 +3080,16 @@ impl Publisher {
         p.mode = mode;
         p.authorization = self.admission.grant(mode.transport());
         p
+    }
+    pub fn observe_windows(&mut self, sink: Arc<dyn WindowSink>) {
+        self.windows = Some(sink);
+    }
+    /// Only the live stdout reader uses this constructor. The replay Judge rebuilds
+    /// verdicts from the authorization alone and never inherits the observer.
+    pub(crate) fn live_normalizer(&self) -> Normalizer {
+        let mut n = Normalizer::admitted_coalescing(self.authorization());
+        n.windows = self.windows.clone();
+        n
     }
     /// What this channel may publish.
     pub fn authorization(&self) -> &Authorization {

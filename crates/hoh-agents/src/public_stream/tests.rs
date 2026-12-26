@@ -489,7 +489,9 @@ fn test_011_05_coalescer_flushes_on_50ms_window_or_16kib_cap_and_preserves_offse
         t0 + Duration::from_millis(20),
     );
     assert!(p1.is_empty());
-    assert!(n.flush_due(t0 + Duration::from_millis(49)).is_empty());
+    let due = t0 + Duration::from_millis(40);
+    assert_eq!(n.next_flush_deadline(), Some(due));
+    assert!(n.flush_due(due - Duration::from_nanos(1)).is_empty());
     let flushed = n.flush_due(t0 + Duration::from_millis(50));
     assert_eq!(flushed.len(), 1);
     assert_eq!(flushed[0].text, "hello world\n");
@@ -6117,13 +6119,15 @@ fn test_011_05_s2b5_fix1e_the_product_table_reviews_the_api_error_members_with_t
 }
 
 // TEST-015-05. Drive the same Normalizer deadline and Tokio timer as process::read_stdout.
-// The two Instants bracket the take even before we have the host diagnostic.
+// Measure the diagnostic alongside the original upper bound around the take.
 #[tokio::test]
 async fn test_015_05_real_timer() {
     let delta = json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":"a\n"}});
     let mut worst = Duration::ZERO;
     for loaded in [false, true] {
         let mut n = admitted_coalescing(Mode::CodexAppServer, "0.166.0");
+        let log = Arc::new(WindowLog::default());
+        n.windows = Some(log.clone());
         let mut late = Vec::new();
         let mut elapsed = Vec::new();
         for i in 0..40 {
@@ -6152,7 +6156,11 @@ async fn test_015_05_real_timer() {
             let closed = Instant::now();
             worst = worst.max(closed - opened);
             late.push((wake - deadline).as_nanos());
-            elapsed.push((closed - opened).as_nanos());
+            let window = log.0.lock().unwrap().pop().unwrap();
+            assert_eq!(window.reason, "time");
+            let measured = window.closed_ns - window.opened_ns;
+            worst = worst.max(Duration::from_nanos(measured));
+            elapsed.push(measured);
         }
         eprintln!("loaded={loaded} wake_late_ns={late:?} elapsed_ns={elapsed:?}");
     }
@@ -6173,4 +6181,85 @@ fn test_015_05_deadline_and_first_size_crossing() {
     assert!(n.flush_due(deadline - Duration::from_nanos(1)).is_empty());
     assert_eq!(n.flush_due(deadline)[0].text, "z\n");
     assert!(deadline < now + COALESCE_WINDOW, "no timer margin");
+}
+
+#[derive(Default, Debug)]
+struct WindowLog(std::sync::Mutex<Vec<MergeWindow>>);
+impl WindowSink for WindowLog {
+    fn record(&self, window: MergeWindow) {
+        self.0.lock().unwrap().push(window);
+    }
+}
+
+#[test]
+fn test_015_05_each_take_once_before_drain() {
+    let log = Arc::new(WindowLog::default());
+    let (mut sender, _undrained) = channel(
+        Mode::CodexAppServer,
+        &admission(Mode::CodexAppServer, "0.166.0"),
+    );
+    sender.observe_windows(log.clone());
+    let mut n = sender.live_normalizer();
+    let delta = |id: &str, text: &str| json!({"method":"item/agentMessage/delta","params":{"itemId":id,"delta":text}});
+    let t = Instant::now();
+    let before = monotonic_ns();
+    assert!(n.flush().is_empty());
+    assert!(log.0.lock().unwrap().is_empty());
+    n.feed_at(&delta("a", "one\n"), 0, t);
+    let next = t + COALESCE_WINDOW;
+    // Even on another delta, first take the overdue window. Block changes and
+    // explicit boundaries also close a window whose tail publishes no part yet.
+    n.feed_at(&delta("a", "two"), 1, next);
+    n.feed_at(&delta("b", "abc"), 2, next);
+    n.flush_text();
+    n.feed_at(&delta("a", "!"), 3, next);
+    n.feed_at(&json!({"method":"item/completed","params":{"item":{"type":"agentMessage","id":"a","text":"one\ntwo!中"}}}),4,next);
+    n.feed_at(&delta("c", &"a".repeat(16383)), 5, next);
+    n.feed_at(&delta("c", "b\n"), 6, next);
+    n.feed_at(&delta("d", "tail"), 7, next);
+    n.flush();
+    n.flush();
+    let after = monotonic_ns();
+    let got = log.0.lock().unwrap();
+    assert_eq!(
+        got.iter()
+            .map(|w| (
+                w.ordinal,
+                w.reason,
+                w.first,
+                w.last,
+                w.bytes,
+                w.last_delta_bytes
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (1, "time", 0, 4, 4, 4),
+            (2, "boundary", 4, 7, 3, 3),
+            (3, "boundary", 0, 3, 3, 3),
+            (4, "end", 7, 11, 4, 3),
+            (5, "size", 0, 16385, 16385, 2),
+            (6, "end", 0, 4, 4, 4),
+        ]
+    );
+    assert_eq!(got[0].item_sha256, got[3].item_sha256);
+    assert_ne!(got[0].item_sha256, got[2].item_sha256);
+    assert!(got.iter().all(|w| before <= w.opened_ns
+        && w.opened_ns <= w.closed_ns
+        && w.closed_ns <= after
+        && !w.discarded));
+}
+
+#[test]
+fn test_015_05_discard_is_visible_without_text() {
+    let mut n = admitted_coalescing(Mode::CodexAppServer, "0.166.0");
+    let log = Arc::new(WindowLog::default());
+    n.windows = Some(log.clone());
+    n.feed(&json!({"method":"item/agentMessage/delta","params":{"itemId":"opaque","delta":"private body"}}), 0);
+    n.taint("message/opaque", 1);
+    n.flush();
+    let got = log.0.lock().unwrap();
+    assert_eq!(got.len(), 1);
+    assert!(got[0].discarded);
+    let wire = serde_json::to_string(&got[0]).unwrap();
+    assert!(!wire.contains("private") && !wire.contains("opaque"));
 }

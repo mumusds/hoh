@@ -1015,7 +1015,7 @@ pub(crate) fn normalise_parsed(
                 ),
             };
             *settled = ended || (*settled && !started);
-            normalizer.judge_with(&value, offset, Instant::now(), grant)
+            normalizer.judge_with(&value, offset, None, grant)
         }
         Err(why) => {
             let mut parts = normalizer.flush_text();
@@ -1216,7 +1216,7 @@ async fn read_stdout<R: AsyncRead + Unpin>(
     let mut refused = false;
     let mut normalizer = public
         .as_ref()
-        .map(|p| crate::public_stream::Normalizer::admitted_coalescing(p.authorization()));
+        .map(crate::public_stream::Publisher::live_normalizer);
     // Kept after the queue closes with the normaliser, which goes on judging every frame (DC-S2BP-ONE-VERDICT).
     let mode = public.as_ref().map(|p| p.mode);
     // Kept after the queue closes, so what is no longer published is still counted (M4T09R-301).
