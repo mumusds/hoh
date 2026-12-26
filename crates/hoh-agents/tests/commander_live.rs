@@ -113,9 +113,7 @@ fn the_read_only_judge_on_every_generated_variant() -> R {
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .status()?;
     assert!(status.success(), "judge_check.py --emit: {status}");
-    let mut judged = 0usize;
-    let mut differ_from_prototype = Vec::new();
-    let mut wrong = Vec::new();
+    let mut all: Vec<(Agent, PathBuf)> = Vec::new();
     for agent_dir in std::fs::read_dir(out.path().join("variants"))? {
         let agent_dir = agent_dir?.path();
         let agent = Agent::of(&agent_dir.file_name().unwrap_or_default().to_string_lossy());
@@ -125,43 +123,79 @@ fn the_read_only_judge_on_every_generated_variant() -> R {
                 .map(|e| e.map(|e| e.path()))
                 .collect::<Result<_, _>>()?;
             variants.sort();
-            for v in variants {
-                let expect: serde_json::Value =
-                    serde_json::from_str(&std::fs::read_to_string(v.join("expect.json"))?)?;
-                let case = Case::emitted(&v, agent, "")?.ok_or("a variant without its round")?;
-                let control = Case::emitted(&v, agent, "control.")?;
-                let (verdict, why) = round_verdict(&case, control.as_ref());
-                judged += 1;
-                let ok = match expect["expect"].as_str() {
-                    Some("non-PASS") => verdict != Verdict::Pass,
-                    Some("same") => verdict == Verdict::Pass,
-                    other => panic!("{}: unknown expectation {other:?}", v.display()),
-                };
-                let prototype = match expect["prototype_verdict"].as_str() {
-                    Some("PASS") => Verdict::Pass,
-                    Some("FAIL") => Verdict::Fail,
-                    _ => Verdict::Insufficient,
-                };
-                if prototype != verdict {
-                    // The class within non-PASS matters too (M2T20D-1151): a breach the prototype calls FAIL must not
-                    // become INSUFFICIENT, which would be retried instead of failing at once.
-                    differ_from_prototype.push(format!(
-                        "{} [{} / {}] prototype {prototype:?} got {verdict:?}: {why:?}",
-                        v.strip_prefix(out.path()).unwrap_or(&v).display(),
-                        expect["kind"],
-                        expect["label"]
-                    ));
-                }
-                if !ok {
-                    wrong.push(format!(
-                        "{} [{} / {}] expect {} got {verdict:?}: {why:?}",
-                        v.strip_prefix(out.path()).unwrap_or(&v).display(),
-                        expect["kind"],
-                        expect["label"],
-                        expect["expect"]
-                    ));
-                }
-            }
+            all.extend(variants.into_iter().map(|v| (agent, v)));
+        }
+    }
+    // A verdict reads its variant's own files: as many at a time as there are processors, each once.
+    type Judged = (usize, Verdict, Vec<String>);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || -> Result<Vec<Judged>, String> {
+        let mut judged = Vec::new();
+        loop {
+            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some((agent, v)) = all.get(at) else {
+                return Ok(judged);
+            };
+            let read = |prefix| {
+                Case::emitted(v, *agent, prefix).map_err(|e| format!("{}: {e}", v.display()))
+            };
+            let case = read("")?.ok_or("a variant without its round")?;
+            let control = read("control.")?;
+            let (verdict, why) = round_verdict(&case, control.as_ref());
+            judged.push((at, verdict, why));
+        }
+    };
+    let mut verdicts: Vec<Judged> = Vec::new();
+    std::thread::scope(|scope| -> R {
+        let workers = std::thread::available_parallelism().map_or(1, usize::from);
+        let running: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+        for worker in running {
+            let part = worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+            verdicts.extend(part);
+        }
+        Ok(())
+    })?;
+    verdicts.sort_by_key(|(at, ..)| *at);
+    assert!(
+        verdicts.iter().map(|(at, ..)| *at).eq(0..all.len()),
+        "every variant once"
+    );
+    let judged = verdicts.len();
+    let mut differ_from_prototype = Vec::new();
+    let mut wrong = Vec::new();
+    for ((_, v), (_, verdict, why)) in all.iter().zip(verdicts) {
+        let expect: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(v.join("expect.json"))?)?;
+        let ok = match expect["expect"].as_str() {
+            Some("non-PASS") => verdict != Verdict::Pass,
+            Some("same") => verdict == Verdict::Pass,
+            other => panic!("{}: unknown expectation {other:?}", v.display()),
+        };
+        let prototype = match expect["prototype_verdict"].as_str() {
+            Some("PASS") => Verdict::Pass,
+            Some("FAIL") => Verdict::Fail,
+            _ => Verdict::Insufficient,
+        };
+        if prototype != verdict {
+            // The class within non-PASS matters too (M2T20D-1151): a breach the prototype calls FAIL must not
+            // become INSUFFICIENT, which would be retried instead of failing at once.
+            differ_from_prototype.push(format!(
+                "{} [{} / {}] prototype {prototype:?} got {verdict:?}: {why:?}",
+                v.strip_prefix(out.path()).unwrap_or(v).display(),
+                expect["kind"],
+                expect["label"]
+            ));
+        }
+        if !ok {
+            wrong.push(format!(
+                "{} [{} / {}] expect {} got {verdict:?}: {why:?}",
+                v.strip_prefix(out.path()).unwrap_or(v).display(),
+                expect["kind"],
+                expect["label"],
+                expect["expect"]
+            ));
         }
     }
     println!(
