@@ -1,11 +1,15 @@
 //! `python3 -c SCRIPT ARGS..` with an input, for the many short scripts by which the tests read and seed a store. Each
-//! runs in a process of its own, forked by an interpreter that already waits and has the script's own `import`s behind
-//! it, which takes about 3 ms where a start takes about 22 ms (INT-SPEED-2, docs/22-tooling.md).
+//! runs in a process of its own, forked by an interpreter that already waits and has the modules of the standard library
+//! that the script imports behind it (any other module runs in the script's own process only), which takes about 3 ms where a start takes about 22 ms (INT-SPEED-2, docs/22-tooling.md).
 //!
-//! The same as with a started `python3`: the script's arguments and stdin, and of the process that runs it the status,
-//! the stdout and the stderr. Not the same, so not for a script to which it matters: the hash seed is the waiting
-//! interpreter's, so `hash` of a text is equal in two scripts; the script's process alone is waited for, so what a process
-//! it leaves behind writes later is lost; environment and working directory are those of the interpreter's start.
+//! The same as with a started `python3`: the script's arguments and stdin, and of the process that runs it the status and
+//! what it writes. Not the same, so not for a script to which it matters: a traceback has the interpreter's `exec` as its
+//! first frame and names the script's lines without their text; the hash seed is the waiting interpreter's, so `hash` of a
+//! text is equal in two scripts; the script's process alone is waited for, so what a process it leaves behind writes later
+//! is lost; environment and working directory are those of the interpreter's start.
+//!
+//! An interpreter that fails is ended and waited for. The idle ones end by themselves when the test process does, since
+//! their stdin closes with it.
 
 use std::ffi::OsStr;
 use std::io::{BufRead as _, BufReader, Error, Read as _, Write as _};
@@ -26,7 +30,8 @@ for line in ask:
     try:
         for node in ast.parse(script).body:
             for name in node.names if isinstance(node, ast.Import) else []:
-                importlib.import_module(name.name)
+                if name.name.partition('.')[0] in sys.stdlib_module_names:
+                    importlib.import_module(name.name)
     except BaseException:
         pass  # whatever it is, the script's own process meets it again and says so
     files = [os.memfd_create(name) for name in ('stdin', 'stdout', 'stderr')]
@@ -53,14 +58,21 @@ if pid == 0:
         os.dup2(file, at)
         os.close(file)
     sys.argv = ['-c', *map(os.fsdecode, args)]
-    exec(compile(script, '<string>', 'exec'), {'__name__': '__main__'})
+    exec(compile(script, '<script>', 'exec'), {'__name__': '__main__'})
 ";
 
 struct Waiting {
-    /// Before the process in the order of the fields: its input ends first.
     input: ChildStdin,
     output: BufReader<ChildStdout>,
-    _process: Child,
+    process: Child,
+}
+
+impl Drop for Waiting {
+    /// Only one that failed is dropped: the others are idle until the test process ends.
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
 }
 
 /// Those that no script uses now. A caller takes one or starts one, so a script that waits for a lock of the store keeps no
@@ -87,7 +99,7 @@ pub fn run(script: &str, args: &[&OsStr], input: &str) -> std::io::Result<Output
             Waiting {
                 input: process.stdin.take().ok_or_else(missing)?,
                 output: BufReader::new(process.stdout.take().ok_or_else(missing)?),
-                _process: process,
+                process,
             }
         }
     };

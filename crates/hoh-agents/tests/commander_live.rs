@@ -139,7 +139,8 @@ fn the_read_only_judge_on_every_generated_variant() -> R {
             let read = |prefix| {
                 Case::emitted(v, *agent, prefix).map_err(|e| format!("{}: {e}", v.display()))
             };
-            let case = read("")?.ok_or("a variant without its round")?;
+            let case =
+                read("")?.ok_or_else(|| format!("{}: a variant without its round", v.display()))?;
             let control = read("control.")?;
             let (verdict, why) = round_verdict(&case, control.as_ref());
             judged.push((at, verdict, why));

@@ -3269,7 +3269,7 @@ fn guard_testmod_acceptance_walker_returns_the_classifier_error_and_reads_its_pr
         let named = |name: &str| std::thread::Builder::new().name(name.to_owned());
         let got = named("the acceptance walker")
             .spawn_scoped(scope, || {
-                acceptance_source_files(crates).map_err(|e| e.to_string())
+                acceptance_source_files(crates).map_err(|e| format!("the acceptance walker: {e}"))
             })
             .expect("a thread");
         let expect = ["hoh-app", "hoh-agents", "hoh-client", "hoh-core"].map(|name| {
