@@ -1019,7 +1019,7 @@ fn s5a_fix2_r106_a_load_refused_for_room_waits_and_is_retried() {
     blocks.open();
     let rows = blocks.rows("big2", ROOM).join("\n");
     assert!(
-        rows.contains("等待读取槽位"),
+        rows.contains("没有空间读取正文"),
         "a load refused for room waits and says so: {rows}"
     );
     settle(&mut blocks, "big2 is read once the bytes are free", |b| {

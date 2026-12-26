@@ -110,7 +110,7 @@ fn s5a_fix4_r100_expanded_task_at_full_budget_does_not_resolve_forever() {
         blocks
             .rows("entity:task:T", ROOM)
             .join("\n")
-            .contains("等待读取槽位")
+            .contains("没有空间读取正文")
     );
     for _ in 0..32 {
         blocks.poll();
