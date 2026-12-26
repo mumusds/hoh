@@ -21,23 +21,27 @@ start runs:
   created; otherwise newest first. Every stop runs even when an earlier one raised. After every stop has run, `ended`
   of every resource is a fresh readback (`ended()` called again), so a cached readback never decides; each row says
   True, False or None (unknown: the readback failed or did not answer). An interrupt is raised again at the end.
-- A cut stop is owed (T10S3P3-R-100). A stop an interrupt or a bound's `Late` came into did not do its work: it counts as
-  made only once it came back by itself (returned, or raised an error of its own) or its resource read back ended. The
-  ledger of such a duty, or of one whose stop never began because the close itself was cut, is not done: the next close,
-  the owner's or the parent's, makes what is left, creators first as ever, and nothing twice (the row then has the cut
-  one's `stop_error` and the later one's `restop`).
+- What a stop still owes is computed, not set (T10S3P3-R-100, R-302). A duty keeps one value, assigned once its stop came back
+  by itself (returned, or raised an error of its own): False, or True when each of its creators was proven ended before that
+  stop began; None while no stop came back (an interrupt or a bound's `Late` cut it). `_owes` alone says from it and the
+  latest readbacks what is still to be made, to a close, to its second pass and to the parent's close, so a cut before, in
+  or after any stop leaves it owed and nothing proven is made twice. A creator never proven ended leaves what it can create
+  unknown, and not stopped again at every close.
 - Who closes (T10S3P3-R-202) is decided in `_take` alone, from the state and what is owed, and again after each wait for
   another thread's close. A wait without an answer (CLOSE_WAIT_S) is an error, never the rows as they are: a parent records
-  it as its child's `stop_error` (a row of the kind `ledger`), and every row of that child is unknown.
+  it as its child's `stop_error` (a row of the kind `ledger`), and until a close of that child came back (R-304) every row
+  of it is unknown.
 - Absence after the creators (DC-R23d items 1-3, M4T03R23-600). A resource others can create reads ended=True only
   when every creator's own latest readback was True and completed before this readback started (both CLOCK_MONOTONIC
   moments are recorded in the rows, `ended_start_mono` and `ended_mono`, and compared by deadline.ordered: the
   completion moment is taken after the readback returned, so one not after the start completed before it); otherwise
-  its row is None: not found before its creators' proven end is "not yet created", never "ended". A child ledger
-  created by a duty has every row of it judged so. A created resource's stop counts only if every creator was proven
-  ended before that stop started; else (a creator's end-wait failed, or `end()` stopped it first) close() keeps the
-  creator's row as read, still runs every other stop, and makes one more bounded pass (a wait of at most the longest
-  `stop_s` of the creators not proven): a creator proven ended then has everything it could create stopped again, in
+  its row is None: not found before its creators' proven end is "not yet created", never "ended". What can create a child
+  ledger can create everything in it: its parent reads it so, and owes it a stop after that end (`_makers`); the child's
+  own close, which a creator still running may make (a client its unit's), reads by its own creators. A created
+  resource's stop counts only if every creator was proven ended before that stop started; else (a creator's end-wait
+  failed, or `end()` stopped it first) close() keeps the creator's row as read, still runs every other stop, and makes
+  one more bounded pass (a wait of at most the longest `stop_s` of the creators not proven): a creator proven ended then
+  has everything it could create stopped again, in
   dependency order. The final readback reads creators first; `all_ended` of the final rows is the only verdict.
 
 `all_ended(rows)` is True only when every row is True: unknown blocks as False does, so callers test `is not True`,
@@ -62,8 +66,8 @@ class Unanswered(Exception):
 
 
 class Duty:
-    __slots__ = ('kind', 'identity', 'stop', 'ended', 'creates', 'creators', 'stop_s', 'started', 'value', 'begun',
-                 'stopped', 'stop_proven', 'proof', 'row', 'child')
+    __slots__ = ('kind', 'identity', 'stop', 'ended', 'creates', 'creators', 'stop_s', 'started', 'value', 'made',
+                 'proof', 'row', 'child')
 
     def __init__(self, kind, identity, stop, ended, creates=(), stop_s=STOP_S, child=None):
         self.kind, self.identity, self.stop, self.ended = kind, identity, stop, ended
@@ -74,28 +78,10 @@ class Duty:
         self.stop_s = stop_s
         self.started = False     # the start returned (it may still have failed partway when this stays False)
         self.value = None
-        self.begun = False       # its stop was asked for
-        self.stopped = False     # its stop came back: it returned, or raised an error of its own, and was not cut
-        self.stop_proven = False   # that stop started after every creator was proven ended
+        self.made = None         # its stop came back: True after every creator's proven end, else False; None: it never did
         self.proof = None        # completion moment of the latest readback, when it proved the end (else None)
         self.row = None          # of a child ledger's place: only that its close gave no answer
         self.child = child       # a child ledger's place in its parent: its rows are the child's
-
-    def owed(self) -> bool:
-        """Whether its stop is still to be made: it never came back, and its resource was not read back as ended."""
-        if self.child is not None:
-            return self.row is not None or self.child.owed()
-        return not self.stopped and not (self.begun and self.row is not None and self.row.get('ended') is True)
-
-    def owe(self) -> None:
-        """Its stop came before its creators' end, so it is to be made again: of a child ledger, every one in it."""
-        if self.child is not None:
-            for duty in list(self.child.duties):
-                duty.owe()
-            return
-        self.stopped = False
-        if self.row is not None:
-            self.row['ended'] = None
 
 
 def link(creator: Duty, made: Duty) -> None:
@@ -121,7 +107,7 @@ class Owned:
         self.parent = parent
         self.duties: list[Duty] = []
         self.lock = threading.Lock()
-        self.state = 'open'          # open -> closing -> closed, or cut: a close that did not come to its last readback
+        self.state = 'open'          # open -> closing -> closed, or cut: an interrupt came into the close, so another looks again
         self.closer = None           # the thread that closes it
         self.place: Duty | None = None   # a child's duty in its parent (for `creates=`)
 
@@ -187,47 +173,63 @@ class Owned:
         return held[0]
 
     # -- ending ------------------------------------------------------------------------------------------------
-    def _stop(self, duty: Duty, again: bool = False) -> None:
-        """Run one duty's stop (while it is owed, or `again`); an error is recorded (the readback decides), an interrupt
-        raised after it, a bound's Late recorded so that each later stop gets its turn: after either the stop is owed.
-        The stop counts as following its creators' end only if each was proven ended before it started (DC-R23d item
-        2): known before the stop is begun, so that one cut in between is not made twice (T10S3P3-R-203)."""
-        if again:
-            duty.owe()
-        if not duty.owed():
-            return
-        started = now()
-        duty.stop_proven = all(ordered(c.proof, started) for c in duty.creators)
-        duty.begun = True
+    def _makers(self, duty: Duty) -> list[Duty]:
+        """Every duty that can create this one: its own creators and those of each place above it."""
+        found, ledger = list(duty.creators), self
+        while ledger.place is not None:
+            found += ledger.place.creators
+            ledger = ledger.parent
+        return found
+
+    def _owes(self, duty: Duty) -> bool:
+        """Whether its stop is still to be made: its end is not proven (read, after its creators' own), and no stop came back, or
+        one did before its creators' end and these are proven ended now. Of a child: it gave no answer, or its close is owed."""
         if duty.child is not None:
-            duty.row = None
+            return duty.row is not None or duty.child.owed()
+        makers = self._makers(duty)
+        if duty.proof is not None and all(ordered(c.proof, duty.row.get('ended_start_mono')) for c in makers):
+            return False
+        return duty.made is None or not duty.made and all(c.proof is not None for c in makers)
+
+    def _stop(self, duty: Duty) -> None:
+        """Run one duty's stop if it is owed. An error of its own is recorded (the readback decides), a bound's Late too, so that
+        each later stop gets its turn, and an interrupt is raised after it. The stop follows its creators' end only if each
+        was proven ended before it started (DC-R23d item 2)."""
+        if not self._owes(duty):
+            return
+        if duty.child is not None:
             try:
                 duty.child.close()
+                duty.row = None
             except Unanswered as exc:
                 duty.row = {**base_row(duty), 'stop_error': f'{type(exc).__name__}: {exc}', 'ended': None}
             return
+        started = now()
+        proven = all(ordered(c.proof, started) for c in self._makers(duty))
         key = 'restop' if duty.row is not None and {'stop', 'stop_error'} & duty.row.keys() else 'stop'
+        duty.proof = None        # what was read before this stop says nothing after it
         if key == 'stop':
             duty.row = base_row(duty)
-        row = duty.row
+        duty.row['ended'] = None
         try:
-            row[key] = duty.stop()
-            duty.stopped = True
-        except Exception as exc:  # noqa: BLE001 -- recorded; the readback decides
-            row[f'{key}_error'] = f'{type(exc).__name__}: {exc}'[-2000:]
-            duty.stopped = not isinstance(exc, Late)
-        except BaseException as exc:
-            row[f'{key}_error'] = f'{type(exc).__name__}: {exc}'[-2000:]
-            raise
+            duty.row[key], duty.made = duty.stop(), proven
+        except BaseException as exc:  # noqa: BLE001 -- recorded; the readback decides
+            duty.row[f'{key}_error'] = f'{type(exc).__name__}: {exc}'[-2000:]
+            if not isinstance(exc, Exception):
+                raise
+            if not isinstance(exc, Late):
+                duty.made = proven
 
-    def _read(self, duty: Duty):
+    def _read(self, duty: Duty, above=()):
         """A fresh readback of one duty's end into its row: True, False or None (unknown). A resource others can
-        create reads True only when every creator's latest readback proved it ended and completed before this one
-        started (DC-R23d item 1); else None: its absence may be "not yet created"."""
+        create (its creators, and what the reading parent has `above` this ledger) reads True only when every creator's latest
+        readback proved it ended and completed before this one started (DC-R23d item 1); else None: its absence may be
+        "not yet created"."""
+        creators = [*above, *duty.creators]
         started = now()
         if duty.child is not None:
             if duty.row is None:
-                duty.child.readback()
+                duty.child.readback(creators)
             value = duty.child.ended() if duty.row is None else None
         else:
             row = duty.row if duty.row is not None else base_row(duty)
@@ -240,31 +242,17 @@ class Owned:
                 value = None
                 row['ended_error'] = f'{type(exc).__name__}: {exc}'[-2000:]
         done = now()
-        unproven = [c.identity for c in duty.creators if not ordered(c.proof, started)] if value is True else []
+        unproven = [c.identity for c in creators if not ordered(c.proof, started)] if value is True else []
         if unproven:
             value = None
-            why = f'not yet created? its creators {unproven} were not proven ended before this readback'
-            if duty.child is not None:
-                duty.child._unprove(why)
-        duty.proof = done if value is True else None
         if duty.child is None:
             row.update(ended=value, ended_start_mono=started, ended_mono=done)
             if unproven:
-                row['ended_unproven'] = why
+                row['ended_unproven'] = f'not yet created? its creators {unproven} were not proven ended before this readback'
             else:
                 row.pop('ended_unproven', None)
+        duty.proof = done if value is True else None
         return value
-
-    def _unprove(self, why: str) -> None:
-        """Every row of this ledger (children included) that read True is unknown: its creator is not proven ended."""
-        with self.lock:
-            duties = list(self.duties)
-        for duty in duties:
-            duty.proof = None
-            if duty.child is not None:
-                duty.child._unprove(why)
-            elif duty.row is not None and duty.row.get('ended') is True:
-                duty.row.update(ended=None, ended_unproven=why)
 
     def end(self, duty: Duty) -> dict | None:
         """Stop one duty now and read its end back; its row (read back again when the ledger closes, and stopped
@@ -290,10 +278,10 @@ class Owned:
                 break
         return order
 
-    def readback(self) -> None:
+    def readback(self, above=()) -> None:
         """A fresh readback of every duty, children included, creators first (DC-R23d item 3)."""
         for duty in self.stop_order():
-            self._read(duty)
+            self._read(duty, above)
 
     def _halt(self):
         """Every stop, in dependency order; each creator waited for (`stop_s`) until it reads back ended before what
@@ -306,7 +294,7 @@ class Owned:
         unproven = []
         for duty in order:
             try:
-                self._stop(duty, again=duty.begun and not duty.stop_proven)
+                self._stop(duty)
                 if duty.creates and not Deadline.after(duty.stop_s).wait(lambda d=duty: self._read(d) is True):
                     unproven.append(duty)
             except BaseException as exc:  # noqa: BLE001 -- every other duty is still stopped first
@@ -322,10 +310,10 @@ class Owned:
             except BaseException as exc:  # noqa: BLE001
                 interrupted = interrupted or exc
         for duty in order:
-            if duty.stop_proven or not duty.creators or not all(c.proof is not None for c in duty.creators):
+            if not duty.creators or any(c.proof is None for c in duty.creators) or not self._owes(duty):
                 continue   # stopped after its creators' end already, or a creator still not proven: stays unknown
             try:
-                self._stop(duty, again=True)
+                self._stop(duty)
                 if duty.creates:
                     bound.wait(lambda d=duty: self._read(d) is True)
             except BaseException as exc:  # noqa: BLE001
@@ -336,7 +324,7 @@ class Owned:
         """Whether a close has something to make: it never ran, was cut before its end, or a stop in it was."""
         with self.lock:
             state, duties = self.state, list(self.duties)
-        return state != 'closed' or any(duty.owed() for duty in duties)
+        return state != 'closed' or any(self._owes(duty) for duty in duties)
 
     def _take(self) -> bool:
         """Whether this thread is to close the ledger: it is open, or its close left something (a cut one's rest, a stop that
@@ -346,32 +334,43 @@ class Owned:
         end = Deadline.after(CLOSE_WAIT_S)
         while True:
             with self.lock:
-                if self.state == 'closed' and not any(duty.owed() for duty in self.duties):
+                if self.state == 'closed' and not any(self._owes(duty) for duty in self.duties):
                     return False
                 if self.state != 'closing' or self.closer == me:
-                    self.state, self.closer = 'closing', me
+                    self.closer = me
+                    self.state = 'closing'
                     return True
             if not end.wait(lambda: self.state != 'closing', 0.005):
                 raise Unanswered(f'the close of ledger {self.label} by another thread gave no answer')
+
+    def _give(self, state: str) -> None:
+        """The ledger as this thread's close leaves it, for the next one to take; nothing if this thread does not hold it."""
+        with self.lock:
+            if self.closer == threading.get_ident():
+                self.state = state
+                self.closer = None
 
     def close(self) -> list[dict]:
         """Stop every duty (`_halt`), then read every resource back, creators first. Returns the rows in registration
         order: the final rows, the only ones `all_ended` judges. A second caller (the parent of a child another thread
         is closing) waits for the first and returns the same rows; one that waits for, or comes after, a close that was cut
-        makes what that one left (`_take`)."""
-        if not self._take():
-            return self.rows()
+        makes what that one left (`_take`). It is given back on every way out (T10S3P3-R-303), twice, so that one cut anywhere,
+        in the giving back too, leaves it `cut` and never `closing`; after two cuts in the giving back itself another thread has
+        no answer (`Unanswered` after CLOSE_WAIT_S), and this one can still close it."""
         interrupted, state = None, 'cut'
         try:
-            interrupted = self._halt()
             try:
+                if not self._take():
+                    return self.rows()
+                interrupted = self._halt()
                 self.readback()
-                state = 'closed'
-            except BaseException as exc:  # noqa: BLE001
+                state = 'closed' if interrupted is None else 'cut'
+            except BaseException as exc:  # noqa: BLE001 -- raised once it is given back
                 interrupted = interrupted or exc
+            finally:
+                self._give(state)
         finally:
-            with self.lock:
-                self.state = state
+            self._give(state)
         if interrupted is not None:
             raise interrupted
         return self.rows()
