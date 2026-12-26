@@ -8,6 +8,7 @@
 use super::processes::Proof;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Where cgroup v2 is mounted.
@@ -38,7 +39,10 @@ impl Delegated {
             .find_map(|line| line.strip_prefix("0::"))
             .ok_or("it is in no cgroup v2 hierarchy")?;
         let base = Path::new(MOUNT).join(path.trim().trim_start_matches('/'));
-        let probe = base.join(format!("hoh-probe-{}", std::process::id()));
+        // A name of its own for each look: two hosts of one process may start at once (INTSPD2-R-104).
+        static LOOKS: AtomicU64 = AtomicU64::new(0);
+        let look = LOOKS.fetch_add(1, Ordering::Relaxed);
+        let probe = base.join(format!("hoh-probe-{}-{look}", std::process::id()));
         std::fs::create_dir(&probe).map_err(|e| {
             format!(
                 "its own cgroup {} is not delegated to it (no cgroup can be made below it: {e})",
@@ -841,6 +845,45 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    #[test]
+    fn hosts_that_start_at_once_do_not_take_each_others_probe() -> R {
+        // INTSPD2-R-104: of two hosts of one process that looked at the same time, one found the other's probe there
+        // (File exists) and took its cgroup for one not delegated to it. Where it is not, every look says so.
+        let looks: Vec<Result<bool, String>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..50)
+                            .map(|_| {
+                                Delegated::detect().map(|_| true).or_else(|why| {
+                                    if why.contains("File exists")
+                                        || why.contains("cannot be removed")
+                                    {
+                                        Err(why)
+                                    } else {
+                                        Ok(false)
+                                    }
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .flat_map(|thread| {
+                    thread
+                        .join()
+                        .unwrap_or_else(|_| vec![Err("a look panicked".to_owned())])
+                })
+                .collect()
+        });
+        let looks = looks.into_iter().collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(looks.len(), 400);
+        assert!(looks.iter().all(|delegated| *delegated == looks[0]));
+        Ok(())
+    }
 
     #[test]
     fn a_cgroups_subtree_is_every_cgroup_below_it_and_goes_bottom_up() -> R {
