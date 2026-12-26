@@ -1210,6 +1210,8 @@ mod tests {
         top: Option<[&'static str; 2]>,
         /// The answer to the idle hold in place of the right one; empty: none ever comes.
         idle: Option<&'static str>,
+        /// The answer with this extension to a burst, in place of the right one.
+        answer: Option<(&'static str, &'static str)>,
         /// The orchestrator's answers `on` and `off` come so long after what they answer, the load's events going on.
         held: Duration,
     }
@@ -1370,6 +1372,13 @@ mod tests {
             std::fs::rename(tmp, self.dir.join(name)).unwrap();
         }
 
+        fn answer(&self, size: Size, ext: &str) -> Value {
+            match self.way.answer {
+                Some((other, raw)) if other == ext => serde_json::from_str(raw).unwrap(),
+                _ => json!({"size": size.name()}),
+            }
+        }
+
         /// The load: asked for by the driver's file, one event every 25 ms. Whether an event came.
         fn serve(&mut self) -> bool {
             if self.load.is_none()
@@ -1395,7 +1404,7 @@ mod tests {
                 && began.elapsed() >= self.way.held
             {
                 self.on = true;
-                self.write(&burst_file(size, "on"), &json!({"size": size.name()}));
+                self.write(&burst_file(size, "on"), &self.answer(size, "on"));
             }
             let hold = |ext| hold_file("180x40-1", ext);
             if !self.held && self.dir.join(hold("json")).exists() {
@@ -1423,7 +1432,7 @@ mod tests {
             let held = 2 * self.way.held.as_nanos() / EVENT.as_nanos();
             let events = self.way.events.unwrap_or(120) + u64::try_from(held).unwrap();
             if n < events && due >= events {
-                self.write(&burst_file(size, "off"), &json!({"size": size.name()}));
+                self.write(&burst_file(size, "off"), &self.answer(size, "off"));
             }
             self.load = (due < events || self.way.endless).then_some((size, began, due));
             true
@@ -1681,6 +1690,77 @@ mod tests {
         assert!(live.close(), "the master's last descriptor is open");
         fake.join().unwrap();
         (result, view, seen)
+    }
+
+    /// T10S3P1-R-106: an answer counts by its content, the size of this burst.
+    #[test]
+    fn t10s3a_f1_a_burst_takes_no_other_bursts_answer() {
+        for answer in [
+            ("on", r#"{"size":"180x40"}"#),
+            ("off", r#"{"size":"180x40"}"#),
+            ("on", "{}"),
+            ("off", r#"{"size":"80x24","id":1}"#),
+        ] {
+            let way = Way {
+                answer: Some(answer),
+                ..Way::default()
+            };
+            let (result, _, seen) = burst(way, 5_000, false);
+            let said = result
+                .expect_err("the answer was taken")
+                .downcast::<Stop>()
+                .unwrap();
+            assert!(
+                matches!(&*said, Stop::Invalid(why) if why == "wrong T10 burst answer"),
+                "{answer:?}: {said:?}"
+            );
+            let paced = seen.keys.load(Ordering::SeqCst) - seen.before.load(Ordering::SeqCst);
+            assert_eq!(paced == 0, answer.0 == "on", "{answer:?}: {paced} inputs");
+        }
+    }
+
+    /// T10S3P1-R-106: an answer first seen after the barrier's deadline is none, whatever it says; at the deadline it is one.
+    #[test]
+    fn t10s3a_f1_a_barrier_ends_at_its_deadline() {
+        use super::super::tui_env::Replay;
+        let plan = Plan::parse(plan().to_string().as_bytes()).unwrap();
+        let file = "burst-80x24.on";
+        for (at, ok) in [(24_000_000, false), (20_000_001, false), (20_000_000, true)] {
+            let recs = [
+                json!({"k": "start", "rx": false, "master": true, "slave": true, "plan_len": 0, "plan_sha256": "x",
+                       "bound_ns": 2_000_000_000, "settle_ns": 300_000_000, "first_screen_ns": 1_000_000_000,
+                       "size": "80x24"}),
+                json!({"k": "clock", "ns": 1}),
+                json!({"k": "clock", "ns": 10_000_000}),
+                json!({"k": "wait_file", "limit": 0, "file": file, "r": "error"}),
+                json!({"k": "clock", "ns": 10_000_001}),
+                json!({"k": "term", "r": false}),
+                json!({"k": "clock", "ns": 10_000_002}),
+                json!({"k": "recv", "wait": 9_999_998, "r": "timeout"}),
+                json!({"k": "term", "r": false}),
+                json!({"k": "clock", "ns": at}),
+                json!({"k": "wait_file", "file": file, "limit": 0, "ns": at, "r": "ok", "v": {"size": "80x24"}}),
+                json!({"k": "clock", "ns": at}),
+            ];
+            let env = Replay::main(recs.iter().collect(), &[], &[], None);
+            let mut section = Section::new(&env).unwrap();
+            let mut script = Script {
+                plan: &plan,
+                section: &mut section,
+                last: None,
+                seen: Vec::new(),
+                view: "workspace",
+                draft: "",
+                loaded: false,
+            };
+            let got = script.barrier(file, 10_000_000);
+            assert_eq!(got.is_ok(), ok, "at {at}: {got:?}");
+            let ran = env.finish();
+            assert!(
+                ran.divergence.is_none() && ran.left.is_empty(),
+                "at {at}: {ran:?}"
+            );
+        }
     }
 
     /// DC-S3A R1: the instrument must not make the number. The orchestrator holds `on` and `off` 2 s each while the load's events

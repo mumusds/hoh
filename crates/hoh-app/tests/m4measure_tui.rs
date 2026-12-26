@@ -1260,13 +1260,10 @@ fn t10s2c_a_load_run_has_the_message_ids_of_its_argument() -> R {
     Ok(())
 }
 
-/// S3-A R2: a run of the load says who it is and writes no line until its release file is there; its ledger has each line's
-/// deadline, the emit its marker names and the time after its flush, on one absolute schedule.
-#[test]
-fn t10s3a_a_load_waits_for_its_release_and_leaves_its_ledger() -> R {
-    let dir = tempfile::Builder::new().prefix("m4t10s3a-").tempdir()?;
-    let at = |name: &str| dir.path().join(name);
-    let mut run = Command::new(example()?)
+/// A run of the load waiting for its release, five lines at 200 a second: the process and its own record.
+fn waiting_load(dir: &Path) -> R<(std::process::Child, Value)> {
+    let at = |name: &str| dir.join(name);
+    let run = Command::new(example()?)
         .args(["agent", "--mode", "load", "--rate", "200", "--count", "5"])
         .args(["--bytes", "64", "--session", "s1", "--load-id", "1"])
         .args(["--ident", "{\"burst\": 1}", "--record"])
@@ -1277,16 +1274,32 @@ fn t10s3a_a_load_waits_for_its_release_and_leaves_its_ledger() -> R {
         .arg(at("ledger"))
         .stdin(Stdio::null())
         .stdout(std::fs::File::create(at("out"))?)
+        .stderr(std::fs::File::create(at("err"))?)
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(20);
-    let record: Value = loop {
+    loop {
         let text = std::fs::read_to_string(at("load.jsonl")).unwrap_or_default();
         if text.ends_with('\n') {
-            break serde_json::from_str(&text)?;
+            return Ok((run, serde_json::from_str(&text)?));
         }
         assert!(Instant::now() < deadline, "no record");
         std::thread::sleep(Duration::from_millis(5));
-    };
+    }
+}
+
+/// The orchestrator's word to the process of `record` (tui_setup.CloneChain.ask_burst).
+fn release_of(record: &Value) -> Value {
+    json!({"run": "r1", "attempt": "a1", "burst": 1, "pid": record["process"]["pid"],
+           "start_time": record["process"]["start_time"]})
+}
+
+/// S3-A R2: a run of the load says who it is and writes no line until its release file is there; its ledger has each line's
+/// deadline, the emit its marker names and the time after its flush, on one absolute schedule.
+#[test]
+fn t10s3a_a_load_waits_for_its_release_and_leaves_its_ledger() -> R {
+    let dir = tempfile::Builder::new().prefix("m4t10s3a-").tempdir()?;
+    let at = |name: &str| dir.path().join(name);
+    let (mut run, record) = waiting_load(dir.path())?;
     assert_eq!(record["process"]["pid"], run.id());
     std::thread::sleep(Duration::from_millis(200));
     assert!(run.try_wait()?.is_none());
@@ -1296,7 +1309,7 @@ fn t10s3a_a_load_waits_for_its_release_and_leaves_its_ledger() -> R {
         "a line before the release"
     );
     let released = mono_ns();
-    std::fs::write(at("release"), "{}")?;
+    std::fs::write(at("release"), release_of(&record).to_string())?;
     assert!(run.wait()?.success());
     let ledger: Vec<[i64; 4]> = serde_json::from_slice(&std::fs::read(at("ledger"))?)?;
     let lines = std::fs::read_to_string(at("out"))?;
@@ -1312,6 +1325,36 @@ fn t10s3a_a_load_waits_for_its_release_and_leaves_its_ledger() -> R {
         );
         assert!(line.contains(&format!("m4s:{k}:{emit} ")), "{line}");
         last = flushed;
+    }
+    Ok(())
+}
+
+/// T10S3P1-R-104: a release is one process's. One that names another burst, pid or start time, or nothing, ends the load with an
+/// error: no line, no ledger.
+#[test]
+fn t10s3a_f1_a_load_takes_no_other_release() -> R {
+    for (place, other) in [
+        ("burst", json!(2)),
+        ("pid", json!(1)),
+        ("start_time", json!("1")),
+        ("burst", Value::Null),
+        ("pid", Value::Null),
+        ("start_time", Value::Null),
+    ] {
+        let dir = tempfile::Builder::new().prefix("m4t10s3a-").tempdir()?;
+        let at = |name: &str| dir.path().join(name);
+        let (mut run, record) = waiting_load(dir.path())?;
+        let mut release = release_of(&record);
+        release[place] = other.clone();
+        std::fs::write(at("release"), release.to_string())?;
+        let ended = run.wait()?;
+        let lines = std::fs::metadata(at("out"))?.len();
+        assert!(
+            !ended.success() && lines == 0 && !at("ledger").exists(),
+            "{place} {other}: {ended}, {lines} byte(s) written"
+        );
+        let said = std::fs::read_to_string(at("err"))?;
+        assert!(said.contains("another process's release"), "{said}");
     }
     Ok(())
 }

@@ -426,6 +426,19 @@ mod tests {
 
     type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+    /// T10S3P1-R-103: the product writes one id an event; a second one leaves the reader no word on which it was.
+    #[test]
+    fn t10s3a_a_second_id_of_one_event_is_refused() {
+        let fed = |text: &str| super::SseParser::default().feed(text.as_bytes());
+        assert_eq!(
+            fed("id: 7\ndata: {}\n\nid: 8\ndata: {}\n\n").unwrap().len(),
+            2
+        );
+        for text in ["id: 7\nid: 7\n", "id: 7\ndata: {}\nid: 8\n\n"] {
+            assert!(fed(text).is_err(), "{text:?}");
+        }
+    }
+
     /// ADR-042 decision 1 负载生产者 and decision 2: line k cycles tool call, tool result (of line k-1's call) and
     /// assistant text in native stream-json; its public text is exactly 8192 bytes with `m4s:<k>:<emit>` in its first 64.
     #[test]

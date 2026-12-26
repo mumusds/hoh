@@ -1373,6 +1373,7 @@ fn event_fields(frame: &parts::Frame, event: Option<&Value>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy_replay::digest;
 
     fn dechunk_all(pieces: &[&[u8]]) -> (Vec<u8>, usize, bool, bool) {
         let mut d = Dechunk::default();
@@ -1438,6 +1439,11 @@ mod tests {
             let line = fields.as_object_mut().unwrap();
             assert_eq!(line.remove("id"), Some(json!("9")));
             assert_eq!(line.remove("data_bytes"), Some(json!(data.len())));
+            // R-103: of the data line's own bytes, whatever they name.
+            assert_eq!(
+                line.remove("data_sha256"),
+                Some(json!(digest(data.as_bytes())))
+            );
             fields
         };
         let event = |kind: &str, text: &str| {
@@ -1464,6 +1470,14 @@ mod tests {
                 said(&event(kind, text)),
                 want(kind, text.len(), Value::Null)
             );
+        }
+        // T10S3P1-R-110: the frame's id is 9 here too; the seq is the data's own word, or none.
+        for (seq, said_seq) in [(json!(8), json!(8)), (Value::Null, Value::Null)] {
+            let mut data: Value = serde_json::from_str(&event("attempt.moved", "")).unwrap();
+            data["seq"] = seq;
+            assert_eq!(said(&data.to_string())["event_seq"], said_seq);
+            data.as_object_mut().unwrap().remove("seq");
+            assert_eq!(said(&data.to_string())["event_seq"], Value::Null);
         }
         let none = json!({"json": false, "text_bytes": 0, "event_seq": null, "run": null, "attempt": null, "event": null,
                           "native": null, "marker": null});
