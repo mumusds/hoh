@@ -373,6 +373,7 @@ impl App {
             self.blocks.restore(&bookmark.anchor, bookmark.expanded);
             if let Some(ev) = event
                 && !self.messages.iter().any(|r| r.block.as_ref() == Some(id))
+                && self.pinned_block() != Some(id.as_str())
             {
                 // The anchored block is a separate view. Its seq is not an
                 // adjacent transcript range and cannot increase the loaded count.
@@ -867,6 +868,14 @@ impl App {
         };
         run.folded.insert_view(seq, view, live);
         let start = self.next_row;
+        let own = self.own_text(payload).is_some();
+        if own {
+            let row = rows
+                .line
+                .is_some()
+                .then_some(start + u64::from(rows.pending.is_some()));
+            self.bind_own_text(payload, block.as_deref(), row);
+        }
         if let Some(line) = rows.pending {
             self.note_row(line);
         }
@@ -877,6 +886,7 @@ impl App {
                 row.summary_seq = rows.summary_seq;
             }
             if rows.echo
+                && !own
                 && let Some(input_id) = payload["input_id"].as_str().filter(|s| !s.is_empty())
             {
                 self.unlinked.push(Unlinked {
@@ -940,7 +950,11 @@ impl App {
                     )
             };
             let view = fold::view_of(event);
-            let rows = event_rows(seq, &view, &event["payload"], self.look.icons, false);
+            let mut rows = event_rows(seq, &view, &event["payload"], self.look.icons, false);
+            // A page back does not draw a second row of a text its exchange still shows (S5B R-101).
+            if view.kind == "public.message" && self.shows_own_text(&event["payload"]) {
+                rows.line = None;
+            }
             let start = self.next_row;
             if !self.store_event(event, view, rows, ordinal, admission) {
                 return false;

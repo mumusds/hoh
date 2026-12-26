@@ -184,6 +184,8 @@ enum BodyBlock {
     Questions(Vec<Line<'static>>),
     /// The latest exchange. It keeps its own text; nothing here is an index into `messages`.
     Exchange {
+        /// The content block of its text, once the host's echo named it (S5B R-101).
+        id: Owner,
         user: String,
         answer: Option<String>,
         error_title: Option<String>,
@@ -267,6 +269,10 @@ struct Exchange {
     /// Copied into `messages` when a newer submission opened. A result that arrives after that
     /// is one attributed line, not a bare answer (M4A-253).
     settled: bool,
+    /// The content block the host's echo of this text names: the one block of the text in every view (S5B R-101).
+    block: Option<String>,
+    /// The transcript row that shows the text once it is settled, by identity.
+    row: Option<u64>,
 }
 
 /// A host-bound submission's state (ADR-041 S4 decisions 35 and 44; DC-M4T02S4b item 1). It changes
@@ -635,6 +641,7 @@ impl Default for FrameBody {
 /// The latest exchange, copied out of a [`BodyBlock`] so the layout can own it.
 #[derive(Debug)]
 struct HeldExchange {
+    id: Owner,
     user: String,
     answer: Option<String>,
     error_title: Option<String>,
@@ -752,13 +759,18 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
             BodyBlock::Questions(lines) => questions.clone_from(lines),
             BodyBlock::Pinned(_) => {}
             BodyBlock::Exchange {
+                id,
                 user,
                 answer,
                 error_title,
                 error,
             } => {
+                let marked = id
+                    .as_ref()
+                    .is_some_and(|id| app.blocks.anchor().is_some_and(|a| a.block_id == *id));
                 exchange = Some(HeldExchange {
-                    user: user.clone(),
+                    id: id.clone(),
+                    user: format!("{}{user}", if marked { "> " } else { "" }),
                     answer: answer.clone(),
                     error_title: error_title.clone(),
                     error: error.clone(),
@@ -768,17 +780,33 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     }
     debug_assert!(history.is_none() || plain.len() == 0);
     let notices = history.as_deref().unwrap_or(&plain);
-    let mut exchange_text = Vec::new();
+    // The user's text is a block like a transcript row's: its notice and expansion follow it (S5B R-101).
+    let mut exchange_blocks = Vec::new();
     if let Some(held) = &exchange {
-        exchange_text.push(held.user.clone());
-        if let Some(error) = &held.error {
-            exchange_text.push(error.clone());
+        let mut shown = vec![held.user.clone()];
+        if let Some(id) = &held.id {
+            shown.extend(app.blocks.notice_for(id).map(|line| format!("  {line}")));
+            shown.extend(app.expansion(id, width, height));
         }
-        if let Some(answer) = &held.answer {
-            exchange_text.push(answer.clone());
+        exchange_blocks.extend(shown.into_iter().map(|text| match &held.id {
+            Some(id) => BodyBlock::Owned {
+                id: id.clone(),
+                text,
+            },
+            None => BodyBlock::Notice(text),
+        }));
+        let facts = [&held.error, &held.answer];
+        exchange_blocks.extend(facts.into_iter().flatten().cloned().map(BodyBlock::Notice));
+    }
+    let mut exchange_index = viewport::Index::default();
+    for (i, block) in exchange_blocks.iter().enumerate() {
+        match block {
+            BodyBlock::Owned { id, text } => exchange_index.plain(i, text, Some(id), width),
+            BodyBlock::Notice(text) => exchange_index.plain(i, text, None, width),
+            _ => unreachable!("an exchange has only text rows"),
         }
     }
-    let exchange_wrapped = wrap_blocks(&exchange_text, width);
+    let exchange_rows = exchange_index.len();
     // Questions are protected in every size class that has rows. While an exchange
     // exists they leave it one row (M4T02P-002); the rest of a taller question scrolls
     // with PageUp, tail first so the choices and the hint stay in the follow view.
@@ -791,7 +819,7 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
                 .map(|row| Line::from(row).style(line.style))
         })
         .collect();
-    let exchange_present = exchange.is_some() && !exchange_wrapped.is_empty();
+    let exchange_present = exchange_rows > 0;
     let question_limit = if exchange_present {
         height.saturating_sub(1)
     } else {
@@ -807,23 +835,15 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     // A body of two or more rows keeps one for the scrollable document. An exchange that would
     // take every row is summarised instead (M4A-204).
     let leave = usize::from(body_height >= 2);
-    let summarized = body_height > 0
-        && !exchange_wrapped.is_empty()
-        && exchange_wrapped.len() + leave > body_height;
+    let summarized = body_height > 0 && exchange_rows > 0 && exchange_rows + leave > body_height;
     let reserved = if body_height == 0 {
-        Vec::new()
-    } else if let (true, Some(held)) = (summarized, &exchange) {
-        vec![exchange_summary(
-            &held.user,
-            held.answer.as_deref(),
-            held.error_title.as_deref(),
-            width,
-            icons,
-        )]
+        0
+    } else if summarized {
+        1
     } else {
-        exchange_wrapped.clone()
+        exchange_rows
     };
-    let room = body_height.saturating_sub(reserved.len());
+    let room = body_height.saturating_sub(reserved);
     // No exchange: the newest notice blocks stay in the follow view, so a prefix cannot spend
     // every row. An exchange already owns the bottom, so the rest is not protected by position.
     let protected = if exchange.is_none() {
@@ -867,7 +887,7 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
         cap_inputs,
     );
     let extra = if body_height == 0 || summarized {
-        exchange_wrapped.len()
+        exchange_rows
     } else {
         0
     };
@@ -881,9 +901,17 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
         && app.blocks.anchor().is_some())
     .then_some(scroll_doc);
     let [p, i, d] = groups;
+    // An opened text ends the document, as the newest row's expansion does: the follow view shows it (S5B R-101).
+    let open_exchange = exchange
+        .as_ref()
+        .and_then(|held| held.id.as_deref())
+        .is_some_and(|id| {
+            app.blocks.is_expanded(id) && app.blocks.anchor().is_some_and(|a| a.block_id == id)
+        });
     let mut split = viewport::Split {
         older: [p - shares.0, i - shares.1, d - shares.2],
-        exchange_after: (extra > 0 && (body_height == 0 || p + i + d <= room)).then_some(d),
+        exchange_after: (extra > 0 && (body_height == 0 || p + i + d <= room || open_exchange))
+            .then_some(d),
     };
     let mut offset = doc_scroll;
     let mut appended_since = None;
@@ -947,7 +975,8 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
         let index = match group {
             viewport::Source::Prefix => Some(&prefix_index),
             viewport::Source::Dialogue => Some(notices),
-            viewport::Source::Input | viewport::Source::Exchange => None,
+            viewport::Source::Exchange => Some(&exchange_index),
+            viewport::Source::Input => None,
         };
         if let Some(index) = index.filter(|_| !range.is_empty()) {
             laid.reveal.owners.add(base, range.clone(), index);
@@ -997,6 +1026,8 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     }
     let mut base = 0;
     let mut paint = viewport::Paint::default();
+    // The exchange's own offsets: the history's index keeps only its own between frames.
+    let mut held_paint = viewport::Paint::default();
     for (group, range) in bands {
         use viewport::Source;
         if range.is_empty() {
@@ -1037,9 +1068,14 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
                 }
             }
             Source::Exchange => {
-                for text in &exchange_wrapped[visible] {
-                    laid.push(Line::from(text.clone()), None);
-                }
+                exchange_index.render(
+                    app,
+                    &exchange_blocks,
+                    width,
+                    visible,
+                    &mut held_paint,
+                    &mut laid,
+                );
             }
             Source::Dialogue => {
                 notices.render(app, &blocks, width, visible, &mut paint, &mut laid);
@@ -1065,8 +1101,24 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     for line in question_shown {
         laid.push(line, None);
     }
-    for text in reserved {
-        laid.push(Line::from(text), None);
+    if let (true, Some(held)) = (summarized, &exchange) {
+        let line = exchange_summary(
+            &held.user,
+            held.answer.as_deref(),
+            held.error_title.as_deref(),
+            width,
+            icons,
+        );
+        laid.push(Line::from(line), held.id.clone());
+    } else {
+        exchange_index.render(
+            app,
+            &exchange_blocks,
+            width,
+            0..reserved,
+            &mut held_paint,
+            &mut laid,
+        );
     }
     #[cfg(any(debug_assertions, test))]
     {
@@ -1096,7 +1148,13 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
                 .iter()
                 .map(viewport::line_bytes)
                 .sum::<usize>()
-            + exchange_wrapped.iter().map(String::capacity).sum::<usize>();
+            + exchange_blocks.capacity() * size_of::<BodyBlock>()
+            + exchange_blocks
+                .iter()
+                .map(viewport::block_bytes)
+                .sum::<usize>()
+            + exchange_index.footprint()
+            + held_paint.scratch(&exchange_index);
         // Charge already materialized strings even if a later pass were to
         // discard them before drawing. A second pane coexists with the main one.
         let eager = blocks
@@ -3100,7 +3158,14 @@ impl App {
         let user = exchange.user.clone();
         let error = exchange.error.clone();
         let answer = exchange.answer.clone();
-        self.note(user);
+        let block = exchange.block.clone();
+        let row = self.note_row(user);
+        if let Some(last) = self.messages.last_mut() {
+            last.block = block;
+        }
+        if let Some(index) = self.exchange_index(&id) {
+            self.exchanges[index].row = Some(row);
+        }
         if let Some(error) = error {
             self.note(error);
         }
@@ -3122,6 +3187,8 @@ impl App {
             error_title: None,
             error: None,
             settled: false,
+            block: None,
+            row: None,
         });
         self.latest_id = Some(id.clone());
         id
@@ -3353,7 +3420,10 @@ impl App {
             && self.exchange_index(id).is_some()
         {
             self.fold_user_public_message(id);
-            rows.line = None;
+            // A settled text whose row a renewed window took away is drawn again as the host's row (S5B R-101).
+            if self.shows_own_text(payload) {
+                rows.line = None;
+            }
         }
         if let (Some(command_id), Some(input_id)) = (command_id, input_id) {
             self.alias(command_id, input_id);
@@ -3739,7 +3809,65 @@ impl App {
                 ids.push(id.to_owned());
             }
         }
+        if let Some(id) = self.pinned_block()
+            && !ids.iter().any(|known| known == id)
+        {
+            ids.push(id.to_owned());
+        }
         ids
+    }
+
+    /// The latest exchange while it holds the bottom of the pane, not yet a transcript row.
+    fn pinned_exchange(&self) -> Option<&Exchange> {
+        let id = self.latest_id.as_ref()?;
+        self.exchanges
+            .iter()
+            .find(|exchange| &exchange.id == id && !exchange.settled)
+    }
+
+    /// The known content block of the text the latest exchange shows (S5B R-101).
+    fn pinned_block(&self) -> Option<&str> {
+        self.pinned_exchange()?
+            .block
+            .as_deref()
+            .filter(|id| self.blocks.knows(id))
+    }
+
+    /// The exchange of a user message's input, when `payload` is one.
+    fn own_text(&self, payload: &Value) -> Option<usize> {
+        if payload["speaker"] != "user" {
+            return None;
+        }
+        self.exchange_index(payload["input_id"].as_str()?)
+    }
+
+    /// Whether this user message's text is already on screen as its exchange: pinned, or the row it was settled in.
+    fn shows_own_text(&self, payload: &Value) -> bool {
+        self.own_text(payload).is_some_and(|i| {
+            let exchange = &self.exchanges[i];
+            if exchange.settled {
+                exchange
+                    .row
+                    .is_some_and(|id| self.messages.iter().any(|row| row.id == id))
+            } else {
+                self.latest_id.as_ref() == Some(&exchange.id)
+            }
+        })
+    }
+
+    /// The echo of an own text names its block: the exchange keeps it, and so does the row that shows it. `row` is
+    /// the row the echo itself was drawn in, when the exchange showed none.
+    fn bind_own_text(&mut self, payload: &Value, block: Option<&str>, row: Option<u64>) {
+        let Some(i) = self.own_text(payload) else {
+            return;
+        };
+        let exchange = &mut self.exchanges[i];
+        exchange.block = block.map(str::to_owned);
+        exchange.row = row.or(exchange.row);
+        let shown = exchange.row;
+        if let Some(row) = self.messages.iter_mut().find(|r| Some(r.id) == shown) {
+            row.block = block.map(str::to_owned);
+        }
     }
 
     /// The content block actions act in the Workspace and Focus views, never in the read-only Timeline (T-inv).
@@ -4108,11 +4236,11 @@ impl App {
     /// this exchange is that block, so no second user block is drawn (DC-M4T02S4b item 2).
     fn open_accepted(&mut self, submission: &Submission, input_id: Option<&str>) {
         let echo = input_id.and_then(|id| self.take_unlinked(id));
-        if let Some(echo) = &echo
-            && let Some(at) = self.messages.iter().position(|row| row.id == echo.row)
-        {
-            self.messages.remove(at);
-        }
+        // The echo's block stays the text's block under the exchange (S5B R-101).
+        let block = echo
+            .as_ref()
+            .and_then(|echo| self.messages.iter().position(|row| row.id == echo.row))
+            .and_then(|at| self.messages.remove(at).block);
         match self.history.append(&submission.draft) {
             Err(e) => self.note(format!("输入历史未能保存：{e}")),
             Ok(Some(diagnostic)) => self.note(format!("项目状态目录的权限未能收紧：{diagnostic}")),
@@ -4136,6 +4264,8 @@ impl App {
             error_title: None,
             error: None,
             settled: false,
+            block,
+            row: None,
         });
         self.latest_id = Some(submission.exchange_id.clone());
         let text = self.editor.text().to_owned();
@@ -4225,6 +4355,8 @@ impl App {
             error_title: None,
             error: None,
             settled: false,
+            block: None,
+            row: None,
         });
         self.latest_id = Some(submission.exchange_id.clone());
         if self.editor.text() == submission.draft {
@@ -6886,6 +7018,7 @@ impl App {
                 .iter()
                 .filter_map(|row| row.block.as_deref())
                 .filter(|id| self.blocks.knows(id))
+                .chain(self.pinned_block())
                 .collect();
             blocks.extend(self.focus_body(true, |id| !in_transcript.contains(id)));
         }
@@ -6895,12 +7028,9 @@ impl App {
             blocks.push(BodyBlock::Questions(questions));
         }
         blocks.push(BodyBlock::History);
-        if let Some(exchange) = self.latest_id.as_ref().and_then(|id| {
-            self.exchanges
-                .iter()
-                .find(|exchange| &exchange.id == id && !exchange.settled)
-        }) {
+        if let Some(exchange) = self.pinned_exchange() {
             blocks.push(BodyBlock::Exchange {
+                id: self.pinned_block().map(str::to_owned),
                 user: exchange.user.clone(),
                 answer: exchange.answer.clone(),
                 error_title: exchange.error_title.clone(),

@@ -416,7 +416,7 @@ impl App {
             }
         }
     }
-    fn expansion(&self, id: &str, width: usize, height: usize) -> Vec<String> {
+    pub(super) fn expansion(&self, id: &str, width: usize, height: usize) -> Vec<String> {
         self.blocks.rows_in(
             id,
             blocks::Room {
@@ -916,13 +916,14 @@ pub(super) fn block_bytes(b: &BodyBlock) -> usize {
             lines.capacity() * size_of::<Line<'_>>() + lines.iter().map(line_bytes).sum::<usize>()
         }
         BodyBlock::Exchange {
+            id,
             user,
             answer,
             error_title,
             error,
         } => {
             user.capacity()
-                + [answer, error_title, error]
+                + [id, answer, error_title, error]
                     .into_iter()
                     .flatten()
                     .map(String::capacity)
