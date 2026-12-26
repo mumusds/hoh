@@ -607,13 +607,21 @@ async fn test_033_04_deleted_requirement_cancels_unfinished_writer_attempts() ->
                 "writer must end by cancellation, not its natural timeout"
             );
         }
-        world
+        // This Attempt has no launcher record and no cgroup, so any process of this user started after its writer
+        // whose environment cannot be read (such as the bundle self-test's "hidden" child) holds the termination proof
+        // for as long as it lives (DC-FLAKE35, FLAKE-121). The bound is this test's own: AC-033-04 names none.
+        let ended = world
             .until(
                 "SELECT state FROM attempts WHERE attempt_id='unfinished'",
                 "CANCELLED",
-                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(30),
             )
-            .await?;
+            .await;
+        if let Err(e) = ended {
+            let passes =
+                world.rows("SELECT kind, payload_json FROM events WHERE kind LIKE 'cancel.%'")?;
+            return Err(format!("{e}; the cancel's events: {passes:?}").into());
+        }
         assert_eq!(world.query("SELECT count(*) FROM leases WHERE attempt_id='unfinished' AND expires_at>strftime('%Y-%m-%dT%H:%M:%SZ','now')")?, "0");
         assert_eq!(world.query("SELECT state FROM runs")?, "RUNNING");
         assert_eq!(world.query("SELECT count(*) FROM attempts WHERE attempt_id IN ('historical','other-attempt') AND cancel_requested=1")?, "0");
