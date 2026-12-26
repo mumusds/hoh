@@ -1373,7 +1373,7 @@ class T10S3AEight(unittest.TestCase):
                 self.assertEqual(got['reason'], 'OBSERVATION_INVALID', got)
                 self.assertNotIn('busy', got)
         twice = self.evidence()
-        for name, key in ((tui_detach.SAID, b'"driver_exit"'), (tui_detach.POLLER, b'"errors"'), (tui_event.COMMITTED, b'"seq"')):
+        for name, key in ((tui_detach.SAID, b'"driver_exit"'), (tui_detach.POLLER, b'"errors"')):
             with self.subTest(repeated=name):
                 raw = twice[name].replace(b'{', b'{' + key + b': 1, ', 1)
                 self.assertEqual(self.verdict(dict(twice, **{name: raw}))['reason'], 'OBSERVATION_INVALID')

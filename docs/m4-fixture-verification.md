@@ -1483,8 +1483,8 @@ setup 错误的详情（可能带有 `host.json` 的 token）既不进阶段日�
 **锁忙时的脱离（S3-A R4，`done_when`「writer忙时脱离≤1s」；`tui_detach.py`、`lock_poll.py`、`tui/detach.rs`、`tui/eight.rs`）。** 在 100 MiB 块产生期间，也就是本轮原本只在等待的那段时间里进行。
 
 - 次序：Run L 启动之前，块的作者（脚本化 Codex 的 launcher）在它与 host 的第一次交换里等一个文件，等到自己时钟上的一个时刻为止（开始后 45 s，小于产品自己的 60 s）。Run 起来之后，八个 TUI 同时附着，各自安静并登记；然后启动锁轮询，再放作者走。
-  编排这一侧的就绪等待（八个附着、锁轮询的第一次轮询、作者已在等）共用一个截止时刻：附着开始后 30 s，且早于作者那个时刻 5 s。作者开始等与自行放行各写一行（`block.waits`，收进 `detach.json` 的 `author`）；
-  自行放行的一轮没有忙证明，判 `OBSERVATION_INVALID`。launcher 先在旁边写好，再以一次改名换上，所以中途失败时原来的入口仍可用。每个等待在驱动、锁轮询、host 或它的事件流结束时立即失败，不等到期限。
+  编排这一侧的就绪等待（八个附着、锁轮询的第一次轮询、作者已在等）共用一个截止时刻：附着开始后 30 s，且早于作者那个时刻 5 s。放行之前再问一次作者的时刻是否已不足 5 s：是则这一步失败。作者开始等时写一行，自己结束时再写一行，说明怎样结束（`block.waits`，每次等待的最后一行收进 `detach.json` 的 `author`）：文件没了（`released`）或等到了自己的时刻（`own end`）；
+  每次等待的最后一行都须是早于那个时刻的 `released`，否则（自行放行、被杀、写不出）没有忙证明，判 `OBSERVATION_INVALID`；作者的入口照常运行。launcher 先在旁边写好，再以一次改名换上，所以中途失败时原来的入口仍可用。每个等待在驱动（`driver.exit`，读回之后也看它的 launcher）、锁轮询、host 或它的事件流结束时立即失败，不等到期限。
   已提交两个部分之后，逐个轮到它们。八个都结束并读回之后才是主附着；主附着的采样进程、socket 名字与 RSS 窗口都从那时开始。
 - 一个驱动进程（`m4_measure detach`）带八个线程，每个线程是一个普通的重放段：自己的 PTY、scope、目录和日志。八个共用一个代理，它的 `accept.peer` 说明每条连接来自哪个进程，所以每次运行的命令只取自己 TUI 的。
   代理的封存文件复制进每个目录，八次运行各自绑定（`tui-detach-1` 到 `-8`）；`detach_verdict` 要求同一个驱动、同一份代理文件、八个不同的 TUI，代理上没有别的进程的连接。
@@ -1499,7 +1499,7 @@ setup 错误的详情（可能带有 `host.json` 的 token）既不进阶段日�
   200 µs 是目标，不是保证，看不到的间隔里不算持有。
 - 证据：`m4/tui-block/` 的 `detach-locks.jsonl`（轮询原始日志）、`detach-poller.json`（它的身份、时钟、文件、长度与摘要）、`detach.json`（host、每次轮到前后读到的水位与读它的进程的时钟、作者的等待、锁轮询结束的时刻、部分的 seq、秒数），与其他文件一样记下 sha256。
   部分的 seq 须与本轮独立读取的事件流（`m4/tui-block-events/` 里绑定的 `event-stream.jsonl`，经 `tui_event.read` 核对）一致。
-- 失败：哪一步没有做成，`detach` 就是 `FAIL`、`DETACH_NOT_MADE` 并写明那一步，八个的进程、PTY、scope 与 socket 名字全部收回并读回，本轮照常继续；若有一样没有回来，本轮失败（`TUI_STEP_FAILED: detach`），因为主附着会碰到它。
+- 失败：哪一步没有做成，`detach` 就是 `FAIL`、`DETACH_NOT_MADE` 并写明那一步（脱离自己的账本里有停止抛出异常也算，写 `close: <类型>`，即使资源已结束；读回失败一次而后读到结束不算），八个的进程、PTY、scope 与 socket 名字全部收回并读回，本轮照常继续；若有一样没有回来，本轮失败（`TUI_STEP_FAILED: detach`），因为主附着会碰到它。
 - 限度：3 ms 的持有是等来的，不是造出来的；样本的持有结束得太早时仍计入 1 s，只是没有忙证明。持有的长短主要是提交时的落盘：块里 ≥3 ms 的持有在磁盘上中位约 19 ms，在 tmpfs 上只略过 3 ms，八个里有时不足五个忙证明，所以测试的小项目也放在 target 的磁盘上（`small_project_on_disk`）。小项目上的数见 `.hoh-dev/self-tests/m4t10/s3a-p3/`；百万库上的数由正式的一次给出。测试在 `tests/bundle/test_m4measure_detach.py`、`tui/detach.rs` 与
   `m4measure_tui.rs` 的 `t10s3a_*`；其中一个真实脱离的每条新记录（`arm`、`edge`、`leave` 与四种行）逐字段篡改，重放都拒绝，或只改了调用自己的戳（`t10s3a_the_eight_detaches_on_a_small_project_are_recorded`）。
 
