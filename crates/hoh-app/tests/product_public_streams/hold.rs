@@ -1098,8 +1098,8 @@ fn cut_turn(d: &Path, task: &str, ending: &str, cut: usize) -> R {
     Ok(())
 }
 
-#[tokio::test]
-async fn test_011_05_s2bp_fix1_d_every_held_frame_ending_leaves_one_withheld_gap_through_product_runner()
+#[test]
+fn test_011_05_s2bp_fix1_d_every_held_frame_ending_leaves_one_withheld_gap_through_product_runner()
 -> R {
     // M4-T11 S2-b' fix 1 (review A probe reviewer_a_product_ends_at_each_held_frame): EOF, a kill, the turn's end and
     // a cancel after the held answer's first frame and after each held delta (each phase class of section 3.2):
@@ -1107,13 +1107,16 @@ async fn test_011_05_s2bp_fix1_d_every_held_frame_ending_leaves_one_withheld_gap
     // its one withheld gap when the attempt ended, never complete. The probe's cancel run started four reviewer
     // attempts at once and waited for the third's registration, but only two reader slots exist
     // (hoh_core::decision READER_SLOTS = 2): the third never started. Here a cancel run has two attempts.
-    let mut runs: Vec<Vec<(String, &str, usize)>> = Vec::new();
-    runs.push(
-        ["EOF", "KILL", "TURN"]
-            .iter()
-            .flat_map(|e| (1..=4).map(move |cut| (format!("S2BP-FXD-{e}-{cut}"), *e, cut)))
-            .collect(),
-    );
+    // Two slots also mean that a run works through its cases two by two: each ending is a run of its own, and the
+    // five runs, a host, a project and a thread each, go at the same time.
+    let mut runs: Vec<Vec<(String, &str, usize)>> = ["EOF", "KILL", "TURN"]
+        .iter()
+        .map(|e| {
+            (1..=4)
+                .map(|cut| (format!("S2BP-FXD-{e}-{cut}"), *e, cut))
+                .collect()
+        })
+        .collect();
     runs.push(
         (1..=2)
             .map(|cut| (format!("S2BP-FXD-CANCEL-{cut}"), "CANCEL", cut))
@@ -1124,82 +1127,109 @@ async fn test_011_05_s2bp_fix1_d_every_held_frame_ending_leaves_one_withheld_gap
             .map(|cut| (format!("S2BP-FXD-CANCEL-{cut}"), "CANCEL", cut))
             .collect(),
     );
-    for (n, cases) in runs.iter().enumerate() {
-        let tasks: Vec<&str> = cases.iter().map(|(t, _, _)| t.as_str()).collect();
-        let cancelling = cases.iter().any(|(_, e, _)| *e == "CANCEL");
-        let world = world_174(&tasks)?;
-        let d = world.bin().join("codex.d");
-        for (task, ending, cut) in cases {
-            cut_turn(&d, task, ending, *cut)?;
-        }
-        let host = start_when_free(world.config()).await?;
-        let project = world.project();
-        let outcome = async {
-            let run = started(&host, &project, &format!("s2bp-fix1-ends-{n}")).await?;
-            let roles: Vec<String> = tasks.iter().map(|t| role(t)).collect();
-            let pairs: Vec<(&str, &str)> = tasks.iter().zip(&roles).map(|(t, r)| (*t, r.as_str())).collect();
-            ready(&project, &run, &pairs)?;
-            if cancelling {
-                for task in &tasks {
-                    let attempt = format!("{task}/attempt-1");
-                    until(
-                        &project,
-                        &format!(
-                            "SELECT count(*) FROM events WHERE kind='public.diagnostic' AND \
-                             json_extract(payload_json,'$.attempt_id')='{attempt}' AND \
-                             json_extract(payload_json,'$.activity')='final_answer_withheld'"
-                        ),
-                        "1",
-                        Duration::from_secs(60),
-                    )
-                    .await
-                    .map_err(|e| format!("{attempt} registered: {e}; {}", seen(&project, &attempt)))?;
-                }
-                let revision = query(&project, &format!("SELECT revision FROM runs WHERE run_id='{run}'"))?
-                    .parse::<i64>()?;
-                let (status, body) = common::fresh(json!(revision), |revision| {
-                    let host = &host;
-                    let body = json!({"schema_version": "1.0", "command_id": format!("fx1-stop-{n}"),
-                        "idempotency_key": format!("fx1-stop-{n}"), "expected_revision": revision,
-                        "kind": "CancelRun", "run_id": run, "payload": {"reason": "cancel at a held frame"}});
-                    async move { exchange(host, "POST", "/v1/commands", Some(&body)).await }
+    let ran: Vec<Result<(), String>> = std::thread::scope(|scope| {
+        let running: Vec<_> = runs
+            .iter()
+            .enumerate()
+            .map(|(n, cases)| {
+                scope.spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| e.to_string())?
+                        .block_on(held_frame_endings(n, cases))
+                        .map_err(|e| format!("run {n}: {e}"))
                 })
-                .await?;
-                assert_eq!(status, 202, "{body}");
-            }
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|run| {
+                run.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    assert_eq!(ran.len(), 5);
+    ran.into_iter().collect::<Result<(), _>>()?;
+    Ok(())
+}
+
+/// The run `n` of the test above: its `cases` (task, ending, cut) in a world of their own.
+async fn held_frame_endings(n: usize, cases: &[(String, &str, usize)]) -> R {
+    let tasks: Vec<&str> = cases.iter().map(|(t, _, _)| t.as_str()).collect();
+    let cancelling = cases.iter().any(|(_, e, _)| *e == "CANCEL");
+    let world = world_174(&tasks)?;
+    let d = world.bin().join("codex.d");
+    for (task, ending, cut) in cases {
+        cut_turn(&d, task, ending, *cut)?;
+    }
+    let host = start_when_free(world.config()).await?;
+    let project = world.project();
+    let outcome = async {
+        let run = started(&host, &project, &format!("s2bp-fix1-ends-{n}")).await?;
+        let roles: Vec<String> = tasks.iter().map(|t| role(t)).collect();
+        let pairs: Vec<(&str, &str)> = tasks.iter().zip(&roles).map(|(t, r)| (*t, r.as_str())).collect();
+        ready(&project, &run, &pairs)?;
+        if cancelling {
             for task in &tasks {
                 let attempt = format!("{task}/attempt-1");
                 until(
                     &project,
                     &format!(
-                        "SELECT count(*) FROM attempts WHERE attempt_id='{attempt}' AND \
-                         state NOT IN ('PREPARED','STARTING','RUNNING')"
+                        "SELECT count(*) FROM events WHERE kind='public.diagnostic' AND \
+                         json_extract(payload_json,'$.attempt_id')='{attempt}' AND \
+                         json_extract(payload_json,'$.activity')='final_answer_withheld'"
                     ),
                     "1",
-                    Duration::from_secs(90),
+                    Duration::from_secs(60),
                 )
                 .await
-                .map_err(|e| format!("{attempt}: {e}; {}", seen(&project, &attempt)))?;
-                let rows = nothing_leaks(&host, &project, &run, &attempt, "after its end").await?;
-                withheld(&rows, &attempt)?;
-                assert_eq!(
-                    query(&project, &format!("SELECT count(*) FROM public_segments WHERE attempt_id='{attempt}'"))?,
-                    "0",
-                    "{attempt}"
-                );
+                .map_err(|e| format!("{attempt} registered: {e}; {}", seen(&project, &attempt)))?;
             }
-            no_client_surface_leaks(&host, &run, &tasks, "after every end").await?;
-            R::Ok(())
+            let revision = query(&project, &format!("SELECT revision FROM runs WHERE run_id='{run}'"))?
+                .parse::<i64>()?;
+            let (status, body) = common::fresh(json!(revision), |revision| {
+                let host = &host;
+                let body = json!({"schema_version": "1.0", "command_id": format!("fx1-stop-{n}"),
+                    "idempotency_key": format!("fx1-stop-{n}"), "expected_revision": revision,
+                    "kind": "CancelRun", "run_id": run, "payload": {"reason": "cancel at a held frame"}});
+                async move { exchange(host, "POST", "/v1/commands", Some(&body)).await }
+            })
+            .await?;
+            assert_eq!(status, 202, "{body}");
         }
-        .await;
         for task in &tasks {
-            let _ = std::fs::write(d.join(format!("release-{task}")), "");
+            let attempt = format!("{task}/attempt-1");
+            until(
+                &project,
+                &format!(
+                    "SELECT count(*) FROM attempts WHERE attempt_id='{attempt}' AND \
+                     state NOT IN ('PREPARED','STARTING','RUNNING')"
+                ),
+                "1",
+                Duration::from_secs(90),
+            )
+            .await
+            .map_err(|e| format!("{attempt}: {e}; {}", seen(&project, &attempt)))?;
+            let rows = nothing_leaks(&host, &project, &run, &attempt, "after its end").await?;
+            withheld(&rows, &attempt)?;
+            assert_eq!(
+                query(&project, &format!("SELECT count(*) FROM public_segments WHERE attempt_id='{attempt}'"))?,
+                "0",
+                "{attempt}"
+            );
         }
-        host.shutdown().await;
-        world.stop_fakes()?;
-        outcome?;
+        no_client_surface_leaks(&host, &run, &tasks, "after every end").await?;
+        R::Ok(())
     }
-    Ok(())
+    .await;
+    for task in &tasks {
+        let _ = std::fs::write(d.join(format!("release-{task}")), "");
+    }
+    host.shutdown().await;
+    world.stop_fakes()?;
+    outcome
 }
 
 #[tokio::test]
