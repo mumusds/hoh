@@ -866,7 +866,8 @@ with open(sys.argv[1], "a") as out:
             if "tmux" in path:
                 out.write(json.dumps({"path": path, "pane_reports": {"columns": columns, "cases": fits}}) + "\n")
         whole = {name: 158821 for name in ("items", "drawn", "judged", "unique")}
-        out.write(json.dumps({"path": path, "corpus": {**whole, "findings": 0, "seconds": 30.0}}) + "\n")
+        fit = {name: 123032 for name in ("planned", "drawn", "rulers", "judged")}
+        out.write(json.dumps({"path": path, "corpus": {**whole, "findings": 0, "seconds": 30.0}, "exact_fit": fit}) + "\n")
     clauses = ["docs03", "paste_two_crlf", "backspace_wide", "submit_bytes", "move_resize",
                "panic_exit", "stty_while_alive"]
     for path in ("direct", "ssh", "tmux", "ssh-tmux"):

@@ -80,6 +80,9 @@ CORPUS_REQUIRED = (
     ("ssh-tmux", "test_015_01_corpus_ssh_tmux"),
 )
 CORPUS_ITEMS = 158821
+# The items of it drawn as themselves and two or four columns wide (122,757 and 275 of the four committed tables): each is
+# drawn a second time to end at the screen's last column, its ruler in a slot of its own (CR048-001).
+EXACT_FIT_ITEMS = 123032
 
 # tmux's own report behind the cluster of the same cases, on the paths that have a tmux
 # (crates/hoh-app/tests/keyboard/pane_report.rs); the composer's cases have none.
@@ -249,6 +252,11 @@ def missing_corpus(log: str, manifest: dict, records: list[dict] | None = None) 
         for name in ("items", "drawn", "judged", "unique"):
             if type(found[0].get(name)) is not int or found[0][name] != CORPUS_ITEMS:
                 problems.append(f"{path_id}: corpus {name} {found[0].get(name)!r}, required {CORPUS_ITEMS}")
+        fit = [r["exact_fit"] for r in records or [] if r.get("path") == path_id and isinstance(r.get("exact_fit"), dict)]
+        for name in ("planned", "drawn", "rulers", "judged"):
+            seen = fit[0].get(name) if len(fit) == 1 else None
+            if type(seen) is not int or seen != EXACT_FIT_ITEMS:
+                problems.append(f"{path_id}: exact fit {name} {seen!r}, required {EXACT_FIT_ITEMS}")
         findings, seconds = found[0].get("findings"), found[0].get("seconds")
         if type(findings) is not int or findings != 0:
             problems.append(f"{path_id}: corpus findings {findings!r}, required 0")

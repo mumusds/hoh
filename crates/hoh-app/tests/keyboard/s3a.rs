@@ -93,7 +93,8 @@ fn wait_kind(fixture: &Fixture, kind: &str, want: usize) -> R {
     }
 }
 
-/// Compare every POST, including refusals, and the entire host delta in commit order.
+/// Compare every POST, including refusals, and the entire host delta in commit order. `posts` is what the senders this
+/// test expects trace; the command log has a line for each answered command, whichever sender it came from.
 /// Keep observing through the late-duplicate window (DC-T08S3A-EFFECT E4).
 fn controls(
     fixture: &Fixture,
@@ -110,6 +111,22 @@ fn controls(
         }
         std::thread::yield_now();
     }
+    let answered = || -> R<Vec<String>> {
+        let log = client.command_log()?;
+        let whole = log.rfind('\n').map_or("", |end| &log[..end]);
+        let lines = whole
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<Value>, _>>()?;
+        let kinds = lines.iter().filter_map(|line| line["kind"].as_str());
+        Ok(kinds.map(str::to_owned).collect())
+    };
+    // An answer is logged after its row is committed.
+    let end = Instant::now() + WAIT;
+    while answered()?.len() < expected.len() && Instant::now() < end {
+        std::thread::yield_now();
+    }
+    assert_eq!(answered()?, expected, "all answered commands");
     let rows = fixture.command_rows()?;
     let added = rows
         .strip_prefix(before)
@@ -202,6 +219,8 @@ fn choose_b(fixture: &Fixture, client: &mut Client, trace: &std::path::Path) -> 
         let after = seen
             .strip_prefix(&before)
             .ok_or("transport trace replaced")?;
+        // The last line may be half written.
+        let after = after.rfind('\n').map_or("", |end| &after[..end]);
         if let Some((reads, rest)) = after.split_once(&stream) {
             assert!(
                 reads.lines().any(|line| line == snapshot),

@@ -175,11 +175,16 @@ CORPUS_TESTS = tuple(f"test_015_01_corpus_{path}" for path in ("direct", "ssh", 
 CORPUS_COUNT = json.loads((ROOT / "tests/fixtures/terminal-width/corpus.json").read_text(encoding="utf-8"))["counts"]["items"]
 
 
+# Counted from the four committed tables by the reviewer of the exact fits (T07AG-R-101), without HoH's code.
+EXACT_FIT = {name: 123032 for name in ("planned", "drawn", "rulers", "judged")}
+
+
 def corpus_records() -> list[dict]:
     """One record per path, every item of the committed corpus drawn and judged once."""
     counts = {name: CORPUS_COUNT for name in ("items", "drawn", "judged", "unique")}
     return [
-        {"path": path_id, "corpus": {**counts, "findings": 0, "seconds": 30.5}} for path_id in COMMITTED["paths"]
+        {"path": path_id, "corpus": {**counts, "findings": 0, "seconds": 30.5}, "exact_fit": dict(EXACT_FIT)}
+        for path_id in COMMITTED["paths"]
     ]
 
 
@@ -230,6 +235,17 @@ class CorpusGateTests(unittest.TestCase):
             problems = self.problems(recs=recs)
             self.assertEqual(len(problems), 1, (name, wrong, problems))
             self.assertIn(f"tmux: corpus {name} {wrong!r}", problems[0])
+
+    def test_t07ag_101_every_wide_item_is_judged_at_the_last_column(self) -> None:
+        # The test's own plan and what it judged come from one predicate: 275 items left out of both passed.
+        for name, wrong in [(name, wrong) for name in EXACT_FIT for wrong in (123032 - 275, None, "123032", 123032.0)]:
+            recs = corpus_records()
+            recs[1]["exact_fit"][name] = wrong
+            self.assertEqual(self.problems(recs=recs), [f"ssh: exact fit {name} {wrong!r}, required 123032"])
+        recs = corpus_records()
+        del recs[3]["exact_fit"]
+        self.assertEqual(len(self.problems(recs=recs)), 4)
+        self.assertEqual(self.problems(), [])
 
     def test_t07s4b2c_a_run_without_the_corpus_is_refused(self) -> None:
         # main() joins the three parts: the log passes them all, the record file has no corpus.
