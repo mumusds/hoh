@@ -866,20 +866,7 @@ INSERT INTO tasks(task_id, run_id, spec_id, state, revision, role, writer, creat
 ";
 
 fn sqlite(db: &Path, script: &str, input: &str) -> R<String> {
-    use std::io::Write as _;
-    let mut child = std::process::Command::new("python3")
-        .args(["-c", script])
-        .arg(db)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .take()
-        .ok_or("no stdin")?
-        .write_all(input.as_bytes())?;
-    let out = child.wait_with_output()?;
+    let out = world::python::run(script, &[db.as_os_str()], input)?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
     }

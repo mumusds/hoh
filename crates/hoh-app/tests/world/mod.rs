@@ -38,6 +38,7 @@ pub use pty::R;
 pub mod approval;
 pub mod group_exit;
 pub mod product_host;
+pub mod python;
 
 /// The product binary.
 pub const HOH: &str = env!("CARGO_BIN_EXE_hoh");
@@ -2214,20 +2215,7 @@ impl World {
 
     /// `script` (Python, its argv[1] the store) with `stdin`; its stdout.
     fn python(&self, script: &str, stdin: &str) -> R<String> {
-        use std::io::Write as _;
-        let mut child = Command::new(self.tools().join("python3"))
-            .args(["-c", script])
-            .arg(self.db())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        child
-            .stdin
-            .take()
-            .ok_or("no stdin")?
-            .write_all(stdin.as_bytes())?;
-        let out = child.wait_with_output()?;
+        let out = python::run(script, &[self.db().as_os_str()], stdin)?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
         }
