@@ -6263,3 +6263,41 @@ fn test_015_05_discard_is_visible_without_text() {
     let wire = serde_json::to_string(&got[0]).unwrap();
     assert!(!wire.contains("private") && !wire.contains("opaque"));
 }
+
+#[test]
+fn test_015_05_observation_preserves_parts_and_deadlines_through_for_mode() {
+    let now = Instant::now();
+    let delta = |text: &str| json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":text}});
+    let log = Arc::new(WindowLog::default());
+    let trace = |observed| {
+        let mode = Mode::CodexAppServer;
+        let (mut sender, _rx) = channel(mode, &admission(mode, "0.166.0"));
+        if observed {
+            sender.observe_windows(log.clone());
+        }
+        let mut reader = sender.for_mode(mode).live_normalizer();
+        let due = now + COALESCE_TIMER;
+        assert!(reader.feed_at(&delta("one\n"), 0, now).is_empty());
+        assert_eq!(reader.next_flush_deadline(), Some(due));
+        let mut parts = vec![];
+        for (at, frames) in [
+            (due, reader.feed_at(&delta("two\n"), 1, due)),
+            (
+                due,
+                reader.feed_at(&delta(&"a".repeat(COALESCE_BYTES)), 2, due),
+            ),
+            (due, reader.flush()),
+        ] {
+            parts.extend(frames.into_iter().map(|part| (at, part)));
+        }
+        parts
+    };
+    let plain = trace(false);
+    assert!(!plain.is_empty() && log.0.lock().unwrap().is_empty());
+    assert_eq!(trace(true), plain);
+    let windows = log.0.lock().unwrap();
+    assert_eq!(windows.len(), 2);
+    assert_eq!((windows[0].reason, windows[1].reason), ("time", "size"));
+    // The very same frame enters before the due take and starts the next window.
+    assert!(windows[1].opened_ns <= windows[0].closed_ns);
+}

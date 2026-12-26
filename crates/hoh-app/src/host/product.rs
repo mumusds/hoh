@@ -1462,7 +1462,9 @@ impl Executor for ProductExecutor {
             self.recheck_skills(work, &inputs, turn, &mut record)?;
         }
         let (mut public, receiver) = public_channel(&prepared, &admission);
-        public.observe_windows(Arc::new(super::log::Windows::new(&attempt.attempt_id)));
+        if let Some(sink) = super::log::Windows::for_attempt(None, &attempt.attempt_id) {
+            public.observe_windows(Arc::new(sink));
+        }
         match &mut prepared {
             Prepared::Claude(t) => t.public = Some(public),
             Prepared::Codex(t) => t.public = Some(public),

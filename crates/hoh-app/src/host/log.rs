@@ -40,6 +40,10 @@ pub(super) struct Windows {
 }
 
 impl Windows {
+    pub(super) fn for_attempt(_setting: Option<&std::ffi::OsStr>, attempt: &str) -> Option<Self> {
+        Some(Self::new(attempt))
+    }
+
     pub(super) fn new(attempt: &str) -> Self {
         Self {
             attempt: attempt.chars().take(hoh_core::ids::MAX_ID).collect(),
@@ -392,6 +396,19 @@ impl Drop for StderrLog {
 }
 
 #[test]
+fn test_015_05_no_sink_without_switch() {
+    assert!(Windows::for_attempt(None, "attempt").is_none());
+}
+
+#[test]
+fn test_015_05_only_exact_opt_in_enables_sink() {
+    for value in ["", "0", "true", "01", "1 ", " 1", "2"] {
+        assert!(Windows::for_attempt(Some(value.as_ref()), "attempt").is_none());
+    }
+    assert!(Windows::for_attempt(Some("1".as_ref()), "attempt").is_some());
+}
+
+#[test]
 fn test_015_05_one_bounded_host_line() {
     let sink = Windows::new(&"\n".repeat(hoh_core::ids::MAX_ID));
     let window = hoh_agents::public_stream::MergeWindow {
@@ -413,6 +430,7 @@ fn test_015_05_one_bounded_host_line() {
     assert_eq!(line.lines().count(), 1);
     let row: serde_json::Value =
         serde_json::from_str(line.strip_prefix("ui.normalizer.flush ").unwrap()).unwrap();
+    assert!(row["window"].get("sha256").is_none());
     assert_eq!(row["window"]["closed_ns"], 101);
     assert_eq!(row["pid"], std::process::id());
     assert!(row["start"].is_string() && row["boot"].is_string() && row["time_ns"].is_string());

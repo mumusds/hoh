@@ -2465,25 +2465,30 @@ mod toolstream_c2a {
     const END: &str = r#"{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"U","status":"completed"}}}"#;
     const DONE: &str = r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"X"},"threadId":"T","turnId":"U"}}"#;
 
-    #[tokio::test]
-    async fn test_015_05_replay_judge_never_logs_again() {
-        use crate::public_stream::{MergeWindow, WindowSink};
-        use std::sync::{Arc, Mutex};
-        #[derive(Debug, Default)]
-        struct Counts(Mutex<Vec<MergeWindow>>);
-        impl WindowSink for Counts {
-            fn record(&self, w: MergeWindow) {
-                self.0.lock().unwrap().push(w);
-            }
+    use crate::public_stream::{MergeWindow, WindowSink};
+    use std::sync::{Arc, Mutex};
+    #[derive(Debug, Default)]
+    struct Counts(Mutex<Vec<MergeWindow>>);
+    impl WindowSink for Counts {
+        fn record(&self, w: MergeWindow) {
+            self.0.lock().unwrap().push(w);
         }
-        let log = Arc::new(Counts::default());
-        let (mut publisher, receiver) = reader::v2();
-        publisher.observe_windows(log.clone());
-        let frames = [
+    }
+
+    fn commentary() -> [Value; 3] {
+        [
             json!({"method":"item/started","params":{"threadId":"T","turnId":"U","item":{"type":"agentMessage","phase":"commentary","text":"","id":"M"}}}),
             json!({"method":"item/agentMessage/delta","params":{"threadId":"T","turnId":"U","itemId":"M","delta":"hi\n"}}),
             json!({"method":"item/completed","params":{"threadId":"T","turnId":"U","item":{"type":"agentMessage","phase":"commentary","text":"hi\n","id":"M"}}}),
-        ];
+        ]
+    }
+
+    #[tokio::test]
+    async fn test_015_05_replay_judge_never_logs_again() {
+        let log = Arc::new(Counts::default());
+        let (mut publisher, receiver) = reader::v2();
+        publisher.observe_windows(log.clone());
+        let frames = commentary();
         let wire = frames.each_ref().map(Value::to_string).join("\n") + "\n";
         let (_, parts) =
             crate::process::read_stdout_for_test(wire.as_bytes(), publisher, Some(receiver)).await;
@@ -2501,6 +2506,22 @@ mod toolstream_c2a {
             assert_eq!(verdicts[2], Some(Verdict::Decided));
         }
         assert_eq!(log.0.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_015_05_closed_queue_stops_observing_but_keeps_judging() {
+        let log = Arc::new(Counts::default());
+        let (mut publisher, receiver) = reader::v2();
+        publisher.observe_windows(log.clone());
+        drop(receiver);
+        let frames = commentary();
+        let wire = frames.each_ref().map(Value::to_string).join("\n") + "\n";
+        let (report, frames, _) =
+            crate::process::read_stdout_report_for_test(wire.as_bytes(), publisher, None).await;
+        assert_eq!(report.public_gap, Some(0));
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[2].1, Some(Verdict::Decided));
+        assert!(log.0.lock().unwrap().is_empty());
     }
 
     fn eligible(seq: u64, start_seq: u64) -> Grant {
