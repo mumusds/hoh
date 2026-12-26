@@ -32,6 +32,8 @@ async fn test_047_01_world_hosts_use_the_world_global_root() -> R {
         let global = dir.path().join(".config/hoh/prompts");
         std::fs::create_dir_all(&global)?;
         std::fs::write(global.join("commander.md"), "PROCESS_GLOBAL_SENTINEL\n")?;
+        // The two children run at the same time: each makes worlds of its own and only reads `dir`.
+        let mut children = Vec::new();
         for xdg in [false, true] {
             let mut child = std::process::Command::new(std::env::current_exe()?);
             child
@@ -46,7 +48,19 @@ async fn test_047_01_world_hosts_use_the_world_global_root() -> R {
             if xdg {
                 child.env("XDG_CONFIG_HOME", dir.path().join(".config"));
             }
-            let output = child.output()?;
+            child
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            children.push((xdg, child.spawn()?));
+        }
+        // Both are waited for before either is judged.
+        let ended: Vec<_> = children
+            .into_iter()
+            .map(|(xdg, child)| (xdg, child.wait_with_output()))
+            .collect();
+        for (xdg, output) in ended {
+            let output = output?;
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
                 output.status.success(),
