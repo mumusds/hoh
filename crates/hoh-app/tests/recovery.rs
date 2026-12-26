@@ -1075,20 +1075,7 @@ fn serve_and_stop_with(project: &Path, env: &[(&str, &std::ffi::OsStr)]) -> R<(i
 /// Run `script` (Python, sqlite3 module) against `db`; its stdout. Test code: the product never writes outside
 /// persistence.
 fn python(db: &Path, script: &str, stdin: &str) -> R<String> {
-    use std::io::Write as _;
-    let mut child = Command::new("python3")
-        .args(["-c", script])
-        .arg(db)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .take()
-        .ok_or("no stdin")?
-        .write_all(stdin.as_bytes())?;
-    let out = child.wait_with_output()?;
+    let out = world::python::run(script, &[db.as_os_str()], stdin)?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
     }
