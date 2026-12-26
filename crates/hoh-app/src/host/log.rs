@@ -412,6 +412,44 @@ fn test_015_05_only_exact_opt_in_enables_sink() {
     assert!(Windows::for_attempt(Windows::enabled(Some("1".as_ref())), "attempt").is_some());
 }
 
+/// T10S3P2-R-201: the product's host reads the switch. Each case in a process of its own, as the variable is one's.
+#[test]
+fn test_015_05_the_products_host_observes_windows_only_when_told() {
+    const CASE: &str = "HOH_LIB_TEST_WINDOW_SWITCH";
+    const SWITCH: &str = "HOH_LOG_MERGE_WINDOWS";
+    if let Some(told) = std::env::var_os(CASE) {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = super::agents::Registry::with_pi_dir("".into(), None);
+        let host = super::HostConfig::product_with(
+            dir.path(),
+            hoh_core::config::Config::default(),
+            dir.path().join("gate"),
+            Arc::new(registry),
+            None,
+        );
+        assert_eq!(host.log_merge_windows, told == "yes");
+        return;
+    }
+    for (value, told) in [(None, "no"), (Some("0"), "no"), (Some("1"), "yes")] {
+        let mut case = std::process::Command::new(std::env::current_exe().unwrap());
+        case.args([
+            "host::log::test_015_05_the_products_host_observes_windows_only_when_told",
+            "--exact",
+        ])
+        .env(CASE, told)
+        .env_remove(SWITCH);
+        if let Some(value) = value {
+            case.env(SWITCH, value);
+        }
+        let out = case.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{value:?}: {said}"
+        );
+    }
+}
+
 #[test]
 fn test_015_05_one_bounded_host_line() {
     let sink = Windows::new(&"\n".repeat(hoh_core::ids::MAX_ID));
