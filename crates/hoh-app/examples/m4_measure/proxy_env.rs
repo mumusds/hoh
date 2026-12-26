@@ -127,15 +127,15 @@ pub enum HeadEnd {
 /// The producer's decoders (Amendment 3 C1.3 (ii)), a closed list: the dry replay scans every value one yields for
 /// every value of K. Each call site carries a `C1.3 decoder` comment; the table in docs/m4-fixture-verification.md
 /// names the same lines.
-/// - `Query`: the percent-decoded request target and its decoded query keys and values (proxy.rs:711,
-///   `Requests::feed`; `decode` proxy.rs:571, `target` proxy.rs:647).
-/// - `Json`: the JSON strings the parsers read (`json_strings` proxy.rs:625): a command body (proxy.rs:815,
-///   `Requests::command`), an SSE event's data (proxy.rs:1026, `Response::body`), a JSON page (proxy.rs:1062,
+/// - `Query`: the percent-decoded request target and its decoded query keys and values (proxy.rs:712,
+///   `Requests::feed`; `decode` proxy.rs:572, `target` proxy.rs:648).
+/// - `Json`: the JSON strings the parsers read (`json_strings` proxy.rs:626): a command body (proxy.rs:816,
+///   `Requests::command`), an SSE event's data (proxy.rs:1027, `Response::body`), a JSON page (proxy.rs:1063,
 ///   `Response::end`).
-/// - `Body`: a response's decoded (de-chunked) body bytes, one stream per response (proxy.rs:1006, `Response::body`;
-///   `Dechunk::feed` proxy.rs:476).
-/// - `Sse`: an SSE event's id and data field values (proxy.rs:1026, `Response::body`; parts.rs:222 `SseParser::feed`).
-/// - `Header`: the request's and the response's header values (proxy.rs:756, `Requests::feed`; proxy.rs:901,
+/// - `Body`: a response's decoded (de-chunked) body bytes, one stream per response (proxy.rs:1007, `Response::body`;
+///   `Dechunk::feed` proxy.rs:477).
+/// - `Sse`: an SSE event's id and data field values (proxy.rs:1027, `Response::body`; parts.rs:222 `SseParser::feed`).
+/// - `Header`: the request's and the response's header values (proxy.rs:757, `Requests::feed`; proxy.rs:902,
 ///   `Response::feed`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decoder {

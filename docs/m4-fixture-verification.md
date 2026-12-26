@@ -309,7 +309,7 @@ cgroup）；子句本身只在 release 规模判定。该组件的 fixture 留�
 
 S2-A 只交付采样进程、纯判定函数与轮记录 `m4/<轮>/record.json`（S2-C 起为 `m4/tui-block/record.json`）的形状，不关闭任何 AC，integration 的五个阶段都不增加秒数（`measure`
 与 `debug_integration` 各 0 s；只有 bundle 多 84 个测试，单独运行约 3 s）。release TUI 驱动（S2-B）、百万库克隆上的 `tui` 轮与 100 MiB 块（S2-C）、事件与合并
-窗口（S3-A）都未写，下文的事实形状是它们要交来的。`derive.REQUIRED` 中 TEST-015-05 与 TEST-064-02 的 release 仍为 `None`
+窗口（S3-A）当时都未写，下文的事实形状是它们要交来的（脱离的在 S3-A P3 改为 R4 的，见「锁忙时的脱离」）。`derive.REQUIRED` 中 TEST-015-05 与 TEST-064-02 的 release 仍为 `None`
 （`NOT_DELIVERED`），判定结果只留在子例记录里，由 S4 接成 release 行；脱离（detach）结果是 M4-T10 `done_when` 的事实，
 永远不是 TEST 行。组件自测不是任何 AC 的验收。
 
@@ -366,7 +366,7 @@ S2-A 只交付采样进程、纯判定函数与轮记录 `m4/<轮>/record.json`�
 | `anchor_clause(facts)` | 事实 `{round_trips: [{view, before, after}], edits: [{before, after, events_drawn}]}`。锚点是 `{block, grapheme_offset, text, row}`：CR-028 §1 与 docs/07 §8 的滚动锚点（块 id 与块内字素偏移，`block_action.rs` 的 `Anchor`），加上该偏移处的文本；外层屏幕的行号只作诊断，从不参与比较（S2A-R-103：重排只改行号，同块里重复的文本只改偏移）：可以缺省或为 null，给出时必须是非负整数（S2A-R-303）。每次往返回到同一（块、偏移、文本），否则 `ANCHOR_LOST`；每次编辑前后锚点不变（`events_drawn = 0` 的编辑也一样），事件同时提交时也一样，否则 `ANCHOR_MOVED`。块 id 为 null 或空、偏移缺失或为负、行号给出却不是非负整数的锚点为 `OBSERVATION_INVALID`。必须被观测到：两个视图各至少一次往返，至少一次编辑的前后两帧之间屏幕上画出了新事件（`events_drawn ≥ 1`；只转发而未画出的不算，S2C1-R-103），否则 `ANCHOR_UNOBSERVED`。不判：块 id 与偏移是否为产品内部的真值（由驱动从屏幕与块文本恢复） | AC-064-02 Then「锚点稳定」；AC-015-05 When「并发提交事件并编辑/滚动/resize」；CR-028 l.94「滚动锚点是 `(block_id, grapheme_offset)`，不使用会随流式追加改变的绝对屏幕行号」；计划 P5；lead 裁定 S2A-R-103（严格读法 2 不成立） |
 | `pace_clause(facts)` | `tui_path.pace_facts` 的事实 `{sizes: [{size, before_mono_ns, after_mono_ns, max_gap_ns, …}], invalid}`。负载是否盖住定时输入，只由代理自己的行证明，驱动与编排者的信号不作证（S2C1-R-100、R-101）。代理先写出、后记行，所以一次转发只知道落在 (`since`, `by`]：`by` 是它所在的 `body` 行，`since` 是同一响应的前一条 `body` 行（第一条则是请求行）；两端与间隔都按不利的一端算，间隔是上界，约多一个周期，不会偏小；所以空闲之后一次写完的事件，下界是空闲之前的那一行，由它算起的间隔超过 250 ms 就是 `LOAD_GAP`；事件分几次写出时，下界是它自己前一部分的行，同样成立。判的是两次完整转发最多相隔多久，不是输入之前有几次（E7，S2C1-R-200、R-201、R-300）。两个终端尺寸（80x24、180x40）都判，一个也不略过：某个尺寸没有定时输入，或不能证明在它第一个定时输入的开始之时或之前、最后一个的答复之时或之后转发过事件，为 `LOAD_NOT_COVERING`；这两个事件之间，相邻两次转发相隔的上界超过 250 ms（恰好 250 ms 通过；`MAX_LOAD_GAP_NS`，固定，不调高）为 `LOAD_GAP`，停顿之后补上多少事件都一样。运行无效、未知或重复的尺寸、不合格的字段（时刻不在 0 到 2^63 − 1 之间、有两端却没有输入、输入的跨度比两端之间还长）为 `OBSERVATION_INVALID`。PASS 带每个尺寸的最长间隔的上界。不判：每秒事件数是否为 40，输入是否按时刻表发出（`late_ns` 只报告） | AC-015-05 When「并发提交事件并编辑/滚动/resize」；计划 3.4；lead 裁定 E1 |
 | `cache_clause(facts)` | 计数代理的事实：`requests`（`kind` 为 descriptors、body、run、events、command 或 other，`start_mono_ns`、`headers_mono_ns`、`end_mono_ns`（正文读完；null 为一直没结束）、`bytes`，descriptors 另有 `limit`、`items`，body 另有 `range: [first, last]`）、`attach {start_mono_ns, stable_mono_ns, head_seq}`、`sse_frames [{seq, body_bytes}]`。页请求（descriptors 与 body 都算）从请求开始到正文读完都在途，任何时刻至多 2 个（同一时刻一个开始、一个结束算重叠，没结束的一直在途），否则 `CACHE_IN_FLIGHT`；body 页的范围必须有界且 ≤256 KiB、字节数 ≤256 KiB，否则 `CACHE_PAGE_BYTES`；descriptors 页 limit 在 1–500、items ≤ limit，否则 `CACHE_PAGE_LIMIT`；没有任何 body 页为 `CACHE_UNOBSERVED`。`head_seq` 是附着时 getRun 的水位，必须是 ≥0 的整数，每帧 `seq` 必须是 ≥1 的整数（events 的 AUTOINCREMENT），否则 `OBSERVATION_INVALID`（S2A-R-105）；缺 `sse_frames` 也是 `OBSERVATION_INVALID`。附着规则（Q6）见下。不判：`other` 类请求的字节数、`headers_mono_ns`、水位 H 之后的重连补发（事实里只有 seq 与 body_bytes，没有帧时刻或订阅区间），以及 `head_seq` 是否等于 getRun 原始响应的水位（由代理从原始响应取） | AC-064-02 Then「在途页≤2，初始不回放百万正文」；CR-028 l.96「新客户端最多缓存 1000 个块描述、4 MiB 正文、2 个在途页面请求；每页正文最多 256 KiB」「分页 limit 沿用缺省 100、合法 1–500」；lead 裁定 Q5 (i)、Q6、S2A-R-104、R-105；计划 P3 |
-| `detach_clause(samples, clocks, readers)` | 每个样本 `{id（样本自己的 id）, tui {pid, start_time}（这次样本新启动的 TUI）, enter_mono_ns（在「脱离」上按 Enter）, exit_mono_ns（TUI 退出）, restore_mono_ns（外层屏幕的 ESC[?1049l）, lock {held_from_mono_ns, held_until_mono_ns}（锁轮询看到的 host 写锁连续持有区间）, send_input {command_id, start_mono_ns, response_mono_ns 或 null}（那条逻辑 SendInput：命令 id、第一次请求的开始、第一个应答）, commands [{name, command_id}]（样本期间 TUI 发出的每个命令请求，传输重试也在内）}`。`clocks` 与 `readers`（与 `start_identity` 收到的同一份角色）先经 `clock_check(clocks, readers)`，它的 FAIL 原样返回（见上文「本轮的时钟来源」；S2A-R-106、DC-T10S2A-CLOCKS D3）。缺 id 或 TUI 身份、时刻或命令格式不符为 `SAMPLE_INVALID`。样本必须是不同的观测（S2A-R-107）：id 或 TUI 身份与前面某个样本相同即 `DETACH_SAMPLE_DUPLICATE`，不计数。退出与屏幕恢复都必须晚于 Enter（各自比较，不取较晚者掩盖），否则 `CLOCK_ORDER`；结束时刻取两者中较晚者。忙证明缺一即 `OBSERVATION_INVALID`（FAIL，不跳过、不重试覆盖）：锁从 Enter 之前（含）一直持有到结束之后（含），SendInput 在 Enter 之前（含）发出且到 Enter 时还没有应答。样本的命令按命令 id 归为逻辑命令后恰好是那一条 SendInput（lead 对严格读法 3 的细化：同一 id 的传输重试只算一次；第二个命令 id、PauseRun 或 CancelRun 都不行），否则 `DETACH_COMMAND`。每个样本 结束 − Enter ≤1 s（含 1 s），否则 `DETACH_LATENCY`；样本数恰好 5，否则 `DETACH_SAMPLE_COUNT`。只判 release 参考样本：普通 debug 不按 1 s 判。不判：SendInput 的 acceptance seq 是否在结束之后才提交（P11 的队列事实，S3-A） | M4-T10 `done_when`「参考测量含writer忙时脱离≤1s，普通debug不以1s抖动判失败」；CR-028 §5.1 测量表「writer busy期间脱离」一行的「≤1s」与「记录锁/队列与PTY时钟」；lead 裁定 Q11（5 个样本，每个 ≤1 s 取最大而非 p95）、S2A-R-106、R-107 与严格读法 3 的细化；DC-T10S2A-CLOCKS；计划 P11 |
+| `detach_clause(samples, locks, parts, clocks, readers)` | S3-A R4。`samples` 每个 `{id, tui {pid, start_time}（这次样本新启动的 TUI）, choice（Enter 所在的菜单项）, poll（锁轮询发话的那一次）, enter_mono_ns、entered_mono_ns（Enter 写出之前、之后）, exit_mono_ns（TUI 自己的结束被看到）, restore_mono_ns（ESC[?1049l 与其后最后一个字节）, exit, signal, commands [{name, command_id}], before、after {start_mono_ns, end_mono_ns, watermark}（轮到它之前、它结束之后各读一次 Run 的水位）}`；`locks` 是锁轮询的原始日志 `{host, file, rows}`，`parts` 是块各部分的 seq。`clocks` 与 `readers` 先经 `clock_check`，它的 FAIL 原样返回。形状不符为 `SAMPLE_INVALID`；id 或 TUI 与前面某个样本相同为 `DETACH_SAMPLE_DUPLICATE`；退出与恢复各自都须晚于 Enter，否则 `CLOCK_ORDER`；Enter 须在锁轮询为这个 TUI 发话之后，且那一次轮询之前锁已连续被看到至少 3 ms，否则 `OBSERVATION_INVALID`。菜单项须是「脱离」（`DETACH_CHOICE`），以 0 自行退出、没有信号（`DETACH_EXIT`），没有任何命令（`DETACH_COMMAND`），结束（退出与恢复中较晚者）− Enter ≤1 s，含 1 s（`DETACH_LATENCY`）：这四条对每一个样本都判，忙不忙都一样。样本数恰好 8（`DETACH_SAMPLE_COUNT`）。至少 5 个有忙证明，否则 `OBSERVATION_INVALID`。忙证明是两条：(a) 一段连续的正轮询，相邻两次从前一次开始到后一次结束不超过 1 ms，既有一次在 Enter 写出之前结束，又有一次在写出之后开始；(b) Enter 之前与结束之后都有块的部分提交。锁行只认 host 自己的、已授予的、POSIX 排他锁，在 `state.db-shm` 上且盖住第 120 字节。`observed` 给出每个样本的时长、退出、恢复、从 Enter 到结束的所有持有段与超过 1 ms 的轮询间隔、部分数。只判 release 参考样本：普通 debug 不按 1 s 判 | M4-T10 `done_when`「参考测量含writer忙时脱离≤1s，普通debug不以1s抖动判失败」；CR-028 §5.1 测量表「writer busy期间脱离」；DC-S3A R4（代替 lead 裁定 Q11 的五个样本、锁持有到结束与未答的 SendInput，理由见 ADR-042）；S2A-R-106、R-107；DC-T10S2A-CLOCKS |
 | `start_identity(kind, samples, readers, clocks)` | 每个样本的 `start_reader {pid, start_time}` 是读 `start_mono_ns` 的进程。input：就是外层计时器本身（`readers['timer']`，两端在同一时钟上），否则 `START_READER`。event：负载 agent（`readers['agent']`），否则 `START_READER`。renderer（`readers['renderer']`）永远不是起点读者（`RENDERER_CLOCK`）。计时器（驱动）、renderer 与 agent（给出时；event 必须给出）是三个进程，任两个 `(pid, start_time)` 相同即 `ROLE_IDENTITY`（S2A-R-101）。这些角色检查之后，两种 kind 都经 `clock_check(clocks, readers)`，它的 FAIL 原样返回（DC-T10S2A-CLOCKS D3：声明了 agent 就要求 `agent` 的时钟，event 总是声明了 agent；agent 的时钟等于驱动的，同 `derive.evaluate` 的 `CLOCK_IDENTITY`；input 也要有驱动、代理与锁轮询的时钟）。没有样本为 `OBSERVATION_INVALID`。不判：各角色的身份是否就是驱动记录里那几个进程（由调用方从各自的进程记录取来），`start_time` 必须是整数（现有 Rust `identity()` 给出的是文本，S2-B/C 按 `scale_probe.py` 的做法换成整数） | lead 裁定 R-106 的起点读者转交、S2A-R-101；DC-T10S2A-CLOCKS；AC-015-05「非renderer独立计时」；ADR-042 决定 2；计划 P8 |
 | `clock_check(clocks, readers)`、`required_clock_sources(readers)` | 见上文「本轮的时钟来源」。`readers` 声明的角色决定必需来源。每个必需来源都要带与驱动相同的时钟。非必需来源可以带与驱动相同的时钟，也可以缺省或为 null。PASS 的 `sources` 按名称排序，列出所有带时钟的来源。错误名单 `absent`、`null`、`invalid`、`differs` 任一非空即 `CLOCK_IDENTITY`。`readers` 不合格为 `OBSERVATION_INVALID`。不判：各来源的时钟身份是否就是对应进程实际读到的（由调用方从各自的事实文件取来） | lead 裁定 R-106 的来源清单；DC-T10S2A-CLOCKS D1、D2；S2A-R-300 |
 | `record_problems(record)` | `m4/tui-block/record.json` 中 `record` 的形状，见下；记录中任何位置的 NaN 或无穷都是问题（S2A-R-109）。不判：各子句决定是否与原始样本相符（由 S4 接线时重新判定） | 计划 §8；与 S1 的 `m4/scale/record.json` 同一做法（S1 裁定 Q7） |
@@ -394,7 +394,7 @@ record, files}`，`files` 为原始样本文件的证据目录相对路径与 sh
 | --- | --- |
 | `gate`、`mode` | 布尔与匹配的 `gate`/`component`（`collect.check_mode`） |
 | `clauses` | 恰好 `input`、`event`、`windows`、`start_identity`、`rss`、`markers`、`anchors`、`cache`，各为一个决定：`PASS` 不带 reason，`FAIL` 或 `NOT_RUN` 带非空 reason；尚未交付的子句为 `NOT_RUN`（如 S3-A 后续各包之前的 `windows`、`start_identity`） |
-| `detach` | 一个决定（`done_when`，不成为 TEST 行） |
+| `detach` | 一个决定（`done_when`，不成为 TEST 行）：八次脱离的判定（S3-A R4，见「锁忙时的脱离」） |
 | `identities` | 恰好 `timer`、`renderer`、`host`、`agent`，各为 `{pid, start_time}` 或 null（会话没走到那一步时；`agent` 为 null 表示没有指名单独一个负载 agent：或者没有，或者像 `tui-block` 那样有两个进程，它们各自的身份与时钟在 `session.json` 的 `load_runs` 里）：记录也声明本轮的角色（DC-T10S2A-CLOCKS D3） |
 | `clocks` | 名称到 `{boot_id, time_ns}` 或 null，必须有 `driver`；对记录的 identities 求 `required_clock_sources`（计时器即驱动，`identities.agent` 决定是否要 `agent`），每个必需来源都要有键：缺键是形状问题（`clocks: missing key <名称>`），显式 null 在形状上允许（由判定函数判 FAIL） |
 | `seconds` | 步骤名到非负秒数：浮点数须有限；任意大小的整数都是有限的，只查非负（S2A-R-302：`10**309` 给出问题列表或空列表，从不抛异常） |
@@ -402,8 +402,8 @@ record, files}`，`files` 为原始样本文件的证据目录相对路径与 sh
 
 **限度与未做。** 采样进程每 100 ms 只读一次，两次之间的 RSS 峰值看不到（judge 的 gap 规则把缺口限在两个间隔内，峰值观测
 仍以 100 ms 为粒度，CR-028 的采样率本身如此）。`rss_phase_ticks` 不判「后台索引完成后的稳态」：S2-C 的 idle 窗口须在克隆的
-索引已完成之后开始，由该轮的记录给出。标记、锚点、代理与锁轮询的事实都还没有生产者（S2-B、S2-C、S3-A）；`/proc/locks` 能否
-看到 SQLite 的写锁要在 S3-A 第 B 步先证实，看不到就停下报告（Q11）。
+索引已完成之后开始，由该轮的记录给出。标记、锚点、代理与锁轮询的事实当时都还没有生产者（S2-B、S2-C、S3-A）；`/proc/locks` 能
+看到 SQLite 的写锁，已由 S3-A P3 证实（见「锁忙时的脱离」）。
 
 ## release TUI 驱动与计数代理（M4-T10 S2-B，`m4_measure tui`、`m4_measure proxy`、`tui_path.py`）
 
@@ -437,10 +437,10 @@ S2-B 修复 4 的两次槽位会话共 10 次，全绿；修复 2 时 30 个测�
 
 | 生产者 | 种类（字段） |
 | --- | --- |
-| 代理（24 种，49 个字段，含 r6 阶段 A 的 B4 字段，见下） | `begin`（pid、start_time、boot_id、time_ns、capture_cap、cap_option、capture：`on` 或 `off`，B7，见 r6 阶段 C）；`accept`；`connect`、`connect_failed`（why）；`client_read`（offset：已从客户端接受的字节）、`host_write`（offset：其中已写给 host 的字节）；`request`（method、path、query：解码后每键一值、query_repeated：解码后重复的键）、`request_head`（length：头部与声明正文的字节、range：`bytes=a-b` 为 `[a, b]` 或 null）、`command`（name、command_id，`POST /v1/commands` 的正文读完时）；`response`（status、media：json/sse/other，响应头完整转发时）、`body`（offset：已写给客户端的正文字节，去分块，trailer 不算）、`event`（id、data_bytes、data_sha256、json、text_bytes，以及数据自己说的 event_seq、run、attempt、event、native、marker：公开文字开头的负载标记 `[k, emit]`，没有则 null；完成它的字节转发时）、`body_end`（items：JSON 页的 `items` 数、watermark：getRun 的水位，正文最后一个字节及 trailer 转发时）；`invalid`（why，连接、请求或响应的事实不可读）；`stray`（side、bytes）；`client_eof`、`client_close`（客户端完全关闭，代理看到挂断时）、`host_shut`（客户端的 EOF 传给 host）、`host_eof`、`client_shut`（host 的 EOF 传给客户端）、`relay_end`；`stop`；`swap_back`（restored）；`exit`（status） |
-| 驱动（26 种，51 个字段） | `begin`（pid、start_time、boot_id、time_ns、capture_cap、cap_option、capture）；`plan`（bound_ns、settle_ns）；`proxy`（pid、start_time）；`release`；`phase`（size）；`attach`；`child`（pid）；`tui`（unit、pid、start_time）；`registered`（unit、pid、start_time）；`input`（key、expected、single_line，写入之前）；`out`（read_ns：读时刻、offset：已解析的输出字节，解析之后）；`frame`（end：show_cup/hide、size、cursor、editor、event_seq：状态栏字段 `事件 N · #S` 的 S，字段不完整则 null，该块输出里的每个帧结束）；`outcome`（status：seen/late/premature）；`timeout`；`settle`（outcome：quiet/cap/eof；stable_mono_ns：quiet 的稳定时刻，否则 null）；`check`（ok）；`sight`（what：marker/anchor、view：workspace/focus、via：search/page/round_trip/edit、name：first/middle/last 或 null、row、text、block、grapheme_offset、event_seq：该帧状态行 `事件 N · #seq` 中的 seq，场景 `t10-block` 在 `of` 指的帧上看到的大块位置，见 S2-C C1）；`enter`、`restore`、`lock_held`、`lock_free`（S3-A 的脱离时刻与锁窗口，S2-B 的驱动不写）；`hangup`（master_closed）；`tui_exit`、`proxy_exit`（exit、signal、killed）；`stop`（why：signal、`predicate: …`、`observation_invalid: …`、`error: …`）；`exit`（status） |
+| 代理（24 种，50 个字段，含 r6 阶段 A 的 B4 字段，见下） | `begin`（pid、start_time、boot_id、time_ns、capture_cap、cap_option、capture：`on` 或 `off`，B7，见 r6 阶段 C）；`accept`（peer：连接另一端的 pid，SO_PEERCRED，读不出则 null）；`connect`、`connect_failed`（why）；`client_read`（offset：已从客户端接受的字节）、`host_write`（offset：其中已写给 host 的字节）；`request`（method、path、query：解码后每键一值、query_repeated：解码后重复的键）、`request_head`（length：头部与声明正文的字节、range：`bytes=a-b` 为 `[a, b]` 或 null）、`command`（name、command_id，`POST /v1/commands` 的正文读完时）；`response`（status、media：json/sse/other，响应头完整转发时）、`body`（offset：已写给客户端的正文字节，去分块，trailer 不算）、`event`（id、data_bytes、data_sha256、json、text_bytes，以及数据自己说的 event_seq、run、attempt、event、native、marker：公开文字开头的负载标记 `[k, emit]`，没有则 null；完成它的字节转发时）、`body_end`（items：JSON 页的 `items` 数、watermark：getRun 的水位，正文最后一个字节及 trailer 转发时）；`invalid`（why，连接、请求或响应的事实不可读）；`stray`（side、bytes）；`client_eof`、`client_close`（客户端完全关闭，代理看到挂断时）、`host_shut`（客户端的 EOF 传给 host）、`host_eof`、`client_shut`（host 的 EOF 传给客户端）、`relay_end`；`stop`；`swap_back`（restored）；`exit`（status） |
+| 驱动（26 种，56 个字段） | `begin`（pid、start_time、boot_id、time_ns、capture_cap、cap_option、capture）；`plan`（bound_ns、settle_ns）；`proxy`（pid、start_time）；`release`；`phase`（size）；`attach`；`child`（pid）；`tui`（unit、pid、start_time）；`registered`（unit、pid、start_time）；`input`（key、expected、single_line，写入之前）；`out`（read_ns：读时刻、offset：已解析的输出字节，解析之后）；`frame`（end：show_cup/hide、size、cursor、editor、event_seq：状态栏字段 `事件 N · #S` 的 S，字段不完整则 null，该块输出里的每个帧结束）；`outcome`（status：seen/late/premature）；`timeout`；`settle`（outcome：quiet/cap/eof；stable_mono_ns：quiet 的稳定时刻，否则 null）；`check`（ok）；`sight`（what：marker/anchor、view：workspace/focus、via：search/page/round_trip/edit、name：first/middle/last 或 null、row、text、block、grapheme_offset、event_seq：该帧状态行 `事件 N · #seq` 中的 seq，场景 `t10-block` 在 `of` 指的帧上看到的大块位置，见 S2-C C1）；`enter`（choice：光标所在的菜单项，poll：锁轮询发话的那一次；写入之前）、`entered`（写入之后）、`restore`（子进程写出 ESC[?1049l 的那块解析之后）、`left`（exit、signal、start_time：子进程自己的结束，早于挂断），只有场景 `t10-detach` 写（S3-A R4）；`hangup`（master_closed）；`tui_exit`、`proxy_exit`（exit、signal、killed）；`stop`（why：signal、`predicate: …`、`observation_invalid: …`、`error: …`）；`exit`（status） |
 
-运行身份、登记的 TUI、锁窗口与 Enter/退出/恢复时刻都是驱动日志的行；`D/ready.json`、`D/tui.json` 只供编排的读回，判定不读。
+运行身份、登记的 TUI 与 Enter/退出/恢复时刻都是驱动日志的行（锁的轮询是另一个进程自己的日志）；`D/ready.json`、`D/tui.json` 只供编排的读回，判定不读。
 
 **闭环输入（计划 §4 P1；DC-T10S2B-OBS O1-O5）。** 外层时钟是驱动的 CLOCK_MONOTONIC（`parts::mono_ns`），计时器是驱动的
 `(pid, start_time)`，renderer 是登记的 TUI。每个输入之前先应用已读到的全部输出并核对链条（`check` 行）；`input` 行写在
@@ -531,17 +531,17 @@ crates/hoh-app/src/host/http.rs:1912-1922）。它从不记录头部的值（令
 | --- | --- | --- |
 | `run.boot` | 两份日志的 `begin` 同一 boot_id 与时间命名空间 | 全部（否则模型无效） |
 | `run.proxy` | 驱动 `proxy` 行的身份是写代理日志的进程（代理的 `begin`） | 全部 |
-| `run.window` | 代理日志在驱动的 `begin` 与 `proxy_exit` 之间，第一个连接不早于 `attach` | 全部 |
-| `run.identity` | 驱动、TUI、代理是三个进程 | 全部；`detach_verdict` 另要求五次运行的驱动、TUI 与代理两两不同（r5 M4） |
+| `run.window` | 代理日志在驱动的 `begin` 与 `proxy_exit` 之间，第一个连接不早于 `attach`（八个 TUI 共用一个代理的脱离运行里，别的 TUI 的连接可以更早） | 全部 |
+| `run.identity` | 驱动、TUI、代理是三个进程 | 全部；`detach_verdict` 另要求八次运行的 TUI 两两不同，而驱动与代理是同一个（S3-A R4） |
 | `attach.head_seq` | 附着窗口 [attach, 稳定时刻] 内开始的第一个 200 的 getRun 请求的 `body_end.watermark` | `cache_verdict`（INITIAL_REPLAY） |
-| 命令与 Enter | 驱动日志的 Enter、退出、恢复与锁窗口对代理日志的命令尝试（开始、响应头、P4 的结束） | `detach_sample`、`detach_verdict` |
+| 命令与 Enter | 驱动日志的 Enter、退出与恢复；命令是代理日志里由这个 TUI 的连接（`accept.peer`）发出的每一条 | `detach_sample`、`detach_verdict` |
 
 模型（`tui_path.Model`）是不可变的（frozen dataclass，元组），r6 阶段 C 起还是封存的（见下）：`driver`、`tui`（登记的 TUI）、`proxy`、`boot` 即运行绑定，是
 样本值的一部分；`source`（绑定的报告、可执行文件与每个封存文件的 sha256）；`attach`（开始、第一帧及其读时刻、稳定时刻、child_pid、head_seq）、`requests`（`Request`：连接、seq、种类、
 方法、路径、开始、响应头、状态、结束与 `ended_by`、正文字节、limit、items、watermark、range、命令、上传完成）、`events`、`sent`、
 `samples`（`Sample`：尺寸、ID、开始、可见、读时刻、frame_index、键、期望）、`detach`；无效时只有 `invalid`。转换函数只接受模型
-（`attach_window`、`cache_facts`、`cache_verdict`、`command_facts`、`detach_sample`、`detach_verdict(runs)`、`input_samples`、
-`input_verdict`，R-507；bundle 钉住它们的签名），无效时每个都给 `OBSERVATION_INVALID`。`detach_verdict` 只接受五次运行的模型的
+（`attach_window`、`cache_facts`、`cache_verdict`、`command_facts`、`detach_sample`、`detach_verdict(runs, block)`、`input_samples`、
+`input_verdict`，R-507；bundle 钉住它们的签名），无效时每个都给 `OBSERVATION_INVALID`。`detach_verdict` 只接受各次运行的模型的
 元组，每个样本由它自己的模型构建（R-402、R-503），没有可以单独传递或改写的样本。
 
 **P4：请求的结束（R-500）。** 正文结束的请求结束于 `body_end`；否则结束于请求行之后不再可能有响应的最早时刻：客户端的完全关闭
@@ -607,13 +607,12 @@ P5 的性质：语法生成的每个损坏都推导为 `OBSERVATION_INVALID`。r
 | `t10s2b_fix3_proxy_a_close_under_back_pressure_ends_its_request_at_the_close` | 客户端非阻塞写 4 MB 的 SendInput、背压下关闭，3 次：`client_close` 行在排空开始之前、客户端的文件结束在其后，host 收到写出的全部字节，`exit` 1、日志无效（正文被截断，没有可推导的请求，所以钉住的是 P4 所依据的那一行，不是推导的结束）（r3 E3，R-403） |
 | `t10s2b_fix3_proxy_accepted_bytes_without_a_request_are_truncated` | 没有 CRLF 的请求行后关闭：`exit` 1，没有行含该字节（r3 E3，R-406） |
 | `t10s2b_fix3_proxy_a_command_body_after_an_early_response_is_read` | host 在正文最后 20 字节之前回答：`command` 行仍是 `SendInput`/`m4-early`（r3 E3，R-410） |
-| `t10s2b_fix4_detach_baseline_a_busy_writer_passes` | 真实基线（R-508）：五次真实代理运行，SendInput 跨过 Enter、响应在其后：`detach_verdict` PASS |
-| `t10s2b_fix4_detach_baseline_an_idle_writer_is_not_busy` | 真实基线：host 在 Enter 之前已回答：`OBSERVATION_INVALID`（`no SendInput outstanding at the Enter`） |
-| `t10s2b_fix4_p4_a_command_nobody_can_await_is_not_a_busy_writer` | P4（R-500，第四轮 fin.py）：host 的 FIN 已传给客户端、客户端完全关闭、然后 Enter、然后排空：请求结束于 `host_close`、早于 Enter，上传完成晚于 Enter，没有在途的 SendInput，五次运行的判定不是 PASS |
+| `t10s3a_a_command_is_the_tuis_whose_connection_sent_it` | 真实代理的 `accept.peer`（S3-A R4）：同一份日志，对发出 SendInput 的进程，`detach_sample` 的命令就是它；对另一个 TUI 则没有 |
+| `t10s2b_fix4_p4_a_command_nobody_can_await_ends_at_the_hosts_fin` | P4（R-500，第四轮 fin.py）：host 的 FIN 已传给客户端、客户端完全关闭、然后排空：请求结束于 `host_close`、早于排空，上传完成晚于它 |
 | `t10s2b_fix4_cache_baselines_pass_and_an_sse_drop_replays` | 真实基线：getRun（水位 5）、正文页、只有水位之后的事件：`cache_verdict` PASS；SSE 断开后从 0 重连、再收到带文字的事件 1-3：`INITIAL_REPLAY` |
 
-脱离与缓存的真实基线用真实的代理日志（脚本化的 host 与真实的 `m4_measure proxy`），驱动日志由 SYNTH 按语法围绕它生成（Enter、
-恢复与锁窗口在 S2-B 的驱动里没有来源：S3-A）。
+命令与缓存的真实基线用真实的代理日志（脚本化的 host 与真实的 `m4_measure proxy`），驱动日志由 SYNTH 按语法围绕它生成。真实的脱离见
+「锁忙时的脱离」。
 
 **bundle（`tests/bundle/test_m4measure_tui.py`）。** `T10S2BFix4Logs` 钉住两个生产者的种类、字段与 `of`（存储的摘要即多出的字段
 或种类）、R-509 的单一投影与 `load` 的通用不变量；`T10S2BFix4Generator`（P5）：`tui_path.corruptions(raw, producer)` 只读
@@ -622,9 +621,9 @@ P5 的性质：语法生成的每个损坏都推导为 `OBSERVATION_INVALID`。r
 有效日志的每个损坏都推导为 `OBSERVATION_INVALID`。`T10S2BFix4Derivation`：有效日志推导出的模型、模型不可变且绑定其运行、登记的
 TUI 即生成的子进程（R-503）、P4 的三种关闭次序（R-500）、放不下的行指出 seq（第四轮 own.py 中仍可表达的情形，R-501、R-502）、
 帧与输入在整轮上的顺序（p95.py，R-504）、计数到声明上限仍可推导（R-505）、跨日志比较。`T10S2BFix4Converters`：每个转换函数
-只接受模型（签名钉住，R-507）、在有效模型上的精确输出、每尺寸 1000 个输入为 PASS 而丢一个为 `SAMPLE_LOST`、五次运行的
+只接受模型（签名钉住，R-507）、在有效模型上的精确输出、每尺寸 1000 个输入为 PASS 而丢一个为 `SAMPLE_LOST`、八次脱离的
 `detach_verdict`、无效模型上都为 `OBSERVATION_INVALID`。修复 1 至 3 的摘要模式测试（`T10S2BTuiPathFacts`、`T10S2BFix1Facts`、
-`T10S2BFix2Boundary`、`T10S2BFix3Schema`、`T10S2BFix3Converters`）随其记录一起消失；仍适用的性质在上面的类中重写，修复 1 的性质在 `T10S2BFix4Fix1Properties` 中按日志重写：放弃的页在途直到 P4 的结束（客户端完全关闭）、页从请求行起在途而不是从响应头起（Y8）、推导出的每个值决定缓存判定（Y1 回放、Y2 范围、Y5 条数、Y6 字节）、没有 `limit` 的描述页读路由默认值 100 而 host 拒绝的 limit 无效（R-112、R-308）、丢了请求行或连接失败的证据无效（R-104）、命令尝试按 id 归组且同一 id 名字须一致（R-304）、被切断的尝试没有响应时刻而其重试跨过 Enter 时五次运行 PASS（Y4）。
+`T10S2BFix2Boundary`、`T10S2BFix3Schema`、`T10S2BFix3Converters`）随其记录一起消失；仍适用的性质在上面的类中重写，修复 1 的性质在 `T10S2BFix4Fix1Properties` 中按日志重写：放弃的页在途直到 P4 的结束（客户端完全关闭）、页从请求行起在途而不是从响应头起（Y8）、推导出的每个值决定缓存判定（Y1 回放、Y2 范围、Y5 条数、Y6 字节）、没有 `limit` 的描述页读路由默认值 100 而 host 拒绝的 limit 无效（R-112、R-308）、丢了请求行或连接失败的证据无效（R-104）、命令尝试按 id 归组且同一 id 名字须一致（R-304）、被切断的尝试没有响应时刻（Y4）。
 
 **修复 4 的具名变异。** 每个变异在本工作树中写入或构建，运行后按 sha256 逐字节还原（2026-12-13，证据在 `.hoh-dev/self-tests/m4t10/s2b-fix4/`）。`tui_path.py` 的变异在 bundle 通道中跑上面的五个类：`M4-S`（存储的摘要被再读（代理的 `exit` 行带回请求数、推导核对它））被 `test_s2b_fix4_a_counter_at_its_declared_maximum_derives`、`test_s2b_fix4_a_descriptor_page_without_limit_reads_the_route_default`、`test_s2b_fix4_a_line_the_pass_cannot_place_names_its_seq`、`test_s2b_fix4_an_abandoned_page_is_in_flight_until_its_close` 等 19 个测试 杀死；`M4-B`（运行绑定可赋值（`Model` 不冻结））被 `test_s2b_fix4_the_model_is_immutable_and_binds_its_run` 杀死；`M4-F`（帧序号按尺寸重置）被 `test_s2b_fix4_the_valid_logs_derive_the_model` 杀死；`M4-P4`（P4 的结束取排空（没有正文结束的请求若上传更晚完成则结束于排空））被 `test_s2b_fix4_p4_a_request_ends_when_no_response_can_still_come` 杀死；`M4-X`（转换函数多一个参数（`attach_window(m, raw=None)`））被 `test_s2b_fix4_each_converter_takes_only_the_model` 杀死；`M4-G`（生成器跳过一个种类（`event`））被 `test_s2b_fix4_every_declared_kind_and_field_has_its_generated_corruptions`、`test_s2b_fix4_every_generated_corruption_of_the_valid_logs_is_observation_invalid`、`test_s2b_fix4_the_generator_reads_only_the_declaration` 杀死；每个都按 sha256 逐字节还原。 组件测试（两次槽位会话）：`M4-P4` 被 `t10s2b_fix4_p4_a_command_nobody_can_await_is_not_a_busy_writer`（结束早于 Enter）与 `t10s2b_fix3_proxy_a_full_close_ends_its_request_at_the_close_not_the_drain`（结束早于排空）在两次会话中都杀死；`t10s2b_fix3_proxy_a_close_under_back_pressure_ends_its_request_at_the_close` 不杀死它（该日志无效，没有可推导的请求）。Q3-PAR：`M-Q3a`（修复 2b 的变异：scope 的命令忽略 SIGHUP，留下脱离的 `setsid sleep 29.5`）被 `t10s2_driver_sigterm_leaves_no_scope_and_no_process`（两次会话）与 `t10s2_tui_runs_in_its_own_scope_with_the_pty_as_its_ctty`（第二次会话）的 cgroup 读回杀死（驱动结束之后 scope 里还有那个进程）；`t10s2_driver_a_first_screen_timeout_leaves_no_scope_and_no_process` 在第一次会话由收尾杀死（TUI 被 SIGKILL），第二次会话中存活（`--first-screen-s 0` 的挂断可以早于 scope 的命令启动它留下的进程，取决于时序）。`M-Q3b`（留在 scope 里的进程：一个脱离进程等 TUI 结束后再留 1.5 s，按构造会在旧的 2 s 轮询之内清空并停止；未对旧轮询实测）在两次会话中被这三个测试都杀死（第一屏超时测试第一次由 cgroup 读回、第二次由收尾杀死，另外两个由 cgroup 读回）。
 
@@ -645,10 +644,9 @@ example 自身的单元测试（`cargo test --workspace` 运行 `m4_measure` 的
 Ratatui 新尺寸帧在光标移回编辑行之前的每个前缀都不通过）、`ab` 与 `ab ` 由光标区分、Quiet/Cap/Eof、第一帧不安静时没有稳定
 时刻、写入成功即 sent、默认计划每个 Enter 提交唯一草稿、计划规则；`proxy.rs` 的单元测试证明增量去分块与 R-201。
 
-**限度与未做。** 默认计划不含翻页（顶行的期望由 S2-C 的负载给出）；锁轮询、Enter 与恢复时刻属 S3-A（语法已声明其行，S2-B 的
-驱动不写，所以脱离与缓存的真实基线的驱动一半由 SYNTH 生成）；按尺寸 ≥1000 个输入、百万库克隆与 100 MiB 块属 S2-C。请求正文只认
-`Content-Length`。`detach_sample` 的回看窗口 1 s 假定同一运行里两个脱离样本的命令相隔 1 s 以上（S3-A 每个样本一个新 TUI 与它自己
-的代理日志）。计划只用可打印 ASCII（R-113：宽字形与组合序列的判定不在本驱动的可靠范围内，不改 vt100）；编辑行只显示光标所在行，
+**限度与未做。** 默认计划不含翻页（顶行的期望由 S2-C 的负载给出）；锁轮询、Enter 与恢复时刻属 S3-A
+（见「锁忙时的脱离」）；按尺寸 ≥1000 个输入、百万库克隆与 100 MiB 块属 S2-C。请求正文只认
+`Content-Length`。计划只用可打印 ASCII（R-113：宽字形与组合序列的判定不在本驱动的可靠范围内，不改 vt100）；编辑行只显示光标所在行，
 所以多行草稿的输入只在回到单行时确认（Ctrl+J 必须紧跟 Backspace）。
 
 **r6 阶段 A：代理在调用边界上的记录与重放（DC-T10S2B-OBS r6，修订 1 A1.1–A1.10、修订 2 B1–B9，lead 决定 S2B-FINAL-A；修订 3
@@ -682,8 +680,8 @@ r6 不再为代理建模：代理的每个数字都由代理自己的代码在�
   来源（`<project>/.hoh/host.json` 的 `token`，crates/hoh-client/src/client.rs）把被测 host 的令牌读进内存，只拿文件路径；不足
   16 字节或含非可打印 ASCII 即 `token_invalid`，不测量。RLIMIT_CORE 为 0；panic hook 只打印位置。
   - 已知集 K（C1.1）：host 的令牌，加上 relay 转发已解析的请求头（请求行到 CRLFCRLF）时收集的每个不同的非空 `X-HoH-Token`
-    值（任意长度与字节，proxy.rs:744 经 `Env::head` 交给 `Store::head`），所以 K 与捕获上限（R-1203）和值是否可用
-    （R-1252）无关；连接结束时被截断的头只收已结束的行（`Requests::cut`，proxy.rs:844）。正文里形如头的行不是头值，其中的
+    值（任意长度与字节，proxy.rs:745 经 `Env::head` 交给 `Store::head`），所以 K 与捕获上限（R-1203）和值是否可用
+    （R-1252）无关；连接结束时被截断的头只收已结束的行（`Requests::cut`，proxy.rs:845）。正文里形如头的行不是头值，其中的
     令牌是别处命中（R-1204）。上限 64 个值、每个至多 8 KiB，超出即 `token_set_overflow`。
   - 遮蔽（C1.2）：各连接的流先按输出布局拼成最终缓冲区（R-1202），然后在每个最终缓冲区（两个捕获文件、日志、调用记录）里把
     K 中所有值的所有出现范围（含重叠）的并集换成同长度的 `*`（与值的顺序无关，等价于最长者优先，R-1251）；B3 的头行遮蔽
@@ -695,11 +693,11 @@ r6 不再为代理建模：代理的每个数字都由代理自己的代码在�
 
     | 解码器（`Decoder`） | 产出的值 | 调用处 |
     | --- | --- | --- |
-    | `Query` | 百分号解码后的整个请求目标，及每个解码后的查询键与值 | proxy.rs:711（`Requests::feed`；`decode` proxy.rs:571、`target` proxy.rs:647） |
-    | `Json` | 解析器读的 JSON 字符串（键与值）：命令正文、SSE 事件的 data、JSON 页 | proxy.rs:815（`Requests::command`）、proxy.rs:1026（`Response::body`）、proxy.rs:1062（`Response::end`）；`json_strings` proxy.rs:625 |
-    | `Body` | 响应解码后（去分块）的正文，每个响应一条流（片间带最长值长度减一的尾巴，跨片的出现计一次） | proxy.rs:1006（`Response::body`；`Dechunk::feed` proxy.rs:476） |
-    | `Sse` | SSE 事件的 `id` 与 `data` 字段值 | proxy.rs:1026（`Response::body`；`SseParser::feed` parts.rs:222） |
-    | `Header` | 请求头值、响应头值 | proxy.rs:756（`Requests::feed`）、proxy.rs:901（`Response::feed`） |
+    | `Query` | 百分号解码后的整个请求目标，及每个解码后的查询键与值 | proxy.rs:712（`Requests::feed`；`decode` proxy.rs:572、`target` proxy.rs:648） |
+    | `Json` | 解析器读的 JSON 字符串（键与值）：命令正文、SSE 事件的 data、JSON 页 | proxy.rs:816（`Requests::command`）、proxy.rs:1027（`Response::body`）、proxy.rs:1063（`Response::end`）；`json_strings` proxy.rs:626 |
+    | `Body` | 响应解码后（去分块）的正文，每个响应一条流（片间带最长值长度减一的尾巴，跨片的出现计一次） | proxy.rs:1007（`Response::body`；`Dechunk::feed` proxy.rs:477） |
+    | `Sse` | SSE 事件的 `id` 与 `data` 字段值 | proxy.rs:1027（`Response::body`；`SseParser::feed` parts.rs:222） |
+    | `Header` | 请求头值、响应头值 | proxy.rs:757（`Requests::feed`）、proxy.rs:902（`Response::feed`） |
 
   - 判定（C1.4）：下列任一非零或为真即 INVALID：头值之外的出现（原样 `token_elsewhere`，含 `residual`；解码后
     `token_decoded`）、额外头值不可用（`token_invalid`：短于 16 字节或非可打印 ASCII）、`token_set_overflow`、
@@ -729,8 +727,8 @@ r6 不再为代理建模：代理的每个数字都由代理自己的代码在�
   末行有换行，否则 `journal_framing`）；在建任何表之前先查物理顺序上的 seq 恰为 0..n-1（重复、缺口、换序即 `journal_seq`）；
   然后按每行的 `line` 记录：relay 的行须与重放在同一 seq 写的行逐字节相等（重放没写即 `unreplayed_line`，写了别的即
   `line_differs`）；relay 之外的行只能是主线程的闭合种类列表 `proxy_replay::MAIN_KINDS`：`begin`（proxy.rs:277）、
-  `accept`（proxy.rs:312）、`stop`（proxy.rs:328）、`swap_back`（proxy.rs:343）按其
-  `line` 记录的种类与戳、无 `of`，`exit`（proxy.rs:362）只在最后且 seq 等于记录的行数，其余即 `foreign_line`（这些是廉价的
+  `accept`（proxy.rs:313）、`stop`（proxy.rs:329）、`swap_back`（proxy.rs:344）按其
+  `line` 记录的种类与戳、无 `of`，`exit`（proxy.rs:363）只在最后且 seq 等于记录的行数，其余即 `foreign_line`（这些是廉价的
   提前拒绝，不是证明）；证明是修订 4 C5 的逐字节相等：生命期行须等于其 `line` 记录携带的字节 `t`（C5.1），`exit` 行须等于
   end 记录的 `exit`（C5.2），不等、记录没有 `t`、end 记录没有 `exit`、或日志最后一行不是它，即 `unrecorded_line`；重放写了或
   有记录而实时日志缺的行即 `missing_line`。只发布核对过的行，每行取自其封存来源的字节（relay 行取重放自己的行，生命期行取记录
@@ -854,9 +852,9 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
 
   | 驱动的解码器（`tui_env::Decoder`） | 产出的值 | 调用处 |
   | --- | --- | --- |
-  | `Text` | PTY 输出里转义序列之外的可打印字节，整轮一条流（跨块、跨光标移动的出现都找得到） | tui.rs:1023（`Section::decoded`） |
-  | `Rows` | 屏幕各行无分隔相接的文字，每个帧结束处与每块之后（折行的文字是完整的） | tui.rs:1026（`Section::decoded`） |
-  | `Json` | 重放段等到的文件里每个 JSON 字符串（登记、挂起文件、负载文件） | tui.rs:890（`Section::wait_file`） |
+  | `Text` | PTY 输出里转义序列之外的可打印字节，整轮一条流（跨块、跨光标移动的出现都找得到） | tui.rs:1027（`Section::decoded`） |
+  | `Rows` | 屏幕各行无分隔相接的文字，每个帧结束处与每块之后（折行的文字是完整的） | tui.rs:1030（`Section::decoded`） |
+  | `Json` | 重放段等到的文件里每个 JSON 字符串（登记、挂起文件、负载文件） | tui.rs:893（`Section::wait_file`） |
   | `Journal` | 重放发布的每行日志里每个 JSON 字符串 | tui_replay.rs:332（`replay_buffers`） |
 
 - 日志（A1.1、B1）：实时与重放从同一批调用写出同一份日志。时刻是代码自己的戳：输入的可见时刻是第一个满足谓词的 `frame` 行的
@@ -898,9 +896,9 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   `cap_option` 取自解析器记下的“给过这个选项”，不看值。
 - 日志的比较与发布（C2、C5）与代理相同：`journal_framing`、`journal_seq`，重放段的行逐字节等于重放在同一 seq 写的行（否则
   `line_differs`、`unreplayed_line`、`missing_line`），段外的行只能是闭合的生命期种类 `tui_replay::MAIN_KINDS`（否则
-  `foreign_line`）：`begin`（tui.rs:1489）、`plan`（tui.rs:1495）、`proxy`（tui.rs:1632）、`tui_exit`（tui.rs:1658）、
-  `proxy_exit`（tui.rs:1669）、`exit`（tui.rs:1533），以及只在放行之前就失败的运行里的 `stop`（tui.rs:1510）、`hangup`
-  （tui.rs:1511）；每行须等于其记录携带的字节 `t`，`exit` 行须等于 end 记录的 `exit`，否则 `unrecorded_line`。只发布核对过的行，
+  `foreign_line`）：`begin`（tui.rs:1525）、`plan`（tui.rs:1531）、`proxy`（tui.rs:1713）、`tui_exit`（tui.rs:1729）、
+  `proxy_exit`（tui.rs:1722）、`exit`（tui.rs:1578），以及只在放行之前就失败的运行里的 `stop`（tui.rs:1552）、`hangup`
+  （tui.rs:1553）；每行须等于其记录携带的字节 `t`，`exit` 行须等于 end 记录的 `exit`，否则 `unrecorded_line`。只发布核对过的行，
   取自封存来源的字节。退出状态只算一次：封存的、日志里的与进程的退出码相同（0、1、信号 143）。
 - 记录流与 end 记录的封闭（修订 5 C7.1，修订 6 C9，两半共用 `proxy_replay::read_calls`）：记录流在第一条 `end` 记录处结束，其后的
   任何记录（第二条 `end` 也是）是 DIVERGENCE `after_end`（R-1501）；`g` 按物理次序为 0..n-1。驱动的记录只来自上表的线程（`c` 缺省、0、
@@ -1037,12 +1035,13 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   | `Model.tui` | R | `driver:registered.pid`、`driver:registered.start_time` | — |
   | `Model.proxy` | D | `driver:proxy.pid`、`driver:proxy.start_time` | — |
   | `Model.boot` | D | `driver:begin.boot_id`、`driver:begin.time_ns` | — |
+  | `Model.peers` | D | `proxy:accept.peer` | — |
   | `Attach.start` | R | `driver:attach.mono_ns` | — |
   | `Attach.first_screen` | R | `driver:frame.mono_ns` | `driver:outcome.of` |
   | `Attach.first_screen_read` | R | `driver:out.read_ns` | `driver:outcome.of` |
   | `Attach.stable` | R | `driver:settle.stable_mono_ns` | `driver:settle.of` |
   | `Attach.child_pid` | R | `driver:child.pid` | — |
-  | `Attach.head_seq` | R | `proxy:body_end.watermark` | `proxy:request.method`、`proxy:request.path`、`proxy:request.mono_ns`、`proxy:response.status`、`driver:attach.mono_ns`、`driver:settle.stable_mono_ns` |
+  | `Attach.head_seq` | R | `proxy:body_end.watermark` | `proxy:request.method`、`proxy:request.path`、`proxy:request.mono_ns`、`proxy:response.status`、`driver:attach.mono_ns`、`driver:settle.stable_mono_ns`、`proxy:accept.peer`、`driver:registered.pid` |
   | `Request.conn` | D | `proxy:accept.seq` | — |
   | `Request.seq` | R | `proxy:request.seq` | — |
   | `Request.kind` | R | `proxy:request.method`、`proxy:request.path` | — |
@@ -1062,6 +1061,7 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   | `Request.range` | R | `proxy:request_head.range` | — |
   | `Request.command` | R | `proxy:command.name`、`proxy:command.command_id` | — |
   | `Request.upload_done` | R | `proxy:host_write.mono_ns` | `proxy:host_write.offset`、`proxy:request_head.length` |
+  | `Request.peer` | D | `proxy:accept.peer` | — |
   | `Event.request` | R | `proxy:request.seq` | `proxy:event.of` |
   | `Event.seq` | R | `proxy:event.id` | `proxy:event.event_seq` |
   | `Event.text_bytes` | R | `proxy:event.text_bytes` | — |
@@ -1100,16 +1100,18 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   | `Shown.event` | R | `driver:frame.event_seq` | — |
   | `Model.paced` | R | `driver:phase.size`、`driver:input.mono_ns`、`driver:frame.mono_ns` | `driver:input.key`、`driver:outcome.of` |
   | `Detach.exit` | D | `driver:tui_exit.mono_ns` | — |
-  | `Detach.enter` | S3-A | `driver:enter.mono_ns` | — |
-  | `Detach.restore` | S3-A | `driver:restore.mono_ns` | — |
-  | `Detach.lock_from` | S3-A | `driver:lock_held.mono_ns` | `driver:lock_free.seq` |
-  | `Detach.lock_until` | S3-A | `driver:lock_free.mono_ns` | `driver:lock_held.seq` |
-  | `Detach.commands` | R | `proxy:command.name`、`proxy:command.command_id` | `proxy:request.method`、`proxy:request.path`、`proxy:request.mono_ns`、`proxy:response.mono_ns`、`proxy:body_end.mono_ns`、`proxy:client_close.mono_ns`、`proxy:client_shut.mono_ns`、`proxy:relay_end.mono_ns`、`driver:enter.mono_ns`、`driver:tui_exit.mono_ns`、`driver:restore.mono_ns` |
-  | `Detach.send_input` | R | `proxy:command.command_id`、`proxy:request.mono_ns`、`proxy:response.mono_ns` | `proxy:request.method`、`proxy:request.path`、`proxy:request.mono_ns`、`proxy:response.mono_ns`、`proxy:body_end.mono_ns`、`proxy:client_close.mono_ns`、`proxy:client_shut.mono_ns`、`proxy:relay_end.mono_ns`、`driver:enter.mono_ns`、`driver:tui_exit.mono_ns`、`driver:restore.mono_ns`、`proxy:command.name` |
+  | `Detach.enter` | R | `driver:enter.mono_ns` | — |
+  | `Detach.entered` | R | `driver:entered.mono_ns` | — |
+  | `Detach.choice` | R | `driver:enter.choice` | — |
+  | `Detach.poll` | R | `driver:enter.poll` | — |
+  | `Detach.restore` | R | `driver:restore.mono_ns`、`driver:out.mono_ns` | — |
+  | `Detach.left` | R | `driver:left.mono_ns` | — |
+  | `Detach.code` | R | `driver:left.exit` | — |
+  | `Detach.signal` | R | `driver:left.signal` | — |
 
 - 精简的 R4（R4，A1.9；`tui_rules.R4`）：重放段之外的行（`schema.rs` `LINES` 的 D 类，以及没有放行的驱动的 `stop`、`hangup`）由生产者的主线程写，
   重放把它们的字节绑定到记录，但不重新执行写它们的次序。这张表就是它们必须满足的一切，每行是一个具名的拒绝（`R4 <名>: …`）；段内的
-  事不在这里重说。S3-A 的 `enter`、`restore`、`lock_held`、`lock_free` 仍是保留的种类（A1.10）：没有一行要求它们。
+  事不在这里重说。脱离的 `enter`、`entered`、`restore`、`left`（S3-A R4）也在段内。
 
   | R4 行（拒绝名） | 生命期行 | 必须成立 |
   | --- | --- | --- |
@@ -1125,7 +1127,7 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   | `driver.release` | `driver:release` | 编排者的放行恰一次，紧跟代理就绪（没有放行的驱动只有生命期行） |
   | `driver.release_bound` | `driver:proxy`、`driver:release` | 放行在代理就绪之后 600 s 内到达（C18） |
   | `driver.registered` | `driver:child`、`driver:tui`、`driver:registered` | 编排者登记的 TUI 是驱动发布的那个（R-509），也是它生成的子进程（R-503） |
-  | `driver.hangup` | `driver:hangup` | 恰一次挂断结束重放段，其后只有各个退出（与 S3-A 的 `lock_free`） |
+  | `driver.hangup` | `driver:hangup` | 恰一次挂断结束重放段，其后只有各个退出 |
   | `driver.tui_exit` | `driver:tui_exit` | TUI 恰结束一次，在挂断之后，退出码与信号恰有其一 |
   | `driver.tui_exit_bound` | `driver:hangup`、`driver:tui_exit` | TUI 在挂断之后 10 s 内自己结束，没有被杀（C18） |
   | `driver.proxy_exit` | `driver:proxy_exit` | 代理恰结束一次，在 TUI 之后，因停止而退出 0 |
@@ -1134,8 +1136,8 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
   | `run.capture` | `proxy:begin`、`driver:begin` | 两个生产者都记录了调用：`capture` 为 `on`（B7；扰动对照的 `off` 一臂从不是验收证据） |
   | `run.boot` | `proxy:begin`、`driver:begin` | 两份日志同一 boot_id 与时间命名空间 |
   | `run.proxy` | `proxy:begin`、`driver:proxy` | 代理日志是驱动启动的那个代理写的（pid、start_time） |
-  | `run.window` | `proxy:begin`、`proxy:accept`、`proxy:exit`、`driver:begin`、`driver:proxy`、`driver:proxy_exit` | 代理日志在驱动的 `begin` 与它看到代理退出之间，且代理在驱动写它就绪之前已开始，连接都不早于 `attach`（生成 TUI 的前一行） |
-  | `run.stop_order` | `driver:hangup`、`driver:tui_exit`、`proxy:stop`、`proxy:swap_back`、`proxy:exit`、`driver:proxy_exit` | 两份日志合起来的停止次序（B8，修订 9 C22，R-2051）：挂断 `tui.rs:1325`，TUI 结束 `tui.rs:1658`，代理看到停止 `proxy.rs:328`，换回套接字名 `proxy.rs:343`，代理的退出行 `proxy.rs:362`，驱动收回代理 `tui.rs:1669`；每一步的戳不早于前一步，相等也接受 |
+  | `run.window` | `proxy:begin`、`proxy:accept`、`proxy:exit`、`driver:begin`、`driver:proxy`、`driver:proxy_exit` | 代理日志在驱动的 `begin` 与它看到代理退出之间，且代理在驱动写它就绪之前已开始，连接都不早于 `attach`（生成 TUI 的前一行）；有 `enter` 行的运行（八个 TUI 共用一个代理）里，别的 TUI 的连接可以更早 |
+  | `run.stop_order` | `driver:hangup`、`driver:tui_exit`、`proxy:stop`、`proxy:swap_back`、`proxy:exit`、`driver:proxy_exit` | 两份日志合起来的停止次序（B8，修订 9 C22，R-2051）：挂断 `tui.rs:1329`，TUI 结束 `tui.rs:1729`，代理看到停止 `proxy.rs:329`，换回套接字名 `proxy.rs:344`，代理的退出行 `proxy.rs:363`，驱动收回代理 `tui.rs:1722`；每一步的戳不早于前一步，相等也接受 |
   | `run.identity` | `driver:begin`、`driver:proxy` | 驱动、它的 TUI、它的代理是三个进程 |
 
   时限（C18，C13.3；`tui_rules.BOUNDS`）。生产者对自己生命期每一步的时限各有一行 R4；从该步之前的那一行起算，而生产者的时钟在写完那一行之后才
@@ -1144,21 +1146,21 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
 
   | 生产者的时限（文件:行） | R4 行，或为什么没有 |
   | --- | --- |
-  | `proxy.rs:104`、`proxy.rs:331` | `proxy.stop_bound`：relay 的回收期限 5 s |
-  | `tui.rs:1626` | `driver.ready_bound`：等代理就绪 30 s |
-  | `tui.rs:1581` | `driver.release_bound`：等放行 600 s |
-  | `tui.rs:1657` | `driver.tui_exit_bound`：等 TUI 结束 10 s，过时即杀 |
-  | `tui.rs:1668` | `driver.proxy_exit_bound`：等代理结束 60 s，过时即杀；`driver.proxy_exit` 另外拒绝被杀的 |
-  | `tui.rs:1710` | `driver.tui_exit_bound`、`driver.proxy_exit_bound`：`end_child` 由上两行的秒数算期限 |
-  | `tui.rs:879` | 无：等登记 60 s，在重放段内，它的每次调用与时钟值都被重新执行；过时的运行写 `stop`，由 `driver.stop` 拒绝 |
-  | `tui.rs:1047` | 无：段内一次接收的等待上限 50 ms，被重新执行 |
-  | `tui.rs:1131` | 无：每次等屏幕安静的上限 5 s（挂接、输入、尺寸末尾），段内，被重新执行；结局写在 `settle` 行 |
-  | `tui.rs:1181`、`tui.rs:1188` | 无：等编排者的保持与解除文件，10 s 与保持时长加 10 s，段内，被重新执行；过时的运行同样写 `stop` |
-  | `tui.rs:1470`、`tui.rs:1471`、`tui.rs:1472` | 无：计划的选项（每输入的界、安静期、首屏期限）的默认值，不是生命期时限；计划已封存，用到它们的段被重新执行 |
-  | `tui.rs:306`、`tui.rs:1650`、`tui.rs:1716` | 无：等待循环的 10 ms 周期，期限由所在的循环给出 |
+  | `proxy.rs:104`、`proxy.rs:332` | `proxy.stop_bound`：relay 的回收期限 5 s |
+  | `tui.rs:1681` | `driver.ready_bound`：等代理就绪 30 s |
+  | `tui.rs:1636` | `driver.release_bound`：等放行 600 s |
+  | `tui.rs:1728` | `driver.tui_exit_bound`：等 TUI 结束 10 s，过时即杀 |
+  | `tui.rs:1743` | `driver.proxy_exit_bound`：等代理结束 60 s，过时即杀；`driver.proxy_exit` 另外拒绝被杀的 |
+  | `tui.rs:1784` | `driver.tui_exit_bound`、`driver.proxy_exit_bound`：`end_child` 由上两行的秒数算期限 |
+  | `tui.rs:882` | 无：等登记 60 s，在重放段内，它的每次调用与时钟值都被重新执行；过时的运行写 `stop`，由 `driver.stop` 拒绝 |
+  | `tui.rs:1051` | 无：段内一次接收的等待上限 50 ms，被重新执行 |
+  | `tui.rs:1135` | 无：每次等屏幕安静的上限 5 s（挂接、输入、尺寸末尾），段内，被重新执行；结局写在 `settle` 行 |
+  | `tui.rs:1185`、`tui.rs:1192` | 无：等编排者的保持与解除文件，10 s 与保持时长加 10 s，段内，被重新执行；过时的运行同样写 `stop` |
+  | `tui.rs:1504`、`tui.rs:1505`、`tui.rs:1506` | 无：计划的选项（每输入的界、安静期、首屏期限）的默认值，不是生命期时限；计划已封存，用到它们的段被重新执行 |
+  | `tui.rs:306`、`tui.rs:1700`、`tui.rs:1790` | 无：等待循环的 10 ms 周期，期限由所在的循环给出 |
   | `proxy.rs:305` | 无：接受循环 20 ms 的轮询周期，停止之后最多多等一个周期，不是期限 |
-  | `proxy.rs:335` | 无：回收 relay 的 5 ms 周期，期限在 `proxy.rs:331` |
-  | `proxy.rs:1104` | 无：连接 host 的重试间隔 20 ms，relay 段内，被重新执行 |
+  | `proxy.rs:336` | 无：回收 relay 的 5 ms 周期，期限在 `proxy.rs:332` |
+  | `proxy.rs:1105` | 无：连接 host 的重试间隔 20 ms，relay 段内，被重新执行 |
 
   没有时限的步骤：换回名字（`swap_back`）与两个生产者的写出，代理的写出由驱动的 `driver.proxy_exit_bound` 管住。
 
@@ -1200,16 +1202,18 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
     | `command_facts.attempts.status`、`command_facts.by_id.attempts.status` | `Request.status`、`Request.command`、`Request.start`、`Request.seq` | 该请求的 `response` 行 |
     | `command_facts.attempts.ended_by`、`command_facts.by_id.attempts.ended_by` | `Request.ended_by`、`Request.command`、`Request.start`、`Request.seq` | 同 `cache_facts.requests.ended_by` |
     | `command_facts.attempts.upload_done_mono_ns`、`command_facts.by_id.attempts.upload_done_mono_ns` | `Request.upload_done`、`Request.command`、`Request.start`、`Request.seq` | 该 relay 的第一条偏移不小于请求末字节的 `host_write`；偏移由重放的写累计，与结束谁先谁后都照实记录，从不当作结束 |
-    | `detach_sample.id` | `Model.boot`、`Model.driver` | 驱动 `begin` 行的身份与时钟，由 R4 的 `driver.start`、`run.boot` 核对；一行之内没有次序 |
     | `detach_sample.tui.pid`、`detach_sample.tui.start_time` | `Model.tui` | 段内的 `registered` 行，R4 `driver.registered` 把它绑到发布的 TUI 与生成的子进程 |
-    | `detach_sample.enter_mono_ns` | `Detach.enter` | S3-A 的行（A1.10）：S2-B 的运行没有它，样本因而被拒绝；它的次序由 S3-A 声明 |
-    | `detach_sample.restore_mono_ns` | `Detach.restore` | 同上（S3-A） |
-    | `detach_sample.lock.held_from_mono_ns` | `Detach.lock_from` | 同上（S3-A 的锁轮询） |
-    | `detach_sample.lock.held_until_mono_ns` | `Detach.lock_until` | 同上（S3-A 的锁轮询） |
-    | `detach_sample.exit_mono_ns` | `Detach.exit` | `tui_exit` 行自己的戳：主线程等到子进程之后写；R4 `driver.tui_exit` 要求它恰一次、在挂断之后；代理的停止在它之后，进不了它 |
-    | `detach_sample.commands` | `Detach.commands` | 同 `detach_sample.send_input` |
-    | `detach_sample.send_input` | `Detach.send_input` | 推导按 `mono_ns` 在 [Enter − 1 s, 样本结束] 内选出命令的尝试；各时刻见上，跨线程只比较时刻，从不比较 seq |
-    | `detach_verdict.detach_clause` | `detach_sample()`、`Model.driver`、`Model.tui`、`Model.proxy`、`Model.boot` | `tui_judge.detach_clause` 对五个样本与各轮身份的纯函数；五轮各是自己的模型，轮与轮之间没有共享的行 |
+    | `detach_sample.id` | `Model.boot`、`Model.tui` | 驱动 `begin` 行的 boot 与 `registered` 行的 TUI，由 R4 的 `driver.start`、`run.boot`、`driver.registered` 核对；一行之内没有次序 |
+    | `detach_sample.choice` | `Detach.choice` | `enter` 行自己的字段：写入之前从它所指的帧读出，重放从同样的屏幕重新算出 |
+    | `detach_sample.poll` | `Detach.poll` | `enter` 行自己的字段：锁轮询从 FIFO 给这个 TUI 的那一次，收到的字节在记录流里；判定再到锁轮询的日志里核对它 |
+    | `detach_sample.enter_mono_ns` | `Detach.enter` | `enter` 行自己的戳，写入之前取；段内次序由重放重新执行，推导再要求它指向最后一个完整帧 |
+    | `detach_sample.entered_mono_ns` | `Detach.entered` | `entered` 行自己的戳，写入之后取；它与 `enter` 之间没有别的行 |
+    | `detach_sample.exit_mono_ns` | `Detach.left` | `left` 行自己的戳：看到子进程自己的结束之后写，所以只会晚；`tui_exit` 须说同一个结束 |
+    | `detach_sample.restore_mono_ns` | `Detach.restore` | `restore` 行与最后一个 `out` 行的戳中较晚者：同一个读线程的字节按到达次序解析，次序被重新执行 |
+    | `detach_sample.exit` | `Detach.code` | `left` 行自己的字段，`tui_exit` 须与它相同 |
+    | `detach_sample.signal` | `Detach.signal` | `left` 行自己的字段，`tui_exit` 须与它相同 |
+    | `detach_sample.commands` | `Request.command`、`Request.start`、`Request.seq`、`Request.peer`、`Model.tui` | 这个 TUI 自己的连接（`accept.peer`）发出的命令，按开始时刻与 seq 排；连接之间怎样交错只改变次序，不改变有没有命令 |
+    | `detach_verdict.detach_clause` | `detach_sample()`、`Model.driver`、`Model.tui`、`Model.proxy`、`Model.boot`、`Model.peers`、`Source.captures` | `tui_judge.detach_clause` 对八个样本、本轮身份与块的证据的纯函数；八个模型共用一个代理的日志，每个只取自己 TUI 的连接，别的 TUI 的行怎样交错不改变它 |
     | `input_samples.samples.size` | `Sample.size` | 输入所属的 `phase` 行，经 `of`；计划与阶段的次序被重新执行 |
     | `input_samples.sent` | `Model.sent` | 同 `input_samples.samples.id`，不论是否确认 |
     | `input_samples.samples.id` | `Sample.id` | 阶段内 `input` 行的序数；`input` 行只由主线程写，次序被重新执行；别的线程写不出这种行 |
@@ -1437,7 +1441,8 @@ host 的结束有三个答案，只由 `CloneChain.process_ended` 给出：从�
 | `markers`、`anchors` | S2-A 的两个判定函数，nonce 由本轮给出 |
 | `cache` | `cache_verdict` 加 `search`：搜索请求数、搜索的在途峰值、搜索与页合计的在途峰值，只报告（Q12；合计峰值大于 2 是交给 lead 的发现） |
 | `windows` | 由 W2 独立读取 host 诊断、负载发送与已提交消息 |
-| `start_identity`、`detach` | `NOT_RUN`，原因 `S3-A` |
+| `detach` | 八次脱离的判定（下文「锁忙时的脱离」） |
+| `start_identity` | `NOT_RUN`，原因 `S3-A` |
 
 **事件子句（S3-A R1、R2；`tui_event.py`）。** 一个读者、一个判定，本轮的记录与带负载的扰动对照共用。
 
@@ -1465,7 +1470,7 @@ host 的结束有三个答案，只由 `CloneChain.process_ended` 给出：从�
 - 这些文件在判定之前以文件名、长度与 SHA-256 绑进 `m4/tui-block-events/record.json`（`tui_event.bind`），判定只经 `collect.checked_file` 读回（`tui_event.read`）；
   清单（`record.json` 的 `files`）里的每一项先逐项核对：路径恰好是 `m4/<name>/<文件名>`，一个文件名只出现一次。清单里改过、缺少、多出或不完整的文件是 `NO_WITNESS`，并写出它的名字。
   只看清单，不列目录：目录里没有登记的文件不属于这份记录，也没有人读它。所有原始事实的串通伪造不在这个设计之内（S3-A 计划 2.1）。
-- 限度：`start_identity` 仍为 `NOT_RUN`：它要求的锁轮询时钟（R4）还没有来源。测试在 `tests/bundle/test_m4measure_event.py`。
+- 限度：`start_identity` 仍为 `NOT_RUN`。测试在 `tests/bundle/test_m4measure_event.py`。
 
 采样进程的两个文件在它结束之后只读一次：同一份字节被核对、判定、计算摘要（`session.json` 的 `rss_files`）并写进记录目录。采样进程自己把它写出的 tick 字节的长度与 SHA-256 放进事实（`ticks_bytes`、`ticks_sha256`）。
 核对是用 `rss_poll.Sampler` 自己的记账把这些字节重算一遍，所得的事实（含长度与摘要）须与它的事实文件逐字节相同；每一行须是它所解析出的值的规范写法（所以重复的键与任何重排都不行），每一行与事实里的两个 pid 都是本轮的
@@ -1474,6 +1479,22 @@ host 与 TUI，slot 从 0 起严格递增，没有错误，由停止信号结束
 会话开始之后没有走到判定（`TUI_STEP_FAILED`、setup 的原因、`TUI_ROUND_ERROR`、`ROUND_LATE`、`INTERRUPTED`）、驱动退出非 0（`DRIVER_EXIT`）、绑定无效（`RUN_NOT_BOUND`）、
 收尾的一步抛出异常（`CLEANUP_ERROR`）、资源未证明结束、取消或 host 的停止出错、采样文件在而读不出（`SAMPLE_UNREAD: <文件名>`；文件不存在只是没有）、收尾迟了、记录写不出或形状不对，都使 measure 失败，并写进 `failures`（形状不对时先是本轮原有的失败，再是形状的问题）：这样的记录对任何子句都不给出一行；子句自己的 `FAIL` 只记录，S4 之前不影响退出码。`session.json` 是同一目录里的原始事实。
 setup 错误的详情（可能带有 `host.json` 的 token）既不进阶段日志，也不进记录，只写原因。
+
+**锁忙时的脱离（S3-A R4，`done_when`「writer忙时脱离≤1s」；`tui_detach.py`、`lock_poll.py`、`tui/detach.rs`、`tui/eight.rs`）。** 在 100 MiB 块产生期间，也就是本轮原本只在等待的那段时间里进行。
+
+- 次序：Run L 启动之前，块的作者（脚本化 Codex 的 launcher）在它与 host 的第一次交换里等一个文件（至多 45 s，小于产品自己的 60 s）。Run 起来之后，八个 TUI 同时附着，各自安静并登记；然后启动锁轮询，再放作者走。
+  已提交两个部分之后，逐个轮到它们。八个都结束并读回之后才是主附着；主附着的采样进程、socket 名字与 RSS 窗口都从那时开始。
+- 一个驱动进程（`m4_measure detach`）带八个线程，每个线程是一个普通的重放段：自己的 PTY、scope、目录和日志。八个共用一个代理，它的 `accept.peer` 说明每条连接来自哪个进程，所以每次运行的命令只取自己 TUI 的。
+  代理的封存文件复制进每个目录，八次运行各自绑定（`tui-detach-1` 到 `-8`）；`detach_verdict` 要求同一个驱动、同一份代理文件、八个不同的 TUI，代理上没有别的进程的连接。
+- 轮到一个 TUI：空草稿上按 Ctrl+C 打开菜单，光标在第一项「脱离」；向锁轮询要一句话，等待期间照常解析每一帧；话来了，再看一次最后一个完整帧（一次读取里可以有两个，取后一个），然后写出恰好一个 Enter。结束由它自己给出：驱动在挂断之前从 pidfd 看到它退出（`left`），
+  屏幕恢复是 `ESC[?1049l` 与其后的 `ESC[?25h` 完整到达、再到终端上的最后一个字节。从不发信号；10 s 内不结束就是失败的样本。
+- 锁轮询是独立进程，登记在账本里，在被测 slice 之外，只用 0-3 以外的 CPU，每 200 µs 读一次 `/proc/locks`。SQLite 的 WAL 写锁是 `state.db-shm` 第 120 字节上的 POSIX 排他锁。它在内存里记下每次轮询（读之前与读之后的时刻、当时这个文件的全部锁行），结束时写出。
+  被要求之后，第一次看到 host 已连续持有 3 ms 就说一句话，只说一次。它不判定；判定重新读它的每一行。
+- 证据：`m4/tui-block/` 的 `detach-locks.jsonl`（轮询原始日志）、`detach-poller.json`（它的身份、时钟、文件、长度与摘要）、`detach.json`（host、每次轮到前后读到的水位、部分的 seq、秒数），与其他文件一样记下 sha256。
+  部分的 seq 须与本轮独立读取的事件流（`event-committed.jsonl`）一致。
+- 失败：哪一步没有做成，`detach` 就是 `FAIL`、`DETACH_NOT_MADE` 并写明那一步，八个的进程、PTY、scope 与 socket 名字全部收回并读回，本轮照常继续；若有一样没有回来，本轮失败（`TUI_STEP_FAILED: detach`），因为主附着会碰到它。
+- 限度：3 ms 的持有是等来的，不是造出来的；样本的持有结束得太早时仍计入 1 s，只是没有忙证明。持有的长短主要是提交时的落盘：块里 ≥3 ms 的持有在磁盘上中位约 19 ms，在 tmpfs 上只略过 3 ms，八个里有时不足五个忙证明，所以测试的小项目也放在 target 的磁盘上（`small_project_on_disk`）。小项目上的数见 `.hoh-dev/self-tests/m4t10/s3a-p3/`；百万库上的数由正式的一次给出。测试在 `tests/bundle/test_m4measure_detach.py`、`tui/detach.rs` 与
+  `m4measure_tui.rs` 的 `t10s3a_*`；其中一个真实脱离的每条新记录（`arm`、`edge`、`leave` 与四种行）逐字段篡改，重放都拒绝，或只改了调用自己的戳（`t10s3a_the_eight_detaches_on_a_small_project_are_recorded`）。
 
 **RSS 窗口（`tui_round.rss_windows`）。** active 从稳定附着之后第一次走到大块的按键起，到最后一个尺寸最后一个定时输入发出为止，两端都取自驱动日志。idle
 只有在下列都成立时才算：appender 的 Attempt 有名字，在最后一个负载之后、第一次索引读之前结束；第一次就绪的读在它的时限之内完成（否则窗口不打开）；窗口开始之后没有输入；两次读在窗口两侧、都是 `ready`、同一 `generation`、`indexed_through`

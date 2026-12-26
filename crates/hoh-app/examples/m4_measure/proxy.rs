@@ -81,7 +81,7 @@ use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::os::unix::fs::MetadataExt as _;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -309,7 +309,8 @@ pub fn run(argv: &[String]) -> R<i32> {
         }
         match listener.accept() {
             Ok((client, _)) => {
-                let conn = store.line(None, "accept", None, json!({})).0;
+                let by = json!({"peer": peer(&client)});
+                let conn = store.line(None, "accept", None, by).0;
                 let env = Live::new(
                     conn,
                     Arc::clone(&store),
@@ -1369,6 +1370,13 @@ fn event_fields(frame: &parts::Frame, event: Option<&Value>) -> Value {
            "text_bytes": text_bytes(event),
            "event_seq": event["seq"].as_u64(), "run": text(&event["run_id"]), "attempt": text(&event["attempt_id"]),
            "event": text(&event["kind"]), "native": text(&payload["native_item_id"]), "marker": marker.map(|(k, emit)| json!([k, emit]))})
+}
+
+/// The process that connected, as the kernel took it at the connect (SO_PEERCRED): a proxy more than one client uses says of
+/// each connection whose it is.
+fn peer(client: &UnixStream) -> Option<i32> {
+    let who = rustix::net::sockopt::socket_peercred(client).ok()?;
+    Some(who.pid.as_raw_nonzero().get())
 }
 
 #[cfg(test)]

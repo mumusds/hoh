@@ -972,7 +972,7 @@ mod tests {
     use super::*;
     use crate::proxy_env::journal_line;
     use crate::tui::{Wait, stopped};
-    use crate::tui_env::{Chunk, Decoder, Recv, Start};
+    use crate::tui_env::{Chunk, Decoder, Left, Recv, Start};
     use serde_json::Value;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
@@ -1121,6 +1121,15 @@ mod tests {
             unreachable!()
         }
         fn publish(&self) -> Result<(), String> {
+            unreachable!()
+        }
+        fn arm(&self, _: u32) -> Result<(), String> {
+            unreachable!()
+        }
+        fn edge(&self, _: i64) -> Result<Option<(u64, u64)>, String> {
+            unreachable!()
+        }
+        fn leave(&self, _: i64) -> Result<Option<Left>, String> {
             unreachable!()
         }
         fn set_winsize(&self, _: Size, _: u64) -> rustix::io::Result<()> {

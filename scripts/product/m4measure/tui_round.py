@@ -35,6 +35,7 @@ import release
 import rss_poll
 import setup
 import tui_bind
+import tui_detach
 import tui_event
 import tui_judge
 import tui_path
@@ -67,6 +68,7 @@ class Round:
     def __init__(self, evidence, say):
         self.evidence, self.log, self.guard = Path(evidence), say, deadline.Guard()
         self.clauses = {c: result('NOT_RUN', 'NOT_REACHED' if c in JUDGED else 'S3-A') for c in tui_judge.TUI_CLAUSES}
+        self.detach = result('NOT_RUN', 'NOT_REACHED')
         self.failures, self.standing, self.seconds, self.marked = [], [], {}, None
         self.identities = dict.fromkeys(tui_judge.RECORD_IDENTITIES)
         self.clocks = {'driver': None, 'proxy': None, 'lock_poller': None}
@@ -124,8 +126,8 @@ class Round:
         passes. Under a signal alone a clause that was judged stays as it was (`failures` makes it worthless)."""
         reasons = [f.partition(':')[0] for f in failures]
         against = [r for r in reasons if r != 'INTERRUPTED']
-        out = dict(self.clauses)
-        for c in JUDGED:
+        out = dict(self.clauses, detach=self.detach)
+        for c in (*JUDGED, 'detach'):
             if out[c].get('reason') == 'NOT_REACHED' and reasons:
                 out[c] = result('NOT_RUN', reasons[0])
             elif out[c]['status'] == 'PASS' and against:
@@ -248,12 +250,14 @@ class Round:
                 self.failures.append('NOT_REACHED: the phase ended before the round')
             failures = self.failures + self.standing
             self.blocked = self.blocked or self.standing != []
-            record = dict(gate=False, mode='component', clauses=self.settled(failures), detach=result('NOT_RUN', 'S3-A'),
+            clauses = self.settled(failures)
+            record = dict(gate=False, mode='component', detach=clauses.pop('detach'), clauses=clauses,
                           identities=self.identities, clocks=self.clocks, seconds=self.seconds, failures=failures)
             problems = tui_judge.record_problems(record)
             if problems:
                 self.blocked, none = True, Round(self.evidence, None)
                 record.update(clauses={c: result('NOT_RUN', 'RECORD_INVALID') for c in tui_judge.TUI_CLAUSES},
+                              detach=result('NOT_RUN', 'RECORD_INVALID'),
                               identities=none.identities, clocks=none.clocks, seconds={}, failures=failures + problems)
             for failure in record['failures']:
                 self.say(f'{ROUND}: {failure}')
@@ -332,8 +336,15 @@ def _session(this, chain, ledger):
     this.mark('host')
     chain.configure()
     this.mark('team')
+    eight = tui_detach.Eight(chain, ledger)     # inside the block (S3-A R4); what fails of it fails its decision alone
+    eight.hold()
     chain.start_run()
     this.mark('run')
+    eight.attach()
+    this.mark('detach_attach')
+    eight.leave()
+    this.mark('detach')
+    tui_setup.check('detach', not eight.left, 'something of the eight detaches did not end')
     block = chain.block()
     this.mark('block')
     chain.identity()
@@ -352,6 +363,10 @@ def _session(this, chain, ledger):
     this.judge(model, chain.nonce)
     this.clauses['windows'] = tui_windows.measure(this, chain, model)
     this.mark('judge')
+    eight.bind(this.evidence, this.say)
+    this.files.update(eight.files())
+    this.detach, this.clocks['lock_poller'] = tui_detach.verdict(this.evidence, this.files), tui_detach.clock(this.files)
+    this.mark('detach_judge')
     if seen['driver_exit'] != 0 or bound.get('valid') is not True:
         this.fail('DRIVER_EXIT' if seen['driver_exit'] != 0 else 'RUN_NOT_BOUND')
 

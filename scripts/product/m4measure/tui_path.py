@@ -31,7 +31,7 @@ Here:
   (P2), giving the facts of a `Model` (P3; each field's producer lines in tui_rules.TRACE) or OBSERVATION_INVALID
   naming the row or the line's seq. It seals nothing. Every converter takes only the sealed model: `attach_window` (the
   Q6 attach window), `cache_facts` and `cache_verdict` (tui_judge.cache_clause), `command_facts` (per attempt, O7),
-  `detach_sample` and `detach_verdict` (tui_judge.detach_clause on the tuple of the round's models), `input_samples`
+  `detach_sample` and `detach_verdict` (tui_judge.detach_clause on a round's eight models), `input_samples`
   and `input_verdict` (judge.terminal_p95); on an invalid model each gives OBSERVATION_INVALID, never a normal verdict. `corruptions` is
   the grammar's generator of single corruptions of a log (P5), a test instrument that reads only GRAMMAR.
 - Both producers' facts come from the REPLAY journals (DC-T10S2B-OBS r6 A1.1), never from a live log: `read_proxy` and
@@ -59,7 +59,7 @@ import json
 import os
 import re
 import string
-from dataclasses import InitVar, dataclass, fields, replace
+from dataclasses import InitVar, dataclass, fields
 from pathlib import Path
 
 import driver_checks
@@ -91,9 +91,6 @@ LIMIT_DEFAULT = 100
 LIMIT_GRAMMAR = re.compile(r'\+?[0-9]+')
 USIZE_MAX = 2 ** 64 - 1
 LIMIT_MAX = 500
-# A command attempt belongs to a detach sample when it overlaps [Enter - 1 s, the sample's end] (R-312: by time window
-# and by ownership, the commands this TUI's own proxy forwarded; never by the SendInput's id).
-DETACH_LOOKBACK_NS = 1_000_000_000
 
 
 def scope_duty(p, ledger, unit: str):
@@ -348,7 +345,8 @@ RESPONSE = ('response',)
 GRAMMAR = {
     'proxy': {
         'begin': Kind(IDENTITY + CLOCK + CAPTURE),           # the proxy, its clock, its capture cap
-        'accept': Kind(()),                                  # a client connection accepted: its seq names it
+        'accept': Kind((F('peer', 'int', nullable=True, lo=1, hi=2 ** 31 - 1),)),   # a client connection accepted: its seq
+                                                             # names it; the process that made it (SO_PEERCRED)
         'connect': Kind((), CONN),                           # its relay connected to the host
         'connect_failed': Kind((F('why', 'str'),), CONN),
         'client_read': Kind((F('offset', 'int', lo=1),), CONN),     # the client's bytes accepted so far
@@ -411,10 +409,13 @@ GRAMMAR = {
                        F('name', 'enum', nullable=True, values=tui_judge.MARKERS), F('row', 'int', hi=65535),
                        F('text', 'str'), F('block', 'str'), F('grapheme_offset', 'int', hi=I63),
                        F('event_seq', 'int', hi=I63)), ('frame',)),   # event_seq: the latest event its status row names
-        'enter': Kind((), ('phase',)),                       # the detach's Enter (S3-A)
-        'restore': Kind((), ('child',)),                     # the TUI's leave of the alternate screen parsed (S3-A)
-        'lock_held': Kind((), ('begin',)),                   # the host's write lock seen held (S3-A's poller)
-        'lock_free': Kind((), ('lock_held',)),               # then seen free
+        # The detach (tui/detach.rs): the choice under the cursor of the last complete frame, the lock poller's poll, just before
+        # the one write of the Enter; right after it; the outer screen's restore parsed; the child's own end seen.
+        'enter': Kind((F('choice', 'str', nullable=True), F('poll', 'int')), ('frame',)),
+        'entered': Kind((), ('enter',)),
+        'restore': Kind((), ('child',)),
+        'left': Kind((F('exit', 'int', nullable=True, hi=255), F('signal', 'int', nullable=True, hi=64),
+                      F('start_time', 'int')), ('child',)),
         'hangup': Kind((F('master_closed', 'bool'),), ('begin',)),
         'tui_exit': Kind((F('exit', 'int', nullable=True, hi=255), F('signal', 'int', nullable=True, hi=64),
                           F('killed', 'bool')), ('child',)),
@@ -612,7 +613,7 @@ class Request:
     method, path, the Run it asks for (a getRun's path, an event stream's query; else none), the seq an event stream comes after
     (its query's; else none), start (its line), response head
     (status, its instant) or none, end (P4), body bytes, a page's limit and items, the getRun watermark, its Range, its
-    command (name, id), its upload's completion."""
+    command (name, id), its upload's completion, the process that made its connection."""
     conn: int
     seq: int
     kind: str
@@ -632,6 +633,7 @@ class Request:
     range: tuple | None
     command: tuple | None
     upload_done: int
+    peer: int | None
 
 
 @dataclass(frozen=True)
@@ -714,21 +716,22 @@ class Attach:
 
 @dataclass(frozen=True)
 class Detach:
-    """The detach's instants from the driver's log (S3-A writes them): the Enter, the TUI's exit, the restore, the
-    lock window; None where the log has none. With all of them, the commands of the sample (r5 M6: selected here, the
-    look-back window is the derivation's alone): `commands` every (name, command_id) whose attempt overlaps
-    [Enter - 1 s, the sample's end], `send_input` the SendInput in flight at the Enter (an attempt spanning it, no
-    response by then): (command_id, its first attempt's start, its first response head or None)."""
+    """The detach from the driver's log (tui/detach.rs; None in a run without one): the Enter (just before its write, just after
+    it), the choice under the cursor of the last complete frame, the poll of the lock poller's word, the outer screen's restore
+    (its line, or the last chunk after it), the TUI's own end seen before the hangup and how it ended; and its reaping, which
+    every run has."""
     enter: int | None
-    exit: int | None
+    entered: int | None
+    choice: str | None
+    poll: int | None
     restore: int | None
-    lock_from: int | None
-    lock_until: int | None
-    commands: tuple = ()
-    send_input: tuple | None = None
+    left: int | None
+    code: int | None
+    signal: int | None
+    exit: int | None
 
     def whole(self) -> bool:
-        return None not in (self.enter, self.exit, self.restore, self.lock_from, self.lock_until)
+        return None not in (self.enter, self.entered, self.restore, self.left)
 
 
 @dataclass(frozen=True)
@@ -767,6 +770,7 @@ class Model:
     sights: tuple = ()                 # (Sight, ...) in log order (t10-block)
     paced: tuple = ()                  # ((size, ((slot, start, answer), ...)), ...): the inputs on the schedule, seen or not
     shown: tuple = ()                  # (Shown, ...): every complete frame, in log order
+    peers: tuple = ()                  # the processes that connected to the proxy (None: one the kernel did not name)
 
     def __post_init__(self, seal):
         if seal is not _SEAL:
@@ -867,7 +871,7 @@ class _Proxy:
         pass
 
     def on_accept(self, line):
-        self.conns[line.seq] = {'connect': None, 'end': None, 'read': 0, 'written': 0, 'writes': [], 'requests': [],
+        self.conns[line.seq] = {'peer': line['peer'], 'connect': None, 'end': None, 'read': 0, 'written': 0, 'writes': [], 'requests': [],
                                 'client_eof': None, 'client_close': None, 'host_shut': None, 'host_eof': None,
                                 'client_shut': None}
 
@@ -1085,7 +1089,7 @@ class _Proxy:
                                bytes=0 if p is None else p['bytes'], limit=limit,
                                items=None if p is None else p['items'],
                                watermark=None if p is None else p['watermark'], range=r['range'],
-                               command=r['command'], upload_done=done))
+                               command=r['command'], upload_done=done, peer=c['peer']))
         names = {}
         for r in out:
             if r.command is not None and names.setdefault(r.command[1], r.command[0]) != r.command[0]:
@@ -1095,7 +1099,7 @@ class _Proxy:
 
 class _Driver:
     """The driver log's one pass: the run's identities, the attach, phases in log order with their inputs, frames
-    (indexed over the whole round, R-504), outcomes, settles and checks, the detach's instants."""
+    (indexed over the whole round, R-504), outcomes, settles and checks, the detach's lines."""
 
     def __init__(self, lines: tuple):
         self.lines = lines
@@ -1113,7 +1117,6 @@ class _Driver:
         self.settles = {}            # settled line seq -> settle line
         self.sights = []             # [(phase line, the input before it, sight line)]
         self.shown = []              # [Shown]: every frame
-        self.lock = []
 
     def bad(self, line: Line, why: str):
         raise Unplaced(f'driver line {line.seq} ({line.kind}): {why}')
@@ -1304,21 +1307,32 @@ class _Driver:
 
     def on_enter(self, line):
         self.need(line, 'registered')
+        if self.awaiting is not None or line.of != self.last_frame:
+            self.bad(line, 'an Enter while an input waits, or not on the last complete frame')
+        self.once(line)
+
+    def on_entered(self, line):
+        if line.of != line.seq - 1:
+            self.bad(line, 'a line inside the write of the Enter')
         self.once(line)
 
     def on_restore(self, line):
+        self.need(line, 'entered')
         self.once(line)
 
-    def on_lock_held(self, line):
-        self.once(line)
-
-    def on_lock_free(self, line):
+    def on_left(self, line):
+        self.need(line, 'entered')
+        if line['start_time'] != self.one['registered']['start_time']:
+            self.bad(line, 'the end of another process than the registered TUI')
         self.once(line)
 
     def on_hangup(self, line):
         self.once(line)
 
     def on_tui_exit(self, line):
+        left = self.one.get('left')
+        if left is not None and any(left[k] != line[k] for k in ('exit', 'signal')):
+            self.bad(line, 'another end than the one seen before the hangup')
         self.once(line)
 
     def on_proxy_exit(self, line):
@@ -1329,7 +1343,7 @@ class _Driver:
 
     def on_exit(self, line):
         self.need(line, 'registered')
-        if self.awaiting is not None or self.phases[-1][0].seq not in self.settles:
+        if self.awaiting is not None or not (self.phases[-1][0].seq in self.settles or 'enter' in self.one):
             self.bad(line, 'an input or a phase still open at the exit')
 
     def model(self):
@@ -1357,10 +1371,11 @@ class _Driver:
         if len(set(sizes)) != len(sizes):
             raise Unplaced('driver: a size measured in two phases')
         o = self.one
-        lock = (o['lock_held'].mono_ns, o['lock_free'].mono_ns) if 'lock_held' in o and 'lock_free' in o else (None, None)
-        detach = Detach(enter=o['enter'].mono_ns if 'enter' in o else None, exit=o['tui_exit'].mono_ns,
-                        restore=o['restore'].mono_ns if 'restore' in o else None, lock_from=lock[0],
-                        lock_until=lock[1])
+        enter, entered, restore, left = (o.get(k) for k in ('enter', 'entered', 'restore', 'left'))
+        detach = Detach(enter=enter and enter.mono_ns, entered=entered and entered.mono_ns, choice=enter and enter['choice'],
+                        poll=enter and enter['poll'], restore=restore and max(restore.mono_ns, self.last_out.mono_ns),
+                        left=left and left.mono_ns, code=left and left['exit'], signal=left and left['signal'],
+                        exit=o['tui_exit'].mono_ns)
         tui = o['registered']
         return dict(driver=(o['begin']['pid'], o['begin']['start_time']),
                     boot=(o['begin']['boot_id'], o['begin']['time_ns']), tui=(tui['pid'], tui['start_time']),
@@ -1394,26 +1409,15 @@ def _paced(inputs: list) -> tuple:
     return tuple((mine[0].mono_ns + k * tui_rules.PACE_NS, i) for k, i in enumerate(mine))
 
 
-def _at_detach(requests: tuple, dt: Detach) -> Detach:
-    """`dt` with the detach sample's commands (Detach), when the log has every instant of it."""
-    if not dt.whole():
-        return dt
-    end = max(dt.exit, dt.restore)
-    mine = sorted((r for r in requests if r.command is not None), key=lambda r: (r.start, r.seq))
-    near = [r.command for r in mine if r.end >= dt.enter - DETACH_LOOKBACK_NS and r.start <= end]
-    send = None
-    for cid in dict.fromkeys(r.command[1] for r in mine if r.command[0] == 'SendInput'):
-        tries = [r for r in mine if r.command[1] == cid]
-        first = min((r.head for r in tries if r.head is not None), default=None)
-        if any(r.start <= dt.enter <= r.end for r in tries) and (first is None or first > dt.enter):
-            send = (cid, tries[0].start, first)
-    return replace(dt, commands=tuple(dict.fromkeys(near)), send_input=send)
-
-
-def watermark(requests: tuple, start: int, stable: int):
-    """The watermark of the attach's getRun, the first one started in its window; None without one."""
-    runs = [r for r in requests if r.kind == 'run' and start <= r.start <= stable and r.status == 200]
+def watermark(requests: tuple, start: int, stable: int, others: frozenset):
+    """The watermark of the attach's getRun, the first one started in its window by no one of `others`; None without one."""
+    runs = [r for r in requests if r.kind == 'run' and r.peer not in others and start <= r.start <= stable and r.status == 200]
     return runs[0].watermark if runs else None
+
+
+def _others(run: dict, peers: tuple) -> frozenset:
+    """Of a detach's run the processes behind the shared proxy that are not its TUI; of any other run none (its proxy is its own)."""
+    return frozenset(peers) - {run['tui'][0]} if run['detach'].enter is not None else frozenset()
 
 
 def derive(proxy_raw: list, driver_raw: list) -> dict:
@@ -1443,12 +1447,13 @@ def derive(proxy_raw: list, driver_raw: list) -> dict:
         requests, events = p.model()
         run = d.model()
         start, first, read, stable, child = run['attach']
+        peers = tuple(sorted({line['peer'] for line in plines if line.kind == 'accept'}, key=lambda p: (p is None, p or 0)))
         attach = Attach(start=start, first_screen=first, first_screen_read=read, stable=stable, child_pid=child,
-                        head_seq=watermark(requests, start, stable))
+                        head_seq=watermark(requests, start, stable, _others(run, peers)))
         return dict(driver=run['driver'], tui=run['tui'], proxy=run['proxy'], boot=run['boot'], attach=attach,
                     requests=requests, events=events, sent=run['sent'], samples=run['samples'],
-                    detach=_at_detach(requests, run['detach']), sights=run['sights'], paced=run['paced'],
-                    shown=run['shown'])
+                    detach=run['detach'], sights=run['sights'], paced=run['paced'],
+                    shown=run['shown'], peers=peers)
     except Unplaced as exc:
         return _invalid(*found, str(exc))
     except (TypeError, ValueError, KeyError, AttributeError, IndexError, RecursionError) as exc:
@@ -1696,51 +1701,67 @@ def command_facts(m: Model) -> dict:
 
 
 def detach_sample(m: Model) -> dict:
-    """One tui_judge.detach_clause sample from its run's model alone (R-312, R-402, R-503): its id (the run's driver),
-    its TUI (the registered one, which R4 binds to the child spawned and the identity published), the Enter, the TUI's
-    exit, the restore and the lock window from the driver's log, and the model's `commands` and `send_input` of that
-    window (Detach). A run without these instants (S3-A writes them, A1.10), or an invalid one, gives a sample without
-    its times (`invalid` says why): the judge refuses it."""
+    """One tui_judge.detach_clause sample from its run's model alone (R-312, R-402, R-503), but for the watermark reads, which are
+    the round's: its TUI (the registered one, which R4 binds to the child spawned and the identity published) and its id by it,
+    the menu's choice, the poller's poll, the Enter, the TUI's own end and how it ended, the restore, and every command this TUI
+    ever sent. A run without the detach's lines, or an invalid one, gives a sample without its facts (`invalid` says why)."""
     why = _why(m)
     if not why and not m.detach.whole():
-        why = ["detach: the driver's log has no Enter, restore or lock window (S3-A)"]
+        why = ["detach: the driver's log has no whole detach (Enter, restore, the TUI's own end)"]
     if why:
         return {'id': None, 'invalid': why}
-    dt = m.detach
-    send = None if dt.send_input is None else dict(zip(('command_id', 'start_mono_ns', 'response_mono_ns'),
-                                                       dt.send_input))
-    return {'id': f'{m.boot[0]}/{m.driver[0]}/{m.driver[1]}', 'tui': {'pid': m.tui[0], 'start_time': m.tui[1]},
-            'enter_mono_ns': dt.enter, 'exit_mono_ns': dt.exit, 'restore_mono_ns': dt.restore,
-            'lock': {'held_from_mono_ns': dt.lock_from, 'held_until_mono_ns': dt.lock_until},
-            'send_input': send, 'commands': [{'name': name, 'command_id': cid} for name, cid in dt.commands]}
+    dt, tui = m.detach, {'pid': m.tui[0], 'start_time': m.tui[1]}
+    mine = sorted((r for r in m.requests if r.command is not None and r.peer == m.tui[0]), key=lambda r: (r.start, r.seq))
+    return {'id': f'{m.boot[0]}/{m.tui[0]}/{m.tui[1]}', 'tui': tui, 'choice': dt.choice, 'poll': dt.poll,
+            'enter_mono_ns': dt.enter, 'entered_mono_ns': dt.entered, 'exit_mono_ns': dt.left, 'restore_mono_ns': dt.restore,
+            'exit': dt.code, 'signal': dt.signal,
+            'commands': [{'name': name, 'command_id': cid} for name, cid in dict.fromkeys(r.command for r in mine)]}
 
 
-def detach_verdict(runs: tuple) -> dict:
-    """tui_judge.detach_clause on the round: `runs` the five runs' models; each sample built here from its own model
-    (no sample travels apart from its run, R-402, R-503). OBSERVATION_INVALID when `runs` is not a tuple of models,
-    a run is invalid, or one process is a producer of two runs (r5 M4: a driver, a TUI or a proxy repeated, on one
-    boot): checked before any other field is read. The round's clocks are each run's (driver, proxy and lock
-    poller: the lock window is in the driver's log), so a run on another boot fails CLOCK_IDENTITY; the readers are
-    the first run's timer and renderer, no load agent."""
+def detach_verdict(runs: tuple, block: dict | None = None) -> dict:
+    """tui_judge.detach_clause on the round (S3-A R4): `runs` the eight runs' models, each sample built here from its own model (no
+    sample travels apart from its run, R-402, R-503); `block` what the round saw beside them: {locks {host, file, rows}, clock
+    (the lock poller's), turns [{tui, before, after}] (the Run's watermark read before each turn and after each end), parts}.
+    OBSERVATION_INVALID when `runs` is not a tuple of models, a run is invalid or has no whole detach, one TUI is in two runs
+    (r5 M4), the runs are not one driver's behind one proxy (its identity and its sealed files), a connection of that proxy
+    was made by no TUI of the round, or a run has not exactly one turn. The clocks are the runs', the driver's own proxy's and
+    the poller's, so a run on another boot fails CLOCK_IDENTITY; the readers are the driver and the first run's TUI, no agent."""
     if type(runs) is not tuple or not runs or any(type(m) is not Model for m in runs):
         return result('FAIL', 'OBSERVATION_INVALID', error=['detach.runs: a tuple of the runs\' models'])
-    problems = [f'detach.runs: run {k}: ' + '; '.join(why)[:200] for k, why in enumerate(map(_why, runs)) if why]
+    if type(block) is not dict or set(block) != {'locks', 'clock', 'turns', 'parts'} or type(block['turns']) is not list:
+        return result('FAIL', 'OBSERVATION_INVALID', error=['detach.block: no evidence of the block'])
+    samples = [detach_sample(m) for m in runs]
+    problems = [f'detach.runs: run {k}: ' + '; '.join(s['invalid'])[:200] for k, s in enumerate(samples) if 'invalid' in s]
     if not problems:
-        seen = {}
+        seen, tuis = {}, {m.tui[0] for m in runs}
         for k, m in enumerate(runs):
-            for role, process in (('driver', m.driver), ('TUI', m.tui), ('proxy', m.proxy)):
-                j = seen.setdefault((m.boot[0], *process), k)
-                if j != k:
-                    problems.append(f'detach.runs: runs {j} and {k} are not two runs: one {role}')
+            j = seen.setdefault((m.boot[0], *m.tui), k)
+            if j != k:
+                problems.append(f'detach.runs: runs {j} and {k} are not two runs: one TUI')
+            for role, mine, first in (('driver', m.driver, runs[0].driver), ('proxy', _relay(m), _relay(runs[0]))):
+                if mine != first:
+                    problems.append(f'detach.runs: runs 0 and {k} are not behind one {role}')
+        problems += [f'detach.runs: a connection of process {p}, which is no TUI of the round' for p in runs[0].peers if p not in tuis]
+        for s in samples:
+            turns = [t for t in block['turns'] if type(t) is dict and t.get('tui') == s['tui']]
+            if len(turns) != 1 or len(block['turns']) != len(runs):
+                problems.append(f'detach.block: TUI {s["tui"]["pid"]} has not one turn')
+            else:
+                s.update(before=turns[0].get('before'), after=turns[0].get('after'))
     if problems:
         return result('FAIL', 'OBSERVATION_INVALID', error=problems[:10])
     clock = {'boot_id': runs[0].boot[0], 'time_ns': runs[0].boot[1]}
-    clocks = {'driver': clock, 'proxy': clock, 'lock_poller': clock}
+    clocks = {'driver': clock, 'proxy': clock, 'lock_poller': block['clock']}
     for k, m in enumerate(runs):
         clocks[f'run-{k}'] = {'boot_id': m.boot[0], 'time_ns': m.boot[1]}
     readers = {'timer': {'pid': runs[0].driver[0], 'start_time': runs[0].driver[1]},
                'renderer': {'pid': runs[0].tui[0], 'start_time': runs[0].tui[1]}, 'agent': None}
-    return tui_judge.detach_clause([detach_sample(m) for m in runs], clocks, readers)
+    return tui_judge.detach_clause(samples, block['locks'], block['parts'], clocks, readers)
+
+
+def _relay(m: Model) -> tuple:
+    """The proxy of a run: its process and the bytes of its sealed files."""
+    return m.proxy, tuple(c for c in m.source.captures if c[0] in SEALED['proxy'])
 
 
 def input_samples(m: Model) -> dict:

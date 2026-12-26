@@ -196,7 +196,7 @@ def _events(both, run, witness, load) -> dict:
     except tui_path.Unplaced as exc:
         raise Unusable(str(exc)) from None
     start, _, _, stable, _ = run['attach']
-    got = tui_event.p95s(tui_path.event_rows(events, requests, run['shown'], tui_path.watermark(requests, start, stable),
+    got = tui_event.p95s(tui_path.event_rows(events, requests, run['shown'], tui_path.watermark(requests, start, stable, frozenset()),
                                              run['driver'], run['tui'], run['proxy'], run['boot']), witness, load)
     if 'broken' in got:
         raise Unusable(f'the events: {got["broken"]}')
