@@ -35,6 +35,7 @@ import release
 import rss_poll
 import setup
 import tui_bind
+import tui_event
 import tui_judge
 import tui_path
 import tui_setup
@@ -51,7 +52,7 @@ IDLE_S = 10.5
 PHASE_RESERVE_S, CLEANUP_S = 20, 90  # the phase's own end; this round's cleanup (a cancellation waits up to 60 s)
 INTERRUPTED_S = 3                    # a stopped phase gives its leader 5 s (phases.STOP_GRACE)
 LEAST_S = 120                        # plan section 7's lower estimate: with less left nothing starts
-JUDGED = ('input', 'rss', 'markers', 'anchors', 'cache')
+JUDGED = ('input', 'event', 'rss', 'markers', 'anchors', 'cache')
 
 
 class Refused(Exception):
@@ -132,7 +133,7 @@ class Round:
     def judge(self, model, nonce):
         """The clauses on the bound run, the round's identities and clocks as the run's logs give them."""
         sampled = None if model.invalid else _sampled(self.files, self.seen.get('host'), _process(*model.tui))
-        self.clauses.update(judged(model, self.seen, sampled, nonce))
+        self.clauses.update(judged(model, self.seen, sampled, nonce, tui_event.read(self.files)))
         if not model.invalid:
             clock = dict(zip(('boot_id', 'time_ns'), model.boot))
             self.clocks.update(driver=clock, proxy=clock, sampler=sampled and sampled[1]['clock'])
@@ -357,6 +358,7 @@ def drive(chain, d, plan, ledger, seen, files, idle_s=IDLE_S, **kw):
             for n, size in enumerate(judge.TERMINAL_SIZES, 1)]
     todo.append((f'hold-{judge.TERMINAL_SIZES[-1]}-1.json', lambda: idle(chain, d, done, seen, idle_s)))
     attach(chain, d, todo, ledger, seen, files, scenario='t10-block', expectations=plan, **kw)
+    files.update(chain.witness())           # the Run's stream and its loads as this process saw them, for the event clause
 
 
 def attach(chain, d, todo, ledger, seen, files, n=TUI_N, watch=None, **options):
@@ -608,14 +610,16 @@ def search_facts(cache) -> dict:
     return dict(requests=len(search), in_flight_peak=peak(search), with_pages_in_flight_peak=peak(search + pages), invalid=[])
 
 
-def judged(model, seen, sampled, nonce) -> dict:
-    """The five clauses of this round on the sealed model. A run the driver did not end well passes none."""
+def judged(model, seen, sampled, nonce, witness) -> dict:
+    """The six clauses of this round on the sealed model; `witness`: tui_event.read of the round's files. A run the driver did
+    not end well passes none."""
     pace = tui_judge.pace_clause(tui_path.pace_facts(model))
     given = tui_path.input_verdict(model)
     if given['status'] == 'PASS' and pace['status'] != 'PASS':
         given = dict(given, status='FAIL', reason=pace['reason'])
     out = dict(
         input=dict(given, pace=pace, paced=tui_judge.paced_figures(model.paced if not model.invalid else ())),
+        event=tui_event.clause(tui_path.event_facts(model), witness),
         rss=rss_clause(model, seen, sampled),
         markers=tui_judge.marker_clause(dict(tui_path.marker_facts(model), nonce=nonce)),
         anchors=tui_judge.anchor_clause(tui_path.anchor_facts(model)),

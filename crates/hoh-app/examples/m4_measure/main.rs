@@ -211,8 +211,12 @@ fn agent(args: &Args) -> R {
         .open(args.get("record")?)?;
     file.write_all(format!("{record}\n").as_bytes())?;
     drop(file);
+    if args.flag("release") {
+        // S3-A R2: the orchestrator reads from /proc who this process is before its first line, then lets it go.
+        wait_file(Path::new(args.get("release")?), Duration::from_secs(30))?;
+    }
     let mut out = std::io::stdout().lock();
-    parts::emit_load(
+    let emitted = parts::emit_load(
         &mut out,
         args.num("rate")?,
         args.num("count")?,
@@ -220,6 +224,20 @@ fn agent(args: &Args) -> R {
         args.get("session")?,
         load,
     )?;
+    if args.flag("ledger") {
+        let rows: Vec<_> = emitted
+            .iter()
+            .map(|e| {
+                [
+                    i64::try_from(e.k).unwrap_or(0),
+                    e.deadline_ns,
+                    e.emit_ns,
+                    e.flushed_ns,
+                ]
+            })
+            .collect();
+        write_json(Path::new(args.get("ledger")?), &json!(rows))?;
+    }
     Ok(())
 }
 

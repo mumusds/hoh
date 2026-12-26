@@ -404,16 +404,6 @@ fn marker_on(row: &str, m: &Marker) -> Option<String> {
     row.get(from..from + m.text.len()).map(str::to_owned)
 }
 
-/// The latest event a screen shows: the number after the count in its status row, `事件 N · #seq` (app.rs paint_standard).
-fn event(f: &Frame) -> Option<u64> {
-    let (count, rest) = f.rows.last()?.split_once("事件 ")?.1.split_once(" · #")?;
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    count.parse::<u64>().ok()?;
-    rest[..end].parse().ok()
-}
-
 /// What a `sight` line says of its frame: the screen row, the text there, its offset in the block, the latest event shown.
 struct Place {
     row: usize,
@@ -658,7 +648,7 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
                 row: b.at,
                 text: body_text(&f.rows[b.at])?.to_owned(),
                 offset: b.offset,
-                event: event(f)?,
+                event: f.event_seq()?,
             };
             Some((*seq, place))
         });
@@ -737,7 +727,7 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
                 row: at,
                 text: marker_on(shown, marker)?,
                 offset: i * ROW + shown.find("M4T10-")? as u64,
-                event: event(f)?,
+                event: f.event_seq()?,
             })
         })?;
         self.sight(of, "page", Some(&marker.name), &place);
@@ -767,7 +757,7 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
                 row,
                 text: marker_on(&f.rows[row], marker)?,
                 offset,
-                event: event(f)?,
+                event: f.event_seq()?,
             })
         })?;
         self.sight(of, "search", Some(&marker.name), &place);
@@ -1719,6 +1709,15 @@ mod tests {
             *longest < SECOND,
             "a frame waited {longest} ns for its parse"
         );
+        // Each frame says which event it shows (the fake draws 150 more than its count), and it never falls.
+        let shown: Vec<_> = view
+            .kind("frame")
+            .iter()
+            .map(|f| f["event_seq"].as_u64())
+            .collect();
+        assert_eq!(shown.first(), Some(&Some(151)));
+        assert_eq!(shown.last(), Some(&Some(151 + 120 + 160)));
+        assert!(shown.is_sorted() && !shown.contains(&None), "{shown:?}");
     }
 
     /// The idle hold's one answer is exactly its id. Another one, one that brings anything more (a time would be evidence of

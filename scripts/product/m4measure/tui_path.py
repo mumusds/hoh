@@ -306,8 +306,8 @@ TEXT_MAX = 8192
 @dataclass(frozen=True)
 class Field:
     """One declared field: `kind` int (lo..hi), str (at most TEXT_MAX, its grammar), bool, enum (values), query
-    (str -> str), names (a list of str), range ([first, last or null]), cell ([row, column]); nullable: null is one of
-    its values. Every declared field is required."""
+    (str -> str), names (a list of str), range ([first, last or null]), cell ([row, column]), marker ([k, emit]);
+    nullable: null is one of its values. Every declared field is required."""
     name: str
     kind: str
     nullable: bool = False
@@ -363,7 +363,11 @@ GRAMMAR = {
                          REQUEST),                           # a response head forwarded whole (B4: its framing)
         'body': Kind((F('offset', 'int', lo=1),), RESPONSE),         # its body bytes forwarded so far (dechunked)
         'event': Kind((F('id', 'str', nullable=True), F('data_bytes', 'int'), F('json', 'bool'),
-                       F('text_bytes', 'int')), RESPONSE),  # an SSE event completed by the last forwarded bytes
+                       F('text_bytes', 'int'),              # an SSE event completed by the last forwarded bytes
+                       # What its JSON says of itself (S3-A R1): its seq, whose it is, and its load marker [k, emit].
+                       F('event_seq', 'int', nullable=True, hi=I63), F('run', 'str', nullable=True),
+                       F('attempt', 'str', nullable=True), F('event', 'str', nullable=True),
+                       F('native', 'str', nullable=True), F('marker', 'marker', nullable=True)), RESPONSE),
         'body_end': Kind((F('items', 'int', nullable=True), F('watermark', 'int', nullable=True, hi=I63),
                           F('wire_bytes', 'int'), F('decoded_bytes', 'int')),
                          RESPONSE),                          # the body's last byte (and trailers) forwarded
@@ -392,7 +396,8 @@ GRAMMAR = {
         'input': Kind((F('key', 'str'), F('expected', 'str'), F('single_line', 'bool')), ('phase',)),  # before write
         'out': Kind((F('read_ns', 'int', hi=I63), F('offset', 'int', lo=1)),),  # a chunk parsed (offset: bytes)
         'frame': Kind((F('end', 'enum', values=('show_cup', 'hide')), F('size', 'str', grammar=SIZE),
-                       F('cursor', 'cell'), F('editor', 'str')), ('input', 'phase')),  # a frame end of the last chunk
+                       F('cursor', 'cell'), F('editor', 'str'),   # a frame end of the last chunk
+                       F('event_seq', 'int', nullable=True, hi=I63)), ('input', 'phase')),   # its status field's #S
         'outcome': Kind((F('status', 'enum', values=('seen', 'late', 'premature')),), ('frame',)),
         'timeout': Kind((), ('input',)),
         'settle': Kind((F('outcome', 'enum', values=('quiet', 'cap', 'eof')),   # quiet: the last out line's stamp
@@ -449,6 +454,8 @@ def _ok(f: Field, value) -> bool:
     if kind == 'range':
         return isinstance(value, list) and len(value) == 2 and _is_int(value[0]) and 0 <= value[0] <= U64 \
             and (value[1] is None or (_is_int(value[1]) and value[0] <= value[1] <= U64))
+    if kind == 'marker':
+        return isinstance(value, list) and len(value) == 2 and all(_is_int(v) and 1 <= v <= I63 for v in value)
     if kind == 'cell':
         return isinstance(value, list) and len(value) == 2 and all(_is_int(v) and 0 <= v <= 65535 for v in value)
     raise ValueError(f'undeclared field kind {kind}')
@@ -532,7 +539,8 @@ def load(raw: list, producer: str) -> tuple[tuple, tuple]:
 # -- P5: the corruptions the grammar generates (a test instrument: it reads only BASE and GRAMMAR) ----------------------
 def _wrong_type(f: Field):
     """A value of another JSON type than the field's declared kind."""
-    return {'int': 'x', 'str': 1, 'bool': 1, 'enum': 1, 'query': [], 'names': {}, 'range': 'x', 'cell': 'x'}[f.kind]
+    return {'int': 'x', 'str': 1, 'bool': 1, 'enum': 1, 'query': [], 'names': {}, 'range': 'x', 'cell': 'x',
+            'marker': 'x'}[f.kind]
 
 
 def _out_of_range(f: Field) -> tuple:
@@ -554,6 +562,8 @@ def _out_of_range(f: Field) -> tuple:
         return ([1, 0],)
     if kind == 'cell':
         return ([0, 65536],)
+    if kind == 'marker':
+        return ([0, 1], [1, I63 + 1])
     raise ValueError(f'undeclared field kind {kind}')
 
 
@@ -622,15 +632,21 @@ class Request:
 @dataclass(frozen=True)
 class Event:
     """One SSE event inside its response's body bytes: its request, its seq (its id), the public text it carried, when the
-    proxy logged it (after forwarding its last byte). The write that forwarded that byte lies in (since, by]: a relay thread
-    writes, then logs the `body` line, then the events that body completed, so `by` is that `body` line and `since` the one
-    before it in the response, or the request's line for the first (E7)."""
+    proxy logged it (after forwarding its last byte); whose event it is, its kind, its item's native id and the load marker
+    (k, emit) at the start of its public text, each None where the event has none (S3-A R1). The write that forwarded that
+    byte lies in (since, by]: a relay thread writes, then logs the `body` line, then the events that body completed, so `by`
+    is that `body` line and `since` the one before it in the response, or the request's line for the first (E7)."""
     request: int
     seq: int
     text_bytes: int
     at: int
     since: int
     by: int
+    run: str | None
+    attempt: str | None
+    kind: str | None
+    native: str | None
+    marker: tuple | None
 
 
 @dataclass(frozen=True)
@@ -663,6 +679,16 @@ class Sight:
     block: str
     offset: int
     event: int
+
+
+@dataclass(frozen=True)
+class Shown:
+    """One complete frame as the event clause reads it (S3-A R1): its size, its own stamp, taken after its parse, its chunk's
+    read time (a diagnostic) and the seq its status field names (None: the field is not there whole)."""
+    size: str
+    frame: int
+    read: int
+    event: int | None
 
 
 @dataclass(frozen=True)
@@ -732,6 +758,7 @@ class Model:
     detach: Detach | None = None
     sights: tuple = ()                 # (Sight, ...) in log order (t10-block)
     paced: tuple = ()                  # ((size, ((slot, start, answer), ...)), ...): the inputs on the schedule, seen or not
+    shown: tuple = ()                  # (Shown, ...): every complete frame, in log order
 
     def __post_init__(self, seal):
         if seal is not _SEAL:
@@ -741,7 +768,7 @@ class Model:
         raise TypeError('a Model has no subclass (C20)')
 
 
-_RECORDS = (Model, Source, Attach, Request, Event, Sample, Detach, Sight)      # what a model is made of, with the types below
+_RECORDS = (Model, Source, Attach, Request, Event, Sample, Detach, Sight, Shown)   # what a model is made of, with the types below
 
 
 def _canonical(value) -> bytes:
@@ -940,9 +967,12 @@ class _Proxy:
             self.bad(line, f'event {seq}: not after its stream\'s previous event and its `after`')
         if line['json'] is not True or line['text_bytes'] > line['data_bytes']:
             self.bad(line, 'an event whose data is not JSON or holds more text than data')
+        if line['event_seq'] != seq:
+            self.bad(line, f'event {seq}: its data names the seq {line["event_seq"]}')
         p['last_event'] = seq
         self.events.append(Event(request=p['request'], seq=seq, text_bytes=line['text_bytes'], at=line.mono_ns,
-                                 since=p['wrote'][0], by=p['wrote'][1]))
+                                 since=p['wrote'][0], by=p['wrote'][1], run=line['run'], attempt=line['attempt'],
+                                 kind=line['event'], native=line['native'], marker=line['marker']))
 
     def on_body_end(self, line):
         p = self.response_of(line)
@@ -1071,6 +1101,7 @@ class _Driver:
         self.confirmed = []
         self.settles = {}            # settled line seq -> settle line
         self.sights = []             # [(phase line, the input before it, sight line)]
+        self.shown = []              # [Shown]: every frame
         self.lock = []
 
     def bad(self, line: Line, why: str):
@@ -1166,6 +1197,7 @@ class _Driver:
         if line['size'] != self.phases[-1][0]['size'] and (self.awaiting is None or self.awaiting['key'] != 'resize'):
             self.bad(line, 'a frame of another size')
         self.frames[line.seq] = (len(self.frames) + 1, self.last_out)
+        self.shown.append(Shown(size=line['size'], frame=line.mono_ns, read=self.last_out['read_ns'], event=line['event_seq']))
         self.last_frame = line.seq
 
     def on_outcome(self, line):
@@ -1255,6 +1287,8 @@ class _Driver:
             self.bad(line, 'a marker without its name or its key, or an anchor with one')
         if line['row'] >= int(frame['size'].split('x')[1]):
             self.bad(line, 'a row outside the screen')
+        if line['event_seq'] != frame['event_seq']:
+            self.bad(line, 'a sight that names another event than its frame')
         self.sights.append((phase, action, line))
 
     def on_enter(self, line):
@@ -1328,7 +1362,8 @@ class _Driver:
                                        text=s['text'], block=s['block'], offset=s['grapheme_offset'], event=s['event_seq'])
                                  for phase, action, s in self.sights),
                     paced=tuple((phase['size'], tuple((slot, i.mono_ns, self.answered(i)) for slot, i in _paced(inputs)))
-                                for phase, inputs in self.phases if _paced(inputs)))
+                                for phase, inputs in self.phases if _paced(inputs)),
+                    shown=tuple(self.shown))
 
     def answered(self, line):
         """The stamp of the frame of an input's outcome; None: it timed out."""
@@ -1364,6 +1399,12 @@ def _at_detach(requests: tuple, dt: Detach) -> Detach:
     return replace(dt, commands=tuple(dict.fromkeys(near)), send_input=send)
 
 
+def watermark(requests: tuple, start: int, stable: int):
+    """The watermark of the attach's getRun, the first one started in its window; None without one."""
+    runs = [r for r in requests if r.kind == 'run' and start <= r.start <= stable and r.status == 200]
+    return runs[0].watermark if runs else None
+
+
 def derive(proxy_raw: list, driver_raw: list) -> dict:
     """THE derivation (DC-T10S2B-OBS r4 P2): the proxy's and the driver's logs (their replay journals) through
     `load`'s generic invariants, then R4's table over the lifecycle lines and both logs (tui_rules.R4: one boot and time
@@ -1391,13 +1432,12 @@ def derive(proxy_raw: list, driver_raw: list) -> dict:
         requests, events = p.model()
         run = d.model()
         start, first, read, stable, child = run['attach']
-        runs = [r for r in requests if r.kind == 'run' and start <= r.start <= stable and r.status == 200]
-        head_seq = runs[0].watermark if runs else None
         attach = Attach(start=start, first_screen=first, first_screen_read=read, stable=stable, child_pid=child,
-                        head_seq=head_seq)
+                        head_seq=watermark(requests, start, stable))
         return dict(driver=run['driver'], tui=run['tui'], proxy=run['proxy'], boot=run['boot'], attach=attach,
                     requests=requests, events=events, sent=run['sent'], samples=run['samples'],
-                    detach=_at_detach(requests, run['detach']), sights=run['sights'], paced=run['paced'])
+                    detach=_at_detach(requests, run['detach']), sights=run['sights'], paced=run['paced'],
+                    shown=run['shown'])
     except Unplaced as exc:
         return _invalid(*found, str(exc))
     except (TypeError, ValueError, KeyError, AttributeError, IndexError, RecursionError) as exc:
@@ -1780,3 +1820,25 @@ def pace_facts(m: Model) -> dict:
             'span_ns': last - first, 'events': len([t for t in at if first <= t <= last]),
             **load_under(m.events, first, last if answer is None else answer)})
     return {'sizes': sizes, 'invalid': why}
+
+
+def event_rows(events: tuple, shown: tuple, head, driver: tuple, tui: tuple, proxy: tuple, boot: tuple) -> dict:
+    """What tui_event reads of one run, whichever arm of the A/B it is (tui_perturb has no Model): the events forwarded to
+    the client in log order, each with the bounds of its write, every complete frame, the attach's watermark, who the outer
+    timer, the renderer and the proxy are, and the clock both logs carry."""
+    who = {name: {'pid': v[0], 'start_time': v[1]} for name, v in (('timer', driver), ('renderer', tui), ('proxy', proxy))}
+    return {'head': head, 'events': [
+        {'seq': e.seq, 'run': e.run, 'attempt': e.attempt, 'event': e.kind, 'native': e.native, 'marker': e.marker,
+         'since_mono_ns': e.since, 'by_mono_ns': e.by} for e in events], 'frames': [
+        {'size': f.size, 'mono_ns': f.frame, 'read_mono_ns': f.read, 'event_seq': f.event} for f in shown],
+        **who, 'clock': {'boot_id': boot[0], 'time_ns': boot[1]}, 'invalid': []}
+
+
+def event_facts(m: Model) -> dict:
+    """tui_event's facts of the run, `event_rows`; or {invalid}. An event's reference and the load's own records are not in
+    these logs: they come from the caller (tui_setup.CloneChain.witness)."""
+    why = _why(m)
+    if why:
+        return {'head': None, 'events': [], 'frames': [], 'timer': None, 'renderer': None, 'proxy': None, 'clock': None,
+                'invalid': why}
+    return event_rows(m.events, m.shown, m.attach.head_seq, m.driver, m.tui, m.proxy, m.boot)

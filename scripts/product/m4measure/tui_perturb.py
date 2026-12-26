@@ -29,6 +29,7 @@ from pathlib import Path
 
 import judge
 import lifecycle
+import tui_event
 import tui_judge
 import tui_path
 import tui_rules
@@ -43,14 +44,14 @@ RATE_WINDOW = 500      # D2: non-overlapping groups, diagnostic only.
 _DEFAULT_PAIRS = object()
 # Student's t, one-sided 95%, keyed by sample size (df = n - 1). Fixed design choices only.
 T95 = {6: 2.015048373, 12: 1.795884819, 24: 1.713871528, 36: 1.689572458, 48: 1.677926722}
-BLOCK_DIFF_NS = 50_000_000  # Q13: the event bound on first-screen p95 for each kind, in both directions
+BLOCK_DIFF_NS = 50_000_000  # Q13: the event bound, in both directions: first-screen p95 of each kind, loaded event p95 (DC-S3A R1)
 P95_DIFF_NS = 10_000_000     # the input p95 difference at most, either way (A1.8: 10% of AC-015-05's 100 ms)
 RATE_DROP = 0.05             # the input rate's drop at most (A1.8)
 LOG_LIMIT = -math.log(1 - RATE_DROP)
 EVERY_S = 0.02               # the watch's period
 ENDED_S = 60                 # both producers' end after the driver's exit file, at most
 LOGS = {'proxy': 'proxy.jsonl', 'driver': 'driver.jsonl'}
-NOT_YET = {'status': 'NOT_RUN', 'reason': 'S3-A'}   # an event's time to the screen needs its marker
+NOT_YET = {'status': 'NOT_RUN', 'reason': 'S3-A'}   # the merge windows need the host's own lines (DC-S3A R3)
 LAST = {'proxy': 'swap_back', 'driver': 'proxy_exit'}   # the last line before each producer's write-out
 
 
@@ -137,17 +138,20 @@ def unpaced_order(arm: int, repeats: int) -> list[str]:
     return [setting for i in range(repeats) for setting in (ARMS if (arm + i.bit_count()) % 2 else ARMS[::-1])]
 
 
-def loaded_facts(unpaced: list[Path], session: Path, capture: str, watches: dict, inputs: int, *, arm: int, design: str) -> dict:
+def loaded_facts(unpaced: list[Path], session: Path, capture: str, watches: dict, inputs: int, witness, *,
+                 arm: int, design: str) -> dict:
     """The numbers of one arm of the loaded A/B (S2-C, plan section 6), from the live journals of all its runs, or Unusable:
 
     - `unpaced`: whole edit units, each input sent once the one before it was seen, inside one burst a size:
       p95 and rate, as `facts` gives them, and in a study the rates of complete 500-input groups;
     - `paced`: the scenario t10-block's inputs on their schedule under its bursts: p95, lateness and real rate;
     - `paging`: the same run's attach to its first screen, its Home and End before the load, its page keys under it: one p95
-      over all of them.
+      over all of them;
+    - `event_p95`: the same run's events, emit to first frame that shows them, a size, by the round's own reader
+      (tui_event.p95s) with that session's `witness`.
 
-    All runs' inputs of a size lie inside their load by the proxy's event lines (tui_judge.pace_clause's own rule). What
-    needs an event's marker on the screen is not run before S3-A."""
+    All runs' inputs of a size lie inside their load by the proxy's event lines (tui_judge.pace_clause's own rule). The merge
+    windows are not run before their own package."""
     def read(path, setting):
         watch = watches[path.name]
         both, run, measured = _read(path, setting, watch)
@@ -181,18 +185,35 @@ def loaded_facts(unpaced: list[Path], session: Path, capture: str, watches: dict
         raise Unusable('no page of the session')
     screen = run['attach'][1] - run['attach'][0]
     out['paging'] = dict(first_screen_ns=screen, pages=len(pages), p95_ns=judge.p95([screen, *pages]))
-    return dict(out, watched=session_watch, event_p95=dict(NOT_YET), merge_windows=dict(NOT_YET))
+    return dict(out, watched=session_watch, event_p95=_events(both, run, witness), merge_windows=dict(NOT_YET))
+
+
+def _events(both, run, witness) -> dict:
+    """{size: {count, p95_ns}} of the session's events, or Unusable with the reader's own reason."""
+    requests, events = _proxy(both).model()
+    start, _, _, stable, _ = run['attach']
+    got = tui_event.p95s(tui_path.event_rows(events, run['shown'], tui_path.watermark(requests, start, stable), run['driver'],
+                                             run['tui'], run['proxy'], run['boot']), witness)
+    if 'broken' in got:
+        raise Unusable(f'the events: {got["broken"]}')
+    return got
+
+
+def _proxy(both):
+    """The proxy's one pass over its log, or Unusable."""
+    proxy = tui_path._Proxy(both.proxy)
+    try:
+        proxy.run()
+    except tui_path.Unplaced as exc:
+        raise Unusable(str(exc)) from None
+    return proxy
 
 
 def _covered(both, spans: dict) -> dict:
     """tui_judge.pace_clause on the load under each size's inputs (`spans`: how many, the first and the last one's start, the
     last one's answer), bounded as the round's is (tui_path.load_under on the proxy's one pass); Unusable when it does not
     pass."""
-    proxy = tui_path._Proxy(both.proxy)
-    try:
-        proxy.run()
-    except tui_path.Unplaced as exc:
-        raise Unusable(str(exc)) from None
+    proxy = _proxy(both)
     got = tui_judge.pace_clause(dict(invalid=[], sizes=[
         dict(size=size, inputs=inputs, span_ns=last - first, **tui_path.load_under(proxy.events, first, end))
         for size, (inputs, first, last, end) in spans.items()]))
@@ -279,6 +300,16 @@ def _row(pair, scenario, size, on, off, **extra):
     return row
 
 
+def _event_row(pair, size, on, off):
+    """One pair's event p95 at one size, both arms' over a whole load."""
+    for x in (on, off):
+        if type(x['count']) is not int or x['count'] < judge.MIN_SAMPLES_PER_SIZE \
+                or type(x['p95_ns']) is not int or x['p95_ns'] < 0:
+            raise Unusable('event: invalid p95')
+    diff = on['p95_ns'] - off['p95_ns']
+    return dict(pair=pair, scenario='event', size=size, p95_diff_ns=diff, p95_within=abs(diff) <= BLOCK_DIFF_NS)
+
+
 def _verdict(rows, rates):
     statuses = {rate['status'] for rate in rates.values()}
     if 'OUTSIDE' in statuses or not all(r['p95_within'] for r in rows):
@@ -357,6 +388,7 @@ def _loaded(arms: list, repeats: int, design: str) -> dict:
             _check_load(off)
             for size in judge.TERMINAL_SIZES:
                 rows.append(_row(pair, 'paced', size, on['paced'][size], off['paced'][size]))
+                rows.append(_event_row(pair, size, on['event_p95'][size], off['event_p95'][size]))
             rows.append(_row(pair, 'paging', None, on['paging'], off['paging']))
         for index, arm in enumerate(arms, 1):
             rows.extend(_unpaced_rows(arm, index, repeats))
@@ -376,14 +408,15 @@ def loaded_study(arms: list, repeats: int) -> dict:
 
 
 def loaded_verdict(arms: list, pairs: int = PAIRS) -> dict:
-    """Paced inputs and paging across the three arm pairs, unpaced drops only between neighbours on one host."""
+    """Paced inputs, events and paging across the three arm pairs, unpaced drops only between neighbours on one host."""
     repeats = loaded_repeats()
     if type(pairs) is not int or pairs != PAIRS:
         raise Unusable('expected three loaded pairs')
     data = _loaded(arms, repeats, 'judge')
     rates = {size: rate_bound(data['variance'][size]['means']) for size in judge.TERMINAL_SIZES}
-    return dict(_verdict(data['rows'], rates), variance=data['variance'],
-                event_p95=dict(NOT_YET), merge_windows=dict(NOT_YET))
+    said = _verdict(data['rows'], rates)
+    return dict(said, bounds=dict(said['bounds'], event_p95_diff_ns=BLOCK_DIFF_NS), variance=data['variance'],
+                merge_windows=dict(NOT_YET))
 
 
 def _block_facts(run, plan, inputs, measured):

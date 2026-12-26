@@ -948,7 +948,7 @@ class T10S2BR6CF2StopOrder(unittest.TestCase):
         report = json.loads((captured(self) / 'replay.json').read_bytes())
         logs = {'proxy': report['journal'], 'driver': report['driver']['journal']}
         at = [next(x for x in logs[half] if x['kind'] == kind)['mono_ns'] for half, kind, _ in STEPS]
-        self.assertEqual([b - a for a, b in zip(at, at[1:])], [10_183_717, 317_829, 115_079, 14_877_665, 5_006_089])
+        self.assertEqual([b - a for a, b in zip(at, at[1:])], [10_168_899, 74_695, 63_344, 8_544_631, 11_657_611])
         self.assertEqual(placed(logs['proxy'], logs['driver']).invalid, ())
 
     def test_s2b_r6cf2_r2051_the_docs_name_each_step_at_its_producers_line(self):

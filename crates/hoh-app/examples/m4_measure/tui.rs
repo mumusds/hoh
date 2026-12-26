@@ -1009,7 +1009,7 @@ impl<'e, E: Env> Section<'e, E> {
                 "frame",
                 of,
                 json!({"end": frame.end.name(), "size": frame.size.name(),
-                       "cursor": [frame.cursor.0, frame.cursor.1], "editor": frame.editor_row()}),
+                       "cursor": [frame.cursor.0, frame.cursor.1], "editor": frame.editor_row(), "event_seq": frame.event_seq()}),
             );
             out.push((frame, seq, at));
         }

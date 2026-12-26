@@ -134,6 +134,24 @@ impl Frame {
             .unwrap_or_default()
     }
 
+    /// The seq of the newest event the client applied, as the status row's own field says it (S3-A R1): ` <mode> │ 事件 N · #S `
+    /// or `已载入事件` (app.rs draws it at the row's start and goes on after it, so a blank follows the number). None: no such
+    /// field, or one the row's end cut. No other row, and nothing else in this one, is ever read for it.
+    pub fn event_seq(&self) -> Option<u64> {
+        let number = |s: &str| {
+            (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| s.parse::<u64>().ok())?
+        };
+        let (mode, rest) = self.rows.last()?.strip_prefix(' ')?.split_once(" │ ")?;
+        if mode.is_empty() || mode.contains(' ') {
+            return None;
+        }
+        let field = rest.strip_prefix("已载入").unwrap_or(rest);
+        let (count, rest) = field.strip_prefix("事件 ")?.split_once(" · #")?;
+        number(count)?;
+        number(rest.split_once(' ')?.0)
+    }
+
     /// The frame as the tests read it: its index, size, every row, the cursor, the rows a check compares.
     #[cfg(test)]
     pub fn state(&self) -> serde_json::Value {
@@ -1182,5 +1200,55 @@ mod tests {
             assert_eq!(holds, at, "{predicate:?}");
             assert_eq!(predicate.text(), text);
         }
+    }
+
+    /// S3-A R1: a frame's seq is the status row's own field, whole, and nothing else: no editor text, no row of the body, no
+    /// hint, no number the row's end cut (`#100486` of 1004863 would end an earlier event's wait).
+    #[test]
+    fn t10s3a_the_status_field_alone_names_a_frames_seq() {
+        let of = |rows: &[&str]| {
+            Frame {
+                index: 1,
+                size: Size { cols: 80, rows: 24 },
+                rows: rows.iter().map(|r| (*r).to_owned()).collect(),
+                cursor: (0, 0),
+                clears: 0,
+                end: End::ShowCup,
+            }
+            .event_seq()
+        };
+        let editor = "> 事件 7 · #999 ";
+        for (status, seq) in [
+            (" BUILD │ 事件 12 · #1004863 │ Enter 发送", Some(1_004_863)),
+            (
+                " BUILD │ 已载入事件 12 · #163 · 已跟到 160 │ Enter 发送",
+                Some(163),
+            ),
+            (
+                " BUILD │ 已载入事件 12 · #163 · stale [~] │ Enter",
+                Some(163),
+            ),
+            // Cut at the row's end: more digits, or none, may follow.
+            (" BUILD │ 已载入事件 12 · #100486", None),
+            (" BUILD │ 已载入事件 12 · #", None),
+            (" BUILD │ 已载入事件 12", None),
+            // Not the field: another place in the row, another word, no number, a number of more than digits.
+            (" BUILD │ host READY │ 事件 12 · #163 │ x", None),
+            (" 选择 Run │ 事件 12 · #163 │ x", None),
+            ("事件 12 · #163 │ x", None),
+            (" BUILD │ 载入中事件 12 · #163 │ x", None),
+            (" BUILD │ 事件 x · #163 │ x", None),
+            (" BUILD │ 事件 12 · #16a │ x", None),
+            (" BUILD │ 事件 12 · #+163 │ x", None),
+            (" BUILD │ 事件 12 · #99999999999999999999 │ x", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                of(&["top", "事件 1 · #888 x", editor, status]),
+                seq,
+                "{status:?}"
+            );
+        }
+        assert_eq!(of(&[]), None);
     }
 }

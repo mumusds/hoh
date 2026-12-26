@@ -110,12 +110,13 @@ pub fn parse_marker(text: &str) -> Option<(u64, i64)> {
     Some((k, emit.parse().ok()?))
 }
 
-/// One pacing record of the agent: line `k`, its deadline and the time read just before it was written.
+/// One pacing record of the agent: line `k`, its deadline, the time read just before it was written and the one after its flush.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Emitted {
     pub k: u64,
     pub deadline_ns: i64,
     pub emit_ns: i64,
+    pub flushed_ns: i64,
 }
 
 /// Write `count` load lines to `out` at `rate` lines/s on absolute deadlines `start + k * period`: each emit time is
@@ -146,6 +147,7 @@ pub fn emit_load(
             k,
             deadline_ns: deadline,
             emit_ns,
+            flushed_ns: mono_ns(),
         });
     }
     Ok(emitted)
