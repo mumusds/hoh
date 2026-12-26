@@ -1181,13 +1181,64 @@ fn t10s2c_reaches_in_workspace_and_focus_on_a_real_pty() -> R {
     // frame of its size. 400 events are no 1000, and that is all the clause says against them.
     let event = &out["judged"]["event"];
     assert_eq!(event["reason"], "SAMPLE_COUNT", "{event}");
+    events_shown(event, &out["event_states"])?;
+    Ok(())
+}
+
+/// What the component row has to have shown of its events (`states`: component.py `states`), or what it has not.
+fn events_shown(event: &Value, _states: &Value) -> Result<(), String> {
     for size in ["80x24", "180x40"] {
         let measured = &event["measured"][size];
-        assert_eq!(measured["sent"], 400, "{event}");
-        assert!(int(&measured["frames"]) > 100, "{event}");
-        assert!(int(&measured["read_p95_ns"]) > 0, "{event}");
+        if measured["sent"] != 400 || int(&measured["read_p95_ns"]) <= 0 {
+            return Err(format!("{size}: not the scenario's events: {event}"));
+        }
+        if int(&measured["frames"]) <= 100 {
+            return Err(format!("{size}: too few frames: {event}"));
+        }
     }
     Ok(())
+}
+
+/// FLAKE-123: on a busy machine the row had every one of its 400 events a size on 83 and 100 frames, and failed for the
+/// number of frames alone (the record of 2026-12-26, s3a-p1fix1/slot1.reach.log). What must have been shown decides.
+#[test]
+fn t10s3a_f2_the_events_shown_are_judged_by_their_states_not_by_a_count_of_frames() {
+    let event = |shown: i64, frames: [i64; 2]| {
+        json!({"counts": {"80x24": 400, "180x40": shown}, "measured": {
+            "80x24": {"sent": 400, "late_at_source_ns": 9_034_125, "frames": frames[0], "read_p95_ns": 373_766_205},
+            "180x40": {"sent": 400, "late_at_source_ns": 7_435_046, "frames": frames[1], "read_p95_ns": 130_388_421}}})
+    };
+    // [k, its emit, when the first frame that names line k or a later one was read]: `held` lines waited until `until`.
+    let states = |held: &[i64], until: i64| {
+        let rows = |held: &[i64]| -> Vec<Value> {
+            [1, 100, 200, 300, 400]
+                .map(|k| {
+                    let emit = 1_000_000_000 + (k - 1) * 25_000_000;
+                    let read = if held.contains(&k) {
+                        until
+                    } else {
+                        emit + 130_000_000
+                    };
+                    json!([k, emit, read])
+                })
+                .to_vec()
+        };
+        json!({"80x24": rows(&[]), "180x40": rows(held)})
+    };
+    let said = events_shown(&event(400, [83, 100]), &states(&[], 0));
+    assert_eq!(said, Ok(()), "every event was shown, in time and in order");
+    // The field that stood still for the whole burst, or from its first line on, and then named the last one.
+    let end = 1_000_000_000 + 400 * 25_000_000;
+    for held in [&[1, 100, 200, 300, 400][..], &[100, 200, 300], &[300]] {
+        let said = events_shown(&event(400, [120, 120]), &states(held, end));
+        assert!(said.is_err(), "a field that stood still over {held:?}");
+    }
+    assert!(events_shown(&event(399, [120, 120]), &states(&[], 0)).is_err());
+    let mut last = states(&[], 0);
+    last["180x40"][4][2] = Value::Null;
+    assert!(events_shown(&event(400, [120, 120]), &last).is_err());
+    last["180x40"] = json!([]);
+    assert!(events_shown(&event(400, [120, 120]), &last).is_err());
 }
 
 /// S2C1-R2, a record and no verdict: the round's session at its own sizes (100 MiB, 1000 inputs a size, 10.5 s idle) on a small
