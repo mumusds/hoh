@@ -2,7 +2,7 @@
 journals (tui_judge.detach_clause), a round's verdict from its eight bound runs (tui_path.detach_verdict), the lock poller
 (lock_poll.py), and what the round starts and ends for them (tui_detach.py). Synthetic journals and processes of this test's own:
 no measurement evidence."""
-import copy, errno, hashlib, http.client, itertools, json, linecache, os, signal, subprocess, sys, threading, time, types, unittest
+import contextlib, copy, errno, hashlib, http.client, itertools, json, linecache, os, signal, subprocess, sys, threading, time, types, unittest
 from concurrent import futures
 from pathlib import Path
 from unittest import mock
@@ -11,7 +11,7 @@ from helpers import ROOT
 PKG = ROOT / 'scripts/product/m4measure'
 sys.path.insert(0, str(PKG))
 import collect, deadline, enospc_round, lock_poll, owned, private, release, rss_poll, setup  # noqa: E402
-import tui_detach, tui_event, tui_judge, tui_path  # noqa: E402
+import proc, tui_detach, tui_event, tui_judge, tui_path, tui_round  # noqa: E402
 from deadline import Deadline  # noqa: E402
 from test_m4measure_tui import (BOOT_ID, ENTER, HOLD, LOCK_FILE, LOCK_HOST, MS, PARTS, S, TIME_NS, command, detach_clause,  # noqa: E402
                                 detach_sample, detach_samples, drop, edit, eight, insert, lock_rows, lock_text, nth, renumber,
@@ -678,6 +678,22 @@ class T10S3ALockPoll(unittest.TestCase):
 
 
 
+@contextlib.contextmanager
+def clocked():
+    """owned.py and every wait on a clock of the test's own: a look at it takes 1 us, a sleep what it was asked for."""
+    clock = types.SimpleNamespace(at=1000.0, slept=0.0)
+
+    def now():
+        clock.at += 1e-6
+        return clock.at
+
+    def sleep(_bound, step):
+        clock.at += step
+        clock.slept += step
+    with mock.patch.object(deadline, 'now', now), mock.patch.object(owned, 'now', now), mock.patch.object(Deadline, 'sleep', sleep):
+        yield clock
+
+
 class T10S3AOwedStops(unittest.TestCase):
     """T10S3P3-R-100: a stop that was cut before it came back is still owed, whoever closes the ledger next. owned.py, by itself
     and with the round's own handler."""
@@ -932,12 +948,75 @@ class T10S3AOwedStops(unittest.TestCase):
         self.assertEqual([r['ended'] for r in this.ledger.close()], [True, True])
         self.assertEqual((len(stops), enospc_round.Late.code), (2, 'ROUND_DEADLINE'))
 
-    def test_t10s3p3_r302_what_a_creator_still_running_can_make_is_stopped_once_and_unknown(self):
+    def test_t10s3p3_r400_an_end_that_was_proven_stays_when_its_creator_is_read_again(self):
+        # The enospc round's order: the client ended, the host's stop cut by the bound, the host read back; then the last close.
+        for ends, stopped in ((True, 1), (False, 2)):
+            with self.subTest(ends=ends):
+                this, stops = enospc_round.Round.__new__(enospc_round.Round), []
+                this.ledger = ledger = owned.Owned('enospc')
+
+                def stop():
+                    stops.append(1)
+                    if len(stops) == 1:
+                        raise enospc_round.Late('bound')
+                this.host_duty = ledger.register('host', 'h', stop=stop, ended=lambda: ends or len(stops) > 1)
+                this.client_duty = ledger.register('client', 'c', stop=lambda: None, ended=lambda: True, creates=[this.host_duty])
+                with contextlib.nullcontext() if ends else self.assertRaises(Exception):
+                    this.stop()
+                self.assertEqual(ledger._owes(this.host_duty), not ends)
+                self.assertEqual(([r['ended'] for r in ledger.close()], len(stops)), ([True, True], stopped))
+
+    def test_t10s3p3_r401_a_creators_end_that_was_proven_is_not_asked_for_again_and_not_reported(self):
+        # The launcher ends late, the bound cuts the second stop of what it made, and then nobody says of the launcher any more.
+        ledger, reads, stops = owned.Owned('t'), [], []
+
+        def stop():
+            stops.append(1)
+            if len(stops) == 2:
+                raise deadline.Late('bound')
+
+        def launcher():
+            reads.append(1)
+            if len(reads) != 3:
+                raise OSError('no answer')
+            return True
+        made = ledger.register('scope', 'made', stop=stop, ended=lambda: len(stops) > 2)
+        ledger.register('launcher', 'launcher', stop=lambda: None, ended=launcher, creates=[made], stop_s=0.05)
+        self.assertEqual(([r['ended'] for r in ledger.close()], len(stops)), ([False, None], 2))    # once more, no third time
+        self.assertTrue(ledger.owed())
+        for _ in range(2):
+            self.assertEqual(([r['ended'] for r in ledger.close()], len(stops), ledger.owed()), ([None, None], 3, False))
+
+    def test_t10s3p3_r401_what_the_last_readback_says_of_the_creators_is_acted_on(self):
+        # A chain: each ends, and makes the next one, only as the close reads everything back for the last time.
+        ledger, live, stops = owned.Owned('t'), {'a'}, []
+
+        def duty(name, creates=(), makes=None):
+            def stop():
+                stops.append(name)
+                if name != 'a' and name in live:
+                    live.symmetric_difference_update({name, makes} - {None})
+
+            def ended():
+                if name == 'a' and back:
+                    live.symmetric_difference_update({'a', 'b'} if 'a' in live else set())
+                return name not in live
+            return ledger.register('unit', name, stop=stop, ended=ended, creates=creates, stop_s=0.05)
+        back, readback = [], ledger.readback
+        c = duty('c')
+        b = duty('b', [c], 'c')
+        duty('a', [b])
+        with mock.patch.object(ledger, 'readback', side_effect=lambda *a: (back.append(1), readback(*a))):
+            rows = ledger.close()
+        self.assertEqual((live, [r['ended'] for r in rows], ledger.owed()), (set(), [True] * 3, False))
+        self.assertEqual((stops, len(back)), (['a', 'b', 'c', 'b', 'c'], 2))
+
+    def test_t10s3p3_r302_what_a_creator_never_proven_ended_can_make_is_stopped_by_each_close(self):
         ledger, stops = owned.Owned('t'), []
         made = ledger.register('scope', 'made', stop=lambda: stops.append(1), ended=lambda: True)
         ledger.register('launcher', 'creator', stop=lambda: None, ended=lambda: False, creates=[made], stop_s=0.05)
-        for _ in range(3):
-            self.assertEqual(([r['ended'] for r in ledger.close()], len(stops)), ([None, False], 1))
+        for close in (1, 2, 3):
+            self.assertEqual(([r['ended'] for r in ledger.close()], len(stops)), ([None, False], close))
 
     def test_t10s3p3_r302_what_a_creator_made_after_its_childs_own_close_is_stopped(self):
         # A client closes its own ledger while it runs (private.client): its rows are its own; its owner looks again after its end.
@@ -971,16 +1050,17 @@ class T10S3AOwedStops(unittest.TestCase):
         other.join(10)
         self.assertEqual([(r['kind'], r['ended']) for r in ledger.close()], [('unit', True)])
 
-    def swept(self, which, at, clock, late, makes, closes):
+    def swept(self, which, at, clock, late, makes, closes, lose=False, bound=None):
         """One tree of ledgers whose `which` is closed with a cut at line event `at` of owned.py (None: none), then the parent of all
         closed by `closes`: (the line events of the first close, what is wrong after the second). `late`: the creators end only after
         their `stop_s`, two stops raise once though they took hold, and a creator's first readback raises (T10S3P3-R-351); `makes`:
-        a creator makes its thing as it ends, so after that one's first stop (T10S3P3-R-302)."""
+        a creator makes its thing as it ends, so after that one's first stop (T10S3P3-R-302); `lose`: a creator that was read ended
+        gives no answer from then on; `bound`: the so many-th stop of all does nothing but raise the bound's Late (T10S3P3-R-401)."""
         root = owned.Owned('round')
         kid = root.child('eight')
         driver, wrong, live, ends, duties, done = kid.child('driver'), [], set(), {}, {}, set()
         raises, unread = ({'scope', 'log'}, {'launcher'}) if late else (set(), set())
-        things = {'launcher': 'scope', 'maker': 'unit'}
+        things, stops, read = {'launcher': 'scope', 'maker': 'unit'}, [], set()
 
         def tick():
             for name in [n for n in ends if n in live and clock.at >= ends[n]]:
@@ -994,9 +1074,12 @@ class T10S3AOwedStops(unittest.TestCase):
 
         def leaf(ledger, name, creates=(), creators=lambda: ()):
             def stop():
+                stops.append(name)
                 if name in done:
                     wrong.append(f'{name} stopped again')
-                if all(d.proof is not None for d in creators()):
+                if len(stops) == bound:
+                    raise deadline.Late('bound')
+                if all(getattr(d, 'over', d.proof) is not None for d in creators()):
                     done.add(name)
                 tick()
                 if name in things:
@@ -1007,7 +1090,11 @@ class T10S3AOwedStops(unittest.TestCase):
 
             def ended():
                 once(name, unread)
+                if name in read:
+                    raise OSError(name)
                 tick()
+                if lose and name in things and name not in live:
+                    read.add(name)
                 return name not in live
             live.add(name)
             duties[name] = ledger.register('unit', name, stop=stop, ended=ended, creates=creates, stop_s=0.2)
@@ -1028,7 +1115,7 @@ class T10S3AOwedStops(unittest.TestCase):
         cut = self.cut(dict(leaf=driver, made=client, middle=kid, parent=root)[which].close, here)
         if (cut is None) != (at is None) or not isinstance(cut, (release.Interrupted, type(None))):
             wrong.append(f'not cut: {cut!r}')
-        slept, before = clock.slept, len(lines)
+        slept, before, stopped = clock.slept, len(lines), len(stops)
         tick()
         if live and owned.all_ended(root.rows()):
             wrong.append(f'ended, say the rows of the cut close, and alive are {sorted(live)}')
@@ -1038,38 +1125,33 @@ class T10S3AOwedStops(unittest.TestCase):
             rows = root.rows()
         tick()
         wrong += [f'{name} alive' for name in sorted(live)]
-        wrong += [f'{r["identity"]} ended={r.get("ended")}' for r in rows if r.get('ended') is not True]
-        if root.owed():
+        if lose and owned.all_ended(rows):
+            wrong.append('ended, say the rows of a creator that gave no answer')
+        wrong += [f'{r["identity"]} ended={r.get("ended")}' for r in rows if r.get('ended') is not True and not lose]
+        if root.owed() and not (lose and at):               # a cut can lose the one answer that there was
             wrong.append('owed')
         if clock.slept - slept > (2 if late else 0):        # a creator's end is waited for, never another thread's close
             wrong.append(f'slept {clock.slept - slept:.0f} s')
-        return lines[:before], wrong
+        return lines[:before], wrong, stopped
 
     def test_t10s3p3_r302_r303_a_close_cut_at_any_line_is_made_whole_by_the_next(self):
-        clock = types.SimpleNamespace(at=1000.0, slept=0.0)
-
-        def now():
-            clock.at += 1e-6
-            return clock.at
-
-        def sleep(_bound, step):
-            clock.at += step
-            clock.slept += step
         text = {}
-        with mock.patch.object(deadline, 'now', now), mock.patch.object(owned, 'now', now), \
-                mock.patch.object(Deadline, 'sleep', sleep), futures.ThreadPoolExecutor(1) as other:
+        with clocked() as clock, futures.ThreadPoolExecutor(1) as other:
             nexts = {'this thread': lambda close: close(), 'another': lambda close: other.submit(close).result()}
-            for late, makes in ((False, False), (True, False), (True, True)):
+            for late, makes, lose in ((False, False, False), (True, False, False), (True, True, False), (True, True, True)):
                 for which, (who, closes) in itertools.product(('leaf', 'made', 'middle', 'parent'), nexts.items()):
-                    with self.subTest(late=late, makes=makes, cut=which, next=who):
-                        lines, wrong = self.swept(which, None, clock, late, makes, closes)
+                    with self.subTest(late=late, makes=makes, lose=lose, cut=which, next=who):
+                        lines, wrong, stops = self.swept(which, None, clock, late, makes, closes, lose)
                         self.assertEqual(wrong, [])
                         text.setdefault(late, set()).update(
                             (name, linecache.getline(owned.__file__, line).strip()) for name, line in lines)
                         bad = {}
                         for at, line in enumerate(lines, 1):
-                            for why in self.swept(which, at, clock, late, makes, closes)[1]:
+                            for why in self.swept(which, at, clock, late, makes, closes, lose)[1]:
                                 bad.setdefault(why, set()).add(line)
+                        for bound in range(1, stops + 1):       # T10S3P3-R-401: the bound's own cut, inside each stop
+                            for why in self.swept(which, None, clock, late, makes, closes, lose, bound)[1]:
+                                bad.setdefault(why, set()).add(('bound', bound))
                         self.assertEqual({why: sorted(at) for why, at in bad.items()}, {})
         # T10S3P3-R-351: the second pass, a stop and a readback that raised were cut as well.
         for late, lines in text.items():
@@ -1080,6 +1162,93 @@ class T10S3AOwedStops(unittest.TestCase):
                      "duty.row[f'{key}_error'] = f'{type(exc).__name__}: {exc}'[-2000:]",
                      "row['ended_error'] = f'{type(exc).__name__}: {exc}'[-2000:]"):
             self.assertIn(line, only)
+
+
+class T10S3ARoundsLastClose(unittest.TestCase):
+    """T10S3P3-R-401: tui_round.Round from the failed attach of the eight to its end, with the ledger, the units' stops and their
+    readbacks as they are; the private manager is the test's, call by call, on a clock of the test's own. Nothing real is started."""
+    LAUNCHER, DRIVER = 'hoh-m4-driver-x-tui-block-detach.service', 'hoh-m4-driver-x-tui-block-detach-run.scope'
+
+    def manager(self, root, systemctl):
+        p = private.Private.__new__(private.Private)
+        p.exec_id, p.slice, p.root = 'x', 'test.slice', root
+        p.env, p.no_expansion, p.register, p.systemctl = lambda *_a: {}, list, lambda _item: None, systemctl
+        return p
+
+    def ended(self, answers, stops):
+        """Round.run with a driver that only a stop of its scope ends. `answers(m)`: whether the manager says of its launcher now
+        (it ended at its stop); `stops`: what each stop of the scope comes to. What is alive, the stops made, the round, its rows."""
+        root, live = tmpdir(self), set()
+        m = types.SimpleNamespace(stops=[], host=False)
+
+        def answer(rc, text=''):
+            return types.SimpleNamespace(returncode=rc, stdout=text, stderr='')
+
+        def systemctl(op, unit, *props):
+            if op == 'show' and props[-1].startswith('Id,'):
+                return answer(1)                            # so the attach fails with the driver up
+            if unit == self.LAUNCHER and op == 'show' and not answers(m):
+                return answer(1)
+            if unit == self.DRIVER and op == 'stop':
+                m.stops.append(m.clock.at)
+                how = stops[len(m.stops) - 1] if len(m.stops) <= len(stops) else 'one too many'
+                if how == 'late':
+                    raise deadline.Late('bound')
+                live.difference_update({unit} if how == 'done' else ())
+                return answer(how != 'done')
+            return answer(0, 'LoadState=loaded\nActiveState=active\n' if unit in live else 'LoadState=not-found\n')
+
+        def launch(_argv, **_kw):
+            live.add(self.DRIVER)
+            (root / 'detach/1').mkdir()
+            proc.write_json(root / 'detach/1/ready.json', dict(driver=dict(pid=os.getpid(), start_time='1')))
+            return answer(0)
+        ledger, closes = owned.Owned('measure-tui-block'), []
+        (root / 'codex').touch()
+        chain = types.SimpleNamespace(
+            base=root, bin=root, project=root, p=self.manager(root, systemctl), run_id='R', hoh='h', m4_measure='m', event_error=None,
+            producer=None, facts={}, load_runs=list, prepare=lambda **_kw: None, produce=lambda: None, configure=lambda: None,
+            host=dict(pid=os.getpid(), start_time=start_time(os.getpid())),
+            start_host=lambda: ledger.register('host', 'h', stop=lambda: setattr(m, 'host', True) or dict(ok=True), ended=lambda: True),
+            start_run=lambda: ledger.register('run', 'r', stop=lambda: dict(ok=True), ended=lambda: True))
+        this = tui_round.Round(root, lambda _text: None)
+        this.project, this.slice = root, ('none', 0)
+        this.seen.update(children=dict(before=proc.all_children(), cut=0, after=None), slice=dict(before='empty', after=None))
+        close = ledger.close
+        with clocked() as m.clock, deadline.Handler(release.Interrupted), mock.patch.object(owned, 'run', launch), \
+                mock.patch.object(tui_round.tui_setup, 'CloneChain', return_value=chain), \
+                mock.patch.object(tui_round.tui_setup, 'socket_names', lambda _p: {'host.sock': [1, 2], 'm4px.sock': None}), \
+                mock.patch.object(tui_round.tui_setup, 'slice_state', lambda *_a: 'populated' if live else 'empty'), \
+                mock.patch.object(this, 'clear', return_value=True), mock.patch.object(this, 'publish'), \
+                mock.patch.object(ledger, 'close', lambda: (closes.append(1), close())[1]):
+            this.end = chain.end = Deadline.after(600)
+            this.over = Deadline.after(600 + tui_round.CLEANUP_S)
+            this.guard.own()
+            try:
+                this.run([], chain.p, None, None, None, ledger)
+            finally:
+                this.guard.release()
+        self.assertEqual(len(closes), 1)
+        self.assertIn('TUI_STEP_FAILED: detach', this.failures[0])
+        return live, len(m.stops), this, ledger
+
+    def test_t10s3p3_r401_the_rounds_one_close_leaves_no_driver_whatever_is_said_of_its_launcher(self):
+        def since(m, k):
+            return m.clock.at - m.stops[k - 1]
+        for name, answers, stops, proven in (
+                ('it answered once and again as the round ends', lambda m: len(m.stops) == 1 or m.host, ('refused', 'late', 'done'), True),
+                ('it answered once', lambda m: len(m.stops) == 1, ('refused', 'late', 'done'), False),
+                ('it always answered', lambda m: True, ('late', 'done'), True),
+                ('it never answered', lambda m: False, ('refused', 'done'), False),
+                # Its scope is stopped once more in the same close, whichever readback the answer first came to.
+                ('it answered the last readback', lambda m: m.host, ('refused', 'refused', 'done'), True),
+                ('it answered the wait of the ledger above', lambda m: len(m.stops) > 1 and since(m, 2) > 15,
+                 ('refused', 'refused', 'done'), True)):
+            with self.subTest(name):
+                live, made, this, ledger = self.ended(answers, stops)
+                self.assertEqual((live, made), (set(), len(stops)))
+                self.assertEqual({r['identity']: r['ended'] for r in ledger.rows()}[self.DRIVER], True if proven else None)
+                self.assertEqual(any(f.startswith('RESOURCES_NOT_ENDED') for f in this.failures), not proven)
 
 
 class T10S3AEight(unittest.TestCase):
