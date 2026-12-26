@@ -43,11 +43,13 @@ def decisions(prompt, wake):
 
 
 def burst(n, load, ident):
-    """The `n`th burst: a run of the load with ids of its own (the product takes a repeated native id once)."""
+    """The `n`th burst: a run of the load with ids of its own (the product takes a repeated native id once). It waits for the
+    orchestrator's word before its first line and leaves its ledger (tui_setup.CloneChain.ask_burst, witness)."""
     sys.stdout.flush()
     argv = [str(base.M4_MEASURE), 'agent', '--mode', 'load', '--load-id', str(n), '--rate', str(load['rate']),
             '--count', str(load['events']), '--bytes', '64', '--session', base.SESSION,
-            '--record', str(base.ROOT / 't10-load.jsonl'), '--ident', json.dumps(dict(ident, burst=n), ensure_ascii=False)]
+            '--record', str(base.ROOT / 't10-load.jsonl'), '--ident', json.dumps(dict(ident, burst=n), ensure_ascii=False),
+            '--release', str(base.ROOT / f't10-load-{n}.release'), '--ledger', str(base.ROOT / f't10-load-{n}.json')]
     code = subprocess.run(argv, stdin=subprocess.DEVNULL).returncode
     if code:
         raise SystemExit(f't10 load exited {code}')

@@ -1034,8 +1034,8 @@ impl Response {
                         relay.env.line(
                             "event",
                             Some(resp),
-                            json!({"id": frame.id, "data_bytes": frame.data.len(), "json": event.is_ok(),
-                                   "text_bytes": event.as_ref().map_or(0, text_bytes)}),
+                            // S3-A R1: with the event's own seq, whose it is and its load marker.
+                            event_fields(&frame, event.as_ref().ok()),
                         );
                     }
                 }
@@ -1352,6 +1352,24 @@ impl<E: Env> Relay<E> {
     }
 }
 
+/// An `event` line's fields: the frame's id and sizes, and what its JSON says of itself (S3-A R1): its seq, its Run and
+/// Attempt, its kind, its item's native id, and the load marker `[k, emit]` a public event's text starts with; each null
+/// where there is none.
+fn event_fields(frame: &parts::Frame, event: Option<&Value>) -> Value {
+    let json = event.is_some();
+    let event = event.unwrap_or(&Value::Null);
+    let payload = &event["payload"];
+    let text = |v: &Value| v.as_str().map(str::to_owned);
+    let marker = event["kind"]
+        .as_str()
+        .filter(|kind| kind.starts_with("public."))
+        .and_then(|_| parts::parse_marker(payload["text"].as_str()?))
+        .filter(|(k, emit)| *k > 0 && *emit > 0);
+    json!({"id": frame.id, "data_bytes": frame.data.len(), "json": json, "text_bytes": text_bytes(event),
+           "event_seq": event["seq"].as_u64(), "run": text(&event["run_id"]), "attempt": text(&event["attempt_id"]),
+           "event": text(&event["kind"]), "native": text(&payload["native_item_id"]), "marker": marker.map(|(k, emit)| json!([k, emit]))})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1404,5 +1422,51 @@ mod tests {
         );
         let (mut swap, _listener) = Swap::bind(dir.path()).unwrap();
         assert_eq!(swap.restore()["restored"], true);
+    }
+
+    /// S3-A R1: an `event` line says of its event what the event says of itself: its seq, whose it is, its item and its load
+    /// marker; null what it has not. A marker is a public event's own text's, never another string's.
+    #[test]
+    fn t10s3a_an_event_line_has_its_seq_identity_and_marker() {
+        let said = |data: &str| {
+            let frame = parts::Frame {
+                id: Some("9".to_owned()),
+                data: data.to_owned(),
+            };
+            let event = serde_json::from_str::<Value>(data).ok();
+            let mut fields = event_fields(&frame, event.as_ref());
+            let line = fields.as_object_mut().unwrap();
+            assert_eq!(line.remove("id"), Some(json!("9")));
+            assert_eq!(line.remove("data_bytes"), Some(json!(data.len())));
+            fields
+        };
+        let event = |kind: &str, text: &str| {
+            json!({"seq": 9, "kind": kind, "run_id": "r1", "attempt_id": "a1", "event_id": "m4s:4:5 ",
+                   "payload": {"native_item_id": "00000000-0002-4000-8000-000000000007", "text": text}})
+            .to_string()
+        };
+        let want = |kind: &str, bytes: usize, marker: Value| {
+            json!({"json": true, "text_bytes": bytes, "event_seq": 9, "run": "r1", "attempt": "a1", "event": kind,
+                   "native": "00000000-0002-4000-8000-000000000007", "marker": marker})
+        };
+        let line = "command: m4s:7:123456789 m4 load";
+        assert_eq!(
+            said(&event("public.tool_started", line)),
+            want("public.tool_started", line.len(), json!([7, 123_456_789]))
+        );
+        for (kind, text) in [
+            ("public.message", "no marker"),
+            ("public.message", "m4s:0:5 x"),
+            ("public.message", "m4s:7:-5 x"),
+            ("attempt.moved", "m4s:7:5 x"),
+        ] {
+            assert_eq!(
+                said(&event(kind, text)),
+                want(kind, text.len(), Value::Null)
+            );
+        }
+        let none = json!({"json": false, "text_bytes": 0, "event_seq": null, "run": null, "attempt": null, "event": null,
+                          "native": null, "marker": null});
+        assert_eq!(said("not json"), none);
     }
 }

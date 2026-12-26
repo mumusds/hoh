@@ -11,6 +11,7 @@ project. The caller owns the ledger; `end` is the round's bound, which its clean
 import hashlib
 import http.client
 import json
+import os
 import shutil
 import socket
 import threading
@@ -23,6 +24,7 @@ import lifecycle
 import private
 import proc
 import setup
+import tui_event
 from deadline import Deadline
 
 HERE = Path(__file__).resolve().parent / 'fixtures'
@@ -89,6 +91,7 @@ class CloneChain(setup.Chain):
         self.nonce = hashlib.sha256(self.seed.encode('ascii')).hexdigest()[:16]
         self.head = self.run_id = self.appender = self.stream_socket = None
         self.parts, self.read_to, self.appended = [], 0, 0
+        self.asked = {}                 # burst -> (the load it asked for, /proc's word on the process that runs it)
         self.run_state = None
         self.facts = {}                 # what each step saw, for the record: public values only
         self.record.update(path=ROUND, mode='component', gate=False)
@@ -371,7 +374,59 @@ class CloneChain(setup.Chain):
         return self.appended
 
     def ask_burst(self, n, load):
+        """The `n`th burst asked for. Its process says who it is and waits; it writes its first line once /proc said so too."""
         proc.write_json(self.agent / f't10-burst-{n}', load)
+        self.asked[n] = dict(load), self.agent_of(n)
+        proc.write_json(self.agent / f't10-load-{n}.release', {'burst': n})
+
+    def record_of(self, n):
+        """The one record the process of the `n`th burst wrote of itself; None before it is there whole."""
+        try:
+            rows = [r for r in self.fixture_rows('t10-load.jsonl') if r['ident'].get('burst') == n]
+        except ValueError:
+            return None                          # its writer is at it
+        check('agent', len(rows) < 2, 'two processes ran one burst')
+        return rows[0] if rows else None
+
+    def agent_of(self, n):
+        """What /proc says of the process of the `n`th burst, all from one directory of it: who it is, its clock, whether it is
+        the measured program and lives below the cgroup its Attempt is tracked by."""
+        pid = self.wait('agent', 'the load\'s process', lambda: self.record_of(n), READY_S)['process']['pid']
+        try:
+            with proc.proc_dir(pid) as d:
+                own, start = lifecycle.cgroup_dir(proc.cgroup_at(d)), int(proc.start_at(d))
+                clock = dict(boot_id=proc.boot_id(), time_ns=os.readlink('ns/time', dir_fd=d))
+                program = os.stat('exe', dir_fd=d)
+        except OSError as exc:
+            check('agent', False, f'the load\'s process was not read: {type(exc).__name__}')
+        tracked = [e['payload'].get('cgroup') for e in self.matching('attempt.tracking', self.run_id)
+                   if e['payload'].get('attempt_id') == self.appender]
+        measured = Path(self.m4_measure).stat()
+        return dict(process=dict(pid=pid, start_time=start), clock=clock, mono_ns=time.monotonic_ns(),
+                    under_attempt=len(tracked) == 1 and (str(own) == str(tracked[0]) or candidate_readback.under(
+                        str(own), str(tracked[0]))),
+                    measured_program=(program.st_dev, program.st_ino) == (measured.st_dev, measured.st_ino))
+
+    def witness(self):
+        """What the client's stream is held to (tui_event): the Run's events as this chain's own read of the stream has them,
+        from the clone's head to a watermark read now, and each run of the load with its own record and ledger. As the bytes
+        of the two files the round publishes and judges. `through` is null when the read did not come that far in time."""
+        through = self.snapshot(self.run_id)['watermark']
+        got = Deadline.after(END_S).earliest(self.end).wait(
+            lambda: self.event_error or (self.events and self.events[-1]['seq'] >= through), STEP_S)
+        rows = [tui_event.row(e) for e in list(self.events) if e['seq'] <= through and e.get('run_id') == self.run_id]
+
+        def ledger(n):
+            try:
+                return json.loads((self.agent / f't10-load-{n}.json').read_text())
+            except (OSError, ValueError):
+                return []                        # the clause says that it is not whole
+        loads = [dict(burst=n, asked=asked, record=self.record_of(n), seen=seen, ledger=ledger(n))
+                 for n, (asked, seen) in sorted(self.asked.items())]
+        whole = got.ok and not self.event_error
+        said = dict(run=self.run_id, attempt=self.appender, through=through if whole else None, loads=loads)
+        return {tui_event.COMMITTED: b''.join(json.dumps(r).encode() + b'\n' for r in rows),
+                tui_event.LOADS: json.dumps(said).encode()}
 
     def end_load(self):
         """The appender told to finish; its Attempt's end, or null when none was seen within the bound."""
