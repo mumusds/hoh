@@ -1185,15 +1185,33 @@ fn t10s2c_reaches_in_workspace_and_focus_on_a_real_pty() -> R {
     Ok(())
 }
 
-/// What the component row has to have shown of its events (`states`: component.py `states`), or what it has not.
-fn events_shown(event: &Value, _states: &Value) -> Result<(), String> {
+/// What the component row has to have shown of its events (`states`: component.py `states`), or what it has not: every line
+/// of each size's load on a frame of that size, and the status field going on with the load: its first line, and the one at
+/// each quarter, on a frame that was read before the line a quarter later was made, 2.5 s after it. A field that stands still
+/// for longer fails; how many frames a second a busy machine draws is no state (FLAKE-123), and what a slow one costs is the
+/// event p95's to judge.
+fn events_shown(event: &Value, states: &Value) -> Result<(), String> {
     for size in ["80x24", "180x40"] {
         let measured = &event["measured"][size];
-        if measured["sent"] != 400 || int(&measured["read_p95_ns"]) <= 0 {
-            return Err(format!("{size}: not the scenario's events: {event}"));
+        if measured["sent"] != 400
+            || event["counts"][size] != 400
+            || int(&measured["read_p95_ns"]) <= 0
+        {
+            return Err(format!("{size}: not every event was shown: {event}"));
         }
-        if int(&measured["frames"]) <= 100 {
-            return Err(format!("{size}: too few frames: {event}"));
+        let rows: Vec<[Option<i64>; 3]> = serde_json::from_value(states[size].clone())
+            .map_err(|error| format!("{size}: no states: {error}"))?;
+        let ks: Vec<Option<i64>> = rows.iter().map(|row| row[0]).collect();
+        if ks != [1, 100, 200, 300, 400].map(Some) {
+            return Err(format!("{size}: not the load's own lines: {states}"));
+        }
+        for (i, [k, emit, read]) in rows.iter().enumerate() {
+            let next = rows.get(i + 1).and_then(|row| row[1]);
+            if read.is_none() || read <= emit || next.is_some_and(|next| *read >= Some(next)) {
+                return Err(format!(
+                    "{size}: line {k:?} was not shown in time: {states}"
+                ));
+            }
         }
     }
     Ok(())

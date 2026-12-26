@@ -6,6 +6,7 @@ The facts are synthetic, in the shape of tui_path.event_rows: a load of 1300 eve
 reader of the perturbation A/B. Nothing here is measurement evidence, and no test name carries a TEST id."""
 import copy, hashlib, itertools, json, sys, tempfile, unittest
 from pathlib import Path
+from unittest import mock
 from helpers import ROOT
 
 PKG = ROOT / 'scripts/product/m4measure'
@@ -660,6 +661,31 @@ class S3AEventWitness(unittest.TestCase):
         t10 = (ROOT / 'crates/hoh-app/examples/m4_measure/tui/t10.rs').read_text()
         self.assertIn('if self.inputs == 1000 { 1300 } else { 400 }', t10)
         self.assertRegex(t10, r'const RATE: u64 = 40;')
+
+
+class S3AEventStates(Case):
+    """FLAKE-123: what the component row says must have been shown (component.py `states`), judged by m4measure_tui.rs."""
+
+    def test_s3a_f2_the_states_of_a_load_are_when_its_first_line_each_quarter_and_its_last_were_shown(self):
+        source = (ROOT / 'crates/hoh-app/tests/m4measure_t10/component.py').read_text().split('\ntry:\n    component(')[0]
+        space = dict(tui_path=tui_path)
+        with mock.patch.object(sys, 'path', [str(ROOT / 'crates/hoh-app/tests/m4measure_t10'), *sys.path]):
+            exec(compile(source, 'component.py', 'exec'), space)
+        ks = [1, 325, 650, 975, 1300]
+        emits = {size: [STARTS[size] + (k - 1) * PERIOD + 5000 for k in ks] for size in SIZES}
+        want = {size: [[k, at, at + 99 * MS] for k, at in zip(ks, emits[size])] for size in SIZES}
+        self.assertEqual(space['states'](self.facts, COUNT), want)
+        # The field stood still from the second size's 100th line to its last: the three between were shown with that one.
+        for frame in self.facts['frames'][1 + COUNT + 100:-1]:
+            frame['event_seq'] = HEAD + COUNT + 100
+        for row in want[SIZES[1]][1:4]:
+            row[2] = emits[SIZES[1]][4] + 99 * MS
+        self.assertEqual(space['states'](self.facts, COUNT), want)
+        # No frame of its own size shows the last one, and a load that ended early has no such line.
+        self.facts['frames'].pop()
+        self.assertIsNone(space['states'](self.facts, COUNT)[SIZES[1]][-1][2])
+        del self.facts['events'][-1]
+        self.assertEqual([row[0] for row in space['states'](self.facts, COUNT)[SIZES[1]]], ks[:-1])
 
 
 class S3AEventFiles(unittest.TestCase):
