@@ -928,7 +928,7 @@ class T10S3AOwedStops(unittest.TestCase):
         this.client_duty = this.ledger.register('client', 'c', stop=lambda: None, ended=lambda: True, creates=[this.host_duty])
         with self.assertRaises(Exception), enospc_round._on_time(Deadline.after(0.1)):
             this.stop()
-        self.assertEqual((len(stops), this.host_duty.owed()), (1, True))
+        self.assertEqual((len(stops), this.ledger._owes(this.host_duty)), (1, True))
         self.assertEqual([r['ended'] for r in this.ledger.close()], [True, True])
         self.assertEqual((len(stops), enospc_round.Late.code), (2, 'ROUND_DEADLINE'))
 
