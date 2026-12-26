@@ -450,35 +450,31 @@ INSERT INTO role_bindings(run_id, role, agent, session_id, role_epoch, config_re
     sql
 }
 
-/// What one part of the 1000 groups did: its groups' records, and the counts of all of them.
-struct Sequences {
-    log: Vec<Value>,
-    grants: usize,
-    refused_rounds: usize,
-    steps: usize,
-}
-
-/// The groups `all`, one after the other, in a store of their own. `rng` picks the attempt each release ends.
-async fn lease_sequences(all: &[(usize, Group)], mut rng: Rng) -> R<Sequences> {
+#[tokio::test]
+async fn test_037_01_random_lease_sequences_keep_one_writer_and_rising_epochs() -> R {
     use hoh_core::lifecycle::AttemptState;
     use hoh_core::persistence::{AttemptFacts, AttemptMove};
     use std::time::UNIX_EPOCH;
+    const SEED: u64 = 0x0037_0001_5EED;
+    const GROUPS: usize = 1000;
     let dir = tempfile::tempdir()?;
     let (store, db) = open(&dir)?;
+    let all = groups(SEED, GROUPS);
     let mut sql = String::from(
         "INSERT INTO sessions(session_id, agent, role, agent_version, capabilities_json) VALUES
   ('sd', 'claude', 'developer', '1', '{\"structured_events\": true}'), ('sq', 'pi', 'qa', '1', '{\"structured_events\": true}');
 ",
     );
-    for (i, g) in all {
-        sql.push_str(&group_sql(*i, g));
+    for (i, g) in all.iter().enumerate() {
+        sql.push_str(&group_sql(i, g));
     }
     seed(&db, &sql)?;
     let caps: BTreeSet<String> = ["structured_events".to_owned()].into();
     let reader = store.reader()?;
-    let mut log = Vec::with_capacity(all.len());
+    let mut rng = Rng(SEED ^ 0xA5A5);
+    let mut log = Vec::with_capacity(GROUPS);
     let (mut grants, mut refused_rounds, mut steps) = (0usize, 0usize, 0usize);
-    for (index, group) in all {
+    for (index, group) in all.iter().enumerate() {
         let mut now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let mut active: Vec<(String, bool)> = Vec::new();
         let mut last_writer_epoch = 0;
@@ -582,57 +578,6 @@ async fn lease_sequences(all: &[(usize, Group)], mut rng: Rng) -> R<Sequences> {
           AND json_extract(e.payload_json, '$.lease.kind') = 'writer')",
     )?;
     assert_eq!(unleased, [[json!(0)]]);
-    Ok(Sequences {
-        log,
-        grants,
-        refused_rounds,
-        steps,
-    })
-}
-
-#[test]
-fn test_037_01_random_lease_sequences_keep_one_writer_and_rising_epochs() -> R {
-    const SEED: u64 = 0x0037_0001_5EED;
-    const GROUPS: usize = 1000;
-    /// Each group has a project, a run and a team of its own, so the groups are dealt out to this many stores at a
-    /// time. The number is part of the sequences (each part picks its releases with its own generator): not taken from
-    /// the machine.
-    const PARTS: usize = 8;
-    let mut parts: Vec<Vec<(usize, Group)>> = (0..PARTS).map(|_| Vec::new()).collect();
-    for (index, group) in groups(SEED, GROUPS).into_iter().enumerate() {
-        parts[index % PARTS].push((index, group));
-    }
-    let done = std::thread::scope(|scope| -> R<Vec<Sequences>> {
-        let running: Vec<_> = (0u64..)
-            .zip(&parts)
-            .map(|(part, all)| {
-                scope.spawn(move || -> Result<Sequences, String> {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|e| e.to_string())?
-                        .block_on(lease_sequences(all, Rng(SEED ^ 0xA5A5 ^ (part << 32))))
-                        .map_err(|e| format!("part {part}: {e}"))
-                })
-            })
-            .collect();
-        let mut done = Vec::with_capacity(PARTS);
-        for part in running {
-            match part.join() {
-                Ok(sequences) => done.push(sequences?),
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
-        }
-        Ok(done)
-    })?;
-    let grants: usize = done.iter().map(|p| p.grants).sum();
-    let refused_rounds: usize = done.iter().map(|p| p.refused_rounds).sum();
-    let steps: usize = done.iter().map(|p| p.steps).sum();
-    let mut log: Vec<Value> = done.into_iter().flat_map(|p| p.log).collect();
-    log.sort_by_key(|group| group["group"].as_u64());
-    // Every group ran, once.
-    let ran: Vec<Option<u64>> = log.iter().map(|group| group["group"].as_u64()).collect();
-    assert_eq!(ran, (0u64..1000).map(Some).collect::<Vec<_>>());
     keep(
         "test-037-01-sequences.json",
         &json!({"seed": format!("{SEED:#x}"), "groups": GROUPS, "steps": steps, "grants": grants,
