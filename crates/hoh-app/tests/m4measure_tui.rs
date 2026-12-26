@@ -1418,6 +1418,18 @@ fn t10s3a_the_round_judges_its_eight_detaches_on_a_small_project() -> R {
     assert_eq!(detach["status"], "PASS", "{detach}");
     assert_eq!(detach["samples"], 8, "{detach}");
     assert!(out["record"]["clocks"]["lock_poller"].is_object(), "{out}");
+    // T10S3P3-R-110: the lock poller lives for the eight alone: its end was read before the main attach started.
+    assert_eq!(out["before_main"]["poller"], json!([true]), "{out}");
+    let poller = int(&out["detach"]["poller_ended_mono_ns"]);
+    let main = int(&out["main_attach_mono_ns"]);
+    assert!(0 < poller && poller < main, "{poller} {main}");
+    // T10S3P3-R-111: the block's author waited for the eight and was let go by the round.
+    let author = out["detach"]["author"].as_array().ok_or("no author")?;
+    assert!(!author.is_empty(), "{out}");
+    assert!(
+        author.iter().all(|w| w["let_go_mono_ns"].is_null()),
+        "{out}"
+    );
     Ok(())
 }
 
@@ -4023,6 +4035,10 @@ fn t10s3a_a_command_is_the_tuis_whose_connection_sent_it() -> R {
         assert_eq!(r["invalid"], json!([]), "{r}");
         assert_eq!(r["detach"]["commands"], commands, "{r}");
         assert_eq!(r["detach"]["choice"], "脱离", "{r}");
+        // The host's answer as it came: its head read, its body the end of the request.
+        let answered = &r["commands"]["attempts"][0];
+        assert!(answered["response_mono_ns"].is_i64(), "{r}");
+        assert_eq!(answered["ended_by"], "body", "{r}");
     }
     Ok(())
 }

@@ -2417,7 +2417,11 @@ class T10S2BFix4Converters(unittest.TestCase):
                 p = sig.parameters[param]
                 self.assertEqual((p.kind, p.default), (p.POSITIONAL_OR_KEYWORD, p.empty))
                 self.assertEqual(p.annotation, 'Model')
-        self.assertEqual(list(inspect.signature(tui_path.detach_verdict).parameters), ['runs', 'block'])
+        # T10S3P3-R-106: the round's verdict takes a tuple of them, and what the round saw beside them.
+        runs, block = inspect.signature(tui_path.detach_verdict).parameters.values()
+        self.assertEqual([(p.name, p.kind, p.annotation) for p in (runs, block)], [
+            ('runs', runs.POSITIONAL_OR_KEYWORD, 'tuple'), ('block', runs.POSITIONAL_OR_KEYWORD, 'dict | None')])
+        self.assertEqual((runs.default, block.default), (runs.empty, None))
 
     def test_s2b_fix4_the_converters_on_the_valid_model(self):
         proxy, driver = valid_run()
@@ -2502,6 +2506,29 @@ class T10S2BFix4Converters(unittest.TestCase):
         self.assertEqual(tui_path.input_samples(m)['samples'], [])
         for verdict in (tui_path.cache_verdict(m), tui_path.input_verdict(m), tui_path.detach_verdict((m,) * 8, eight()[1])):
             self.assertEqual((verdict['status'], verdict['reason']), ('FAIL', 'OBSERVATION_INVALID'), verdict)
+
+
+    def test_t10s3a_the_rounds_verdict_takes_a_tuple_of_models_of_one_boot(self):
+        # T10S3P3-R-106: what round 4 asked of five runs, of the eight.
+        runs, block = eight()
+        self.assertEqual(tui_path.detach_verdict(runs, block)['status'], 'PASS')
+        for what, given in (('a list', list(runs)), ('one that is no model', runs[:1] + (dict(),) + runs[2:]), ('none', ()),
+                            ('a model by itself', runs[0]), ('a model\'s own fields', runs[:1] + (vars(runs[1]),) + runs[2:])):
+            with self.subTest(runs=what):
+                got = tui_path.detach_verdict(given, block)
+                self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBSERVATION_INVALID'), got)
+        boot = '5b1c0000-0000-4000-8000-0000000000ff'
+
+        def rebooted(logs, _block):
+            logs['proxy'] = edit(logs['proxy'], 'begin', boot_id=boot)
+            logs['drivers'][:] = [edit(d, 'begin', boot_id=boot) for d in logs['drivers']]
+        other = eight(change=rebooted)[0]
+        self.assertEqual([m.invalid for m in other], [()] * 8)
+        # One run of another boot has another proxy's files; a whole round of one is on no clock of the poller's.
+        got = tui_path.detach_verdict(runs[:4] + (other[4],) + runs[5:], block)
+        self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBSERVATION_INVALID'), got)
+        self.assertIn('runs 0 and 4 are not behind one proxy', ' '.join(got['error']))
+        self.assertEqual(tui_path.detach_verdict(other, block)['reason'], 'CLOCK_IDENTITY')
 
 
 def fix1_logs(build, head=5):
