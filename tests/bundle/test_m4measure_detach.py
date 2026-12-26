@@ -787,7 +787,7 @@ class T10S3AEight(unittest.TestCase):
         self.assertIsNotNone(child[0].returncode)
         self.assertFalse((root / 'block.hold').exists(), 'the block\'s author still waits')
         self.assertTrue(all(r['ended'] is True for r in ledger.rows()))
-        self.assertEqual(tui_detach.verdict(root, this.files()),
+        self.assertEqual(tui_detach.verdict(root, this.files(), None),
                          {'status': 'FAIL', 'reason': 'DETACH_NOT_MADE', 'step': 'attach: ready'})
 
     def test_t10s3a_every_failure_of_its_own_ends_the_detach_alone(self):
@@ -801,7 +801,7 @@ class T10S3AEight(unittest.TestCase):
                     this.attach()
                 self.assertEqual((this.failure, this.left, this.held.exists()), (f'attach: {type(error).__name__}', [], False))
                 self.assertEqual(this.ledger.state, 'closed')
-                self.assertEqual(tui_detach.verdict(root, this.files())['reason'], 'DETACH_NOT_MADE')
+                self.assertEqual(tui_detach.verdict(root, this.files(), None)['reason'], 'DETACH_NOT_MADE')
 
     def test_t10s3a_the_authors_launcher_is_there_whatever_fails(self):
         # T10S3P3-R-104: the new one is made beside the old one and put in its place at once; what fails before that leaves it.
@@ -968,20 +968,27 @@ class T10S3AEight(unittest.TestCase):
         for key, value in change.items():
             got[key] = value(got[key])
         self.enterContext(mock.patch.object(tui_path, 'read_run', lambda _ev, name: runs[int(name.rpartition('-')[2]) - 1]))
+        self.witness = dict(rows=got['stream'])     # as tui_event.read has it, of the bound file
         return {tui_detach.LOCKS: got['raw'], tui_detach.POLLER: json.dumps(got['facts']).encode(),
-                tui_detach.SAID: json.dumps(got['said']).encode(),
-                tui_event.COMMITTED: b''.join(json.dumps(r).encode() + b'\n' for r in got['stream'])}
+                tui_detach.SAID: json.dumps(got['said']).encode()}
+
+    def verdict(self, files):
+        return tui_detach.verdict('/ev', files, self.witness)
 
     def test_t10s3a_the_verdict_is_on_the_published_bytes(self):
         files = self.evidence()
-        got = tui_detach.verdict('/ev', files)
+        got = self.verdict(files)
         self.assertEqual((got['status'], got.get('busy')), ('PASS', 8), got)
         self.assertEqual(tui_detach.clock(files), {'boot_id': BOOT_ID, 'time_ns': TIME_NS})
         for name in files:
             with self.subTest(absent=name):
-                got = tui_detach.verdict('/ev', {k: v for k, v in files.items() if k != name})
+                got = self.verdict({k: v for k, v in files.items() if k != name})
                 self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBSERVATION_INVALID'), got)
         self.assertIsNone(tui_detach.clock({}))
+        for witness in (dict(refused='event-stream.jsonl: not in the record'), None):
+            with self.subTest(witness=witness):
+                got = tui_detach.verdict('/ev', files, witness)
+                self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBSERVATION_INVALID'), got)
 
     def test_t10s3a_evidence_that_is_not_this_rounds_proves_nothing(self):
         journal, parts = 'the lock journal is not the poller\'s', 'the block\'s parts are not those of the round\'s stream'
@@ -998,20 +1005,20 @@ class T10S3AEight(unittest.TestCase):
                 ('a part the round did not see', dict(said=lambda s: dict(s, parts=s['parts'][1:])), parts),
                 ('a driver that failed', dict(said=lambda s: dict(s, driver_exit=1)), 'the driver did not exit 0')):
             with self.subTest(case=what):
-                got = tui_detach.verdict('/ev', self.evidence(**change))
+                got = self.verdict(self.evidence(**change))
                 self.assertEqual(got, dict(status='FAIL', reason='OBSERVATION_INVALID', error=[f'detach.evidence: {why}']))
         for what, waits in (('let go', [dict(pid=1, end_mono_ns=5, let_go_mono_ns=6)]), ('never waited', []), ('of another shape', [{}]),
                             ('one of two', [dict(pid=1, end_mono_ns=5, let_go_mono_ns=None), dict(pid=2, end_mono_ns=5, let_go_mono_ns=6)])):
             with self.subTest(author=what):           # T10S3P3-R-111: its own deadline is no part of the measure
-                got = tui_detach.verdict('/ev', self.evidence(said=lambda s, waits=waits: dict(s, author=waits)))
+                got = self.verdict(self.evidence(said=lambda s, waits=waits: dict(s, author=waits)))
                 self.assertEqual(got['reason'], 'OBSERVATION_INVALID', got)
                 self.assertNotIn('busy', got)
         twice = self.evidence()
         for name, key in ((tui_detach.SAID, b'"driver_exit"'), (tui_detach.POLLER, b'"errors"')):
             with self.subTest(repeated=name):
                 raw = twice[name].replace(b'{', b'{' + key + b': 1, ', 1)
-                self.assertEqual(tui_detach.verdict('/ev', dict(twice, **{name: raw}))['reason'], 'OBSERVATION_INVALID')
-        got = tui_detach.verdict('/ev', self.evidence(said=lambda s: dict(s, runs=s['runs'][:7])))
+                self.assertEqual(self.verdict(dict(twice, **{name: raw}))['reason'], 'OBSERVATION_INVALID')
+        got = self.verdict(self.evidence(said=lambda s: dict(s, runs=s['runs'][:7])))
         self.assertEqual((got['reason'], got['error'][0]),
                          ('OBSERVATION_INVALID', 'detach.runs: a connection of process 507, which is no TUI of the round'))
 

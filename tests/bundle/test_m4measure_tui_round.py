@@ -11,7 +11,7 @@ from helpers import ROOT
 
 PKG = ROOT / 'scripts/product/m4measure'
 sys.path[:0] = [str(PKG), str(PKG / 'fixtures')]
-import owned, private, setup  # noqa: E402
+import owned, private, setup, tui_event  # noqa: E402
 from deadline import Deadline  # noqa: E402
 from proc import cgroup_of  # noqa: E402
 
@@ -2014,8 +2014,8 @@ class T10S2CRound(unittest.TestCase):
                 mock.patch.object(tui_setup.CloneChain, 'command', lambda _self, argv, **_k: said_by_tool20(argv)), \
                 mock.patch.object(tui_path, 'block_expectations', plan), mock.patch.object(self.round, 'drive', drive), \
                 mock.patch.object(self.round.tui_detach, 'Eight', Eight), \
-                mock.patch.object(self.round.tui_detach, 'verdict', lambda evidence, files: dict(
-                    status='PASS', on=[str(evidence), sorted(files)])):
+                mock.patch.object(self.round.tui_detach, 'verdict', lambda evidence, files, witness: dict(
+                    status='PASS', on=[str(evidence), sorted(files)], stream=len(witness['rows']))):
             self.enterContext(hearing())
             this.guard.own()
             self.addCleanup(this.guard.release)
@@ -2036,7 +2036,8 @@ class T10S2CRound(unittest.TestCase):
         ev = self.evidence()
         this, asked, steps = self.session(ev)
         # The eight are gone before the main attach; their verdict is the record's, and passes no more than another one does.
-        record = self.record(ev, detach=dict(status='FAIL', reason='RUN_NOT_BOUND', on=[str(ev), ['detach.json']]))
+        record = self.record(ev, detach=dict(status='FAIL', reason='RUN_NOT_BOUND', on=[str(ev), ['detach.json']],
+                                              stream=len(tui_event.read(ev, self.round.EVENTS)['rows'])))
         self.assertEqual(steps, [('hold', None), ('attach', RUN), ('leave', []), ('bind', this.seen['chain']['block']['parts'])])
         self.assertIn('m4/tui-block/detach.json', [f['path'] for f in self.sub(ev)['files']])
         self.assertEqual((asked['block_id'], asked['run'], asked['reader_role'], asked['inputs'], asked['first']),

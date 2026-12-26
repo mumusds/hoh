@@ -1498,7 +1498,7 @@ setup 错误的详情（可能带有 `host.json` 的 token）既不进阶段日�
   p50 0.768 → 0.608 µs，p95 0.808 → 0.855 µs，p99 0.914 → 130.913 µs，p99.9 5.029 → 2001 µs。它只能让脱离变慢，不能变快，所以不会把一个超过 1 s 的脱离变成通过。实际的轮询一次读取中位 13.950 与 15.487 µs，最大的相邻间隔 73.3 与 74.4 ms：
   200 µs 是目标，不是保证，看不到的间隔里不算持有。
 - 证据：`m4/tui-block/` 的 `detach-locks.jsonl`（轮询原始日志）、`detach-poller.json`（它的身份、时钟、文件、长度与摘要）、`detach.json`（host、每次轮到前后读到的水位与读它的进程的时钟、作者的等待、锁轮询结束的时刻、部分的 seq、秒数），与其他文件一样记下 sha256。
-  部分的 seq 须与本轮独立读取的事件流（`event-committed.jsonl`）一致。
+  部分的 seq 须与本轮独立读取的事件流（`m4/tui-block-events/` 里绑定的 `event-stream.jsonl`，经 `tui_event.read` 核对）一致。
 - 失败：哪一步没有做成，`detach` 就是 `FAIL`、`DETACH_NOT_MADE` 并写明那一步，八个的进程、PTY、scope 与 socket 名字全部收回并读回，本轮照常继续；若有一样没有回来，本轮失败（`TUI_STEP_FAILED: detach`），因为主附着会碰到它。
 - 限度：3 ms 的持有是等来的，不是造出来的；样本的持有结束得太早时仍计入 1 s，只是没有忙证明。持有的长短主要是提交时的落盘：块里 ≥3 ms 的持有在磁盘上中位约 19 ms，在 tmpfs 上只略过 3 ms，八个里有时不足五个忙证明，所以测试的小项目也放在 target 的磁盘上（`small_project_on_disk`）。小项目上的数见 `.hoh-dev/self-tests/m4t10/s3a-p3/`；百万库上的数由正式的一次给出。测试在 `tests/bundle/test_m4measure_detach.py`、`tui/detach.rs` 与
   `m4measure_tui.rs` 的 `t10s3a_*`；其中一个真实脱离的每条新记录（`arm`、`edge`、`leave` 与四种行）逐字段篡改，重放都拒绝，或只改了调用自己的戳（`t10s3a_the_eight_detaches_on_a_small_project_are_recorded`）。
