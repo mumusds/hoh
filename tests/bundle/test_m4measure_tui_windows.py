@@ -177,7 +177,7 @@ class Windows(unittest.TestCase):
             bad[0]['window'][key] = value
             self.assertEqual(w.judge_raw([raw[0], dump(bad), raw[2]], context)['status'], 'FAIL')
 
-    def test_plan_adds_only_the_new_reader(self):
+    def test_plan_adds_only_the_new_reader_without_waiting_for_tool_acceptance(self):
         import tui_setup
         from test_m4measure_tui_round import fixture
         agent = fixture('t10_claude.py')
@@ -189,7 +189,7 @@ class Windows(unittest.TestCase):
         old, new = ([json.loads(line) for line in text.splitlines() if line.startswith('{')] for text in (before, after))
         task = new[2]['message']['payload']['plan']['tasks'].pop()
         self.assertEqual(task, dict(task_id='L-windows', title='t10 merge windows', role='t10reader', writer=False,
-                                    depends_on=['L-tool'], requirement_ids=['REQ-900']))
+                                    depends_on=[], requirement_ids=['REQ-900']))
         self.assertEqual(old, new)
 
 
