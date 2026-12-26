@@ -4,7 +4,7 @@ status field names its seq or a later one, under R1's order rules and with the l
 The facts are synthetic, in the shape of tui_path.event_rows: a load of 1300 events a size, 25 ms apart, each forwarded within
 3 ms and shown `latency` after its emit. `marked` gives the logs of a t10 run the same marks, for the converter and for the
 reader of the perturbation A/B. Nothing here is measurement evidence, and no test name carries a TEST id."""
-import copy, hashlib, json, sys, tempfile, unittest
+import copy, hashlib, itertools, json, sys, tempfile, unittest
 from pathlib import Path
 from helpers import ROOT
 
@@ -27,15 +27,20 @@ def native(n, k):
 
 
 DESIGN = dict(events=COUNT, rate=40)
+ASKED_RUN = dict(kind='run', run=RUN, after=None, delivered=False)
+ASKED_STREAM = dict(kind='events', run=RUN, after=HEAD, delivered=True)
 SPACE = dict(execution='x1', host=dict(pid=200, start_time=20), run=RUN, attempt=ATTEMPT)
 
 
 def stream_of(rows, head=HEAD, space=SPACE):
-    """The independent read's header and its frames: `rows` in the order they came, a load line's text as the agent wrote it."""
+    """The independent read's header and its frames: `rows` in the order they came, a load line's text as the agent wrote it, each
+    read 2 ms after its emit; any other line with the one before it."""
     header = dict(peer=['127.0.0.1', 7000], local_port=40000, path=f'/v1/events?after={head}', run='fixture', host=space['host'],
                   execution=space['execution'], mono_ns=S)
+    reads = itertools.accumulate((r['marker'][1] + 2 * MS if r['marker'] else 0 for r in rows), max, initial=S)
+    next(reads)                                  # the header's own
     return dict(stream=header, rows=[
-        dict(n=n, read_mono_ns=2 * S + n, id=str(r['seq']), sha256=f'{r["seq"]:064x}', **{'bytes': 400 + r['seq'] % 7, **r},
+        dict(n=n, read_mono_ns=next(reads), id=str(r['seq']), sha256=f'{r["seq"]:064x}', **{'bytes': 400 + r['seq'] % 7, **r},
              text=tui_event.line_of(*r['marker'])[1] if r['marker'] else None) for n, r in enumerate(rows, 1)])
 
 
@@ -65,7 +70,7 @@ def round_of(latency=lambda _size, _k: 100 * MS, count=COUNT):
             frames.append(dict(size=size, mono_ns=shown, read_mono_ns=shown - MS, event_seq=seq))
         loads.append(load_of(n, size, ledger))
     facts = dict(head=HEAD, events=events, frames=frames, timer=TIMER, renderer=RENDERER, proxy=PROXY, clock=dict(CLOCK),
-                 invalid=[], asked=[dict(kind='run', run=RUN), dict(kind='events', run=RUN), dict(kind='run', run=RUN)])
+                 invalid=[], asked=[dict(ASKED_RUN), dict(ASKED_STREAM), dict(ASKED_RUN)])
     rows = [{**{k: e[k] for k in tui_event.ROW}, 'marker': list(e['marker'])} for e in events]
     return facts, dict(SPACE, through=seq, loads=loads, **stream_of(rows))
 
@@ -250,11 +255,12 @@ class S3AEventOrder(Case):
     def test_s3a_events_of_others_and_outside_the_clients_window_change_nothing(self):
         rows = self.witness['rows']
         rows.insert(0, dict(rows[0], seq=HEAD - 1, marker=None))
+        self.witness['stream']['path'] = f'/v1/events?after={HEAD - 2}'
         last = rows[-1]['seq']
         rows += [dict(rows[-1], seq=last + 1, native=None, marker=None, event='attempt.moved'), dict(rows[-1], seq=last + 2, run='r2')]
         self.witness['through'] = last + 2
         for n, r in enumerate(rows, 1):
-            r.update(n=n, id=str(r['seq']), read_mono_ns=2 * S + n)
+            r.update(n=n, id=str(r['seq']))
         self.assertEqual(self.clause()['status'], 'PASS')
 
     def test_s3a_a_status_that_falls_is_no_observation(self):
@@ -333,7 +339,7 @@ class S3AEventAgents(Case):
                        dict(under_attempt=False), dict(measured_program=False), dict(under_attempt=1)):
             self.refused(('OBSERVATION_INVALID', 'AGENT_IDENTITY'), lambda c=change: self.load()['seen'].update(c))
         self.refused(('OBSERVATION_INVALID', 'CLOCK_ORDER'),
-                     lambda: self.load()['seen'].update(mono_ns=self.load()['ledger'][0][2]))
+                     lambda: self.load()['seen'].update(mono_ns=self.load()['ledger'][0][2] + 1))
         for field, value in (('attempt_id', 'a2'), ('run_id', 'r2'), ('burst', 2)):
             self.refused(('OBSERVATION_INVALID', 'FOREIGN'), lambda f=field, v=value: self.load()['record']['ident'].update({f: v}))
         self.refused(('OBSERVATION_INVALID', 'MALFORMED'), lambda: self.load().update(record=None))
@@ -495,7 +501,7 @@ class S3AEventFix1(Case):
         self.refused(('OBSERVATION_INVALID', 'FOREIGN'), lambda: self.facts.update(asked=[*asked(), dict(kind='run', run='r2')]))
         self.refused(('OBSERVATION_INVALID', 'FOREIGN'), lambda: asked().__setitem__(1, dict(kind='events', run=None)))
         # The client dropped its window (a backlog above 1000) and began again: what it applied is no longer in order.
-        self.refused(('OBSERVATION_INVALID', 'NEW_WINDOW'), lambda: asked().append(dict(kind='events', run=RUN)))
+        self.refused(('OBSERVATION_INVALID', 'NEW_WINDOW'), lambda: asked().append(dict(ASKED_STREAM)))
 
 
     def test_s3a_f1_the_independent_read_is_one_whole_connection_of_this_round(self):
@@ -510,9 +516,86 @@ class S3AEventFix1(Case):
         row = lambda **kw: lambda: self.witness['rows'][9].update(kw)  # noqa: E731
         self.refused(('OBSERVATION_INVALID', 'REORDERED'), row(n=11))
         self.refused(('OBSERVATION_INVALID', 'REORDERED'), row(id='9'))
-        self.refused(('OBSERVATION_INVALID', 'CLOCK_ORDER'), row(read_mono_ns=2 * S))
+        self.refused(('OBSERVATION_INVALID', 'CLOCK_ORDER'), row(read_mono_ns=self.witness['rows'][8]['read_mono_ns'] - 1))
         # It stopped before the watermark: what it has not is not known.
         self.refused(('OBSERVATION_INVALID', 'TRUNCATED'), lambda: self.witness.update(through=self.witness['through'] + 1))
+
+
+class S3AEventFix2(Case):
+    """Codex's round 2 (T10S3P1-R-151, R-152, R-156)."""
+    refused = S3AEventOrder.refused
+
+    def test_s3a_f2_a_stream_that_gave_nothing_is_opened_again_in_the_same_window(self):
+        # R-151: the client looks for its host again and asks for the same Run after the same seq; no event was between.
+        failed, whole = dict(ASKED_STREAM, delivered=False), ASKED_STREAM
+        for asked in ([ASKED_RUN, failed, whole], [ASKED_RUN, ASKED_RUN, failed, failed, whole, ASKED_RUN]):
+            with self.subTest(asked=asked):
+                self.setUp()
+                self.facts['asked'] = asked
+                self.assertEqual(self.clause()['status'], 'PASS', self.clause())
+        for asked in ([ASKED_RUN, whole, whole], [ASKED_RUN, whole, failed], [ASKED_RUN, failed, whole, failed],
+                      [ASKED_RUN, failed, ASKED_RUN, whole], [ASKED_RUN, dict(failed, after=HEAD + 1), whole],
+                      [ASKED_RUN, failed, dict(whole, after=HEAD + 1)], [ASKED_RUN, failed, dict(whole, after=None)]):
+            self.refused(('OBSERVATION_INVALID', 'NEW_WINDOW'), lambda a=asked: self.facts.update(asked=a))
+
+    def test_s3a_f2_the_independent_connection_is_one_that_can_be(self):
+        # R-152: each of these passed.
+        def head(**kw):
+            return lambda: self.witness['stream'].update(kw)
+        for change in (*(head(peer=p) for p in ('127.0.0.1', ['127.0.0.1'], ['127.0.0.1', 7000, 1])),
+                       *(head(peer=['127.0.0.1', p]) for p in (None, 0, 65536, True, 7000.0, '7000')),
+                       *(head(local_port=p) for p in (None, 0, 65536, True, 40000.0)),
+                       *(head(mono_ns=t) for t in (None, True, -1, float(S), 2 ** 63))):
+            self.refused(('OBSERVATION_INVALID', 'MALFORMED'), change)
+        for port in (1, 65535):
+            self.setUp()
+            self.witness['stream'].update(peer=['127.0.0.1', port], local_port=port)
+            self.assertEqual(self.clause()['status'], 'PASS')
+        self.refused(('OBSERVATION_INVALID', 'FOREIGN'), head(host=dict(pid=200.0, start_time=20)))
+        # It was there before its first line was read.
+        first = self.whole[1]['rows'][0]['read_mono_ns']
+        self.refused(('OBSERVATION_INVALID', 'CLOCK_ORDER'), head(mono_ns=first + 1))
+        self.setUp()
+        head(mono_ns=first)()
+        self.assertEqual(self.clause()['status'], 'PASS')
+
+    def test_s3a_f2_each_line_of_the_independent_stream_is_one_that_can_be(self):
+        # R-152: of the types it is written with, after the seq the connection asked for, a load's line after its emit.
+        def row(at=0, **kw):
+            return lambda: self.witness['rows'][at].update(kw)
+        emit = self.whole[1]['rows'][0]['marker'][1]
+        size = self.whole[1]['rows'][0]['bytes']
+        for change in (row(bytes=float(size)), row(bytes=None), row(marker=[True, emit]), row(marker=[1, float(emit)]),
+                       row(marker=[1, 2 ** 63]), row(marker=[1])):
+            self.refused(('OBSERVATION_INVALID', 'MALFORMED'), change)
+        for n in (True, 1.0):
+            self.refused(('OBSERVATION_INVALID', 'REORDERED'), row(n=n))
+        for read in (emit, emit - 1):
+            self.refused(('OBSERVATION_INVALID', 'CLOCK_ORDER'), row(read_mono_ns=read))
+        self.setUp()
+        row(read_mono_ns=emit + 1)()
+        self.assertEqual(self.clause()['status'], 'PASS')
+
+        def before():                        # a line at or below the seq it asked to come after
+            rows = self.witness['rows']
+            rows.insert(0, dict(rows[0], seq=HEAD, marker=None, text=None))
+            for n, r in enumerate(rows, 1):
+                r.update(n=n, id=str(r['seq']))
+        self.refused(('OBSERVATION_INVALID', 'FOREIGN'), before)
+        self.witness['stream']['path'] = f'/v1/events?after={HEAD - 1}'
+        self.assertEqual(self.clause()['status'], 'PASS')
+
+    def test_s3a_f2_proc_may_be_read_at_the_first_emit_and_not_after_it(self):
+        # R-156: started <= seen <= the first emit, as ruled.
+        load = lambda: self.witness['loads'][0]  # noqa: E731
+
+        def seen(at):
+            load()['seen'].update(mono_ns=at)
+            load()['record'].update(started_mono_ns=at)
+        first = load()['ledger'][0][2]
+        seen(first)
+        self.assertEqual(self.clause()['status'], 'PASS', self.clause())
+        self.refused(('OBSERVATION_INVALID', 'CLOCK_ORDER'), lambda: seen(first + 1))
 
 
 class S3AEventWitness(unittest.TestCase):
@@ -639,6 +722,19 @@ class S3AEventFiles(unittest.TestCase):
         (self.at / 'record.json').unlink()
         self.refused('record.json')
 
+    def test_s3a_f2_every_side_file_of_the_manifest_is_one_of_this_record_and_there_once(self):
+        # R-153: a second name of one basename was dropped before it was looked at.
+        record = json.loads((self.at / 'record.json').read_text())
+        for ref in record['files']:
+            name = ref['path'].rpartition('/')[2]
+            for path in (f'm4/x/{name}', ref['path'], f'm4/one/sub/{name}', f'm4/one/../one/{name}', f'/m4/one/{name}', name):
+                for files in ([dict(ref, path=path), *record['files']], [*record['files'], dict(ref, path=path)]):
+                    with self.subTest(path=path, first=files[0]['path'] == path):
+                        (self.at / 'record.json').write_text(json.dumps(dict(record, files=files)))
+                        self.refused(name)
+        (self.at / 'record.json').write_text(json.dumps(record))
+        self.assertNotIn('refused', tui_event.read(self.ev, 'one'))
+
     def test_s3a_f1_a_file_that_is_not_whole_is_refused_by_name(self):
         def bound(name, raw):
             return f'case-{len(list((self.ev / "m4").iterdir()))}', dict(self.files, **{name: raw})
@@ -684,6 +780,30 @@ class S3AEventModel(unittest.TestCase):
         other = [dict(line, path='/v1/runs/r2') if line.get('path') == '/v1/runs/r1' else line for line in p]
         got = tui_event.p95s(tui_path.event_facts(derived(other, d)), witness, MARKED)
         self.assertEqual(said(got.get('broken', dict(status='PASS'))), ('FAIL', 'OBSERVATION_INVALID', 'FOREIGN'))
+        # R-151: a first stream that gave nothing (no answer, a 500, an end without an event) and the same one asked for again.
+        want = tui_event.p95s(facts, witness, MARKED)
+        for answer, between in itertools.product((None, 500, 200), (False, True)):
+            def before(p, d, answer=answer, between=between):
+                head_read(p, d)
+                c = p.conn(1300 * MS)
+                r = p.request(c, '/v1/events?run_id=r1&after=5')
+                if answer:
+                    p.response(r, 1310 * MS, status=answer, body=0 if answer == 200 else 12, media='sse' if answer == 200 else 'json')
+                p.close(c, 1320 * MS)
+                if between:
+                    c = p.conn(1330 * MS)
+                    p.response(p.request(c, '/v1/runs/r1'), 1340 * MS, body=40, watermark=5)
+                    p.close(c, 1350 * MS)
+            logs = paced_run(load, before=before, after=drawn_on(load))
+            witness = marked(*logs)
+            again = derived(*logs)
+            self.assertEqual(again.invalid, ())
+            facts = tui_path.event_facts(again)
+            with self.subTest(answer=answer, getrun_between=between):
+                got = tui_event.p95s(facts, witness, MARKED)
+                self.assertEqual(got.get('broken', {}).get('code') if between else got, 'NEW_WINDOW' if between else want)
+                self.assertEqual([(a['kind'], a['after'], a['delivered']) for a in facts['asked'] if a['kind'] == 'events'],
+                                 [('events', 5, False), ('events', 5, True)])
         # A model that is no observation gives no event at all.
         bad = tui_path.event_facts(derived(p[:-1], d))
         self.assertEqual((bad['events'], bad['frames'], bad['head']), ([], [], None))

@@ -2,7 +2,7 @@
 
 tui_perturb reads both arms with one reader of their live journals, checks paired p95 and per-size rate bounds, and gives no
 Model: an off arm stays refused by every converter. The arms are run by crates/hoh-app/tests/m4measure_tui.rs."""
-import contextlib, io, json, math, random, shutil, statistics, subprocess, sys, tempfile, time, unittest
+import contextlib, io, json, math, os, random, shutil, statistics, subprocess, sys, tempfile, time, unittest
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -737,7 +737,7 @@ class LoadedBounds(unittest.TestCase):
                     exec(compile(body, 'loaded.py', 'exec'), space)
 
                 def arm(root, _hoh, _exe, settings, *_a):
-                    root.mkdir()
+                    root.mkdir(exist_ok=True)
                     names = ['session', *(f'unpaced-{n}' for n in range(1, len(settings)))]
                     return {n: root / n for n in names}, {}, {}, root / 'ev'
 
@@ -756,6 +756,164 @@ class LoadedBounds(unittest.TestCase):
                 self.assertEqual((said['verdict'], said['failed_arm']), (None if at or verdict else 'the verdict', at))
                 self.assertEqual(said['wrong'], [f'arm {at}: the events: SAMPLE_LOST'] if at else ['no verdict'] if verdict else [])
                 self.assertEqual(list(Path(d).iterdir()), [], 'an arm was left')
+
+    def runner(self, d, fault=None, at=2, facts=None):
+        """What loaded.py says and leaves of three judged pairs, each arm by its own `arm`: the manager, the host and the driver
+        are stood in for, the ledger, the watch (of this process) and every handler are its own. `fault`: what goes wrong in
+        the arm `at`. (its record, or what it raised; the arms that were started; its stderr)."""
+        source = (ROOT / 'crates/hoh-app/tests/m4measure_t10/loaded.py').read_text()
+        space = dict(sys=sys, json=json, Path=Path, tui_path=tui_path, evidence=lambda root, exe: Path(root) / 'ev')
+        with patch.object(sys, 'path', [str(ROOT / 'crates/hoh-app/tests/m4measure_t10'), *sys.path]):
+            exec(compile(source.split('\ntry:\n    loaded(')[0], 'loaded.py', 'exec'), space)
+        began, me = [], (os.getpid(), start_time(os.getpid()))
+
+        def is_(name, root):
+            return fault == name and root.name == f'arm{at}'
+
+        class Private:
+            def __init__(self, root, *_a, **_k):
+                began.append(root.name)
+                self.root, self.exec_id, self.records = root, 'x', dict(slice=dict(ControlGroup='/none'))
+
+            def start(self):
+                if is_('start', self.root):
+                    raise setup.SetupError('ENVELOPE_SETUP', 'host.json says SECRET')
+
+            def start_slice(self):
+                pass
+
+            def close(self):
+                return dict(problems=['SECRET'] if is_('close', self.root) else [])
+
+        def drive(chain, d, _plan, seen, watch, **_k):
+            d.mkdir(parents=True, exist_ok=True)
+            (d / 'driver.stderr').write_text('SECRET')
+            if is_('type', chain.root):
+                raise TypeError('a mistake of ours')
+            if is_('os', chain.root):
+                raise ConnectionRefusedError(111, 'SECRET')
+            proxy = me[1] if not is_('watch', chain.root) else '1'
+            watch(dict(ready=dict(driver=dict(pid=me[0], start_time=me[1])), proxy=dict(pid=me[0], start_time=proxy)))
+            seen['driver_exit'] = 7 if is_('driver', chain.root) else 0
+
+        def small(p, *_a, **_k):
+            return SimpleNamespace(base=p.root / 'data', root=p.root, run_id='r', nonce='x', served=None, prepare=lambda: None,
+                                   produce=lambda: None, build=lambda: dict(block_id='b', bytes=1), witness=lambda *_a: None)
+
+        def result(watch):
+            if is_('result', watch.root):
+                raise tui_perturb.Unusable('a producer did not end within the watch')
+            return {}
+
+        def watch(real, cgroup, processes):
+            real.root = Path(d) / began[-1]
+            original(real, cgroup, processes)
+            lifecycle.release_fds([t._args[2] for t in real.threads], 'pidfd close', 'a test pidfd')
+        import lifecycle, setup
+        original = tui_perturb.Watch.__init__
+        read = facts or (lambda *_a, arm, **_k: self.arms[arm - 1])
+        said = lambda k, name, *_a: [f'arm {k}: {name}: the converter gives 1'] if (  # noqa: E731
+            fault, k, name) == ('refused', at, 'unpaced-1') else []
+        space['refused'] = said
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(space['private'], 'Private', Private), patch.object(space['t10_chain'], 'seeded', return_value=('p', 'r')), \
+                patch.object(space['t10_chain'], 'SmallChain', small), patch.object(tui_path, 'block_expectations', return_value={}), \
+                patch.object(space['tui_round'], 'drive', drive), patch.object(space['tui_round'], 'attach', drive), \
+                patch.object(tui_perturb.Watch, '__init__', watch), patch.object(tui_perturb.Watch, 'start', lambda _w: None), \
+                patch.object(tui_perturb.Watch, 'result', result), patch.object(tui_perturb, 'loaded_facts', read), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                space['loaded'](Path(d), None, None, 3, 1000, 'judge')
+            except Exception as exc:  # noqa: BLE001 -- what left it is what is asked
+                self.assertEqual(out.getvalue(), '')
+                return exc, began, err.getvalue()
+        return json.loads(out.getvalue()), began, err.getvalue()
+
+    def test_s3a_f2_whatever_refuses_an_arm_is_in_the_record_with_the_arms_before_it(self):
+        # R-150: from the manager's start to the model's comparison. The watch and its result left by a traceback; a model that
+        # differs was no failed arm and five more ran.
+        for fault, reason, arms in (
+                ('start', 'arm 2: SetupError: ENVELOPE_SETUP', 1), ('watch', 'arm 2: the proxy had ended before its watch', 1),
+                ('driver', 'arm 2: StepFailed: session', 1), ('result', 'arm 2: a producer did not end within the watch', 1),
+                ('close', 'arm 2: StepFailed: close', 1), ('os', 'arm 2: ConnectionRefusedError', 1),
+                ('refused', 'arm 2: unpaced-1: the converter gives 1', 2)):
+            with self.subTest(fault), tempfile.TemporaryDirectory(prefix='m4t10s3a-') as d:
+                said, began, err = self.runner(d, fault)
+                self.assertIsInstance(said, dict, repr(said))
+                self.assertEqual((said['wrong'], said['failed_arm'], said['verdict']), ([reason], 2, None))
+                self.assertEqual([a['arm'] for a in said['arms']], [1, 2][:arms])
+                self.assertEqual(began, ['arm1', 'arm2'], 'an arm ran after it')
+                self.assertEqual(list(Path(d).iterdir()), [], 'an arm was left')
+                # What a step saw may hold what the host answered: it is the test's output, never the record's.
+                self.assertNotIn('SECRET', json.dumps(said))
+                self.assertEqual('SECRET' in err, fault in ('start', 'driver', 'close', 'os'), err)
+
+    def test_s3a_f2_a_mistake_of_ours_is_no_refusal_and_a_whole_row_has_its_verdict(self):
+        with tempfile.TemporaryDirectory(prefix='m4t10s3a-') as d:
+            got, began, _ = self.runner(d, 'type')
+            self.assertIsInstance(got, TypeError)
+            self.assertEqual((began, list(Path(d).iterdir())), (['arm1', 'arm2'], []))
+        with tempfile.TemporaryDirectory(prefix='m4t10s3a-') as d:
+            got, began, _ = self.runner(d)
+            self.assertEqual((got['wrong'], got['failed_arm'], got['verdict']['status'], len(began)), ([], None, 'WITHIN', 6))
+
+    def test_s3a_f2_a_watch_that_was_not_made_holds_no_pidfd(self):
+        # R-150: the first process was opened when the second was found to have ended.
+        import lifecycle
+        opened, real = [], lifecycle.pidfd_for
+
+        def pidfd(pid, start):
+            if start == 'broken':
+                raise OSError(24, 'no more')
+            fd = real(pid, start)
+            opened.append(fd)
+            return fd
+        me = (os.getpid(), start_time(os.getpid()))
+        for start, error in (('1', tui_perturb.Unusable), ('broken', OSError)):
+            with self.subTest(start), patch.object(lifecycle, 'pidfd_for', pidfd):
+                del opened[:]
+                with self.assertRaises(error):
+                    tui_perturb.Watch(Path('/none'), dict(driver=me, proxy=(me[0], start)))
+                self.assertIsNotNone(opened[0])
+                with self.assertRaises(OSError, msg='the first pidfd is still open'):
+                    os.close(opened[0])
+
+    def test_s3a_f2_a_request_the_proxys_model_refuses_makes_no_arm(self):
+        # R-150: its Unplaced left as itself, in both arms.
+        import test_m4measure_event as t10e
+        original = t10e.marked
+        for change in (dict(query_repeated=['after']), dict(query=dict(run_id='r1', after='nan'))):
+            def bad(p, d, change=change):
+                got = original(p, d)
+                next(line for line in p if line.get('path') == '/v1/events').update(change)
+                return got
+            for capture in ('on', 'off'):
+                with self.subTest(change=change, capture=capture), patch.object(t10e, 'marked', bad), \
+                        self.assertRaisesRegex(tui_perturb.Unusable, 'request'):
+                    T10S2CPerturb().arm(capture)
+
+    def test_s3a_f2_the_quiet_rows_model_that_differs_is_its_failed_arm(self):
+        # R-150: PERTURB as cargo runs it, its binding and its facts stood in for.
+        rust = (ROOT / 'crates/hoh-app/tests/m4measure_tui.rs').read_text()
+        source = rust.partition('const PERTURB: &str = r##"')[2].partition('"##;')[0]
+        with tempfile.TemporaryDirectory(prefix='m4t10s3a-') as d:
+            for name in ('proxy', 'driver'):
+                (Path(d) / f'{name}-calls.jsonl').write_text('{"write_out_ns": 1, "records": 1}\n')
+            arms = [dict(dir=d, design='judge', capture=c, watch={}) for c in ('on', 'off', 'off', 'on')]
+            for bad in (None, 1, 4):
+                models = [SimpleNamespace(invalid=['x'] if capture == 'off' or k == bad else [])
+                          for k, capture in enumerate(('on', 'off', 'off', 'on'), 1)]
+                space = dict(json=json, Path=Path, tui_path=tui_path, bound=lambda *_a, i=iter(models): (next(i), []),
+                             sys=SimpleNamespace(argv=['', '', json.dumps(arms), '20', 'exe', 'judge']))
+                out = io.StringIO()
+                with self.subTest(bad), patch.object(tui_perturb, 'facts', lambda *_a, **_k: dict(sizes={})), \
+                        patch.object(tui_perturb, 'verdict', return_value='the verdict'), contextlib.redirect_stdout(out), \
+                        patch.object(tui_path, 'input_samples', lambda m: dict(samples=[], invalid=m.invalid)), \
+                        patch.object(tui_path, 'input_verdict', return_value=dict(reason='OBSERVATION_INVALID')):
+                    exec(compile(source, 'PERTURB', 'exec'), space)
+                    said = json.loads(out.getvalue())
+                    self.assertEqual((said['failed_arm'], said['verdict']), (bad, None if bad else 'the verdict'), said)
+                    self.assertEqual(len(said['arms']), bad or 4)
 
     def test_s2c_matching_repeats_and_signed_drops(self):
         k = tui_perturb.LOADED_REPEATS
