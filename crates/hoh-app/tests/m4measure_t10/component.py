@@ -6,6 +6,7 @@ import shutil
 import time
 import uuid
 
+import judge
 import lifecycle
 import owned
 import private
@@ -43,6 +44,19 @@ def corruptions_at(log, at):
     return (c for c in tui_path.corruptions(log, 'driver') if c[0].startswith(wanted))
 
 
+def states(facts, count):
+    """What must have been shown of each size's load, whatever the machine's own (FLAKE-123): for its first line, the one at each
+    quarter and its last [k, its emit, when the size's first frame that names it or a later one was read, null for none]."""
+    out = {}
+    for n, size in enumerate(judge.TERMINAL_SIZES, 1):
+        lines = {e['marker'][0]: (e['marker'][1], e['seq']) for e in facts['events']
+                 if e['marker'] and (e['native'] or '').startswith(f'00000000-{n:04}-')}
+        frames = [f for f in facts['frames'] if f['size'] == size and f['event_seq'] is not None]
+        out[size] = [[k, lines[k][0], next((f['read_mono_ns'] for f in frames if f['event_seq'] >= lines[k][1]), None)]
+                     for k in (1, *(count * i // 4 for i in (1, 2, 3, 4))) if k in lines]
+    return out
+
+
 def view(d, exe, seen, files, nonce, out, sweep, ev, inputs):
     """What the assertions read: the bound model's converters and the clauses on them."""
     model, said = bound(d, str(exe))
@@ -59,6 +73,7 @@ def view(d, exe, seen, files, nonce, out, sweep, ev, inputs):
     began = time.monotonic()
     witness = tui_event.read(ev, WITNESS)
     out['events']['read_s'] = round(time.monotonic() - began, 3)
+    out['event_states'] = states(tui_path.event_facts(model), tui_event.load_of(inputs)['events'])
     windows = tui_round.rss_windows(model, seen['idle'])
     keys = {r['key'] for r in rows if r['kind'] == 'input'}
     reaches = {k for k in keys if tui_rules.T10_KEYS.get(k) == 'reach'}
