@@ -3837,6 +3837,7 @@ impl App {
     /// The answers of the content blocks' reader (M4-T05 S5a): bodies loaded or failed. True when the frame changed.
     pub(crate) fn poll_blocks(&mut self) -> bool {
         let changed = self.blocks.poll();
+        let changed = self.room_for_open() || changed;
         self.flush_block_notes();
         changed
     }

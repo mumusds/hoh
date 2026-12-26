@@ -1373,6 +1373,12 @@ pub(crate) struct Blocks {
     held: Vec<String>,
     /// The selected block at the last [`Blocks::hold`]: kept until another is selected.
     kept_anchor: Option<String>,
+    /// The loads in the wait list that wait for room, not for a slot: the bytes each needs and those it could have.
+    lacks: BTreeMap<String, (usize, usize)>,
+    /// The version of each block whose body was asked for last: what [`Blocks::resume`] reads again.
+    asked_version: BTreeMap<String, u64>,
+    /// The block, at its version, whose observation lines were read and found no room.
+    unplaced_lines: Option<(String, u64)>,
 }
 
 /// Whose one read of a block is (DC-S5B12-LIFETIME L1): the block, the version and the view it was asked in, and what
@@ -1746,13 +1752,18 @@ fn kept_bytes(host: bool) -> usize {
     SEARCH_KEPT_BYTES + if host { SEARCH_ANSWER_BYTES } else { 0 }
 }
 
+/// The bytes a body or its lines lack while the 4 MiB have no room for them.
+fn no_room(needed: usize, free: usize) -> String {
+    format!("需要 {needed} 字节，可用 {free} 字节；有空间后自动读取")
+}
+
 /// What became of an attempt to load a body from its cached inline text.
 enum Whole {
     /// Its pieces are not all cached inline text.
     NotCached,
     Loaded,
-    /// The bound has no room for it now (S5AMEM-R-106).
-    NoRoom,
+    /// The bound has no room for it now (S5AMEM-R-106): the bytes it needs and those it could have.
+    NoRoom(usize, usize),
 }
 
 impl Default for Blocks {
@@ -1975,6 +1986,9 @@ impl Blocks {
             room: std::cell::Cell::new(None),
             held: Vec::new(),
             kept_anchor: None,
+            lacks: BTreeMap::new(),
+            asked_version: BTreeMap::new(),
+            unplaced_lines: None,
         }
     }
 
@@ -2035,11 +2049,84 @@ impl Blocks {
             .count()
     }
 
-    /// How many kept blocks are known from the event at `seq`.
-    pub(super) fn kept_at(&self, seq: i64) -> usize {
+    /// How many kept blocks are known from the event at `seq` and count for themselves once it left.
+    pub(super) fn kept_at(&self, seq: i64, counted: impl Fn(&str) -> bool) -> usize {
         self.kept_versions()
-            .filter(|(_, version)| *version == seq)
+            .filter(|(id, version)| *version == seq && !counted(id))
             .count()
+    }
+
+    /// What the selected open block's own read lacks of the 4 MiB, once nothing in the list can give way for it any
+    /// more (T07S5B-R-400): the block and the bytes. None while a slot or another body's read is what it waits for.
+    pub(super) fn asks(&self) -> Option<(String, usize)> {
+        let id = self.anchored().filter(|id| self.shown(id))?;
+        let loading =
+            |id: &String| matches!(self.list.body_load(id), Some(BodyLoad::Loading { .. }));
+        if self
+            .reads
+            .keys()
+            .any(|other| *other != id && loading(other))
+        {
+            return None;
+        }
+        if self.waits(&id) {
+            let (needed, free) = self.lacks.get(&id)?;
+            return Some((id, needed - free));
+        }
+        let (needed, free) = self.lines_lack(&id).filter(|_| !self.reading(&id))?;
+        Some((id, needed.saturating_sub(free)))
+    }
+
+    /// The bytes of the observation lines of the selected `block_id` that found no room when they were read, and those
+    /// free.
+    fn lines_lack(&self, block_id: &str) -> Option<(usize, usize)> {
+        let fact = self.facts.get(block_id)?;
+        let (id, seq) = self.unplaced_lines.as_ref()?;
+        let waits = id == block_id && *seq == fact.seq && self.unobserved(block_id);
+        (waits && self.anchored().as_deref() == Some(block_id))
+            .then(|| (fact.observed.1, self.free()))
+    }
+
+    fn free(&self) -> usize {
+        self.list.allowance().saturating_sub(self.list.body_bytes())
+    }
+
+    /// The transcript made the room `block_id` asked for ([`Self::asks`]): it is read now.
+    pub(super) fn read_now(&mut self, block_id: &str) {
+        if self.lines_lack(block_id).is_some() && !self.waits(block_id) {
+            self.unplaced_lines = None;
+            self.observe_again(block_id);
+        }
+        self.load(block_id);
+        self.serve();
+        self.checked();
+    }
+
+    /// The selected block is open and the bytes of the version it showed were taken: it is read again, no key is
+    /// needed.
+    fn resume(&mut self) -> bool {
+        let Some(id) = self.anchored().filter(|id| self.shown(id)) else {
+            return false;
+        };
+        let searched = self
+            .scan
+            .as_ref()
+            .is_some_and(|s| s.ticket.block_id == id && matches!(s.phase, Phase::Running(_)));
+        let taken = self.list.body_load(&id) == Some(BodyLoad::Idle)
+            && self.facts.get(&id).is_some_and(|f| {
+                matches!(f.need, None | Some(Need::Task { .. }))
+                    && self.asked_version.get(&id) == Some(&f.seq)
+            });
+        if !taken
+            || searched
+            || self.waits(&id)
+            || self.error(&id).is_some()
+            || !self.wants_load(&id)
+        {
+            return false;
+        }
+        self.waiting.push(Wait::Load(id));
+        true
     }
 
     /// Whether the list has room for `incoming` more blocks. The transcript is the owner of its bound: it makes the
@@ -2291,6 +2378,8 @@ impl Blocks {
             self.facts.remove(&id);
             self.unresolved.remove(&id);
             self.resolution_budget.remove(&id);
+            self.lacks.remove(&id);
+            self.asked_version.remove(&id);
             self.results.remove(&id);
             // Its copy ends with it, silently (no block is left to say it in); a job out keeps its slot until its
             // receipt (C5).
@@ -2394,8 +2483,12 @@ impl Blocks {
             let Some((_, texts)) = reader.cached.get_mut(&id) else {
                 break;
             };
-            if texts.pop_last().is_none() {
+            let left = texts.pop_last().is_some();
+            if texts.is_empty() {
+                // What left whole is not there any more: a check's lines are told and read again ([`Self::unobserved`]).
                 reader.cached.remove(&id);
+            }
+            if !left {
                 break;
             }
             self.retain(&id);
@@ -3659,8 +3752,20 @@ impl Blocks {
     /// A waiting load leaves the wait list: its resolution goes out, else its body is loaded from the cache or its
     /// first page is asked for. False when it keeps waiting: no slot, no room (S5AMEM-R-106) or two bodies loading.
     fn start_load(&mut self, block_id: &str) -> bool {
+        let before = self.lacks.remove(block_id);
+        let started = self.try_load(block_id);
+        if self.lacks.get(block_id) != before.as_ref() {
+            self.layout_revision += 1;
+        }
+        started
+    }
+
+    fn try_load(&mut self, block_id: &str) -> bool {
         if !self.wants_load(block_id) {
             return true;
+        }
+        if let Some(fact) = self.facts.get(block_id) {
+            self.asked_version.insert(block_id.to_owned(), fact.seq);
         }
         let Some(fact) = self.facts.get(block_id) else {
             return true;
@@ -3676,7 +3781,13 @@ impl Blocks {
                     .get(block_id)
                     .is_some_and(|held| self.list.body_bytes() >= *held)
             {
-                return false;
+                // The row did not fit when it came. It is read again when there is room for it.
+                let needed = self.list.body_len(block_id).unwrap_or(0);
+                if needed > self.free() {
+                    self.lacks
+                        .insert(block_id.to_owned(), (needed, self.free()));
+                    return false;
+                }
             }
             if self.in_flight_now() >= MAX_IN_FLIGHT_PAGES {
                 return false;
@@ -3692,7 +3803,10 @@ impl Blocks {
         }
         match self.load_whole(block_id) {
             Whole::Loaded => return true,
-            Whole::NoRoom => return false,
+            Whole::NoRoom(needed, free) => {
+                self.lacks.insert(block_id.to_owned(), (needed, free));
+                return false;
+            }
             Whole::NotCached => {}
         }
         if self.in_flight_now() >= MAX_IN_FLIGHT_PAGES {
@@ -3733,8 +3847,9 @@ impl Blocks {
             BodyRequest::Started { .. } | BodyRequest::Loading { .. } => true,
             BodyRequest::Refused(Refusal::NoRoom { needed, available }) => {
                 if self.forget_search(needed - available) {
-                    return self.start_load(block_id);
+                    return self.try_load(block_id);
                 }
+                self.lacks.insert(block_id.to_owned(), (needed, available));
                 false
             }
             BodyRequest::Refused(Refusal::InFlightLimit) => false,
@@ -3835,7 +3950,7 @@ impl Blocks {
                 self.loaded(block_id, seq, &notices);
                 Whole::Loaded
             }
-            Err(Refusal::NoRoom { .. }) => Whole::NoRoom,
+            Err(Refusal::NoRoom { needed, available }) => Whole::NoRoom(needed, available),
             Err(_) => Whole::NotCached,
         }
     }
@@ -4756,6 +4871,7 @@ impl Blocks {
             }
         }
         self.forget_dropped();
+        let changed = self.resume() || changed;
         self.serve();
         self.checked();
         changed
@@ -4819,6 +4935,9 @@ impl Blocks {
                         self.advance_copy(&block_id);
                         self.forget_dropped();
                         self.trim();
+                        // The bound took them back at once: they need room first ([`Self::asks`]).
+                        self.unplaced_lines =
+                            self.unobserved(&block_id).then(|| (block_id.clone(), seq));
                         if self.shown(&block_id) {
                             self.load(&block_id);
                         }
@@ -5000,6 +5119,12 @@ impl Blocks {
         if count == 0 {
             return Vec::new();
         }
+        if let Some((needed, free)) = self.lines_lack(block_id) {
+            return vec![format!(
+                "  观测 {count} 条没有空间读取：{}",
+                no_room(needed, free)
+            )];
+        }
         if self.unobserved(block_id) {
             return vec![format!("  观测 {count} 条已让出内存 {dot} Enter 重新读取")];
         }
@@ -5118,7 +5243,10 @@ impl Blocks {
                 };
                 rows.extend(self.body_rows(block_id, fact, rest));
             }
-            rows.push("  等待读取槽位（同时最多 2 个读取）".to_owned());
+            rows.push(match self.lacks.get(block_id) {
+                Some((needed, free)) => format!("  没有空间读取正文：{}", no_room(*needed, *free)),
+                None => "  等待读取槽位（同时最多 2 个读取）".to_owned(),
+            });
         } else if matches!(fact.need, Some(Need::Probe { .. })) && !self.resolves(block_id) {
             rows.push(format!("  未读取 {dot} Enter 展开（先探测长度）"));
         } else if self.resolves(block_id) || fact.need.is_some() {
