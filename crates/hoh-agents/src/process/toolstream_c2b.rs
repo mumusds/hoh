@@ -843,3 +843,382 @@ pub(crate) async fn drive_abandoned(
     .await
     .expect("bounded driver");
 }
+
+#[derive(Default, Debug)]
+struct Windows(std::sync::Mutex<Vec<public_stream::MergeWindow>>);
+impl public_stream::WindowSink for Windows {
+    fn record(&self, window: public_stream::MergeWindow) {
+        self.0.lock().unwrap().push(window);
+    }
+}
+
+/// What meets a window that the timer closes while the reader waits for the driver's answer about a Tool's completion.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Meets {
+    /// The answer comes at once, before any timer; the public queue is closed behind it.
+    ClosedNoTimer,
+    /// The answer comes while the window's part waits for room in the public queue, then that queue is closed.
+    Closed,
+    /// The public queue is closed while the window's part waits for room in it, then the answer comes.
+    ClosedFirst,
+    /// Room in the queue; the answer comes a second after its time was over.
+    Late,
+    /// No room in the queue until a second after the answer's time was over; then the answer comes.
+    LateNoRoom,
+    /// No room; the answer comes in time, then there is room.
+    NoRoom,
+    /// No room; the answer comes in time, then the reader is abandoned.
+    Abandoned,
+}
+
+/// (the report, offsets of the public parts in their order, [`Loss`]'s summary, the frames the driver got afterwards).
+/// Each in a runtime of its own: a clock that was moved on for one would be ahead of the next one's windows.
+fn window_meets(what: Meets) -> (StreamReport, Vec<u64>, public_stream::LossSummary, usize) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(window_met(what))
+}
+
+async fn window_met(what: Meets) -> (StreamReport, Vec<u64>, public_stream::LossSummary, usize) {
+    let text = "before\n";
+    let end = r#"{"method":"item/completed","params":{"threadId":"T","turnId":"U","item":{"type":"agentMessage","phase":"commentary","text":"before\n","id":"M"}}}"#;
+    let input = [
+        START,
+        MESSAGE,
+        &delta(text),
+        &done(&line(CAP).repeat(4)),
+        end,
+    ]
+    .join("\n")
+        + "\n";
+    let copy = Arc::new(MemoryRawCopy::new(&input));
+    let (mut publisher, receiver) = v2();
+    let windows = Arc::new(Windows::default());
+    publisher.observe_windows(windows.clone());
+    let (pressure, loss) = (publisher.backpressure(), publisher.loss());
+    if what != Meets::Late {
+        let full = public_stream::gap(Mode::CodexAppServer, 0, "fixture");
+        public_stream::try_publish(&publisher, vec![full; 62]);
+    }
+    let (events, mut driver) = mpsc::channel::<Judged>(4);
+    let (stop, abandon) = watch::channel(false);
+    let settle = async || {
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+    };
+    let mut receiver = Some(receiver);
+    let drive = async {
+        for seq in 0..3 {
+            assert_eq!(driver.recv().await.unwrap().2.seq, Some(seq));
+        }
+        let (_, verdict, routing) = driver.recv().await.expect("the reduced frame");
+        assert_eq!((routing.seq, verdict), (Some(3), None));
+        let ask = routing.ask.unwrap();
+        assert!(windows.0.lock().unwrap().is_empty());
+        if what == Meets::ClosedNoTimer {
+            ask.send(grant(3, 0)).unwrap();
+            blocked(pressure.clone()).await;
+        } else {
+            // The window's clock is the system's, the waits' clock tokio's: both go past the window's end.
+            std::thread::sleep(Duration::from_millis(55));
+            tokio::time::advance(Duration::from_secs(1)).await;
+            settle().await;
+            assert_eq!(windows.0.lock().unwrap()[0].reason, "time");
+            assert_eq!(pressure.snapshot().1, what != Meets::Late, "waits for room");
+            if matches!(what, Meets::Late | Meets::LateNoRoom) {
+                tokio::time::advance(VERDICT_WAIT).await;
+                settle().await;
+            }
+            if what == Meets::ClosedFirst {
+                drop(receiver.take());
+                settle().await;
+                assert!(!pressure.snapshot().1);
+            }
+            // A reader whose time was over has dropped the question.
+            assert_eq!(
+                ask.send(grant(3, 0)).is_err(),
+                matches!(what, Meets::Late | Meets::LateNoRoom)
+            );
+            settle().await;
+            if what == Meets::Abandoned {
+                stop.send_replace(true);
+                settle().await;
+            }
+        }
+        let mut offsets = Vec::new();
+        if matches!(what, Meets::ClosedNoTimer | Meets::Closed) {
+            drop(receiver.take());
+        }
+        if let Some(mut receiver) = receiver {
+            while let Some(pending) = receiver.recv().await {
+                receiver.loss.settled();
+                if pending.part.activity.as_deref() != Some("fixture") {
+                    offsets.push(pending.part.received_offset);
+                }
+            }
+        }
+        let mut rest = 0;
+        while let Some((_, verdict, routing)) = driver.recv().await {
+            assert_eq!((routing.seq, verdict.is_some()), (Some(4), true));
+            rest += 1;
+        }
+        (offsets, rest)
+    };
+    let (report, (offsets, rest)) = tokio::join!(
+        biased;
+        read_stdout(reader(&input), events, abandon, Some(publisher), Some(copy)),
+        drive
+    );
+    (report, offsets, loss.summary(), rest)
+}
+
+/// T10S3P2-R-301: the answer's time runs, and its answer is taken, also while a window's part waits for room.
+#[test]
+fn test_015_05_the_answer_is_waited_for_while_a_windows_part_waits_for_room() {
+    for (what, timeouts, granted) in [
+        (Meets::Late, 1, 0),
+        (Meets::LateNoRoom, 1, 0),
+        (Meets::NoRoom, 0, 1),
+    ] {
+        let (report, offsets, loss, rest) = window_meets(what);
+        assert_eq!(
+            (
+                report.reread_timeouts,
+                report.reread_granted,
+                report.reread_jobs
+            ),
+            (timeouts, granted, granted),
+            "{what:?}"
+        );
+        assert!(
+            offsets.is_sorted() && offsets.contains(&2),
+            "{what:?}: {offsets:?}"
+        );
+        assert_eq!((rest, loss.unrecorded), (1, 0), "{what:?}: {loss:?}");
+    }
+    // The answer that came first stands when the reader is abandoned afterwards; its job does not start (R-403).
+    let (report, ..) = window_meets(Meets::Abandoned);
+    assert_eq!((report.reread_granted, report.reread_timeouts), (1, 0));
+    assert_eq!((report.reread_jobs, report.reread_peak), (0, 0));
+}
+
+/// T10S3P2-R-303: a queue that the timer found closed is as closed to the frame's own job as one its parts find closed.
+#[test]
+fn test_015_05_a_queue_the_timer_finds_closed_starts_no_reread() {
+    let of =
+        |(report, _, loss, rest): (StreamReport, Vec<u64>, public_stream::LossSummary, usize)| {
+            let r = report;
+            (
+                (
+                    r.public_gap,
+                    r.reread_granted,
+                    r.reread_jobs,
+                    r.reread_unnamed_bytes,
+                ),
+                (loss.unrecorded, loss.bytes, loss.frames_after_close, rest),
+            )
+        };
+    let by_its_parts = of(window_meets(Meets::ClosedNoTimer));
+    assert_eq!(by_its_parts.0, (Some(3), 1, 0, 4 * CAP as u64));
+    assert_eq!(of(window_meets(Meets::Closed)), by_its_parts);
+    assert_eq!(of(window_meets(Meets::ClosedFirst)), by_its_parts);
+}
+
+/// T10S3P2-R-302: a window that ends after the reader was abandoned, while its driver is waited for, is still offered to
+/// a queue that has room; the parts are those of a driver that did not let it wait.
+#[tokio::test]
+async fn test_015_05_a_window_that_ends_after_abandon_is_offered() {
+    use tokio::io::AsyncWriteExt as _;
+    let mut seen = Vec::new();
+    for waits in [false, true] {
+        let (mut write, read) = tokio::io::duplex(8192);
+        let input = format!("{MESSAGE}\n{}\n", delta("line\npassword tail"));
+        write.write_all(input.as_bytes()).await.unwrap();
+        let (mut publisher, mut receiver) = v2();
+        let windows = Arc::new(Windows::default());
+        publisher.observe_windows(windows.clone());
+        let loss = publisher.loss();
+        let (events, mut driver) = mpsc::channel::<Judged>(1);
+        let (stop, abandon) = watch::channel(false);
+        let tee = Tee {
+            inner: read,
+            copy: None,
+        };
+        let reader = FrameReader::new(tee, FRAME_LIMIT, READ_CHUNK);
+        let drive = async {
+            // The message's start holds the one place of the driver's queue.
+            let first = receiver.recv().await.unwrap();
+            receiver.loss.settled();
+            assert_eq!(first.part.received_offset, 0);
+            tokio::task::yield_now().await;
+            assert!(windows.0.lock().unwrap().is_empty());
+            stop.send_replace(true);
+            while waits && windows.0.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let mut seqs = Vec::new();
+            while let Some((_, _, routing)) = driver.recv().await {
+                seqs.push(routing.seq);
+            }
+            assert_eq!(seqs, [Some(0), Some(1)]);
+            let mut parts = Vec::new();
+            while let Some(pending) = receiver.recv().await {
+                receiver.loss.settled();
+                let p = pending.part;
+                parts.push((
+                    p.received_offset,
+                    p.kind,
+                    p.first_offset,
+                    p.text,
+                    p.activity,
+                ));
+            }
+            parts
+        };
+        let (report, parts) = tokio::join!(
+            biased;
+            read_stdout(reader, events, abandon, Some(publisher), None),
+            drive
+        );
+        drop(write);
+        assert!(!report.eof);
+        assert_eq!(loss.summary().unrecorded, 0, "{parts:?}");
+        assert!(parts.iter().any(|p| p.3 == "line\n"), "{parts:?}");
+        seen.push(parts);
+    }
+    assert_eq!(seen[0], seen[1]);
+}
+
+/// T10S3P2-R-401: a frame may close one message's window and open the next one's. While the first one's part waits for room
+/// in the public queue the second is still taken, and goes out after it.
+#[tokio::test]
+async fn test_015_05_a_window_closes_in_time_while_the_part_before_it_waits_for_room() {
+    let other = |line: &str| line.replace("\"M\"", "\"N\"");
+    let mut lines = Vec::new();
+    for id in 0..31 {
+        let key = format!("\"X{id}\"");
+        lines.push(START.replace("\"X\"", &key));
+        lines.push(done("ok\n").replace("\"X\"", &key));
+    }
+    // With the last start the public queue is full: nobody takes from it yet.
+    lines.extend([START.into(), MESSAGE.into(), other(MESSAGE), delta("m\n")]);
+    lines.push(other(&delta("n\n")));
+    let input = lines.join("\n") + "\n";
+    let (mut publisher, mut receiver) = v2();
+    let windows = Arc::new(Windows::default());
+    publisher.observe_windows(windows.clone());
+    let (pressure, loss) = (publisher.backpressure(), publisher.loss());
+    let (events, mut driver) = mpsc::channel::<Judged>(8);
+    let (_stop, abandon) = watch::channel(false);
+    let drive = async {
+        let mut seqs = Vec::new();
+        while let Some((_, _, routing)) = driver.recv().await {
+            seqs.push(routing.seq.unwrap());
+        }
+        seqs
+    };
+    let drain = async {
+        blocked(pressure.clone()).await;
+        let taken = || -> Vec<_> { windows.0.lock().unwrap().iter().map(|w| w.reason).collect() };
+        assert_eq!(taken(), ["boundary"]);
+        // Room comes only once the second window was taken.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while taken().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the second window is taken while the first one's part waits");
+        assert!(pressure.snapshot().1);
+        assert_eq!(taken(), ["boundary", "time"]);
+        let mut said = Vec::new();
+        while let Some(pending) = receiver.recv().await {
+            receiver.loss.settled();
+            let part = pending.part;
+            if part.kind == PublicKind::Message && !part.text.is_empty() {
+                said.push((part.block_key, part.received_offset, part.text));
+            }
+        }
+        said
+    };
+    let (report, seqs, said) = tokio::join!(
+        biased;
+        read_stdout(reader(&input), events, abandon, Some(publisher), None),
+        drive,
+        drain
+    );
+    assert!(report.eof && report.public_gap.is_none());
+    assert_eq!(seqs, (0..lines.len() as u64).collect::<Vec<_>>());
+    assert_eq!(
+        said,
+        [
+            ("message/M".into(), 65, "m\n".into()),
+            ("message/N".into(), 66, "n\n".to_string())
+        ]
+    );
+    assert_eq!(loss.summary().unrecorded, 0);
+}
+
+/// T10S3P2-R-402: a queue found closed after abandon is as closed as before it: the place of the gap, the end of the
+/// observation and the count of the frames after it are the same.
+#[tokio::test]
+async fn test_015_05_a_closed_queue_is_found_closed_after_abandon_too() {
+    use tokio::io::AsyncWriteExt as _;
+    for (abandoned, driver_goes) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (mut write, read) = tokio::io::duplex(8192);
+        let input = format!("{MESSAGE}\n{}\n{}\n", delta("one\n"), delta("two\n"));
+        write.write_all(input.as_bytes()).await.unwrap();
+        let (mut publisher, mut receiver) = v2();
+        let windows = Arc::new(Windows::default());
+        publisher.observe_windows(windows.clone());
+        let loss = publisher.loss();
+        // One place: the message's start holds it, so the first delta's frame waits and the second stays unread.
+        let (events, mut driver) = mpsc::channel::<Judged>(1);
+        let (stop, abandon) = watch::channel(false);
+        let tee = Tee {
+            inner: read,
+            copy: None,
+        };
+        let reader = FrameReader::new(tee, FRAME_LIMIT, READ_CHUNK);
+        let drive = async {
+            drop(receiver.recv().await.unwrap());
+            receiver.loss.settled();
+            assert!(windows.0.lock().unwrap().is_empty());
+            drop(receiver);
+            if abandoned {
+                stop.send_replace(true);
+            }
+            while windows.0.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            drop(write);
+            if driver_goes {
+                drop(driver);
+                return;
+            }
+            let mut seqs = Vec::new();
+            while let Some((_, _, routing)) = driver.recv().await {
+                seqs.push(routing.seq);
+            }
+            assert_eq!(seqs, [Some(0), Some(1), Some(2)]);
+        };
+        let (report, ()) = tokio::join!(
+            biased;
+            read_stdout(reader, events, abandon, Some(publisher), None),
+            drive
+        );
+        assert_eq!(
+            (
+                report.public_gap,
+                windows.0.lock().unwrap().len(),
+                loss.summary().frames_after_close
+            ),
+            (Some(2), 1, u64::from(!driver_goes)),
+            "abandoned {abandoned}, driver goes {driver_goes}"
+        );
+    }
+}

@@ -3097,6 +3097,10 @@ impl Publisher {
     pub fn backpressure(&self) -> Backpressure {
         self.pressure.clone()
     }
+    /// Whether nobody receives any more.
+    pub(crate) fn closed(&self) -> bool {
+        self.sender.is_closed()
+    }
     pub fn loss(&self) -> Loss {
         self.loss.clone()
     }

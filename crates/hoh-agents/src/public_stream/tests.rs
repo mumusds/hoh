@@ -6119,7 +6119,10 @@ fn test_011_05_s2b5_fix1e_the_product_table_reviews_the_api_error_members_with_t
 }
 
 // TEST-015-05. Drive the same Normalizer deadline and Tokio timer as process::read_stdout.
-// Measure the diagnostic alongside the original upper bound around the take.
+// Measure the diagnostic alongside the original upper bound around the take. Of a window's time the product has its calls and
+// the deadline it says: the deadline is exact for every window, the calls take less than the 10 ms left, for every window. In
+// between only this test's own timer runs. If it wakes over 9 ms late the machine did not run the test (50.16 ms beside five
+// builds): then, and only then, the whole time of that window says nothing, and one more is made.
 #[tokio::test]
 async fn test_015_05_real_timer() {
     let delta = json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":"a\n"}});
@@ -6129,11 +6132,17 @@ async fn test_015_05_real_timer() {
         n.windows = Some(log.clone());
         let mut late = Vec::new();
         let mut elapsed = Vec::new();
-        for i in 0..40 {
+        let mut not_run = 0;
+        for i in 0.. {
+            if elapsed.len() == 40 {
+                break;
+            }
             let opened = Instant::now();
             assert!(n.feed_at(&delta, i * 2, opened).is_empty());
             assert!(n.feed(&delta, i * 2 + 1).is_empty());
             let deadline = n.next_flush_deadline().unwrap();
+            let armed = Instant::now();
+            assert_eq!(deadline - opened, Duration::from_millis(40), "window {i}");
             let timer = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
             // Competing 1 ms slices on the same executor, yielding between them.
             let work = async {
@@ -6153,22 +6162,29 @@ async fn test_015_05_real_timer() {
             let wake = Instant::now();
             assert_eq!(n.flush_due(wake)[0].text, "a\na\n");
             let closed = Instant::now();
-            late.push((wake - deadline).as_nanos());
+            let calls = (armed - opened) + (closed - wake);
+            assert!(calls <= Duration::from_millis(10), "window {i}: {calls:?}");
+            let slept = wake - deadline.max(armed);
+            late.push(slept.as_nanos());
             let window = log.0.lock().unwrap().pop().unwrap();
             assert_eq!(window.reason, "time");
-            let measured = window.closed_ns - window.opened_ns;
-            assert!(u128::from(measured) <= (closed - opened).as_nanos());
-            elapsed.push(measured);
+            if slept > Duration::from_millis(9) {
+                not_run += 1;
+                assert!(
+                    not_run <= 40,
+                    "the machine does not run this test: {late:?}"
+                );
+                continue;
+            }
+            let measured = Duration::from_nanos(window.closed_ns - window.opened_ns);
+            assert!(
+                measured.max(closed - opened) <= COALESCE_WINDOW,
+                "window {i}: {measured:?}, {:?}",
+                closed - opened
+            );
+            elapsed.push(measured.as_nanos());
         }
-        eprintln!("loaded={loaded} wake_late_ns={late:?} elapsed_ns={elapsed:?}");
-        // Every window is over 50 ms with a timer of 50 ms, since a timer never fires early. One that a busy machine did
-        // not run in time says nothing of the product (50.16 ms beside five builds), so three in four are asked here;
-        // the measuring round holds every window to 50 ms.
-        let bound = elapsed
-            .iter()
-            .filter(|ns| **ns <= COALESCE_WINDOW.as_nanos() as u64)
-            .count();
-        assert!(bound >= 30, "{bound} of 40 windows within 50 ms");
+        eprintln!("loaded={loaded} not_run={not_run} wake_late_ns={late:?} elapsed_ns={elapsed:?}");
     }
 }
 
