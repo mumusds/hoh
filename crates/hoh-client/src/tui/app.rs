@@ -269,10 +269,32 @@ struct Exchange {
     /// Copied into `messages` when a newer submission opened. A result that arrives after that
     /// is one attributed line, not a bare answer (M4A-253).
     settled: bool,
-    /// The content block the host's echo of this text names: the one block of the text in every view (S5B R-101).
-    block: Option<String>,
-    /// The transcript row that shows the text once it is settled, by identity.
-    row: Option<u64>,
+    /// The transcript rows it settled into, by identity: its text, then its results. Empty when none is there.
+    rows: std::ops::Range<u64>,
+}
+
+impl Exchange {
+    /// The ids the content block of its text can have: the host names it by the input's id.
+    fn blocks(&self) -> Vec<String> {
+        let ids = self.aliases.iter();
+        ids.map(|id| hoh_core::ids::child_id(id, "public"))
+            .collect()
+    }
+}
+
+/// Which transcript rows show the texts sent from this terminal ([`App::own_texts`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct OwnTexts {
+    /// Event rows of an echo whose text its exchange draws.
+    taken: Vec<std::ops::Range<u64>>,
+    /// The row of each settled text and the block it shows.
+    settled: Vec<(u64, String)>,
+}
+
+impl OwnTexts {
+    fn takes(&self, row: u64) -> bool {
+        self.taken.iter().any(|rows| rows.contains(&row))
+    }
 }
 
 /// A host-bound submission's state (ADR-041 S4 decisions 35 and 44; DC-M4T02S4b item 1). It changes
@@ -339,6 +361,9 @@ struct Submission {
     /// (M4T02S4-500, 601).
     attempts: Vec<Attempt>,
     state: State,
+    /// The newest seq applied at Enter: no event up to it can be of this submission. It keeps blocks
+    /// ([`App::hold_texts`]) and is no evidence of an acceptance.
+    after: i64,
 }
 
 impl Submission {
@@ -419,16 +444,6 @@ enum Receipt {
 /// One exchange as the state machine's tests compare it: user line, aliases, answer, error.
 #[cfg(test)]
 pub(crate) type ExchangeSummary = (String, Vec<String>, Option<String>, Option<String>);
-
-/// An input event whose id no submission knew when it came: drawn as the host fact it is, and
-/// bound to the submission once a 202 links its id (DC-M4T02S4b item 2).
-#[derive(Debug, Clone)]
-struct Unlinked {
-    input_id: String,
-    /// The transcript row it was drawn as, by identity: that row, not the last row with the same
-    /// text, leaves the transcript when the exchange binds to it (M4T02S4-501).
-    row: u64,
-}
 
 /// One row of the transcript (the message area), with the identity it was written under. Rows
 /// are removed by that identity, never by their text (M4T02S4-501).
@@ -1599,7 +1614,6 @@ struct EventRows {
     summary_seq: Option<i64>,
     tasks: Vec<(String, String)>,
     outcome: Option<String>,
-    echo: bool,
 }
 
 #[cfg_attr(test, track_caller)]
@@ -1642,22 +1656,22 @@ impl EventRows {
 
 /// The single builder for payload-derived transcript rows. Bound each
 /// displayed field before joining or escaping, retaining raw routing ids.
+/// `said`: a user's message reads as said here (`你：`): it is live, or it was sent from this terminal.
 fn event_rows(
     seq: i64,
     view: &super::fold::SeqView,
     payload: &Value,
     icons: IconSet,
-    live: bool,
+    said: bool,
 ) -> EventRows {
     let kind = view.kind.as_str();
     let summary = &view.text;
     let dot = Icon::Dot.glyph(icons);
-    let echo = live && kind == "public.message" && payload["speaker"] == "user";
     let line = if view.code.is_some() {
         format!("#{seq} {kind} UI_UNKNOWN_EVENT ")
     } else if view.summary_truncated {
         format!("#{seq} {kind} ")
-    } else if echo {
+    } else if said && kind == "public.message" && payload["speaker"] == "user" {
         format!("你：{summary}")
     } else if kind == "public.message" && payload["speaker"] == "assistant" {
         let role = super::fold::visible(&display_field(payload["role"].as_str().unwrap_or("无")));
@@ -1755,7 +1769,6 @@ fn event_rows(
         summary_seq: (view.code.is_some() || view.summary_truncated).then_some(seq),
         tasks,
         outcome,
-        echo,
     }
 }
 
@@ -2231,8 +2244,6 @@ pub struct App {
     /// user command and the editor stays the user's. The awaited ids are the `Unseen` attempts of
     /// these submissions (M4T02S4-500, 601).
     submissions: Vec<Submission>,
-    /// Input echoes drawn as host facts because no submission knew their id yet (DC-M4T02S4b item 2).
-    unlinked: Vec<Unlinked>,
     /// Command ids (and input child ids) an event already carried while no submission knew them:
     /// a receipt seen before its id was linked. A 202 linking such an id never awaits it
     /// (M4T02S4-500).
@@ -2398,7 +2409,6 @@ impl App {
             frame_body: std::cell::RefCell::new(FrameBody::default()),
             pending_inputs_page: None,
             submissions: Vec::new(),
-            unlinked: Vec::new(),
             seen_receipts: Vec::new(),
             input_target: None,
             refusal: None,
@@ -2528,8 +2538,7 @@ impl App {
             run.input_paging = InputPaging::default();
             run.attempts.clear();
             run.task_roles.clear();
-            self.messages.clear();
-            self.unlinked.clear();
+            self.clear_rows();
             self.pages = Default::default();
             self.reset_blocks();
         }
@@ -2858,18 +2867,21 @@ impl App {
         self.focus_target = None;
         self.focus_view = None;
         self.pending_focus_read = None;
-        self.messages.clear();
-        // A refusal pinned on the run left behind answers nothing on this one (M4T02S4-404), and
-        // an echo drawn on it cannot be bound here.
+        // A text whose block is of the run left behind leaves with that run's blocks and rows.
+        if self.pinned_block().is_some() {
+            self.settle_latest();
+        }
+        self.clear_rows();
+        // A refusal pinned on the run left behind answers nothing on this one (M4T02S4-404).
         self.refusal = None;
         self.input_hint = None;
         self.drop_tail = false;
-        self.unlinked.clear();
         self.picker = None;
         self.withdraw_target_picker();
         self.pop_layer(Layer::RunPicker);
         self.body_scroll = 0;
         self.scroll_doc = 0;
+        self.transcript.echoes.clear();
         // Another Run: none of the former's blocks, layers, search or jobs (DC-T05S5A-FIX1 rule 2).
         self.reset_blocks();
         self.transcript = Default::default();
@@ -2880,6 +2892,7 @@ impl App {
     /// older generation are dropped when they come. The draft is untouched.
     pub(crate) fn reset_blocks(&mut self) {
         self.remember_anchor();
+        self.hold_texts();
         self.transcript.h = 0;
         self.transcript_preview = None;
         self.blocks.reset();
@@ -3069,6 +3082,7 @@ impl App {
         let exchange = &mut self.exchanges[index];
         if exchange.id != extra && !exchange.aliases.iter().any(|alias| alias == extra) {
             exchange.aliases.push(extra.to_owned());
+            self.hold_texts();
         }
     }
 
@@ -3145,41 +3159,73 @@ impl App {
 
     /// Copy the latest exchange into the notice list once, so a newer submission can take the bottom.
     fn settle_latest(&mut self) {
-        let Some(id) = self.latest_id.clone() else {
+        let Some(exchange) = self.pinned_exchange() else {
             return;
         };
-        let Some(exchange) = self.exchanges.iter_mut().find(|exchange| exchange.id == id) else {
-            return;
-        };
-        if exchange.settled {
-            return;
-        }
-        exchange.settled = true;
-        let user = exchange.user.clone();
-        let error = exchange.error.clone();
-        let answer = exchange.answer.clone();
-        let block = exchange.block.clone();
-        let row = self.note_row(user);
-        if let Some(last) = self.messages.last_mut() {
-            last.block = block;
+        let id = exchange.id.clone();
+        let lines = [
+            Some(exchange.user.clone()),
+            exchange.error.clone(),
+            exchange.answer.clone(),
+        ];
+        // Its event left the window before it: a text that is no longer the latest one leaves too, as every other
+        // user's does (decision 45). Paging back brings it.
+        let gone = self.outliving_text() > 0;
+        let first = self.next_row;
+        for line in lines.into_iter().flatten().filter(|_| !gone) {
+            self.note(line);
         }
         if let Some(index) = self.exchange_index(&id) {
-            self.exchanges[index].row = Some(row);
+            self.exchanges[index].settled = true;
+            self.exchanges[index].rows = first..self.next_row;
         }
-        if let Some(error) = error {
-            self.note(error);
+    }
+
+    /// `exchange` takes the bottom of the pane from the latest one, in one step for what stays known.
+    fn pin(&mut self, exchange: Exchange) {
+        self.settle_latest();
+        self.latest_id = Some(exchange.id.clone());
+        self.exchanges.push(exchange);
+        self.hold_texts();
+    }
+
+    /// The blocks that stay known although their event leaves the window (ADR-041 decision 45): the latest text's,
+    /// which is still drawn, and while a submission is pending those of the echoes that came after its Enter: its 202
+    /// may name any of them. Asked again wherever a block could be forgotten.
+    fn hold_texts(&mut self) {
+        let mut ids = self
+            .pinned_exchange()
+            .map(Exchange::blocks)
+            .unwrap_or_default();
+        if let Some(at) = self.pending() {
+            let after = self.submissions[at].after;
+            let echoes = self.transcript.echoes.iter();
+            ids.extend(
+                echoes
+                    .filter(|(_, seq)| *seq > after)
+                    .map(|(input, _)| hoh_core::ids::child_id(input, "public")),
+            );
+            ids.extend(self.blocks.held_after(self.attached_run_id(), after));
         }
-        if let Some(answer) = answer {
-            self.note(answer);
+        ids.sort_unstable();
+        ids.dedup();
+        let transcript = &self.transcript;
+        self.blocks.hold(ids, |seq| transcript.has(seq));
+    }
+
+    /// Drop every transcript row.
+    fn clear_rows(&mut self) {
+        self.messages.clear();
+        for exchange in &mut self.exchanges {
+            exchange.rows = 0..0;
         }
     }
 
     /// Open a submission. Its id is local until the host names the command.
     fn open_exchange(&mut self, text: &str) -> String {
-        self.settle_latest();
         self.local_seq = self.local_seq.saturating_add(1);
         let id = format!("local-{}", self.local_seq);
-        self.exchanges.push(Exchange {
+        self.pin(Exchange {
             id: id.clone(),
             aliases: Vec::new(),
             user: format!("你：{text}"),
@@ -3187,10 +3233,8 @@ impl App {
             error_title: None,
             error: None,
             settled: false,
-            block: None,
-            row: None,
+            rows: 0..0,
         });
-        self.latest_id = Some(id.clone());
         id
     }
 
@@ -3415,15 +3459,10 @@ impl App {
                 input_id: input_id.map(str::to_owned),
             },
         );
-        if rows.echo
-            && let Some(id) = input_id.filter(|id| !id.is_empty())
-            && self.exchange_index(id).is_some()
+        if kind == "public.message"
+            && let Some(index) = self.own_text(payload)
         {
-            self.fold_user_public_message(id);
-            // A settled text whose row a renewed window took away is drawn again as the host's row (S5B R-101).
-            if self.shows_own_text(payload) {
-                rows.line = None;
-            }
+            self.fold_user_public_message(index);
         }
         if let (Some(command_id), Some(input_id)) = (command_id, input_id) {
             self.alias(command_id, input_id);
@@ -3610,15 +3649,12 @@ impl App {
 
     /// Fold one accepted user `public.message` (M4T02P-106).
     ///
-    /// The host writes `speaker=user` for every accepted SendInput. When `input_id`
-    /// names a local exchange, that message is the exchange's accepted fact and gets no
-    /// event row. The match is the input id, never the text: an echo whose id no submission
-    /// knows (another client's input, an old one replayed now, or a retry's echo that beat its
-    /// 202) is the host fact it is, drawn once as a user block and remembered until a 202 links
-    /// its id, when the exchange binds to that block instead of drawing a second one
-    /// (DC-M4T02S4b items 1 and 2; M4T02S4-109, 300, 302).
-    fn fold_user_public_message(&mut self, id: &str) {
-        let index = self.exchange_index(id).unwrap_or(0);
+    /// The host writes `speaker=user` for every accepted SendInput. When its `input_id` names a
+    /// local exchange, that message is the exchange's accepted fact. The match is the input id,
+    /// never the text: an echo whose id no submission knows (another client's input, an old one
+    /// replayed now, or a retry's echo that beat its 202) is the host fact it is. Which row draws
+    /// the text is [`Self::own_texts`]' (DC-M4T02S4b items 1 and 2; M4T02S4-109, 300, 302).
+    fn fold_user_public_message(&mut self, index: usize) {
         let already = self.exchanges[index]
             .answer
             .as_deref()
@@ -3632,7 +3668,8 @@ impl App {
             });
         if !already {
             // Settled receipts stay on the exchange. Announcing would quote the user text again.
-            self.record_outcome(id, Outcome::answer("已接受"), false);
+            let id = self.exchanges[index].id.clone();
+            self.record_outcome(&id, Outcome::answer("已接受"), false);
         }
     }
 
@@ -3643,7 +3680,7 @@ impl App {
     ///
     /// - `Pending -> Accepted` only by the 202 for one of its command ids, or by an event that
     ///   carries one of them. A 202 naming an id not bound yet (a recovered retry) adds that id
-    ///   and its input child id, and binds an echo that was drawn as a host fact under it.
+    ///   and its input child id; an echo that was drawn as a host fact under it is then its own.
     /// - `Pending -> Refused` by any pre-acceptance failure of the worker path. The draft and the
     ///   target stay as the user left them.
     /// - `Pending -> Discarded` by a local refusal, only while no command was POSTed.
@@ -3698,6 +3735,7 @@ impl App {
                     }
                     self.refusal = Some(line);
                     self.drop_tail = true;
+                    self.hold_texts();
                 } else {
                     // An open exchange's result, or a notice when it answers no submission.
                     self.outcome(exchange_id, super::said_outcome(line));
@@ -3802,35 +3840,87 @@ impl App {
             }
             return ids;
         }
-        for row in &self.messages {
-            if let Some(id) = row.block.as_deref().filter(|id| self.blocks.knows(id))
-                && !ids.iter().any(|known| known == id)
-            {
+        let own = self.own_texts();
+        for id in self.transcript_blocks(&own) {
+            if !ids.iter().any(|known| known == id) {
                 ids.push(id.to_owned());
             }
         }
-        if let Some(id) = self.pinned_block()
-            && !ids.iter().any(|known| known == id)
-        {
-            ids.push(id.to_owned());
-        }
         ids
+    }
+
+    /// The one answer to who draws a text sent from this terminal (ADR-041 decision 45), from what is resident now and
+    /// by input id only: the latest exchange draws its own, a settled one the row it settled into. While one of them
+    /// does, the event row of its echo is not drawn, however that event came; else the event row is the text.
+    fn own_texts(&self) -> OwnTexts {
+        let mut own = OwnTexts::default();
+        let latest = self.pinned_exchange().map(|exchange| &exchange.id);
+        let shown = |exchange: &&Exchange| {
+            Some(&exchange.id) == latest || exchange.settled && !exchange.rows.is_empty()
+        };
+        for exchange in self.exchanges.iter().filter(shown) {
+            let echo = self.transcript.echo(&exchange.aliases);
+            own.taken.extend(echo.map(|(_, rows)| rows));
+            if exchange.settled
+                && let Some(block) = self.known_block(exchange)
+            {
+                own.settled.push((exchange.rows.start, block.to_owned()));
+            }
+        }
+        own
+    }
+
+    /// The known block that the transcript row `row` shows; `None` too for the echo of a text drawn elsewhere.
+    fn row_block<'a>(&'a self, own: &'a OwnTexts, row: &'a Row) -> Option<&'a str> {
+        if own.takes(row.id) {
+            return None;
+        }
+        let settled = own.settled.iter().find(|(id, _)| *id == row.id);
+        settled
+            .map(|(_, block)| block)
+            .or(row.block.as_ref())
+            .map(String::as_str)
+            .filter(|id| self.blocks.knows(id))
+    }
+
+    /// The blocks the transcript draws, in its order: its rows', the anchor's view, the latest exchange's.
+    fn transcript_blocks<'a>(&'a self, own: &'a OwnTexts) -> impl Iterator<Item = &'a str> {
+        let rows = self.messages.iter();
+        rows.filter_map(|row| self.row_block(own, row))
+            .chain(self.preview(own).and_then(|row| row.block.as_deref()))
+            .chain(self.pinned_block())
+    }
+
+    /// The anchored block's own view, while nothing else of the transcript draws that block.
+    fn preview<'a>(&'a self, own: &'a OwnTexts) -> Option<&'a Row> {
+        let row = self.transcript_preview.as_ref()?;
+        let id = row.block.as_deref()?;
+        let anchored = self.blocks.anchored().as_deref() == Some(id);
+        let mut rows = self.messages.iter();
+        (anchored
+            && self.pinned_block() != Some(id)
+            && !rows.any(|r| self.row_block(own, r) == Some(id)))
+        .then_some(row)
     }
 
     /// The latest exchange while it holds the bottom of the pane, not yet a transcript row.
     fn pinned_exchange(&self) -> Option<&Exchange> {
         let id = self.latest_id.as_ref()?;
-        self.exchanges
-            .iter()
-            .find(|exchange| &exchange.id == id && !exchange.settled)
+        let mut exchanges = self.exchanges.iter().rev();
+        exchanges.find(|exchange| &exchange.id == id && !exchange.settled)
     }
 
     /// The known content block of the text the latest exchange shows (S5B R-101).
     fn pinned_block(&self) -> Option<&str> {
-        self.pinned_exchange()?
-            .block
-            .as_deref()
-            .filter(|id| self.blocks.knows(id))
+        self.known_block(self.pinned_exchange()?)
+    }
+
+    /// The content block of `exchange`'s text, once an event or a Focus row gave it.
+    fn known_block(&self, exchange: &Exchange) -> Option<&str> {
+        exchange
+            .blocks()
+            .iter()
+            .find_map(|id| self.blocks.known(id))
     }
 
     /// The exchange of a user message's input, when `payload` is one.
@@ -3841,33 +3931,13 @@ impl App {
         self.exchange_index(payload["input_id"].as_str()?)
     }
 
-    /// Whether this user message's text is already on screen as its exchange: pinned, or the row it was settled in.
-    fn shows_own_text(&self, payload: &Value) -> bool {
-        self.own_text(payload).is_some_and(|i| {
-            let exchange = &self.exchanges[i];
-            if exchange.settled {
-                exchange
-                    .row
-                    .is_some_and(|id| self.messages.iter().any(|row| row.id == id))
-            } else {
-                self.latest_id.as_ref() == Some(&exchange.id)
-            }
-        })
-    }
-
-    /// The echo of an own text names its block: the exchange keeps it, and so does the row that shows it. `row` is
-    /// the row the echo itself was drawn in, when the exchange showed none.
-    fn bind_own_text(&mut self, payload: &Value, block: Option<&str>, row: Option<u64>) {
-        let Some(i) = self.own_text(payload) else {
-            return;
-        };
-        let exchange = &mut self.exchanges[i];
-        exchange.block = block.map(str::to_owned);
-        exchange.row = row.or(exchange.row);
-        let shown = exchange.row;
-        if let Some(row) = self.messages.iter_mut().find(|r| Some(r.id) == shown) {
-            row.block = block.map(str::to_owned);
-        }
+    /// The bytes of the latest text once its event left it: it counts in the window's bounds itself. Else none.
+    fn outliving_text(&self) -> usize {
+        let exchange = self.pinned_exchange().filter(|exchange| {
+            self.known_block(exchange).is_some()
+                && self.transcript.echo(&exchange.aliases).next().is_none()
+        });
+        exchange.map_or(0, |exchange| exchange.user.len())
     }
 
     /// The content block actions act in the Workspace and Focus views, never in the read-only Timeline (T-inv).
@@ -4156,6 +4226,7 @@ impl App {
             answer: None,
             attempts: Vec::new(),
             state: State::Pending,
+            after: self.run.as_ref().map_or(0, |run| run.last),
         };
         submission.bind(command_id, &[]);
         self.submissions.push(submission);
@@ -4202,7 +4273,9 @@ impl App {
     /// second time into the transcript is seen here, M4T02S4-602).
     #[cfg(test)]
     pub(crate) fn notices(&self) -> Vec<String> {
-        self.messages.iter().map(|row| self.row_text(row)).collect()
+        let own = self.own_texts();
+        let drawn = self.messages.iter().filter(|row| !own.takes(row.id));
+        drawn.map(|row| self.row_text(row)).collect()
     }
 
     /// Every exchange's user line, aliases, answer and error, oldest first (tests of the state
@@ -4232,25 +4305,19 @@ impl App {
 
     /// Open the accepted exchange of `submission`: its user line, the resolved `→ role`, the
     /// history entry, and only the accepted bytes leave the editor (M4T02S4-103). An echo that
-    /// was drawn as a host fact under `input_id` is bound: its row leaves the transcript and
-    /// this exchange is that block, so no second user block is drawn (DC-M4T02S4b item 2).
-    fn open_accepted(&mut self, submission: &Submission, input_id: Option<&str>) {
-        let echo = input_id.and_then(|id| self.take_unlinked(id));
-        // The echo's block stays the text's block under the exchange (S5B R-101).
-        let block = echo
-            .as_ref()
-            .and_then(|echo| self.messages.iter().position(|row| row.id == echo.row))
-            .and_then(|at| self.messages.remove(at).block);
+    /// was drawn as a host fact under one of its ids is the exchange's from now on, so no second
+    /// user block is drawn ([`Self::own_texts`]; DC-M4T02S4b item 2).
+    fn open_accepted(&mut self, submission: &Submission) {
         match self.history.append(&submission.draft) {
             Err(e) => self.note(format!("输入历史未能保存：{e}")),
             Ok(Some(diagnostic)) => self.note(format!("项目状态目录的权限未能收紧：{diagnostic}")),
             Ok(None) => {}
         }
-        self.settle_latest();
-        let bound = echo.is_some();
-        self.exchanges.push(Exchange {
+        let aliases = submission.aliases();
+        let bound = self.transcript.echo(&aliases).next().is_some();
+        self.pin(Exchange {
             id: submission.exchange_id.clone(),
-            aliases: submission.aliases(),
+            aliases,
             user: format!("你：{}", submission.draft),
             // An echo the host already published is the exchange's accepted fact, as it is when
             // it arrives after the 202.
@@ -4264,10 +4331,8 @@ impl App {
             error_title: None,
             error: None,
             settled: false,
-            block,
-            row: None,
+            rows: 0..0,
         });
-        self.latest_id = Some(submission.exchange_id.clone());
         let text = self.editor.text().to_owned();
         if text == submission.draft {
             self.editor.clear();
@@ -4282,11 +4347,10 @@ impl App {
 
     /// `Pending -> Accepted`: the exchange opens with every id of the submission as its alias.
     /// `new` is a command id the 202 named that was not bound yet: its input child id joins,
-    /// an echo drawn under it binds, the other attempts were refused by the host (a stale
-    /// revision's first POST) and are retired with their receipts, and this one is awaited
-    /// once, unless its receipt was seen already while nobody knew the id (M4T02S4-401, 500).
+    /// the other attempts were refused by the host (a stale revision's first POST) and are
+    /// retired with their receipts, and this one is awaited once, unless its receipt was seen
+    /// already while nobody knew the id (M4T02S4-401, 500).
     fn accept_submission(&mut self, at: usize, new: Option<&str>) {
-        let mut input_id = None;
         if let Some(command_id) = new.filter(|id| !id.is_empty()) {
             // Every other command id of this submission was refused (409 `STALE_REVISION` on the
             // first POST): no event will name it, so its receipt is not awaited. The named id
@@ -4297,11 +4361,10 @@ impl App {
                 }
             }
             self.submissions[at].bind(command_id, &self.seen_receipts);
-            input_id = Some(hoh_core::ids::child_id(command_id, "input"));
         }
         self.submissions[at].state = State::Accepted;
         let submission = self.submissions[at].clone();
-        self.open_accepted(&submission, input_id.as_deref());
+        self.open_accepted(&submission);
     }
 
     /// The 202 of `exchange_id`'s submission (DC-M4T02S4b item 1). A pending submission opens
@@ -4325,15 +4388,6 @@ impl App {
         }
     }
 
-    /// The echo drawn as a host fact under `input_id`, if any; it leaves the unlinked list.
-    fn take_unlinked(&mut self, input_id: &str) -> Option<Unlinked> {
-        let at = self
-            .unlinked
-            .iter()
-            .rposition(|unlinked| unlinked.input_id == input_id)?;
-        Some(self.unlinked.remove(at))
-    }
-
     /// `Pending -> Discarded`: a local refusal before any POST (no run, no or unknown target).
     /// Nothing reached the host. The submission is recorded as an exchange, as before AC-010-03,
     /// and [`Self::settle`] records its error there. An unchanged editor is cleared so the next
@@ -4346,8 +4400,7 @@ impl App {
             Ok(Some(diagnostic)) => self.note(format!("项目状态目录的权限未能收紧：{diagnostic}")),
             Ok(None) => {}
         }
-        self.settle_latest();
-        self.exchanges.push(Exchange {
+        self.pin(Exchange {
             id: submission.exchange_id.clone(),
             aliases: Vec::new(),
             user: format!("你：{}", submission.draft),
@@ -4355,10 +4408,8 @@ impl App {
             error_title: None,
             error: None,
             settled: false,
-            block: None,
-            row: None,
+            rows: 0..0,
         });
-        self.latest_id = Some(submission.exchange_id.clone());
         if self.editor.text() == submission.draft {
             self.editor.clear();
         }
@@ -5518,9 +5569,6 @@ impl App {
         let id = format!("local-{}", self.local_seq);
         let command = raw.trim().to_owned();
         self.note_selected_target(&command);
-        // An echo of an earlier input that no submission knew stays a host fact; it cannot be
-        // bound to this new submission (DC-M4T02S4b item 2).
-        self.unlinked.clear();
         self.seen_receipts.clear();
         self.submissions.push(Submission {
             exchange_id: id.clone(),
@@ -5528,6 +5576,7 @@ impl App {
             answer: None,
             attempts: Vec::new(),
             state: State::Pending,
+            after: self.run.as_ref().map_or(0, |run| run.last),
         });
         if command.split_whitespace().next() == Some("/agent") {
             let rest = command.strip_prefix("/agent").unwrap_or_default().trim();
@@ -7013,13 +7062,9 @@ impl App {
         }
         if with_focus && self.view == View::Focus {
             // A block the transcript below also shows expands after its last row there, once in the pane.
-            let in_transcript: std::collections::BTreeSet<&str> = self
-                .messages
-                .iter()
-                .filter_map(|row| row.block.as_deref())
-                .filter(|id| self.blocks.knows(id))
-                .chain(self.pinned_block())
-                .collect();
+            let own = self.own_texts();
+            let in_transcript: std::collections::BTreeSet<&str> =
+                self.transcript_blocks(&own).collect();
             blocks.extend(self.focus_body(true, |id| !in_transcript.contains(id)));
         }
         blocks.push(BodyBlock::Input);

@@ -1369,6 +1369,8 @@ pub(crate) struct Blocks {
     /// The cells of a row and the rows of the selected block's body window as the last frame laid them out, its body
     /// read or not (L6).
     room: std::cell::Cell<Option<(usize, usize)>>,
+    /// The ids of the blocks that stay known without their event ([`Blocks::hold`]).
+    held: Vec<String>,
 }
 
 /// Whose one read of a block is (DC-S5B12-LIFETIME L1): the block, the version and the view it was asked in, and what
@@ -1969,7 +1971,84 @@ impl Blocks {
             left: 0,
             entered: None,
             room: std::cell::Cell::new(None),
+            held: Vec::new(),
         }
+    }
+
+    /// The blocks among `ids` stay known until the next call: neither the events that leave the window nor the
+    /// descriptor bound nor a renewed connection take them ([`App::hold_texts`]). One held no longer leaves when its
+    /// event is not `resident`.
+    pub(super) fn hold(&mut self, ids: Vec<String>, resident: impl Fn(i64) -> bool) {
+        for id in std::mem::replace(&mut self.held, ids) {
+            if !self.held.contains(&id)
+                && let Some(seq) = self.version(&id)
+                && !resident(seq as i64)
+            {
+                self.forget_event(seq as i64);
+            }
+        }
+    }
+
+    /// The versions of the held blocks that are known, each with its id.
+    fn held_versions(&self) -> impl Iterator<Item = (&String, i64)> {
+        let known = self.held.iter();
+        known.filter_map(|id| Some((id, self.version(id)? as i64)))
+    }
+
+    /// The held blocks known from an event of `run` after `seq`.
+    pub(super) fn held_after(&self, run: Option<&str>, seq: i64) -> Vec<String> {
+        let after = self.held_versions().filter(|(id, version)| {
+            *version > seq
+                && self
+                    .facts
+                    .get(*id)
+                    .is_some_and(|f| f.run_id.as_deref() == run)
+        });
+        after.map(|(id, _)| id.clone()).collect()
+    }
+
+    /// How many held blocks are known without their event.
+    pub(super) fn held_without(&self, resident: impl Fn(i64) -> bool) -> usize {
+        self.held_versions()
+            .filter(|(_, seq)| !resident(*seq))
+            .count()
+    }
+
+    /// Whether a held block is known from the event at `seq`.
+    pub(super) fn holds(&self, seq: i64) -> bool {
+        self.held_versions().any(|(_, version)| version == seq)
+    }
+
+    /// `block_id` as the list keeps it, when it is known.
+    pub(super) fn known(&self, block_id: &str) -> Option<&str> {
+        let (id, _) = self.facts.get_key_value(block_id)?;
+        self.knows(id).then_some(id)
+    }
+
+    /// Cache `descriptor`. At the bound the block farthest from the selection makes room, as in the list, but never a
+    /// held one.
+    fn admit(&mut self, descriptor: BlockDescriptor, body_len: usize) {
+        let blocks = self.list.state().descriptors();
+        if blocks.len() >= crate::block_action::MAX_CACHED_DESCRIPTORS
+            && blocks.iter().all(|d| d.block_id != descriptor.block_id)
+            && blocks.iter().any(|d| self.held.contains(&d.block_id))
+        {
+            let anchor = self.anchor().map(|a| a.block_id.as_str());
+            let at = blocks
+                .iter()
+                .position(|d| Some(d.block_id.as_str()) == anchor);
+            let at = at.unwrap_or(blocks.len());
+            let victim = blocks
+                .iter()
+                .enumerate()
+                .filter(|(i, d)| *i != at && !self.held.contains(&d.block_id))
+                .max_by_key(|(i, _)| i.abs_diff(at))
+                .map(|(_, d)| d.block_id.clone());
+            if let Some(id) = victim {
+                self.list.drop_descriptor(&id);
+            }
+        }
+        self.list.upsert(descriptor, body_len);
     }
 
     /// Segments are read through `fetch` from now on (the event loop gives the connected host's).
@@ -1991,7 +2070,25 @@ impl Blocks {
         let generation = self.generation + 1;
         self.queue.drop_older(generation);
         let fetch = self.list.reader().fetch.clone();
+        let held = std::mem::take(&mut self.held);
+        let facts = held.iter().filter_map(|id| self.facts.remove_entry(id));
+        let facts: Vec<_> = facts.collect();
         *self = Self::fresh(fetch, self.queue.clone(), generation, self.settled);
+        self.held = held;
+        // References only, of an event that never changes; the event itself replaces them when the window has it.
+        for (block_id, mut fact) in facts {
+            fact.provisional = true;
+            self.list.upsert(
+                BlockDescriptor {
+                    block_id: block_id.clone(),
+                    kind: fact.kind,
+                    run_id: fact.run_id.clone(),
+                    seq: fact.seq,
+                },
+                usize::try_from(fact.body_len()).unwrap_or(usize::MAX),
+            );
+            self.facts.insert(block_id, fact);
+        }
     }
 
     /// Reads, resolutions and copies finished so far (`HOH_DEBUG_TUI_DRAFT`, rule 8).
@@ -2476,7 +2573,9 @@ impl Blocks {
             .facts
             .iter()
             .filter(|(id, f)| {
-                f.seq == seq as u64 && self.anchor().is_none_or(|a| a.block_id != **id)
+                f.seq == seq as u64
+                    && !self.held.contains(id)
+                    && self.anchor().is_none_or(|a| a.block_id != **id)
             })
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
@@ -3218,7 +3317,7 @@ impl Blocks {
             reader.cached.remove(&block_id);
         }
         let body_len = usize::try_from(body_len).unwrap_or(usize::MAX);
-        self.list.upsert(
+        self.admit(
             BlockDescriptor {
                 block_id: block_id.clone(),
                 kind: block_kind,
@@ -3377,7 +3476,7 @@ impl Blocks {
         seq: u64,
     ) {
         let (block_id, run_id) = (descriptor.block_id.clone(), descriptor.run_id.clone());
-        self.list.upsert(
+        self.admit(
             BlockDescriptor {
                 block_id: block_id.clone(),
                 kind,

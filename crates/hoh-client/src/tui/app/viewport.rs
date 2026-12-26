@@ -369,6 +369,7 @@ struct Key {
     last: i64,
     older: bool,
     preview: Option<u64>,
+    own: OwnTexts,
     icons: IconSet,
 }
 
@@ -383,18 +384,19 @@ impl App {
             last: self.run.as_ref().map_or(0, |r| r.last),
             older: self.transcript.older,
             preview: self.transcript_preview.as_ref().map(|r| r.id),
+            own: self.own_texts(),
             icons: self.look.icons,
         };
         if self.history_index.borrow().key.as_ref() != Some(&key) {
             let mut index = Index::default();
-            index.measure(self, width, height);
+            index.measure(self, &key.own, width, height);
             index.key = Some(key);
             self.history_index.replace(index);
         }
         self.history_index.borrow()
     }
 
-    fn event_text(&self, i: usize) -> Content<'_> {
+    fn event_text(&self, i: usize, block: Option<&str>) -> Content<'_> {
         let row = &self.messages[i];
         if let Some(summary) = row
             .summary_seq
@@ -406,9 +408,8 @@ impl App {
                 gutter: 0,
             }
         } else {
-            let marked = row.block.as_ref().is_some_and(|id| {
-                self.blocks.anchor().is_some_and(|a| a.block_id == *id) && self.blocks.knows(id)
-            });
+            let marked =
+                block.is_some_and(|id| self.blocks.anchor().is_some_and(|a| a.block_id == id));
             Content {
                 head: if marked { "> " } else { "" },
                 text: &row.text,
@@ -564,7 +565,7 @@ impl Index {
         }
     }
 
-    fn measure(&mut self, app: &App, width: usize, height: usize) {
+    fn measure(&mut self, app: &App, own: &OwnTexts, width: usize, height: usize) {
         let gaps = app.transcript.gaps();
         self.unloaded = app.transcript.older || !gaps.is_empty();
         self.later = !gaps.is_empty()
@@ -577,7 +578,7 @@ impl Index {
         self.measure_decisions(app, width);
         let mut positions = BTreeMap::new();
         for (i, row) in app.messages.iter().enumerate() {
-            if let Some(id) = row.block.as_deref().filter(|id| app.blocks.knows(id)) {
+            if let Some(id) = app.row_block(own, row) {
                 positions.entry(id).or_insert((i, i)).1 = i;
             }
         }
@@ -590,9 +591,14 @@ impl Index {
                     Content::plain(&text).walk(width, Offset::default(), usize::MAX, |_, _, _| {}),
                 );
             }
-            let owner = row.block.as_deref().filter(|id| positions.contains_key(id));
+            // The echo of a text its exchange draws keeps its place in the document, with no line.
+            if own.takes(row.id) {
+                self.push(Item::Event(i), None, 0);
+                continue;
+            }
+            let owner = app.row_block(own, row);
             let mut breaks = row.breaks.borrow_mut();
-            app.event_text(i).measure(width, &mut breaks);
+            app.event_text(i, owner).measure(width, &mut breaks);
             self.push(Item::Event(i), owner, breaks.len);
             let Some(id) = owner else {
                 continue;
@@ -629,9 +635,8 @@ impl Index {
                 }
             }
         }
-        if let Some(row) = &app.transcript_preview
+        if let Some(row) = app.preview(own)
             && let Some(id) = row.block.as_deref()
-            && app.blocks.anchored().as_deref() == Some(id)
         {
             self.push(
                 Item::Preview,
@@ -753,7 +758,7 @@ impl Index {
                         |offset| (lo, offset),
                     );
                 paint.emit(
-                    app.event_text(row),
+                    app.event_text(row, owner),
                     width,
                     base,
                     offset,
@@ -782,12 +787,13 @@ impl Index {
 
     #[cfg(test)]
     pub(super) fn test_blocks(&self, app: &App) -> Vec<BodyBlock> {
-        self.slots
-            .iter()
-            .map(|slot| {
+        let drawn = self.slots.iter().enumerate();
+        drawn
+            .filter(|(i, slot)| slot.end > self.before(*i))
+            .map(|(_, slot)| {
                 let text = match slot.item {
                     Item::Event(i) => {
-                        let content = app.event_text(i);
+                        let content = app.event_text(i, slot.owner.as_deref());
                         format!("{}{}", content.head, content.text)
                     }
                     _ => self.with_text(app, &[], slot, |c, _| c.text.into()),

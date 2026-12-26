@@ -322,7 +322,10 @@ fn poll_workspace(app: &mut App, conn: &Conn) -> bool {
         dirty = true;
         match result {
             Ok(ev) => app.restore_anchor(&bookmark, Some(&ev)),
-            Err(e) => failed(app, conn, &bookmark.run, e),
+            Err(e) => {
+                app.drop_anchor();
+                failed(app, conn, &bookmark.run, e);
+            }
         }
     }
     dirty
