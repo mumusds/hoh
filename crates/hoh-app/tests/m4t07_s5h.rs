@@ -819,36 +819,81 @@ fn sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Reads the file at `path` back the way a base fixture would (a shell `cat`), and checks its bytes and digest.
-fn base_fixture_reads(path: &Path, want: &str) -> R<String> {
+/// The file that reference `sent` names, read as `attempt`'s agent would: `sent` is exactly the reference's four lines,
+/// its path is taken from it whole and lies in that Attempt's readable root, and a shell's `cat` in the project gives
+/// the bytes of `want`, as many and of the digest it says.
+fn reference_reads(world: &world::World, attempt: &str, sent: &str, want: &str) -> R<PathBuf> {
+    let said = sent.chars().take(400).collect::<String>();
+    assert!(
+        sent.len() <= REFERENCE_BYTES,
+        "{} bytes: {said}",
+        sent.len()
+    );
+    let lines: Vec<&str> = sent.split('\n').collect();
+    let [ask, path, bytes, digest] = lines[..] else {
+        return Err(format!("not a reference's four lines: {said}").into());
+    };
+    assert!(ask.contains("完整读取该文件"), "{said}");
+    assert_eq!(bytes, format!("字节数：{}", want.len()), "{said}");
+    assert_eq!(digest, format!("sha256：{}", sha256(want.as_bytes())));
+    let path = Path::new(path.strip_prefix("路径：").ok_or("no path line")?);
+    let root = project_inputs(world, attempt);
+    let real = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    assert_eq!(
+        real.parent(),
+        Some(std::fs::canonicalize(&root)?.as_path()),
+        "not in the readable root of {attempt}: {}",
+        real.display()
+    );
     let out = std::process::Command::new("sh")
-        .args([
-            "-c",
-            "cat -- \"$1\" | sha256sum | cut -d' ' -f1",
-            "sh",
-            &path.display().to_string(),
-        ])
+        .args(["-c", "cat -- \"$1\"", "sh"])
+        .arg(path)
+        .current_dir(world.project())
         .output()?;
     assert!(
-        out.status.success(),
-        "cat {}: {}",
+        out.status.success() && out.stdout == want.as_bytes(),
+        "{}: {} bytes read of {}: {}",
         path.display(),
+        out.stdout.len(),
+        want.len(),
         String::from_utf8_lossy(&out.stderr)
     );
-    let seen = String::from_utf8(out.stdout)?.trim().to_owned();
-    assert_eq!(
-        std::fs::read(path)?,
-        want.as_bytes(),
-        "{}: exact bytes",
-        path.display()
-    );
-    assert_eq!(
-        seen,
-        sha256(want.as_bytes()),
-        "{}: the base fixture's digest",
-        path.display()
-    );
-    Ok(seen)
+    Ok(path.to_owned())
+}
+
+/// The events and the store hold one user block for each of `inputs`, its own, in the order they were accepted in.
+fn own_blocks(world: &world::World, inputs: &[&str]) -> R {
+    let want: Vec<Value> = inputs
+        .iter()
+        .map(|id| json!({"input": id, "block": hoh_core::ids::child_id(id, "public")}))
+        .collect();
+    for sql in [
+        "SELECT json_extract(payload_json,'$.input_id') AS input, json_extract(payload_json,'$.block_id') AS block \
+         FROM events WHERE kind='public.message' ORDER BY seq",
+        "SELECT input_id AS input, block_id AS block FROM public_input_blocks ORDER BY created_seq",
+    ] {
+        assert_eq!(
+            terminal(world.rows(sql))?,
+            want,
+            "one block for each input: {sql}"
+        );
+    }
+    Ok(())
+}
+
+/// Each of `inputs` is DELIVERED, by one delivery of its own.
+fn delivered_once(world: &world::World, inputs: &[&str]) -> R {
+    for id in inputs {
+        assert_eq!(
+            world.query(&format!(
+                "SELECT state || '/' || (SELECT count(*) FROM events WHERE kind='input.delivered' AND \
+                 json_extract(payload_json,'$.input_id')='{id}') FROM input_queue WHERE input_id='{id}'"
+            ))?,
+            "DELIVERED/1",
+            "{id}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -904,12 +949,8 @@ fn test_015_03_each_adapter_sends_inline_up_to_256_kib_and_a_reference_for_1_mib
             steers[0].1, inline,
             "{agent}: 256 KiB goes inline as itself"
         );
-        let reference = &steers[1].1;
-        assert!(
-            reference.len() <= REFERENCE_BYTES,
-            "{agent}: the reference is at most 16 KiB"
-        );
-        assert!(reference.contains("读取该文件"), "{agent}: {reference}");
+        assert_eq!(steers[1].0, attempt, "{agent}");
+        let read = reference_reads(&world, &attempt, &steers[1].1, &large)?;
         let path = project
             .join(".hoh/attempts")
             .join(hoh_core::layout::component(&attempt))
@@ -932,24 +973,7 @@ fn test_015_03_each_adapter_sends_inline_up_to_256_kib_and_a_reference_for_1_mib
             format!("{}.txt", hoh_core::layout::component(&input_id)),
             "{agent}: named by its input"
         );
-        assert!(
-            reference.contains(&file.display().to_string()),
-            "{agent}: {reference}"
-        );
-        assert!(
-            reference.contains(&format!("字节数：{}", large.len())),
-            "{agent}: {reference}"
-        );
-        let seen = base_fixture_reads(&file, &large)?;
-        assert_eq!(
-            seen,
-            sha256(large.as_bytes()),
-            "{agent}: bytes and hash exact"
-        );
-        assert!(
-            reference.contains(&seen),
-            "{agent}: the reference names the digest"
-        );
+        assert_eq!(read, file, "{agent}: the reference names that file");
         // The user block is the accepted text, not the reference (the UI's expansion is T05/T02's).
         assert_eq!(
             world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
@@ -1256,7 +1280,7 @@ fn test_015_03_worst_case_escaping_under_256_kib_goes_to_a_file_and_quotes_stay_
             &world,
             &world.query("SELECT attempt_id FROM attempts WHERE task_id='T1'")?,
         );
-        for ((key, text, inline), (_, sent)) in cases.iter().zip(&steers) {
+        for ((key, text, inline), (attempt, sent)) in cases.iter().zip(&steers) {
             let file = inputs.join(format!(
                 "{}.txt",
                 hoh_core::layout::component(&hoh_core::ids::child_id(&format!("c-{key}"), "input"))
@@ -1267,20 +1291,10 @@ fn test_015_03_worst_case_escaping_under_256_kib_goes_to_a_file_and_quotes_stay_
                 assert!(!file.exists(), "{agent} {key}: no file");
                 assert!(longest > text.len(), "{agent} {key}");
             } else {
-                assert!(
-                    sent.len() <= REFERENCE_BYTES && sent.contains("读取该文件"),
-                    "{agent} {key}: {}",
-                    sent.chars().take(80).collect::<String>()
-                );
                 // The whole file is the text, as the agent's shell reads it, and the reference says so.
-                let seen = base_fixture_reads(&file, text)?;
-                for part in [
-                    file.display().to_string(),
-                    format!("字节数：{}", text.len()),
-                    seen,
-                ] {
-                    assert!(sent.contains(&part), "{agent} {key}: {part}: {sent}");
-                }
+                let read = reference_reads(&world, attempt, sent, text)
+                    .map_err(|e| format!("{agent} {key}: {e}"))?;
+                assert_eq!(read, file, "{agent} {key}");
             }
         }
         assert_eq!(
@@ -1888,12 +1902,6 @@ fn test_015_03_the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_it
     assert_eq!(carried[0]["text"], inline, "the inline text as itself");
     assert_eq!(carried[1]["input_id"], large_id, "{carried:?}");
     let reference = carried[1]["text"].as_str().ok_or("the reference")?;
-    assert!(
-        reference.len() <= REFERENCE_BYTES,
-        "the reference is at most 16 KiB: {}",
-        reference.len()
-    );
-    assert!(reference.contains("读取该文件"), "{reference}");
     assert_eq!(carried[1]["file"]["bytes"], MIB, "{carried:?}");
     assert_eq!(
         carried[1]["file"]["sha256"],
@@ -1907,9 +1915,7 @@ fn test_015_03_the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_it
             .join(format!("{}.txt", hoh_core::layout::component(&large_id))),
         "the file in the attempt's readable root, named by its input"
     );
-    let seen = base_fixture_reads(path, &large)?;
-    assert_eq!(seen, sha256(large.as_bytes()));
-    assert!(reference.contains(&seen), "{reference}");
+    assert_eq!(reference_reads(&world, &attempt, reference, &large)?, path);
     // Both inputs delivered once, one user block each, nothing carried twice.
     assert_eq!(
         world.query(&format!(
@@ -2018,8 +2024,6 @@ fn test_015_03_a_prompt_text_that_would_overflow_its_frame_or_the_context_budget
     for ((input, text), id) in carried.iter().zip([&quotes, &plain]).zip(&ids) {
         assert_eq!(&input["input_id"], id, "{input}");
         let reference = input["text"].as_str().ok_or("the reference")?;
-        assert!(reference.len() <= REFERENCE_BYTES, "{}", reference.len());
-        assert!(reference.contains("读取该文件"), "{reference}");
         assert_eq!(input["file"]["bytes"], text.len(), "{input}");
         let path = Path::new(input["file"]["path"].as_str().ok_or("the path")?);
         assert_eq!(
@@ -2027,8 +2031,7 @@ fn test_015_03_a_prompt_text_that_would_overflow_its_frame_or_the_context_budget
             &project_inputs(&world, &attempt)
                 .join(format!("{}.txt", hoh_core::layout::component(id))),
         );
-        let seen = base_fixture_reads(path, text)?;
-        assert!(reference.contains(&seen), "{reference}");
+        assert_eq!(reference_reads(&world, &attempt, reference, text)?, path);
         // What the prompt carries for it fits one frame and the budget.
         let line = hoh_app::host::input_prompt_line(input);
         frames_fit(&runtime, "claude", &line)?;
@@ -2487,10 +2490,8 @@ fn delivered_by_file<'a>(
     world.wait("SELECT state FROM input_queue", "DELIVERED", WAIT)?;
     let steers = recording.steers();
     assert_eq!(steers.len(), 1, "{agent}");
-    assert!(
-        steers[0].1.contains("读取该文件") && steers[0].1.len() <= 16 * KIB,
-        "{agent}: the adapter got a short reference"
-    );
+    // The adapter got a short reference.
+    reference_reads(&world, &steers[0].0, &steers[0].1, &text)?;
     Ok((world, host, recording, text))
 }
 
