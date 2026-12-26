@@ -368,6 +368,47 @@ fn s5b_r101_a_page_back_to_the_echo_draws_no_second_row() {
     );
 }
 
+/// Another Run has none of the former one's rows and blocks, a pending text's included; back on the first, its window
+/// brings each text once, as the block it was.
+#[test]
+fn s5b_r251_another_run_shows_no_text_of_the_run_left_behind() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app(dir.path());
+    let mut log = Vec::new();
+    for (n, command) in ["C1", "C2"].into_iter().enumerate() {
+        let id = submit(&mut app, "same words", command);
+        answered(&mut app, &id, command);
+        log.push(echo(11 + n as i64, command, "same words"));
+        app.event(&log[n]);
+    }
+    let pending = submit(&mut app, "same words", "C3");
+    log.push(echo(13, "R3", "same words"));
+    app.event(&log[2]);
+    app.evict_transcript_seq(13);
+    app.attach("Q", "RUNNING");
+    app.install_window(feed::Window {
+        snapshot: json!({"run_id":"Q","state":"RUNNING","watermark":0,"projection":{"mode":"AUTO","ui":{}}}),
+        ..window(0, Vec::new())
+    });
+    let text = draw(&app, 120, 30).join("\n");
+    assert!(!text.contains("你：same words"), "{text}");
+    assert_eq!(app.block_view_ids(), Vec::<String>::new());
+    for command in ["C1", "C2", "R3"] {
+        assert!(!app.blocks.knows(&block(command)), "{command}");
+    }
+    app.attach("R", "RUNNING");
+    app.install_window(window(13, log));
+    answered(&mut app, &pending, "R3");
+    let shown = draw(&app, 120, 30);
+    let rows = shown.iter().filter(|row| row.contains("你：same words"));
+    assert_eq!(rows.count(), 3, "{}", shown.join("\n"));
+    let blocks = ["C1", "C2", "R3"].map(block);
+    assert_eq!(app.block_view_ids(), blocks);
+    for id in &blocks {
+        assert_eq!(owned(&app, &shown, id).len(), 1, "{}", shown.join("\n"));
+    }
+}
+
 #[test]
 fn s5b_r101_a_long_text_opens_in_view_and_its_summary_is_the_block() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -550,6 +591,8 @@ struct Model {
     log: Vec<Value>,
     texts: Vec<Sent1>,
     remint: bool,
+    /// The events the window holds.
+    cap: usize,
     read: Option<transcript::Bookmark>,
     /// The text the user selected and opened, and whether its anchor is still being read after a reconnect.
     opened: Option<usize>,
@@ -565,16 +608,17 @@ const CAP: usize = 4;
 const STEPS: [char; 10] = ['2', 'e', 'p', 's', 'w', 'W', 'T', 'o', 'a', 'x'];
 
 impl Model {
-    fn new(remint: bool) -> Self {
+    fn new(remint: bool, cap: usize) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut app = app(dir.path());
-        app.set_transcript_capacity(CAP);
+        app.set_transcript_capacity(cap);
         let mut model = Model {
             _dir: dir,
             app,
             log: Vec::new(),
             texts: Vec::new(),
             remint,
+            cap,
             read: None,
             opened: None,
             reading: false,
@@ -659,6 +703,7 @@ impl Model {
     /// False: the step is not one a user, the host or the network can make here.
     fn step(&mut self, step: char) -> bool {
         let last = self.texts.len() - 1;
+        let before = self.latest();
         match step {
             '2' => {
                 if self.texts[last].answered {
@@ -699,7 +744,7 @@ impl Model {
                 self.app.install_history(doc, &query);
             }
             's' => {
-                for _ in 0..CAP {
+                for _ in 0..self.cap {
                     let event = self.filler();
                     self.app.event(&event);
                 }
@@ -714,7 +759,7 @@ impl Model {
                 if self.echo().is_none() {
                     let seq = self.texts[last].seq.expect("echoed");
                     let tail = self.log.len() + 1 - usize::try_from(seq).expect("seq");
-                    if tail > CAP {
+                    if tail > self.cap {
                         return false;
                     }
                     self.reconnect(tail);
@@ -779,14 +824,11 @@ impl Model {
         }
         for at in 0..self.texts.len() {
             let latest = self.latest() == Some(at);
-            let accepted = self.accepted(at);
             let resident = self.resident(at);
             let text = &mut self.texts[at];
             text.named |= resident;
-            // Settled before its echo came: its own row shows it until the echo or a window takes the place.
-            if accepted && !latest && text.seq.is_none() && !matches!(step, 'w' | 'W') {
-                text.waits = true;
-            }
+            // Settled before its echo came here: its own row shows it until the echo or a window takes the place.
+            text.waits |= before == Some(at) && !latest && !text.named;
         }
         true
     }
@@ -794,6 +836,13 @@ impl Model {
     /// The text at the bottom of the pane: the newest accepted one.
     fn latest(&self) -> Option<usize> {
         (0..self.texts.len()).rev().find(|at| self.accepted(*at))
+    }
+
+    /// The keys go to the body.
+    fn body(&mut self) {
+        if self.app.stack.last() != Some(&Layer::Body) {
+            self.app.key(key(KeyCode::Tab));
+        }
     }
 
     /// The one judge: I1 to I4 of ADR-041 decision 45 from the screen, the hit map and the list. It uses the App up.
@@ -870,9 +919,10 @@ impl Model {
             }
         }
         let events = self.app.run.as_ref().expect("run").folded.seqs.len();
-        if events + outliving > CAP {
+        if events + outliving > self.cap {
             return Err(format!(
-                "I4 {events} events and {outliving} texts beside them in a window of {CAP}:\n{screen}"
+                "I4 {events} events and {outliving} texts beside them in a window of {}:\n{screen}",
+                self.cap
             ));
         }
         if let Some(at) = self.opened
@@ -893,9 +943,9 @@ impl Model {
                 ));
             }
         }
-        // Every row of a block answers a click, the keys and a copy.
-        for text in &self.texts {
-            let id = block(&text.command);
+        // Every row of a block answers a click, a copy and the keys.
+        let blocks: Vec<_> = self.texts.iter().map(|t| block(&t.command)).collect();
+        for id in blocks {
             if !ids.contains(&id) || self.app.blocks.anchored().as_deref() == Some(id.as_str()) {
                 continue;
             }
@@ -903,11 +953,15 @@ impl Model {
             if self.app.blocks.anchored().as_deref() != Some(id.as_str()) {
                 return Err(format!("I2 a click does not select {id}:\n{screen}"));
             }
+            self.body();
+            let copies = self.app.blocks.copy_records();
+            self.app.key(key(KeyCode::Char('y')));
+            if self.app.blocks.copy_records() != copies + 1 {
+                return Err(format!("I2 no copy is made from {id}:\n{screen}"));
+            }
         }
         if !ids.is_empty() {
-            if self.app.stack.last() != Some(&Layer::Body) {
-                self.app.key(key(KeyCode::Tab));
-            }
+            self.body();
             for id in ids.iter().rev().skip(1) {
                 self.app.key(key(KeyCode::Up));
                 let now = self.app.blocks.anchored();
@@ -940,8 +994,8 @@ fn press(app: &mut App, block: &str) {
 }
 
 /// What the judge says after `steps`; `None` when they are not a legal sequence.
-fn judged(remint: bool, steps: &str) -> Option<Result<(), String>> {
-    let mut model = Model::new(remint);
+fn judged(remint: bool, cap: usize, steps: &str) -> Option<Result<(), String>> {
+    let mut model = Model::new(remint, cap);
     steps
         .chars()
         .all(|step| model.step(step))
@@ -951,6 +1005,21 @@ fn judged(remint: bool, steps: &str) -> Option<Result<(), String>> {
 /// ADR-041 decision 45: every legal sequence of up to [`DEPTH`] steps after a submission, each judged after its last
 /// step (its shorter prefixes are sequences of their own). The shortest failing one of each kind is printed.
 const DEPTH: usize = 5;
+/// Longer ones, each with the window it needs, the second of a pair under a new id of the 202.
+/// `eTwps2` failed once: the second text's block was forgotten between the settling of the first and its own place at
+/// the bottom.
+/// `eoT2wap`: the settled text is open, a reconnect brings its anchor's view and a page its row beside it (R-252).
+/// `eoT2wwp`, `eoT2wwpa`: a second reconnect comes before the anchor is read; it is asked again and still restored.
+const LONGER: [(bool, usize, &str); 8] = [
+    (false, CAP, "eTwps2"),
+    (true, CAP, "2eTwps2"),
+    (false, 2 * CAP, "eoT2wap"),
+    (true, 2 * CAP, "2eoT2wap"),
+    (false, 2 * CAP, "eoT2wwp"),
+    (true, 2 * CAP, "2eoT2wwp"),
+    (false, 2 * CAP, "eoT2wwpa"),
+    (true, 2 * CAP, "2eoT2wwpa"),
+];
 
 #[test]
 fn s5b_r250_r251_r252_one_owner_draws_a_users_text_after_every_sequence() {
@@ -958,6 +1027,12 @@ fn s5b_r250_r251_r252_one_owner_draws_a_users_text_after_every_sequence() {
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
     let mut level = vec![(false, String::new()), (true, String::new())];
     let (mut count, mut failures) = (0, Vec::<(String, String)>::new());
+    for (remint, cap, steps) in LONGER {
+        let judged = judged(remint, cap, steps);
+        if let Err(why) = judged.unwrap_or_else(|| Err("not a legal sequence".to_owned())) {
+            failures.push((steps.to_owned(), format!("submit, {steps}: {why}")));
+        }
+    }
     for _ in 0..DEPTH {
         let next: Vec<(bool, String)> = level
             .iter()
@@ -969,8 +1044,10 @@ fn s5b_r250_r251_r252_one_owner_draws_a_users_text_after_every_sequence() {
                 .map(|worker| {
                     scope.spawn(move || {
                         let mine = next.iter().enumerate().skip(worker).step_by(workers);
-                        mine.filter_map(|(i, (remint, steps))| Some((i, judged(*remint, steps)?)))
-                            .collect::<Vec<_>>()
+                        mine.filter_map(|(i, (remint, steps))| {
+                            Some((i, judged(*remint, CAP, steps)?))
+                        })
+                        .collect::<Vec<_>>()
                     })
                 })
                 .collect();

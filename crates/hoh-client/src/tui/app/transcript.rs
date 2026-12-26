@@ -4,7 +4,10 @@
 use super::*;
 use crate::block_action::{Anchor, MAX_CACHED_BODY_BYTES, MAX_CACHED_DESCRIPTORS};
 use crate::tui::fold::{self, SeqView};
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 const METADATA: usize = 8 * 1024 * 1024;
 
@@ -65,6 +68,8 @@ enum Admission {
 #[derive(Debug, Default)]
 pub(super) struct Transcript {
     entries: BTreeMap<i64, Entry>,
+    /// The resident user messages, by input id: written and removed with their entry, whatever admitted it.
+    pub(super) echoes: BTreeSet<(String, i64)>,
     cap: Option<usize>,
     clock: u64,
     tail: i64,
@@ -104,6 +109,20 @@ impl Transcript {
         } else {
             ("", self.tail as usize)
         }
+    }
+
+    /// The resident echoes of the inputs `ids` name: each one's seq and rows.
+    pub(super) fn echo<'a>(
+        &'a self,
+        ids: &'a [String],
+    ) -> impl Iterator<Item = (i64, Range<u64>)> + 'a {
+        let of = |id: &'a String| self.echoes.range((id.clone(), 0)..=(id.clone(), i64::MAX));
+        let entries = ids.iter().flat_map(of);
+        entries.filter_map(|(_, seq)| Some((*seq, self.entries.get(seq)?.rows.clone())))
+    }
+
+    pub(super) fn has(&self, seq: i64) -> bool {
+        self.entries.contains_key(&seq)
     }
 
     pub(super) fn gaps(&self) -> BTreeMap<u64, usize> {
@@ -277,6 +296,12 @@ fn metadata(view: &SeqView) -> usize {
         })
 }
 
+/// The input whose text `view` is the host's echo of.
+fn echoed(view: &SeqView) -> Option<&str> {
+    let input = view.input_id.as_deref()?;
+    (view.kind == "public.message" && !input.is_empty()).then_some(input)
+}
+
 impl App {
     #[cfg(test)]
     pub(super) fn set_transcript_capacity(&mut self, n: usize) {
@@ -344,6 +369,11 @@ impl App {
         if self.attached_run_id() != Some(&bookmark.run) {
             return;
         }
+        self.transcript.bookmark = None;
+        // What the user selected while the anchor was read stands.
+        if self.blocks.anchor().is_some() {
+            return;
+        }
         let id = &bookmark.anchor.block_id;
         if let Some(event) = event {
             if event["seq"].as_u64() != Some(bookmark.version) || event["run_id"] != bookmark.run {
@@ -371,12 +401,10 @@ impl App {
                 self.reserve_descriptors(1);
             }
             self.blocks.restore(&bookmark.anchor, bookmark.expanded);
-            if let Some(ev) = event
-                && !self.messages.iter().any(|r| r.block.as_ref() == Some(id))
-                && self.pinned_block() != Some(id.as_str())
-            {
+            if let Some(ev) = event {
                 // The anchored block is a separate view. Its seq is not an
                 // adjacent transcript range and cannot increase the loaded count.
+                // It is drawn only while no row of the block is ([`App::preview`]).
                 let view = fold::view_of(ev);
                 self.transcript_preview = Some(Row {
                     summary_seq: None,
@@ -396,7 +424,8 @@ impl App {
         if self.transcript.h == 0 {
             return None;
         }
-        let bookmark = self.transcript.bookmark.take()?;
+        // Kept until it is restored: a window installed before the read answers asks again.
+        let bookmark = self.transcript.bookmark.clone()?;
         if self.blocks.version(&bookmark.anchor.block_id) == Some(bookmark.version) {
             self.restore_anchor(&bookmark, None);
             return None;
@@ -404,14 +433,33 @@ impl App {
         Some(bookmark)
     }
 
+    /// The bookmark's event cannot be read.
+    pub(in crate::tui) fn drop_anchor(&mut self) {
+        self.transcript.bookmark = None;
+    }
+
     pub(super) fn evict_transcript_seq(&mut self, seq: i64) {
+        self.hold_texts();
         let Some(entry) = self.transcript.entries.remove(&seq) else {
             return;
         };
         self.transcript.bodies = self.transcript.bodies.saturating_sub(entry.bodies);
         self.transcript.metadata = self.transcript.metadata.saturating_sub(entry.metadata);
+        let mut settled = 0..0;
         if let Some(run) = self.run.as_mut() {
-            run.folded.seqs.remove(&seq);
+            let view = run.folded.seqs.remove(&seq);
+            // A settled text leaves with its event, as every other user's does (ADR-041 decision 45).
+            if let Some(input) = view.as_ref().and_then(echoed)
+                && self.transcript.echoes.remove(&(input.to_owned(), seq))
+                && let Some(i) = self.exchange_index(input)
+                && self
+                    .transcript
+                    .echo(&self.exchanges[i].aliases)
+                    .next()
+                    .is_none()
+            {
+                settled = std::mem::replace(&mut self.exchanges[i].rows, 0..0);
+            }
             if self
                 .transcript
                 .entries
@@ -421,10 +469,15 @@ impl App {
                 self.transcript.older = true;
             }
         }
-        self.messages.retain(|r| !entry.rows.contains(&r.id));
-        self.unlinked.retain(|r| !entry.rows.contains(&r.row));
+        self.messages
+            .retain(|r| !entry.rows.contains(&r.id) && !settled.contains(&r.id));
         self.blocks.forget_event(seq);
-        self.blocks.set_external(self.transcript.bodies);
+        self.blocks.set_external(self.external());
+    }
+
+    /// The body bytes held beside the blocks': the rows' texts, and the latest text once its event left them.
+    fn external(&self) -> usize {
+        self.transcript.bodies + self.outliving_text()
     }
 
     fn other_descriptors(&self) -> usize {
@@ -433,7 +486,10 @@ impl App {
             .as_ref()
             .and_then(|(_, value)| value.as_ref().ok())
             .map_or(0, |v| v.blocks.len());
-        focus + self.timeline_descriptors() + usize::from(self.transcript_preview.is_some())
+        focus
+            + self.timeline_descriptors()
+            + usize::from(self.transcript_preview.is_some())
+            + self.blocks.held_without(|seq| self.transcript.has(seq))
     }
 
     // The views and routing projections survive individual Event evictions.
@@ -690,17 +746,19 @@ impl App {
                 0
             }
             + 512;
-        let cap = self.capacity();
+        self.hold_texts();
+        let mut cap = self.capacity();
         // Cold block bodies yield before transcript rows. The block cache
         // keeps the descriptor even when the anchor's own body cannot fit.
-        self.blocks.set_external(self.transcript.bodies + total);
+        let external = self.external();
+        self.blocks.set_external(external + total);
         if total + self.blocks.resident_bytes() > MAX_CACHED_BODY_BYTES {
             self.blocks.yield_bodies();
         }
         // A large row may need several victims. Plan the entire reservation
         // first so that a refused row never consumes part of the cache.
         let tx = &self.transcript;
-        let mut cost = tx.bodies + total + self.blocks.resident_bytes();
+        let mut cost = external + total + self.blocks.resident_bytes();
         let mut metadata = tx.metadata + meta;
         let mut plan = Vec::new();
         if tx.entries.len() >= cap || cost > MAX_CACHED_BODY_BYTES || metadata > METADATA {
@@ -714,13 +772,21 @@ impl App {
                         || cost > MAX_CACHED_BODY_BYTES
                         || cap == 0
                     {
-                        self.blocks.set_external(tx.bodies);
+                        self.blocks.set_external(external);
                         return None;
                     }
                     break;
                 };
                 cost -= tx.entries[&seq].bodies;
                 metadata -= tx.entries[&seq].metadata;
+                // A held block stays when its event leaves, and counts for itself from then on.
+                if self.blocks.holds(seq) {
+                    cap = cap.saturating_sub(1);
+                    let mut latest = self.pinned_exchange().into_iter();
+                    cost += latest
+                        .find(|e| tx.echo(&e.aliases).any(|(echo, _)| echo == seq))
+                        .map_or(0, |e| e.user.len());
+                }
                 plan.push(seq);
             }
         }
@@ -731,11 +797,12 @@ impl App {
                 .push((event["seq"].as_i64().unwrap(), seq));
             self.evict_transcript_seq(seq);
         }
+        let external = self.external();
         let tx = &mut self.transcript;
-        self.blocks.set_external(tx.bodies + total);
+        self.blocks.set_external(external + total);
         // The high water includes the replacement's reservation, not only
         // the smaller size left after formatting and cache trimming.
-        tx.high[1] = tx.high[1].max(tx.bodies + total + self.blocks.resident_bytes());
+        tx.high[1] = tx.high[1].max(external + total + self.blocks.resident_bytes());
         tx.high[2] = tx.high[2].max(tx.metadata + meta);
         #[cfg(test)]
         {
@@ -767,7 +834,9 @@ impl App {
             "stored transcript text differs from reservation"
         );
         let metadata = metadata(view);
+        let echo = echoed(view).map(str::to_owned);
         let tx = &mut self.transcript;
+        tx.echoes.extend(echo.map(|input| (input, seq)));
         tx.clock += 1;
         tx.entries.insert(
             seq,
@@ -781,10 +850,12 @@ impl App {
         );
         tx.bodies += bodies;
         tx.metadata += metadata;
-        self.blocks.set_external(tx.bodies);
+        let external = self.external();
+        self.blocks.set_external(external);
+        let tx = &mut self.transcript;
         let used = [
             tx.entries.len() + extra,
-            tx.bodies + self.blocks.resident_bytes(),
+            external + self.blocks.resident_bytes(),
             tx.metadata + auxiliary,
             self.blocks.part_count(),
         ];
@@ -868,31 +939,14 @@ impl App {
         };
         run.folded.insert_view(seq, view, live);
         let start = self.next_row;
-        let own = self.own_text(payload).is_some();
-        if own {
-            let row = rows
-                .line
-                .is_some()
-                .then_some(start + u64::from(rows.pending.is_some()));
-            self.bind_own_text(payload, block.as_deref(), row);
-        }
         if let Some(line) = rows.pending {
             self.note_row(line);
         }
         if let Some(line) = rows.line {
-            let id = self.note_row(line);
+            self.note_row(line);
             if let Some(row) = self.messages.last_mut() {
                 row.block = block;
                 row.summary_seq = rows.summary_seq;
-            }
-            if rows.echo
-                && !own
-                && let Some(input_id) = payload["input_id"].as_str().filter(|s| !s.is_empty())
-            {
-                self.unlinked.push(Unlinked {
-                    input_id: input_id.into(),
-                    row: id,
-                });
             }
         }
         for (block, text) in rows.tasks {
@@ -950,10 +1004,11 @@ impl App {
                     )
             };
             let view = fold::view_of(event);
-            let mut rows = event_rows(seq, &view, &event["payload"], self.look.icons, false);
-            // A page back does not draw a second row of a text its exchange still shows (S5B R-101).
-            if view.kind == "public.message" && self.shows_own_text(&event["payload"]) {
-                rows.line = None;
+            let payload = &event["payload"];
+            let own = self.own_text(payload);
+            let rows = event_rows(seq, &view, payload, self.look.icons, own.is_some());
+            if let Some(index) = own.filter(|_| view.kind == "public.message") {
+                self.fold_user_public_message(index);
             }
             let start = self.next_row;
             if !self.store_event(event, view, rows, ordinal, admission) {
@@ -1150,7 +1205,7 @@ impl App {
             run.task_roles.len(),
             run.held.len(),
             run.degraded.len(),
-            self.unlinked.len(),
+            tx.echoes.len(),
             self.exchanges.len(),
             self.submissions.len(),
             focus,
@@ -1171,7 +1226,7 @@ impl App {
             queue[1],
             pages.0,
             self.messages.capacity(),
-            self.unlinked.capacity(),
+            tx.echoes.len(),
             self.exchanges.capacity(),
             self.submissions.capacity(),
             self.runs.capacity(),
