@@ -299,6 +299,107 @@ class Keys(unittest.TestCase):
             r['n'] = i
         self.assertEqual(self.verdict().get('code'), 'ACCEPTANCE')
 
+    def numbered(self):
+        for i, r in enumerate(self.rows, 1):
+            r['n'] = i
+
+    def again(self, kind, after, **over):
+        """One more event of `kind` on both sides, right after the row `after`: the first one's key, but for `over`."""
+        key = dict(next(r for r in self.rows if r['event'] == kind and r['seq'] > HEAD)['key'], **over)
+        row = self.insert(self.rows.index(after), kind, **key)
+        self.w['through'] = max(self.w['through'], row['seq'])
+        self.numbered()
+        return row
+
+    def remove(self, row):
+        self.facts['events'].remove(self.client(row))
+        self.rows.remove(row)
+        self.w['through'] = self.rows[-1]['seq']
+        self.numbered()
+
+    OTHERS = (('decision.applied', dict(event_id='other/applied', decision_id='other')), ('plan.imported', dict(decision_id='other')),
+              ('input.accepted', dict(command_id='other', input_id='other/input')), ('supervisor.allocated', {}))
+
+    def test_t10s3p4_r100_a_key_event_outside_the_bursts_is_counted_too(self):
+        joined = 'CAND-' + 'a' * 64 + '/join/2'
+        for at, last in (('between', 1), ('after', 2)):
+            for kind, over in (*self.OTHERS, ('public.tool_started', {}), ('public.tool_completed', {}),
+                               ('candidate.accepted', dict(event_id='other/accepted', candidate_id='CAND-' + 'c' * 64)),
+                               ('task.accepted', dict(event_id=joined + '/accepted/r1-work', join_id=joined))):
+                with self.subTest(at=at, kind=kind):
+                    row = self.again(kind, next(r for r in self.rows if r['native'] == native(last, COUNT)), **over)
+                    got = self.verdict(f'{at}-{kind}')
+                    self.remove(row)
+                    self.assertEqual((got['status'], got.get('reason'), got.get('code'), got.get('event')),
+                                     ('FAIL', 'KEY_EVENT_COUNT', 'TOTAL', kind), got)
+        self.assertEqual(self.verdict('none')['status'], 'PASS')
+
+    def test_t10s3p4_r100_an_acceptance_before_the_first_marker_is_counted_too(self):
+        first = next(r for r in self.rows if r['native'] == native(1, 1))
+        for kind in ('candidate.accepted', 'task.accepted'):
+            with self.subTest(kind):
+                old = dict(next(r for r in self.rows if r['event'] == kind), seq=first['seq'] - 1, id=str(first['seq'] - 1),
+                           read_mono_ns=first['read_mono_ns'] - 1, sha256='e' * 64)
+                old['key'] = dict(old['key'], event_id='other', candidate_id='CAND-' + 'c' * 64)
+                self.rows.insert(self.rows.index(first), old)
+                self.facts['events'].insert(0, dict({k: v for k, v in old.items() if k not in ('n', 'id', 'read_mono_ns', 'key', 'text')},
+                                                    since_mono_ns=old['read_mono_ns'], by_mono_ns=old['read_mono_ns'] + 1))
+                self.numbered()
+                got = self.verdict(kind)
+                self.remove(old)
+                self.assertEqual((got['status'], got.get('code'), got.get('event')), ('FAIL', 'TOTAL', kind), got)
+
+    def test_t10s3p4_r101_a_second_one_inside_a_burst_is_no_exact_count(self):
+        for n in (1, 2):
+            for (kind, over), code in zip(self.OTHERS, ('DECISION', 'EFFECT', 'SUBMIT', 'WAKE'), strict=True):
+                with self.subTest(size=n, kind=kind):
+                    if kind == 'supervisor.allocated':
+                        over = dict(input_id=f'p4-P4STEER{n:04}/input')
+                    row = self.again(kind, next(r for r in self.rows if r['native'] == native(n, 200)), **over)
+                    got = self.verdict(f'{n}-{kind}')
+                    self.remove(row)
+                    self.assertEqual((got['status'], got.get('reason'), got.get('code'), got.get('event'), got.get('count')),
+                                     ('FAIL', 'KEY_EVENT_COUNT', code, kind, 2), got)
+
+    def test_t10s3p4_r102_the_steer_is_sent_between_the_hundredth_marker_and_the_last(self):
+        post, answer = self.control[-1], self.answers[1]
+        hundredth, last = (next(r for r in self.rows if r['native'] == native(2, k))['read_mono_ns'] for k in (100, COUNT))
+        was = dict(post)
+        for name, start, end, code in (('too-early', hundredth - 1, was['end'], 'POST'), ('too-late', was['start'], last + 1, 'POST'),
+                                       ('at-both-ends', hundredth, last, None)):
+            with self.subTest(name):
+                post.update(start=start, end=end)
+                self.assertEqual(self.verdict(name).get('code'), code)
+        self.assertGreater(answer['at'], hundredth)
+
+    def test_t10s3p4_r103_the_round_reads_the_streams_record_by_its_seal(self):
+        """What replaces the bound record between the round's bind and its read is refused by the digest the bind gave."""
+        self.both()
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='t10s3k5-')))
+                self.root, self.w['execution'] = root, collect.begin(root)['exec_id']
+                self.w['stream']['execution'] = self.w['execution']
+                seen, this = {}, mock.MagicMock(evidence=root, files={}, clauses={}, clocks={})
+                this.seen = dict(driver_exit=0)
+                this.judge.side_effect = lambda _model, _nonce, witness: seen.update(witness)
+                chain = mock.MagicMock()
+                chain.witness.side_effect = lambda _evidence, name: self.bind(name)
+
+                def bound(*_args):
+                    path = root / 'm4' / tui_round.EVENTS / 'record.json'
+                    if replaced:
+                        record = json.loads(path.read_bytes())
+                        record['record']['attempt'] = 'replaced'
+                        path.write_text(json.dumps(record))
+                    return dict(valid=True)
+                with mock.patch.object(tui_round, 'tui_detach'), mock.patch.object(tui_round, 'tui_windows'), \
+                        mock.patch.object(tui_round, 'drive'), mock.patch.object(tui_round, '_process'), \
+                        mock.patch.object(tui_round.tui_setup, 'check'), mock.patch.object(tui_path, 'block_expectations'), \
+                        mock.patch.object(tui_path, 'read_run'), mock.patch.object(tui_round.tui_bind, 'bind_run', side_effect=bound):
+                    tui_round._session(this, chain, None)
+                self.assertEqual(seen.get('refused'), 'record.json: ValueError: manifest changed' if replaced else None)
+
     def test_foreign_project_and_early_release(self):
         task = next(r for r in self.rows if r['event'] == 'task.accepted')
         task['key']['project_id'] = 'foreign'

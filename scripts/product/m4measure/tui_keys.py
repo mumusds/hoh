@@ -179,6 +179,21 @@ def _acceptance(rows, marks, sizes, plan, run, release, review):
     return dict(joins=1, candidate_seq=accepted['seq'], task_seq=task['seq'])
 
 
+def _totals(rows, first, sizes):
+    """Nothing beside what the bursts hold: every key event of the Run from the first marker on, and the Run's acceptance."""
+    steers = [f'p4-P4STEER{n:04}/input' for n in range(1, len(sizes) + 1)]
+    since = [r for r in rows if r['seq'] >= first]
+    wakes = [r for r in since if r['event'] == 'supervisor.allocated']
+    for kind, found, expected in (
+            *((kind, [r for r in since if r['event'] == kind], sum(s['tools'][k] for s in sizes.values()))
+              for kind, k in ((START, 'started'), (END, 'completed'))),
+            *((kind, [r for r in since if r['event'] == kind], len(sizes)) for kind in (DECISION, 'plan.imported')),
+            ('input.accepted', [r for r in since if r['event'] == 'input.accepted' and r['key']['kind_input'] == 'STEER'], len(sizes)),
+            *(('supervisor.allocated', [r for r in wakes if r['key']['input_id'] == iid], 1) for iid in steers),
+            *((kind, [r for r in rows if r['event'] == kind], 1) for kind in ACCEPTED)):
+        _need(len(found) == expected, 'TOTAL', 'KEY_EVENT_COUNT', event=kind, count=len(found), expected=expected)
+
+
 def clause(witness, seen, marked, count):
     """Called only after P1 proved order, coverage and identity, including every marker and the attach's Run."""
     try:
@@ -210,6 +225,7 @@ def clause(witness, seen, marked, count):
             seq = _decision(burst, marks, n, control[n + 1], answer, plan, run)
             sizes[size].update(decisions=1, applied=seq, accepted=sum(r['event'] in ACCEPTED for r in burst))
         joined = _acceptance(rows, marked[1], sizes, plan, run, control[1], review)
+        _totals(rows, marked[1][0]['seq'], sizes)
         return judge.result('PASS', sizes=sizes, **joined)
     except Invalid as exc:
         return exc.args[0]

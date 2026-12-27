@@ -1342,7 +1342,8 @@ class T10S3ARoundsLastClose(unittest.TestCase):
         (root / 'codex').touch()
         chain = types.SimpleNamespace(
             base=root, bin=root, project=root, p=self.manager(root, systemctl), run_id='R', hoh='h', m4_measure='m', event_error=None,
-            producer=None, facts={}, load_runs=list, prepare=lambda **_kw: None, produce=lambda: None, configure=lambda: None,
+            producer=None, facts={}, load_runs=list,
+            enable_keys=lambda: None, prepare=lambda **_kw: None, produce=lambda: None, configure=lambda: None,
             host=dict(pid=os.getpid(), start_time=start_time(os.getpid())),
             start_host=lambda: ledger.register('host', 'h', stop=lambda: setattr(m, 'host', True) or dict(ok=True), ended=lambda: True),
             start_run=lambda: ledger.register('run', 'r', stop=lambda: dict(ok=True), ended=lambda: True))
