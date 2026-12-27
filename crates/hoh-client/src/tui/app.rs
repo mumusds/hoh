@@ -8505,6 +8505,9 @@ fn format_exports_usage(usage: &ExportsUsageResult, icons: IconSet) -> String {
 mod input_store_tests;
 
 #[cfg(test)]
+mod m4t04_pre_tests;
+
+#[cfg(test)]
 mod keyboard_tests;
 
 #[cfg(test)]
