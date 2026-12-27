@@ -3469,6 +3469,41 @@ fn s5b_r520_a_row_that_the_opened_block_pushes_off_the_bottom_stands() {
     }
 }
 
+/// R-520: what the screen showed at Enter is kept for that one opening, no longer.
+#[test]
+fn s5b_r520_the_screen_at_enter_is_kept_until_the_body_the_refusal_or_the_readers_step() {
+    let kept = |model: &Model| model.app.transcript.opening.is_some();
+    let mut model = Model::bytes(false);
+    assert!(model.step('i') && model.step('l'));
+    let reply = model.reply.clone().expect("the reply");
+    open(&mut model, &reply);
+    assert!(kept(&model), "the body is waited for");
+    model.app.key(key(KeyCode::Tab));
+    model.app.key(key(KeyCode::PageUp));
+    assert!(!kept(&model), "the reader goes elsewhere");
+    model.body();
+    model.app.key(key(KeyCode::Char(' ')));
+    open(&mut model, &reply);
+    assert!(kept(&model));
+    model.polls();
+    assert!(model.app.blocks.loaded_body(&reply).is_some());
+    assert!(!kept(&model), "the body is there");
+    // The latest text of 1 MiB stays: there is no room for 3 MiB and a little.
+    let mut model = Model::bytes(false);
+    let event = model.message("A".repeat(3 * BIG));
+    let id = event["payload"]["block_id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    model.live(&event);
+    assert!(model.step('b'));
+    open(&mut model, &id);
+    assert!(kept(&model));
+    model.polls();
+    assert!(model.app.blocks.loaded_body(&id).is_none());
+    assert!(!kept(&model), "refused");
+}
+
 /// An event whose summary has `len` bytes: the window holds them.
 fn summary(model: &mut Model, len: usize) -> i64 {
     let payload = json!({"to":"BUILD","summary":"s".repeat(len)});

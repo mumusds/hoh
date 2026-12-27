@@ -108,6 +108,15 @@ type Refused = (
     (u64, usize),
 );
 
+/// What had a row on the screen when the user opened the block `id`: the first and the last event, and the exchanges of
+/// the settled texts. The lines of the opened block push rows off before anything is painted (T07S5B-R-520).
+#[derive(Debug)]
+pub(super) struct Opening {
+    id: String,
+    events: Option<(i64, i64)>,
+    texts: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Transcript {
     entries: BTreeMap<i64, Entry>,
@@ -134,6 +143,8 @@ pub(super) struct Transcript {
     tail_failed: Option<i64>,
     /// The reservation for the opened block found nothing that could leave: it is tried again when this changed.
     refused: Option<Refused>,
+    /// Kept until the opened block has its body or its reservation was refused, or the reader goes elsewhere.
+    pub(super) opening: Option<Opening>,
     // Descriptor count, body and metadata capacity, resident part references.
     high: [usize; 4],
     #[cfg(test)]
@@ -940,11 +951,33 @@ impl App {
         debug_assert!(made.is_some(), "no room for a sent text of {bytes} bytes");
     }
 
+    /// Enter on the selected block: what is on the screen now stays while its body is waited for.
+    pub(super) fn open_block(&mut self) {
+        let pane = self.history_layout();
+        let events = pane.as_ref().and_then(|pane| {
+            let window = self.reading_in(Some(pane), false)?;
+            (window.first <= window.last).then_some((window.first, window.last))
+        });
+        let texts = pane.map_or_else(Vec::new, |pane| self.texts_in(&pane));
+        let texts = texts.iter().map(|index| self.exchanges[*index].id.clone());
+        let texts = texts.collect();
+        self.blocks.open();
+        let id = self.blocks.anchored();
+        self.transcript.opening = id.map(|id| Opening { id, events, texts });
+    }
+
     /// The block the user opened lacks room, and nothing in the list of blocks gives way for it any more:
     /// the one reservation makes it, and the read starts in the same step (T07S5B-R-400, ADR-041 decision 45). Refused,
     /// it takes nothing and is not tried again before something changed.
     pub(super) fn room_for_open(&mut self) -> bool {
-        let Some((id, missing)) = self.blocks.asks() else {
+        let anchored = self.blocks.anchored();
+        let asks = self.blocks.asks();
+        let blocks = &self.blocks;
+        let waits = |o: &Opening| {
+            anchored.as_ref() == Some(&o.id) && (asks.is_some() || blocks.reading(&o.id))
+        };
+        self.transcript.opening = self.transcript.opening.take().filter(waits);
+        let Some((id, missing)) = asks else {
             return false;
         };
         let tx = &self.transcript;
@@ -965,6 +998,8 @@ impl App {
         let made = self.give_way(&asked.0, missing);
         if made {
             self.blocks.read_now(&asked.0);
+        } else {
+            self.transcript.opening = None;
         }
         self.transcript.refused = (!made).then_some(asked);
         made
@@ -982,6 +1017,23 @@ impl App {
         let mut settled = self.exchanges.iter();
         let own = settled.position(|e| !e.rows.is_empty() && self.known_block(e) == Some(id));
         stays.extend(own);
+        // What the lines of the opened block pushed off since the user opened it stays too (T07S5B-R-520).
+        let opening = self.transcript.opening.as_ref();
+        let opening = opening.filter(|_| !self.covered());
+        if let Some(opening) = opening {
+            let texts = self.exchanges.iter().enumerate();
+            let texts = texts.filter(|(_, e)| opening.texts.contains(&e.id));
+            stays.extend(texts.map(|(index, _)| index));
+        }
+        let events = opening.and_then(|opening| opening.events);
+        let window = window.map(|now| match events {
+            Some((first, last)) => Reading {
+                first: first.min(now.first),
+                last: last.max(now.last),
+                ..now
+            },
+            None => now,
+        });
         let keep = (own.is_none() && self.pinned_block() != Some(id))
             .then(|| self.blocks.version(id))
             .flatten()
