@@ -633,7 +633,9 @@ fn m4t04_pre_flk118_obs_a_reading_place_survives_the_events_that_arrive_while_a_
             app.event(&block_event(seq, &format!("b{seq}"), &format!("row {seq}")));
         }
     };
-    feed(&mut app, 1, 40);
+    // The host's window: before one is installed there is no place to read, and everything follows the end.
+    let first = (1..=40).map(|seq| block_event(seq, &format!("b{seq}"), &format!("row {seq}")));
+    app.install_window(window(40, first.collect()));
     let _ = screen(&app, 120, 30);
     for _ in 0..3 {
         assert_eq!(app.key(key(KeyCode::PageUp)), None);
@@ -682,5 +684,187 @@ fn m4t04_pre_flk118_obs_a_reading_place_survives_the_events_that_arrive_while_a_
         read_before.len(),
         app.body_scroll
     );
+    Ok(())
+}
+
+/// A reader of a window of 100 events, `pages` pages above its end, the drawn block `chosen` selected: the rows they
+/// read, before [`KeyCode::Char`]`('f')` is pressed.
+fn reader(pages: usize, chosen: &str) -> R<(tempfile::TempDir, App, Vec<String>)> {
+    let (dir, mut app) = app()?;
+    app.set_transcript_capacity(100);
+    let events = (101..=200).map(|seq| block_event(seq, &format!("b{seq}"), &format!("row {seq}")));
+    let mut held = window(200, events.collect());
+    held.older = true;
+    app.install_window(held);
+    let _ = screen(&app, 120, 30);
+    for _ in 0..pages {
+        assert_eq!(app.key(key(KeyCode::PageUp)), None);
+        let _ = screen(&app, 120, 30);
+    }
+    assert_eq!(app.key(key(KeyCode::Tab)), None);
+    app.blocks.select(chosen);
+    let read = body_rows(&screen(&app, 120, 30));
+    let row = chosen.replace('b', "row ");
+    assert!(
+        read.iter().any(|line| line.ends_with(&row)),
+        "the scene: {chosen} is on the screen: {read:?}"
+    );
+    assert_eq!(app.body_scroll > 0, pages > 0, "the scene");
+    Ok((dir, app, read))
+}
+
+fn arrive(app: &mut App, from: i64, to: i64) {
+    for seq in from..=to {
+        app.event(&block_event(seq, &format!("b{seq}"), &format!("row {seq}")));
+    }
+}
+
+/// Beside the place the farthest leave first, and a live event that finds no room is kept out: the bound stays, no
+/// live event lays the pane out, and what leaves above and comes below does not move the rows that were read.
+#[test]
+fn m4t04_pre_flk118_obs_what_is_far_from_the_place_makes_room_while_the_block_covers_it() -> R {
+    let (_dir, mut app, read) = reader(1, "b160")?;
+    let place = app.reading_bounds();
+    assert_eq!(app.key(key(KeyCode::Char('f'))), None);
+    let _ = screen(&app, 120, 30);
+    assert_eq!(app.reading_bounds(), place, "the place under the block");
+    app.paint_cost.set([0; 6]);
+    arrive(&mut app, 201, 290);
+    assert_eq!(app.paint_cost.get()[0], 0, "a layout for a live event");
+    assert_eq!(app.reading_bounds(), place, "the place under the block");
+    let (first, last) = place.ok_or("a place")?;
+    assert!((first..=last).all(|seq| app.transcript.has(seq)));
+    assert!(!app.transcript.has(101), "the farthest left");
+    assert!(app.transcript.has(201), "its place was taken");
+    assert!(!app.transcript.has(290), "no room beside the place");
+    assert!(app.transcript_high_water().0 <= 100, "the bound");
+    assert_eq!(app.key(key(KeyCode::Esc)), None);
+    assert_eq!(body_rows(&screen(&app, 120, 30)), read);
+    // Seen again, the pane is the reader's: the place is not brought back at the next step.
+    assert_eq!(app.key(key(KeyCode::PageUp)), None);
+    let above = body_rows(&screen(&app, 120, 30));
+    assert_ne!(above, read);
+    app.poll_blocks();
+    assert_eq!(body_rows(&screen(&app, 120, 30)), above);
+    // The next block covers what is read now.
+    let place = app.reading_bounds();
+    let chosen = format!("b{}", place.ok_or("a place")?.0 + 3);
+    app.blocks.select(&chosen);
+    let above = body_rows(&screen(&app, 120, 30));
+    assert_eq!(app.key(key(KeyCode::Char('f'))), None);
+    assert_eq!(app.reading_bounds(), place);
+    arrive(&mut app, 291, 330);
+    assert_eq!(app.key(key(KeyCode::Esc)), None);
+    assert_eq!(body_rows(&screen(&app, 120, 30)), above);
+    Ok(())
+}
+
+/// A reader at the end of the pane follows it, and so does one whose step under the block went there.
+#[test]
+fn m4t04_pre_flk118_obs_a_reader_at_the_end_follows_it_under_a_block() -> R {
+    let follows = |app: &mut App| {
+        arrive(app, 201, 290);
+        assert!(app.transcript.has(290) && !app.transcript.has(190));
+        assert_eq!(app.key(key(KeyCode::Esc)), None);
+        let rows = body_rows(&screen(app, 120, 30));
+        assert!(rows.iter().any(|row| row.ends_with("row 290")), "{rows:?}");
+    };
+    let (_dir, mut app, _) = reader(0, "b190")?;
+    assert_eq!(app.key(key(KeyCode::Char('f'))), None);
+    follows(&mut app);
+    // What a 202 does.
+    let (_dir, mut app, _) = reader(1, "b160")?;
+    assert_eq!(app.key(key(KeyCode::Char('f'))), None);
+    app.go_to_end();
+    follows(&mut app);
+    Ok(())
+}
+
+/// The wheel beside the block's rows scrolls nothing the reader sees: the place under the block stays.
+#[test]
+fn m4t04_pre_flk118_obs_the_wheel_beside_a_fullscreen_block_does_not_lose_the_place() -> R {
+    for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
+        let (_dir, mut app, read) = reader(1, "b160")?;
+        assert_eq!(app.key(key(KeyCode::Char('f'))), None);
+        let _ = screen(&app, 120, 30);
+        app.mouse_top(
+            MouseEvent {
+                kind,
+                column: 299,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            },
+            Instant::now(),
+        );
+        arrive(&mut app, 201, 290);
+        assert_eq!(app.key(key(KeyCode::Esc)), None);
+        assert_eq!(body_rows(&screen(&app, 120, 30)), read, "{kind:?}");
+    }
+    Ok(())
+}
+
+/// A page the reader asked for that arrives under the block makes its room far from the place too.
+#[test]
+fn m4t04_pre_flk118_obs_a_page_that_arrives_under_a_block_leaves_the_place() -> R {
+    let (_dir, mut app, read) = reader(3, "b110")?;
+    let query = app.history_query().ok_or("the scene: an older page")?;
+    assert!(query.older);
+    assert_eq!(app.key(key(KeyCode::Char('f'))), None);
+    let first = 101 - i64::try_from(query.limit)?;
+    let items = (first..=100).rev();
+    let items = items.map(|seq| block_event(seq, &format!("b{seq}"), &format!("row {seq}")));
+    let items: Vec<_> = items.collect();
+    app.install_history(json!({"items":items,"next_cursor":"more"}), &query);
+    assert!(app.transcript.has(100), "the page came in");
+    assert_eq!(app.key(key(KeyCode::Esc)), None);
+    assert_eq!(body_rows(&screen(&app, 120, 30)), read);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Collected;
+
+impl blocks::SegmentFetch for Collected {
+    fn range(
+        &self,
+        _: &crate::artifact::BodySegment,
+        _: u64,
+        _: u64,
+    ) -> Result<Vec<u8>, crate::block_cache::ReaderError> {
+        Err(crate::block_cache::ReaderError {
+            kind: crate::block_cache::ReaderErrorKind::NotFound,
+            detail: "HTTP 404 ARTIFACT_NOT_FOUND (collected)".into(),
+        })
+    }
+}
+
+/// The block that covers the pane is lost (its object was collected): no key uncovers the pane, and the place is back.
+#[test]
+fn m4t04_pre_flk118_obs_the_place_is_back_when_the_covering_block_is_lost() -> R {
+    let (_dir, mut app, _) = reader(0, "b190")?;
+    app.set_block_fetch(std::sync::Arc::new(Collected));
+    let mut object = block_event(201, "b201", "");
+    object["payload"] = json!({"block_id":"b201","speaker":"system","refs":[{"artifact_id":"a","sha256":"0",
+        "bytes":9,"mime":"text/plain","text_kind":"text"}]});
+    app.event(&object);
+    arrive(&mut app, 202, 240);
+    let _ = screen(&app, 120, 30);
+    assert_eq!(app.key(key(KeyCode::PageUp)), None);
+    app.blocks.select("b201");
+    let read = body_rows(&screen(&app, 120, 30));
+    let place = app.reading_bounds().ok_or("a place")?;
+    assert!((place.0..=place.1).contains(&201), "the scene: {place:?}");
+    assert_eq!(app.key(key(KeyCode::Char('f'))), None);
+    let _ = screen(&app, 120, 30);
+    arrive(&mut app, 241, 330);
+    let start = Instant::now();
+    while app.blocks.fullscreen().is_some() {
+        app.poll_blocks();
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    let after = body_rows(&screen(&app, 120, 30));
+    let kept = read.iter().filter(|row| after.contains(row)).count();
+    // The word of the loss takes a row or two of the pane.
+    assert!(kept + 2 >= read.len(), "read {read:?}\nafter {after:?}");
     Ok(())
 }
