@@ -749,11 +749,13 @@ class T10S3AOwedStops(unittest.TestCase):
         return state, stop, lambda: state.ended
 
     def test_t10s3a_a_cut_stop_is_owed_and_a_made_one_is_not(self):
-        # The bound's Late comes in a stop as a signal does: the next close makes it again. After an ordinary error what is alive is
-        # stopped once more in the same close. What read back ended is stopped no more.
-        for error, raised, first in ((release.Interrupted(15), True, 1), (deadline.Late('bound'), False, 1), (OSError('no'), False, 2)):
-            with self.subTest(error=type(error).__name__):
+        # The bound's Late comes in a stop as a signal does, an ordinary error leaves the thing alive too: the next close makes each
+        # again, or this one if nobody closes the ledger after it. What read back ended is stopped no more.
+        for error, raised, first in ((release.Interrupted(15), True, 1), (deadline.Late('bound'), False, 1), (OSError('no'), False, 1),
+                                     (OSError('no'), False, 2)):
+            with self.subTest(error=type(error).__name__, first=first):
                 ledger = owned.Owned('t')
+                ledger.insists = first == 2
                 made, stop, ended = self.cuts(OSError(), times=0)
                 ledger.register('unit', 'made', stop=stop, ended=ended)
                 cut, stop, ended = self.cuts(error)
@@ -1048,7 +1050,7 @@ class T10S3AOwedStops(unittest.TestCase):
         self.assertEqual(([r['ended'] for r in ledger.close()], state.stops, ledger.owed()), ([True, True], 2, False))
 
     def test_t10s3p3_r401_a_stop_settles_nothing_until_its_thing_reads_ended(self):
-        # Every close stops it again. The close of the top alone makes one more try, where the stop failed and the thing reads alive;
+        # Every close stops it again. The round's own makes one more try, where the stop failed and the thing reads alive;
         # what stands beside it and was stopped well is not stopped with it.
         for name, answer, reads, tries in (
                 ('the manager refused it', dict(stop_exit=1), False, 2), ('it says it is not ok', dict(ok=False), False, 2),
@@ -1056,6 +1058,7 @@ class T10S3AOwedStops(unittest.TestCase):
                 ('it came back well', dict(stop_exit=0, ok=True), False, 1), ('the bound cut it', deadline.Late('bound'), False, 1)):
             with self.subTest(name):
                 ledger, stops = owned.Owned('t'), []
+                ledger.insists = True
                 kid = ledger.child('kid').child('of it')
 
                 def stop():
@@ -1088,6 +1091,7 @@ class T10S3AOwedStops(unittest.TestCase):
     def test_t10s3p3_r401_a_good_stop_does_not_hide_the_one_that_failed(self):
         # tui_round.prove judges every answer of the host's stops: the second one failed, the third did it.
         ledger, stops, reads = owned.Owned('t'), [], []
+        ledger.insists = True
         answers = [dict(ok=True, stop_exit=0), dict(ok=False, stop_exit=1), dict(ok=True, stop_exit=0)]
         host = ledger.register('host', 'h', stop=lambda: (stops.append(1), answers[len(stops) - 1])[1], ended=lambda: len(stops) > 2)
         ledger.register('client', 'c', stop=lambda: None, ended=lambda: (reads.append(1), len(reads) > 1)[1], creates=[host], stop_s=0)
@@ -1169,8 +1173,9 @@ class T10S3AOwedStops(unittest.TestCase):
         their `stop_s`, two stops raise once though they took hold, and a creator's first readback raises (T10S3P3-R-351); `makes`:
         a creator makes its thing as it ends, so after that one's first stop (T10S3P3-R-302); `lose`: a creator that was read ended
         gives no answer from then on; `bound`: the so many-th stop of all does nothing but raise `error` (T10S3P3-R-401). Wrong too:
-        a stop of what is over, and a second one in one close, but for its makers' end since, or once for an error in the top's."""
+        a stop of what is over, and a second one in one close, but for its makers' end since, or once for an error in the round's."""
         root = owned.Owned('round')
+        root.insists = True
         kid = root.child('eight')
         driver, wrong, live, ends, duties = kid.child('driver'), [], set(), {}, {}
         made, failed, tried, top = {}, set(), set(), [which == 'parent']      # of the close that runs: how each stop began, what it came to
@@ -1239,7 +1244,7 @@ class T10S3AOwedStops(unittest.TestCase):
             wrong.append(f'not cut: {cut!r}')
         slept, before, stopped = clock.slept, len(lines), len(stops)
         tick()
-        if isinstance(error, OSError) and top[0] and not late:      # the top's one close has nobody after it
+        if isinstance(error, OSError) and top[0] and not late:      # the round's one close has nobody after it
             wrong += [f'{name} left alive by a refusal' for name in sorted(live)]
         top[0] = True
         for of_a_close in (made, failed, tried):
@@ -1392,17 +1397,21 @@ class T10S3ARoundsLastClose(unittest.TestCase):
                 self.assertEqual(any(f.startswith('RESOURCES_NOT_ENDED') for f in this.failures), left)
                 self.assertEqual(ledger.owed(), left)
 
-    def silent(self, call_s, closed):
+    def silent(self, call_s, closed, says=False):
         """The seconds of the round's top close when the manager answers nothing from the eight's attach on, each call failing after
-        `call_s`: with the eight, the driver, the lock poller and the host. `closed`: the eight's own close came before."""
+        `call_s`: with the eight, the driver, the lock poller and the host. `closed`: the eight's own close came before. `says`:
+        it refuses each stop, and answers that everything is active."""""
         root, up = tmpdir(self), [True]
         with clocked() as clock:
             def systemctl(op, *_args):
                 if up:
                     return types.SimpleNamespace(returncode=0, stdout='LoadState=not-found\n', stderr='')
                 clock.spend(call_s)
+                if says:
+                    return types.SimpleNamespace(returncode=int(op == 'stop'), stdout='LoadState=loaded\nActiveState=active\n', stderr='')
                 raise subprocess.TimeoutExpired('systemctl', call_s) if call_s >= private.SYSTEMCTL_S else private.SetupError('ENVELOPE_SETUP', op)
             p, ledger = self.manager(root, systemctl), owned.Owned('measure-tui-block')
+            ledger.insists = True
             host = tui_path.scope_duty(p, ledger, 'the-host')
             client = ledger.child('client-1')
             owned.link(client.place, host)
@@ -1427,9 +1436,9 @@ class T10S3ARoundsLastClose(unittest.TestCase):
             return clock.at - began
 
     def test_t10s3p3_r401_a_manager_that_refuses_everything_leaves_the_last_close_inside_its_time(self):
-        for closed in (True, False):
-            with self.subTest(closed=closed):
-                self.assertLess(self.silent(0.1, closed), tui_round.CLEANUP_S)
+        for closed, says in itertools.product((True, False), repeat=2):
+            with self.subTest(closed=closed, says=says):
+                self.assertLess(self.silent(0.1, closed, says), tui_round.CLEANUP_S)
 
 
 class T10S3AEight(unittest.TestCase):

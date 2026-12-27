@@ -52,7 +52,9 @@ CLONE = 'backfill-normal'            # never the kill clone: its host was killed
 INPUTS = 1000                        # the paced inputs of a size
 ON_EVENT = 3                         # `.on` once so many events of a burst were seen (S2C1-R4)
 IDLE_S = 10.5
-PHASE_RESERVE_S, CLEANUP_S = 20, 90  # the phase's own end; this round's cleanup (a cancellation waits up to 60 s)
+# The phase's own end; this round's cleanup (a cancellation waits up to 60 s). 90 s is the alarm, not the end: from then on each call that
+# is left has 1 s (deadline.Guard), and the phase's own scope ends what is left. The round has failed by then.
+PHASE_RESERVE_S, CLEANUP_S = 20, 90
 INTERRUPTED_S = 3                    # a stopped phase gives its leader 5 s (phases.STOP_GRACE)
 LEAST_S = 120                        # plan section 7's lower estimate: with less left nothing starts
 JUDGED = ('input', 'event', 'windows', 'rss', 'markers', 'anchors', 'cache')
@@ -162,6 +164,7 @@ class Round:
         has its turn of a second, no more. Only the last one can take END_NOT_PROVEN away."""
         struck = self.guard.heard.first is not None       # a signal that came by now, wherever it came
         chain.end = bound = self.over.earliest(Deadline.after(INTERRUPTED_S)) if struck else self.over
+        ledger.insists = True       # its one close: what refuses to end there is stopped once more, then named
         self.mark('other')          # of a step that did not end; next to nothing after the last one
         ran, slices = self.seen.setdefault('end_steps', []), self.seen['slice']
         steps = dict(children=lambda: self.children(ledger, bound), ledger=ledger.close,
