@@ -76,6 +76,68 @@ fn renewed(
     renewed_while(before, chosen, prepare, came_back, h, exact, |_| ())
 }
 
+/// The host is asked for one exact event of the Run: the socket to answer and the seq asked for.
+fn asked(peer: &Peer) -> R<(std::os::unix::net::UnixStream, i64)> {
+    let (socket, path) = peer.accept()?;
+    assert!(
+        path.starts_with("/v1/runs/R/events?") && path.contains("limit=1"),
+        "the bookmark's event is not read back exactly: {path}"
+    );
+    // The page of one exact event is pinned at that event.
+    let seq = path.split("watermark=").nth(1).ok_or("no watermark")?;
+    let seq = seq.split('&').next().ok_or("no watermark")?.parse()?;
+    Ok((socket, seq))
+}
+
+/// Nothing is asked of the host. A read in its own thread connects within this time.
+fn asks_nothing(app: &mut App, peer: &Peer, wait: u64) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(wait) {
+        pages::poll(app, &peer.conn);
+        assert!(
+            matches!(peer.listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "an event is read that nothing asks for"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The host answers the read of the event at `seq`: its items with 200, or that error status.
+fn answers(
+    app: &mut App,
+    peer: &Peer,
+    (mut socket, seq): (std::os::unix::net::UnixStream, i64),
+    exact: Result<Vec<Value>, u16>,
+) -> R {
+    match exact {
+        Ok(items) => reply(
+            &mut socket,
+            200,
+            json!({"items":items,"watermark":seq,"next_cursor":null}),
+        )?,
+        Err(status) => reply(
+            &mut socket,
+            status,
+            json!({"code":"ARTIFACT_NOT_FOUND","message":"event 10 is gone","retryable":false}),
+        )?,
+    }
+    taken_in(app, peer)
+}
+
+/// The loop's reads until one answer is taken in, then its own step after them.
+fn taken_in(app: &mut App, peer: &Peer) -> R {
+    let start = Instant::now();
+    while !pages::poll(app, &peer.conn) {
+        assert!(
+            start.elapsed() < Duration::from_secs(14),
+            "the anchor read was not taken in (harness)"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.poll_blocks();
+    Ok(())
+}
+
 /// [`renewed`], and `meanwhile` comes between the anchor read's request and its answer.
 fn renewed_while(
     before: Vec<Value>,
@@ -100,43 +162,19 @@ fn renewed_while(
     let _ = screen(&app, 120, 30);
     pages::poll(&mut app, &peer.conn);
     if let Some(exact) = exact {
-        let (mut socket, path) = peer.accept()?;
-        assert!(
-            path.starts_with("/v1/runs/R/events?") && path.contains("limit=1"),
-            "the bookmark's event is not read back exactly: {path}"
-        );
+        let read = asked(&peer)?;
         meanwhile(&mut app);
-        // The page of one exact event is pinned at that event.
-        let seq = path.split("watermark=").nth(1).ok_or("no watermark")?;
-        let seq: i64 = seq.split('&').next().ok_or("no watermark")?.parse()?;
-        match exact {
-            Ok(items) => reply(
-                &mut socket,
-                200,
-                json!({"items":items,"watermark":seq,"next_cursor":null}),
-            )?,
-            Err(status) => reply(
-                &mut socket,
-                status,
-                json!({"code":"ARTIFACT_NOT_FOUND","message":"event 10 is gone","retryable":false}),
-            )?,
-        }
-        let start = Instant::now();
-        while !pages::poll(&mut app, &peer.conn) {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "the anchor read was not taken in (harness)"
-            );
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        answers(&mut app, &peer, read, exact)?;
     } else {
-        // A read in its own thread connects within this time.
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(
-            matches!(peer.listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
-            "the old version of a block that is known by a newer one is read"
-        );
+        // A block that is known by a newer version: its old one is not read.
+        asks_nothing(&mut app, &peer, 50);
     }
+    let met = met(&mut app, chosen);
+    Ok((met, app))
+}
+
+/// What the person meets now, of the block `chosen`.
+fn met(app: &mut App, chosen: &str) -> Met {
     let told = |app: &App| -> Vec<String> {
         // `提示：` is the word of a clamped offset and of a lost block inside one attachment.
         let words = ["锚点", "暂不可用", "提示："];
@@ -147,13 +185,12 @@ fn renewed_while(
     };
     // The event loop's own step after the reads.
     app.poll_blocks();
-    let met = Met {
+    Met {
         selected: app.blocks.anchored(),
         expanded: app.blocks.is_expanded(chosen),
         offset: app.blocks.anchor().map_or(0, |a| a.grapheme_offset),
-        told: told(&app),
-    };
-    Ok((met, app))
+        told: told(app),
+    }
 }
 
 /// `b10` opened, at the grapheme `offset` of its body. (`Ctrl+N` moves the Workspace's own anchor, not a block's.)
@@ -404,6 +441,10 @@ fn m4t04_pre_flke_r101_every_case_of_a_selected_block_after_the_renew() -> R {
         AnotherBlock,
         /// Outside the window, on the host as it was.
         Outside,
+        /// Its newer version comes while the old one is read, and leaves before that answer.
+        NewerLeft,
+        /// The read has no answer; the next renewal's window has the newer version.
+        NoAnswerThenRenewed,
     }
     use Became::*;
     let old = "0123456789 old e\u{301}界 body";
@@ -418,6 +459,8 @@ fn m4t04_pre_flke_r101_every_case_of_a_selected_block_after_the_renew() -> R {
         NoEvent,
         AnotherBlock,
         Outside,
+        NewerLeft,
+        NoAnswerThenRenewed,
     ] {
         // Folded, or expanded at this offset.
         for at in [None, Some(0), Some(3), Some(last(old))] {
@@ -431,14 +474,17 @@ fn m4t04_pre_flke_r101_every_case_of_a_selected_block_after_the_renew() -> R {
             let exact = match became {
                 Newer => None,
                 NewerMeanwhileOldGone | Gone => Some(Err(404)),
-                NewerMeanwhile | Outside => Some(Ok(vec![block_event(10, "b10", old)])),
+                NewerMeanwhile | Outside | NewerLeft => Some(Ok(vec![block_event(10, "b10", old)])),
+                NoAnswerThenRenewed => Some(Err(503)),
                 NoEvent => Some(Ok(vec![])),
                 AnotherBlock => Some(Ok(vec![block_event(10, "other", "not that block")])),
             };
-            let (m, app) = renewed_while(
+            let again = came_back.clone();
+            let (mut m, mut app) = renewed_while(
                 vec![block_event(7, "b7", "seven"), block_event(10, "b10", old)],
                 "b10",
                 |app| {
+                    app.set_transcript_capacity(40);
                     app.blocks.select("b10");
                     at.into_iter().for_each(|at| open_at(app, at));
                 },
@@ -449,16 +495,48 @@ fn m4t04_pre_flke_r101_every_case_of_a_selected_block_after_the_renew() -> R {
                     if matches!(became, NewerMeanwhile | NewerMeanwhileOldGone) {
                         app.event(&block_event(51, "b10", new));
                     }
+                    if became == NewerLeft {
+                        app.event(&block_event(51, "b10", new));
+                        arrive(app, 52, 100);
+                    }
                 },
             )?;
+            if matches!(became, NewerLeft | NoAnswerThenRenewed) {
+                let peer = Peer::new()?;
+                app.pages = Default::default();
+                app.reset_blocks();
+                let events = if became == NewerLeft {
+                    again
+                } else {
+                    vec![block_event(51, "b10", new)]
+                };
+                app.install_window(window(100, events));
+                pages::poll(&mut app, &peer.conn);
+                if became == NewerLeft {
+                    let read = asked(&peer)?;
+                    assert_eq!(read.1, 51);
+                    let new = vec![block_event(51, "b10", new)];
+                    answers(&mut app, &peer, read, Ok(new))?;
+                }
+                m = met(&mut app, "b10");
+            }
             let offset = at.unwrap_or(0);
             let (block, expanded, offset, words) = match became {
-                Newer | NewerMeanwhile | NewerMeanwhileOldGone if offset > last(new) => {
+                Newer
+                | NewerMeanwhile
+                | NewerMeanwhileOldGone
+                | NewerLeft
+                | NoAnswerThenRenewed
+                    if offset > last(new) =>
+                {
                     ("b10", true, last(new), &["已钳到最后字素"][..])
                 }
-                Newer | NewerMeanwhile | NewerMeanwhileOldGone | Outside => {
-                    ("b10", at.is_some(), offset, &[][..])
-                }
+                Newer
+                | NewerMeanwhile
+                | NewerMeanwhileOldGone
+                | Outside
+                | NewerLeft
+                | NoAnswerThenRenewed => ("b10", at.is_some(), offset, &[][..]),
                 Gone | NoEvent => ("b7", false, 0, &["暂不可用", "b10 已不可恢复"][..]),
                 AnotherBlock => (
                     "b7",
@@ -469,7 +547,7 @@ fn m4t04_pre_flke_r101_every_case_of_a_selected_block_after_the_renew() -> R {
             };
             let said = |word: &&str| m.told.iter().any(|line| line.contains(*word));
             let shown = screen(&app, 120, 30).join("\n");
-            let newer = matches!(became, Newer | NewerMeanwhile | NewerMeanwhileOldGone);
+            let newer = !matches!(became, Gone | NoEvent | AnotherBlock | Outside);
             if m.selected.as_deref() != Some(block)
                 || app.blocks.is_expanded(block) != expanded
                 || m.offset != offset
@@ -859,5 +937,678 @@ fn m4t04_pre_flk118_obs_the_place_is_back_when_the_covering_block_is_lost() -> R
     let kept = read.iter().filter(|row| after.contains(row)).count();
     // The word of the loss takes a row or two of the pane.
     assert!(kept + 2 >= read.len(), "read {read:?}\nafter {after:?}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// DC-T04-PRE Amendment 1 (Codex's review round 1, T04PRE-R-100..R-108).
+// ---------------------------------------------------------------------------
+
+/// `b10` opened at `at` in the window, the connection renewed, nothing of `b10` in the window that came back.
+fn waiting(at: usize, came_back: Vec<Value>, h: i64) -> R<(tempfile::TempDir, App, Peer)> {
+    let (dir, mut app) = app()?;
+    app.set_transcript_capacity(40);
+    app.install_window(window(10, vec![block_event(10, "b10", "STALE body")]));
+    open_at(&mut app, at);
+    app.reset_blocks();
+    app.install_window(window(h, came_back));
+    let peer = Peer::new()?;
+    pages::poll(&mut app, &peer.conn);
+    Ok((dir, app, peer))
+}
+
+fn shown(app: &App) -> String {
+    screen(app, 120, 30).join("\n")
+}
+
+/// Lines of 64 bytes that name their place in the body, and what was read of it.
+#[derive(Debug, Default)]
+struct Lines(std::sync::Mutex<Vec<u64>>);
+
+impl blocks::SegmentFetch for Lines {
+    fn range(
+        &self,
+        segment: &crate::artifact::BodySegment,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, crate::block_cache::ReaderError> {
+        let (start, end) = (segment.first_offset + start, segment.first_offset + end);
+        self.0.lock().expect("reads").push(start);
+        let lines = (start / 64..=end / 64).flat_map(|n| format!("line {n:0>58}\n").into_bytes());
+        let skip = usize::try_from(start % 64).expect("a line");
+        let len = usize::try_from(end - start + 1).expect("a page");
+        Ok(lines.skip(skip).take(len).collect())
+    }
+    fn immediate(&self) -> bool {
+        true
+    }
+}
+
+/// A part of `b10` in an object: `bytes` from the body's byte `first` on.
+fn part(seq: i64, first: u64, bytes: u64) -> Value {
+    let mut event = block_event(seq, "b10", "");
+    event["kind"] = json!("public.tool_completed");
+    event["payload"] = json!({"block_id":"b10","name":"bash","stream":"text","first_offset":first,
+        "refs":[{"artifact_id":format!("a{seq}"),"sha256":"0","bytes":bytes,"mime":"text/plain",
+            "text_kind":"text","kind":"public_segment","name":"public text"}]});
+    event
+}
+
+fn lines_of(app: &App) -> Vec<String> {
+    let rows = screen(app, 120, 30);
+    let rows = rows.iter().filter(|row| row.contains("line 0"));
+    rows.map(|row| row.trim().to_owned()).collect()
+}
+
+fn read_on(app: &mut App) {
+    let start = Instant::now();
+    app.poll_blocks();
+    while app.blocks.reading("b10") {
+        assert!(start.elapsed() < Duration::from_secs(20), "read (harness)");
+        app.poll_blocks();
+    }
+    let _ = screen(app, 120, 30);
+}
+
+/// What `b10` of `size` bytes, read near its end, came back as ([`came_back`]): `inside`: the place is still in it.
+/// `folded`: it was closed before the renew; `again`: the connection is renewed once more before its body came.
+fn place_kept(
+    (what, size, came_back, inside): &(&str, u64, Vec<Value>, bool),
+    (folded, again): (bool, bool),
+) -> Option<String> {
+    let fetch = std::sync::Arc::new(Lines::default());
+    let (_dir, mut app) = app().expect("an app");
+    app.set_block_fetch(fetch.clone());
+    app.install_window(window(10, vec![part(10, 0, *size)]));
+    let _ = screen(&app, 120, 30);
+    let ups = [KeyCode::PageUp; 6].into_iter().filter(|_| *inside);
+    for code in [KeyCode::Tab, KeyCode::Down, KeyCode::Enter, KeyCode::End]
+        .into_iter()
+        .chain(ups)
+    {
+        app.key(key(code));
+        read_on(&mut app);
+    }
+    let before = lines_of(&app);
+    let place = app.blocks.anchor().cloned().expect("selected");
+    let base = fetch.0.lock().expect("reads").last().copied();
+    let base = base.expect("the scene: read");
+    assert!(base > 0 && place.grapheme_offset > 0 && before.len() > 5);
+    if folded {
+        app.blocks.fold();
+    }
+    let peer = Peer::new().expect("a peer");
+    fetch.0.lock().expect("reads").clear();
+    for _ in 0..1 + usize::from(again) {
+        app.reset_blocks();
+        app.install_window(window(31, came_back.clone()));
+        pages::poll(&mut app, &peer.conn);
+    }
+    if folded {
+        assert!(
+            !app.blocks.is_expanded("b10"),
+            "{what}: opened by the renew"
+        );
+        app.blocks.open();
+    }
+    read_on(&mut app);
+    let first = fetch.0.lock().expect("reads").first().copied();
+    let after = lines_of(&app);
+    let met = met(&mut app, "b10");
+    let last = app.blocks.loaded_body("b10");
+    let last = last.map(crate::block_action::last_grapheme_offset);
+    let kept = if *inside {
+        after == before && met.told.is_empty() && (*what == "whole now" || first == Some(base))
+    } else {
+        last == Some(met.offset) && met.told.len() == 1
+    };
+    let line = |rows: &[String]| rows.first().cloned();
+    (!kept || met.selected.as_deref() != Some("b10") || !met.expanded).then(|| {
+        format!(
+            "{}; folded {folded}, again {again}, asked first {first:?} of {base}, last grapheme {last:?}, first line {:?} -> {:?}",
+            met.met(what), line(&before), line(&after)
+        )
+    })
+}
+
+/// R-100: a body above the bound is read by windows, and the place in it is the window and the offset in it: after the
+/// renew the same lines are on the screen, that window is the first one asked for, and a place beyond the new body goes
+/// to its last grapheme, which is said once.
+#[test]
+fn m4t04_pre_r100_the_place_in_a_body_above_the_bound_is_kept_over_the_renew() {
+    const MIB: u64 = 1024 * 1024;
+    let size = 4 * MIB + 1;
+    let short = vec![block_event(31, "b10", "new body")];
+    let cases = [
+        (
+            "longer",
+            size,
+            vec![part(10, 0, size), part(31, size, 20)],
+            true,
+        ),
+        ("replaced", size, vec![part(31, 0, size + 4096)], true),
+        ("whole now", size, vec![part(31, 0, 4_190_000)], true),
+        (
+            "beyond, by windows",
+            5 * MIB,
+            vec![part(31, 0, 4 * MIB + 9000)],
+            false,
+        ),
+        ("beyond, whole", 5 * MIB, vec![part(31, 0, MIB)], false),
+        ("beyond, short", 5 * MIB, short, false),
+    ];
+    let red: Vec<String> = std::thread::scope(|scope| {
+        let cases = cases.iter().flat_map(|case| {
+            let ways = [(false, false), (true, false), (false, true)];
+            ways.map(|way| scope.spawn(move || place_kept(case, way)))
+        });
+        let cases: Vec<_> = cases.collect();
+        let red = cases
+            .into_iter()
+            .filter_map(|case| case.join().expect("a case"));
+        red.collect()
+    });
+    assert!(red.is_empty(), "T04PRE-R-100:\n{}", red.join("\n"));
+}
+
+/// R-101: the newest version that was seen while the bookmark waited is the one that is brought back, though its event
+/// left the window before the old one's answer came, whatever that answer was.
+#[test]
+fn m4t04_pre_r101_the_newest_version_seen_is_read_and_never_an_older_one_shown() -> R {
+    let old = || vec![block_event(10, "b10", "STALE body")];
+    for answer in [Ok(old()), Ok(vec![]), Err(404), Err(503)] {
+        let what = format!("{answer:?}");
+        let (_dir, mut app, peer) = waiting(1, vec![block_event(50, "b50", "tail")], 50)?;
+        let read = asked(&peer)?;
+        assert_eq!(read.1, 10);
+        app.event(&block_event(51, "b10", "NEW-BODY"));
+        arrive(&mut app, 52, 100);
+        assert_eq!(app.blocks.version("b10"), None, "the scene: #51 left");
+        answers(&mut app, &peer, read, answer)?;
+        assert!(!shown(&app).contains("STALE"), "{what}\n{}", shown(&app));
+        let read = asked(&peer)?;
+        assert_eq!(read.1, 51, "{what}");
+        let met_first = met(&mut app, "b10");
+        assert!(met_first.selected.is_none() && met_first.told.is_empty());
+        let new = vec![block_event(51, "b10", "NEW-BODY")];
+        answers(&mut app, &peer, read, Ok(new))?;
+        let m = met(&mut app, "b10");
+        assert_eq!(
+            (m.selected.as_deref(), m.expanded, m.offset, m.told.len()),
+            (Some("b10"), true, 1, 0),
+            "{}",
+            m.met(&what)
+        );
+        assert!(shown(&app).contains("EW-BODY"), "{}", shown(&app));
+    }
+    Ok(())
+}
+
+/// R-101: a version the window of a reader of older rows refused, and one only the Timeline named, were seen too.
+#[test]
+fn m4t04_pre_r101_a_version_that_never_was_in_the_window_was_seen() -> R {
+    for refused in [true, false] {
+        let rows = (11..=50).map(|n| block_event(n, &format!("b{n}"), &format!("row {n}")));
+        let (_dir, mut app, peer) = waiting(1, rows.collect(), 50)?;
+        let read = asked(&peer)?;
+        if refused {
+            let _ = screen(&app, 120, 30);
+            app.key(key(KeyCode::PageUp));
+            let _ = screen(&app, 120, 30);
+            arrive(&mut app, 51, 90);
+            app.event(&block_event(91, "b10", "NEW-BODY"));
+            assert!(!app.transcript.has(91), "the scene: refused");
+        } else {
+            palette(&mut app, Action::Timeline);
+            let query = app.take_pending_timeline_read().ok_or("no read")?;
+            app.apply_timeline_read(&query, Ok(timeline("b10", 91..=91)?));
+            app.key(key(KeyCode::Esc));
+        }
+        let old = vec![block_event(10, "b10", "STALE body")];
+        answers(&mut app, &peer, read, Ok(old))?;
+        assert!(app.blocks.anchor().is_none(), "refused {refused}");
+        assert_eq!(asked(&peer)?.1, 91, "refused {refused}");
+    }
+    Ok(())
+}
+
+/// The view of the block that was read back leaves when a newer version of it comes: its old text is not drawn again
+/// once that version's row left the window.
+#[test]
+fn m4t04_pre_r101_the_text_read_back_is_not_drawn_after_a_newer_version_came() -> R {
+    let (_dir, mut app, peer) = waiting(0, vec![block_event(50, "b50", "tail")], 50)?;
+    let read = asked(&peer)?;
+    let old = vec![block_event(10, "b10", "STALE body")];
+    answers(&mut app, &peer, read, Ok(old))?;
+    assert!(shown(&app).contains("锚点 #10 STALE"), "{}", shown(&app));
+    app.event(&block_event(51, "b10", "NEW-BODY"));
+    arrive(&mut app, 52, 100);
+    assert!(!app.transcript.has(51), "the scene: #51 left");
+    assert_eq!(app.blocks.version("b10"), Some(51));
+    assert!(!shown(&app).contains("STALE"), "{}", shown(&app));
+    Ok(())
+}
+
+/// R-103: only an answer that says the block is not there selects its neighbour. A page that is malformed is no answer:
+/// it is said, nothing is selected, and the bookmark waits.
+#[test]
+fn m4t04_pre_r103_a_bad_page_is_no_answer_and_a_valid_one_without_the_block_is() -> R {
+    let old = || block_event(10, "b10", "ten");
+    let with = |change: fn(&mut Value)| {
+        let mut event = old();
+        change(&mut event);
+        event
+    };
+    let page = |items: Value| json!({"items":items,"watermark":10,"next_cursor":null});
+    let other = || with(|e| e["payload"]["block_id"] = json!("other"));
+    let mut more = page(json!([old()]));
+    more["next_cursor"] = json!("more");
+    let mut later = page(json!([old()]));
+    later["watermark"] = json!(11);
+    let cases = [
+        ("no event at that seq", page(json!([])), Some("b7")),
+        ("another block", page(json!([other()])), Some("b7")),
+        ("the event twice", page(json!([old(), old()])), None),
+        ("two events", page(json!([other(), old()])), None),
+        ("nothing in the event", page(json!([{}])), None),
+        (
+            "seq and Run only",
+            page(json!([{"seq":10,"run_id":"R"}])),
+            None,
+        ),
+        (
+            "another seq",
+            page(json!([with(|e| e["seq"] = json!(9))])),
+            None,
+        ),
+        (
+            "another Run",
+            page(json!([with(|e| e["run_id"] = json!("S"))])),
+            None,
+        ),
+        (
+            "no event id",
+            page(json!([with(|e| e["event_id"] = json!(null))])),
+            None,
+        ),
+        (
+            "no kind",
+            page(json!([with(|e| e["kind"] = json!(""))])),
+            None,
+        ),
+        (
+            "no payload",
+            page(json!([with(|e| e["payload"] = json!(null))])),
+            None,
+        ),
+        ("no items", json!({"watermark":10,"next_cursor":null}), None),
+        ("a further page", more, None),
+        ("another watermark", later, None),
+    ];
+    let mut red = Vec::new();
+    for (what, page, selected) in cases {
+        let came_back = vec![block_event(7, "b7", "seven")];
+        let (_dir, mut app, peer) = waiting(1, came_back, 20)?;
+        let (mut socket, _) = asked(&peer)?;
+        reply(&mut socket, 200, page)?;
+        taken_in(&mut app, &peer)?;
+        let m = met(&mut app, "b10");
+        let lost = m.told.iter().any(|line| line.contains("不可恢复"));
+        let said = m.told.iter().any(|line| line.contains("暂不可用"));
+        let waits = app.transcript.bookmark.is_some();
+        if m.selected.as_deref() != selected
+            || lost != selected.is_some()
+            || !said
+            || waits == selected.is_some()
+        {
+            red.push(format!("{}, waits {waits}", m.met(what)));
+        }
+    }
+    assert!(red.is_empty(), "T04PRE-R-103:\n{}", red.join("\n"));
+    Ok(())
+}
+
+/// R-104: the neighbour is chosen from the window as it stood when the answer came: an answer that is another block
+/// makes no room, and takes nothing in.
+#[test]
+fn m4t04_pre_r104_an_answer_of_another_block_takes_nothing_from_a_full_window() -> R {
+    let other = || vec![block_event(10, "other", "not that block")];
+    for answer in [Err(404), Ok(other())] {
+        let rows = (11..=50).map(|n| block_event(n, &format!("b{n}"), &format!("row {n}")));
+        let (_dir, mut app, peer) = waiting(1, rows.collect(), 50)?;
+        let read = asked(&peer)?;
+        answers(&mut app, &peer, read, answer)?;
+        assert_eq!(app.blocks.anchored().as_deref(), Some("b11"));
+        assert!((11..=50).all(|seq| app.transcript.has(seq)));
+        assert!(!app.blocks.knows("other"));
+        assert!(shown(&app).contains("已选 b11"), "{}", shown(&app));
+    }
+    Ok(())
+}
+
+/// R-105: without an answer the bookmark stays as it was. It is asked again at the next renewed attachment, or when a
+/// fact of the block comes; not by a timer, not by a frame.
+#[test]
+fn m4t04_pre_r105_without_an_answer_the_bookmark_waits_for_the_next_renewal_or_a_fact() -> R {
+    let tail = || vec![block_event(12, "b12", "twelve")];
+    let failed = || -> R<_> {
+        let (dir, mut app, peer) = waiting(3, tail(), 20)?;
+        let read = asked(&peer)?;
+        answers(&mut app, &peer, read, Err(503))?;
+        let m = met(&mut app, "b10");
+        assert!(
+            m.selected.is_none() && m.told.len() == 1,
+            "{}",
+            m.met("503")
+        );
+        Ok((dir, app, peer))
+    };
+    let back = |app: &mut App, what: &str| {
+        let m = met(app, "b10");
+        assert_eq!(
+            (m.selected.as_deref(), m.expanded, m.offset),
+            (Some("b10"), true, 3),
+            "{}",
+            m.met(what)
+        );
+    };
+    let renew = |app: &mut App, events: Vec<Value>, h: i64| {
+        app.reset_blocks();
+        app.install_window(window(h, events));
+    };
+    // The window of the next renewal has it.
+    let (_dir, mut app, peer) = failed()?;
+    let new = || block_event(30, "b10", "available again");
+    renew(&mut app, vec![new()], 30);
+    assert!(pages::poll(&mut app, &peer.conn));
+    back(&mut app, "in the next window");
+    // It does not: asked once more.
+    let (_dir, mut app, peer) = failed()?;
+    asks_nothing(&mut app, &peer, 1300);
+    renew(&mut app, tail(), 20);
+    pages::poll(&mut app, &peer.conn);
+    let read = asked(&peer)?;
+    assert_eq!(read.1, 10);
+    let old = vec![block_event(10, "b10", "STALE body")];
+    answers(&mut app, &peer, read, Ok(old))?;
+    back(&mut app, "asked again");
+    // A fact of the block comes, and its event stays.
+    let (_dir, mut app, peer) = failed()?;
+    app.event(&new());
+    assert!(pages::poll(&mut app, &peer.conn));
+    back(&mut app, "its fact came");
+    // Its event leaves: that one is read.
+    let (_dir, mut app, peer) = failed()?;
+    app.event(&new());
+    arrive(&mut app, 31, 80);
+    pages::poll(&mut app, &peer.conn);
+    assert_eq!(asked(&peer)?.1, 30);
+    // What the user selects ends it.
+    let (_dir, mut app, peer) = failed()?;
+    app.blocks.select("b12");
+    pages::poll(&mut app, &peer.conn);
+    assert!(app.transcript.bookmark.is_none(), "the user's selection");
+    renew(&mut app, vec![block_event(12, "b12", "twelve"), new()], 30);
+    pages::poll(&mut app, &peer.conn);
+    assert_eq!(app.blocks.anchored().as_deref(), Some("b12"));
+    Ok(())
+}
+
+/// R-106: inside one attachment each event of a block keeps its own row, and the selection marks every row of the
+/// block. The window that came back shows the same rows: they are stored by the same code.
+#[test]
+fn m4t04_pre_r106_the_restored_window_shows_the_rows_of_the_live_one() -> R {
+    let (old, new) = (
+        block_event(10, "b10", "first text"),
+        block_event(31, "b10", "NEW-CONTENT"),
+    );
+    let rows = |app: &App| -> Vec<String> {
+        let rows = screen(app, 120, 30).into_iter();
+        let rows = rows.filter(|row| row.contains("public.message") || row.contains("EW-CONTENT"));
+        rows.map(|row| row.trim_end().to_owned()).collect()
+    };
+    let (_dir, mut live) = app()?;
+    live.install_window(window(10, vec![old.clone()]));
+    open_at(&mut live, 1);
+    live.event(&new);
+    live.blocks.open();
+    live.poll_blocks();
+    let before = vec![old.clone()];
+    let (_, app) = renewed(
+        before,
+        "b10",
+        |app| open_at(app, 1),
+        vec![old, new],
+        31,
+        None,
+    )?;
+    assert_eq!(rows(&app), rows(&live));
+    assert_eq!(rows(&app).len(), 3, "{:?}", rows(&app));
+    Ok(())
+}
+
+/// R-107: the restore is a change of the screen, though no read was made for it.
+#[test]
+fn m4t04_pre_r107_the_restore_asks_for_a_new_frame() -> R {
+    let (_dir, mut app) = app()?;
+    app.install_window(window(10, vec![block_event(10, "b10", "something")]));
+    open_at(&mut app, 7);
+    app.reset_blocks();
+    app.install_window(window(50, vec![block_event(50, "b10", "new")]));
+    let peer = Peer::new()?;
+    assert!(pages::poll(&mut app, &peer.conn), "no new frame");
+    assert_eq!(app.blocks.anchored().as_deref(), Some("b10"));
+    assert!(!pages::poll(&mut app, &peer.conn), "a frame for nothing");
+    Ok(())
+}
+
+/// R-108: a host that does not answer in time loses no block.
+#[test]
+fn m4t04_pre_r108_a_read_that_times_out_is_no_answer() -> R {
+    let (_dir, mut app, peer) = waiting(3, vec![block_event(40, "b40", "tail")], 40)?;
+    let _held = asked(&peer)?;
+    taken_in(&mut app, &peer)?;
+    let m = met(&mut app, "b10");
+    assert!(m.selected.is_none(), "{}", m.met("timed out"));
+    assert_eq!(m.told.len(), 1, "{}", m.met("timed out"));
+    assert!(m.told[0].contains("暂不可用"), "{}", m.met("timed out"));
+    Ok(())
+}
+
+/// R-108: `f` again on the block that covers the pane: the place is still what was read before the first one.
+#[test]
+fn m4t04_pre_r108_f_twice_keeps_the_place_under_the_block() -> R {
+    let (_dir, mut app, read) = reader(1, "b160")?;
+    for _ in 0..2 {
+        app.key(key(KeyCode::Char('f')));
+        let _ = screen(&app, 120, 30);
+        assert_eq!(app.blocks.fullscreen(), Some("b160"));
+    }
+    arrive(&mut app, 201, 290);
+    app.key(key(KeyCode::Esc));
+    assert_eq!(body_rows(&screen(&app, 120, 30)), read);
+    Ok(())
+}
+
+fn palette(app: &mut App, action: Action) {
+    app.key(crate::tui::tests::ctrl('p'));
+    let row = ACTIONS.iter().position(|known| *known == action);
+    for _ in 0..row.expect("a palette row") {
+        app.key(key(KeyCode::Down));
+    }
+    app.key(key(KeyCode::Enter));
+}
+
+/// A descriptor of the block `id` of R at `seq`, as the Timeline and the Focus list it.
+fn descriptor(id: &str, seq: i64) -> Value {
+    json!({"block_id":id,"seq":seq,"kind":"public.message","run_id":"R","iteration_id":null,"role":"developer",
+        "attempt_id":null,"session_id":"S1","spec_id":null,"candidate_id":null,"role_epoch":1,
+        "summary":format!("listed {seq}"),"refs":[]})
+}
+
+fn listed(items: Vec<Value>, more: Value) -> R<hoh_core::persistence::TimelinePage> {
+    let page = json!({"watermark":200,"next_cursor":more,"items":items});
+    Ok(serde_json::from_value(page)?)
+}
+
+fn timeline(id: &str, seqs: std::ops::RangeInclusive<i64>) -> R<crate::timeline::TimelineFold> {
+    let id = |seq: i64| {
+        if id.is_empty() {
+            format!("b{seq}")
+        } else {
+            id.to_owned()
+        }
+    };
+    let items = seqs.map(|seq| descriptor(&id(seq), seq)).collect();
+    let page = listed(items, Value::Null)?;
+    Ok(crate::timeline::TimelineFold::from_snapshot(&[page]).expect("a fold"))
+}
+
+/// R-102: a Timeline answer that comes when its page is not on the screen moves nothing of the Workspace, whether a
+/// block covers the pane or not, and the Timeline has it when the user is back there.
+#[test]
+fn m4t04_pre_r102_a_timeline_answer_after_the_page_was_left_moves_nothing_of_the_workspace() -> R {
+    use ratatui::crossterm::event::MouseButton;
+    for (covered, seek) in [
+        (true, None),
+        (false, None),
+        (false, Some(true)),
+        (true, Some(false)),
+    ] {
+        let what = format!("covered {covered}, seek {seek:?}");
+        let (_dir, mut app) = app()?;
+        let rows = (101..=200).map(|n| block_event(n, &format!("b{n}"), &format!("row {n}")));
+        app.install_window(window(200, rows.collect()));
+        let _ = screen(&app, 120, 30);
+        palette(&mut app, Action::Timeline);
+        let mut query = app.take_pending_timeline_read().ok_or("no read")?;
+        if let Some(older) = seek {
+            // A first page with one on either side; the page key at its edge asks for that one.
+            let page = listed(vec![descriptor("b150", 150)], json!("more"))?;
+            let fold = crate::timeline::TimelineFold::from_snapshot(&[page]).expect("a fold");
+            app.apply_timeline_read(&query, Ok(fold));
+            let _ = screen(&app, 120, 30);
+            app.key(key(if older {
+                KeyCode::PageUp
+            } else {
+                KeyCode::PageDown
+            }));
+            query = app.take_pending_timeline_read().unwrap_or(query);
+            assert!(!older || query.seek.is_some(), "the scene: a page read");
+        }
+        let _ = screen(&app, 120, 30);
+        app.key(key(KeyCode::Esc));
+        assert!(!app.timeline_active());
+        let _ = screen(&app, 120, 30);
+        app.key(key(KeyCode::PageUp));
+        app.key(key(KeyCode::Tab));
+        let _ = screen(&app, 120, 30);
+        let hits = app.frame_body.borrow().hits.clone();
+        let row = hits.iter().find(|(_, id)| id == "b160").ok_or("b160")?.0;
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row.x,
+            row: row.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let before = screen(&app, 120, 30);
+        let place = app.reading_bounds();
+        if covered {
+            app.key(key(KeyCode::Char('f')));
+            let _ = screen(&app, 120, 30);
+        }
+        let scroll = (app.body_scroll, app.scroll_doc);
+        assert!(scroll.0 > 0, "the scene: older rows are read");
+        app.apply_timeline_read(&query, Ok(timeline("", 190..=200)?));
+        assert_eq!((app.body_scroll, app.scroll_doc), scroll, "{what}");
+        assert_eq!(app.reading_bounds(), place, "{what}");
+        if covered {
+            app.key(key(KeyCode::Esc));
+        }
+        assert_eq!(
+            body_rows(&screen(&app, 120, 30)),
+            body_rows(&before),
+            "{what}"
+        );
+        palette(&mut app, Action::Timeline);
+        assert!(
+            shown(&app).contains("listed 200"),
+            "{what}\n{}",
+            shown(&app)
+        );
+    }
+    Ok(())
+}
+
+/// R-102: the descriptors of an answer nobody looks at make their room far from the rows that are read.
+#[test]
+fn m4t04_pre_r102_the_room_for_a_page_that_is_not_shown_is_not_the_rows_that_are_read() -> R {
+    let (_dir, mut app, _) = reader(0, "b190")?;
+    palette(&mut app, Action::Timeline);
+    let query = app.take_pending_timeline_read().ok_or("no read")?;
+    app.key(key(KeyCode::Esc));
+    for _ in 0..5 {
+        let _ = screen(&app, 120, 30);
+        app.key(key(KeyCode::PageUp));
+    }
+    let read = body_rows(&screen(&app, 120, 30));
+    assert!(read.iter().any(|row| row.ends_with("row 101")), "{read:?}");
+    app.apply_timeline_read(&query, Ok(timeline("", 181..=200)?));
+    assert_eq!(body_rows(&screen(&app, 120, 30)), read);
+    assert!(app.transcript_high_water().0 <= 100, "the bound");
+    Ok(())
+}
+
+/// R-102: the sources of a Timeline detail that come when the page is not on the screen are there when it is again.
+#[test]
+fn m4t04_pre_r102_a_detail_answer_after_the_page_was_left_is_there_on_return() -> R {
+    let (_dir, mut app) = app()?;
+    app.install_window(window(10, vec![block_event(10, "b10", "ten")]));
+    palette(&mut app, Action::Timeline);
+    let query = app.take_pending_timeline_read().ok_or("no read")?;
+    app.apply_timeline_read(&query, Ok(timeline("", 10..=10)?));
+    let _ = screen(&app, 120, 30);
+    app.key(key(KeyCode::Enter));
+    let query = app.take_pending_timeline_detail().ok_or("no detail read")?;
+    palette(&mut app, Action::Workspace);
+    let before = screen(&app, 120, 30);
+    app.apply_timeline_detail(&query, Err("LATE-DETAIL".to_owned()));
+    assert_eq!(screen(&app, 120, 30), before);
+    palette(&mut app, Action::Timeline);
+    assert!(shown(&app).contains("LATE-DETAIL"), "{}", shown(&app));
+    Ok(())
+}
+
+/// R-102: the page of a Focus that is not on the screen does not scroll the Workspace.
+#[test]
+fn m4t04_pre_r102_a_focus_page_after_the_page_was_left_scrolls_nothing() -> R {
+    let (_dir, mut app, _) = reader(1, "b160")?;
+    app.focus_target = Some(FocusTarget {
+        role: "developer".into(),
+        agent: "codex".into(),
+        epoch: 1,
+        session: "S1".into(),
+        removed: false,
+        attempt_id: None,
+        session_filter: true,
+    });
+    let query = app.focus_query().ok_or("a query")?;
+    let page = |seq| listed(vec![descriptor(&format!("f{seq}"), seq)], json!("more"));
+    let view =
+        |seq| -> R<_> { Ok(crate::focus::fold_focus_pages(&[page(seq)?], None).expect("a view")) };
+    let seek = view(90)?.seek(true).ok_or("the scene: an older page")?;
+    let before = screen(&app, 120, 30);
+    let scroll = (app.body_scroll, app.scroll_doc);
+    app.accept_focus_page(&query, Some(&seek), Ok(view(80)?));
+    assert_eq!((app.body_scroll, app.scroll_doc), scroll);
+    assert_eq!(body_rows(&screen(&app, 120, 30)), body_rows(&before));
+    let shown = app
+        .focus_view
+        .as_ref()
+        .and_then(|(_, view)| view.as_ref().ok());
+    assert!(
+        shown.is_some_and(|view| view.blocks[0].seq == 80),
+        "what came"
+    );
     Ok(())
 }
