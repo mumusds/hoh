@@ -1123,6 +1123,7 @@ class T10S3Slow(unittest.TestCase):
                 r._session(this, chain, None)
                 self.assertEqual(pair.call_count, want)
         self.assertEqual(self.round.LEAST_S, 120 + self.round.SLOW_S)
+        self.assertGreater(self.round.SLOW_S, 107.3, 'less than the pair took on the small project (2026-12-27)')
 
 
 class T10S2CAgents(unittest.TestCase):
