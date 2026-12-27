@@ -11,7 +11,7 @@ use super::*;
 use crate::tui::t10tx_tests::{Peer, reply};
 use crate::tui::{
     feed, pages,
-    tests::{ctrl, screen},
+    tests::{ctrl, key, screen},
 };
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -349,5 +349,79 @@ fn m4t04_pre_flke_r101_a_bookmark_of_the_run_left_behind_selects_nothing_in_the_
         app.notices()
     );
     assert_eq!(app.attached_run_id(), Some("S"));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// FLK118-OBS (REQ-010, REQ-012, REQ-015): a reader scrolled into history opens a block in fullscreen; more events
+// arrive than the resident window holds; Esc. Is the place they were reading still there?
+// ---------------------------------------------------------------------------
+
+fn body_rows(rows: &[String]) -> Vec<String> {
+    rows.iter()
+        .filter(|row| row.contains("row "))
+        .map(|row| row.trim_end().to_owned())
+        .collect()
+}
+
+#[test]
+fn m4t04_pre_flk118_obs_a_reading_place_survives_the_events_that_arrive_while_a_block_is_fullscreen()
+-> R {
+    let (_dir, mut app) = app()?;
+    app.set_transcript_capacity(40);
+    let feed = |app: &mut App, from: i64, to: i64| {
+        for seq in from..=to {
+            app.event(&block_event(seq, &format!("b{seq}"), &format!("row {seq}")));
+        }
+    };
+    feed(&mut app, 1, 40);
+    let _ = screen(&app, 120, 30);
+    for _ in 0..3 {
+        assert_eq!(app.key(key(KeyCode::PageUp)), None);
+    }
+    let before = screen(&app, 120, 30);
+    let place_before = app.reading_bounds();
+    let read_before = body_rows(&before);
+    assert!(
+        read_before
+            .iter()
+            .any(|row| row.contains("row 2") || row.contains("row 3")),
+        "the scene: scrolled into history, reading {:?}",
+        read_before
+    );
+    assert!(app.body_scroll > 0, "the scene: not following the end");
+    // The block under the list's selection, fullscreen.
+    assert_eq!(app.key(key(KeyCode::Tab)), None);
+    assert_eq!(app.key(key(KeyCode::Down)), None);
+    assert_eq!(app.key(key(KeyCode::Enter)), None);
+    app.poll_blocks();
+    assert_eq!(app.key(key(KeyCode::Char('f'))), None);
+    assert!(
+        app.blocks().fullscreen().is_some(),
+        "the scene: a block is fullscreen (selected {:?}, layers {:?})",
+        app.blocks().anchored(),
+        app.blocks().layers()
+    );
+    // More events than the window holds (40) arrive while the block is open.
+    feed(&mut app, 41, 90);
+    assert!(app.blocks().fullscreen().is_some(), "still fullscreen");
+    // Back.
+    assert_eq!(app.key(key(KeyCode::Esc)), None);
+    assert!(app.blocks().fullscreen().is_none(), "back from fullscreen");
+    let after = screen(&app, 120, 30);
+    let place_after = app.reading_bounds();
+    let read_after = body_rows(&after);
+    let gone: Vec<String> = read_before
+        .iter()
+        .filter(|row| !read_after.contains(row))
+        .cloned()
+        .collect();
+    assert!(
+        gone.is_empty(),
+        "FLK118-OBS (REQ-012: 全屏、返回保留滚动锚点): the place read before the fullscreen is gone after Esc ({} of {} rows read before are not on the screen)\n  place before {place_before:?}, after {place_after:?}; body_scroll {}; read before {read_before:?}; after {read_after:?}",
+        gone.len(),
+        read_before.len(),
+        app.body_scroll
+    );
     Ok(())
 }
