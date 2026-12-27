@@ -2401,7 +2401,7 @@ pub mod hold;
 mod hold_tests;
 pub(crate) mod reread;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

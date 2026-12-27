@@ -1029,14 +1029,15 @@ fn test_015_05_a_queue_the_timer_finds_closed_starts_no_reread() {
 }
 
 /// T10S3P2-R-302: a window that ends after the reader was abandoned, while its driver is waited for, is still offered to
-/// a queue that has room; the parts are those of a driver that did not let it wait.
+/// a queue that has room; the parts are those of a driver that did not let it wait. So is one that is open when a large frame comes after abandon.
 #[tokio::test]
 async fn test_015_05_a_window_that_ends_after_abandon_is_offered() {
     use tokio::io::AsyncWriteExt as _;
     let mut seen = Vec::new();
-    for waits in [false, true] {
-        let (mut write, read) = tokio::io::duplex(8192);
-        let input = format!("{MESSAGE}\n{}\n", delta("line\npassword tail"));
+    let large = format!("{{\"large\":\"{}\"}}", "x".repeat(LONG_LINE));
+    for (waits, large) in [(false, ""), (true, ""), (false, large.as_str())] {
+        let (mut write, read) = tokio::io::duplex(2 * LONG_LINE);
+        let input = format!("{MESSAGE}\n{}\n{large}", delta("line\npassword tail"));
         write.write_all(input.as_bytes()).await.unwrap();
         let (mut publisher, mut receiver) = v2();
         let windows = Arc::new(Windows::default());
@@ -1056,15 +1057,27 @@ async fn test_015_05_a_window_that_ends_after_abandon_is_offered() {
             assert_eq!(first.part.received_offset, 0);
             tokio::task::yield_now().await;
             assert!(windows.0.lock().unwrap().is_empty());
+            let mut seqs = Vec::new();
+            if !large.is_empty() {
+                for _ in 0..2 {
+                    seqs.push(driver.recv().await.unwrap().2.seq);
+                }
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+                // Between the read of the line's end and the frame.
+                write.write_all(b"\n").await.unwrap();
+                tokio::task::yield_now().await;
+            }
             stop.send_replace(true);
             while waits && windows.0.lock().unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            let mut seqs = Vec::new();
             while let Some((_, _, routing)) = driver.recv().await {
                 seqs.push(routing.seq);
             }
-            assert_eq!(seqs, [Some(0), Some(1)]);
+            assert_eq!(seqs[..2], [Some(0), Some(1)]);
+            assert_eq!(seqs.get(2), (!large.is_empty()).then_some(&Some(2)));
             let mut parts = Vec::new();
             while let Some(pending) = receiver.recv().await {
                 receiver.loss.settled();
@@ -1084,11 +1097,12 @@ async fn test_015_05_a_window_that_ends_after_abandon_is_offered() {
             read_stdout(reader, events, abandon, Some(publisher), None),
             drive
         );
-        drop(write);
         assert!(!report.eof);
-        assert_eq!(loss.summary().unrecorded, 0, "{parts:?}");
         assert!(parts.iter().any(|p| p.3 == "line\n"), "{parts:?}");
-        seen.push(parts);
+        if large.is_empty() {
+            assert_eq!(loss.summary().unrecorded, 0, "{parts:?}");
+            seen.push(parts);
+        }
     }
     assert_eq!(seen[0], seen[1]);
 }
@@ -1125,6 +1139,7 @@ async fn test_015_05_a_window_closes_in_time_while_the_part_before_it_waits_for_
         blocked(pressure.clone()).await;
         let taken = || -> Vec<_> { windows.0.lock().unwrap().iter().map(|w| w.reason).collect() };
         assert_eq!(taken(), ["boundary"]);
+        let before = public_stream::tests::waited();
         // Room comes only once the second window was taken.
         tokio::time::timeout(Duration::from_secs(10), async {
             while taken().len() < 2 {
@@ -1135,6 +1150,12 @@ async fn test_015_05_a_window_closes_in_time_while_the_part_before_it_waits_for_
         .expect("the second window is taken while the first one's part waits");
         assert!(pressure.snapshot().1);
         assert_eq!(taken(), ["boundary", "time"]);
+        // Each within its bound, but for the time this thread had no CPU (T10S3P2-R-502).
+        let bound = Duration::from_millis(50) + (public_stream::tests::waited() - before);
+        for window in windows.0.lock().unwrap().iter() {
+            let open = Duration::from_nanos(window.closed_ns - window.opened_ns);
+            assert!(open <= bound, "{open:?} of {bound:?}: {window:?}");
+        }
         let mut said = Vec::new();
         while let Some(pending) = receiver.recv().await {
             receiver.loss.settled();
@@ -1161,6 +1182,86 @@ async fn test_015_05_a_window_closes_in_time_while_the_part_before_it_waits_for_
         ]
     );
     assert_eq!(loss.summary().unrecorded, 0);
+}
+
+/// T10S3P2-R-501: a frame is parsed in one go, and one near the limit with 100,000 fields takes longer than what is left
+/// of an open window's time. The window is taken before it: as early beside such a frame as beside one of the same length
+/// with one field, whenever its line end comes.
+#[tokio::test]
+async fn test_015_05_a_window_closes_in_time_beside_a_large_frame_of_many_fields() {
+    use tokio::io::AsyncWriteExt as _;
+    let fields = (0..100_000)
+        .map(|i| format!("\"{i}\":1"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let one = format!("\"0\":\"{}\"", "x".repeat(fields.len() - 6));
+    assert_eq!(one.len(), fields.len());
+    for (data, many) in [(&one, false), (&fields, true)] {
+        for hold in [0, 37, 80] {
+            let large = format!(
+                r#"{{"method":"item/started","params":{{"item":{{"type":"mcpToolCall","id":"Y","server":"records","tool":"import","status":"inProgress","arguments":{{"data":{{{data}}}}},"result":null,"error":null,"durationMs":null}},"threadId":"T","turnId":"U"}}}}"#
+            );
+            assert!((900_000..FRAME_LIMIT).contains(&large.len()));
+            let (mut write, read) = tokio::io::duplex(2 * FRAME_LIMIT);
+            let input = format!("{MESSAGE}\n{}\n{large}", delta("line\n"));
+            write.write_all(input.as_bytes()).await.unwrap();
+            let (mut publisher, mut receiver) = v2();
+            let windows = Arc::new(Windows::default());
+            publisher.observe_windows(windows.clone());
+            let loss = publisher.loss();
+            let (events, mut driver) = mpsc::channel::<Judged>(8);
+            let (_stop, abandon) = watch::channel(false);
+            let tee = Tee {
+                inner: read,
+                copy: None,
+            };
+            let reader = FrameReader::new(tee, FRAME_LIMIT, READ_CHUNK)
+                .reducing(REDUCE)
+                .skipping(SKIP);
+            let before = public_stream::tests::waited();
+            let drive = async {
+                for seq in [0, 1] {
+                    assert_eq!(driver.recv().await.unwrap().2.seq, Some(seq));
+                }
+                tokio::time::sleep(Duration::from_millis(hold)).await;
+                write.write_all(b"\n").await.unwrap();
+                drop(write);
+                let (event, _, routing) = driver.recv().await.unwrap();
+                assert!(matches!(event, Event::Frame(Frame::Line(_))));
+                assert_eq!(routing.seq, Some(2));
+                assert!(driver.recv().await.is_none());
+            };
+            let drain = async {
+                let mut said = Vec::new();
+                while let Some(pending) = receiver.recv().await {
+                    receiver.loss.settled();
+                    said.push((pending.part.received_offset, pending.part.kind));
+                }
+                said
+            };
+            let (report, (), said) = tokio::join!(
+                biased;
+                read_stdout(reader, events, abandon, Some(publisher), None),
+                drive,
+                drain
+            );
+            let bound = Duration::from_millis(50) + (public_stream::tests::waited() - before);
+            assert!(report.eof && report.error.is_none() && report.public_gap.is_none());
+            assert_eq!(loss.summary().unrecorded, 0);
+            let at = |kind| said.iter().position(|(_, k)| *k == kind);
+            assert_eq!(said[1], (1, PublicKind::Message), "{said:?}");
+            assert_eq!(at(PublicKind::ToolStart), Some(2), "{said:?}");
+            let windows = windows.0.lock().unwrap();
+            let [window] = windows.as_slice() else {
+                panic!("{windows:?}");
+            };
+            let open = Duration::from_nanos(window.closed_ns - window.opened_ns);
+            assert!(
+                open <= bound,
+                "many={many} hold={hold}: {open:?} of {bound:?}"
+            );
+        }
+    }
 }
 
 /// T10S3P2-R-402: a queue found closed after abandon is as closed as before it: the place of the gap, the end of the

@@ -982,6 +982,15 @@ pub(crate) fn parse_frame(frame: &Frame) -> Result<serde_json::Value, &'static s
     }
 }
 
+/// A line of this many bytes or more is parsed only once no merge window is open. The parse has no place to stop, and
+/// takes longer with more fields: 14 to 16 ms (optimized) for 100,000 in 989,118 bytes, more than the 10 ms that a window
+/// has left when its timer ends (AC-015-05). A shorter line of that kind takes a sixteenth of it at most.
+const LONG_LINE: usize = 64 << 10;
+
+fn long(frame: &Frame) -> bool {
+    matches!(frame, Frame::Line(line) | Frame::Reduced { line, .. } if line.len() >= LONG_LINE)
+}
+
 pub(crate) fn normalise_parsed(
     normalizer: &mut crate::public_stream::Normalizer,
     mode: crate::public_stream::Mode,
@@ -1301,6 +1310,23 @@ async fn publish_batch(
     }
 }
 
+/// The parts of a window: after abandon they are still offered, as those of the reader's end are (M4T09R-305).
+async fn publish_window(
+    sender: &crate::public_stream::Publisher,
+    parts: Vec<hoh_core::public_output::PublicPart>,
+    abandon: &mut watch::Receiver<bool>,
+) -> PublishState {
+    if !latched(abandon) {
+        return publish_batch(sender, parts, abandon).await;
+    }
+    crate::public_stream::try_publish(sender, parts);
+    if sender.closed() {
+        PublishState::Closed
+    } else {
+        PublishState::Abandoned
+    }
+}
+
 async fn read_stdout<R: AsyncRead + Unpin>(
     mut reader: FrameReader<Tee<R>>,
     events: mpsc::Sender<Judged>,
@@ -1365,6 +1391,15 @@ async fn read_stdout<R: AsyncRead + Unpin>(
         match frame {
             Ok(Some(frame)) => {
                 refused = matches!(frame, Frame::TooLarge(_));
+                if long(&frame)
+                    && let (Some(sender), Some(normalizer)) = (&public, normalizer.as_mut())
+                    && let PublishState::Closed =
+                        publish_window(sender, normalizer.flush_text(), &mut abandon).await
+                {
+                    report.public_gap.get_or_insert(receive_offset);
+                    normalizer.windows = None;
+                    public = None;
+                }
                 if public.is_none()
                     && let Some(loss) = &loss
                 {
