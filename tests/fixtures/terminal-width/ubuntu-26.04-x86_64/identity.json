@@ -115,7 +115,7 @@
     "ssh": "OpenSSH_10.2p1 Ubuntu-2ubuntu3.8, OpenSSL 3.5.5 27 Jan 2026",
     "sshd": "OpenSSH_10.2p1 Ubuntu-2ubuntu3.8, OpenSSL 3.5.5 27 Jan 2026",
     "sshd_package": "1:10.2p1-2ubuntu3.8",
-    "system_packages": "dash=0.5.12-12ubuntu3\ngzip=1.14-1~exp2ubuntu1.1\nlibc6=2.43-2ubuntu2.8\nlibtinfo6=6.6+20251231-1\nncurses-bin=6.6+20251231-1\nopenssh-client=1:10.2p1-2ubuntu3.8\ntmux=3.6a-2ubuntu0.3\nutil-linux=2.41.3-3ubuntu2.4",
+    "system_packages": "dash=0.5.12-12ubuntu3\ngzip=1.14-1~exp2ubuntu1.1\nlibc6=2.43-2ubuntu2.9\nlibtinfo6=6.6+20251231-1\nncurses-bin=6.6+20251231-1\nopenssh-client=1:10.2p1-2ubuntu3.8\ntmux=3.6a-2ubuntu0.3\nutil-linux=2.41.3-3ubuntu2.4",
     "tmux": "tmux 3.6"
   },
   "vt100_lock": {
