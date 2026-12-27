@@ -1310,10 +1310,17 @@ class T10S2CRound(unittest.TestCase):
 
     @contextlib.contextmanager
     def budget(self, work, cleanup):
-        """A phase with these seconds left for the session and for the clean-up."""
-        end = time.monotonic() + work + cleanup + self.round.PHASE_RESERVE_S
-        with mock.patch.object(self.round, 'LEAST_S', 0), mock.patch.object(self.round, 'CLEANUP_S', cleanup), \
-                mock.patch.dict(os.environ, HOH_M4_PHASE_END_MONO=repr(end)):
+        """These seconds for the session and for the clean-up, from the moment the round may start: what the machine took to
+        come there is no part of them (FLAKE-132)."""
+        clear = self.round.Round.clear
+
+        def cleared(this, *args):
+            may = clear(this, *args)
+            if may:
+                this.end = Deadline.after(work)
+                this.over = Deadline(this.end.end + cleanup)
+            return may
+        with mock.patch.object(self.round.Round, 'clear', cleared):
             yield
 
     def slowly(self, seconds=0.7):
@@ -1671,11 +1678,13 @@ class T10S2CRound(unittest.TestCase):
         def clean_up(this, ledger):
             this.clauses['input'] = dict(status='PASS')
             host(ledger, lambda: time.sleep(20))
+            this.over = Deadline.after(1)               # the clean-up's own bound, from where it begins
         for session, reason, unproven, others in ((work, 'ROUND_LATE', (), ('NOT_RUN', 'ROUND_LATE')), (
                 clean_up, 'CLEANUP_LATE', ('END_NOT_PROVEN',), ('NOT_RUN', 'CLEANUP_LATE'))):
-            with self.subTest(reason), self.slowly(), self.budget(0.5, 0.5):
+            ev = self.evidence()
+            with self.subTest(reason), self.slowly(), self.budget(2 if session is work else 60, 5):
                 began = time.monotonic()
-                code, record = self.measured(self.evidence(), session)
+                code, record = self.measured(ev, session)
                 self.assertLess(time.monotonic() - began, 8)
                 self.assertEqual((code, record['failures']), (1, [reason, *unproven]))
                 self.assertEqual(record['clauses']['input'], dict(status='FAIL', reason=reason))
@@ -1886,12 +1895,14 @@ class T10S2CRound(unittest.TestCase):
     def test_s2c_nothing_starts_once_the_works_bound_is_over(self):
         # The last look at the slice took what was left (S2C2-R-209).
         import tui_setup
-        original = tui_setup.slice_state
+        original, clear, rounds = tui_setup.slice_state, self.round.Round.clear, []
 
         def slow(*args):
-            time.sleep(1.2)
+            rounds[0].end = Deadline.after(0)
+            time.sleep(0.01)
             return original(*args)
-        with self.budget(1, 5), mock.patch.object(tui_setup, 'slice_state', slow):
+        with mock.patch.object(self.round.Round, 'clear', lambda this, *args: rounds.append(this) or clear(this, *args)), \
+                mock.patch.object(tui_setup, 'slice_state', slow):
             code, record = self.measured(self.evidence())
         self.assertNotIn('tui-block', self.order, 'the round started')
         self.assertEqual((code, record['failures'][0], self.reasons(record)), (1, 'ROUND_LATE', ('NOT_RUN', 'ROUND_LATE')))
@@ -1900,17 +1911,27 @@ class T10S2CRound(unittest.TestCase):
         import deadline, tui_setup
         names = tui_setup.socket_names
 
-        def judged(this, ledger, stop=0.0, session=0.0):
-            this.clauses.update({c: dict(status='PASS') for c in JUDGED})
-            ledger.register('host', 'h', stop=lambda: time.sleep(stop) or dict(ok=True), ended=lambda: True)
-            time.sleep(session)
-        for late, reason in ((dict(session=0.4), 'ROUND_LATE'), (dict(stop=0.8), 'CLEANUP_LATE'),
-                             (dict(diagnostics=0.8), 'CLEANUP_LATE'), ({}, None)):
-            slow = late.pop('diagnostics', 0)
-            with self.subTest(late, diagnostics=slow), self.slowly(), self.budget(0.3, 0.3), \
-                    mock.patch.object(tui_setup, 'socket_names', lambda project, slow=slow: time.sleep(slow) or names(project)), \
+        # The late step sets its bound as it begins and ends after it, so that no other step is late on any machine (FLAKE-132).
+        for late, reason in (('session', 'ROUND_LATE'), ('stop', 'CLEANUP_LATE'), ('diagnostics', 'CLEANUP_LATE'), (None, None)):
+            rounds = []
+
+            def step(name, bound):
+                if late == name:
+                    getattr(rounds[0], bound).end = time.monotonic() + 0.1
+                    time.sleep(0.2)
+
+            def judged(this, ledger):
+                rounds.append(this)
+                this.clauses.update({c: dict(status='PASS') for c in JUDGED})
+                ledger.register('host', 'h', stop=lambda: step('stop', 'over') or dict(ok=True), ended=lambda: True)
+                step('session', 'end')
+
+            def socket_names(project):
+                step('diagnostics', 'over')
+                return names(project)
+            with self.subTest(late=late), self.slowly(), mock.patch.object(tui_setup, 'socket_names', socket_names), \
                     mock.patch.object(deadline.signal, 'setitimer'):
-                code, record = self.measured(self.evidence(), lambda this, ledger: judged(this, ledger, **late))
+                code, record = self.measured(self.evidence(), judged)
                 self.assertEqual((code, self.reasons(record)), (0, ('PASS', None)) if reason is None
                                  else (1, ('FAIL', reason)))
 
