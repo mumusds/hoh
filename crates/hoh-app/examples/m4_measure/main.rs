@@ -19,6 +19,8 @@
 //!   cancels the Run and waits for every input's fate; closes the four streams in order, each claiming its host.log
 //!   `sse.stream_ended` line; writes D/result.json and the sample files. Exit 0 only when its own verdicts all pass
 //!   (a cross-check: scripts/product/m4measure/derive.py decides).
+//! - `m4_measure slow --dir D --project P --run RUN --host-pid N --host-start T --exec E --count K --rate R`: the measuring
+//!   client of the slow-client pair (M4-T10 S3-A R6, [`slow`]).
 //! - `m4_measure tui --dir D --project P --run RUN --hoh HOH --tui-unit U --slice S ...`: the release TUI driver (M4-T10
 //!   S2-B, [`tui`]): the outer terminal of `hoh attach RUN` in its own literal scope, closed-loop input samples on the
 //!   driver's clock, the screen record; it records its section's calls ([`tui_env`]).
@@ -1367,6 +1369,7 @@ fn main() -> std::process::ExitCode {
             .map(|()| 0),
         Some("agent") => Args::parse(&args[1..]).and_then(|a| agent(&a)).map(|()| 0),
         Some("drive") => Args::parse(&args[1..]).and_then(|a| drive(&a)),
+        Some("slow") => Args::parse(&args[1..]).and_then(|a| slow::run(&a)),
         Some("tui") => tui::run(&args[1..]),
         Some("detach") => tui::eight::run(&args[1..]),
         Some("proxy") => proxy::run(&args[1..]),
@@ -1376,7 +1379,7 @@ fn main() -> std::process::ExitCode {
             Ok(0)
         }
         _ => Err(
-            "usage: m4_measure spec-index | agent ... | drive ... | tui ... | detach ... | proxy ... | replay ... | schema".into(),
+            "usage: m4_measure spec-index | agent ... | drive ... | slow ... | tui ... | detach ... | proxy ... | replay ... | schema".into(),
         ),
     };
     match done {
