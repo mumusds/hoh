@@ -33,7 +33,7 @@ def decisions(prompt, wake):
         readers[0]['user_value'], readers[1]['user_value'] = 5, 3
     # Later sections can name other pending inputs. Never answer one of them on this wake.
     question = prompt.partition('\n本次唤醒要回答的问题：')[2]
-    current = re.match(r'用户输入 "p4-(P4STEER000[012])/input"（"STEER"）：\n\1(?:\n|$)', question)
+    current = re.match(r'用户输入 "p4-(P4STEER000[0123])/input"（"STEER"）：\n\1(?:\n|$)', question)
     if 'm4 load' in prompt and state in order[:-1]:
         for target in order[order.index(state) + 1:]:
             if target == 'READY':
@@ -43,7 +43,8 @@ def decisions(prompt, wake):
     elif keys and state == 'RUNNING' and current:
         tag = current[1]
         follow = dict(task('follow-' + tag, 'researcher'), depends_on=[run + '-append'])
-        payloads.append(dict(kind='create_tasks', plan=dict(tasks=readers if tag.endswith('0') else [follow])))
+        tasks = {'0': readers, '3': [task('slow', 'researcher')]}.get(tag[-1], [follow])
+        payloads.append(dict(kind='create_tasks', plan=dict(tasks=tasks)))
     digest = re.search(r'spec_sha256：([0-9a-f]{64})', prompt)
     messages = []
     for i, payload in enumerate(payloads):
@@ -54,7 +55,7 @@ def decisions(prompt, wake):
             role_epoch=int(wake['role_epoch']), correlation_id=key, causation_id=wake.get('causation_id'),
             idempotency_key=key, expected_revision=int(wake['expected_revision']) + i,
             spec_sha256=digest.group(1) if digest else '0' * 64, candidate_id=None, kind='decision', payload=payload)))
-    if keys and state == 'RUNNING' and current and not tag.endswith('0'):
+    if keys and state == 'RUNNING' and current and tag[-1] in '12':        # the measured bursts' alone
         sent = messages[0]['message']
         base.record('t10-answers.jsonl', dict(
             input_id='p4-' + tag + '/input', wake=sent['causation_id'], task_id=sent['task_id'],
@@ -97,17 +98,31 @@ def verify(role, ident, _text):
     return 't10 verification\n```hoh-report\n' + json.dumps(report) + '\n```'
 
 
-def burst(n, load, ident):
+def burst(n, load, ident, record='t10-load', name=None):
     """The `n`th burst: a run of the load with ids of its own (the product takes a repeated native id once). It waits for the
     orchestrator's word before its first line and leaves its ledger (tui_setup.CloneChain.ask_burst, witness)."""
     sys.stdout.flush()
+    name = name or f't10-load-{n}'
     argv = [str(base.M4_MEASURE), 'agent', '--mode', 'load', '--load-id', str(n), '--rate', str(load['rate']),
-            '--count', str(load['events']), '--bytes', '64', '--session', base.SESSION,
-            '--record', str(base.ROOT / 't10-load.jsonl'), '--ident', json.dumps(dict(ident, burst=n), ensure_ascii=False),
-            '--release', str(base.ROOT / f't10-load-{n}.release'), '--ledger', str(base.ROOT / f't10-load-{n}.json')]
+            '--count', str(load['events']), '--bytes', str(load.get('bytes', 64)), '--session', base.SESSION,
+            '--record', str(base.ROOT / f'{record}.jsonl'), '--ident', json.dumps(dict(ident, burst=n), ensure_ascii=False),
+            '--release', str(base.ROOT / f'{name}.release'), '--ledger', str(base.ROOT / f'{name}.json')]
     code = subprocess.run(argv, stdin=subprocess.DEVNULL).returncode
     if code:
         raise SystemExit(f't10 load exited {code}')
+
+
+def slow(ident):
+    """The slow client's load (tui_setup.CloneChain.slow_load): one burst of a Task of its own, under names of its own."""
+    base.record('t10-slow-ready.jsonl', {k: ident[k] for k in ('run_id', 'task_id', 'attempt_id')})
+    barrier, deadline = base.ROOT / 't10-slow-burst', time.monotonic() + 120
+    while not barrier.exists():
+        if time.monotonic() >= deadline:
+            raise SystemExit('t10 slow load deadline')
+        time.sleep(0.01)
+    burst(3, json.loads(barrier.read_text()), ident, 't10-slow', 't10-slow')
+    base.result(ident)
+    return 't10 slow load done'
 
 
 def turn(prompt):
@@ -115,6 +130,8 @@ def turn(prompt):
     ident = base.section(prompt, '#### 本次 Attempt')
     if answer is not None or ident.get('role') != 'researcher':
         return answer
+    if ident['task_id'] == ident['run_id'] + '-slow':
+        return slow(ident)
     print(json.dumps(dict(type='assistant', session_id=base.SESSION, uuid=str(uuid.uuid4()), parent_tool_use_id=None,
                           message=dict(model='claude-opus-5-5', id='msg_t10_ready', type='message', role='assistant',
                                        content=[dict(type='text', text='t10 appender ready')], stop_reason=None))),
