@@ -1,5 +1,6 @@
 """S3-A R5. Synthetic P1 streams, bound before judging. No release or live evidence."""
 import hashlib
+import itertools
 import json
 from pathlib import Path
 import tempfile
@@ -521,6 +522,39 @@ class Stimuli(unittest.TestCase):
         self.assertEqual(got[0]['kind'], 'create_tasks')
         [task] = got[0]['plan']['tasks']
         self.assertEqual((task['task_id'], task['depends_on']), ('r1-follow-P4STEER0001', ['r1-append']))
+        self.assertEqual(agent.base.record.call_count, 1)
+        # The slow client's STEER: one Task that waits for nothing, and no row among the measured bursts' answers.
+        [got] = answer('用户输入 "p4-P4STEER0003/input"（"STEER"）：\nP4STEER0003')
+        self.assertEqual([(t['task_id'], t['role'], t['writer'], t['depends_on']) for t in got['plan']['tasks']],
+                         [('r1-slow', 'researcher', False, [])])
+        self.assertEqual(agent.base.record.call_count, 1)
+
+    def test_the_slow_tasks_load_has_names_and_bytes_of_its_own(self):
+        from test_m4measure_tui_round import fixture
+        agent = fixture('t10_claude.py')
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='t10s3p5-')))
+        ran, results = [], []
+        ident = dict(run_id=RUN, task_id=RUN + '-slow', attempt_id='slow', role='researcher')
+        agent.base = mock.Mock(ROOT=root, M4_MEASURE='/b/m4_measure', SESSION='s', section=lambda *_a: ident)
+        agent.base.record.side_effect = lambda name, row: (root / name).write_text(json.dumps(row))
+        agent.base.result.side_effect = results.append
+        agent.original_turn = lambda _prompt: None
+        agent.subprocess = mock.Mock(DEVNULL=None)
+        agent.subprocess.run.side_effect = lambda argv, **_kw: ran.append(argv) or mock.Mock(returncode=0)
+        agent.sys, agent.time = mock.Mock(), mock.Mock()
+        agent.time.monotonic.side_effect = itertools.count(0, 100)
+        (root / 't10-slow-burst').write_text(json.dumps(dict(events=10_000, rate=100, bytes=8192)))
+        self.assertIsInstance(agent.turn('p'), str)
+        self.assertEqual(json.loads((root / 't10-slow-ready.jsonl').read_text()), {k: v for k, v in ident.items() if k != 'role'})
+        self.assertFalse((root / 't10-append.jsonl').exists())
+        says = lambda name: ran[-1][ran[-1].index(name) + 1]
+        self.assertEqual([says(o) for o in ('--load-id', '--rate', '--count', '--bytes', '--record', '--release', '--ledger')], [
+            '3', '100', '10000', '8192', *(str(root / f't10-slow.{e}') for e in ('jsonl', 'release', 'json'))])
+        self.assertEqual((json.loads(says('--ident'))['burst'], results), (3, [ident]))
+        # A measured burst: 64 bytes where its load names none, its own names as before.
+        agent.burst(2, dict(events=1300, rate=40), ident)
+        self.assertEqual([says(o) for o in ('--load-id', '--bytes', '--record', '--release', '--ledger')], [
+            '2', '64', *(str(root / f't10-load{e}') for e in ('.jsonl', '-2.release', '-2.json'))])
 
     def test_release_and_steer_are_once_per_barrier_even_when_markers_arrive_together(self):
         from test_m4measure_tui_round import chain_of

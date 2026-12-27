@@ -19,6 +19,7 @@ RUN, TASK, ATTEMPT = 'r1', 'r1-slow', 'a-slow'
 CLOCK = dict(boot_id='b1', time_ns='time:[4026531834]')
 HOST, CLIENT, AGENT = (dict(pid=p, start_time=str(s)) for p, s in ((200, 20), (300, 30), (400, 40)))
 SAID = dict(execution='x1', run=RUN, host=HOST)
+STEER = 'p4-P4STEER0003'
 DESIGN = dict(slow_judge.DESIGN, bytes=64)
 LOCAL = dict(fast=40001, slow=40002, reference=40003)
 INODE = dict(fast=(501, 601), slow=(502, 602), reference=(503, 603))       # the client's end, the host's
@@ -49,6 +50,23 @@ def events():
         out.append(event(out[-1]['seq'] + 1, kind, dict(native_item_id=f'00000000-0001-4000-8000-{k:012}', text=text)))
     out.append(event(out[-1]['seq'] + 1, 'attempt.moved', dict(attempt_id=ATTEMPT, to='SETTLED')))
     return [*out, event(out[-1]['seq'] + 1, 'task.moved', {}, None)]
+
+
+def steered(edit=None):
+    """events(), the load's Task made by a STEER of the round's: its two input events, the decision that answers it, the lines of
+    that Task. `edit` changes the four and gives them back."""
+    first = [event(0, 'input.accepted', dict(command_id=STEER, input_id=f'{STEER}/input', kind='STEER'), None),
+             event(0, 'input.queued', dict(input_id=f'{STEER}/input', target_role='commander', kind='STEER'), None),
+             event(0, 'decision.applied', dict(
+                 decision_id='d', causation_id=f'{RUN}/trigger/{A + 2}', kind='create_tasks',
+                 payload=dict(plan=dict(tasks=[dict(task_id=TASK, role='researcher')]))), None),
+             event(0, 'attempt.tracking', dict(attempt_id=ATTEMPT))]
+    out = [*((edit or list)(first)), *events()[2:]]
+    for seq, e in enumerate(out, A + 1):
+        e['seq'] = seq
+        if e['kind'].startswith('public.') and 'task_id' not in e['payload']:
+            e['payload']['task_id'] = TASK
+    return out
 
 
 def wire(e):
@@ -645,6 +663,57 @@ class SlowJudge(unittest.TestCase):
         self.one(dropped, 'GAUGE')
 
 
+class SlowSteer(unittest.TestCase):
+    """In the round the load's Task is made by one STEER: the replay has its two events once, the one decision that answers it, and
+    nothing else that could have made the Task."""
+
+    def judged(self, edit=None, whole=None):
+        return clause(Made(whole=whole or steered(edit)), dict(SAID, steer=STEER))
+
+    def test_the_steer_its_decision_and_its_task_are_the_loads(self):
+        got = self.judged()
+        self.assertEqual(got['status'], 'PASS', str(got)[:400])
+        self.assertEqual(got['steer'], dict(accepted=A + 1, queued=A + 2, applied=A + 3, first_line=A + 5))
+        # A load that no STEER made (the small row's) says nothing of one; one that should have been made by it does not pass.
+        self.assertNotIn('steer', clause(WHOLE))
+        got = clause(WHOLE, dict(SAID, steer=STEER))
+        self.assertEqual((got['status'], got['reason'], got['code']), ('FAIL', 'OBSERVATION_INVALID', 'STEER'))
+
+    def test_a_steer_or_decision_that_is_missing_twice_or_anothers_is_refused(self):
+        def change(i, **what):
+            def go(first):
+                first[i]['payload'].update(what)
+                return first
+            return go
+        other = event(0, 'input.accepted', dict(command_id='p4-P4STEER0004', input_id='p4-P4STEER0004/input', kind='STEER'), None)
+        for name, edit, code in (
+                ('no accepted', lambda e: e[1:], 'STEER'), ('no queued', lambda e: [e[0], *e[2:]], 'STEER'),
+                ('accepted twice', lambda e: [copy.deepcopy(e[0]), *e], 'STEER'), ('another STEER too', lambda e: [other, *e], 'STEER'),
+                ('queued twice', lambda e: [*e[:2], copy.deepcopy(e[1]), *e[2:]], 'STEER'),
+                ('of another command', change(0, command_id='p4-P4STEER0002'), 'STEER'),
+                ('to another role', change(1, target_role='researcher'), 'STEER'),
+                ('queued before accepted', lambda e: [e[1], e[0], *e[2:]], 'STEER'),
+                ('no decision', lambda e: [*e[:2], e[3]], 'DECISION'),
+                ('a second decision', lambda e: [*e[:3], copy.deepcopy(e[2]), e[3]], 'DECISION'),
+                ("another wake's", change(2, causation_id=f'{RUN}/trigger/{A + 1}'), 'DECISION'),
+                ('no tasks', change(2, kind='transition_run'), 'DECISION'),
+                ('another task', change(2, payload=dict(plan=dict(tasks=[dict(task_id='r1-append', role='researcher')]))), 'DECISION'),
+                ('two tasks', change(2, payload=dict(plan=dict(tasks=[dict(task_id=t, role='researcher') for t in (TASK, 'r1-b')]))),
+                 'DECISION'),
+                ('before the STEER', lambda e: [e[2], *e[:2], e[3]], 'DECISION')):
+            with self.subTest(name):
+                got = self.judged(edit)
+                self.assertEqual((got['status'], got.get('reason'), got.get('code')), ('FAIL', 'OBSERVATION_INVALID', code), str(got)[:300])
+
+    def test_the_lines_are_of_the_task_that_the_decision_made(self):
+        whole = steered()
+        for e in whole:
+            if e['payload'].get('native_item_id', '').endswith(f'{7000:012}'):
+                e['payload']['task_id'] = 'r1-append'
+        got = self.judged(whole=whole)
+        self.assertEqual((got['status'], got.get('code'), got.get('source')), ('FAIL', 'FOREIGN', 'steer'), str(got)[:300])
+
+
 class SlowRecord(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='m4t10-slow-')
@@ -758,7 +827,7 @@ class SlowRound(unittest.TestCase):
         begun = [(None, {'ready.json': b'{"pid": 300}'}), ('release', {'streams.json': b'{}'})]
         return [*begun, (LOADING, {'loaded.json': b'{}'}), ('settled', last)] if loaded else [*begun, (LOADING, last)]
 
-    def measured(self, stages, start=None, finish=None, ended=True):
+    def measured(self, stages, start=None, finish=None, ended=True, **more):
         import owned, slow_round
         from deadline import Deadline
         self.p = p = FakePrivate(self.root, stages, ended)
@@ -778,7 +847,7 @@ class SlowRound(unittest.TestCase):
                 mock.patch.object(slow_round, 'time', types.SimpleNamespace(monotonic_ns=clock)):
             try:
                 return slow_round.measure(p, ledger, self.root / 'ev', Deadline.after(20), run=RUN, start=start or begun,
-                                          host=dict(project=self.root, pid=200, start_time=20, exe='/b/m4_measure'))
+                                          host=dict(project=self.root, pid=200, start_time=20, exe='/b/m4_measure'), **more)
             finally:
                 p.said.append('returned')
 
@@ -799,6 +868,24 @@ class SlowRound(unittest.TestCase):
         self.assertEqual(self.p.argv[self.p.argv.index('--count') + 1], '10000')
         self.assertEqual(self.bound('driver.json'), dict(exit=0, resources=[dict(kind='unit', identity='t10-slow', ended=True)]))
         self.assertEqual(slow_judge.read(self.root / 'ev', SAID), got)
+
+    def test_the_callers_look_is_taken_in_every_wait_and_its_steer_is_in_the_record(self):
+        looks = []
+        self.assertNotEqual(self.measured(self.client(), look=lambda: looks.append(len(self.p.said)), steer=STEER)['status'], 'PASS')
+        self.assertEqual(self.record()['said'], dict(SAID, steer=STEER))
+        self.assertEqual({0, 2, 4} - {*looks}, set(), looks)         # before the client is read back, before and after every line came
+
+        class Signal(Exception):
+            pass
+
+        def look():
+            if LOADING in self.p.said:
+                raise Signal
+        (self.root / 't10-slow').rename(self.root / 'the first')
+        with self.assertRaises(Signal):
+            self.measured(self.client(), look=look)
+        self.assertEqual(self.p.said[-2:], ['client stopped', 'returned'])
+        self.assertEqual((self.record()['clause']['status'], self.record()['clause']['cause']), ('NOT_RUN', 'Signal'))
 
     def test_the_clients_exit_status_and_what_is_left_of_it_are_bound(self):
         for i, (kw, ended, code) in enumerate(((dict(status=b'137\n'), True, 'CLIENT'), ({}, False, 'NOT_ENDED'))):

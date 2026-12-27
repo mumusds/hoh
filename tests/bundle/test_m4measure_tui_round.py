@@ -2,7 +2,7 @@
 its place, preconditions, cleanup and record (tui_round.py, measure.py) with every start faked. The product side of the same
 code runs in crates/hoh-app/tests/m4measure_tui.rs's component row; the million-event round itself is the lead's. Nothing
 here is measurement evidence, and no test name carries a TEST id."""
-import ast, contextlib, hashlib, http.server, io, itertools, json, os, re, signal, subprocess, sys, tempfile, threading, time, types, unittest
+import ast, contextlib, hashlib, http.server, io, itertools, json, os, re, signal, socket, subprocess, sys, tempfile, threading, time, types, unittest
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
@@ -29,7 +29,7 @@ class FakeHost:
         self.requests, self.commands, self.events = [], [], []
         self.lock = threading.Lock()
         self.states, self.stale, self.index = {FIXTURE_RUN: 'COMPLETED'}, 1, None
-        self.closing = False
+        self.closing, self.log, self.steers = False, None, 202
         host = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -54,6 +54,11 @@ class FakeHost:
                     return self.answer(200, None, host.part(int(parts[1].partition('-')[2])))
                 if len(parts) == 2:
                     return self.answer(200, host.snapshot(parts[1]))
+                if parts[2] == 'events':
+                    asked = dict(q.split('=') for q in self.path.partition('?')[2].split('&'))
+                    return self.answer(200, dict(next_cursor=None, watermark=host.events[-1]['seq'], items=[
+                        e for e in host.events if e['run_id'] == parts[1] and e['kind'] in asked['kinds'].split(',')
+                        and e['seq'] > int(asked['after_seq'])]))
                 if parts[2] == 'team':
                     return self.answer(200, {'items': [
                         dict(role='commander', agent='claude'), dict(role='researcher', agent='claude'),
@@ -81,12 +86,27 @@ class FakeHost:
                         if event['seq'] > after:
                             self.wfile.write(b'id: %d\ndata: %s\n\n' % (event['seq'], json.dumps(event).encode()))
                     self.wfile.flush()
+                    if host.log is not None and not self.held():
+                        return host.ended(sent)
                     time.sleep(0.005)
+
+            def held(self):
+                try:
+                    return self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) != b''
+                except BlockingIOError:
+                    return True
+                except OSError:
+                    return False
 
         self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         test.addCleanup(self.stop)
+
+    def ended(self, sent):
+        """The host's one line on a stream that ended (http.rs StreamGauges)."""
+        with contextlib.suppress(FileNotFoundError), self.lock, open(self.log, 'a') as log:       # the test may be over
+            log.write(f'hoh host: sse.stream_ended max_pending_items=1 max_pending_bytes=900 events_sent={sent} oversized_events=0\n')
 
     def stop(self):
         self.closing = True
@@ -104,6 +124,8 @@ class FakeHost:
             self.stale -= 1
             return 409, dict(code='STALE_REVISION')
         self.commands.append(body)
+        if body['kind'] == 'SendInput':
+            return self.steers, dict(status='ACCEPTED')
         if body['kind'] == 'CancelRun':
             self.states[body['run_id']] = 'CANCELLED'
         return 202, dict(status='ACCEPTED')
@@ -628,7 +650,8 @@ class T10S2CCloneChain(unittest.TestCase):
                  'subprocess', 'sys', 'threading', 'time', 'urllib.parse', 'uuid',
                  'candidate_readback', 'collect', 'contextlib', 'deadline', 'judge', 'lifecycle', 'owned', 'phases', 'private',
                  'proc', 'release', 'rss_poll', 'setup', 'signal', 'socket', 'tui_bind', 'tui_chain', 'tui_detach', 'tui_event',
-                 'tui_judge', 'tui_keys', 'tui_path', 'tui_setup', 'tui_windows', 'backfill_log', 'ctypes', 'gc'}
+                 'tui_judge', 'tui_keys', 'tui_path', 'tui_setup', 'tui_windows', 'backfill_log', 'ctypes', 'gc', 'slow_judge',
+                 'slow_round'}
         for name in ('tui_setup.py', 'tui_round.py', 'tui_keys.py', 'tui_windows.py', 'tui_detach.py', 'lock_poll.py', 'fixtures/t10_claude.py',
                      'fixtures/t10_codex'):
             source = PKG / name
@@ -880,6 +903,227 @@ k._p9_child(sys.argv[2], sys.argv[3], "residue")''', str(Path(__file__).parent),
                 ledger.close()
 
 
+SLOW_ATTEMPT = RUN + '-slow/attempt-1'
+
+
+class T10S3Slow(unittest.TestCase):
+    """The slow client's pair in the round (DC-S3A-P5B): its load, the cut of the round's own stream, what goes before it."""
+    build, tracked = T10S2CCloneChain.build, T10S2CCloneChain.tracked
+
+    def setUp(self):
+        import slow_judge, tui_round
+        self.round, self.design = tui_round, dict(slow_judge.DESIGN)
+        self.chain, self.host, self.priv, self.ledger, _ = self.build()
+        self.host.log = self.chain.project / '.hoh/host.log'
+        self.host.log.write_text('hoh host: started\n')
+        self.addCleanup(self.ledger.close)
+
+    def posts(self):
+        return [c['payload']['text'] for c in self.host.commands if c['kind'] == 'SendInput']
+
+    def ends(self):
+        return self.host.log.read_text().count('sse.stream_ended')
+
+    def ready(self, **other):
+        row = dict(dict(run_id=RUN, task_id=RUN + '-slow', attempt_id=SLOW_ATTEMPT), **other)
+        (self.chain.agent / 't10-slow-ready.jsonl').write_text(json.dumps(row) + '\n')
+
+    def running(self):
+        """The process of the pair's load with its record, its Attempt tracked by the host's own page alone."""
+        import lifecycle, proc, shutil
+        self.chain.m4_measure = shutil.which('sleep')
+        child = subprocess.Popen(['sleep', '600'])
+        self.addCleanup(child.wait, 60)
+        self.addCleanup(child.kill)
+        with proc.proc_dir(child.pid) as d:
+            own = str(lifecycle.cgroup_dir(proc.cgroup_at(d)))
+            clock = dict(boot_id=proc.boot_id(), time_ns=os.readlink('ns/time', dir_fd=d))
+        row = dict(process=dict(pid=child.pid, start_time=proc.start_time(child.pid)), descendant=None, started_mono_ns=1, clock=clock,
+                   ident=dict(burst=3, run_id=RUN, task_id=RUN + '-slow', attempt_id=SLOW_ATTEMPT))
+        (self.chain.agent / 't10-slow.jsonl').write_text(json.dumps(row) + '\n')
+        self.host.add('attempt.tracking', dict(attempt_id=SLOW_ATTEMPT, tracking='cgroup', cgroup=own))
+        return row
+
+    def test_s3a_the_pairs_load_is_a_task_of_its_own_and_touches_no_file_of_the_measured_bursts(self):
+        chain = self.chain
+        chain.cut_events()
+        for name in ('t10-load.jsonl', 't10-load-1.json', 't10-control.jsonl'):
+            (chain.agent / name).write_text('measured\n')
+        kept = {f.name: f.read_bytes() for f in chain.agent.iterdir()}
+        procs = chain.base / 'event-proc.jsonl'
+        row = self.running()
+        self.ready()
+        attempt, finish = chain.slow_load(self.design)
+        self.assertEqual((attempt, self.posts()), (SLOW_ATTEMPT, ['P4STEER0003']))
+        self.assertEqual(json.loads((chain.agent / 't10-slow-burst').read_text()), self.design)
+        self.assertEqual(json.loads((chain.agent / 't10-slow.release').read_text()),
+                         dict(run=RUN, attempt=SLOW_ATTEMPT, burst=3, **row['process']))
+        ledger = [[1, 70, 71, 72]]
+        (chain.agent / 't10-slow.json').write_text(json.dumps(ledger))
+        chain.end = Deadline.after(0.5)
+        with self.assertRaises(setup.StepFailed) as unsettled:
+            finish()                                             # it is there whole, and its Attempt has not settled
+        self.assertEqual(unsettled.exception.step, 'settled')
+        chain.end = Deadline.after(60)
+        self.host.add('attempt.moved', dict(attempt_id=SLOW_ATTEMPT, to='SETTLED'))
+        got = finish()
+        self.assertEqual((got['asked'], got['record'], got['ledger']), (self.design, row, ledger))
+        self.assertEqual((got['seen']['process']['pid'], got['seen']['under_attempt'], got['seen']['measured_program']),
+                         (row['process']['pid'], True, True))
+        self.assertEqual({name: (chain.agent / name).read_bytes() for name in kept}, kept)
+        self.assertFalse(procs.exists(), 'the measured bursts have another process')
+        self.assertEqual({f.name for f in chain.agent.iterdir()} - {*kept}, {
+            't10-slow-ready.jsonl', 't10-slow-burst', 't10-slow.release', 't10-slow.jsonl', 't10-slow.json'})
+
+    def test_s3a_a_dispatch_that_does_not_come_is_unavailable_and_asked_for_once(self):
+        import private
+        self.chain.end = Deadline.after(0.5)
+        for name, prepare in (('refused', lambda: setattr(self.host, 'steers', 409)), ('no Attempt', lambda: None),
+                              ("another task's", lambda: self.ready(task_id=RUN + '-append')),
+                              ('unreadable', lambda: (self.chain.agent / 't10-slow-ready.jsonl').write_text('{'))):
+            with self.subTest(name):
+                self.host.commands.clear()
+                self.host.steers = 202
+                self.chain.end = Deadline.after(0.5)
+                prepare()
+                with self.assertRaises(private.SetupError) as failed:
+                    self.chain.slow_load(self.design)
+                self.assertEqual((failed.exception.reason, self.posts()), ('CLONE_LOAD_UNAVAILABLE', ['P4STEER0003']))
+                self.assertFalse((self.chain.agent / 't10-slow-burst').exists())
+
+    def test_s3a_the_rounds_stream_is_cut_claimed_and_opened_anew(self):
+        chain, before = self.chain, len(self.chain.events)
+        settled = chain.matching('attempt.moved', RUN)
+        chain.cut_events()
+        self.assertFalse(chain.thread.is_alive())
+        self.assertEqual(self.ends(), 1)
+        self.assertIn('sse.stream_ended', chain.facts['cut']['line'])
+        self.assertEqual(chain.facts['cut']['seq'], chain.events[-1]['seq'])
+        # What comes now is the host's page's to say, once, and what came before is not asked for again.
+        self.host.add('attempt.moved', dict(attempt_id=SLOW_ATTEMPT, to='SETTLED'))
+        self.assertEqual(chain.matching('attempt.moved', RUN), [*settled, self.host.events[-1]])
+        self.assertEqual(len(chain.events), before)
+        kept = (chain.base / 'event-stream.jsonl').read_bytes()
+        chain.open_events()
+        self.host.add('run.moved', dict(to='CANCELLED'))
+        chain.wait('new', 'the new stream', lambda: chain.events[-1]['kind'] == 'run.moved', 10)
+        self.assertEqual(self.host.requests[-1][1], f'/v1/events?after={self.host.events[-2]["seq"]}')
+        self.assertEqual(chain.matching('attempt.moved', RUN), [*settled, self.host.events[-2]], 'one event twice or not at all')
+        self.assertEqual((chain.base / 'event-stream.jsonl').read_bytes(), kept)
+        rows = self.ledger.close()
+        self.assertEqual([(r['kind'], r['ended']) for r in rows], [('host', True), ('events', True), ('run', True)])
+        self.assertFalse(chain.thread.is_alive())
+
+    def test_s3a_a_cut_without_its_one_line_is_none(self):
+        write = self.host.ended
+        for name, stand_in in (('no line', lambda _sent: None), ('two lines', lambda sent: (write(sent), write(sent))),
+                               ('one of fewer events', lambda _sent: write(3))):
+            with self.subTest(name), mock.patch.object(self.host, 'ended', stand_in):
+                self.chain.end = Deadline.after(1)
+                with self.assertRaises(setup.StepFailed) as refused:
+                    self.chain.cut_events()
+                self.assertEqual(refused.exception.step, 'cut')
+            self.chain.end = Deadline.after(60)
+            self.chain.open_events()
+
+    def paired(self, clause=None, during=lambda: None, begun='x' * 16):
+        """tui_round.pair on this chain with the entry stood in for: (the round, what the entry was given and saw)."""
+        this, given = self.round.Round(self.chain.base, [].append), {}
+        this.marked, this.seen['processes'] = time.monotonic(), []
+
+        def measure(p, ledger, evidence, end, **kw):
+            given.update(kw, p=p, ledger=ledger, evidence=evidence, end=end, alive=self.chain.thread.is_alive(), ends=self.ends())
+            during()
+            return dict(status='FAIL', reason='of the entry itself')
+
+        def read(evidence, said):
+            given.update(read=(evidence, said))
+            return clause or dict(status='PASS', fast=dict(count=10_000))
+        with mock.patch.object(self.round.slow_round, 'measure', measure), mock.patch.object(self.round.slow_judge, 'read', read), \
+                mock.patch.object(self.round.collect, 'begin', lambda _evidence: dict(exec_id=begun)):
+            self.given = given
+            self.round.pair(this, self.chain, self.ledger)
+        return this, given
+
+    def test_s3a_the_pair_has_the_rounds_own_host_run_and_execution_and_no_stream_beside_it(self):
+        this, given = self.paired()
+        pid, start = int(self.chain.host['pid']), int(self.chain.host['start_time'])
+        self.assertEqual((given['alive'], given['ends']), (False, 1), "the round's own stream is open beside the two")
+        self.assertEqual(given['host'], dict(pid=pid, start_time=start, project=self.chain.project, exe='/b/m4_measure'))
+        self.assertEqual((given['run'], given['steer'], given['p'], given['ledger'], given['end'], given['look']),
+                         (RUN, 'p4-P4STEER0003', self.priv, self.ledger, self.chain.end, self.chain.look))
+        # The decision is read from the bound files for the round's own words, and says what it does not ask for.
+        self.assertEqual(given['read'], (self.chain.base, dict(execution='x' * 16, run=RUN, steer='p4-P4STEER0003',
+                                                               host=dict(pid=pid, start_time=str(start)))))
+        self.assertEqual(this.clauses['slow'], dict(status='PASS', fast=dict(count=10_000), not_asked=dict(acceptance='AC-064-05')))
+        self.assertEqual(self.chain.facts['standing']['run'], RUN)
+        self.assertTrue(self.chain.thread.is_alive(), 'the cancellation has no stream')
+        with mock.patch.object(self.chain, 'slow_load') as load:
+            given['start']()
+        load.assert_called_once_with(self.design)
+
+    def refused(self, step, **kw):
+        with self.assertRaises(setup.StepFailed) as failed:
+            self.paired(**kw)
+        self.assertEqual(failed.exception.step, step)
+        return self.given
+
+    def test_s3a_no_pair_before_the_end_of_everything_of_the_tui_is_proven(self):
+        import proc
+        me = dict(pid=os.getpid(), start_time=int(proc.start_time(os.getpid())))
+        ended = []
+        driver = self.ledger.child('tui-block-driver-2')
+        driver.register('unit', 'u', stop=lambda: None, ended=lambda: ended == [1])
+        self.assertEqual(self.refused('over'), {})
+        self.assertEqual(self.ends(), 0, 'the stream was cut before')
+        ended.append(1)
+        this = self.round.Round(self.chain.base, [].append)
+        this.marked, this.seen['processes'] = time.monotonic(), [me]
+        with mock.patch.object(self.round.slow_round, 'measure') as measure, self.assertRaises(setup.StepFailed) as failed:
+            self.round.pair(this, self.chain, self.ledger)
+        measure.assert_not_called()
+        self.assertEqual(failed.exception.step, 'over')
+        self.assertTrue(self.paired()[1])
+
+    def test_s3a_what_stands_on_both_sides_of_the_pair_is_the_same(self):
+        original = self.chain.standing()
+        for field in original:
+            with self.subTest(field):
+                sides = iter((original, dict(original, **{field: 'another'})))
+                with mock.patch.object(self.chain, 'standing', lambda sides=sides: next(sides)):
+                    self.assertTrue(self.refused('standing'))
+            self.chain.open_events()
+        with mock.patch.object(setup, 'envelope', return_value=dict(problems=['MemoryMax'])):
+            self.assertEqual(self.refused('standing'), {})
+        self.host.states[RUN] = 'PAUSED'
+        self.assertEqual(self.refused('standing'), {})
+
+    def test_s3a_a_manifest_of_another_execution_or_too_little_time_starts_no_pair(self):
+        self.assertEqual(self.refused('execution', begun='y' * 16), {})
+        self.chain.end = Deadline.after(self.round.SLOW_S - 1)
+        this, given = self.paired()
+        self.assertEqual(given, {})
+        self.assertEqual((this.clauses['slow'], self.ends()), (dict(status='NOT_RUN', reason='ROUND_BUDGET'), 0))
+
+    def test_s3a_a_round_that_failed_or_has_no_steer_starts_no_pair(self):
+        for name, change, want in (('whole', {}, 1), ('the driver failed', dict(code=1), 0), ('unbound', dict(valid=False), 0),
+                                   ('an earlier failure', dict(failures=['x']), 0), ('no key stimuli', dict(keys=False), 0)):
+            given = dict(dict(code=0, valid=True, failures=[], keys=True), **change)
+            this, chain, ev = mock.MagicMock(files={}, clauses={}, clocks={}), mock.MagicMock(keys=given['keys']), self.chain.base
+            this.evidence, this.failures = ev, list(given['failures'])
+            this.fail.side_effect = this.failures.append
+            this.seen = dict(driver_exit=given['code'])
+            r = self.round
+            with self.subTest(name), mock.patch.object(r, 'tui_detach'), mock.patch.object(r, 'tui_windows'), \
+                    mock.patch.object(r, 'drive'), mock.patch.object(r, '_process'), mock.patch.object(r.tui_setup, 'check'), \
+                    mock.patch.object(r, 'tui_path'), mock.patch.object(r, 'tui_event'), mock.patch.object(r, 'start_identity'), \
+                    mock.patch.object(r.tui_bind, 'bind_run', return_value=dict(valid=given['valid'])), \
+                    mock.patch.object(r, 'pair') as pair:
+                r._session(this, chain, None)
+                self.assertEqual(pair.call_count, want)
+        self.assertEqual(self.round.LEAST_S, 120 + self.round.SLOW_S)
+
+
 class T10S2CAgents(unittest.TestCase):
     """The two scripted agents: the reader's receipt, the appender's bursts."""
 
@@ -927,7 +1171,7 @@ class T10S2CAgents(unittest.TestCase):
                     self.assertEqual(json.loads((Path(d) / 'out.jsonl').read_text())['role'], 't10reader')
 
 
-JUDGED = ('input', 'event', 'keys', 'windows', 'start_identity', 'rss', 'markers', 'anchors', 'cache')
+JUDGED = ('input', 'event', 'keys', 'windows', 'start_identity', 'rss', 'markers', 'anchors', 'cache', 'slow')
 
 
 STEPS = ('children', 'ledger', 'session', 'files', 'slice', 'diagnostics', 'proofs')          # of the end, in order
@@ -2078,7 +2322,8 @@ class T10S2CRound(unittest.TestCase):
         # No measured binary is there to replay the run: bound as invalid, and no clause passes on it.
         self.assertEqual(record['failures'], ['RUN_NOT_BOUND'])
         self.assertTrue(this.blocked)
-        self.assertEqual({c: record['clauses'][c]['status'] for c in JUDGED}, dict.fromkeys(JUDGED, 'FAIL'))
+        self.assertEqual({c: record['clauses'][c]['status'] for c in JUDGED}, dict(dict.fromkeys(JUDGED, 'FAIL'), slow='NOT_RUN'))
+        self.assertEqual(record['clauses']['slow'], dict(status='NOT_RUN', reason='RUN_NOT_BOUND'))        # no pair for it
         text = (ev / 'm4/tui-block/session.json').read_text()
         self.assertNotIn('t' * 8, text, "the host's token is in the record")
         said = json.loads(text)
@@ -2956,8 +3201,9 @@ class T10S2CWindows(unittest.TestCase):
             inputs=1, timeouts=1, p95_ns=None, late_ns=dict(p50=0, p95=0, max=0, over_one_slot=0), span_ns=0,
             rate_hz=None))
         clauses = self.round.judged(self.model, dict(driver_exit=0, idle=None), None, self.t10.NONCE, None)
-        # _session has two more: the windows need the independent stream and the host's log, the readers the poller's clock.
-        self.assertEqual(sorted([*clauses, 'windows', 'start_identity']), sorted(JUDGED))
+        # _session has three more: the windows need the independent stream and the host's log, the readers the poller's clock, the
+        # slow client a load of its own.
+        self.assertEqual(sorted([*clauses, 'windows', 'start_identity', 'slow']), sorted(JUDGED))
         self.assertEqual(clauses['cache']['search'], search)
         self.assertEqual(clauses['input']['pace']['status'], 'PASS')
         self.assertEqual(clauses['input']['paced']['80x24']['inputs'], 40)
