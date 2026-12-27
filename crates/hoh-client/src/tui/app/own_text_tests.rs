@@ -1144,6 +1144,7 @@ impl Model {
         for text in &mut self.texts {
             text.waits = false;
         }
+        app.anchor_back();
         self.read = app.take_anchor();
         self.reading = self.read.is_some();
     }
@@ -1498,7 +1499,7 @@ impl Model {
                     block_id: id,
                     grapheme_offset: 3,
                 };
-                self.app.blocks.restore(&anchor, true);
+                self.app.blocks.restore(&anchor, 0, true);
                 self.opened = Some(at);
                 self.reading = false;
             }
@@ -1508,7 +1509,8 @@ impl Model {
                 };
                 let at = usize::try_from(read.version).expect("seq") - 1;
                 let event = self.log[at].clone();
-                self.app.restore_anchor(&read, Some(&event));
+                let page = json!({"items":[event],"next_cursor":null});
+                assert!(self.app.anchor_read(&read, Ok(page)).is_none());
                 self.app.poll_blocks();
                 self.reading = false;
                 self.given(&[event]);
@@ -3278,7 +3280,7 @@ fn s5b_r451_every_way_to_a_body_reads_it_again() {
                     block_id: id.clone(),
                     grapheme_offset: 0,
                 };
-                model.app.blocks.restore(&anchor, true);
+                model.app.blocks.restore(&anchor, 0, true);
             }
             "focus" => {
                 model.focus(&id);

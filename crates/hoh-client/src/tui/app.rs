@@ -6213,6 +6213,7 @@ impl App {
                     .flat_map(|group| group.blocks.iter())
                     .filter(|block| is_focus_display_block(block))
                 {
+                    self.block_seen(&block.block_id, block.seq);
                     self.blocks.observe_descriptor(block);
                 }
             }

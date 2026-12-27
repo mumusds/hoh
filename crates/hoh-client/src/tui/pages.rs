@@ -1,7 +1,6 @@
 //! Short, independently polled HTTP reads. The receiver belongs to the current attachment.
 //! Replacing it discards a late answer. Only the transport releases an in-flight permit.
 use super::{App, Conn, Connection, Failure, HostInfo, InputsPageRequest, load_inputs_history};
-use crate::block_cache::ReaderErrorKind;
 use crate::client::{self, RunsPage};
 use hoh_core::persistence::InputsPage;
 use serde_json::Value;
@@ -302,6 +301,16 @@ fn poll_workspace(app: &mut App, conn: &Conn) -> bool {
             Err(e) => failed(app, conn, &run, e),
         }
     }
+    if let Some(result) = Pending::poll(&mut app.pages.anchor, conn)
+        && let Some(asked) = app.pages.bookmark.take()
+        && app.attached_run_id() == Some(&asked.run)
+    {
+        dirty = true;
+        if let Some(e) = app.anchor_read(&asked, result) {
+            failed(app, conn, &asked.run, e);
+        }
+    }
+    dirty |= app.anchor_back();
     if app.pages.anchor.is_none()
         && let Some(bookmark) = app.take_anchor()
     {
@@ -309,37 +318,14 @@ fn poll_workspace(app: &mut App, conn: &Conn) -> bool {
         let run = bookmark.run.clone();
         app.pages.bookmark = Some(bookmark);
         app.pages.anchor = Some(Pending::start(&conn.connection, move |host| {
-            let mut found = Value::Null;
-            client::exact_events(
-                host,
-                Some(&run),
-                &[seq],
-                std::time::Instant::now() + std::time::Duration::from_secs(10),
-                &mut |e| {
-                    found = e.clone();
-                    Ok(())
-                },
-            )
-            .map_err(|e| Failure {
-                status: (e.kind == ReaderErrorKind::NotFound).then_some(404),
-                ..Failure::unreachable(e.detail)
-            })?;
-            Ok(found)
+            // Both bounds are exclusive.
+            let only = format!(
+                "limit=1&after_seq={}&before_seq={}",
+                seq.saturating_sub(1),
+                seq + 1
+            );
+            super::feed::event_page(host, &run, seq as i64, &only)
         }));
-    }
-    if let Some(result) = Pending::poll(&mut app.pages.anchor, conn)
-        && let Some(bookmark) = app.pages.bookmark.take()
-        && app.attached_run_id() == Some(&bookmark.run)
-    {
-        dirty = true;
-        match result {
-            Ok(ev) => app.restore_anchor(&bookmark, Some(&ev)),
-            Err(e) => {
-                if app.drop_anchor(&bookmark, e.status == Some(404)) {
-                    failed(app, conn, &bookmark.run, e);
-                }
-            }
-        }
     }
     dirty
 }
