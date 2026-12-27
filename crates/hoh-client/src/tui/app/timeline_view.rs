@@ -305,6 +305,11 @@ impl App {
     pub(super) fn place_list(&mut self, from_end: usize) {
         self.timeline.window = None;
         self.timeline.page_above.set(None);
+        if !self.timeline_active() {
+            // The scroll is the Workspace's while its page is on the screen (T04PRE-R-102).
+            self.timeline.window = Some((from_end, 0));
+            return;
+        }
         // The transcript's pane shares this place.
         if self.body_scroll != from_end {
             self.end_opening();
@@ -504,10 +509,9 @@ impl App {
         {
             self.timeline.reads_settled += 1;
         }
-        if !self.timeline_active()
-            || self
-                .detail_identity()
-                .is_none_or(|(_, id)| id != query.run_id)
+        if self
+            .detail_identity()
+            .is_none_or(|(_, id)| id != query.run_id)
         {
             return;
         }
@@ -539,7 +543,7 @@ impl App {
         edge: &detail::Frontier,
         result: Result<DetailSources, String>,
     ) {
-        if !self.timeline_active() || self.detail_identity() != Some((id, run)) {
+        if self.detail_identity() != Some((id, run)) {
             return;
         }
         let Some(old) = self
@@ -1089,8 +1093,8 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
-    mod anchor;
+pub(super) mod tests {
+    pub(in crate::tui::app) mod anchor;
     use super::*;
     use crate::timeline::TimelineFold;
     use ratatui::Terminal;
