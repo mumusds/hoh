@@ -632,6 +632,12 @@ fn m4t04_pre_flk118_obs_a_reading_place_survives_the_events_that_arrive_while_a_
     for _ in 0..3 {
         assert_eq!(app.key(key(KeyCode::PageUp)), None);
     }
+    // The block under the list's selection, fullscreen.
+    assert_eq!(app.key(key(KeyCode::Tab)), None);
+    assert_eq!(app.key(key(KeyCode::Down)), None);
+    assert_eq!(app.key(key(KeyCode::Enter)), None);
+    app.poll_blocks();
+    // What is read when the block covers the pane: the lines Enter opened are among it.
     let before = screen(&app, 120, 30);
     let place_before = app.reading_bounds();
     let read_before = body_rows(&before);
@@ -643,11 +649,6 @@ fn m4t04_pre_flk118_obs_a_reading_place_survives_the_events_that_arrive_while_a_
         read_before
     );
     assert!(app.body_scroll > 0, "the scene: not following the end");
-    // The block under the list's selection, fullscreen.
-    assert_eq!(app.key(key(KeyCode::Tab)), None);
-    assert_eq!(app.key(key(KeyCode::Down)), None);
-    assert_eq!(app.key(key(KeyCode::Enter)), None);
-    app.poll_blocks();
     assert_eq!(app.key(key(KeyCode::Char('f'))), None);
     assert!(
         app.blocks().fullscreen().is_some(),
