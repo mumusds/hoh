@@ -1668,3 +1668,42 @@ host 启动时只认精确值 `1`，默认关闭。启用时在 host.log 说明�
 每次负载的 20 个大小项至少 10 个以 `size` 关闭，20 个时间项至少 10 个以 `time` 关闭，另需至少一次 `boundary`。
 未达到任一项即 `FAIL / STIMULUS_MISSED`，保留计数。刺激命中数不影响逐窗上限。
 这里不宣告工具、决策和验收事件计数或整条 AC 通过。旧的 S0 纯函数仍按其输入模型测试，正式轮次采用 W2 的触发语义。
+
+## 慢客户端对 `t10-slow`（M4-T10 S3-A R6，`m4_measure slow`、`slow_round.py`、`slow_judge.py`）
+
+对应 AC-064-01 的“慢客户端不阻塞”。只记录：`gate` 为 false，`mode` 为 `component`，不改 `derive.REQUIRED`，也不代替 TEST-064-05 的既有各行。
+**目前只有前一半**：客户端、内核证据、关闭与判定，以及一个入口。`tui_round.py` 还不调用它，正式轮次里没有这份记录。
+
+**入口。** `slow_round.measure(p, ledger, evidence, end, host=…, run=…, start=…)`：host 的事实（`project`、`pid`、`start_time`、被测的 `m4_measure`）、
+Run，和启动负载的 `start()`。`start()` 返回负载的 Attempt 编号与 `finish`；`finish()` 等到该 Attempt `SETTLED`、负载的每条命令都有结果，返回
+`{asked, seen, record, ledger}`（与 `CloneChain.ask_burst`、`agent_of` 的事实同形）。本模块不建 Run，不停 host，只关闭自己开的流。客户端是调用者账本的一个子账本。
+
+**顺序。** 客户端经 `getRun` 读水位 A，在 TCP 上开两个互相独立、不带过滤的 `GET /v1/events?after=A`：`fast` 与 `slow`。`slow` 在连接之前设
+`SO_RCVBUF` 为 32768，记下内核给出的大小。两个流都得到 200 与 chunked、并在 host 的描述符里找到对端之后才启动负载：10,000 行，每行 8192 字节，每秒 100 行。
+`fast` 上第一个完整标记之后 10 s，`slow` 停止一切读取 30 s，都按 CLOCK_MONOTONIC 的绝对时刻。负载结束后由 `getRun` 读 H，再读一次得 E，两个流都读到 E；
+第三个新连接 `reference` 从 A 重放，直到 host 的 `: upto` 标记不小于 E。最后依次关闭 `reference`、`fast`、`slow`，每次关闭认领 host.log 里恰好一行新的 `sse.stream_ended`。
+
+| 文件（`m4/t10-slow/`） | 内容 |
+| --- | --- |
+| `<流>.jsonl` | 首行为连接（两端地址、描述符、inode、接收缓冲）；其后 `["r", 开始, 返回, 字节数或负的 errno]` 为每次读取，失败与超时也在内；`["f", 序号, seq, 第几次读取, 戳]` 为每个完整帧，戳在解码之后、处理之前；`["p", 停, 续]` 为暂停 |
+| `<流>.bin.gz` | 收到的原始字节，应答头在内；请求与令牌不在内。记录里的摘要与长度是压缩之前的 |
+| `pressure.jsonl` | 从暂停前 0.5 s 到之后 3 s，每 200 ms 一个样本：`/proc/net/tcp` 中这两条连接两端的原始行、客户端与 host 的描述符此刻指向的套接字、两者的网络命名空间、host 的 start_time，以及 FIONREAD（不取走字节） |
+| `load.json` | 负载进程自己的记录、`/proc` 对它的说法和它的发送账 |
+| `result.json` | A、H、E 与最后的水位、三次关闭、期间 host.log 的全部 `sse.stream_ended` 行 |
+
+**判定（`slow_judge.py`）。** 不取客户端的任何结论：从原始字节重新解码每个流，帧落在带来它最后一个字节的那次读取上，延迟是那次读取之后的戳减去负载账里的 emit。
+
+- 全部 10,000 个样本都算，`fast` 的 p95 ≤ 500 ms，否则 `LATENCY`；`slow` 的 p95 只记录，没有上限。
+- 三个流到 E 为止逐个相同（seq、整行数据的摘要、次序），重复、倒序、缺少、多出都是 `STREAM_DIFFERS`，不排序也不过滤。三个流里都没有的标记是 `SAMPLE_LOST`。
+- 暂停不少于 30 s，从第一个完整标记后 10 s 起（至多晚 1 s），整个落在负载的首末 emit 之内，其间没有一次读取，之后在同一连接上继续。
+- 压力：暂停之内至少两个相邻样本，host 端 `timer` 为 04（零窗口探测）且 `tx_queue` 非零，客户端未读字节非零、不变、与行内的 `rx_queue` 相等，而 `fast` 在两者之间有新标记。
+  未读字节在暂停中变少就是 `HIDDEN_READ`。套接字、进程或命名空间不同是 `FOREIGN`。没有压力是 `NO_PRESSURE`，不是通过。
+- 每个流自己的计量：`max_pending_items` ≤ 500，`max_pending_bytes` ≤ 1048576，`oversized_events` 为 0，否则 `PENDING_BOUND`。计量含正在发送的一项，所以峰值小于该流收到的最大一帧、
+  或发送数与它读到的对不上，是 `OBSERVATION_INVALID / GAUGE`。
+
+任何证据缺失、残缺或属于别的运行都是 `OBSERVATION_INVALID`，带 `code`，不给数字。文件先连同摘要绑定，`slow_judge.read` 从绑定的字节重算，与记录里的决定不同即拒绝。
+没有走到结尾的一对记为 `NOT_RUN / SLOW_ROUND`，带步骤，异常照常抛给调用者。
+
+小项目上的一行（release 构建，约三分钟，需手动运行）：
+`cargo test --release -p hoh-app --test m4measure_tui -- --ignored --exact m4measure_t10::slow::t10s3a_a_slow_client_holds_up_no_other_on_a_small_project`。
+它的负载由现有 appender 发出（`tests/m4measure_t10/slow_claude.py` 只多传一个字节数），是组件证据。百万事件克隆上的正式运行为 `NOT_RUN`。
