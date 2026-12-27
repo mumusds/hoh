@@ -11,7 +11,7 @@ from helpers import ROOT
 
 PKG = ROOT / 'scripts/product/m4measure'
 sys.path.insert(0, str(PKG))
-import judge, tui_event, tui_path  # noqa: E402
+import judge, tui_event, tui_path, tui_round  # noqa: E402
 from test_m4measure_t10 import FIRST_AT, INPUTS, SIZES, every_25_ms, paced_run  # noqa: E402
 from test_m4measure_tui import BOOT_ID, MS, PROXY_ID, S, TIME_NS, derived  # noqa: E402
 
@@ -843,6 +843,76 @@ class S3AEventModel(unittest.TestCase):
         bad = tui_path.event_facts(derived(p[:-1], d))
         self.assertEqual((bad['events'], bad['frames'], bad['head']), ([], [], None))
         self.assertTrue(bad['invalid'])
+
+
+
+class S3AStartIdentity(unittest.TestCase):
+    """The round's clause start_identity on a bound run: every sample's start was read by the process its own record names."""
+
+    @classmethod
+    def setUpClass(cls):
+        load = {size: every_25_ms(size) for size in SIZES}
+        logs = paced_run(load, before=head_read, after=drawn_on(load))
+        cls.witness, cls.model = marked(*logs), derived(*logs)
+        cls.clocks = dict(dict.fromkeys(('driver', 'proxy', 'lock_poller'), CLOCK), sampler=None)
+
+    def clause(self, witness=None, clocks=None, model=None, held=None):
+        """The clause; `held` edits what the event clause's reader gives, which has already refused a witness that lies."""
+        real = tui_event._held
+
+        def edited(*given):
+            got = real(*given)
+            return held(got) if held and 'broken' not in got else got
+        with mock.patch.object(tui_event, 'load_of', lambda _inputs: MARKED), mock.patch.object(tui_event, '_held', edited):
+            return tui_round.start_identity(model or self.model, witness or self.witness, clocks or self.clocks)
+
+    def refused(self, want, **given):
+        got = self.clause(**given)
+        self.assertEqual((got['status'], got.get('reason'), got.get('size'), got.get('kind')), ('FAIL', *want), got)
+        return got
+
+    def test_s3a_every_size_has_its_inputs_read_by_the_driver_and_its_events_by_its_own_load(self):
+        self.assertEqual(self.clause(), dict(status='PASS', samples={size: dict(input=INPUTS, event=120) for size in SIZES}))
+
+    def test_s3a_the_event_samples_of_a_burst_are_its_own_loads(self):
+        def readers(of):
+            """The event samples of `size` with the reader `of(size)`."""
+            return lambda got: dict(got, samples=[dict(s, start_reader=of(s['size'])) for s in got['samples']])
+        first, second = (tui_round._process(**load['record']['process']) for load in self.witness['loads'])
+        self.assertNotEqual(first, second)
+        for name, of, size in (('exchanged', dict(zip(SIZES, (second, first))).get, SIZES[0]),
+                               ('the first of both', lambda _size: first, SIZES[1]),
+                               ('the second of both', lambda _size: second, SIZES[0]),
+                               ('the driver', lambda _size: TIMER, SIZES[0])):
+            with self.subTest(name):
+                self.refused(('START_READER', size, 'event'), held=readers(of))
+        # The two records exchanged in the witness are refused before a sample is read.
+        a, b = self.witness['loads']
+        self.refused(('OBSERVATION_INVALID', None, None),
+                     witness=dict(self.witness, loads=[dict(a, record=b['record']), dict(b, record=a['record'])]))
+
+    def test_s3a_a_loads_clock_is_its_own_records(self):
+        # The event clause's reader is held as it was, so that this clause alone sees the clock of the second load.
+        other = copy.deepcopy(self.witness)
+        other['loads'][1]['record']['clock']['boot_id'] = '22222222-3333-4444-8555-666666666666'
+        self.assertEqual(self.clause(witness=other)['status'], 'FAIL')
+        with mock.patch.object(tui_event, 'load_of', lambda _inputs: MARKED):
+            good = tui_event._held(tui_path.event_facts(self.model), self.witness, MARKED)
+        with mock.patch.object(tui_event, '_held', lambda *_a: good):
+            got = tui_round.start_identity(self.model, other, self.clocks)
+        self.assertEqual((got['status'], got['reason'], got['differs'], got['size'], got['kind']),
+                         ('FAIL', 'CLOCK_IDENTITY', ['agent'], SIZES[1], 'input'))
+        got = self.refused(('CLOCK_IDENTITY', SIZES[0], 'input'), clocks=dict(self.clocks, lock_poller=None))
+        self.assertEqual(got['null'], ['lock_poller'])
+
+    def test_s3a_a_size_without_samples_or_a_run_without_a_witness_passes_nothing(self):
+        for size in SIZES:
+            with self.subTest(size=size):
+                self.refused(('OBSERVATION_INVALID', size, 'event'),
+                             held=lambda got, size=size: dict(got, samples=[s for s in got['samples'] if s['size'] != size]))
+        self.refused(('OBSERVATION_INVALID', None, None), witness=dict(refused='t10-events.jsonl'))
+        logs = paced_run({size: every_25_ms(size) for size in SIZES}, before=head_read)
+        self.refused(('OBSERVATION_INVALID', None, None), model=derived(logs[0][:-1], logs[1]))
 
 
 if __name__ == '__main__':
