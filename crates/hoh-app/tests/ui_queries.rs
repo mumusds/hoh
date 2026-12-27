@@ -488,6 +488,57 @@ async fn test_064_01_inputs_pages_fixed_h() -> R {
     Ok(())
 }
 
+/// FLAKE-129: getRun names the attempts that run for a running task under their role's present binding, in the read that
+/// says the bindings; its `active_roles` are those attempts' roles, each once.
+#[tokio::test]
+async fn test_011_02_get_run_lists_the_attempts_that_run_under_the_present_bindings() -> R {
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+    let run = start_run_cmd(&host, "active-attempts", "goal").await?;
+    let attempts = |reply: Reply| -> R<(Value, Value)> {
+        assert_eq!(reply.status, 200);
+        let projection = reply.json()?["projection"].take();
+        Ok((
+            projection["active_roles"].clone(),
+            projection["active_attempts"].clone(),
+        ))
+    };
+    let path = format!("/v1/runs/{run}");
+    assert_eq!(attempts(get(&host, &path).await?)?, (json!([]), json!([])));
+    seed_sql(
+        &dir.path().join(".hoh/state.db"),
+        &format!(
+            "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('sa','{project}',printf('%064d',1),7);
+             INSERT OR REPLACE INTO role_bindings(run_id,role,agent,session_id,role_epoch,config_revision,bound_at) VALUES
+               ('{run}','developer','codex',NULL,2,1,'2026-12-27T00:00:00Z'),
+               ('{run}','qa','claude',NULL,1,1,'2026-12-27T00:00:00Z'),
+               ('{run}','reviewer','claude',NULL,1,1,'2026-12-27T00:00:00Z');
+             INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES
+               ('old','{run}','sa','RUNNING','developer',0,1),('d1','{run}','sa','RUNNING','developer',0,2),
+               ('d2','{run}','sa','RUNNING','developer',0,3),('q','{run}','sa','RUNNING','qa',0,4),
+               ('r','{run}','sa','RUNNING','reviewer',0,5);
+             INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES
+               ('of-epoch-1','old','RUNNING',1,1,1),('A2','d1','RUNNING',2,1,1),('A3','d2','RUNNING',2,1,1),
+               ('over','q','SETTLED',1,1,1),('Q','q','RUNNING',1,1,1),('starts','r','STARTING',1,1,1);",
+            project = host.project_id
+        ),
+    )?;
+    let (roles, listed) = attempts(get(&host, &path).await?)?;
+    assert_eq!(roles, json!(["developer", "qa"]));
+    let of =
+        |role: &str, epoch: i64, id: &str| json!({"role":role,"role_epoch":epoch,"attempt_id":id});
+    assert_eq!(
+        listed,
+        json!([
+            of("developer", 2, "A2"),
+            of("developer", 2, "A3"),
+            of("qa", 1, "Q")
+        ])
+    );
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_064_01_inputs_cursor_binding() -> R {
     let dir = tempfile::tempdir()?;

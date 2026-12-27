@@ -172,8 +172,8 @@ pub use attempts::{
     AttemptFacts, AttemptMove, AttemptRow, CancelLatch, CancelReceipt, NewAttempt, Session,
 };
 pub use commands::{
-    AcceptedCandidate, CommandOutcome, DegradedTracking, EventRow, HostStart, Input, ListedRun,
-    RunProjection, RunRow, RunTarget, RunsPage, SubmitCommand,
+    AcceptedCandidate, ActiveAttempt, CommandOutcome, DegradedTracking, EventRow, HostStart, Input,
+    ListedRun, RunProjection, RunRow, RunTarget, RunsPage, SubmitCommand,
 };
 pub use decide::{Decided, Fenced, decision_applied_payload};
 pub use inputs::runtime::{ChangeInput, ChangedInput};

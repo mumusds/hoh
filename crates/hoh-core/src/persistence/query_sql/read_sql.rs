@@ -228,9 +228,9 @@ impl ReadSql {
     pub(in crate::persistence) const fn sql(self) -> &'static str {
         match self {
             ReadSql::ActiveRoles => {
-                "SELECT DISTINCT t.role FROM tasks t JOIN attempts a ON a.task_id=t.task_id \
+                "SELECT t.role, a.role_epoch, a.attempt_id FROM tasks t JOIN attempts a ON a.task_id=t.task_id \
              JOIN role_bindings b ON b.run_id=t.run_id AND b.role=t.role AND b.role_epoch=a.role_epoch \
-             WHERE t.run_id=?1 AND t.state='RUNNING' AND a.state='RUNNING' ORDER BY t.role"
+             WHERE t.run_id=?1 AND t.state='RUNNING' AND a.state='RUNNING' ORDER BY t.role, a.attempt_id"
             }
             ReadSql::H => "SELECT coalesce(max(seq), 0) FROM events",
             ReadSql::SnapshotRunSpec => {

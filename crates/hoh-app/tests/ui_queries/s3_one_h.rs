@@ -1252,7 +1252,7 @@ const READ_SQL_SNAPSHOT: &[(&str, &str)] = &[
     ),
     (
         "ActiveRoles",
-        "SELECT DISTINCT t.role FROM tasks t JOIN attempts a ON a.task_id=t.task_id JOIN role_bindings b ON b.run_id=t.run_id AND b.role=t.role AND b.role_epoch=a.role_epoch WHERE t.run_id=?1 AND t.state='RUNNING' AND a.state='RUNNING' ORDER BY t.role",
+        "SELECT t.role, a.role_epoch, a.attempt_id FROM tasks t JOIN attempts a ON a.task_id=t.task_id JOIN role_bindings b ON b.run_id=t.run_id AND b.role=t.role AND b.role_epoch=a.role_epoch WHERE t.run_id=?1 AND t.state='RUNNING' AND a.state='RUNNING' ORDER BY t.role, a.attempt_id",
     ),
 ];
 
@@ -2846,6 +2846,12 @@ const COMPONENTS: &[Component] = &[
         reads: "getRun's active-roles read (tasks, attempts, role_bindings)",
         pre: "the developer binding's epoch 2 is not the attempt's: no active role",
         post: "the task's role reviewer, bound at the attempt's epoch",
+    },
+    Component {
+        at: "/projection/active_attempts",
+        reads: "getRun's active-roles read (tasks, attempts, role_bindings)",
+        pre: "the developer binding's epoch 2 is not the attempt's: none",
+        post: "the reviewer task's attempt at the binding's epoch",
     },
     Component {
         at: "/projection/ui/spec",

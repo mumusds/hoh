@@ -5824,14 +5824,45 @@ impl App {
         }
     }
 
+    /// The attempt a new Focus on `member` shows (AC-011-02, FLAKE-129). The events here may be behind the snapshot or
+    /// ahead of it, a move names no binding and a session is used again: what they suggest counts when the snapshot lists
+    /// it too, or when they have reached the snapshot and the attempt under way names the member's binding itself. Else
+    /// it is the one that the snapshot lists under this binding, from the same read as the binding.
+    fn focus_attempt(&self, member: &Member) -> Option<String> {
+        let suggested = member.latest_attempt.as_deref();
+        let run = self.run.as_ref()?;
+        let listed: Vec<_> = run.snapshot["projection"]["active_attempts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|a| a["role"] == member.role.as_str() && a["role_epoch"] == member.epoch)
+            .filter_map(|a| a["attempt_id"].as_str())
+            .collect();
+        let named = |a: &AttemptTrack| {
+            (member.session != "无" && a.session_id.as_deref() == Some(&member.session))
+                || (a.role.is_some() && a.epoch.is_some())
+        };
+        let proven = run.last >= run.snapshot["watermark"].as_i64().unwrap_or_default()
+            && member
+                .active_attempt
+                .as_ref()
+                .and_then(|id| run.attempts.get(id))
+                .is_some_and(named);
+        if proven || suggested.is_some_and(|id| listed.contains(&id)) {
+            return suggested.map(str::to_owned);
+        }
+        listed.last().copied().or(suggested).map(str::to_owned)
+    }
+
     fn pin_focus(&mut self, member: Member) {
+        let attempt_id = self.focus_attempt(&member);
         self.focus_target = Some(FocusTarget {
             role: member.role,
             agent: member.agent,
             epoch: member.epoch,
             session: member.session,
             removed: member.removed,
-            attempt_id: member.latest_attempt,
+            attempt_id,
             session_filter: false,
         });
         self.focus_view = None;

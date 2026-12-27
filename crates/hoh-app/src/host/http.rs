@@ -1800,7 +1800,7 @@ fn render_get_run(projection: Box<RunProjection>, proof_held: Value) -> Response
         watermark,
         questions,
         degraded,
-        active_roles,
+        active_attempts,
         open_questions,
         readiness,
         trace,
@@ -1811,6 +1811,8 @@ fn render_get_run(projection: Box<RunProjection>, proof_held: Value) -> Response
         activity,
         status,
     ) = *projection;
+    let mut active_roles: Vec<_> = active_attempts.iter().map(|a| &a.role).collect();
+    active_roles.dedup();
     let label = serde_json::from_value::<RunState>(json!(run.state)).map_or_else(
         |_| run.state.clone(),
         |s| hoh_core::lifecycle::label(s).to_owned(),
@@ -1843,6 +1845,8 @@ fn render_get_run(projection: Box<RunProjection>, proof_held: Value) -> Response
             "team": team.members,
             "team_revision": team.team_revision,
             "active_roles": active_roles,
+            // Which attempts these are, by the same read (a free object, no CR).
+            "active_attempts": active_attempts,
             "resume_state": run.resume_state,
             "blocked_reason": run.blocked_reason,
             // CANCEL_REQUESTED is shown as CANCELLING (REQ-043 behaviour 3, ADR-021 decision 8h).
