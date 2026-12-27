@@ -901,6 +901,32 @@ mod tests {
         assert!(rows.len() > 5 && ns(&rows[0], "begin") >= from);
     }
 
+    /// What fails in the middle leaves the rows that are there and their number, and is itself the error (T10S3P5-R-153).
+    #[test]
+    fn t10s3a_slow_a_sample_that_fails_leaves_the_number_of_the_whole_ones() {
+        let (mut out, from) = (Vec::new(), parts::mono_ns());
+        let why = sampled(BufWriter::new(&mut out), from, from + 3 * SECOND, |n| {
+            if n == 2 {
+                link("self", "fd/-1")?;
+            }
+            Ok(json!({"n": n}))
+        })
+        .unwrap_err();
+        assert!(why.to_string().contains("No such file"), "{why}");
+        let rows: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!((&rows[0]["n"], &rows[1]["n"]), (&json!(0), &json!(1)));
+        assert_eq!(rows[2], json!({"samples": 2}));
+        // The first error is the one that is told, also when the end cannot be written either.
+        let full = BufWriter::new(File::options().write(true).open("/dev/full").unwrap());
+        let why = sampled(full, from, from + SECOND, |_| Err("the sample".into())).unwrap_err();
+        assert_eq!(why.to_string(), "the sample");
+    }
+
     /// On a real pair of connections: no read of the slow one touches its pause, whose length is the clock's; the kernel shows
     /// its sender's zero-window probe and bytes that nobody reads, on the sockets this process holds, while the fast one
     /// goes on; then the same connection is read again. Every byte is in the raw file and in one read's row.
