@@ -58,7 +58,7 @@ IDLE_S = 10.5
 # is left has 1 s (deadline.Guard), and the phase's own scope ends what is left. The round has failed by then.
 PHASE_RESERVE_S, CLEANUP_S = 20, 90
 INTERRUPTED_S = 3                    # a stopped phase gives its leader 5 s (phases.STOP_GRACE)
-SLOW_S = 104                         # the slow client's pair, by the small project's rows
+SLOW_S = 110                         # the slow client's pair: 107.3 and 107.0 s on the small project
 LEAST_S = 120 + SLOW_S               # plan section 7's lower estimate and the pair: with less left nothing starts
 JUDGED = ('input', 'event', 'keys', 'windows', 'start_identity', 'rss', 'markers', 'anchors', 'cache', 'slow')
 
