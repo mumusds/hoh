@@ -1075,7 +1075,7 @@ fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
     let items = picked()?;
     let clusters = [&items.wide, &items.combining, &items.fallback];
     let typed: String = clusters.iter().map(|item| item.text.as_str()).collect();
-    // The typed line is not a copyable block: the scripted team records no public.message for it. The host serves one.
+    // The typed line is a block of its own (AC-015-03); what is copied here is another's, which the host serves.
     let original = format!("{typed}\n{COPY_TAIL}");
     let fixture = in_time("the host", WAIT, |_| Fixture::new())?;
     let block = serve_assistant_block(&fixture, &original)?;
@@ -1109,21 +1109,34 @@ fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
     // While a block is selected the page stays where it is, and what the host adds then is not seen: it adds all of it before.
     over(&fixture.world, WAIT)?;
     seat.settled(&fixture, &|look| sent.judge(&before, look, &echo))?;
-    // In the list the block's row has `mark`, and `under` stands below it.
+    // In the list the block's row has `mark`, `under` stands below it, and the sent text is drawn as `echo`.
     let last = "> 焦点 list";
-    let list = |look: &Look, mark: &str, under: &[Row<'static>]| -> Result<(), String> {
+    let shown = |look: &Look,
+                 mark: &str,
+                 under: &[Row<'static>],
+                 echo: &[Row<'static>]|
+     -> Result<(), String> {
         let mut known = Sent::known(&before)?;
         known.pop();
         known.push(Row::Is(title(mark, &served)));
         known.extend_from_slice(under);
-        let mut rows = Sent::rows(look, known, &before, &echo)?;
+        let mut rows = Sent::rows(look, known, &before, echo)?;
         rows.push(words(last));
         judge(look, &sent.screen(&before, look, rows, true)?, None)
     };
+    let list = |look: &Look, mark: &str, under: &[Row<'static>]| shown(look, mark, under, &echo);
     // The served block selected in the list, then open: the two states before the key.
     seat.deliver(b"\t")?;
     let there = |look: &Look| look.has(|text| text == last);
     seat.followed(&fixture, "the list", there, &|look| list(look, "", &[]))?;
+    // The newest block first: the text that was just sent; the served one is before it.
+    let chosen = wrapped(pieces(&format!("> 你：{typed}")), COLS);
+    let chosen: Vec<_> = chosen.into_iter().map(Row::Is).collect();
+    seat.deliver(b"\x1b[A")?;
+    let there = |look: &Look| look.has(|text| text.starts_with("> 你："));
+    seat.followed(&fixture, "the sent text", there, &|look| {
+        shown(look, "", &[], &chosen)
+    })?;
     seat.deliver(b"\x1b[A")?;
     let there = |look: &Look| look.has(|text| text.starts_with("> 助手 developer"));
     seat.followed(&fixture, "the served block", there, &|look| {
