@@ -57,7 +57,7 @@ IDLE_S = 10.5
 PHASE_RESERVE_S, CLEANUP_S = 20, 90
 INTERRUPTED_S = 3                    # a stopped phase gives its leader 5 s (phases.STOP_GRACE)
 LEAST_S = 120                        # plan section 7's lower estimate: with less left nothing starts
-JUDGED = ('input', 'event', 'keys', 'windows', 'rss', 'markers', 'anchors', 'cache')
+JUDGED = ('input', 'event', 'keys', 'windows', 'start_identity', 'rss', 'markers', 'anchors', 'cache')
 
 
 class Refused(Exception):
@@ -69,7 +69,7 @@ class Round:
 
     def __init__(self, evidence, say):
         self.evidence, self.log, self.guard = Path(evidence), say, deadline.Guard()
-        self.clauses = {c: result('NOT_RUN', 'NOT_REACHED' if c in JUDGED else 'S3-A') for c in tui_judge.TUI_CLAUSES}
+        self.clauses = {c: result('NOT_RUN', 'NOT_REACHED') for c in tui_judge.TUI_CLAUSES}
         self.detach = result('NOT_RUN', 'NOT_REACHED')
         self.failures, self.standing, self.seconds, self.marked = [], [], {}, None
         self.identities = dict.fromkeys(tui_judge.RECORD_IDENTITIES)
@@ -372,6 +372,7 @@ def _session(this, chain, ledger):
     this.files.update(eight.files())
     this.detach = tui_detach.verdict(this.evidence, this.files, witness)
     this.clocks['lock_poller'] = tui_detach.clock(this.files)
+    this.clauses['start_identity'] = start_identity(model, witness, this.clocks)
     this.mark('detach_judge')
     if seen['driver_exit'] != 0 or bound.get('valid') is not True:
         this.fail('DRIVER_EXIT' if seen['driver_exit'] != 0 else 'RUN_NOT_BOUND')
@@ -657,6 +658,27 @@ def judged(model, seen, sampled, nonce, witness, inputs=INPUTS) -> dict:
     if seen.get('driver_exit') != 0:
         out = {c: dict(v, status='FAIL', reason='DRIVER_EXIT') if v['status'] == 'PASS' else v for c, v in out.items()}
     return out
+
+
+def start_identity(model, witness, clocks, inputs=INPUTS) -> dict:
+    """tui_judge.start_identity on what is bound, for each size and kind: PASS when every one is, else the first that is not,
+    with its size and kind. The event samples of a size are its own load's: its record names the process and that process's
+    own clock. The record's identity `agent` stays null (two loads ran: record_problems). `clocks`: the round's others."""
+    given = tui_path.input_samples(model)
+    held = tui_event._held(tui_path.event_facts(model), witness, tui_event.load_of(inputs))
+    if 'broken' in held:
+        return held['broken']
+    counts = {}
+    for size, load in zip(judge.TERMINAL_SIZES, witness['loads']):
+        record = load['record']
+        readers = dict(timer=given['timer'], renderer=given['renderer'], agent=_process(**record['process']))
+        for kind, samples in (('input', given['samples']), ('event', held['samples'])):
+            got = tui_judge.start_identity(kind, [s for s in samples if s['size'] == size], readers,
+                                           dict(clocks, agent=record['clock']))
+            if got['status'] != 'PASS':
+                return dict(got, size=size, kind=kind)
+            counts.setdefault(size, {})[kind] = got['samples']
+    return result('PASS', samples=counts)
 
 
 def rss_clause(model, seen, sampled) -> dict:
