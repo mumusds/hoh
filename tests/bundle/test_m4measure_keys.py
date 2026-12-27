@@ -47,7 +47,7 @@ class Keys(unittest.TestCase):
         files, said = files_of(self.w)
         for label, values in [('control', self.control), ('answers', self.answers), ('review', self.held)]:
             files[f't10-{label}.jsonl'] = b''.join(json.dumps(v).encode() + b'\n' for v in values)
-        tui_event.bind(self.root, name, files, **said)
+        return tui_event.bind(self.root, name, files, **said)
 
     def judge(self, name):
         with mock.patch.object(tui_path, 'event_facts', return_value=self.facts):
@@ -269,6 +269,44 @@ class Keys(unittest.TestCase):
             r['n'] = i
         self.assertEqual(self.verdict().get('code'), 'TOOL')
 
+    def test_unanswered_steer_is_a_missed_stimulus(self):
+        self.move_after_tail(next(r for r in self.rows if r['event'] == 'decision.applied'))
+        self.answers.pop(0)
+        got = self.verdict()
+        self.assertEqual((got.get('reason'), got.get('code')), ('OBSERVATION_INVALID', 'STIMULUS_MISSED'))
+
+    def test_release_clock_and_fields(self):
+        self.release['end'] = self.release['at'] - 1
+        self.assertEqual(self.verdict().get('code'), 'HOLD')
+        self.release['end'] = self.release['at'] + 1
+        self.control[-1]['extra'] = 'unrecognized'
+        self.assertEqual(self.verdict('extra').get('code'), 'POST')
+
+    def test_the_seal_covers_the_manifest(self):
+        self.both()
+        seal = self.bind('seal')
+        self.assertIsInstance(seal, str)
+        path = self.root / 'm4/seal/record.json'
+        record = json.loads(path.read_bytes())
+        record['record']['attempt'] = 'replaced'
+        path.write_text(json.dumps(record))
+        self.assertIn('refused', tui_event.read(self.root, 'seal', seal))
+
+    def test_the_two_events_are_the_only_acceptance_of_this_join(self):
+        task = next(r for r in self.rows if r['event'] == 'task.accepted')
+        self.insert(self.rows.index(task), 'task.accepted', **task['key'])
+        for i, r in enumerate(self.rows, 1):
+            r['n'] = i
+        self.assertEqual(self.verdict().get('code'), 'ACCEPTANCE')
+
+    def test_foreign_project_and_early_release(self):
+        task = next(r for r in self.rows if r['event'] == 'task.accepted')
+        task['key']['project_id'] = 'foreign'
+        self.assertEqual(self.verdict().get('code'), 'FOREIGN')
+        task['key']['project_id'] = 'p'
+        self.release['at'] = self.held[0]['at'] + 1
+        self.assertEqual(self.verdict('early').get('code'), 'HOLD')
+
     def test_full_synthetic_stream_through_the_sealed_proxy_model(self):
         from test_m4measure_tui import DriverLog, ProxyLog, S
         from test_m4measure_event import STARTS
@@ -306,6 +344,61 @@ class Keys(unittest.TestCase):
 
 
 class Stimuli(unittest.TestCase):
+    def test_diagnostic_cannot_release_the_appender_barrier(self):
+        from test_m4measure_tui_round import APPENDER_ATTEMPT, RUN, chain_of
+        from owned import Owned
+        with Owned('keys') as ledger:
+            chain, host, _ = chain_of(self, ledger)
+            host.start_run('host')
+            ready = host.events.pop()
+            host.add('public.diagnostic', {}, APPENDER_ATTEMPT)
+            chain.run_id, chain.events = RUN, host.events
+            chain.fixture_rows = lambda _name: [dict(attempt_id=APPENDER_ATTEMPT)]
+            wait = chain.wait
+
+            def observe(step, what, probe, *args):
+                if what == "the appender's message":
+                    self.assertFalse(probe(), 'the diagnostic came before the message')
+                    chain.events.append(ready)
+                return wait(step, what, probe, *args)
+
+            chain.wait = observe
+            chain.block()
+
+    def test_refused_steer_is_not_retried_and_the_reviewer_is_released_on_cancel(self):
+        from test_m4measure_tui_round import chain_of
+        from owned import Owned
+        import tui_setup
+        with Owned('keys') as ledger:
+            chain, _, _ = chain_of(self, ledger)
+            chain.agent.mkdir(parents=True)
+            chain.hold_review()
+            chain.run_id = RUN
+            chain.snapshot = lambda _run: dict(revision=1)
+            chain.http = mock.Mock(return_value=(409, {}))
+            with self.assertRaises(tui_setup.setup.StepFailed):
+                chain.steer(1)
+            chain.http.assert_called_once()
+            self.assertTrue((chain.agent / 'review.hold').is_file())
+        self.assertTrue(ledger.ended())
+        self.assertFalse((chain.agent / 'review.hold').exists())
+
+    def test_reviewer_timeout_does_not_return_a_report(self):
+        from test_m4measure_tui_round import fixture
+        agent = fixture('t10_claude.py')
+        agent.REQUIREMENT = 'REQ-901'
+        agent.base = mock.Mock(ROOT=Path(self.enterContext(tempfile.TemporaryDirectory(prefix='t10s3k5-'))))
+        (agent.base.ROOT / 'review.hold').touch()
+        agent.os = mock.Mock(environ={'HOH_RUN_CHECK': 'check'})
+        agent.subprocess = mock.Mock()
+        agent.subprocess.run.return_value.returncode = 0
+        agent.time = mock.Mock()
+        agent.time.monotonic.side_effect = [1, 1202]
+        with self.assertRaisesRegex(SystemExit, 'review release deadline'):
+            agent.verify('reviewer', dict(attempt_id='review'), '')
+        agent.base.record.assert_called_once()
+        agent.base.result.assert_not_called()
+
     def test_only_the_current_input_gets_an_answer(self):
         from test_m4measure_tui_round import fixture
         agent = fixture('t10_claude.py')
@@ -329,10 +422,8 @@ class Stimuli(unittest.TestCase):
         self.assertEqual((task['task_id'], task['depends_on']), ('r1-follow-P4STEER0001', ['r1-append']))
 
     def test_release_and_steer_are_once_per_barrier_even_when_markers_arrive_together(self):
-        import tui_setup
         from test_m4measure_tui_round import chain_of
         from owned import Owned
-        self.assertTrue(hasattr(tui_setup.CloneChain, 'hold_review'))
         with Owned('keys') as ledger:
             chain, _, _ = chain_of(self, ledger)
             chain.agent.mkdir(parents=True)
@@ -364,8 +455,6 @@ class Stimuli(unittest.TestCase):
     def test_cleanup_before_release_and_after_partial_git_setup(self):
         from test_m4measure_tui_round import chain_of
         from owned import Owned
-        import tui_setup
-        self.assertTrue(hasattr(tui_setup.CloneChain, 'hold_review'))
         for release in (True, False):
             with Owned('keys') as ledger:
                 chain, _, _ = chain_of(self, ledger)
@@ -388,7 +477,6 @@ class Stimuli(unittest.TestCase):
         from test_m4measure_tui_round import chain_of
         from owned import Owned
         import tui_setup
-        self.assertTrue(hasattr(tui_setup.CloneChain, 'fixture_git'))
         with Owned('keys') as ledger:
             chain, _, _ = chain_of(self, ledger)
             chain.agent.mkdir(parents=True)
@@ -402,3 +490,7 @@ class Stimuli(unittest.TestCase):
                 chain.hold_review()
         self.assertTrue(other.is_dir())
         self.assertEqual(hold.read_text(), 'other')
+
+
+if __name__ == '__main__':
+    unittest.main()

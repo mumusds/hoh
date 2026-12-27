@@ -1353,6 +1353,46 @@ impl<E: Env> Relay<E> {
     }
 }
 
+/// R5. Hash the ordered public fields of each boundary where the proxy decodes the data.
+/// The independent stream projects its own fields (tui_keys.project). No command text on this line.
+fn boundary(event: &Value) -> Option<String> {
+    let p = &event["payload"];
+    let fields: &[&str] = match event["kind"].as_str()? {
+        "public.tool_started" | "public.tool_completed" => &[
+            "task_id",
+            "role_epoch",
+            "spec_id",
+            "native_stream",
+            "block_id",
+            "stream",
+            "complete",
+        ],
+        "decision.applied" => &["decision_id", "causation_id", "kind"],
+        "candidate.accepted" => &["candidate_id", "join_id"],
+        "task.accepted" => &["candidate_id", "join_id", "task_id", "by"],
+        _ => return None,
+    };
+    let mut key = vec![event["project_id"].clone(), event["event_id"].clone()];
+    key.extend(fields.iter().map(|&k| p[k].clone()));
+    if event["kind"] == "decision.applied" {
+        let tasks = p["payload"]["plan"]["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| {
+                json!([
+                    t["task_id"],
+                    t["role"],
+                    t["writer"],
+                    t["depends_on"],
+                    t["requirement_ids"]
+                ])
+            });
+        key.push(Value::Array(tasks.collect()));
+    }
+    Some(digest(Value::Array(key).to_string().as_bytes()))
+}
+
 /// An `event` line's fields: the frame's id and sizes, the sha256 of its data line (T10S3P1-R-103), and what its JSON says
 /// of itself (S3-A R1): its seq, its Run and Attempt, its kind, its item's native id, and the load marker `[k, emit]` a public
 /// event's text starts with; each null where there is none.
@@ -1369,7 +1409,8 @@ fn event_fields(frame: &parts::Frame, event: Option<&Value>) -> Value {
     json!({"id": frame.id, "data_bytes": frame.data.len(), "data_sha256": digest(frame.data.as_bytes()), "json": json,
            "text_bytes": text_bytes(event),
            "event_seq": event["seq"].as_u64(), "run": text(&event["run_id"]), "attempt": text(&event["attempt_id"]),
-           "event": text(&event["kind"]), "native": text(&payload["native_item_id"]), "marker": marker.map(|(k, emit)| json!([k, emit]))})
+           "event": text(&event["kind"]), "native": text(&payload["native_item_id"]), "marker": marker.map(|(k, emit)| json!([k, emit])),
+           "boundary": boundary(event)})
 }
 
 /// The process that connected, as the kernel took it at the connect (SO_PEERCRED): a proxy more than one client uses says of
@@ -1460,8 +1501,10 @@ mod tests {
             .to_string()
         };
         let want = |kind: &str, bytes: usize, marker: Value| {
+            let key = (kind == "public.tool_started")
+                .then(|| digest(br#"[null,"m4s:4:5 ",null,null,null,null,null,null,null]"#));
             json!({"json": true, "text_bytes": bytes, "event_seq": 9, "run": "r1", "attempt": "a1", "event": kind,
-                   "native": "00000000-0002-4000-8000-000000000007", "marker": marker})
+                   "native": "00000000-0002-4000-8000-000000000007", "marker": marker, "boundary": key})
         };
         let line = "command: m4s:7:123456789 m4 load";
         assert_eq!(
@@ -1488,7 +1531,7 @@ mod tests {
             assert_eq!(said(&data.to_string())["event_seq"], Value::Null);
         }
         let none = json!({"json": false, "text_bytes": 0, "event_seq": null, "run": null, "attempt": null, "event": null,
-                          "native": null, "marker": null});
+                          "native": null, "marker": null, "boundary": null});
         assert_eq!(said("not json"), none);
     }
 

@@ -628,8 +628,8 @@ class T10S2CCloneChain(unittest.TestCase):
                  'subprocess', 'sys', 'threading', 'time', 'urllib.parse', 'uuid',
                  'candidate_readback', 'collect', 'contextlib', 'deadline', 'judge', 'lifecycle', 'owned', 'phases', 'private',
                  'proc', 'release', 'rss_poll', 'setup', 'signal', 'socket', 'tui_bind', 'tui_chain', 'tui_detach', 'tui_event',
-                 'tui_judge', 'tui_path', 'tui_setup', 'tui_windows', 'backfill_log', 'ctypes', 'gc'}
-        for name in ('tui_setup.py', 'tui_round.py', 'tui_windows.py', 'tui_detach.py', 'lock_poll.py', 'fixtures/t10_claude.py',
+                 'tui_judge', 'tui_keys', 'tui_path', 'tui_setup', 'tui_windows', 'backfill_log', 'ctypes', 'gc'}
+        for name in ('tui_setup.py', 'tui_round.py', 'tui_keys.py', 'tui_windows.py', 'tui_detach.py', 'lock_poll.py', 'fixtures/t10_claude.py',
                      'fixtures/t10_codex'):
             source = PKG / name
             if name == 'tui_round.py' and not source.exists():
@@ -927,7 +927,7 @@ class T10S2CAgents(unittest.TestCase):
                     self.assertEqual(json.loads((Path(d) / 'out.jsonl').read_text())['role'], 't10reader')
 
 
-JUDGED = ('input', 'event', 'windows', 'rss', 'markers', 'anchors', 'cache')
+JUDGED = ('input', 'event', 'keys', 'windows', 'rss', 'markers', 'anchors', 'cache')
 DEFERRED = ('start_identity',)
 
 
@@ -2011,6 +2011,7 @@ class T10S2CRound(unittest.TestCase):
                 mock.patch.object(tui_setup.lifecycle, 'CGROUP_ROOT', Path('/sys/fs/cgroup')), \
                 mock.patch.object(tui_setup, 'slice_state', lambda *_a: 'populated' if priv.host_pid else 'empty'), \
                 mock.patch.object(self.round, '_given', lambda *_a: (project, FIXTURE_RUN)), \
+                mock.patch.object(tui_setup.CloneChain, 'enable_keys', lambda self: None), \
                 mock.patch.object(tui_setup.CloneChain, 'command', lambda _self, argv, **_k: said_by_tool20(argv)), \
                 mock.patch.object(tui_path, 'block_expectations', plan), mock.patch.object(self.round, 'drive', drive), \
                 mock.patch.object(self.round.tui_detach, 'Eight', Eight), \

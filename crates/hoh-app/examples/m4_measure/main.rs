@@ -4,7 +4,7 @@
 //! goes through the public HTTP API.
 //!
 //! - `m4_measure spec-index`: in the scripted CTO's turn (the working directory is the project), the product's own
-//!   index generator over exactly `docs/spec/m4.md` and `docs/spec/spec.md`, written to `docs/spec/index.json`
+//!   index generator over the two setup sources or the single M4 fixture source, written to `docs/spec/index.json`
 //!   (`hoh_core::specindex`, as the debug setup proof's test binary does).
 //! - `m4_measure agent --rate R --count N --bytes B [--setsid-descendant] [--load-id I] --session S --record F --ident J`:
 //!   the load of the Developer turn (decision 1 负载生产者). It first leaves a `setsid sleep` descendant for the cleanup proof,
@@ -72,8 +72,11 @@ fn spec_index(project: &Path) -> R {
     }
     sources.sort_by(|a, b| a.path.cmp(&b.path));
     let paths: Vec<&str> = sources.iter().map(|source| source.path.as_str()).collect();
-    if paths != ["docs/spec/m4.md", "docs/spec/spec.md"] {
-        return Err(format!("docs/spec holds {paths:?}, not exactly m4.md and spec.md").into());
+    if paths != ["docs/spec/m4.md", "docs/spec/spec.md"] && paths != ["docs/spec/m4-fixture.md"] {
+        return Err(format!(
+            "docs/spec holds {paths:?}, expected m4.md + spec.md or just m4-fixture.md"
+        )
+        .into());
     }
     let index = hoh_core::specindex::generate_index(&sources)?;
     std::fs::write(project.join(hoh_core::specindex::PATH), index.bytes())?;
