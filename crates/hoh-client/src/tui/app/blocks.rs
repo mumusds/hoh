@@ -3764,9 +3764,6 @@ impl Blocks {
         if !self.wants_load(block_id) {
             return true;
         }
-        if let Some(fact) = self.facts.get(block_id) {
-            self.asked_version.insert(block_id.to_owned(), fact.seq);
-        }
         let Some(fact) = self.facts.get(block_id) else {
             return true;
         };
@@ -3897,6 +3894,10 @@ impl Blocks {
     /// the debug record): the list makes room for it and the loaded body takes the cached text over. A test block's
     /// cached text is its observation lines, never its body.
     fn load_whole(&mut self, block_id: &str) -> Whole {
+        // Every read of a body starts here, one answered in this call too (T07S5B-R-451): [`Self::resume`].
+        if let Some(fact) = self.facts.get(block_id) {
+            self.asked_version.insert(block_id.to_owned(), fact.seq);
+        }
         let Some(fact) = self
             .facts
             .get(block_id)

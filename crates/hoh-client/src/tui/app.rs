@@ -3244,12 +3244,16 @@ impl App {
 
     /// The blocks that stay known although their event leaves the window (ADR-041 decision 45): the latest text's,
     /// which is still drawn, and while a submission is pending those of the echoes that came after its Enter: its 202
-    /// may name any of them. Asked again wherever a block could be forgotten.
+    /// may name any of them. So does a settled text's that stands without its event, until its row leaves. Asked again
+    /// wherever a block could be forgotten.
     fn hold_texts(&mut self) {
         let mut ids = self
             .pinned_exchange()
             .map(Exchange::blocks)
             .unwrap_or_default();
+        let alone = self.exchanges.iter();
+        let alone = alone.filter(|e| !e.rows.is_empty() && self.without_echo(e));
+        ids.extend(alone.filter_map(|e| self.known_block(e).map(str::to_owned)));
         if let Some(at) = self.pending() {
             let after = self.submissions[at].after;
             let echoes = self.transcript.echoes.iter();
