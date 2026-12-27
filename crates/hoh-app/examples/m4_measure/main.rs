@@ -1388,3 +1388,27 @@ fn main() -> std::process::ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod fixture_index {
+    #[test]
+    fn t10s3a_the_fixture_index_is_the_adopted_one_and_has_only_one_source() -> super::R {
+        let tmp = tempfile::Builder::new().prefix("t10s3k5-").tempdir()?;
+        let spec = tmp.path().join("docs/spec");
+        std::fs::create_dir_all(&spec)?;
+        std::fs::write(
+            spec.join("m4-fixture.md"),
+            "# 用户\nM4 fixture\n# 范围\nM4 fixture\n# 非目标\n无\n# 决策\n无\n# 开放问题\n无\n# 需求\n\
+             ## REQ-900 M4 fixture requirement\n### AC-900-01\ngiven: fixture\nwhen: checked\nthen: fixture result\n\
+             check: integration\n",
+        )?;
+        super::spec_index(tmp.path())?;
+        assert_eq!(
+            crate::proxy_replay::digest(&std::fs::read(spec.join("index.json"))?),
+            "47e589b126006785338d934aa873438424c689650c1c739591cc4482acd0590e"
+        );
+        std::fs::write(spec.join("spec.md"), "")?;
+        assert!(super::spec_index(tmp.path()).is_err());
+        Ok(())
+    }
+}

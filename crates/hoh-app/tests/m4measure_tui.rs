@@ -1375,7 +1375,12 @@ const ROUND: &str = include_str!("m4measure_t10/round.py");
 
 /// What [`ROUND`] says of one round with 40 inputs a size on the 100 MiB block, written under `HOH_M4T10_RECORD` when it is set.
 fn round(eight: &str) -> R<Value> {
-    let out = small_project_on_disk(ROUND, &[&(100u64 << 20).to_string(), "40", eight])?;
+    let inputs = if matches!(eight, "keys" | "control") {
+        "1000"
+    } else {
+        "40"
+    };
+    let out = small_project_on_disk(ROUND, &[&(100u64 << 20).to_string(), inputs, eight])?;
     if let Some(record) = std::env::var_os("HOH_M4T10_RECORD") {
         let to = Path::new(&record).join(format!("round-{eight}.json"));
         std::fs::write(to, serde_json::to_vec_pretty(&out)?)?;
@@ -1405,6 +1410,41 @@ fn round(eight: &str) -> R<Value> {
         assert_eq!(out["files"][name], *sha256, "{name}");
     }
     Ok(out)
+}
+
+/// S3-A R5. The same release round on a small approved project, including R4's eight. A control keeps
+/// the previous reader plan. Neither run is a measurement of the million-event fixture.
+#[test]
+#[ignore = "release component with two full bursts, in the test slot"]
+fn t10s3a_key_boundaries_on_the_small_project() -> R {
+    let out = round("keys")?;
+    assert_eq!(out["held"], false);
+    assert_eq!(out["focus"].as_array().map(Vec::len), Some(7));
+    let clauses = &out["record"]["clauses"];
+    let keys = &clauses["keys"];
+    assert_eq!(keys["status"], "PASS", "{keys}");
+    assert_eq!(keys["joins"], 1);
+    for size in ["80x24", "180x40"] {
+        let row = &keys["sizes"][size];
+        assert_eq!(row["tools"], json!({"started":434, "completed":433}));
+        assert_eq!(row["decisions"], 1);
+        assert_eq!(clauses["input"]["paced"][size]["inputs"], 1000);
+        assert_eq!(clauses["input"]["paced"][size]["timeouts"], 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "control for the R5 release component, in the test slot"]
+fn t10s3a_small_project_without_key_stimuli() -> R {
+    let out = round("control")?;
+    assert_eq!(out["focus"].as_array().map(Vec::len), Some(7));
+    for size in ["80x24", "180x40"] {
+        let paced = &out["record"]["clauses"]["input"]["paced"][size];
+        assert_eq!(paced["inputs"], 1000);
+        assert_eq!(paced["timeouts"], 0);
+    }
+    Ok(())
 }
 
 /// S3-A R4, the whole chain: the round's eight detaches inside its block, judged with the round's other clauses.

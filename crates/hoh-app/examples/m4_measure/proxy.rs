@@ -1491,4 +1491,19 @@ mod tests {
                           "native": null, "marker": null});
         assert_eq!(said("not json"), none);
     }
+
+    #[test]
+    fn t10s3a_boundary_is_from_the_client_event() {
+        let frame = parts::Frame {
+            id: Some("9".into()),
+            data: String::new(),
+        };
+        let row = json!({"project_id":"p","event_id":"e","kind":"public.tool_started",
+            "payload":{"task_id":"t","role_epoch":1,"spec_id":"s","native_stream":"claude",
+                       "block_id":"b","stream":"input","complete":false,"text":"not a key"}});
+        assert_eq!(
+            event_fields(&frame, Some(&row))["boundary"],
+            digest(br#"["p","e","t",1,"s","claude","b","input",false]"#)
+        );
+    }
 }
