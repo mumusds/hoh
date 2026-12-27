@@ -11,70 +11,550 @@
 //!
 //! It decides nothing: scripts/product/m4measure/slow_judge.py recomputes every number from these files.
 
-#![allow(dead_code, unused_imports)]
-use super::{R, SECOND, identity, parts, wait_until};
-use serde_json::{Value, json};
-use std::io::{Read as _, Write as _};
-use std::net::{Ipv4Addr, SocketAddrV4};
-use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use super::{Args, Host, R, SECOND, Shared, api, claim, clock, ended_count, identity, parts};
+use super::{tail_host_log, wait_file, wait_until, write_json};
+use serde_json::{Map, Value, json};
+use std::fs::{File, read_link, read_to_string};
+use std::io::{BufWriter, Read as _, Write as _};
+use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream};
+use std::os::fd::AsRawFd as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// What the slow connection asks for before it is made (the kernel holds twice as much).
 const RCVBUF: usize = 32768;
+const PAUSE_AFTER: i64 = 10 * SECOND;
+const PAUSE: i64 = 30 * SECOND;
+const SAMPLE_EVERY: i64 = SECOND / 5;
+/// A read gives up after this, so that no read is under way when the pause begins.
+const READ_TIMEOUT: Duration = Duration::from_millis(100);
 
-fn tcp_row(_table: &str, _local: SocketAddrV4, _remote: SocketAddrV4) -> Option<&str> {
-    None
+/// The connected row of /proc/net/tcp with exactly these two ends, seen from `local`.
+fn tcp_row(table: &str, local: SocketAddrV4, remote: SocketAddrV4) -> Option<&str> {
+    let end = |a: SocketAddrV4| {
+        let ip = u32::from_ne_bytes(a.ip().octets());
+        format!("{ip:08X}:{:04X}", a.port())
+    };
+    let (local, remote) = (end(local), end(remote));
+    table.lines().map(str::trim).find(|row| {
+        let mut fields = row.split_whitespace().skip(1);
+        fields.next() == Some(&local) && fields.next() == Some(&remote)
+    })
 }
 
-fn inode_of(_row: &str) -> Option<u64> {
-    None
+/// The inode of a row's socket; the kernel says 0 for one that no process has accepted yet.
+fn inode_of(row: &str) -> Option<u64> {
+    let inode = row.split_whitespace().nth(9)?.parse().ok()?;
+    (inode != 0).then_some(inode)
 }
 
+fn link(pid: &str, name: &str) -> R<String> {
+    Ok(read_link(format!("/proc/{pid}/{name}"))?
+        .to_string_lossy()
+        .into_owned())
+}
+
+/// The answer's head, its chunks and its events, fed as they come; the replay's mark (`: upto H`) when it was there.
 #[derive(Default)]
 struct Wire {
+    head: Option<Vec<u8>>,
+    open: bool,
+    chunked: parts::Chunked,
+    sse: parts::SseParser,
+    line: Vec<u8>,
     upto: Option<i64>,
 }
 
 impl Wire {
-    fn feed(&mut self, _raw: &[u8]) -> Result<Vec<parts::Frame>, String> {
-        Ok(Vec::new())
+    fn feed(&mut self, raw: &[u8]) -> Result<Vec<parts::Frame>, String> {
+        let mut head: Vec<u8>;
+        let mut body = raw;
+        if !self.open {
+            head = self.head.take().unwrap_or_default();
+            head.extend_from_slice(raw);
+            let mut headers = [httparse::EMPTY_HEADER; 32];
+            let mut response = httparse::Response::new(&mut headers);
+            let Ok(parsed) = response.parse(&head) else {
+                return Err("no HTTP answer".to_owned());
+            };
+            let httparse::Status::Complete(len) = parsed else {
+                self.head = Some(head);
+                return Ok(Vec::new());
+            };
+            let chunked = response.headers.iter().any(|h| {
+                h.name.eq_ignore_ascii_case("transfer-encoding")
+                    && h.value.eq_ignore_ascii_case(b"chunked")
+            });
+            if response.code != Some(200) || !chunked {
+                return Err(format!("status {:?}, chunked {chunked}", response.code));
+            }
+            self.open = true;
+            head.drain(..len);
+            body = &head;
+        }
+        let mut decoded = Vec::new();
+        self.chunked.feed(body, &mut decoded)?;
+        if self.upto.is_none() {
+            self.mark(&decoded);
+        }
+        self.sse.feed(&decoded)
+    }
+
+    fn mark(&mut self, decoded: &[u8]) {
+        for byte in decoded {
+            if *byte != b'\n' {
+                // A mark is a short line: of a long one its first bytes say that it is none.
+                if self.line.len() < 64 {
+                    self.line.push(*byte);
+                }
+                continue;
+            }
+            let line = std::mem::take(&mut self.line);
+            let said = std::str::from_utf8(&line)
+                .ok()
+                .and_then(|l| l.strip_prefix(": upto ")?.parse().ok());
+            if said.is_some() {
+                self.upto = said;
+                return;
+            }
+        }
     }
 }
 
+/// What a stream's reader has seen, for the others.
 #[derive(Default)]
 struct Seen {
+    open: AtomicBool,
+    last_seq: AtomicI64,
+    upto: AtomicI64,
+    markers: AtomicU64,
     first_marker_ns: AtomicI64,
+    closing: AtomicBool,
+    broken: Mutex<Option<String>>,
 }
 
 impl Seen {
     fn broken(&self) -> Option<String> {
-        None
+        self.broken.lock().map_or(None, |b| b.clone())
     }
 }
 
+/// The slow stream's one pause: `hold_ns` without a read, `after_ns` after the first complete marker that `from` saw.
 struct Pause {
     from: Arc<Seen>,
     after_ns: i64,
     hold_ns: i64,
 }
 
-struct Stream {
+struct Reader {
+    stream: TcpStream,
+    raw: BufWriter<File>,
+    log: BufWriter<File>,
     seen: Arc<Seen>,
+    pause: Option<Pause>,
+    markers: bool,
+}
+
+impl Reader {
+    fn row(&mut self, row: &Value) -> R {
+        writeln!(self.log, "{row}")?;
+        Ok(())
+    }
+
+    /// Every read until the connection ends, each with its row: when it began and returned, and its bytes or its error. A
+    /// frame's row follows the read that completed it, stamped once it is decoded and before anything is done with it.
+    fn run(&mut self) -> R {
+        let (mut wire, mut piece) = (Wire::default(), vec![0u8; 1 << 16]);
+        let (mut reads, mut frames) = (0u64, 0u64);
+        loop {
+            if let Some(p) = &self.pause {
+                let first = p.from.first_marker_ns.load(Ordering::SeqCst);
+                if first != 0 && parts::mono_ns() >= first + p.after_ns {
+                    let at = parts::mono_ns();
+                    parts::sleep_until(at + p.hold_ns)?;
+                    self.pause = None;
+                    self.row(&json!(["p", at, parts::mono_ns()]))?;
+                }
+            }
+            let begin = parts::mono_ns();
+            let got = self.stream.read(&mut piece);
+            let end = parts::mono_ns();
+            let n = match &got {
+                Ok(n) => i64::try_from(*n)?,
+                Err(e) => -i64::from(e.raw_os_error().ok_or("a read error without a number")?),
+            };
+            self.row(&json!(["r", begin, end, n]))?;
+            reads += 1;
+            let read = match got {
+                Ok(0) => return Err("the connection ended".into()),
+                Ok(n) => &piece[..n],
+                Err(e) => match e.kind() {
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => continue,
+                    _ => return Err(e.into()),
+                },
+            };
+            let found = wire.feed(read)?;
+            let stamp = parts::mono_ns();
+            self.raw.write_all(read)?;
+            self.seen.open.store(wire.open, Ordering::SeqCst);
+            for frame in &found {
+                frames += 1;
+                let id = frame.id.as_deref().ok_or("an event without an id")?;
+                let seq: i64 = id.parse()?;
+                self.row(&json!(["f", frames, seq, reads - 1, stamp]))?;
+                if self.markers {
+                    let data: Value = serde_json::from_str(&frame.data)?;
+                    if parts::parse_marker(data["payload"]["text"].as_str().unwrap_or("")).is_some()
+                    {
+                        self.seen.markers.fetch_add(1, Ordering::SeqCst);
+                        let first = &self.seen.first_marker_ns;
+                        let _ =
+                            first.compare_exchange(0, stamp, Ordering::SeqCst, Ordering::SeqCst);
+                    }
+                }
+                self.seen.last_seq.store(seq, Ordering::SeqCst);
+            }
+            if let Some(upto) = wire.upto {
+                self.seen.upto.store(upto, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// One subscription: a connection of its own, its reader's thread and what that has seen.
+struct Stream {
+    name: &'static str,
+    socket: TcpStream,
+    local: SocketAddrV4,
+    peer: SocketAddrV4,
+    /// The host's end: (its descriptor there, its inode).
+    server: Option<(String, u64)>,
+    seen: Arc<Seen>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Stream {
-    fn open(_: &Path, _: &str, _: u16, _: &str, _: Option<usize>, _: Option<Pause>) -> R<Self> {
-        Err("not written".into())
+    /// Connect, ask `request` and read on in a thread. `rcvbuf` is set before the connection is made, so its window is by it.
+    fn open(
+        dir: &Path,
+        name: &'static str,
+        port: u16,
+        request: &str,
+        rcvbuf: Option<usize>,
+        pause: Option<Pause>,
+    ) -> R<Self> {
+        let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let opened = parts::mono_ns();
+        let socket = rustix::net::socket_with(
+            rustix::net::AddressFamily::INET,
+            rustix::net::SocketType::STREAM,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )?;
+        if let Some(bytes) = rcvbuf {
+            rustix::net::sockopt::set_socket_recv_buffer_size(&socket, bytes)?;
+        }
+        rustix::net::connect(&socket, &peer)?;
+        let connected = parts::mono_ns();
+        let held = rustix::net::sockopt::socket_recv_buffer_size(&socket)?;
+        let mut stream = TcpStream::from(socket);
+        let std::net::SocketAddr::V4(local) = stream.local_addr()? else {
+            return Err("not an IPv4 connection".into());
+        };
+        stream.set_read_timeout(Some(READ_TIMEOUT))?;
+        stream.write_all(request.as_bytes())?;
+        let fd = stream.as_raw_fd();
+        let inode: u64 = link("self", &format!("fd/{fd}"))?
+            .trim_start_matches("socket:[")
+            .trim_end_matches(']')
+            .parse()?;
+        let path = request.split(' ').nth(1).unwrap_or_default();
+        let ends = |a: SocketAddrV4| json!([a.ip().to_string(), a.port()]);
+        let header = json!({"stream": name, "path": path, "local": ends(local), "peer": ends(peer), "fd": fd,
+            "inode": inode, "rcvbuf_asked": rcvbuf, "rcvbuf": held, "opened_mono_ns": opened,
+            "connected_mono_ns": connected});
+        let seen = Arc::new(Seen::default());
+        let new = |ext: &str| File::create_new(dir.join(format!("{name}.{ext}")));
+        let mut reader = Reader {
+            stream: stream.try_clone()?,
+            raw: BufWriter::new(new("bin")?),
+            log: BufWriter::new(new("jsonl")?),
+            seen: seen.clone(),
+            pause,
+            markers: name == "fast",
+        };
+        reader.row(&header)?;
+        let thread = std::thread::Builder::new()
+            .name(format!("m4-{name}"))
+            .spawn(move || {
+                let ended = reader.run().err().map(|e| e.to_string());
+                let closing = reader.seen.closing.load(Ordering::SeqCst);
+                let kept = reader.raw.flush().and_then(|()| reader.log.flush());
+                let why = kept.err().map(|e| e.to_string());
+                if let Ok(mut broken) = reader.seen.broken.lock() {
+                    *broken = why.or(ended.filter(|_| !closing));
+                }
+            })?;
+        Ok(Self {
+            name,
+            socket: stream,
+            local,
+            peer,
+            server: None,
+            seen,
+            thread: Some(thread),
+        })
     }
-    fn find_server_end(&mut self, _host: &Value) -> R {
-        Err("not written".into())
+
+    /// The host's end of this connection: the row seen from the other side, and the host's descriptor that has its socket.
+    fn find_server_end(&mut self, host: &Value) -> R {
+        let end = parts::mono_ns() + 5 * SECOND;
+        loop {
+            let table = read_to_string("/proc/net/tcp")?;
+            if let Some(inode) = tcp_row(&table, self.peer, self.local).and_then(inode_of) {
+                let wanted = format!("socket:[{inode}]");
+                for entry in std::fs::read_dir(format!("/proc/{}/fd", host["pid"]))? {
+                    let fd = entry?.file_name().to_string_lossy().into_owned();
+                    if link(&host["pid"].to_string(), &format!("fd/{fd}"))
+                        .is_ok_and(|l| l == wanted)
+                    {
+                        self.server = Some((fd, inode));
+                        return Ok(());
+                    }
+                }
+            }
+            if parts::mono_ns() > end {
+                return Err(format!("{}: the host does not hold its end", self.name).into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
-    fn close(&mut self) {}
+
+    /// One sample's part of this stream: both rows of `table`, what both descriptors are now, the bytes nobody has read.
+    fn ends(&self, table: &str, host: &str, unread: u64) -> R<Value> {
+        let (fd, _) = self.server.as_ref().ok_or("no host's end")?;
+        Ok(json!({
+            "client": tcp_row(table, self.local, self.peer), "server": tcp_row(table, self.peer, self.local),
+            "client_link": link("self", &format!("fd/{}", self.socket.as_raw_fd()))?,
+            "server_link": link(host, &format!("fd/{fd}"))?, "unread": unread,
+        }))
+    }
+
+    /// End the connection and wait for its reader, whose files are whole then.
+    fn close(&mut self) {
+        self.seen.closing.store(true, Ordering::SeqCst);
+        let _ = self.socket.shutdown(Shutdown::Both);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
-fn sample(_n: usize, _host: &Value, _fast: &Stream, _slow: &Stream) -> R<Value> {
-    Err("not written".into())
+/// What the kernel says of the pair's connections now, between two stamps; nothing here takes a byte from them.
+fn sample(n: usize, host: &Value, fast: &Stream, slow: &Stream) -> R<Value> {
+    let pid = host["pid"].to_string();
+    let begin = parts::mono_ns();
+    let table_from = parts::mono_ns();
+    let table = read_to_string("/proc/net/tcp")?;
+    let table_to = parts::mono_ns();
+    let unread = |s: &Stream| rustix::io::ioctl_fionread(&s.socket);
+    let (of_fast, of_slow) = (unread(fast)?, unread(slow)?);
+    let unread_to = parts::mono_ns();
+    let of_host = identity(u32::try_from(host["pid"].as_u64().ok_or("a pid")?)?)?;
+    Ok(json!({
+        "n": n, "begin": begin, "table": [table_from, table_to], "unread": [table_to, unread_to], "host": of_host,
+        "net": [link("self", "ns/net")?, link(&pid, "ns/net")?], "fast": fast.ends(&table, &pid, of_fast)?,
+        "slow": slow.ends(&table, &pid, of_slow)?, "end": parts::mono_ns(),
+    }))
+}
+
+struct Pair {
+    dir: PathBuf,
+    host: Host,
+    identity: Value,
+    run: String,
+    count: u64,
+    rate: u64,
+    record: Map<String, Value>,
+}
+
+pub(super) fn run(args: &Args) -> R<i32> {
+    let dir = PathBuf::from(args.get("dir")?);
+    let project = PathBuf::from(args.get("project")?);
+    let info: Value = serde_json::from_slice(&std::fs::read(project.join(".hoh/host.json"))?)?;
+    let token = info["token"].as_str().ok_or("host.json has no token")?;
+    let given = json!({"pid": args.num::<u32>("host-pid")?, "start_time": args.get("host-start")?});
+    let me = identity(std::process::id())?;
+    let mut pair = Pair {
+        dir: dir.clone(),
+        host: Host {
+            port: u16::try_from(info["port"].as_u64().ok_or("host.json has no port")?)?,
+            token: token.to_owned(),
+        },
+        identity: given.clone(),
+        run: args.get("run")?.to_owned(),
+        count: args.num("count")?,
+        rate: args.num("rate")?,
+        record: Map::new(),
+    };
+    if info["pid"] != given["pid"] || identity(args.num("host-pid")?)? != given {
+        return Err("host.json is another host's".into());
+    }
+    write_json(&dir.join("ready.json"), &me)?;
+    wait_file(&dir.join("release"), Duration::from_secs(60))?;
+    for (key, value) in [
+        ("execution", json!(args.get("exec")?)),
+        ("run", json!(pair.run)),
+        ("host", given),
+        ("client", me),
+        ("clock", clock()?),
+    ] {
+        pair.note(key, value);
+    }
+    let shared = Arc::new(Shared {
+        load_start_ns: AtomicI64::new(0),
+        ended: Mutex::new(Vec::new()),
+        stop: AtomicBool::new(false),
+    });
+    let tail = tail_host_log(project.join(".hoh/host.log"), shared.clone())?;
+    let mut streams = Vec::new();
+    let error = pair.measure(&shared, &mut streams).err();
+    // Whatever stopped it, its connections end and their files are whole.
+    for stream in &mut streams {
+        stream.close();
+    }
+    shared.stop.store(true, Ordering::SeqCst);
+    let _ = tail.join();
+    pair.note("error", json!(error.as_ref().map(ToString::to_string)));
+    let lines = shared.ended.lock().map_err(|_| "log lock")?.clone();
+    pair.note("stream_ended", json!(lines));
+    write_json(&dir.join("result.json"), &Value::Object(pair.record))?;
+    Ok(i32::from(error.is_some()))
+}
+
+impl Pair {
+    fn note(&mut self, key: &str, value: Value) {
+        self.record.insert(key.to_owned(), value);
+    }
+
+    /// The Run's watermark as getRun says it now.
+    fn watermark(&mut self, key: &str) -> R<i64> {
+        let (status, snapshot) = api(&self.host, "GET", &format!("/v1/runs/{}", self.run), None)?;
+        let watermark = snapshot["watermark"].as_i64().filter(|_| status == 200);
+        let watermark = watermark.ok_or_else(|| format!("getRun for {key}: {status}"))?;
+        self.note(
+            key,
+            json!({"watermark": watermark, "mono_ns": parts::mono_ns()}),
+        );
+        Ok(watermark)
+    }
+
+    fn subscribe(&self, name: &'static str, after: i64, pause: Option<Pause>) -> R<Stream> {
+        let request = format!(
+            "GET /v1/events?after={after} HTTP/1.1\r\nHost: {}\r\nX-HoH-Token: {}\r\nAccept: text/event-stream\r\n\r\n",
+            self.host.host_header(),
+            self.host.token
+        );
+        let rcvbuf = pause.is_some().then_some(RCVBUF);
+        Stream::open(&self.dir, name, self.host.port, &request, rcvbuf, pause)
+    }
+
+    fn measure(&mut self, shared: &Arc<Shared>, streams: &mut Vec<Stream>) -> R {
+        let after = self.watermark("after")?;
+        streams.push(self.subscribe("fast", after, None)?);
+        let pause = Pause {
+            from: streams[0].seen.clone(),
+            after_ns: PAUSE_AFTER,
+            hold_ns: PAUSE,
+        };
+        streams.push(self.subscribe("slow", after, Some(pause))?);
+        for stream in streams.iter_mut() {
+            stream.find_server_end(&self.identity)?;
+        }
+        healthy(streams, 30, |s| {
+            s.iter().all(|s| s.seen.open.load(Ordering::SeqCst))
+        })?;
+        write_json(&self.dir.join("streams.json"), &json!({"after": after}))?;
+        // The load is the caller's; its first complete marker on the fast stream is where the pair's clock starts.
+        let first = |s: &[Stream]| s[0].seen.first_marker_ns.load(Ordering::SeqCst);
+        healthy(streams, 180, |s| first(s) != 0)?;
+        self.pressure(streams, first(streams))?;
+        let length = i64::try_from(self.count / self.rate)?;
+        healthy(streams, length + 60, |s| {
+            s[0].seen.markers.load(Ordering::SeqCst) >= self.count
+        })?;
+        write_json(&self.dir.join("loaded.json"), &json!({}))?;
+        wait_file(&self.dir.join("settled"), Duration::from_secs(180))?;
+        self.watermark("h")?;
+        let e = self.watermark("e")?;
+        let through = |s: &[Stream]| {
+            s.iter()
+                .all(|s| s.seen.last_seq.load(Ordering::SeqCst) >= e)
+        };
+        healthy(streams, 60, through)?;
+        streams.push(self.subscribe("reference", after, None)?);
+        streams[2].find_server_end(&self.identity)?;
+        healthy(streams, 60, |s| {
+            through(s) && s[2].seen.upto.load(Ordering::SeqCst) >= e
+        })?;
+        let ends: Map<String, Value> = streams
+            .iter()
+            .filter_map(|s| {
+                let (fd, inode) = s.server.as_ref()?;
+                Some((s.name.to_owned(), json!({"fd": fd, "inode": inode})))
+            })
+            .collect();
+        self.note("server", Value::Object(ends));
+        let mut closes = Vec::new();
+        for i in [2, 0, 1] {
+            let (stream, baseline) = (&mut streams[i], ended_count(shared));
+            let at = parts::mono_ns();
+            stream.close();
+            let line = claim(shared, baseline);
+            closes.push(json!({"stream": stream.name, "closed_mono_ns": at, "baseline": baseline,
+                "line": line.as_ref().map(|(l, _)| l), "line_mono_ns": line.as_ref().map(|(_, at)| at)}));
+        }
+        self.note("closes", json!(closes));
+        // A line that nobody of the pair wrote would be here by now.
+        std::thread::sleep(Duration::from_millis(200));
+        self.watermark("end")?;
+        self.note(
+            "host_after",
+            identity(self.identity["pid"].to_string().parse()?)?,
+        );
+        Ok(())
+    }
+
+    /// A sample each 200 ms on the absolute clock, from half a second before the pause until three seconds after it.
+    fn pressure(&self, streams: &[Stream], first: i64) -> R {
+        let mut out = BufWriter::new(File::create_new(self.dir.join("pressure.jsonl"))?);
+        let from = first + PAUSE_AFTER - SECOND / 2;
+        let count = (PAUSE + 7 * SECOND / 2) / SAMPLE_EVERY;
+        for n in 0..count {
+            parts::sleep_until(from + n * SAMPLE_EVERY)?;
+            let row = sample(
+                usize::try_from(n)?,
+                &self.identity,
+                &streams[0],
+                &streams[1],
+            )?;
+            writeln!(out, "{row}")?;
+        }
+        out.flush()?;
+        Ok(())
+    }
+}
+
+/// Wait for `done`; a stream that broke meanwhile ends the wait.
+fn healthy(streams: &[Stream], seconds: i64, done: impl Fn(&[Stream]) -> bool) -> R {
+    let broken = || {
+        let mut all = streams.iter().map(|s| (s.name, s.seen.broken()));
+        all.find_map(|(name, why)| Some(format!("{name}: {}", why?)))
+    };
+    wait_until(|| broken().is_some() || done(streams), seconds)?;
+    broken().map_or(Ok(()), |why| Err(why.into()))
 }
 
 #[cfg(test)]

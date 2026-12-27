@@ -4,7 +4,7 @@ The records are synthetic, in the shape `m4_measure slow` writes: a load of 10,0
 where the design has 8192), read by a fast stream 20 ms after each emit and by a slow one that stops for 30 s, a reference
 replay, the kernel's samples and the three closes. Each case below changes one thing in them. Nothing here is measurement
 evidence, and no test name carries a TEST id."""
-import copy, gzip, hashlib, json, sys, tempfile, unittest
+import copy, gzip, hashlib, json, sys, tempfile, time, unittest
 from pathlib import Path
 from helpers import ROOT
 
@@ -323,7 +323,7 @@ class SlowJudge(unittest.TestCase):
             return lambda made: made.streams[name].header.update(what)
         self.one(header('fast', path=f'/v1/events?after={A}&run_id={RUN}'), 'FOREIGN', source='fast', field='path')
         self.one(header('slow', path=f'/v1/events?after={A + 1}'), 'FOREIGN', source='slow', field='path')
-        self.one(header('slow', local=['127.0.0.1', LOCAL['fast']]), 'FOREIGN', source='slow', field='local')
+        self.one(header('slow', local=['127.0.0.1', LOCAL['fast']]), 'FOREIGN', field='local')
         self.one(header('slow', rcvbuf_asked=None), 'FOREIGN', source='slow', field='rcvbuf')
         self.one(header('fast', connected_mono_ns=START), 'CLOCK_ORDER', source='fast')
         self.one(lambda made: made.streams['slow'].raw.__setitem__(slice(9, 12), b'403'), 'MALFORMED', source='slow')
@@ -357,6 +357,8 @@ class SlowJudge(unittest.TestCase):
             s = made.streams['slow']
             i = s.rows.index(['p', *made.pause])
             s.rows.insert(i + 1, ['r', made.pause[0] + 5 * S, made.pause[0] + 5 * S + 1000, -11])
+            for row in s.rows[i + 2:]:
+                row[3] += row[0] == 'f'
         self.one(read, 'READ_IN_PAUSE')
 
     def test_bytes_that_no_read_accounts_for_are_a_drain(self):
@@ -436,6 +438,11 @@ class SlowJudge(unittest.TestCase):
             for s in made.pressure[60:]:
                 s['slow'].update(server=s['slow']['server'].replace(' 602 ', ' 777 '), server_link='socket:[777]')
         self.one(reused, 'FOREIGN', source='pressure')
+
+        def row(made):                   # another socket's row between the same ports, the descriptors as they were
+            for s in made.pressure[60:]:
+                s['slow']['server'] = s['slow']['server'].replace(' 602 ', ' 777 ')
+        self.one(row, 'FOREIGN', source='pressure', side='server')
         self.one(lambda made: made.pressure[80]['host'].update(start_time='21'), 'FOREIGN', source='pressure')
         self.one(lambda made: made.pressure[80].update(net=[NETNS, 'net:[1]']), 'FOREIGN', source='pressure')
         self.one(lambda made: made.pressure.pop(80), 'MISSING', source='pressure')
@@ -451,6 +458,12 @@ class SlowJudge(unittest.TestCase):
             made.result['stream_ended'].insert(2, list(made.result['stream_ended'][1]))
         self.one(another, 'CLOSE')
         self.one(lambda made: made.result['stream_ended'].append(list(made.result['stream_ended'][2])), 'CLOSE')
+
+        def crossed(made):               # the second close claims the third line of the log, the third one the second
+            log, closes = made.result['stream_ended'], made.result['closes']
+            log[1], log[2] = log[2], log[1]
+            closes[1]['baseline'], closes[2]['baseline'] = 2, 1
+        self.one(crossed, 'CLOSE')
         self.one(lambda made: made.result['closes'][1].update(line=None, line_mono_ns=None), 'CLOSE')
         self.one(lambda made: made.result['closes'].reverse(), 'CLOSE')
 
@@ -543,6 +556,88 @@ class SlowRecord(unittest.TestCase):
         (at / 'record.json').write_text(json.dumps(again))
         refused('a packed file that holds more than was collected')
         self.assertEqual(slow_judge.read(self.evidence, DESIGN)['status'], 'PASS')
+
+
+class FakePrivate:
+    """The private manager's part of a pair: its launcher starts nothing, and what the client would leave is there at once."""
+
+    def __init__(self, root, leaves):
+        self.root, self.exec_id, self.leaves, self.said = root, 'x1', leaves, []
+
+    def launcher(self, name, argv, cwd, files, owner):
+        self.argv = [str(a) for a in argv]
+        owner.register('unit', name, stop=lambda: self.said.append('client stopped'), ended=lambda: True)
+        for file, raw in self.leaves.items():
+            (files / file).write_bytes(raw)
+        return dict(exit_file=str(files / 'driver.exit'))
+
+    def driver_readback(self, _launch, pid):
+        self.said.append(f'client {pid} read back')
+
+
+class SlowRound(unittest.TestCase):
+    """The entry around a client that is not there: the order of its steps, and a record on every path that began."""
+    CLIENT = {'ready.json': b'{"pid": 300}', 'streams.json': b'{}', 'loaded.json': b'{}', 'driver.exit': b'0\n'}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='m4t10-slow-')
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def measured(self, leaves, start=None, finish=None):
+        import owned, slow_round
+        from deadline import Deadline
+        self.p = p = FakePrivate(self.root, leaves)
+
+        def ended():
+            p.said.append('the load settled')
+            return {k: WHOLE.load[k] for k in ('asked', 'seen', 'record', 'ledger')}
+
+        def begun():
+            p.said.append('the load started')
+            return ATTEMPT, finish or ended
+        with owned.Owned('test-slow') as ledger:
+            try:
+                return slow_round.measure(p, ledger, self.root / 'ev', Deadline.after(20), run=RUN, start=start or begun,
+                                          host=dict(project=self.root, pid=200, start_time=20, exe='/b/m4_measure'))
+            finally:
+                p.said.append('returned')
+
+    def record(self):
+        return json.loads((self.root / 'ev/m4/t10-slow/record.json').read_text())['record']
+
+    def test_the_load_starts_after_the_streams_and_is_bound_with_them(self):
+        begun = time.monotonic_ns()
+        got = self.measured({**self.CLIENT, **{k: v for k, v in WHOLE.files().items() if k != 'load.json'}})
+        self.assertEqual(self.p.said, ['client 300 read back', 'the load started', 'the load settled', 'client stopped', 'returned'])
+        self.assertEqual(self.record()['clause'], got)
+        self.assertEqual((got['code'], got['field']), ('FOREIGN', 'asked'), "the synthetic load's 64 bytes are not the design's")
+        load = json.loads((self.root / 'ev/m4/t10-slow/load.json').read_text())
+        self.assertTrue(begun < load['asked_mono_ns'] < time.monotonic_ns(), 'the moment just before the load was asked for')
+        self.assertEqual((load['attempt'], load['run'], load['ledger']), (ATTEMPT, RUN, WHOLE.load['ledger']))
+        self.assertEqual(self.p.argv[self.p.argv.index('--count') + 1], '10000')
+        self.assertEqual(slow_judge.read(self.root / 'ev'), got)
+
+    def test_a_client_that_ends_early_starts_no_load(self):
+        import setup
+        leaves = {'ready.json': self.CLIENT['ready.json'], 'driver.exit': b'1\n', 'result.json': b'{"error": "slow: refused"}'}
+        with self.assertRaisesRegex(setup.StepFailed, 'slow: refused'):
+            self.measured(leaves)
+        self.assertEqual(self.p.said, ['client 300 read back', 'client stopped', 'returned'])
+        self.assertEqual(self.record()['clause'], dict(status='NOT_RUN', reason='SLOW_ROUND', cause='StepFailed', step='streams.json'))
+        self.assertEqual(slow_judge.read(self.root / 'ev')['status'], 'FAIL', 'a pair that was not seen is never read as one')
+
+    def test_what_the_load_raises_is_raised_again_after_the_client_ended(self):
+        def interrupted():
+            raise KeyboardInterrupt
+        for i, kw in enumerate((dict(start=interrupted), dict(finish=interrupted))):
+            with self.subTest(i):
+                self.root = Path(self.tmp.name) / str(i)
+                self.root.mkdir()
+                with self.assertRaises(KeyboardInterrupt):
+                    self.measured(self.CLIENT, **kw)
+                self.assertEqual(self.p.said[-2:], ['client stopped', 'returned'])
+                self.assertEqual(self.record()['clause']['cause'], 'KeyboardInterrupt')
 
 
 if __name__ == '__main__':
