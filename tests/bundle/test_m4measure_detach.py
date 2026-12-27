@@ -749,8 +749,9 @@ class T10S3AOwedStops(unittest.TestCase):
         return state, stop, lambda: state.ended
 
     def test_t10s3a_a_cut_stop_is_owed_and_a_made_one_is_not(self):
-        # The bound's Late comes in a stop as a signal does; an ordinary error is a stop that came back: it is not made again.
-        for error, raised, stops in ((release.Interrupted(15), True, 2), (deadline.Late('bound'), False, 2), (OSError('no'), False, 1)):
+        # The bound's Late comes in a stop as a signal does: the next close makes it again. After an ordinary error what is alive is
+        # stopped once more in the same close. What read back ended is stopped no more.
+        for error, raised, first in ((release.Interrupted(15), True, 1), (deadline.Late('bound'), False, 1), (OSError('no'), False, 2)):
             with self.subTest(error=type(error).__name__):
                 ledger = owned.Owned('t')
                 made, stop, ended = self.cuts(OSError(), times=0)
@@ -762,13 +763,13 @@ class T10S3AOwedStops(unittest.TestCase):
                         ledger.close()
                 else:
                     ledger.close()
-                self.assertEqual((made.stops, cut.stops, cut.ended), (1, 1, False))
+                self.assertEqual((made.stops, cut.stops, cut.ended), (1, first, first == 2))
                 rows = ledger.close()
-                self.assertEqual((made.stops, cut.stops, cut.ended), (1, stops, stops == 2))
-                self.assertEqual([r['ended'] for r in rows], [True, stops == 2])
+                self.assertEqual((made.stops, cut.stops, cut.ended), (1, 2, True))
+                self.assertEqual([r['ended'] for r in rows], [True, True])
                 self.assertIn(type(error).__name__, rows[1]['stop_error'])
                 ledger.close()
-                self.assertEqual((made.stops, cut.stops), (1, stops))
+                self.assertEqual((made.stops, cut.stops), (1, 2))
 
     def test_t10s3a_a_cut_stop_whose_resource_ended_all_the_same_is_owed_no_more(self):
         ledger, state = owned.Owned('t'), types.SimpleNamespace(stops=0)
@@ -1046,6 +1047,53 @@ class T10S3AOwedStops(unittest.TestCase):
         self.assertEqual(([r['ended'] for r in ledger.close()], state.stops, ledger.owed()), ([False, True], 1, True))
         self.assertEqual(([r['ended'] for r in ledger.close()], state.stops, ledger.owed()), ([True, True], 2, False))
 
+    def test_t10s3p3_r401_a_stop_settles_nothing_until_its_thing_reads_ended(self):
+        # Every close stops it again. The close of the top alone makes one more try, where the stop failed and the thing reads alive;
+        # what stands beside it and was stopped well is not stopped with it.
+        for name, answer, reads, tries in (
+                ('the manager refused it', dict(stop_exit=1), False, 2), ('it says it is not ok', dict(ok=False), False, 2),
+                ('it raised', OSError('no'), False, 2), ('it was refused, and nobody says of the thing', dict(stop_exit=1), None, 1),
+                ('it came back well', dict(stop_exit=0, ok=True), False, 1), ('the bound cut it', deadline.Late('bound'), False, 1)):
+            with self.subTest(name):
+                ledger, stops = owned.Owned('t'), []
+                kid = ledger.child('kid').child('of it')
+
+                def stop():
+                    stops.append('u')
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+                kid.register('unit', 'u', stop=stop, ended=lambda: reads)
+                kid.register('unit', 'beside', stop=lambda: stops.append('beside'), ended=lambda: False)
+                kid.close()
+                self.assertEqual((stops.count('u'), stops.count('beside')), (1, 1))
+                for close in (1, 2):
+                    rows = ledger.close()
+                    self.assertEqual((stops.count('u'), stops.count('beside')), (1 + close * tries, 1 + close))
+                    self.assertEqual(([r['ended'] for r in rows], ledger.owed()), ([reads, False], True))
+
+    def test_t10s3p3_r401_what_the_last_readback_makes_due_is_stopped_alone(self):
+        # The launcher ends as everything is read for the last time: its scope is stopped once more, not what stands beside it.
+        ledger, stops, back = owned.Owned('t'), [], []
+        kid = ledger.child('kid')
+        scope = kid.register('scope', 'scope', stop=lambda: stops.append('scope'), ended=lambda: stops.count('scope') > 1)
+        kid.register('unit', 'beside', stop=lambda: stops.append('beside'), ended=lambda: False)
+        kid.register('unit', 'launcher', stop=lambda: stops.append('launcher'), ended=lambda: bool(back), creates=[scope], stop_s=0.05)
+        readback = ledger.readback
+        with mock.patch.object(ledger, 'readback', side_effect=lambda *a: (back.append(1), readback(*a))):
+            rows = ledger.close()
+        self.assertEqual([r['ended'] for r in rows], [True, False, True])
+        self.assertEqual([stops.count(n) for n in ('scope', 'beside', 'launcher')], [2, 1, 1])
+
+    def test_t10s3p3_r401_a_good_stop_does_not_hide_the_one_that_failed(self):
+        # tui_round.prove judges every answer of the host's stops: the second one failed, the third did it.
+        ledger, stops, reads = owned.Owned('t'), [], []
+        answers = [dict(ok=True, stop_exit=0), dict(ok=False, stop_exit=1), dict(ok=True, stop_exit=0)]
+        host = ledger.register('host', 'h', stop=lambda: (stops.append(1), answers[len(stops) - 1])[1], ended=lambda: len(stops) > 2)
+        ledger.register('client', 'c', stop=lambda: None, ended=lambda: (reads.append(1), len(reads) > 1)[1], creates=[host], stop_s=0)
+        row = ledger.close()[0]
+        self.assertEqual((len(stops), row['ended'], row['stop'], row['restop']), (3, True, *answers[:2]))
+
     def test_t10s3p3_r401_a_ledger_that_is_open_can_still_make_something(self):
         # What it can make was stopped early, before anything was in it: that is not its end.
         ledger, live, stops = owned.Owned('t'), set(), []
@@ -1115,15 +1163,17 @@ class T10S3AOwedStops(unittest.TestCase):
         other.join(10)
         self.assertEqual([(r['kind'], r['ended']) for r in ledger.close()], [('unit', True)])
 
-    def swept(self, which, at, clock, late, makes, closes, lose=False, bound=None):
+    def swept(self, which, at, clock, late, makes, closes, lose=False, bound=None, error=None):
         """One tree of ledgers whose `which` is closed with a cut at line event `at` of owned.py (None: none), then the parent of all
         closed by `closes`: (the line events of the first close, what is wrong after the second). `late`: the creators end only after
         their `stop_s`, two stops raise once though they took hold, and a creator's first readback raises (T10S3P3-R-351); `makes`:
         a creator makes its thing as it ends, so after that one's first stop (T10S3P3-R-302); `lose`: a creator that was read ended
-        gives no answer from then on; `bound`: the so many-th stop of all does nothing but raise the bound's Late (T10S3P3-R-401)."""
+        gives no answer from then on; `bound`: the so many-th stop of all does nothing but raise `error` (T10S3P3-R-401). Wrong too:
+        a stop of what is over, and a second one in one close, but for its makers' end since, or once for an error in the top's."""
         root = owned.Owned('round')
         kid = root.child('eight')
-        driver, wrong, live, ends, duties, done = kid.child('driver'), [], set(), {}, {}, set()
+        driver, wrong, live, ends, duties = kid.child('driver'), [], set(), {}, {}
+        made, failed, tried, top = {}, set(), set(), [which == 'parent']      # of the close that runs: how each stop began, what it came to
         raises, unread = ({'scope', 'log'}, {'launcher'}) if late else (set(), set())
         things, stops, read = {'launcher': 'scope', 'maker': 'unit'}, [], set()
 
@@ -1140,12 +1190,19 @@ class T10S3AOwedStops(unittest.TestCase):
         def leaf(ledger, name, creates=(), creators=lambda: ()):
             def stop():
                 stops.append(name)
-                if name in done:
-                    wrong.append(f'{name} stopped again')
+                if duties[name].over is not None:
+                    wrong.append(f'{name} stopped after its end')
+                since = all(d.over is not None for d in creators())
+                if name in made and since == made[name]:
+                    if not top[0] or name not in failed or name in tried:
+                        wrong.append(f'{name} stopped again')
+                    tried.add(name)
+                made[name] = since
+                failed.discard(name)
                 if len(stops) == bound:
-                    raise deadline.Late('bound')
-                if all(d.over is not None for d in creators()):
-                    done.add(name)
+                    failed.update({name} if isinstance(error, OSError) else ())
+                    raise error
+                failed.update({name} & raises)
                 tick()
                 if name in things:
                     ends.setdefault(name, clock.at + (0.3 if late else 0))
@@ -1182,6 +1239,11 @@ class T10S3AOwedStops(unittest.TestCase):
             wrong.append(f'not cut: {cut!r}')
         slept, before, stopped = clock.slept, len(lines), len(stops)
         tick()
+        if isinstance(error, OSError) and top[0] and not late:      # the top's one close has nobody after it
+            wrong += [f'{name} left alive by a refusal' for name in sorted(live)]
+        top[0] = True
+        for of_a_close in (made, failed, tried):
+            of_a_close.clear()
         if live and owned.all_ended(root.rows()):
             wrong.append(f'ended, say the rows of the cut close, and alive are {sorted(live)}')
         try:
@@ -1218,9 +1280,10 @@ class T10S3AOwedStops(unittest.TestCase):
                                 break                           # sampled: the lines of this scene are cut for one next closer
                             for why in self.swept(which, at, clock, late, makes, closes, lose)[1]:
                                 bad.setdefault(why, set()).add(line)
-                        for bound in range(1, stops + 1):       # T10S3P3-R-401: the bound's own cut, inside each stop
-                            for why in self.swept(which, None, clock, late, makes, closes, lose, bound)[1]:
-                                bad.setdefault(why, set()).add(('bound', bound))
+                        # T10S3P3-R-401: the bound's own cut inside each stop, and a refusal of each.
+                        for bound, error in itertools.product(range(1, stops + 1), (deadline.Late('bound'), OSError('refused'))):
+                            for why in self.swept(which, None, clock, late, makes, closes, lose, bound, error)[1]:
+                                bad.setdefault(why, set()).add((type(error).__name__, bound))
                         self.assertEqual({why: sorted(at) for why, at in bad.items()}, {})
         # T10S3P3-R-351: the second pass, a stop and a readback that raised were cut as well.
         for late, lines in text.items():
@@ -1317,6 +1380,17 @@ class T10S3ARoundsLastClose(unittest.TestCase):
                 self.assertEqual({r['identity']: r['ended'] for r in ledger.rows()}[self.DRIVER], True if proven else None)
                 self.assertEqual(any(f.startswith('RESOURCES_NOT_ENDED') for f in this.failures), not proven)
 
+    def test_t10s3p3_r401_a_stop_refused_after_the_launchers_end_is_made_again_by_the_rounds_one_close(self):
+        # The manager refuses in its answer (`stop_exit`), it raises nothing. The eight's own close stops the scope once, the round's
+        # tries once more what failed and is alive, and then says so.
+        for name, stops, left in (('once', ('refused', 'done'), False), ('twice', ('refused', 'refused', 'done'), False),
+                                  ('always', ('refused', 'refused', 'refused'), True)):
+            with self.subTest(name):
+                live, made, this, ledger = self.ended(lambda m: True, stops)
+                self.assertEqual((live, made), ({self.DRIVER} if left else set(), len(stops)))
+                self.assertEqual({r['identity']: r['ended'] for r in ledger.rows()}[self.DRIVER], not left)
+                self.assertEqual(any(f.startswith('RESOURCES_NOT_ENDED') for f in this.failures), left)
+                self.assertEqual(ledger.owed(), left)
 
     def silent(self, call_s, closed):
         """The seconds of the round's top close when the manager answers nothing from the eight's attach on, each call failing after
