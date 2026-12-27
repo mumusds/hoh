@@ -62,15 +62,29 @@ impl Met {
 
 /// The run's window holds `before`; `prepare` selects the block `chosen` in it; the connection is renewed
 /// ([`App::reset_blocks`], what `connection.reconnect` and the bootstrap do); the window that came back holds
-/// `came_back` at watermark `h`; the host's exact read of the bookmark's event answers `exact` (its items with 200,
-/// or that error status). Runs until the anchor read is answered.
+/// `came_back` at watermark `h`; the host's exact read of the bookmark's event answers `exact`: its items with 200,
+/// that error status, or `None`: nothing is asked, the window that came back knows the block (DC-T04-PRE R1: the old
+/// version is not read). Runs until the block or its loss is known.
 fn renewed(
     before: Vec<Value>,
     chosen: &str,
     prepare: impl FnOnce(&mut App),
     came_back: Vec<Value>,
     h: i64,
-    exact: Result<Vec<Value>, u16>,
+    exact: Option<Result<Vec<Value>, u16>>,
+) -> R<(Met, App)> {
+    renewed_while(before, chosen, prepare, came_back, h, exact, |_| ())
+}
+
+/// [`renewed`], and `meanwhile` comes between the anchor read's request and its answer.
+fn renewed_while(
+    before: Vec<Value>,
+    chosen: &str,
+    prepare: impl FnOnce(&mut App),
+    came_back: Vec<Value>,
+    h: i64,
+    exact: Option<Result<Vec<Value>, u16>>,
+    meanwhile: impl FnOnce(&mut App),
 ) -> R<(Met, App)> {
     let (_dir, mut app) = app()?;
     let peer = Peer::new()?;
@@ -83,49 +97,61 @@ fn renewed(
     );
     app.reset_blocks();
     app.install_window(window(h, came_back));
+    let _ = screen(&app, 120, 30);
     pages::poll(&mut app, &peer.conn);
-    let (mut socket, path) = peer.accept()?;
-    assert!(
-        path.starts_with("/v1/runs/R/events?") && path.contains("limit=1"),
-        "the bookmark's event is not read back exactly: {path}"
-    );
-    match exact {
-        Ok(items) => reply(
-            &mut socket,
-            200,
-            json!({"items":items,"watermark":10,"next_cursor":null}),
-        )?,
-        Err(status) => reply(
-            &mut socket,
-            status,
-            json!({"code":"ARTIFACT_NOT_FOUND","message":"event 10 is gone","retryable":false}),
-        )?,
-    }
-    let settled = |app: &App| {
-        app.blocks.anchored().is_some()
-            || app
-                .notices()
-                .iter()
-                .any(|line| line.contains("锚点") || line.contains("暂不可用"))
-    };
-    let start = Instant::now();
-    while !settled(&app) {
-        pages::poll(&mut app, &peer.conn);
+    if let Some(exact) = exact {
+        let (mut socket, path) = peer.accept()?;
         assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "the anchor read was not taken in (harness)"
+            path.starts_with("/v1/runs/R/events?") && path.contains("limit=1"),
+            "the bookmark's event is not read back exactly: {path}"
         );
-        std::thread::sleep(Duration::from_millis(2));
+        meanwhile(&mut app);
+        // The page of one exact event is pinned at that event.
+        let seq = path.split("watermark=").nth(1).ok_or("no watermark")?;
+        let seq: i64 = seq.split('&').next().ok_or("no watermark")?.parse()?;
+        match exact {
+            Ok(items) => reply(
+                &mut socket,
+                200,
+                json!({"items":items,"watermark":seq,"next_cursor":null}),
+            )?,
+            Err(status) => reply(
+                &mut socket,
+                status,
+                json!({"code":"ARTIFACT_NOT_FOUND","message":"event 10 is gone","retryable":false}),
+            )?,
+        }
+        let start = Instant::now();
+        while !pages::poll(&mut app, &peer.conn) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the anchor read was not taken in (harness)"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    } else {
+        // A read in its own thread connects within this time.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            matches!(peer.listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "the old version of a block that is known by a newer one is read"
+        );
     }
+    let told = |app: &App| -> Vec<String> {
+        // `提示：` is the word of a clamped offset and of a lost block inside one attachment.
+        let words = ["锚点", "暂不可用", "提示："];
+        let notices = app.notices().into_iter();
+        notices
+            .filter(|line| words.iter().any(|word| line.contains(word)))
+            .collect()
+    };
+    // The event loop's own step after the reads.
+    app.poll_blocks();
     let met = Met {
         selected: app.blocks.anchored(),
         expanded: app.blocks.is_expanded(chosen),
         offset: app.blocks.anchor().map_or(0, |a| a.grapheme_offset),
-        told: app
-            .notices()
-            .into_iter()
-            .filter(|line| line.contains("锚点") || line.contains("暂不可用"))
-            .collect(),
+        told: told(&app),
     };
     Ok((met, app))
 }
@@ -141,7 +167,6 @@ fn m4t04_pre_flke_r101_a_selected_block_known_by_a_newer_version_is_selected_aga
         block_event(50, "b50", "another block"),
         block_event(51, "b10", new),
     ];
-    let exact = Ok(vec![block_event(10, "b10", old)]);
     let mut red = Vec::new();
 
     let m = renewed(
@@ -150,7 +175,7 @@ fn m4t04_pre_flke_r101_a_selected_block_known_by_a_newer_version_is_selected_aga
         |app| app.blocks.select("b10"),
         came_back.clone(),
         51,
-        exact.clone(),
+        None,
     )?
     .0;
     if m.selected.as_deref() != Some("b10") || m.expanded {
@@ -166,7 +191,7 @@ fn m4t04_pre_flke_r101_a_selected_block_known_by_a_newer_version_is_selected_aga
         },
         came_back.clone(),
         51,
-        exact.clone(),
+        None,
     )?
     .0;
     if m.selected.as_deref() != Some("b10") || !m.expanded {
@@ -185,7 +210,7 @@ fn m4t04_pre_flke_r101_a_selected_block_known_by_a_newer_version_is_selected_aga
         },
         came_back.clone(),
         51,
-        exact.clone(),
+        None,
     )?
     .0;
     if m.selected.as_deref() != Some("b10") || m.offset != 3 {
@@ -204,10 +229,11 @@ fn m4t04_pre_flke_r101_a_selected_block_known_by_a_newer_version_is_selected_aga
         },
         came_back,
         51,
-        exact,
+        None,
     )?
     .0;
-    if m.selected.as_deref() != Some("b10") || m.offset > new.chars().count() || m.told.is_empty() {
+    let last = new.chars().count() - 1;
+    if m.selected.as_deref() != Some("b10") || m.offset != last || m.told.is_empty() {
         red.push(m.met("offset 20 beyond the new body of 8"));
     }
 
@@ -242,7 +268,7 @@ fn m4t04_pre_flke_r101_a_block_that_cannot_be_brought_back_is_told_and_the_neare
             block_event(12, "b12", "twelve"),
         ],
         12,
-        Err(404),
+        Some(Err(404)),
     )?
     .0;
     if m.told.is_empty() || m.selected.as_deref() != Some("b7") {
@@ -263,7 +289,7 @@ fn m4t04_pre_flke_r101_a_block_that_cannot_be_brought_back_is_told_and_the_neare
             block_event(12, "b12", "twelve"),
         ],
         12,
-        Err(404),
+        Some(Err(404)),
     )?
     .0;
     if m.told.is_empty() || m.selected.as_deref() != Some("b7") {
@@ -292,7 +318,7 @@ fn m4t04_pre_flke_r101_a_block_outside_the_window_that_came_back_is_read_back_an
         },
         vec![block_event(2011, "b2011", "new-tail")],
         2011,
-        Ok(vec![block_event(10, "b10", "old body")]),
+        Some(Ok(vec![block_event(10, "b10", "old body")])),
     )?;
     assert_eq!(
         (m.selected.as_deref(), m.expanded, m.told.is_empty()),
@@ -314,15 +340,22 @@ fn m4t04_pre_flke_r101_a_block_outside_the_window_that_came_back_is_read_back_an
 /// the host for it (the AC: not jumping to an unrelated Run).
 #[test]
 fn m4t04_pre_flke_r101_a_bookmark_of_the_run_left_behind_selects_nothing_in_the_next_run() -> R {
-    let (_dir, mut app) = app()?;
-    let peer = Peer::new()?;
-    app.install_window(window(10, vec![block_event(10, "b10", "old body")]));
-    app.blocks.select("b10");
-    app.blocks.open();
-    assert_eq!(app.blocks.anchored().as_deref(), Some("b10"));
-    app.reset_blocks();
-    app.attach("S", "RUNNING");
-    app.install_window(feed::Window {
+    // Folded, or expanded at this offset, as in the table below.
+    for at in [None, Some(0), Some(3), Some(10)] {
+        let (_dir, mut app) = app()?;
+        let peer = Peer::new()?;
+        app.install_window(window(10, vec![block_event(10, "b10", "an old body")]));
+        app.blocks.select("b10");
+        if let Some(at) = at {
+            app.blocks.open();
+            for _ in 0..at {
+                assert_eq!(app.key(ctrl('n')), None);
+            }
+        }
+        assert_eq!(app.blocks.anchored().as_deref(), Some("b10"));
+        app.reset_blocks();
+        app.attach("S", "RUNNING");
+        app.install_window(feed::Window {
         events: vec![json!({"seq":1,"run_id":"S","project_id":"P","kind":"public.message","event_id":"S1",
             "payload":{"text":"other run","block_id":"s1","speaker":"system"}})],
         mode: None,
@@ -331,24 +364,250 @@ fn m4t04_pre_flke_r101_a_bookmark_of_the_run_left_behind_selects_nothing_in_the_
         inputs: None,
         snapshot: json!({"run_id":"S","state":"RUNNING","watermark":1,"projection":{"mode":"AUTO","ui":{}}}),
     });
-    for _ in 0..5 {
-        pages::poll(&mut app, &peer.conn);
+        for _ in 0..5 {
+            pages::poll(&mut app, &peer.conn);
+        }
+        assert!(
+            app.blocks.anchored().is_none(),
+            "nothing of R is selected in S: {:?}",
+            app.block_view_ids()
+        );
+        assert!(
+            !app.blocks.anchored().is_some_and(|id| id == "b10"),
+            "R's block is not brought back into S"
+        );
+        assert!(
+            app.notices().iter().all(|line| !line.contains("锚点")),
+            "no word of a lost anchor of the Run left behind: {:?}",
+            app.notices()
+        );
+        assert_eq!(app.attached_run_id(), Some("S"));
+    }
+    Ok(())
+}
+
+/// AC-012-04 over a renewed connection, as one table: what became of the selected block x how it was selected. The same
+/// `block_id` at the same place wherever the block still is, its neighbour where it is not, nothing in another Run.
+#[test]
+fn m4t04_pre_flke_r101_every_case_of_a_selected_block_after_the_renew() -> R {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Became {
+        /// The window that came back has its newer version.
+        Newer,
+        /// Its newer version comes while the old one is read.
+        NewerMeanwhile,
+        /// As that, and the host does not have the old one any more.
+        NewerMeanwhileOldGone,
+        /// The host answers 404.
+        Gone,
+        /// The host answers with no event at that seq.
+        NoEvent,
+        /// The host answers with an event of another block.
+        AnotherBlock,
+        /// Outside the window, on the host as it was.
+        Outside,
+    }
+    use Became::*;
+    let old = "0123456789 old e\u{301}界 body";
+    let new = "新e\u{301} body";
+    let last = |text| crate::block_action::last_grapheme_offset(text);
+    let mut red = Vec::new();
+    for became in [
+        Newer,
+        NewerMeanwhile,
+        NewerMeanwhileOldGone,
+        Gone,
+        NoEvent,
+        AnotherBlock,
+        Outside,
+    ] {
+        // Folded, or expanded at this offset.
+        for at in [None, Some(0), Some(3), Some(last(old))] {
+            let mut came_back = vec![
+                block_event(7, "b7", "seven"),
+                block_event(12, "b12", "twelve"),
+            ];
+            if became == Newer {
+                came_back.push(block_event(51, "b10", new));
+            }
+            let exact = match became {
+                Newer => None,
+                NewerMeanwhileOldGone | Gone => Some(Err(404)),
+                NewerMeanwhile | Outside => Some(Ok(vec![block_event(10, "b10", old)])),
+                NoEvent => Some(Ok(vec![])),
+                AnotherBlock => Some(Ok(vec![block_event(10, "other", "not that block")])),
+            };
+            let (m, app) = renewed_while(
+                vec![block_event(7, "b7", "seven"), block_event(10, "b10", old)],
+                "b10",
+                |app| {
+                    app.blocks.select("b10");
+                    if let Some(at) = at {
+                        app.blocks.open();
+                        for _ in 0..at {
+                            assert_eq!(app.key(ctrl('n')), None);
+                        }
+                        assert_eq!(app.blocks.anchor().map(|a| a.grapheme_offset), Some(at));
+                    }
+                },
+                came_back,
+                50,
+                exact,
+                |app| {
+                    if matches!(became, NewerMeanwhile | NewerMeanwhileOldGone) {
+                        app.event(&block_event(51, "b10", new));
+                    }
+                },
+            )?;
+            let offset = at.unwrap_or(0);
+            let (block, expanded, offset, words) = match became {
+                Newer | NewerMeanwhile | NewerMeanwhileOldGone if offset > last(new) => {
+                    ("b10", true, last(new), &["已钳到最后字素"][..])
+                }
+                Newer | NewerMeanwhile | NewerMeanwhileOldGone | Outside => {
+                    ("b10", at.is_some(), offset, &[][..])
+                }
+                Gone | NoEvent => ("b7", false, 0, &["暂不可用", "b10 已不可恢复"][..]),
+                AnotherBlock => (
+                    "b7",
+                    false,
+                    0,
+                    &["锚点 b10 #10 暂不可用", "b10 已不可恢复"][..],
+                ),
+            };
+            let said = |word: &&str| m.told.iter().any(|line| line.contains(*word));
+            let shown = screen(&app, 120, 30).join("\n");
+            let newer = matches!(became, Newer | NewerMeanwhile | NewerMeanwhileOldGone);
+            if m.selected.as_deref() != Some(block)
+                || app.blocks.is_expanded(block) != expanded
+                || m.offset != offset
+                || m.told.len() != words.len()
+                || !words.iter().all(said)
+                || newer && shown.contains("old")
+            {
+                red.push(m.met(&format!("{became:?}, {at:?}")));
+            }
+        }
     }
     assert!(
-        app.blocks.anchored().is_none(),
-        "nothing of R is selected in S: {:?}",
-        app.block_view_ids()
+        red.is_empty(),
+        "FLKE-R-101 (AC-012-04):\n{}",
+        red.join("\n")
     );
-    assert!(
-        !app.blocks.anchored().is_some_and(|id| id == "b10"),
-        "R's block is not brought back into S"
-    );
-    assert!(
-        app.notices().iter().all(|line| !line.contains("锚点")),
-        "no word of a lost anchor of the Run left behind: {:?}",
-        app.notices()
-    );
-    assert_eq!(app.attached_run_id(), Some("S"));
+    Ok(())
+}
+
+/// The Focus's slice names the block `id` at `seq`; no row of the window does.
+fn known_to_the_focus(app: &mut App, id: &str, seq: i64) {
+    let block = json!({"block_id":id,"seq":seq,"run_id":"R","kind":"public.message","iteration_id":null,
+        "role":null,"attempt_id":null,"session_id":null,"spec_id":null,"candidate_id":null,"role_epoch":null,
+        "summary":"part","refs":[{"type":"artifact","id":"a","sha256":"0"}]});
+    let block = serde_json::from_value(block).expect("a descriptor");
+    app.blocks.observe_descriptor(&block);
+    assert_eq!(app.blocks.version(id), u64::try_from(seq).ok());
+}
+
+/// The neighbour of a block that cannot be brought back is one of the same Run that is in the window: not a nearer one
+/// of another Run, nor a nearer one only the Focus knows. It is folded, nothing is read for it, and it is in view.
+#[test]
+fn m4t04_pre_flke_r101_the_neighbour_is_of_the_same_run_in_the_window_folded_and_in_view() -> R {
+    let mut other_run = block_event(9, "s9", "of another Run");
+    other_run["run_id"] = json!("S");
+    let mut came_back = vec![block_event(7, "b7", "seven"), other_run];
+    came_back.extend((12..=70).map(|seq| block_event(seq, &format!("b{seq}"), "later")));
+    let (m, mut app) = renewed_while(
+        vec![block_event(10, "b10", "ten")],
+        "b10",
+        |app| {
+            app.blocks.select("b10");
+            app.blocks.open();
+        },
+        came_back,
+        70,
+        Some(Err(404)),
+        |app| {
+            known_to_the_focus(app, "f8", 8);
+            assert!(app.blocks.knows("f8") && app.blocks.knows("s9"));
+            let rows = screen(app, 120, 30).join("\n");
+            assert!(!rows.contains("seven"), "the scene: b7 is above the pane");
+        },
+    )?;
+    assert_eq!(m.selected.as_deref(), Some("b7"), "{}", m.met("b7"));
+    assert!(!app.blocks.is_expanded("b7") && !app.blocks.reading("b7"));
+    assert!(app.take_block_jobs().is_empty(), "nothing is read for it");
+    let rows = screen(&app, 120, 30).join("\n");
+    assert!(rows.contains("seven") && rows.contains("已选 b7"), "{rows}");
+    Ok(())
+}
+
+/// The newer version may be known without a row of the window (a Focus slice names it): the old text is not drawn for it.
+#[test]
+fn m4t04_pre_flke_r101_no_row_shows_the_old_text_of_a_block_known_by_a_newer_version() -> R {
+    let (m, app) = renewed_while(
+        vec![block_event(10, "b10", "old text")],
+        "b10",
+        |app| app.blocks.select("b10"),
+        vec![block_event(50, "b50", "another block")],
+        50,
+        Some(Ok(vec![block_event(10, "b10", "old text")])),
+        |app| known_to_the_focus(app, "b10", 51),
+    )?;
+    assert_eq!(m.selected.as_deref(), Some("b10"), "{}", m.met("newer"));
+    assert!(m.told.is_empty(), "{}", m.met("newer"));
+    let rows = screen(&app, 120, 30).join("\n");
+    assert!(!rows.contains("old text"), "{rows}");
+    Ok(())
+}
+
+/// Without a block of the Run in the window nothing is selected, and that is said. A read that only failed loses no
+/// block: it is said, and nothing takes its place.
+#[test]
+fn m4t04_pre_flke_r101_nothing_takes_the_place_without_a_block_or_without_an_answer() -> R {
+    let select = |app: &mut App| app.blocks.select("b10");
+    let before = || vec![block_event(10, "b10", "ten")];
+    let plain = json!({"seq":12,"run_id":"R","project_id":"P","kind":"attempt.moved","event_id":"E12",
+        "payload":{"attempt_id":"A","to":"RUNNING"}});
+    let gone = Some(Err(404));
+    let (m, _) = renewed(before(), "b10", select, vec![plain], 12, gone)?;
+    assert!(m.selected.is_none(), "{}", m.met("no block"));
+    assert!(m.told.iter().any(|line| line.contains("暂不可用")));
+    let other = vec![block_event(7, "b7", "seven")];
+    let (m, _) = renewed(before(), "b10", select, other, 12, Some(Err(503)))?;
+    assert!(m.selected.is_none(), "{}", m.met("503"));
+    assert_eq!(m.told.len(), 1, "{}", m.met("503"));
+    assert!(m.told[0].contains("暂不可用"), "{}", m.met("503"));
+    Ok(())
+}
+
+/// What the person selected while the anchor was read stands, whatever became of the anchor.
+#[test]
+fn m4t04_pre_flke_r101_a_selection_made_meanwhile_stands() -> R {
+    let old = || Some(Ok(vec![block_event(10, "b10", "old")]));
+    for (exact, newer) in [
+        (old(), false),
+        (old(), true),
+        (Some(Err(404)), false),
+        (Some(Err(404)), true),
+    ] {
+        let (m, _) = renewed_while(
+            vec![block_event(7, "b7", "seven"), block_event(10, "b10", "old")],
+            "b10",
+            |app| app.blocks.select("b10"),
+            vec![
+                block_event(7, "b7", "seven"),
+                block_event(12, "b12", "twelve"),
+            ],
+            12,
+            exact,
+            |app| {
+                if newer {
+                    app.event(&block_event(51, "b10", "new"));
+                }
+                app.blocks.select("b12");
+            },
+        )?;
+        assert_eq!(m.selected.as_deref(), Some("b12"), "{}", m.met("meanwhile"));
+    }
     Ok(())
 }
 
