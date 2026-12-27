@@ -11,7 +11,7 @@ use super::*;
 use crate::tui::t10tx_tests::{Peer, reply};
 use crate::tui::{
     feed, pages,
-    tests::{ctrl, key, screen},
+    tests::{key, screen},
 };
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -156,6 +156,17 @@ fn renewed_while(
     Ok((met, app))
 }
 
+/// `b10` opened, at the grapheme `offset` of its body. (`Ctrl+N` moves the Workspace's own anchor, not a block's.)
+fn open_at(app: &mut App, offset: usize) {
+    let anchor = crate::block_action::Anchor {
+        block_id: "b10".into(),
+        grapheme_offset: offset,
+    };
+    app.blocks.restore(&anchor, true);
+    assert!(app.blocks.is_expanded("b10"));
+    assert_eq!(app.blocks.anchor(), Some(&anchor), "the scene: its offset");
+}
+
 /// The block is still there, by a newer version: the same `block_id` is selected again, folded or expanded as it
 /// was; an offset inside the new body stays; one beyond it goes to the last grapheme and is told.
 #[test]
@@ -202,11 +213,7 @@ fn m4t04_pre_flke_r101_a_selected_block_known_by_a_newer_version_is_selected_aga
         vec![block_event(10, "b10", old)],
         "b10",
         |app| {
-            app.blocks.select("b10");
-            app.blocks.open();
-            for _ in 0..3 {
-                assert_eq!(app.key(ctrl('n')), None);
-            }
+            open_at(app, 3);
         },
         came_back.clone(),
         51,
@@ -221,11 +228,7 @@ fn m4t04_pre_flke_r101_a_selected_block_known_by_a_newer_version_is_selected_aga
         vec![block_event(10, "b10", old)],
         "b10",
         |app| {
-            app.blocks.select("b10");
-            app.blocks.open();
-            for _ in 0..20 {
-                assert_eq!(app.key(ctrl('n')), None);
-            }
+            open_at(app, 20);
         },
         came_back,
         51,
@@ -346,12 +349,7 @@ fn m4t04_pre_flke_r101_a_bookmark_of_the_run_left_behind_selects_nothing_in_the_
         let peer = Peer::new()?;
         app.install_window(window(10, vec![block_event(10, "b10", "an old body")]));
         app.blocks.select("b10");
-        if let Some(at) = at {
-            app.blocks.open();
-            for _ in 0..at {
-                assert_eq!(app.key(ctrl('n')), None);
-            }
-        }
+        at.into_iter().for_each(|at| open_at(&mut app, at));
         assert_eq!(app.blocks.anchored().as_deref(), Some("b10"));
         app.reset_blocks();
         app.attach("S", "RUNNING");
@@ -442,13 +440,7 @@ fn m4t04_pre_flke_r101_every_case_of_a_selected_block_after_the_renew() -> R {
                 "b10",
                 |app| {
                     app.blocks.select("b10");
-                    if let Some(at) = at {
-                        app.blocks.open();
-                        for _ in 0..at {
-                            assert_eq!(app.key(ctrl('n')), None);
-                        }
-                        assert_eq!(app.blocks.anchor().map(|a| a.grapheme_offset), Some(at));
-                    }
+                    at.into_iter().for_each(|at| open_at(app, at));
                 },
                 came_back,
                 50,
