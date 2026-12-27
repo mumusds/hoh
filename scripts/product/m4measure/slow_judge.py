@@ -110,11 +110,11 @@ def _frames(raw, name):
         at = stop
     body, at, frames, upto = b''.join(pieces), 0, [], None
     while (stop := body.find(b'\n\n', at)) >= 0:
-        fields = {}
-        for line in filter(None, body[at:stop].split(b'\n')):
+        fields, block = {}, [*filter(None, body[at:stop].split(b'\n'))]
+        for line in block:
             if line.startswith(b':'):
                 if mark := _UPTO.fullmatch(line):
-                    if upto is not None:
+                    if upto is not None or len(block) > 1:
                         _bad('MALFORMED', source=name, field='upto')
                     upto = int(mark[1]), len(frames)
                 continue
@@ -214,6 +214,8 @@ def _same_events(streams, a, e):
     for i, f in enumerate(want):
         if f.seq != a + 1 + i:
             _bad('MISSING', 'STREAM_DIFFERS', source='reference', ordinal=i, seq=a + 1 + i)
+    if len(want) != e - a:
+        _bad('MISSING', 'STREAM_DIFFERS', source='reference', ordinal=len(want), seq=a + 1 + len(want))
     for name in ('fast', 'slow'):
         got = through[name]
         for i in range(max(len(want), len(got))):
@@ -347,7 +349,7 @@ def _pressure(rows, streams, run, start, resume, fast_stamps):
                     _bad('FOREIGN', **where, ordinal=r['n'], stream=name, side=side)
                 ends[side] = row
             _whole(end['unread'], 0, I63, **where, ordinal=r['n'])
-        if start <= r['begin'] and r['end'] <= resume:
+        if start <= r['begin'] and r['unread'][1] <= resume:      # who the process is, is read after the queues, and of each row
             held.append((r, dict(unread=end['unread'], tx=int(ends['server'][4], 16), timer=ends['server'][6],
                                  rx=int(ends['client'][5], 16))))
     if any(b['unread'] < a['unread'] for (_, a), (_, b) in zip(held, held[1:])):
