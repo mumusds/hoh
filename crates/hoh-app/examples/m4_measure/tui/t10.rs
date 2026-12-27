@@ -1203,6 +1203,8 @@ mod tests {
     struct Way {
         /// The load goes on after its last event.
         endless: bool,
+        /// Workspace has this many pages of newer entries above the Focus anchor.
+        pages: u64,
         /// The load has this many events, whatever was asked for.
         events: Option<u64>,
         /// The answer to the `n`th key after the load began (from 1) waits so long.
@@ -1237,6 +1239,7 @@ mod tests {
     struct Seen {
         keys: AtomicU64,
         before: AtomicU64,
+        paged: AtomicU64,
     }
 
     /// A TUI with one large block, drawn as the product draws what this scenario reads, and the orchestrator that serves
@@ -1516,6 +1519,10 @@ mod tests {
                 b"\x1b[H" => self.top = (0, 0),
                 b"\x1b[F" => self.top = (LAST + 1 - self.rows(), 0),
                 b"\x1b[6~" => self.top = (self.top.0 + self.rows(), 0),
+                b"\x1b[5~" if !self.full && self.way.pages > 0 => {
+                    self.way.pages -= 1;
+                    self.seen.paged.fetch_add(1, Ordering::SeqCst);
+                }
                 b"\x1b[5~" if std::mem::take(&mut self.away) => self.top = (0, 0),
                 b"\x1b[5~" if self.way.short != 0 && self.top == (40_960 + self.rows(), 0) => {
                     let at = u64::try_from(2_621_440 - self.way.short).unwrap();
@@ -1594,9 +1601,19 @@ mod tests {
                 } else {
                     out.push("助手 cto · #240 public.message hi".to_owned());
                 }
+                // Selecting from this anchor can skip the block: reach its page first.
+                let newer = [
+                    format!("#{} public.diagnostic", 250 + self.way.pages),
+                    ENTRIES[1].into(),
+                ];
                 let rows = ENTRIES.iter().enumerate();
                 out.extend(rows.map(|(i, e)| {
                     let mark = if self.entry == Some(i) { "> " } else { "" };
+                    let e = if !self.focus && self.way.pages > 0 && self.entry.is_none() {
+                        newer[i].as_str()
+                    } else {
+                        e
+                    };
                     format!("{mark}{e}")
                 }));
             }
@@ -1637,6 +1654,23 @@ mod tests {
                 }
             }
             true
+        }
+    }
+
+    #[test]
+    fn t10s3a_workspace_pages_to_the_tool_before_selecting() {
+        for pages in [0, 2] {
+            let way = Way {
+                pages,
+                ..Way::default()
+            };
+            let (result, _, seen) = played(way, 5000, |script| {
+                script.search(&script.plan.markers[2])?;
+                script.workspace()?;
+                script.open()
+            });
+            result.unwrap();
+            assert_eq!(seen.paged.load(Ordering::SeqCst), pages);
         }
     }
 
