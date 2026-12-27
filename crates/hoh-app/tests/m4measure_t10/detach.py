@@ -11,6 +11,8 @@ import private
 import setup
 import t10_chain
 import tui_detach
+import tui_event
+import tui_round
 import tui_setup
 from deadline import Deadline
 
@@ -48,9 +50,9 @@ def component(root, hoh, exe, size, keep):
                 mark('block')
                 ev = evidence(root, exe)
                 eight.bind(ev, said.append)
-                files = dict(chain.witness(), **eight.files())
+                chain.witness(ev, tui_round.EVENTS)
                 mark('bind')
-                out['verdict'] = tui_detach.verdict(ev, files)
+                out['verdict'] = tui_detach.verdict(ev, eight.files(), tui_event.read(ev, tui_round.EVENTS))
                 mark('judge')
             finally:
                 eight.close()
