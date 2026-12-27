@@ -568,7 +568,7 @@ impl Pair {
 
 /// `one`'s rows from `from` until `until`, each 200 ms on the absolute clock, and at the end how many there are. One that is
 /// not over half of that after its time is `late`: the next is a whole interval after its end, so that there is always time
-/// between two samples in which the fast stream can be seen to go on.
+/// between two samples in which the fast stream can be seen to go on. An error ends it, with the number of the whole rows.
 fn sampled(
     mut out: impl Write,
     from: i64,
@@ -576,18 +576,22 @@ fn sampled(
     mut one: impl FnMut(usize) -> R<Value>,
 ) -> R {
     let (mut n, mut at) = (0, from);
-    while at < until {
-        parts::sleep_until(at)?;
-        let mut row = one(n)?;
-        let end = parts::mono_ns();
-        let late = end > at + SAMPLE_EVERY / 2;
-        row["late"] = json!(late);
-        writeln!(out, "{row}")?;
-        at = SAMPLE_EVERY + if late { end } else { at };
-        n += 1;
-    }
-    writeln!(out, "{}", json!({"samples": n}))?;
-    Ok(out.flush()?)
+    let mut rows = || -> R {
+        while at < until {
+            parts::sleep_until(at)?;
+            let mut row = one(n)?;
+            let end = parts::mono_ns();
+            let late = end > at + SAMPLE_EVERY / 2;
+            row["late"] = json!(late);
+            writeln!(out, "{row}")?;
+            at = SAMPLE_EVERY + if late { end } else { at };
+            n += 1;
+        }
+        Ok(())
+    };
+    let taken = rows();
+    let ended = writeln!(out, "{}", json!({"samples": n})).and_then(|()| out.flush());
+    taken.and(ended.map_err(Into::into))
 }
 
 /// Wait for `done`; a stream that broke meanwhile ends the wait.

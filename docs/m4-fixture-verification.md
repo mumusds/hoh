@@ -1702,7 +1702,7 @@ Run，和启动负载的 `start()`。`start()` 返回负载的 Attempt 编号与
 | --- | --- |
 | `<流>.jsonl` | 首行为连接（两端地址、描述符、inode、接收缓冲）；其后 `["r", 开始, 返回, 字节数或负的 errno]` 为每次读取，失败与超时也在内；`["f", 序号, seq, 第几次读取, 戳]` 为每个完整帧，戳在解码之后、处理之前；`["p", 停, 续]` 为暂停；末行 `["e", 读取数, 帧数, 原始字节数, 原因]` 说明到此为止 |
 | `<流>.bin.gz` | 收到的原始字节，应答头在内；请求与令牌不在内。记录里的摘要与长度是压缩之前的 |
-| `pressure.jsonl` | 从暂停前 0.5 s 到之后 3 s，每 200 ms 一个样本：`/proc/net/tcp` 中这两条连接两端的原始行、客户端与 host 的描述符此刻指向的套接字、两者的网络命名空间、host 的 start_time，以及 FIONREAD（不取走字节）。过了自己的时刻 100 ms 还没结束的样本记 `late`，下一个在它结束之后整整 200 ms 才开始。末行 `{"samples": 个数}` |
+| `pressure.jsonl` | 从暂停前 0.5 s 到之后 3 s，每 200 ms 一个样本：`/proc/net/tcp` 中这两条连接两端的原始行、客户端与 host 的描述符此刻指向的套接字、两者的网络命名空间、host 的 start_time，以及 FIONREAD（不取走字节）。过了自己的时刻 100 ms 还没结束的样本记 `late`，下一个在它结束之后整整 200 ms 才开始。末行 `{"samples": 个数}`，中途出错也写 |
 | `load.json` | 负载进程自己的记录、`/proc` 对它的说法和它的发送账 |
 | `driver.json` | 客户端的退出码，和它的 scope、unit 最后一次读回是否已结束 |
 | `result.json` | A、H、E 与最后的水位（各带请求时刻与返回时刻）、三次关闭、期间 host.log 的全部 `sse.stream_ended` 行 |
@@ -1711,7 +1711,7 @@ Run，和启动负载的 `start()`。`start()` 返回负载的 Attempt 编号与
 
 - 全部 10,000 个样本都算，`fast` 的 p95 ≤ 500 ms，否则 `LATENCY`；`slow` 的 p95 只记录，没有上限。
 - `reference` 到 E 为止是 A+1、A+2、……、E，没有空洞，否则 `STREAM_DIFFERS / MISSING`。产品只有一处 `INSERT INTO events`（`persistence/writer.rs` 的 `insert`），
-  编号在写入事件的同一事务里取得（`AUTOINCREMENT`，回滚时归还），事件不删除，不带过滤的 `/v1/events` 不跳过任何一条。它的 `: upto` 紧跟在所覆盖的最后一条之后，且不小于 E。
+  编号在写入事件的同一事务里取得（`AUTOINCREMENT`，回滚时归还），事件不删除，不带过滤的 `/v1/events` 不跳过任何一条。它的 `: upto` 自成一块，紧跟在所覆盖的最后一条之后，且不小于 E。
 - H 与 E 都不小于发出该次请求之前任何一个流已经收到的 seq，否则 `STALE`：过早的 E 会把已经看到的差异截掉。
 - `said` 带 `steer` 时，`reference` 里 STEER 类输入的 `input.accepted` 与 `input.queued` 各恰好一个，都是这条命令的；`decision.applied` 恰好一个，由这次输入的唤醒引起，恰好建出
   `<Run>-slow` 一个任务；四者依次早于负载的第一行，且负载的每一行都属于这个任务。否则是 `OBSERVATION_INVALID`，`code` 为 `STEER`、`DECISION` 或 `FOREIGN`。
@@ -1721,6 +1721,7 @@ Run，和启动负载的 `start()`。`start()` 返回负载的 Attempt 编号与
 - 暂停不少于 30 s，从第一个完整标记后 10 s 起（至多晚 1 s），整个落在负载的首末 emit 之内，其间没有一次读取，之后在同一连接上继续。
 - 压力：暂停之内至少两个相邻样本，host 端 `timer` 为 04（零窗口探测）且 `tx_queue` 非零，客户端未读字节非零、不变、与行内的 `rx_queue` 相等，而 `fast` 在两者之间有新标记。
   整个暂停都有样本：从开始到结束，相邻两个的开始时刻相差不超过 1 s，两端也一样，否则 `HOLE`。
+  从开始到读完两个队列（`unread` 的末尾）都在暂停内的样本才算在内；其后读取的进程身份不受此限，每一行都核对。
   未读字节在暂停中变少就是 `HIDDEN_READ`。套接字、进程或命名空间不同是 `FOREIGN`。没有压力是 `NO_PRESSURE`，不是通过。
 - 每个流自己的计量：`max_pending_items` ≤ 500，`max_pending_bytes` ≤ 1048576，`oversized_events` 为 0，否则 `PENDING_BOUND`。计量含正在发送的一项，所以峰值小于该流收到的最大一帧、
   或发送数与它读到的对不上，是 `OBSERVATION_INVALID / GAUGE`。“正在发送的一项计算在内”由产品自己的测试断言：
