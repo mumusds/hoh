@@ -44,7 +44,7 @@ from helpers import ROOT
 
 WORKFLOW = ROOT / '.github/workflows/bundle-ci.yml'
 # Pinned digest of WORKFLOW (test_workflow_is_pinned_by_digest): any edit updates it in the same commit.
-WORKFLOW_SHA256 = '89fd985b277e190d6a476da6e91782f8ad9bea3d07689a3f029790eb6dc6bdf4'
+WORKFLOW_SHA256 = '0c22149602ce79b7e995fe75a4c8c62e1bb8a9a1d3fdfada217cf0988bb69233'
 OLD_VERIFIER = ROOT / 'scripts/dev/verify_ci_jobs.py'
 RERUN_DOCS_URL = 'https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs'
 EXPECTED_SHARDS = frozenset({
@@ -1901,6 +1901,19 @@ def check_package_install_steps_time_out_early(workflow: dict[str, Any]) -> None
                 )
 
 
+def check_bundle_job_installs_the_toolchain_first(workflow: dict[str, Any]) -> None:
+    """FLAKE-131: the pinned toolchain is there before the first cargo or rustc call of the bundle job. Else the first test
+    that calls one installs it, under that test's own time limit, and two at once meet in rustup's directory."""
+    steps = workflow['jobs']['bundle'].get('steps') or []
+    runs = [str(step.get('run') or '') for step in steps]
+    installs = [i for i, run in enumerate(runs) if run.strip() == 'rustup toolchain install']
+    users = [i for i, run in enumerate(runs) if re.search(r'scripts/(check|bootstrap)\.sh|\b(cargo|rustc)\b', run)]
+    if len(installs) != 1 or set(steps[installs[0]]) != {'run'}:
+        raise ContractViolation('`bundle` needs one unconditional `rustup toolchain install` step of its own (FLAKE-131)')
+    if not users or installs[0] > users[0]:
+        raise ContractViolation('`bundle` must install the toolchain before the first step that uses it (FLAKE-131)')
+
+
 def check_multi_target_test_runs_do_not_fail_fast(workflow: dict[str, Any], root: Path = ROOT) -> None:
     """PREPRNFF-R-100: without `--no-fail-fast` cargo stops at the first failing test binary, so one failure hides the
     results of every later binary of the shard until the next CI run."""
@@ -1938,6 +1951,7 @@ def validate_workflow_text(raw_text: str, root: Path = ROOT) -> dict[str, Any]:
     check_timeouts_and_rerun_doc_comment(doc, raw_text)
     check_no_custom_shell_and_plain_shard_scripts(doc)
     check_package_install_steps_time_out_early(doc)
+    check_bundle_job_installs_the_toolchain_first(doc)
     check_multi_target_test_runs_do_not_fail_fast(doc, root=root)
     return doc
 
@@ -2409,6 +2423,32 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
             doc['jobs']['bundle']['timeout-minutes'] = timeout
             with self.subTest(timeout=timeout):
                 check_timeouts_and_rerun_doc_comment(doc, self.raw_text)
+
+    def test_flake131_the_bundle_job_installs_the_toolchain_first(self):
+        check_bundle_job_installs_the_toolchain_first(self._clone())
+
+        def without(_steps, _step):
+            pass
+
+        def last(steps, step):
+            steps.append(step)
+
+        def optional(steps, step):
+            steps.insert(0, dict(step, **{'continue-on-error': True}))
+
+        def conditional(steps, step):
+            steps.insert(0, dict(step, **{'if': 'false'}))
+
+        def hidden(steps, step):
+            steps.insert(0, dict(run=step['run'] + ' || true'))
+        for change in (without, last, optional, conditional, hidden):
+            doc = self._clone()
+            steps = doc['jobs']['bundle']['steps']
+            step = next(s for s in steps if s.get('run') == 'rustup toolchain install')
+            steps.remove(step)
+            change(steps, step)
+            with self.subTest(change=change.__name__), self.assertRaises(ContractViolation):
+                check_bundle_job_installs_the_toolchain_first(doc)
 
     def test_mutant_flake111_client_test_step_timeout_outside_70_to_135(self):
         def with_timeout(timeout):
