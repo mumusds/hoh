@@ -60,7 +60,7 @@ pub(in crate::tui) struct HistoryRead {
 
 /// The first visible event row and its distance to the document tail.
 /// The protected seq range includes partially visible events at both ends.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Reading {
     first: i64,
     last: i64,
@@ -146,6 +146,8 @@ pub(super) struct Transcript {
     /// Kept until the opened block has its body or the reader goes elsewhere. A refusal does not end it: the block is
     /// tried again when something changed, and painting it is such a change (T07S5B-R-540).
     pub(super) opening: Option<Opening>,
+    /// What was read when a fullscreen block covered the pane, while it does ([`App::full_block`]).
+    beneath: Option<Reading>,
     // Descriptor count, body and metadata capacity, resident part references.
     high: [usize; 4],
     #[cfg(test)]
@@ -715,8 +717,8 @@ impl App {
 
     fn history_layout(&self) -> Option<Laid> {
         let (single, width, height) = self.pane.get()?;
-        // There are no transcript rows to locate: reading uses its resident tail fallback and
-        // reanchor has nothing to move. Do not lay out the block twice per live event.
+        // There are no transcript rows to locate: reading uses the place beneath the block, else its resident tail
+        // fallback, and reanchor has nothing to move. Do not lay out the block twice per live event.
         if self.covered() {
             return None;
         }
@@ -730,7 +732,35 @@ impl App {
     /// With no laid-out row yet use the resident tail. Only an empty
     /// transcript has no reading window.
     fn reading(&self) -> Option<Reading> {
+        if let Some(place) = self.place_beneath() {
+            return Some(place);
+        }
         self.reading_in(self.history_layout().as_ref(), true)
+    }
+
+    fn place_beneath(&self) -> Option<Reading> {
+        self.transcript.beneath.filter(|_| self.covered())
+    }
+
+    /// The reader is away from the end of the pane, which a block may cover.
+    pub(super) fn reads_history(&self) -> bool {
+        self.body_scroll > 0 || self.place_beneath().is_some()
+    }
+
+    /// The selected block goes to fullscreen. What is read when it covers the pane stays the place read until the pane
+    /// is seen again (FLK118-OBS). A reader at the end of the pane follows it.
+    pub(super) fn full_block(&mut self) {
+        let place = self.reads_history().then(|| self.reading()).flatten();
+        self.blocks.full();
+        self.transcript.beneath = place;
+    }
+
+    /// The pane is seen again when no block covers it any more: its rows are where they were.
+    pub(super) fn uncover(&mut self) {
+        if !self.covered() {
+            let place = self.transcript.beneath.take();
+            self.reanchor(place);
+        }
     }
 
     /// The settled texts (their exchanges) with a row on the screen.
@@ -1346,7 +1376,7 @@ impl App {
         }
         self.transcript.tail += 1;
         let ordinal = self.transcript.tail;
-        let reading = (self.body_scroll > 0 && self.transcript.h > 0)
+        let reading = (self.reads_history() && self.transcript.h > 0)
             .then(|| self.reading())
             .flatten();
         Some((seq, ordinal, reading))
@@ -1618,6 +1648,7 @@ impl App {
         }
         self.body_scroll = 0;
         self.scroll_doc = 0;
+        self.transcript.beneath = None;
         self.transcript.away = false;
         self.transcript.jumped = true;
         self.transcript.demand = None;

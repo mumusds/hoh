@@ -3513,7 +3513,7 @@ impl App {
             },
         );
         // An acceptance goes to the end of the pane: nothing is read there any more.
-        let reading = reading.filter(|_| self.body_scroll > 0);
+        let reading = reading.filter(|_| self.reads_history());
         if kind == "public.message"
             && let Some(index) = self.own_text(payload)
         {
@@ -3874,6 +3874,8 @@ impl App {
 
     /// The content blocks' notices (a clamped offset, an unrecoverable block) as transcript rows.
     fn flush_block_notes(&mut self) {
+        // What answered may have ended the fullscreen block.
+        self.uncover();
         for line in self.blocks.take_notes() {
             self.note(line);
         }
@@ -4570,6 +4572,7 @@ impl App {
                 None
             }
         };
+        self.uncover();
         if escape {
             self.guard_step(guard::Input::Esc {
                 layer: layer.is_some(),
@@ -6590,7 +6593,7 @@ impl App {
                 if !self.block_actions_live() => {}
             Action::BlockExpand => self.open_block(),
             Action::BlockFold => self.blocks.fold(),
-            Action::BlockFullscreen => self.blocks.full(),
+            Action::BlockFullscreen => self.full_block(),
             Action::BlockCopy => self.blocks.copy(),
             Action::BlockNext => self.blocks.next_match(true),
             Action::BlockPrev => self.blocks.next_match(false),
