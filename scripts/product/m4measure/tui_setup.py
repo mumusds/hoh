@@ -156,6 +156,13 @@ class CloneChain(setup.Chain):
         return all((self.run_state or {}).get(run) in ('CANCELLED', 'COMPLETED', 'FAILED') for run in self.runs)
 
     # -- setup.Chain's parts that differ on a clone ----------------------------------------------------------------------
+    def snapshot(self, run):
+        """The host's answer on this Run. One that names another Run, or none, says nothing of it."""
+        said = super().snapshot(run)
+        if said.get('run_id') != run:
+            raise private.SetupError('SETUP_STEP_FAILED', {'GET': 'run', 'asked': run, 'answer': said.get('run_id')})
+        return said
+
     def p_client_number(self):
         return CLIENTS + self.clients
 
@@ -388,9 +395,10 @@ class CloneChain(setup.Chain):
         self.close()
         check('cut', not self.thread.is_alive(), 'the reader of the stream did not end')
         self.cut_at = self.events[-1]['seq'] if self.events else self.head
-        Deadline.after(CUT_S).earliest(self.end).wait(lambda: len(self.stream_ends()) > before, 0.1)
-        new = self.stream_ends()[before:]
-        check('cut', len(new) == 1 and new[0][0] >= self.frames.n, 'the end of the stream is not one line of its own')
+        got = Deadline.after(CUT_S).earliest(self.end).wait(lambda: self.stream_ends()[before:], 0.1)
+        new = got.value
+        check('cut', got.ok and len(new) == 1 and new[0][0] >= self.frames.n and self.stream_ends()[before:] == new,
+              'the end of the stream is not one line of its own, seen in time')
         self.facts['cut'] = dict(seq=self.cut_at, line=new[0][1])
 
     def matching(self, kind, run=None):
@@ -529,13 +537,16 @@ class CloneChain(setup.Chain):
         return [e for e in self.matching('attempt.moved', self.run_id)
                 if e['payload']['attempt_id'] == attempt and e['payload']['to'] == 'SETTLED']
 
+    def under_host(self, tracking):
+        """This Attempt is tracked by a cgroup below the live host's."""
+        return tracking.get('tracking') == 'cgroup' and candidate_readback.under(
+            str(tracking.get('cgroup')), str(lifecycle.cgroup_dir(self.host['cgroup'])))
+
     def identity(self):
         """Every Attempt registered since the head runs below the live host; the clone's older ones are history. The slice's
         limits and affinities as the other paths read them."""
-        host = str(lifecycle.cgroup_dir(self.host['cgroup']))
-        rows = [dict(attempt_id=e['payload'].get('attempt_id'), run_id=e.get('run_id'), under_host=(
-            e['payload'].get('tracking') == 'cgroup' and candidate_readback.under(str(e['payload'].get('cgroup')), host)))
-            for e in self.matching('attempt.tracking')]
+        rows = [dict(attempt_id=e['payload'].get('attempt_id'), run_id=e.get('run_id'), under_host=self.under_host(e['payload']))
+                for e in self.matching('attempt.tracking')]
         self.facts['attempts'] = rows
         check('identity', {self.appender, self.parts[0]['payload']['attempt_id']} <= {r['attempt_id'] for r in rows}
               and all(r['under_host'] and r['run_id'] == self.run_id for r in rows), 'an Attempt is not below the host')
@@ -665,6 +676,8 @@ class CloneChain(setup.Chain):
         def record():
             return self.record_of(1, 't10-slow.jsonl')
         process, seen = self.agent_of(SLOW, attempt, record)
+        [tracked] = [e['payload'] for e in self.matching('attempt.tracking', self.run_id) if e['payload'].get('attempt_id') == attempt]
+        check('identity', self.under_host(tracked), "the slow load's Attempt is not below the host")
         proc.write_json_new(self.agent / 't10-slow.release', dict(run=self.run_id, attempt=attempt, burst=SLOW, **process))
 
         def finish():
@@ -677,12 +690,14 @@ class CloneChain(setup.Chain):
         """What the measured bursts and the slow client's pair have in common, as it is now."""
         host = confirmed(self.host_identity())
         exe, project = os.stat(f'/proc/{host["pid"]}/exe'), self.project.stat()
-        said, state = json.loads((self.project / '.hoh/host.json').read_text())['pid'], self.snapshot(self.run_id)['state']
+        said, run = json.loads((self.project / '.hoh/host.json').read_text())['pid'], self.snapshot(self.run_id)
         cgroup = self.p.records['slice']['ControlGroup']
-        check('standing', said == host['pid'] and state == 'RUNNING' and not setup.envelope(cgroup)['problems'],
+        place, held_by = proc.cgroup_of(host['pid']), lifecycle.cgroup_id(cgroup)
+        check('standing', said == host['pid'] and run['state'] == 'RUNNING' and place == self.host['cgroup']
+              and candidate_readback.under(place, cgroup) and held_by is not None and not setup.envelope(cgroup)['problems'],
               'the host, the Run or the slice is not as it was')
-        return dict(host=host, exe=[exe.st_dev, exe.st_ino], run=self.run_id, project=[project.st_dev, project.st_ino],
-                    slice=[cgroup, lifecycle.cgroup_id(cgroup)])
+        return dict(host=host, exe=[exe.st_dev, exe.st_ino], run=run['run_id'], project=[project.st_dev, project.st_ino],
+                    slice=[cgroup, held_by], cgroup=place)
 
     def index(self):
         """One read of Run L's index state over TCP, between two stamps."""

@@ -252,6 +252,8 @@ def _load(load, run, design, committed):
     for i, f in enumerate(committed):
         event, payload = f.event, f.event.get('payload') or {}
         if event['kind'] == 'attempt.moved' and payload.get('attempt_id') == load['attempt'] and payload.get('to') == 'SETTLED':
+            if event.get('run_id') != run['run']:
+                _bad('FOREIGN', **where, field='run_id', seq=f.seq)
             settled = settled or f.seq <= run['h']['watermark']
         text = payload.get('text')
         if not event['kind'].startswith('public.') or not isinstance(text, str) or not (mark := _MARKER.match(text)):
@@ -277,6 +279,8 @@ def _steered(committed, run, steer, load, lines):
         found = [f for f in committed if f.event['kind'] == kind and own(f.event['payload'])]
         if len(found) != 1:
             _bad(code, source='steer', kind=kind, count=len(found))
+        if found[0].event.get('run_id') != run:              # whose it is, the event says itself, beside its payload
+            _bad('FOREIGN', source='steer', kind=kind, field='run_id', seq=found[0].seq)
         return found[0].seq, found[0].event['payload']
 
     def steers(payload):
