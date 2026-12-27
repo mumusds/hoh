@@ -389,7 +389,7 @@ PAGE_BYTES = 262144
 PAGE_LIMIT = 500
 DESCRIPTORS = 1000
 BODY_BYTES = 4194304
-CLAUSES = ('input', 'event', 'keys', 'windows', 'start_identity', 'rss', 'markers', 'anchors', 'cache')
+CLAUSES = ('input', 'event', 'keys', 'windows', 'start_identity', 'rss', 'markers', 'anchors', 'cache', 'slow')
 RECORD_KEYS = ('gate', 'mode', 'clauses', 'detach', 'identities', 'clocks', 'seconds', 'failures')
 # DC-T10S2A-CLOCKS D1, D3, written out: the round's clock sources (the driver, the counting proxy, the lock poller; the
 # load agent too when the round declares one) and the roles m4/tui/record.json declares.
