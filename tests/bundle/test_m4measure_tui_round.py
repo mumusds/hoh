@@ -927,8 +927,7 @@ class T10S2CAgents(unittest.TestCase):
                     self.assertEqual(json.loads((Path(d) / 'out.jsonl').read_text())['role'], 't10reader')
 
 
-JUDGED = ('input', 'event', 'keys', 'windows', 'rss', 'markers', 'anchors', 'cache')
-DEFERRED = ('start_identity',)
+JUDGED = ('input', 'event', 'keys', 'windows', 'start_identity', 'rss', 'markers', 'anchors', 'cache')
 
 
 STEPS = ('children', 'ledger', 'session', 'files', 'slice', 'diagnostics', 'proofs')          # of the end, in order
@@ -1386,7 +1385,7 @@ class T10S2CRound(unittest.TestCase):
         self.refer(ev)
 
     def measured(self, ev, session=None, *, unended=(), path=None, t05='PASS', broken=False,
-                 deferred='S3-A'):
+                 unrun=None):
         """measure.run with the round's session replaced by `session(round, ledger)`: (its exit, the round's record)."""
         test = self
 
@@ -1423,21 +1422,19 @@ class T10S2CRound(unittest.TestCase):
                 mock.patch.object(m.setup, 'Chain', Chain), mock.patch.object(m.t05_round, 'run', t05_run), \
                 mock.patch.object(self.round, '_session', tui_session), hearing():
             code = m.run(ev, self.said.append, False)
-        return code, self.record(ev, deferred)
+        return code, self.record(ev, unrun)
 
     def sub(self, ev):
         """The round's subcase, its files' digests checked (the stand-in T05 record is no whole one)."""
         return self.collect._read_subcase(ev, ev / 'm4/tui-block/record.json')
 
-    def record(self, ev, deferred='S3-A', detach=None):
-        """The round's record; its `detach` is not run, for the round's first failure if it has one, unless one is given."""
+    def record(self, ev, unrun=None, detach=None):
+        """The round's record; its `detach` is not run, for `unrun` or the round's first failure if it has one, unless one is given."""
         import tui_judge
         record = self.sub(ev)['record']
         self.assertEqual(tui_judge.record_problems(record), [])
         self.assertEqual((record['gate'], record['mode']), (False, 'component'))
-        for clause in DEFERRED:
-            self.assertEqual(record['clauses'][clause], dict(status='NOT_RUN', reason=deferred))
-        why = deferred if deferred != 'S3-A' else [*record['failures'], 'NOT_REACHED'][0].partition(':')[0]
+        why = unrun or [*record['failures'], 'NOT_REACHED'][0].partition(':')[0]
         self.assertEqual(record['detach'], detach or dict(status='NOT_RUN', reason=why))
         return record
 
@@ -2394,12 +2391,12 @@ class T10S2CRound(unittest.TestCase):
         def session(this, ledger):
             ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True)
             this.identities['host'] = dict(pid='7')
-        code, record = self.measured(self.evidence(), session, deferred='RECORD_INVALID')
+        code, record = self.measured(self.evidence(), session, unrun='RECORD_INVALID')
         self.assertEqual((code, self.collect and record['clauses']['input']['reason']), (1, 'RECORD_INVALID'))
         self.assertIn('identities', ' '.join(record['failures']))
         # Beside the round's own failures, the standing one among them (S2C2-R-305).
         code, record = self.measured(self.evidence(), lambda this, ledger: (session(this, ledger), ledger.register(
-            'run', 'Run L', stop=lambda: dict(ok=True), ended=lambda: None)), deferred='RECORD_INVALID')
+            'run', 'Run L', stop=lambda: dict(ok=True), ended=lambda: None)), unrun='RECORD_INVALID')
         self.assertEqual((code, [f.partition(':')[0] for f in record['failures']]),
                          (1, ['RESOURCES_NOT_ENDED', 'END_NOT_PROVEN', 'identities']))
         # A record that cannot be written is said in the phase's log and fails the phase; no other file takes its place.
@@ -2959,8 +2956,8 @@ class T10S2CWindows(unittest.TestCase):
             inputs=1, timeouts=1, p95_ns=None, late_ns=dict(p50=0, p95=0, max=0, over_one_slot=0), span_ns=0,
             rate_hz=None))
         clauses = self.round.judged(self.model, dict(driver_exit=0, idle=None), None, self.t10.NONCE, None)
-        # The windows clause also needs the independent stream and host log in _session.
-        self.assertEqual(sorted([*clauses, 'windows']), sorted(JUDGED))
+        # _session has two more: the windows need the independent stream and the host's log, the readers the poller's clock.
+        self.assertEqual(sorted([*clauses, 'windows', 'start_identity']), sorted(JUDGED))
         self.assertEqual(clauses['cache']['search'], search)
         self.assertEqual(clauses['input']['pace']['status'], 'PASS')
         self.assertEqual(clauses['input']['paced']['80x24']['inputs'], 40)
