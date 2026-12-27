@@ -60,7 +60,7 @@ def block_run():
     d.attach()
     e = p.conn(1400 * MS)
     stream = p.response(p.request(e, '/v1/events?after=5'), 1410 * MS, media='sse', end=False)
-    p.event(stream, '6', 1450 * MS)
+    p.event(stream, '6', 1450 * MS, event='public.tool_started', boundary='a' * 64)
     at = 2 * S
 
     def key(name, latency=10 * MS):
@@ -561,7 +561,7 @@ class T10S2CPace(unittest.TestCase):
         p.event(stream, '6', 2 * S)
         p.event(stream, '7', 3 * S)
         p.add('event', 3 * S + MS, of=stream, id='8', data_bytes=1, data_sha256='0' * 64, json=True, text_bytes=0, event_seq=8, run='r1',
-              attempt=None, event='run.changed', native=None, marker=None)
+              attempt=None, event='run.changed', native=None, marker=None, boundary=None)
         d = BlockLog()
         d.attach()
         d.end_phase(4 * S)

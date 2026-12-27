@@ -2,7 +2,7 @@
 
 Product commands only, on the clone the backfill phase left (`backfill-normal`, rebound there once): the installed host is
 started by a product client, the team is configured over the API and Run L is started by `hoh -p`. Nothing here opens the
-database, writes SQL, uses a debug hook or a git repository. Everything is read over the host's API and event stream, the
+database, writes SQL, uses a debug hook or changes a prepared fixture. R5 creates Git only on the disposable clone. Everything is read over the host's API and event stream, the
 stream from the clone's head on, so the million events before it are never asked for.
 
 `CloneChain` keeps setup.Chain's clients, HTTP, waits and host stop, and none of its preparation: that one needs an empty
@@ -29,7 +29,8 @@ import proc
 import setup
 import tui_chain
 import tui_event
-from deadline import Deadline
+import tui_keys
+from deadline import Deadline, held
 
 HERE = Path(__file__).resolve().parent / 'fixtures'
 CODEX = setup.REPO / 'tests/fixtures/protocol/codex/0.174.0'
@@ -96,6 +97,7 @@ class CloneChain(setup.Chain):
         self.nonce = hashlib.sha256(self.seed.encode('ascii')).hexdigest()[:16]
         self.head = self.run_id = self.appender = self.stream_socket = None
         self.parts, self.read_to, self.appended = [], 0, 0
+        self.keys = False
         self.frames = None              # tui_event.Stream, the stream's raw file
         self.run_state = None
         self.window_reads = {}
@@ -165,6 +167,105 @@ class CloneChain(setup.Chain):
         path.write_text('#!/bin/sh\nexec python3 -B ' + ' '.join(setup.shell_quote(str(a)) for a in args) + ' "$@"\n')
         path.chmod(0o755)
 
+    def enable_keys(self):
+        self.keys = True
+
+    def fixture_git(self):
+        """Recreate the approved input on the disposable clone only. Remove only our own entries, after the host."""
+        root = self.project
+        check('fixture-git', not root.is_symlink() and not (root / '.hoh').is_symlink()
+              and list(root.iterdir()) == [root / '.hoh'], 'unexpected clone contents')
+        made = {}
+
+        def create(path):
+            if path.name == '.gitignore':
+                path.touch(exist_ok=False)
+            else:
+                path.mkdir()
+            st = path.lstat()
+            made[path] = st.st_dev, st.st_ino
+
+        def stop():
+            check('fixture-git', not self.clients or self.host_ended(), 'host end not proven')
+            for path, identity in made.items():
+                if os.path.lexists(path):
+                    st = path.lstat()
+                    check('fixture-git', identity == (st.st_dev, st.st_ino), 'replaced project entry')
+                    if path.is_dir():
+                        shutil.rmtree(path)
+                    else:
+                        path.unlink()
+
+        self.ledger.register('fixture-git', str(root), stop=stop, ended=lambda: not any(map(os.path.lexists, made)))
+        for entry in ('.git', '.gitignore', 'docs', 'tests'):
+            held(lambda: create(root / entry))
+            self.look()
+        self.git('init', '-q')
+        (root / '.gitignore').write_text('.hoh/\n')
+        spec = root / 'docs/spec'
+        spec.mkdir()
+        (spec / 'm4-fixture.md').write_text(
+            '# 用户\nM4 fixture\n# 范围\nM4 fixture\n# 非目标\n无\n# 决策\n无\n# 开放问题\n无\n# 需求\n'
+            '## REQ-900 M4 fixture requirement\n### AC-900-01\ngiven: fixture\nwhen: checked\nthen: fixture result\n'
+            'check: integration\n')
+        self.command([self.m4_measure, 'spec-index'])
+        check('fixture-git', self.spec_hash() == '47e589b126006785338d934aa873438424c689650c1c739591cc4482acd0590e',
+              'the generated index differs from the approved fixture')
+        line = json.dumps(dict(schema_version='1.0', test_id='TEST-900-01', name='fixture', status='PASS'))
+        command = f'test -s tests/work.txt && printf "%s\\n" \'{line}\' > "$HOH_EVIDENCE_DIR/test-results.jsonl"'
+        integration = dict(mode='product', artifacts=['test-results.jsonl'], timeout_seconds=60, argv=['sh', '-c', command])
+        (root / 'tests/check-plan.json').write_text(json.dumps(dict(schema_version='1.0', plan_id='t10',
+                                                                    checks=dict(integration=integration))))
+        self.git('add', '.gitignore', 'docs/spec', 'tests/check-plan.json')
+        self.git('commit', '-qm', 'M4 approved load specification')
+        check('fixture-git', not self.git('status', '--porcelain'), 'dirty project')
+
+    def spec_hash(self):
+        return hashlib.sha256(tui_chain.read(self.project / 'docs/spec/index.json')).hexdigest()
+
+    def hold_review(self):
+        path = self.agent / 'review.hold'
+        identity = []
+
+        def create():
+            path.touch(exist_ok=False)
+            identity.append(path.lstat())
+
+        def remove():
+            if identity and os.path.lexists(path):
+                check('review', os.path.samestat(identity[0], path.lstat()), 'review hold replaced')
+                path.unlink()
+
+        self.ledger.register('review-hold', str(path), stop=remove, ended=lambda: not identity or not os.path.lexists(path))
+        held(create)
+        self.look()
+        self.remove_hold = remove
+
+    def release_review(self):
+        at = time.monotonic_ns()
+        check('review', (self.agent / 'review.hold').is_file(), 'review hold lost')
+        self.remove_hold()
+        end = time.monotonic_ns()
+        proc.append_jsonl(self.agent / 't10-control.jsonl', dict(at=at, end=end, attempt_id=self.reviewer))
+        return end - at
+
+    def steer(self, n):
+        """One SendInput from the second client, never retried. Zero starts the readers before the measured bursts."""
+        start = time.monotonic_ns()
+        revision = self.snapshot(self.run_id)['revision']
+        tag = f'P4STEER{n:04}'
+        key = 'p4-' + tag
+        command = dict(schema_version='1.0', command_id=key, idempotency_key=key, run_id=self.run_id,
+                       expected_revision=revision, kind='SendInput',
+                       payload=dict(text=tag, target_role='commander', input_kind='STEER'))
+        status, _ = self.http('POST', '/v1/commands', command)
+        end = time.monotonic_ns()
+        if n:
+            proc.append_jsonl(self.agent / 't10-control.jsonl', dict(start=start, end=end, command_id=key, run_id=self.run_id,
+                                                                     revision=revision, tag=tag, status=status))
+        check('steer', status == 202, 'STEER was refused')
+        return end - start
+
     def prepare(self, *, windows=False):
         check('project', (self.project / '.hoh/state.db').is_file(), 'the clone has no database')
         for d in (self.agent, self.bin):
@@ -175,10 +276,14 @@ class CloneChain(setup.Chain):
             (self.bin / name).symlink_to(found)
         # Only the two full bursts run the train. Short component and perturbation
         # sessions keep their original plan and barrier count.
+        if self.keys and self.requirement == REQUIREMENT:
+            start = time.monotonic()
+            self.fixture_git()
+            self.facts['git_s'] = time.monotonic() - start
         self.facts['merge_windows'] = windows
         planner = Path(__file__) if windows else HERE / 't10_claude.py'
         self._launcher('claude', planner, HERE / 'claude', self.requirement, self.agent, setup.RECORDINGS,
-                       self.m4_measure, 'hold')
+                       self.m4_measure, 'load' if self.keys else 'hold')
         self._launcher('codex', HERE / 't10_codex', self.agent, CODEX)
         self.install()
 
@@ -287,6 +392,8 @@ class CloneChain(setup.Chain):
         bindings = {'commander': dict(agent='claude'), APPENDER: dict(agent='claude'),
                     READER: dict(agent='codex', prompt='builtin:reviewer')}
 
+        if self.keys:
+            bindings.update({role: dict(agent='claude') for role in setup.ROLES})
         if self.facts['merge_windows']:
             bindings[WINDOWS] = bindings[READER].copy()
 
@@ -315,6 +422,8 @@ class CloneChain(setup.Chain):
     def start_run(self):
         """Run L on the fixture's own approved specification, to RUNNING: its Commander plans the reader Tasks."""
         self.own_run()
+        if self.keys:
+            self.hold_review()
         done = self._client('run', ['-p', 'm4 load ' + ROUND, '--detach'], (self.host_duty, self.run_duty))
         run = self.run_id = json.loads(done['stdout'])['run_id']
         self.runs.append(run)
@@ -325,6 +434,21 @@ class CloneChain(setup.Chain):
               and team.get('commander') == team.get(APPENDER) == 'claude',
               'unexpected bindings')
         self.wait('running', 'Run L RUNNING', lambda: self.snapshot(run)['state'] == 'RUNNING', RUNNING_S)
+        if self.keys:
+            start = time.monotonic()
+            spec = adopted[0]['payload']
+            check('specification', spec['spec_revision'] == 1 and spec['spec_sha256'] == self.spec_hash(),
+                  'adoption does not match the working tree')
+            check('team', all(team.get(role) == 'claude' for role in setup.ROLES), 'unexpected scripted team')
+            [ready] = self.wait('review', 'review held', lambda: self.fixture_rows('t10-review.jsonl'))
+            self.reviewer = ready['attempt_id']
+            qa = self.wait('qa', 'QA report', lambda: [e['payload'] for e in self.matching('verification.report', run)
+                                                       if e['payload']['role'] == 'qa'])[0]
+            self.wait('qa', 'QA settled', lambda: self.settled(qa['attempt_id']))
+            check('review', qa['status'] == 'PASS' and not self.matching('candidate.accepted', run), 'unexpected QA or join')
+            self.steer(0)
+            self.wait('staged', 'reader plan', lambda: len(self.matching('plan.imported', run)) == 2)
+            self.facts['setup_s'] = time.monotonic() - start + self.facts.get('git_s', 0)
         tasks = {t['task_id'] for t in self.tasks(run)}
         check('plan', {f'{run}-tool', f'{run}-append'} <= tasks, 'the two reader Tasks are not there')
         self.facts['run'] = dict(run_id=run, head=self.head, specification=adopted[0]['payload'].get('spec_id'), team=team,
@@ -343,7 +467,14 @@ class CloneChain(setup.Chain):
         self.wait('reader', 'the reader settled', lambda: self.settled(attempt))
         [ready] = self.wait('appender', 'the appender', lambda: self.fixture_rows('t10-append.jsonl'), READY_S)
         self.appender = ready['attempt_id']
-        self.wait('appender', "the appender's message", lambda: self.loaded() >= 1, READY_S)
+        # public.diagnostic may arrive first. Wait for the message before taking the burst baseline.
+        [message] = self.wait('appender', "the appender's message", lambda: [
+            e for e in self.matching('public.message', run) if e.get('attempt_id') == self.appender], READY_S)
+        if self.keys:
+            spec = self.matching('spec.changed', run)[0]['payload']
+            proc.append_jsonl(self.agent / 't10-control.jsonl', dict(
+                project_id=done['project_id'], spec_id=spec['spec_id'], spec_sha256=spec['spec_sha256'],
+                requirement=self.requirement, role_epoch=message['payload']['role_epoch']))
         self.facts['block'] = dict(block_id=block, seq=done['seq'], bytes=self.size, parts=len(self.parts),
                                    project_id=done['project_id'], run_id=run)
         return self.facts['block']
@@ -457,8 +588,12 @@ class CloneChain(setup.Chain):
             self.agent / tui_event.LOADS, self.base / tui_event.PROCS)}
         # A ledger that is not there: the clause says that it is not whole.
         files.update({path.name: path.read_bytes() for path in sorted(self.agent.glob('t10-load-*.json'))})
-        tui_event.bind(evidence, name, {tui_event.STREAM: self.frames.held(), **files}, execution=self.p.exec_id,
-                       host=self.host_identity(), run=self.run_id, attempt=self.appender, through=through if whole else None)
+        if self.keys:
+            for file in tui_keys.FILES:
+                path = self.agent / file
+                files[file] = tui_chain.read(path) if path.exists() else b''
+        return tui_event.bind(evidence, name, {tui_event.STREAM: self.frames.held(), **files}, execution=self.p.exec_id,
+                              host=self.host_identity(), run=self.run_id, attempt=self.appender, through=through if whole else None)
 
     def end_load(self):
         """The appender told to finish; its Attempt's end, or null when none was seen within the bound."""
@@ -492,12 +627,15 @@ def windows_plan(decisions, prompt, wake):
             payload = proposal['message']['payload']
             if payload['kind'] == 'create_tasks':
                 tasks = payload['plan']['tasks']
-                tool = next(t for t in tasks if t['task_id'] == wake['run_id'] + '-tool')
+                tool = next((t for t in tasks if t['task_id'] == wake['run_id'] + '-tool'), None)
+                if tool is None:
+                    continue
                 # A settled reader leaves its task IMPLEMENTED. A dependency would
                 # wait for ACCEPTED (join), which the Tool turn never produces.
                 # The burst files already order the train after the Tool block.
                 tasks.append(dict(tool, task_id=wake['run_id'] + '-windows', title='t10 merge windows',
                                   role=WINDOWS, depends_on=[]))
+                tasks[-1].pop('user_value', None)
                 lines[i] = json.dumps(proposal)
     return '\n'.join(lines)
 
@@ -514,6 +652,9 @@ if __name__ == '__main__':
     agent = fixture('t10_agent', HERE / 't10_claude.py')
     launcher, agent.REQUIREMENT = sys.argv.pop(1), sys.argv.pop(1)
     agent.base = fixture('t10_base', launcher)
+    if agent.base.DEVELOPER == 'load':
+        agent.keys = True
+        agent.base.load, agent.base.verifier = agent.work, agent.verify
     agent.original_turn = agent.base.turn
     agent.base.turn = agent.turn
     agent.base.commander = lambda text, wake: windows_plan(agent.decisions, text, wake)

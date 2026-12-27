@@ -57,7 +57,7 @@ IDLE_S = 10.5
 PHASE_RESERVE_S, CLEANUP_S = 20, 90
 INTERRUPTED_S = 3                    # a stopped phase gives its leader 5 s (phases.STOP_GRACE)
 LEAST_S = 120                        # plan section 7's lower estimate: with less left nothing starts
-JUDGED = ('input', 'event', 'windows', 'rss', 'markers', 'anchors', 'cache')
+JUDGED = ('input', 'event', 'keys', 'windows', 'rss', 'markers', 'anchors', 'cache')
 
 
 class Refused(Exception):
@@ -136,10 +136,10 @@ class Round:
                 out[c] = dict(out[c], status='FAIL', reason=against[0])
         return out
 
-    def judge(self, model, nonce):
+    def judge(self, model, nonce, witness=None):
         """The clauses on the bound run, the round's identities and clocks as the run's logs give them."""
         sampled = None if model.invalid else _sampled(self.files, self.seen.get('host'), _process(*model.tui))
-        self.clauses.update(judged(model, self.seen, sampled, nonce, tui_event.read(self.evidence, EVENTS)))
+        self.clauses.update(judged(model, self.seen, sampled, nonce, witness, INPUTS))
         if not model.invalid:
             clock = dict(zip(('boot_id', 'time_ns'), model.boot))
             self.clocks.update(driver=clock, proxy=clock, sampler=sampled and sampled[1]['clock'])
@@ -329,6 +329,7 @@ def _given(evidence, failed):
 # -- the session --------------------------------------------------------------------------------------------------------------
 def _session(this, chain, ledger):
     seen = this.seen
+    chain.enable_keys()
     chain.prepare(windows=True)
     this.mark('prepare')
     chain.produce()
@@ -358,17 +359,18 @@ def _session(this, chain, ledger):
     d = chain.base / 'driver'
     drive(chain, d, plan, ledger, seen, this.files)
     this.mark('driver')
-    chain.witness(this.evidence, EVENTS)    # the Run's stream and its loads as this process saw them, for the event clause
+    seen['events_sha256'] = chain.witness(this.evidence, EVENTS)
     bound = tui_bind.bind_run(this.evidence, d, BOUND_RUN, chain.end, this.say)
     seen['binding'] = {k: bound.get(k) for k in ('valid', 'reasons', 'replay_sha256')}
     this.mark('bind')
     model = tui_path.read_run(this.evidence, BOUND_RUN)
-    this.judge(model, chain.nonce)
+    witness = tui_event.read(this.evidence, EVENTS, seen['events_sha256'])
+    this.judge(model, chain.nonce, witness)
     this.clauses['windows'] = tui_windows.measure(this, chain, model)
     this.mark('judge')
     eight.bind(this.evidence, this.say)
     this.files.update(eight.files())
-    this.detach = tui_detach.verdict(this.evidence, this.files, tui_event.read(this.evidence, EVENTS))
+    this.detach = tui_detach.verdict(this.evidence, this.files, witness)
     this.clocks['lock_poller'] = tui_detach.clock(this.files)
     this.mark('detach_judge')
     if seen['driver_exit'] != 0 or bound.get('valid') is not True:
@@ -477,6 +479,11 @@ def burst(chain, d, size, n, done, seen):
     def reached(count, key):
         def look():
             row['events'] = chain.loaded() - before
+            if getattr(chain, 'keys', False):
+                if n == 1 and row['events'] >= 10 and 'release_ns' not in row:
+                    row['release_ns'] = chain.release_review()
+                if row['events'] >= 100 and 'steer_ns' not in row:
+                    row['steer_ns'] = chain.steer(n)
             return row['events'] >= count
         if limit.wait(look, 0.005, until=done.exists).ok:
             row[key] = time.monotonic_ns()
@@ -634,7 +641,7 @@ def search_facts(cache) -> dict:
 
 
 def judged(model, seen, sampled, nonce, witness, inputs=INPUTS) -> dict:
-    """The six clauses of this round on the sealed model; `witness`: tui_event.read of the round's side files; `inputs`: the
+    """The clauses of this round on the sealed model; `witness`: tui_event.read of the round's side files; `inputs`: the
     plan's, which say how large its loads are. A run the driver did not end well passes none."""
     pace = tui_judge.pace_clause(tui_path.pace_facts(model))
     given = tui_path.input_verdict(model)
@@ -642,7 +649,7 @@ def judged(model, seen, sampled, nonce, witness, inputs=INPUTS) -> dict:
         given = dict(given, status='FAIL', reason=pace['reason'])
     out = dict(
         input=dict(given, pace=pace, paced=tui_judge.paced_figures(model.paced if not model.invalid else ())),
-        event=tui_event.clause(tui_path.event_facts(model), witness, tui_event.load_of(inputs)),
+        **tui_event.clauses(tui_path.event_facts(model), witness, tui_event.load_of(inputs)),
         rss=rss_clause(model, seen, sampled),
         markers=tui_judge.marker_clause(dict(tui_path.marker_facts(model), nonce=nonce)),
         anchors=tui_judge.anchor_clause(tui_path.anchor_facts(model)),

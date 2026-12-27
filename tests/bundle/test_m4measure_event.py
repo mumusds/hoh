@@ -41,7 +41,7 @@ def stream_of(rows, head=HEAD, space=SPACE):
     reads = itertools.accumulate((r['marker'][1] + 2 * MS if r['marker'] else 0 for r in rows), max, initial=S)
     next(reads)                                  # the header's own
     return dict(stream=header, rows=[
-        dict(n=n, read_mono_ns=next(reads), id=str(r['seq']), sha256=f'{r["seq"]:064x}', **{'bytes': 400 + r['seq'] % 7, **r},
+        dict(n=n, key=None, read_mono_ns=next(reads), id=str(r['seq']), sha256=f'{r["seq"]:064x}', **{'bytes': 400 + r['seq'] % 7, **r},
              text=tui_event.line_of(*r['marker'])[1] if r['marker'] else None) for n, r in enumerate(rows, 1)])
 
 

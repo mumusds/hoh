@@ -366,7 +366,8 @@ GRAMMAR = {
                        # What its JSON says of itself (S3-A R1): its seq, whose it is, and its load marker [k, emit].
                        F('event_seq', 'int', nullable=True, hi=I63), F('run', 'str', nullable=True),
                        F('attempt', 'str', nullable=True), F('event', 'str', nullable=True),
-                       F('native', 'str', nullable=True), F('marker', 'marker', nullable=True)), RESPONSE),
+                       F('native', 'str', nullable=True), F('marker', 'marker', nullable=True),
+                       F('boundary', 'str', nullable=True, grammar=re.compile('[0-9a-f]{64}'))), RESPONSE),
         'body_end': Kind((F('items', 'int', nullable=True), F('watermark', 'int', nullable=True, hi=I63),
                           F('wire_bytes', 'int'), F('decoded_bytes', 'int')),
                          RESPONSE),                          # the body's last byte (and trailers) forwarded
@@ -657,6 +658,7 @@ class Event:
     marker: tuple | None
     data_bytes: int
     data_sha256: str
+    boundary: str | None     # R5 ordered key digest
 
 
 @dataclass(frozen=True)
@@ -985,7 +987,7 @@ class _Proxy:
         self.events.append(Event(request=p['request'], seq=seq, text_bytes=line['text_bytes'], at=line.mono_ns,
                                  since=p['wrote'][0], by=p['wrote'][1], run=line['run'], attempt=line['attempt'],
                                  kind=line['event'], native=line['native'], marker=line['marker'],
-                                 data_bytes=line['data_bytes'], data_sha256=line['data_sha256']))
+                                 data_bytes=line['data_bytes'], data_sha256=line['data_sha256'], boundary=line['boundary']))
 
     def on_body_end(self, line):
         p = self.response_of(line)
@@ -1866,7 +1868,7 @@ def event_rows(events: tuple, requests: tuple, shown: tuple, head, driver: tuple
     comes after, whether it gave an event), who the outer timer, the renderer and the proxy are, and the clock both logs carry."""
     who = {name: {'pid': v[0], 'start_time': v[1]} for name, v in (('timer', driver), ('renderer', tui), ('proxy', proxy))}
     return {'head': head, 'events': [
-        {'seq': e.seq, 'run': e.run, 'attempt': e.attempt, 'event': e.kind, 'native': e.native, 'marker': e.marker,
+        {'seq': e.seq, 'run': e.run, 'attempt': e.attempt, 'event': e.kind, 'native': e.native, 'marker': e.marker, 'boundary': e.boundary,
          'since_mono_ns': e.since, 'by_mono_ns': e.by, 'bytes': e.data_bytes, 'sha256': e.data_sha256} for e in events],
         'asked': [{'kind': r.kind, 'run': r.run, 'after': r.after, 'delivered': any(e.request == r.seq for e in events)}
                   for r in requests if r.kind in ('run', 'events')], 'frames': [

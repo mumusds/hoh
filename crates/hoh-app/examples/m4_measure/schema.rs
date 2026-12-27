@@ -703,7 +703,7 @@ pub const LINES: &[Line] = &[
     line(Half::Proxy, "command", "proxy.rs:826", R, Of::Yes, &[("name", Str), ("command_id", Str)]),
     line(Half::Proxy, "response", "proxy.rs:961", R, Of::Yes, &[("status", U64), ("media", Str), ("framing", Str), ("declared_len", OrNull(&U64))]),
     line(Half::Proxy, "body", "proxy.rs:1014", R, Of::Yes, &[("offset", U64)]),
-    line(Half::Proxy, "event", "proxy.rs:1035", R, Of::Yes, &[("id", OrNull(&Str)), ("data_bytes", U64), ("data_sha256", Str), ("json", Bool), ("text_bytes", U64), ("event_seq", OrNull(&U64)), ("run", OrNull(&Str)), ("attempt", OrNull(&Str)), ("event", OrNull(&Str)), ("native", OrNull(&Str)), ("marker", OrNull(&Pair))]),
+    line(Half::Proxy, "event", "proxy.rs:1035", R, Of::Yes, &[("id", OrNull(&Str)), ("data_bytes", U64), ("data_sha256", Str), ("json", Bool), ("text_bytes", U64), ("event_seq", OrNull(&U64)), ("run", OrNull(&Str)), ("attempt", OrNull(&Str)), ("event", OrNull(&Str)), ("native", OrNull(&Str)), ("marker", OrNull(&Pair)), ("boundary", OrNull(&Str))]),
     line(Half::Proxy, "body_end", "proxy.rs:1075", R, Of::Yes, &[("items", OrNull(&U64)), ("watermark", OrNull(&U64)), ("wire_bytes", U64), ("decoded_bytes", U64)]),
     line(Half::Proxy, "invalid", "proxy.rs:734", R, Of::Yes, &[("why", Str)]),
     line(Half::Proxy, "stray", "proxy.rs:1333", R, Of::Yes, &[("side", Str), ("bytes", U64)]),

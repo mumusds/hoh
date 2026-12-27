@@ -33,6 +33,7 @@ import judge
 import proc
 import tui_chain
 import tui_judge
+import tui_keys
 from judge import result
 
 STREAM = 'event-stream.jsonl'        # the independent reader's: the connection, then a line per SSE frame (`Stream`)
@@ -40,7 +41,7 @@ LOADS = 't10-load.jsonl'             # what each process of the load wrote of it
 PROCS = 'event-proc.jsonl'           # /proc's word on each, taken before it was let go
 _LEDGER = re.compile(r't10-load-([1-9][0-9]{0,3})\.json')       # one process's own: [k, deadline, emit, flushed] a line
 ROW = ('seq', 'run', 'attempt', 'event', 'native', 'marker')
-FRAME = {'n', 'read_mono_ns', 'id', 'bytes', 'sha256', *ROW, 'text'}
+FRAME = {'n', 'read_mono_ns', 'id', 'bytes', 'sha256', *ROW, 'text', 'key'}
 HEADER = {'peer', 'local_port', 'path', 'run', 'host', 'execution', 'mono_ns'}
 SAID = ('execution', 'host', 'run', 'attempt', 'through')
 I63, PID_MAX = 2 ** 63 - 1, 2 ** 31 - 1
@@ -133,7 +134,7 @@ class Stream:
         said, ident, self.n = row(event), fields.get(b'id'), self.n + 1
         self._write({'n': self.n, 'read_mono_ns': at, 'id': None if ident is None else ident.decode(), 'bytes': len(data),
                      'sha256': hashlib.sha256(data).hexdigest(), **said,
-                     'text': event['payload']['text'] if said['marker'] else None})
+                     'key': tui_keys.project(event), 'text': event['payload']['text'] if said['marker'] else None})
         return event
 
     def held(self) -> bytes:
@@ -142,23 +143,31 @@ class Stream:
             return self.path.read_bytes()
 
 
-def bind(evidence, name: str, files: dict, **said) -> None:
+def bind(evidence, name: str, files: dict, **said) -> str:
     """The side files' bytes under m4/<name>/ and the record that holds each by its name, length and sha256 beside `said`
     (SAID). Before the judge runs; `read` is the only way back."""
     at = Path(evidence) / 'm4' / name
     at.mkdir(parents=True)
     for file, raw in files.items():
         (at / file).write_bytes(raw)
-    collect.subrecord(evidence, name, dict(gate=False, mode='component', bytes={f: len(raw) for f, raw in files.items()}, **said),
-                      [at / file for file in files])
+    metadata = dict(gate=False, mode='component', bytes={f: len(raw) for f, raw in files.items()}, **said)
+    manifest = collect.subrecord(evidence, name, metadata, [at / file for file in files])
+    return hashlib.sha256(tui_chain.read(manifest)).hexdigest()
 
 
-def read(evidence, name: str) -> dict:
+def read(evidence, name: str, seal=None) -> dict:
     """The witness as it was bound: {SAID's, stream: the header, rows, loads: [{burst, asked, seen, record, ledger}]}; or
     {refused} with the name of the first file that is missing, changed, foreign or not whole."""
     at, raw = 'record.json', {}
     try:
-        bound = collect.read_bound(Path(evidence), Path(evidence) / 'm4' / name / at)
+        path = Path(evidence) / 'm4' / name / at
+        collect.relative(Path(evidence), path)
+        manifest = tui_chain.read(path)
+        if seal is not None and hashlib.sha256(manifest).hexdigest() != seal:
+            raise ValueError('manifest changed')
+        bound = _json(manifest)
+        if bound['subcase'] != name or not tui_chain.same(bound['run'], collect.begin(evidence)):
+            raise ValueError('foreign subcase or execution')
         said, refs = bound['record'], {}
         for ref in bound['files']:                   # each by its whole path, before a name can stand for two of them
             at = ref['path']
@@ -168,7 +177,7 @@ def read(evidence, name: str) -> dict:
             refs[file] = ref
         for at in sorted({STREAM, LOADS, PROCS, *refs, *said['bytes']}):
             ref = refs.get(at)
-            if at not in (STREAM, LOADS, PROCS) and not _LEDGER.fullmatch(at):
+            if at not in (STREAM, LOADS, PROCS, *tui_keys.FILES) and not _LEDGER.fullmatch(at):
                 raise ValueError('foreign')
             if ref is None:
                 raise ValueError('not in the record')
@@ -199,9 +208,17 @@ def read(evidence, name: str) -> dict:
                 ledgers[int(found[1])] = _json(raw[at])
                 if int(found[1]) not in [p['burst'] for p in procs]:
                     raise ValueError('foreign')
+        keys = []
+        if set(tui_keys.FILES) & raw.keys():
+            if said['execution'] != bound['run']['exec_id']:
+                raise ValueError('foreign execution')
+            for at in tui_keys.FILES:
+                if len(raw[at]) > 65536:
+                    raise ValueError('key records too large')
+                keys.append(lines(None))
         at = 'record.json'
         # A process and its record by their order, not by the number either gives itself. No ledger is one without a line.
-        return {**{k: said[k] for k in SAID}, 'stream': header, 'rows': rows,
+        return {**{k: said[k] for k in SAID}, 'stream': header, 'rows': rows, 'keys': keys,
                 'loads': [dict(p, record=r, ledger=ledgers.get(p['burst'], [])) for p, r in zip(procs, records)]}
     except (collect.CollectError, tui_chain.Refused, OSError, *_INVALID) as exc:
         return {'refused': f'{at}: {type(exc).__name__}: {exc}'[:400]}
@@ -454,7 +471,7 @@ def _measured(facts, witness, design) -> dict:
             ends.add(at)
         measured[size] = {'sent': design['events'], 'late_at_source_ns': late, 'frames': len(ends),
                           'read_p95_ns': judge.p95(reads) if reads else None}
-    return dict(samples=samples, sizes=measured,
+    return dict(samples=samples, sizes=measured, seen=seen, marked=mine,
                 sent={size: [f'{size}/{k}' for k in range(1, design['events'] + 1)] for size in sizes})
 
 
@@ -471,7 +488,17 @@ def _held(facts, witness, design) -> dict:
 def clause(facts: dict, witness, design: dict) -> dict:
     """The event clause of the round: each size's p95 at most 500 ms over every line of its load (judge.terminal_p95).
     `design`: `load_of` the round's inputs."""
+    return _event(facts, _held(facts, witness, design))
+
+
+def clauses(facts, witness, design):
+    """One validation for the round's event and key clauses. A slow frame keeps its own verdict."""
     got = _held(facts, witness, design)
+    keys = got.get('broken') or tui_keys.clause(witness, got['seen'], got['marked'], design['events'])
+    return dict(event=_event(facts, got), keys=keys)
+
+
+def _event(facts, got):
     if 'broken' in got:
         return got['broken']
     said = judge.terminal_p95('event', got['samples'], facts['renderer'], got['sent'], facts['timer'])

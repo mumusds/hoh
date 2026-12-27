@@ -389,7 +389,7 @@ PAGE_BYTES = 262144
 PAGE_LIMIT = 500
 DESCRIPTORS = 1000
 BODY_BYTES = 4194304
-CLAUSES = ('input', 'event', 'windows', 'start_identity', 'rss', 'markers', 'anchors', 'cache')
+CLAUSES = ('input', 'event', 'keys', 'windows', 'start_identity', 'rss', 'markers', 'anchors', 'cache')
 RECORD_KEYS = ('gate', 'mode', 'clauses', 'detach', 'identities', 'clocks', 'seconds', 'failures')
 # DC-T10S2A-CLOCKS D1, D3, written out: the round's clock sources (the driver, the counting proxy, the lock poller; the
 # load agent too when the round declares one) and the roles m4/tui/record.json declares.
@@ -1754,7 +1754,7 @@ class ProxyLog(Log):
         self.bytes += data + 10
         self.add('body', at, of=p, offset=self.bytes)
         return self.add('event', of=p, id=ident, data_bytes=data, data_sha256=sha256, json=True, text_bytes=text, **{**dict(
-            event_seq=int(ident), run='r1', attempt='a1', event='public.message', native=None, marker=None), **said})
+            event_seq=int(ident), run='r1', attempt='a1', event='public.message', native=None, marker=None, boundary=None), **said})
 
     def close(self, c, at=None):
         """The client's half close passed on, then the host's end passed on, then the relay's end."""
@@ -1975,7 +1975,7 @@ PINNED_GRAMMAR = {
               'response': (['status', 'media', 'framing', 'declared_len'], ('request',)),
               'body': (['offset'], ('response',)),
               'event': (['id', 'data_bytes', 'data_sha256', 'json', 'text_bytes', 'event_seq', 'run', 'attempt', 'event', 'native',
-                         'marker'], ('response',)),
+                         'marker', 'boundary'], ('response',)),
               'body_end': (['items', 'watermark', 'wire_bytes', 'decoded_bytes'], ('response',)),
               'invalid': (['why'], ('accept', 'request', 'response')),
               'stray': (['side', 'bytes'], ('accept',)), 'client_eof': ([], ('accept',)),

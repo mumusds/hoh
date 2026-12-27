@@ -94,7 +94,7 @@ START_KINDS = ('input', 'event')
 START_ROLES = ('timer', 'renderer', 'agent')   # three processes (S2A-R-101)
 
 # m4/tui-block/record.json: what collect.subrecord(evidence, 'tui-block', record, raw) binds with the raw sample files.
-TUI_CLAUSES = ('input', 'event', 'windows', 'start_identity', 'rss', 'markers', 'anchors', 'cache')
+TUI_CLAUSES = ('input', 'event', 'keys', 'windows', 'start_identity', 'rss', 'markers', 'anchors', 'cache')
 RECORD_KEYS = ('gate', 'mode', 'clauses', 'detach', 'identities', 'clocks', 'seconds', 'failures')
 RECORD_IDENTITIES = ('timer', 'renderer', 'host', 'agent')
 DECISION_STATUSES = ('PASS', 'FAIL', 'NOT_RUN')

@@ -283,7 +283,7 @@ class T10S2BR6CTrace(unittest.TestCase):
                 elif isinstance(value, int):
                     new = [value + 1, value - 1]
                 elif isinstance(value, str):
-                    new = [value + 'x', value[:-1], 'late', *(['f' * 64] if field == 'data_sha256' else []),
+                    new = [value + 'x', value[:-1], 'late', *(['f' * 64] if field in ('data_sha256', 'boundary') else []),
                            *([str(int(value) + 1)] if value.isdigit() and field != 'data_sha256' else []),
                            *(v for v in named.get((line['kind'], field), ()) if v != value)]
                 elif isinstance(value, dict):
