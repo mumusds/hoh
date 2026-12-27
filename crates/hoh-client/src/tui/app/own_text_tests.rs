@@ -713,8 +713,10 @@ struct Model {
     open: bool,
     /// What was on the screen before the keys opened or folded a block, until the step is over (I6).
     seen: Option<Vec<Seen>>,
-    /// The blocks with a row on the screen before the event loop last came round to a body that is not there.
+    /// The blocks with a row on the screen before the keys opened a block or the event loop last came round to a body
+    /// that is not there, and what every text held then.
     screen: Vec<String>,
+    held: Vec<(String, usize)>,
     /// The last reply of 2 MiB.
     reply: Option<String>,
     /// What a step itself found wrong.
@@ -727,6 +729,14 @@ struct Model {
 enum Seen {
     Block(String, Option<String>),
     Event(i64),
+}
+
+fn blocks_in(seen: &[Seen]) -> Vec<String> {
+    let blocks = seen.iter().filter_map(|seen| match seen {
+        Seen::Block(id, _) => Some(id.clone()),
+        Seen::Event(_) => None,
+    });
+    blocks.collect()
 }
 
 /// Every small text of the model has this body: no text tells one from another (I3).
@@ -791,6 +801,7 @@ impl Model {
             open: false,
             seen: None,
             screen: Vec::new(),
+            held: Vec::new(),
             reply: None,
             fault: None,
         };
@@ -1038,17 +1049,26 @@ impl Model {
         }
     }
 
+    /// What is on the screen and what the texts hold, before a key changes it (T07S5B-R-521).
+    fn look(&mut self) {
+        let seen = self.seen();
+        self.screen = blocks_in(&seen);
+        let held = self.app.exchanges.iter();
+        self.held = held.map(|e| (e.id.clone(), e.held())).collect();
+        self.seen = Some(seen);
+    }
+
     /// The event loop goes round until nothing changes any more.
     fn rest(&mut self) {
-        let now = self.loads().then(|| self.seen());
-        if let Some(now) = &now {
-            let blocks = now.iter().filter_map(|seen| match seen {
-                Seen::Block(id, _) => Some(id.clone()),
-                Seen::Event(_) => None,
-            });
-            self.screen = blocks.collect();
+        if self.loads() {
+            if self.seen.is_none() {
+                self.look();
+            }
+            // The rows the opened block has already, before anything is read for it.
+            let now = blocks_in(&self.seen());
+            self.screen.extend(now);
         }
-        let seen = self.seen.take().or(now);
+        let seen = self.seen.take();
         self.polls();
         self.stands(&seen.unwrap_or_default());
     }
@@ -1339,7 +1359,7 @@ impl Model {
                 for _ in 0..up {
                     self.app.key(key(KeyCode::Up));
                 }
-                self.seen = Some(self.seen());
+                self.look();
                 self.app.key(key(KeyCode::Enter));
                 self.open = true;
                 self.away = self.app.body_scroll > 0;
@@ -1349,7 +1369,7 @@ impl Model {
                     return false;
                 }
                 self.body();
-                self.seen = Some(self.seen());
+                self.look();
                 self.app.key(key(KeyCode::Char(' ')));
                 self.leave();
                 self.open = false;
@@ -1375,7 +1395,7 @@ impl Model {
                     return false;
                 }
                 select(self, &id);
-                self.seen = Some(self.seen());
+                self.look();
                 self.app.key(key(KeyCode::Enter));
                 self.open = true;
                 self.away = self.app.body_scroll > 0;
@@ -1796,8 +1816,9 @@ impl Model {
         let texts =
             texts.filter(|(at, t)| self.latest() == Some(*at) || on_screen(&block(&t.command)));
         let held = |t: &Sent1| {
+            let before = self.held.iter().find(|(id, _)| *id == t.exchange);
             let exchange = self.app.exchanges.iter().find(|e| e.id == t.exchange);
-            exchange.map_or(0, Exchange::held)
+            before.map_or_else(|| exchange.map_or(0, Exchange::held), |(_, bytes)| *bytes)
         };
         let mut stays: usize = texts.map(|(_, t)| held(t)).sum();
         for event in &self.log {
@@ -2178,6 +2199,25 @@ fn s5b_r500_what_nobody_sees_between_visible_events_leaves_in_longer_sequences()
         (false, "ftiH"),
     ];
     explore("between", &[], 0, &longer, Model::bytes, opened);
+}
+
+/// R-520: the lines of the opened block push the first row off the screen before anything is painted; that row was there
+/// when Enter was pressed. `miOzH`: a message, `iOzH` and `iVzH`: an event without a block.
+#[test]
+fn s5b_r520_what_was_on_the_screen_at_enter_stands_after_longer_sequences() {
+    let longer = [
+        (false, "miOzH"),
+        (false, "iOzH"),
+        (false, "iVzH"),
+        (false, "miVzH"),
+        (false, "miOzHl"),
+        (true, "miOzHzO"),
+        (false, "miOzHfz"),
+        (false, "tiOzH"),
+        (true, "kiOzH"),
+        (false, "miOzHP"),
+    ];
+    explore("at enter", &[], 0, &longer, Model::bytes, opened);
 }
 
 /// The judge of the opening model: what the keys do to a block is its own steps' matter.
@@ -3335,6 +3375,98 @@ fn s5b_r500_a_text_off_the_screen_pays_though_its_echo_is_between_visible_events
     );
     m.away = true;
     m.judge().expect("the end of the pane");
+}
+
+/// R-520, the keys of a person: open the reply below a message, fold it, go up.
+#[test]
+fn s5b_r520_the_row_above_an_opened_block_can_be_selected_again() {
+    let mut model = Model::bytes(false);
+    for step in "miOz".chars() {
+        assert!(model.step(step), "{step}");
+    }
+    let reply = model.reply.clone().expect("the reply");
+    let above = "m3".to_owned();
+    select(&mut model, &reply);
+    let shown = model.draw();
+    let row = owned(&model.app, &shown, &above);
+    assert!(
+        !row.is_empty(),
+        "it is on the screen:\n{}",
+        shown.join("\n")
+    );
+    model.app.key(key(KeyCode::Enter));
+    model.open = true;
+    // The loop asks for the room before it paints the key.
+    model.polls();
+    let loaded = model.app.blocks.loaded_body(&reply).map(str::len);
+    assert_eq!(loaded, Some(2 * BIG), "the text nobody sees pays");
+    assert!(model.app.blocks.knows(&above) && model.app.block_view_ids().contains(&above));
+    model.draw();
+    model.app.key(key(KeyCode::Char(' ')));
+    model.open = false;
+    let shown = model.draw();
+    assert_eq!(owned(&model.app, &shown, &above), row, "folded, it is back");
+    model.app.key(key(KeyCode::Up));
+    assert_eq!(model.app.blocks.anchored(), Some(above));
+    assert!(model.app.history_query().is_none(), "nothing is read again");
+}
+
+/// R-520: the same for a settled text sent here, whose last row is the first of the screen. Its echo is among the oldest
+/// events: it leaves, the text stays.
+#[test]
+fn s5b_r520_a_settled_text_that_the_opened_block_pushes_off_stands() {
+    let mut model = Model::bytes(false);
+    for step in "tiOz".chars() {
+        assert!(model.step(step), "{step}");
+    }
+    let reply = model.reply.clone().expect("the reply");
+    select(&mut model, &reply);
+    let accepted = |model: &Model| model.draw()[1].contains("已接受");
+    assert!(accepted(&model), "{}", model.draw().join("\n"));
+    model.app.key(key(KeyCode::Enter));
+    model.open = true;
+    assert!(!accepted(&model), "pushed off");
+    model.polls();
+    let loaded = model.app.blocks.loaded_body(&reply).map(str::len);
+    assert_eq!(loaded, Some(2 * BIG));
+    assert!(!model.resident(0), "its echo left");
+    stands_whole_or_above(&mut model);
+}
+
+/// R-520: the opened block is the first row of the pane, so its lines push the last ones off. The row there stays too:
+/// without its bytes the body does not fit, and the block says so.
+#[test]
+fn s5b_r520_a_row_that_the_opened_block_pushes_off_the_bottom_stands() {
+    // The row is the last but one of the pane, the last, or below it: there it leaves for the body.
+    for (between, on_screen) in [(32, true), (33, true), (34, false)] {
+        let mut model = Model::bytes(false);
+        let reply = model.reply();
+        for _ in 0..between {
+            assert!(model.step('k'));
+        }
+        let last = summary(&mut model, 1_200_000);
+        for _ in 0..60 {
+            assert!(model.step('k'));
+        }
+        assert!(model.step('b'));
+        select(&mut model, &reply);
+        let shows = |model: &Model| {
+            model.draw();
+            let seen = model.seen();
+            seen.iter()
+                .any(|on| matches!(on, Seen::Event(seq) if *seq == last))
+        };
+        assert_eq!(shows(&model), on_screen, "{between}");
+        model.app.key(key(KeyCode::Enter));
+        model.open = true;
+        assert!(!shows(&model), "{between}: pushed off");
+        model.polls();
+        assert_eq!(model.app.transcript.has(last), on_screen, "{between}");
+        let loaded = model.app.blocks.loaded_body(&reply).is_some();
+        assert_eq!(loaded, !on_screen, "{between}");
+        let told = model.draw().join("\n");
+        assert_eq!(told.contains("没有空间读取正文"), on_screen, "{told}");
+    }
 }
 
 /// An event whose summary has `len` bytes: the window holds them.
