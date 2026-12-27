@@ -885,6 +885,8 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
                     .iter()
                     .any(|r| r.trim_start_matches("> ").starts_with("助手 "))
         })?;
+        // The Focus anchor can leave the Tool several pages above a late appender.
+        self.older(|f| f.rows.iter().any(|r| r.contains(" public.tool_")))?;
         self.view = "workspace";
         self.pick()
     }
