@@ -119,7 +119,7 @@ impl App {
             (Target::Block(id), _) if self.block_actions_live() && self.blocks.knows(id) => {
                 self.blocks.select(id);
                 if click == Click::Double {
-                    self.blocks.open();
+                    self.open_block();
                 }
             }
             (

@@ -2325,7 +2325,7 @@ impl Blocks {
     }
 
     /// Whether what `block_id` needs is out or in the wait list: its resolution or its body.
-    fn reading(&self, block_id: &str) -> bool {
+    pub(super) fn reading(&self, block_id: &str) -> bool {
         self.waits(block_id)
             || self.resolves(block_id)
             || matches!(

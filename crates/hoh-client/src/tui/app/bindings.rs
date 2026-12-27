@@ -343,7 +343,7 @@ impl App {
             // Up/Down select the view's content blocks (lead ruling Q11); without blocks they scroll as before.
             KeyCode::Up | KeyCode::Down if has_blocks => self.step_block(key.code == KeyCode::Down),
             // Enter opens the selected block; on a failed one it retries (lead ruling Q4).
-            KeyCode::Enter if has_blocks => self.blocks.open(),
+            KeyCode::Enter if has_blocks => self.open_block(),
             KeyCode::PageUp | KeyCode::PageDown
                 if self.block_actions_live() && self.blocks.page(key.code == KeyCode::PageDown) => {
             }

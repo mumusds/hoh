@@ -5135,6 +5135,7 @@ impl App {
     ///
     /// The page and the bound are the last frame's layout. Nothing here measures width.
     fn scroll_body(&mut self, older: bool) {
+        self.transcript.opening = None;
         let frame = self.frame_body.borrow();
         let page = frame.page.max(1);
         let leading = frame.reveal.before_dialogue;
@@ -6581,7 +6582,7 @@ impl App {
             | Action::BlockPrev
             | Action::BlockRetry
                 if !self.block_actions_live() => {}
-            Action::BlockExpand => self.blocks.open(),
+            Action::BlockExpand => self.open_block(),
             Action::BlockFold => self.blocks.fold(),
             Action::BlockFullscreen => self.blocks.full(),
             Action::BlockCopy => self.blocks.copy(),
