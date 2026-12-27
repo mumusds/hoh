@@ -6118,30 +6118,55 @@ fn test_011_05_s2b5_fix1e_the_product_table_reviews_the_api_error_members_with_t
     );
 }
 
+/// How long the kernel has kept this thread waiting for a CPU. Nothing else of a window's time is the machine's
+/// (T10S3P2-R-500): what the product runs, sleeps or waits for on this thread is not in it.
+pub(crate) fn waited() -> Duration {
+    let of_thread = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+    Duration::from_nanos(of_thread.split(' ').nth(1).unwrap().parse().unwrap())
+}
+
+/// The CPU time of the other threads of this process.
+fn of_other_threads() -> Duration {
+    use rustix::time::{ClockId, clock_gettime};
+    let [thread, process] = [ClockId::ThreadCPUTime, ClockId::ProcessCPUTime].map(|clock| {
+        let ts = clock_gettime(clock);
+        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    });
+    process.saturating_sub(thread)
+}
+
 // TEST-015-05. Drive the same Normalizer deadline and Tokio timer as process::read_stdout.
-// Measure the diagnostic alongside the original upper bound around the take. Of a window's time the product has its calls and
-// the deadline it says: the deadline is exact for every window, the calls take less than the 10 ms left, for every window. In
-// between only this test's own timer runs. If it wakes over 9 ms late the machine did not run the test (50.16 ms beside five
-// builds): then, and only then, the whole time of that window says nothing, and one more is made.
+// Measure the diagnostic alongside the original upper bound around the take. Each of the 40 windows holds, none is made
+// again: its time without the time this thread was ready and had no CPU is in the bound. The test runs in a process of its
+// own, where no other thread runs, so another process had that CPU.
 #[tokio::test]
 async fn test_015_05_real_timer() {
+    const NAME: &str = "public_stream::tests::test_015_05_real_timer";
+    const ALONE: &str = "HOH_TEST_REAL_TIMER_ALONE";
+    if std::env::var_os(ALONE).is_none() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout) + String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+        eprintln!("{said}");
+        return;
+    }
     let delta = json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":"a\n"}});
     for loaded in [false, true] {
         let mut n = admitted_coalescing(Mode::CodexAppServer, "0.166.0");
         let log = Arc::new(WindowLog::default());
         n.windows = Some(log.clone());
-        let mut late = Vec::new();
+        let mut no_cpu = Vec::new();
         let mut elapsed = Vec::new();
-        let mut not_run = 0;
-        for i in 0.. {
-            if elapsed.len() == 40 {
-                break;
-            }
+        for i in 0..40 {
+            let (waited_before, others_before) = (waited(), of_other_threads());
             let opened = Instant::now();
             assert!(n.feed_at(&delta, i * 2, opened).is_empty());
             assert!(n.feed(&delta, i * 2 + 1).is_empty());
             let deadline = n.next_flush_deadline().unwrap();
-            let armed = Instant::now();
             assert_eq!(deadline - opened, Duration::from_millis(40), "window {i}");
             let timer = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
             // Competing 1 ms slices on the same executor, yielding between them.
@@ -6159,32 +6184,23 @@ async fn test_015_05_real_timer() {
                 () = timer => (),
                 () = work, if loaded => panic!("timer starved"),
             }
-            let wake = Instant::now();
-            assert_eq!(n.flush_due(wake)[0].text, "a\na\n");
+            assert_eq!(n.flush_due(Instant::now())[0].text, "a\na\n");
             let closed = Instant::now();
-            let calls = (armed - opened) + (closed - wake);
-            assert!(calls <= Duration::from_millis(10), "window {i}: {calls:?}");
-            let slept = wake - deadline.max(armed);
-            late.push(slept.as_nanos());
+            let of_machine = waited() - waited_before;
+            let others = of_other_threads().saturating_sub(others_before);
+            assert!(others <= Duration::from_millis(1), "window {i}: {others:?}");
             let window = log.0.lock().unwrap().pop().unwrap();
             assert_eq!(window.reason, "time");
-            if slept > Duration::from_millis(9) {
-                not_run += 1;
-                assert!(
-                    not_run <= 40,
-                    "the machine does not run this test: {late:?}"
-                );
-                continue;
-            }
             let measured = Duration::from_nanos(window.closed_ns - window.opened_ns);
             assert!(
-                measured.max(closed - opened) <= COALESCE_WINDOW,
-                "window {i}: {measured:?}, {:?}",
+                measured.max(closed - opened) <= COALESCE_WINDOW + of_machine,
+                "window {i}: {measured:?}, {:?}, no CPU for {of_machine:?}",
                 closed - opened
             );
+            no_cpu.push(of_machine.as_nanos());
             elapsed.push(measured.as_nanos());
         }
-        eprintln!("loaded={loaded} not_run={not_run} wake_late_ns={late:?} elapsed_ns={elapsed:?}");
+        eprintln!("loaded={loaded} no_cpu_ns={no_cpu:?} elapsed_ns={elapsed:?}");
     }
 }
 
