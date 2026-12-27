@@ -13,7 +13,7 @@ from unittest import mock
 from helpers import ROOT
 
 sys.path.insert(0, str(ROOT / 'scripts/product/m4measure'))
-import collect, derive, judge, paste_round  # noqa: E402
+import collect, deadline, derive, judge, paste_round, release  # noqa: E402
 
 MS = 10**6
 S = 10**9
@@ -371,7 +371,8 @@ class Dispatcher(unittest.TestCase):
                     mock.patch.object(measure, 'real_state', return_value=dict(units={}, hosts=[])), \
                     mock.patch.object(measure.setup, 'Chain', return_value=chain), \
                     mock.patch.object(measure, 't05_round', ran('t05', t05)), \
-                    mock.patch.object(measure, 'paste_round', ran('paste', paste)):
+                    mock.patch.object(measure, 'paste_round', ran('paste', paste)), \
+                    mock.patch.object(measure.tui_round.Round, 'run'), deadline.Handler(release.Interrupted):     # the round after it
                 code = measure.run(ev, lambda _: None, setup_only, lock_context=dict(gate=gate))
             path = ev / 'm4/paste-rss/record.json'
             return code, order, json.loads(path.read_text())['record'] if path.exists() else None
