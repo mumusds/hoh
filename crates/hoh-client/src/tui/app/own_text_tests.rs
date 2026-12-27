@@ -713,6 +713,10 @@ struct Model {
     open: bool,
     /// What was on the screen before the keys opened or folded a block, until the step is over (I6).
     seen: Option<Vec<Seen>>,
+    /// The blocks with a row on the screen before the event loop last came round to a body that is not there.
+    screen: Vec<String>,
+    /// The last reply of 2 MiB.
+    reply: Option<String>,
     /// What a step itself found wrong.
     fault: Option<String>,
 }
@@ -754,8 +758,10 @@ const BYTES: [char; 5] = ['b', 'B', 'f', 't', 'w'];
 /// The fourth, there too: `m` a message of 1 MiB of an agent, by reference; `O` the keys select the last block of the
 /// list and Enter opens it; `U` the one before it; `z` Space folds it again. In the longer sequences only: `n` a text that
 /// leaves 24 KiB of its 1 MiB, `l` one message of 16 KiB, `k` one event without a block, `P` PageUp; `V` as `U`,
-/// with a frame after every key.
-const OPENING: [char; 7] = ['O', 'U', 'z', 'b', 'm', 'f', 't'];
+/// with a frame after every key. `i` a reply of 2 MiB, an input of 1 MiB, a message of 16 KiB and one more input: the
+/// first input settles below the message, its echo lies between the reply and the message; `H` the keys select the
+/// last such reply and Enter opens it.
+const OPENING: [char; 9] = ['O', 'U', 'z', 'b', 'm', 'f', 't', 'i', 'H'];
 
 impl Model {
     fn new(remint: bool, cap: usize) -> Self {
@@ -784,6 +790,8 @@ impl Model {
             reading: false,
             open: false,
             seen: None,
+            screen: Vec::new(),
+            reply: None,
             fault: None,
         };
         let first = model.filler();
@@ -891,6 +899,22 @@ impl Model {
         );
         self.by_reference(&mut event, body);
         self.record(event)
+    }
+
+    /// An agent's reply of 2 MiB, in two parts of 1 MiB by reference. Its block.
+    fn reply(&mut self) -> String {
+        let id = format!("r{}", self.log.len());
+        for part in 0..2 {
+            let seq = i64::try_from(self.log.len()).expect("seq") + 1;
+            let payload = json!({"speaker":"assistant","role":"cto","block_id":id,"stream":"text",
+                "first_offset":part * BIG,"complete":part == 1});
+            let mut event = event(seq, "public.message", payload);
+            self.by_reference(&mut event, big("r"));
+            let event = self.record(event);
+            self.live(&event);
+        }
+        self.reply = Some(id.clone());
+        id
     }
 
     /// The record of one check: one block.
@@ -1016,8 +1040,15 @@ impl Model {
 
     /// The event loop goes round until nothing changes any more.
     fn rest(&mut self) {
-        let seen = self.seen.take();
-        let seen = seen.or_else(|| self.loads().then(|| self.seen()));
+        let now = self.loads().then(|| self.seen());
+        if let Some(now) = &now {
+            let blocks = now.iter().filter_map(|seen| match seen {
+                Seen::Block(id, _) => Some(id.clone()),
+                Seen::Event(_) => None,
+            });
+            self.screen = blocks.collect();
+        }
+        let seen = self.seen.take().or(now);
         self.polls();
         self.stands(&seen.unwrap_or_default());
     }
@@ -1169,7 +1200,9 @@ impl Model {
             .map(|e| slots(e) - usize::from(kept(e)))
             .sum();
         let places = self.cap.saturating_sub(self.places()) + given;
-        let texts: usize = self.texts.iter().map(|text| text.body.len() + 1024).sum();
+        // The texts that are held: a settled one whose rows left is no more (T07S5B-R-501).
+        let texts = self.app.exchanges.iter();
+        let texts: usize = texts.map(|e| 1024 + e.held()).sum();
         let held: usize = resident.iter().map(|e| bytes(e)).sum();
         let gone: usize = leaving.iter().map(|e| bytes(e)).sum();
         let room = (crate::block_action::MAX_CACHED_BODY_BYTES + gone).saturating_sub(held + texts);
@@ -1324,6 +1357,28 @@ impl Model {
             'l' => {
                 let event = self.flood();
                 self.live(&event);
+            }
+            'i' => {
+                if !self.accepted(last) {
+                    return false;
+                }
+                self.leave();
+                self.reply();
+                return self.step('b') && self.step('l') && self.step('b');
+            }
+            'H' => {
+                let ids = self.app.block_view_ids();
+                let Some(id) = self.reply.clone().filter(|id| ids.contains(id)) else {
+                    return false;
+                };
+                if self.open {
+                    return false;
+                }
+                select(self, &id);
+                self.seen = Some(self.seen());
+                self.app.key(key(KeyCode::Enter));
+                self.open = true;
+                self.away = self.app.body_scroll > 0;
             }
             'k' => {
                 let event = self.filler();
@@ -1682,6 +1737,9 @@ impl Model {
 
     /// The bytes the host has for the block `id`: what its newest event brought or names.
     fn body_of(&self, id: &str) -> Option<String> {
+        if self.reply.as_deref() == Some(id) {
+            return Some(big("r").repeat(2));
+        }
         let mut log = self.log.iter().rev();
         let payload = &log.find(|e| e["payload"]["block_id"] == id)?["payload"];
         let object = |id: &str| {
@@ -1693,7 +1751,8 @@ impl Model {
     }
 
     /// I5: a block that is open and on the screen shows its whole body, byte for byte what the host has, or says how
-    /// many bytes it needs and how many are free, and then nothing beside what the reader sees could leave.
+    /// many bytes it needs and how many are free, and then nothing beside what the reader sees could leave. What could
+    /// is known from the texts that are held and the rows on the screen before anything left for it (T07S5B-R-501).
     fn opens(&mut self) -> Result<(), String> {
         use crate::block_action::MAX_CACHED_BODY_BYTES;
         self.rest();
@@ -1729,13 +1788,18 @@ impl Model {
         if needed != body.len() || free >= needed {
             return Err(format!("I5 {id} of {} bytes says:\n{told}", body.len()));
         }
-        // What is on the screen or next to it, and the latest text.
-        let on_screen = |id: &str| !owned(&self.app, &shown, id).is_empty();
+        // What is on the screen, and the latest text: of a text what is held of it, none once its row left.
+        let on_screen = |id: &str| {
+            !owned(&self.app, &shown, id).is_empty() || self.screen.iter().any(|on| on == id)
+        };
         let texts = self.texts.iter().enumerate();
-        let texts = texts.filter(|(at, t)| {
-            self.latest() == Some(*at) || on_screen(&block(&t.command)) || t.waits
-        });
-        let mut stays: usize = texts.map(|(_, t)| t.body.len()).sum();
+        let texts =
+            texts.filter(|(at, t)| self.latest() == Some(*at) || on_screen(&block(&t.command)));
+        let held = |t: &Sent1| {
+            let exchange = self.app.exchanges.iter().find(|e| e.id == t.exchange);
+            exchange.map_or(0, Exchange::held)
+        };
+        let mut stays: usize = texts.map(|(_, t)| held(t)).sum();
         for event in &self.log {
             if event["payload"]["block_id"].as_str().is_some_and(on_screen) {
                 stays += 2 * event["payload"]["text"].as_str().map_or(0, str::len);
@@ -2046,6 +2110,9 @@ fn s5b_r350_every_text_in_memory_is_in_the_account_after_every_sequence() {
         (true, "BBBBB"),
         (false, "BBBBBfb"),
         (true, "bbbbbf"),
+        // R-501: 5 MiB were sent and none of it is held after the reconnect: an old page has room.
+        (false, "bbbbbtwp"),
+        (true, "bbbbbtwp"),
     ];
     explore("bytes", &BYTES, 2, &longer, Model::bytes, Model::judge);
 }
@@ -2096,6 +2163,23 @@ fn s5b_r450_r451_what_was_on_the_screen_stands_after_longer_sequences() {
     explore("standing", &[], 0, &longer, Model::bytes, opened);
 }
 
+/// R-500: the echo of an input of 1 MiB lies between two visible events, its text is off the screen.
+#[test]
+fn s5b_r500_what_nobody_sees_between_visible_events_leaves_in_longer_sequences() {
+    let longer = [
+        (true, "iHz"),
+        (false, "iHzO"),
+        (false, "iHzH"),
+        (true, "biH"),
+        (false, "iiH"),
+        (false, "iHl"),
+        (true, "iHzfw"),
+        (false, "iHwO"),
+        (false, "ftiH"),
+    ];
+    explore("between", &[], 0, &longer, Model::bytes, opened);
+}
+
 /// The judge of the opening model: what the keys do to a block is its own steps' matter.
 fn opened(mut model: Model) -> Result<(), String> {
     model.sees()
@@ -2109,17 +2193,28 @@ fn window_of(model: &Model) -> (i64, i64, usize) {
     (*first, *last, seqs.len())
 }
 
-/// The keys select the block `id` and Enter opens it; the body keeps the keys.
-fn open(model: &mut Model, id: &str) {
+/// The keys select the block `id`; the body keeps them.
+fn select(model: &mut Model, id: &str) {
     model.draw();
     model.body();
-    for _ in 0..=model.app.block_view_ids().len() {
+    let all = model.app.block_view_ids().len() + 1;
+    for step in 0..2 * all {
         if model.app.blocks.anchored().as_deref() == Some(id) {
             break;
         }
-        model.app.key(key(KeyCode::Up));
+        let code = if step < all {
+            KeyCode::Up
+        } else {
+            KeyCode::Down
+        };
+        model.app.key(key(code));
     }
     assert_eq!(model.app.blocks.anchored().as_deref(), Some(id));
+}
+
+/// The keys select the block `id` and Enter opens it.
+fn open(model: &mut Model, id: &str) {
+    select(model, id);
     if !model.app.blocks.is_expanded(id) {
         model.app.key(key(KeyCode::Enter));
     }
@@ -3168,4 +3263,323 @@ fn s5b_r451_every_way_to_a_body_reads_it_again() {
             "{way}"
         );
     }
+}
+
+/// The events of the window are without a hole.
+fn whole(model: &Model) {
+    let (from, to, left) = window_of(model);
+    assert_eq!(left as i64, to - from + 1, "from {from} to {to}");
+}
+
+/// R-500, the reviewer's sequence X: a hidden echo strictly between two visible events. The settled input itself is
+/// below the viewport.
+#[test]
+fn s5b_r500_a_text_off_the_screen_pays_though_its_echo_is_between_visible_events() {
+    let mut m = Model::bytes(false);
+    let id = "response";
+    for i in 0..2 {
+        let seq = m.log.len() as i64 + 1;
+        let mut ev = event(
+            seq,
+            "public.message",
+            json!({"speaker":"assistant","role":"cto","block_id":id,
+            "stream":"text","first_offset":i * BIG,"complete":i == 1}),
+        );
+        m.by_reference(&mut ev, "A".repeat(BIG));
+        let committed = m.record(ev);
+        m.live(&committed);
+    }
+    assert!(m.step('b')); // C1, its echo is #5
+    let reply = m.flood(); // #6
+    m.live(&reply);
+    assert!(m.step('b')); // C1 settles under #6. C2 is pinned.
+    let c1 = block("C1");
+    let next = reply["payload"]["block_id"].as_str().unwrap();
+    open(&mut m, id);
+    let shown = m.draw();
+    let window = window_of(&m);
+    assert!(!owned(&m.app, &shown, id).is_empty() && !owned(&m.app, &shown, next).is_empty());
+    assert!(owned(&m.app, &shown, &c1).is_empty() && m.app.body_scroll > 0 && m.resident(1));
+    let can_fit = m.app.external() - m.app.exchanges[1].row_bytes + 2 * BIG;
+    assert!(can_fit < 4 * BIG);
+    let seen = m.seen();
+    m.rest();
+    let got = m.app.blocks.loaded_body(id).map(str::len);
+    if got.is_none() {
+        assert_eq!(window_of(&m), window);
+    }
+    assert_eq!(
+        got,
+        Some(2 * BIG),
+        "in the scrolled pane the offscreen text could pay"
+    );
+    // What was on the screen stands. No event left between the visible ones: there is no hole line, and nothing to read
+    // again. Where the echo is, its row shows the text now, once, with its block and its bytes.
+    m.stands(&seen);
+    assert!(m.fault.is_none(), "{:?}", m.fault);
+    whole(&m);
+    assert!(m.resident(1));
+    let shown = draw(&m.app, 100, 200).join("\n");
+    assert!(!shown.contains("未载入"), "{shown}");
+    assert!(m.app.block_view_ids().contains(&c1));
+    let rows = m.app.messages.iter();
+    let rows: Vec<_> = rows.filter(|r| r.block.as_ref() == Some(&c1)).collect();
+    assert!(rows.len() == 1 && rows[0].text.contains(&c1));
+    assert!(m.app.exchanges[1].rows.is_empty());
+    m.app.key(key(KeyCode::Char(' ')));
+    open(&mut m, &c1);
+    m.rest();
+    assert_eq!(
+        m.app.blocks.loaded_body(&c1),
+        Some(m.texts[1].body.as_str())
+    );
+    m.away = true;
+    m.judge().expect("the end of the pane");
+}
+
+/// An event whose summary has `len` bytes: the window holds them.
+fn summary(model: &mut Model, len: usize) -> i64 {
+    let payload = json!({"to":"BUILD","summary":"s".repeat(len)});
+    let event = model.commit("run.mode_changed", payload);
+    model.live(&event);
+    event["seq"].as_i64().expect("seq")
+}
+
+/// R-500: what is outside of the visible events leaves first, the text between them not at all when that is enough.
+#[test]
+fn s5b_r500_what_is_outside_of_the_visible_events_leaves_first() {
+    let mut model = Model::bytes(false);
+    for _ in 0..60 {
+        assert!(model.step('l'));
+    }
+    let event = model.message(big("m"));
+    let id = event["payload"]["block_id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    model.live(&event);
+    for step in "blb".chars() {
+        assert!(model.step(step));
+    }
+    let before = window_of(&model);
+    open(&mut model, &id);
+    let shown = model.draw();
+    assert!(owned(&model.app, &shown, &block("C1")).is_empty());
+    model.rest();
+    assert_eq!(model.app.blocks.loaded_body(&id).map(str::len), Some(BIG));
+    let after = window_of(&model);
+    assert!(before.0 < after.0 && after.1 == before.1, "{after:?}");
+    assert!(!model.app.exchanges[1].rows.is_empty(), "its text stands");
+    model.sees().expect("the end of the pane");
+}
+
+/// R-500: of two texts whose echoes came between the visible events, the first gives enough; the other stands. The pane
+/// is at its end here: nothing is a hole, nothing is read again.
+#[test]
+fn s5b_r500_no_more_texts_leave_than_the_body_needs() {
+    let mut model = Model::bytes(false);
+    assert!(model.step('B') && model.step('B'));
+    model.submit();
+    assert!(model.step('2') && model.step('l'));
+    let id = model.reply();
+    for step in "eek".chars() {
+        assert!(model.step(step));
+    }
+    let rows = |model: &Model| [1, 2].map(|at| model.app.exchanges[at].rows.is_empty());
+    assert_eq!(rows(&model), [false, false]);
+    open(&mut model, &id);
+    let shown = model.draw();
+    let off = |at: &str| owned(&model.app, &shown, &block(at)).is_empty();
+    assert!(off("C1") && off("C2"));
+    model.rest();
+    let told = model.draw().join("\n");
+    let body = model.app.blocks.loaded_body(&id).map(str::len);
+    assert_eq!(body, Some(2 * BIG), "{told}");
+    assert_eq!(rows(&model), [true, false]);
+    assert!(model.resident(1) && model.resident(2));
+    whole(&model);
+    model.app.go_to_end();
+    assert!(model.app.history_query().is_none(), "nothing is read again");
+    model.sees().expect("the end of the pane");
+}
+
+/// R-500: a text that is on the screen stands, its echo between the visible events or not: a body that does not fit
+/// beside it says so, and nothing leaves.
+#[test]
+fn s5b_r500_a_text_on_the_screen_stands_with_its_echo_between_visible_events() {
+    let mut model = Model::bytes(false);
+    assert!(model.step('B'));
+    model.submit();
+    assert!(model.step('2'));
+    let event = model.message("A".repeat(3 * BIG));
+    let id = event["payload"]["block_id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    model.live(&event);
+    for step in "eek".chars() {
+        assert!(model.step(step));
+    }
+    let before = window_of(&model);
+    open(&mut model, &id);
+    stands_whole(&mut model, &[1]);
+    model.rest();
+    let told = model.draw().join("\n");
+    assert!(
+        told.contains("没有空间读取正文：需要 3145728 字节"),
+        "{told}"
+    );
+    assert_eq!(window_of(&model), before, "nothing leaves for it");
+    stands_whole(&mut model, &[1]);
+    model.sees().expect("the end of the pane");
+}
+
+/// R-500: a text that would leave with its echo gives its bytes once. The body does not fit beside the latest text.
+#[test]
+fn s5b_r500_a_text_gives_its_bytes_once() {
+    let mut model = Model::bytes(false);
+    for step in "bbl".chars() {
+        assert!(model.step(step));
+    }
+    let event = model.message("A".repeat(3 * BIG));
+    let id = event["payload"]["block_id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    model.live(&event);
+    let before = window_of(&model);
+    open(&mut model, &id);
+    let shown = model.draw();
+    assert!(owned(&model.app, &shown, &block("C1")).is_empty());
+    model.rest();
+    let room = blocks::Room {
+        width: 100,
+        rows: 12,
+    };
+    let told = model.app.blocks.rows(&id, room).join("\n");
+    assert!(
+        told.contains("没有空间读取正文：需要 3145728 字节"),
+        "{told}"
+    );
+    assert_eq!(window_of(&model), before, "nothing leaves for it");
+    assert!(!model.app.exchanges[1].rows.is_empty());
+    model.sees().expect("the end of the pane");
+}
+
+/// R-500: an event is on the screen by a line of its own. A hidden echo under a settled text that is on the screen has
+/// none and nothing visible is older: it leaves like the others that are older than the screen.
+#[test]
+fn s5b_r500_a_hidden_echo_before_the_first_visible_event_leaves() {
+    let mut model = Model::bytes(false);
+    // C0 settles above the echo of C1, which its event brings whole.
+    model.submit_text("e".repeat(16 * 1024));
+    assert!(model.step('2') && model.step('e'));
+    // The body needs a little more than the window has once the text of C1 is gone.
+    let free = 4 * BIG - (model.app.external() - 16 * 1024) - 16 * 1024;
+    let event = model.message("A".repeat(free - BIG + 10_000));
+    let id = event["payload"]["block_id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    model.live(&event);
+    assert!(model.step('l') && model.step('b'));
+    open(&mut model, &id);
+    model.draw();
+    model.app.reveal_block(&block("C0"));
+    let on = model.seen();
+    let names = |id: &String| {
+        on.iter()
+            .any(|on| matches!(on, Seen::Block(on, _) if on == id))
+    };
+    assert!(names(&block("C0")) && names(&id) && !names(&block("C1")));
+    assert!(model.resident(1));
+    model.rest();
+    let told = model.draw().join("\n");
+    let len = model.body_of(&id).map(|body| body.len());
+    let body = model.app.blocks.loaded_body(&id).map(str::len);
+    assert_eq!(body, len, "{told}");
+    stands_whole(&mut model, &[0]);
+    assert!(!model.resident(1), "the echo left with its text");
+    whole(&model);
+    model.sees().expect("the end of the pane");
+}
+
+/// R-500: an opened text of the user's fills the screen: no event has a row there. The ones next to it may leave too, but
+/// one: from there the next page is read. When all but one are not enough, nothing leaves.
+#[test]
+fn s5b_r500_the_neighbours_of_a_text_that_fills_the_screen_leave_but_one() {
+    for (above, below, fits) in [(600_000, 600_000, true), (10_000, 1_100_000, false)] {
+        let mut model = Model::bytes(false);
+        assert!(model.step('b'));
+        let above = summary(&mut model, above);
+        assert!(model.step('b'));
+        let below = summary(&mut model, below);
+        let id = block("C1");
+        open(&mut model, &id);
+        model.draw();
+        let (first, _) = model
+            .app
+            .frame_body
+            .borrow()
+            .reveal
+            .owners
+            .bounds(&id)
+            .expect("its rows");
+        let doc = model.app.frame_body.borrow().doc_len;
+        model.app.body_scroll = doc - first - 60;
+        let on = model.seen();
+        // The last line of the pane is the latest text's.
+        assert!(
+            matches!(&on[..], [Seen::Block(on, _), Seen::Block(latest, _)]
+                if *on == id && *latest == block("C2")),
+            "{on:?}"
+        );
+        let before = window_of(&model);
+        model.polls();
+        let body = model.app.blocks.loaded_body(&id).map(str::len);
+        let there = |model: &Model| [above, below].map(|seq| model.app.transcript.has(seq));
+        if fits {
+            assert_eq!(body, Some(BIG));
+            assert_eq!(there(&model), [false, true]);
+            // Folded, the way back up: a page brings what left.
+            model.app.key(key(KeyCode::Char(' ')));
+            for _ in 0..40 {
+                if there(&model)[0] {
+                    break;
+                }
+                model.draw();
+                model.app.key(key(KeyCode::PageUp));
+                if let Some(query) = model.app.history_query() {
+                    model.answer(&query);
+                }
+            }
+            assert!(there(&model)[0], "it comes back");
+        } else {
+            assert_eq!(body, None);
+            assert_eq!(window_of(&model), before, "nothing leaves for it");
+            assert_eq!(there(&model), [true, true]);
+        }
+        model.held().expect("the bounds");
+    }
+}
+
+/// R-500: only an opened block takes the text between the visible events. A live event that finds no room beside what the
+/// reader sees is kept out, as before.
+#[test]
+fn s5b_r500_a_live_event_takes_no_text_between_the_visible_events() {
+    let mut model = Model::bytes(false);
+    let id = model.reply();
+    for step in "blb".chars() {
+        assert!(model.step(step));
+    }
+    model.draw();
+    select(&mut model, &id);
+    model.draw();
+    assert!(model.app.body_scroll > 0);
+    let before = window_of(&model);
+    let late = summary(&mut model, 2_500_000);
+    assert_eq!(window_of(&model), before, "it is kept out");
+    assert!(!model.app.transcript.has(late));
+    assert!(!model.app.exchanges[1].rows.is_empty(), "the text stands");
+    model.held().expect("the bounds");
 }
