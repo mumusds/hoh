@@ -935,20 +935,22 @@ class T10S3Slow(unittest.TestCase):
         row = dict(dict(run_id=RUN, task_id=RUN + '-slow', attempt_id=SLOW_ATTEMPT), **other)
         (self.chain.agent / 't10-slow-ready.jsonl').write_text(json.dumps(row) + '\n')
 
-    def running(self):
-        """The process of the pair's load with its record, its Attempt tracked by the host's own page alone."""
+    def running(self, **tracked):
+        """The process of the pair's load with its record, its Attempt tracked by the host's own page alone, below the host."""
         import lifecycle, proc, shutil
         self.chain.m4_measure = shutil.which('sleep')
         child = subprocess.Popen(['sleep', '600'])
         self.addCleanup(child.wait, 60)
         self.addCleanup(child.kill)
         with proc.proc_dir(child.pid) as d:
-            own = str(lifecycle.cgroup_dir(proc.cgroup_at(d)))
+            place = proc.cgroup_at(d)
             clock = dict(boot_id=proc.boot_id(), time_ns=os.readlink('ns/time', dir_fd=d))
+        own = str(lifecycle.cgroup_dir(place))
         row = dict(process=dict(pid=child.pid, start_time=proc.start_time(child.pid)), descendant=None, started_mono_ns=1, clock=clock,
                    ident=dict(burst=3, run_id=RUN, task_id=RUN + '-slow', attempt_id=SLOW_ATTEMPT))
         (self.chain.agent / 't10-slow.jsonl').write_text(json.dumps(row) + '\n')
-        self.host.add('attempt.tracking', dict(attempt_id=SLOW_ATTEMPT, tracking='cgroup', cgroup=own))
+        self.chain.host['cgroup'] = place.rsplit('/', 1)[0] or '/'
+        self.host.add('attempt.tracking', dict(dict(attempt_id=SLOW_ATTEMPT, tracking='cgroup', cgroup=own), **tracked))
         return row
 
     def test_s3a_the_pairs_load_is_a_task_of_its_own_and_touches_no_file_of_the_measured_bursts(self):
@@ -979,6 +981,24 @@ class T10S3Slow(unittest.TestCase):
         self.assertFalse(procs.exists(), 'the measured bursts have another process')
         self.assertEqual({f.name for f in chain.agent.iterdir()} - {*kept}, {
             't10-slow-ready.jsonl', 't10-slow-burst', 't10-slow.release', 't10-slow.jsonl', 't10-slow.json'})
+
+    def not_below(self, moved=None, **tracked):
+        # Its process may live where its Attempt says, and that place be no part of the host's (T10S3P5-R-163).
+        chain = self.chain
+        chain.cut_events()
+        self.running(**tracked)
+        self.ready()
+        chain.host['cgroup'] = moved or chain.host['cgroup']
+        with self.assertRaises(setup.StepFailed) as refused:
+            chain.slow_load(self.design)
+        self.assertEqual(refused.exception.step, 'identity')
+        self.assertFalse((chain.agent / 't10-slow.release').exists(), 'it was let go')
+
+    def test_s3a_the_pairs_load_beside_the_live_host_is_not_let_go(self):
+        self.not_below(moved='/elsewhere.slice/host.service')
+
+    def test_s3a_the_pairs_load_that_no_cgroup_tracks_is_not_let_go(self):
+        self.not_below(tracking='proc')
 
     def test_s3a_a_dispatch_that_does_not_come_is_unavailable_and_asked_for_once(self):
         import private, tui_setup
@@ -1028,6 +1048,23 @@ class T10S3Slow(unittest.TestCase):
                     self.chain.cut_events()
                 self.assertEqual(refused.exception.step, 'cut')
             self.reopened()
+
+    def test_s3a_a_line_that_is_seen_after_the_bound_is_no_cut(self):
+        # T10S3P5-R-162: the look that found it was over after the bound, so a second look must not make it good.
+        chain, seen, original = self.chain, [], self.chain.stream_ends
+
+        def late():
+            seen.append(original())
+            if len(seen) == 2:                                   # the first look after the stream's end
+                while not (found := original()):
+                    time.sleep(0.01)
+                time.sleep(0.4)
+                return found
+            return seen[-1]
+        with mock.patch.object(chain, 'stream_ends', late), mock.patch.object(sys.modules['tui_setup'], 'CUT_S', 0.3):
+            with self.assertRaises(setup.StepFailed) as refused:
+                chain.cut_events()
+        self.assertEqual((refused.exception.step, 'cut' in chain.facts), ('cut', False))
 
     def paired(self, clause=None, during=lambda: None, begun='x' * 16):
         """tui_round.pair on this chain with the entry stood in for: (the round, what the entry was given and saw)."""
@@ -1100,6 +1137,40 @@ class T10S3Slow(unittest.TestCase):
             self.assertEqual(self.refused('standing'), {})
         self.host.states[RUN] = 'PAUSED'
         self.assertEqual(self.refused('standing'), {})
+        self.host.states[RUN] = 'RUNNING'
+        # The host moved out of the place it was started in, or the slice is another one or gone (T10S3P5-R-163).
+        import lifecycle
+        with mock.patch.dict(self.chain.host, cgroup=self.chain.host['cgroup'] + '/before'):
+            self.assertEqual(self.refused('standing'), {})
+        with mock.patch.dict(self.priv.records['slice'], ControlGroup='/another.slice'):
+            self.assertEqual(self.refused('standing'), {})
+        with mock.patch.object(lifecycle, 'cgroup_id', return_value=None):
+            self.assertEqual(self.refused('standing'), {})
+
+    def test_s3a_the_hosts_answer_on_another_run_is_no_word_on_this_one(self):
+        # T10S3P5-R-160: the identity on both sides is the answer's own, not the one that was asked for.
+        original = self.host.snapshot
+        for name, change in (('another Run', dict(run_id=FIXTURE_RUN)), ('no Run', dict(run_id=None))):
+            answers = []
+
+            def other(run, change=change, answers=answers):
+                answers.append(run)
+                return dict(original(run), state='RUNNING', **change)
+            with self.subTest(name, side='before'), mock.patch.object(self.host, 'snapshot', other):
+                with self.assertRaises(private.SetupError):
+                    self.paired()
+                self.assertEqual((self.given, answers), ({}, [RUN]))
+            with self.subTest(name, side='after'):
+                patch = mock.patch.object(self.host, 'snapshot', other)
+                try:
+                    with self.assertRaises(private.SetupError):
+                        self.paired(during=patch.start)
+                    self.assertNotIn('read', self.given)
+                finally:
+                    patch.stop()
+            self.reopened()
+        (self.chain.base / 'event-stream-after.jsonl').unlink()
+        self.assertTrue(self.paired()[1])
 
     def test_flake133_a_stream_that_ends_after_the_test_makes_no_file(self):
         # Its thread may write between the removal of the log and the removal of its directory, which then was not empty.

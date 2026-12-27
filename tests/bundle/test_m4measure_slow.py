@@ -766,6 +766,30 @@ class SlowSteer(unittest.TestCase):
                 got = self.judged(edit)
                 self.assertEqual((got['status'], got.get('reason'), got.get('code')), ('FAIL', 'OBSERVATION_INVALID', code), str(got)[:300])
 
+    def test_each_event_names_the_run_itself(self):
+        # T10S3P5-R-161: the three streams alike have an event of another Run whose payload reads as this one's.
+        def of_another_run(i, **run):
+            def go(first):
+                first[i].update(run or dict(run_id='r2'))
+                return first
+            return go
+        for name, edit in (('accepted', of_another_run(0)), ('queued', of_another_run(1)), ('applied', of_another_run(2)),
+                           ('no Run', of_another_run(2, run_id=None))):
+            with self.subTest(name):
+                got = self.judged(edit)
+                self.assertEqual((got['status'], got.get('code'), got.get('source'), got.get('field')),
+                                 ('FAIL', 'FOREIGN', 'steer', 'run_id'), str(got)[:300])
+        # One of another Run beside the right one is a second one, not one to look past.
+        for i, code in ((0, 'STEER'), (1, 'STEER'), (2, 'DECISION')):
+            with self.subTest(beside=i):
+                got = self.judged(lambda e, i=i: [*e[:i], dict(copy.deepcopy(e[i]), run_id='r2'), *e[i:]])
+                self.assertEqual((got['status'], got.get('code')), ('FAIL', code), str(got)[:300])
+        whole = steered()
+        [settled] = [e for e in whole if e['kind'] == 'attempt.moved']
+        settled['run_id'] = 'r2'
+        got = self.judged(whole=whole)
+        self.assertEqual((got['status'], got.get('code'), got.get('source'), got.get('field')), ('FAIL', 'FOREIGN', 'load', 'run_id'))
+
     def test_the_lines_are_of_the_task_that_the_decision_made(self):
         whole = steered()
         for e in whole:
