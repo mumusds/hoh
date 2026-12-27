@@ -1369,6 +1369,11 @@ fn detach_records_are_sealed(dir: &Path) -> R {
     Ok(())
 }
 
+/// The rows of tests/m4measure_t10 that are Rust.
+mod m4measure_t10 {
+    mod slow;
+}
+
 /// The round's own session and record (tui_round.py) on a small project, the eight detaches in it (after [`BOUND`]; argv: repo
 /// root hoh exe bytes inputs, then what is done to the eight).
 const ROUND: &str = include_str!("m4measure_t10/round.py");
