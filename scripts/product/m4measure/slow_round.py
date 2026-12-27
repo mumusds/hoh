@@ -36,16 +36,18 @@ STEP_S = 0.02
 READY_S, STREAMS_S, LOADED_S, EXIT_S = 60, 60, 360, 240
 
 
-def measure(p, ledger, evidence, end, *, host, run, start, say=lambda _text: None) -> dict:
+def measure(p, ledger, evidence, end, *, host, run, start, steer=None, look=lambda: None, say=lambda _text: None) -> dict:
     """The pair's clause, recorded as m4/t10-slow/record.json. `p`: the execution's private manager; `end`: the caller's bound;
-    `host`: {project, pid, start_time, exe: the measured m4_measure}; `start`: see above. What `start` or `finish` raises is
+    `host`: {project, pid, start_time, exe: the measured m4_measure}; `start`: see above; `steer`: the command by which it asks for
+    the load, if it does; `look`: what each wait takes a look at (deadline.Guard.look). What `start` or `finish` raises is
     raised again, once the client ended and the record says so."""
-    said = dict(execution=p.exec_id, run=run, host=dict(pid=int(host['pid']), start_time=str(host['start_time'])))
+    said = dict(execution=p.exec_id, run=run, host=dict(pid=int(host['pid']), start_time=str(host['start_time'])),
+                **({} if steer is None else dict(steer=steer)))
     d = p.root / ROUND
     d.mkdir()
     owner = ledger.child(ROUND)
     try:
-        load, exited = _session(p, owner, end, d, host, said, start)
+        load, exited = _session(p, owner, end, d, host, said, start, look)
     except BaseException as exc:  # noqa: BLE001 -- raised again: the client ends and the record is written first
         owner.close()
         why = exc.reason if isinstance(exc, private.SetupError) else type(exc).__name__
@@ -59,17 +61,18 @@ def measure(p, ledger, evidence, end, *, host, run, start, say=lambda _text: Non
     return publish(evidence, {**files, **{name: json.dumps(value).encode() for name, value in made.items()}}, said)
 
 
-def _session(p, owner, end, d, host, said, start) -> tuple:
+def _session(p, owner, end, d, host, said, start, look) -> tuple:
     """The client's life around the load: (the load's facts, the client's exit status)."""
     argv = [host['exe'], 'slow', '--dir', d, '--project', host['project'], '--run', said['run'], '--host-pid', said['host']['pid'],
             '--host-start', said['host']['start_time'], '--exec', said['execution'], '--count', DESIGN['events'],
             '--rate', DESIGN['rate']]
     launch = p.launcher(ROUND, argv, cwd=host['project'], files=d, owner=owner)
+    look()
     done = Path(launch['exit_file'])
 
     def told(name, seconds):
         """The client's file, or StepFailed: it ended without it, or not in time."""
-        got = Deadline.after(seconds).earliest(end).wait(lambda: (d / name).exists() or done.exists(), STEP_S)
+        got = Deadline.after(seconds).earliest(end).wait(lambda: look() or (d / name).exists() or done.exists(), STEP_S)
         if not got.ok or not (d / name).exists():
             raise setup.StepFailed(name, _words(d))
         return json.loads((d / name).read_text())

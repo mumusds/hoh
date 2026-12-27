@@ -873,7 +873,7 @@ class SlowRound(unittest.TestCase):
         looks = []
         self.assertNotEqual(self.measured(self.client(), look=lambda: looks.append(len(self.p.said)), steer=STEER)['status'], 'PASS')
         self.assertEqual(self.record()['said'], dict(SAID, steer=STEER))
-        self.assertEqual({0, 2, 4} - {*looks}, set(), looks)         # before the client is read back, before and after every line came
+        self.assertEqual({0, 1, 3, 5} - {*looks}, set(), looks)      # for ready.json, streams.json, loaded.json, driver.exit
 
         class Signal(Exception):
             pass
@@ -881,7 +881,8 @@ class SlowRound(unittest.TestCase):
         def look():
             if LOADING in self.p.said:
                 raise Signal
-        (self.root / 't10-slow').rename(self.root / 'the first')
+        for of_the_first in ('t10-slow', 'ev'):
+            (self.root / of_the_first).rename(self.root / f'{of_the_first}-1')
         with self.assertRaises(Signal):
             self.measured(self.client(), look=look)
         self.assertEqual(self.p.said[-2:], ['client stopped', 'returned'])

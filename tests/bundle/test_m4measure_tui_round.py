@@ -914,9 +914,15 @@ class T10S3Slow(unittest.TestCase):
         import slow_judge, tui_round
         self.round, self.design = tui_round, dict(slow_judge.DESIGN)
         self.chain, self.host, self.priv, self.ledger, _ = self.build()
+        self.chain.end = Deadline.after(600)
         self.host.log = self.chain.project / '.hoh/host.log'
         self.host.log.write_text('hoh host: started\n')
         self.addCleanup(self.ledger.close)
+
+    def reopened(self):
+        """The round opens one stream after its one pair; a test that makes several begins each with that file gone."""
+        (self.chain.base / 'event-stream-after.jsonl').unlink(missing_ok=True)
+        self.chain.open_events()
 
     def posts(self):
         return [c['payload']['text'] for c in self.host.commands if c['kind'] == 'SendInput']
@@ -960,11 +966,9 @@ class T10S3Slow(unittest.TestCase):
                          dict(run=RUN, attempt=SLOW_ATTEMPT, burst=3, **row['process']))
         ledger = [[1, 70, 71, 72]]
         (chain.agent / 't10-slow.json').write_text(json.dumps(ledger))
-        chain.end = Deadline.after(0.5)
-        with self.assertRaises(setup.StepFailed) as unsettled:
+        with mock.patch.object(sys.modules['tui_setup'], 'END_S', 0.3), self.assertRaises(setup.StepFailed) as unsettled:
             finish()                                             # it is there whole, and its Attempt has not settled
         self.assertEqual(unsettled.exception.step, 'settled')
-        chain.end = Deadline.after(60)
         self.host.add('attempt.moved', dict(attempt_id=SLOW_ATTEMPT, to='SETTLED'))
         got = finish()
         self.assertEqual((got['asked'], got['record'], got['ledger']), (self.design, row, ledger))
@@ -976,15 +980,14 @@ class T10S3Slow(unittest.TestCase):
             't10-slow-ready.jsonl', 't10-slow-burst', 't10-slow.release', 't10-slow.jsonl', 't10-slow.json'})
 
     def test_s3a_a_dispatch_that_does_not_come_is_unavailable_and_asked_for_once(self):
-        import private
-        self.chain.end = Deadline.after(0.5)
+        import private, tui_setup
+        self.enterContext(mock.patch.object(tui_setup, 'READY_S', 0.3))
         for name, prepare in (('refused', lambda: setattr(self.host, 'steers', 409)), ('no Attempt', lambda: None),
                               ("another task's", lambda: self.ready(task_id=RUN + '-append')),
                               ('unreadable', lambda: (self.chain.agent / 't10-slow-ready.jsonl').write_text('{'))):
             with self.subTest(name):
                 self.host.commands.clear()
                 self.host.steers = 202
-                self.chain.end = Deadline.after(0.5)
                 prepare()
                 with self.assertRaises(private.SetupError) as failed:
                     self.chain.slow_load(self.design)
@@ -1016,15 +1019,13 @@ class T10S3Slow(unittest.TestCase):
 
     def test_s3a_a_cut_without_its_one_line_is_none(self):
         write = self.host.ended
-        for name, stand_in in (('no line', lambda _sent: None), ('two lines', lambda sent: (write(sent), write(sent))),
-                               ('one of fewer events', lambda _sent: write(3))):
-            with self.subTest(name), mock.patch.object(self.host, 'ended', stand_in):
-                self.chain.end = Deadline.after(1)
+        for name, stand_in in (('one of fewer events', lambda _sent: write(3)), ('no line', lambda _sent: None),
+                               ('two lines', lambda sent: (write(sent), write(sent)))):
+            with self.subTest(name), mock.patch.object(self.host, 'ended', stand_in), mock.patch.object(sys.modules['tui_setup'], 'CUT_S', 1):
                 with self.assertRaises(setup.StepFailed) as refused:
                     self.chain.cut_events()
                 self.assertEqual(refused.exception.step, 'cut')
-            self.chain.end = Deadline.after(60)
-            self.chain.open_events()
+            self.reopened()
 
     def paired(self, clause=None, during=lambda: None, begun='x' * 16):
         """tui_round.pair on this chain with the entry stood in for: (the round, what the entry was given and saw)."""
@@ -1049,7 +1050,7 @@ class T10S3Slow(unittest.TestCase):
         this, given = self.paired()
         pid, start = int(self.chain.host['pid']), int(self.chain.host['start_time'])
         self.assertEqual((given['alive'], given['ends']), (False, 1), "the round's own stream is open beside the two")
-        self.assertEqual(given['host'], dict(pid=pid, start_time=start, project=self.chain.project, exe='/b/m4_measure'))
+        self.assertEqual(given['host'], dict(pid=pid, start_time=start, project=self.chain.project, exe=self.chain.m4_measure))
         self.assertEqual((given['run'], given['steer'], given['p'], given['ledger'], given['end'], given['look']),
                          (RUN, 'p4-P4STEER0003', self.priv, self.ledger, self.chain.end, self.chain.look))
         # The decision is read from the bound files for the round's own words, and says what it does not ask for.
@@ -1092,7 +1093,7 @@ class T10S3Slow(unittest.TestCase):
                 sides = iter((original, dict(original, **{field: 'another'})))
                 with mock.patch.object(self.chain, 'standing', lambda sides=sides: next(sides)):
                     self.assertTrue(self.refused('standing'))
-            self.chain.open_events()
+            self.reopened()
         with mock.patch.object(setup, 'envelope', return_value=dict(problems=['MemoryMax'])):
             self.assertEqual(self.refused('standing'), {})
         self.host.states[RUN] = 'PAUSED'

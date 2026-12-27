@@ -22,11 +22,13 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
+import backfill_log
 import candidate_readback
 import lifecycle
 import private
 import proc
 import setup
+import slow_judge
 import tui_chain
 import tui_event
 import tui_keys
@@ -36,6 +38,7 @@ HERE = Path(__file__).resolve().parent / 'fixtures'
 CODEX = setup.REPO / 'tests/fixtures/protocol/codex/0.174.0'
 ROUND = 'tui-block'
 REQUIREMENT = 'REQ-900'             # the million-event fixture's one requirement (fixture/m4_fixture.rs)
+AFTER = 'event-stream-after.jsonl'   # the raw file of the stream that is there after the slow client's pair
 READER = 't10reader'                # a read-only role of its own: Focus's member, the block's author
 WINDOWS = 't10windows'             # its newest Attempt must not replace the Tool in Focus
 APPENDER = 'researcher'             # its Attempt runs the event bursts
@@ -43,6 +46,8 @@ BYTES, PART = 100 << 20, 256 << 10  # the block, and one part of it as the produ
 CLIENTS = 300                       # client numbers: service 0+, scope 100+, t05 200+
 STEP_S = 0.02
 SUITES_S, RUNNING_S, BLOCK_S, READY_S, END_S, INDEX_S = 120, 120, 180, 60, 60, 60
+CUT_S = 10                          # the host's line on a stream that this side closed
+SLOW = 3                            # the slow client's load: its STEER, its burst, behind both measured ones
 
 
 def check(step, cond, detail: str):
@@ -103,6 +108,7 @@ class CloneChain(setup.Chain):
         self.window_reads = {}
         self.facts = {}                 # what each step saw, for the record: public values only
         self.record.update(path=ROUND, mode='component', gate=False)
+        self.cut_at = None              # the last seq of the round's own stream, once that was cut (cut_events)
         self.look = lambda: None        # the round's guard's (deadline.Guard.look), where one has the signals
 
     def _take_host(self, seen):
@@ -249,18 +255,22 @@ class CloneChain(setup.Chain):
         proc.append_jsonl(self.agent / 't10-control.jsonl', dict(at=at, end=end, attempt_id=self.reviewer))
         return end - at
 
+    @staticmethod
+    def steer_id(n):
+        return f'p4-P4STEER{n:04}'
+
     def steer(self, n):
         """One SendInput from the second client, never retried. Zero starts the readers before the measured bursts."""
         start = time.monotonic_ns()
         revision = self.snapshot(self.run_id)['revision']
         tag = f'P4STEER{n:04}'
-        key = 'p4-' + tag
+        key = self.steer_id(n)
         command = dict(schema_version='1.0', command_id=key, idempotency_key=key, run_id=self.run_id,
                        expected_revision=revision, kind='SendInput',
                        payload=dict(text=tag, target_role='commander', input_kind='STEER'))
         status, _ = self.http('POST', '/v1/commands', command)
         end = time.monotonic_ns()
-        if n:
+        if 0 < n < SLOW:
             proc.append_jsonl(self.agent / 't10-control.jsonl', dict(start=start, end=end, command_id=key, run_id=self.run_id,
                                                                      revision=revision, tag=tag, status=status))
         check('steer', status == 202, 'STEER was refused')
@@ -322,13 +332,18 @@ class CloneChain(setup.Chain):
         it shows, and before the host's stop, where its end is no failure."""
         self.ledger.register('events', 'the event stream', stop=self.close,
                              ended=lambda: self.thread is None or not self.thread.is_alive())
-        self.head = self.snapshot(self.fixture_run)['watermark']
-        check('head', type(self.head) is int and self.head > 0, 'the clone has no events')
+        self.head = self.open_events(tui_event.STREAM)
+
+    def open_events(self, name=AFTER):
+        """A stream from the project's head as it is now, its raw file `name`: that head."""
+        head = self.snapshot(self.fixture_run)['watermark']
+        check('head', type(head) is int and head > 0, 'the clone has no events')
+        self.stopping = False
         self.stream = http.client.HTTPConnection('127.0.0.1', self.info['port'], timeout=self.end.remaining(setup.SSE_S))
         self.stream.connect()
         self.stream_socket = self.stream.sock        # the connection gives it to its answer and forgets it
-        path = f'/v1/events?after={self.head}'
-        self.frames = tui_event.Stream(self.base / tui_event.STREAM, dict(
+        path = f'/v1/events?after={head}'
+        self.frames = tui_event.Stream(self.base / name, dict(
             peer=list(self.stream_socket.getpeername()[:2]), local_port=self.stream_socket.getsockname()[1], path=path,
             run=self.fixture_run, host=self.host_identity(), execution=self.p.exec_id, mono_ns=time.monotonic_ns()))
         self.stream.request('GET', path, headers=dict(self._headers(), Accept='text/event-stream'))
@@ -354,6 +369,37 @@ class CloneChain(setup.Chain):
                 response.close()
         self.thread = threading.Thread(target=collect, daemon=True, name='m4-tui-block-sse')
         self.thread.start()
+        return head
+
+    def stream_ends(self):
+        """How many events the host sent on each stream that ended, by its own log (http.rs StreamGauges), and those lines."""
+        log = backfill_log.HostLog(self.project / '.hoh', 8 << 20, 5)
+        try:
+            log.reread()
+            found = [slow_judge._ENDED.fullmatch(line.decode(errors='replace')) for _, line in log.lines()]
+            return [(int(m[3]), m[0]) for m in found if m]
+        finally:
+            log.close()
+
+    def cut_events(self):
+        """The round's own stream ends here and its one line in the host's log is claimed, so that the slow client's judge finds no
+        line but its own three. From now on `matching` asks the host's pages for what came after it."""
+        before = len(self.stream_ends())
+        self.close()
+        check('cut', not self.thread.is_alive(), 'the reader of the stream did not end')
+        self.cut_at = self.events[-1]['seq'] if self.events else self.head
+        Deadline.after(CUT_S).earliest(self.end).wait(lambda: len(self.stream_ends()) > before, 0.1)
+        new = self.stream_ends()[before:]
+        check('cut', len(new) == 1 and new[0][0] >= self.frames.n, 'the end of the stream is not one line of its own')
+        self.facts['cut'] = dict(seq=self.cut_at, line=new[0][1])
+
+    def matching(self, kind, run=None):
+        rows = super().matching(kind, run)
+        if self.cut_at is None:
+            return rows
+        page = self.get(f'/v1/runs/{run}/events?kinds={kind}&after_seq={self.cut_at}&limit=500')
+        check('events', page['next_cursor'] is None, 'more than one page')
+        return [e for e in rows if e['seq'] <= self.cut_at] + page['items']
 
     def close(self):
         """The stream's end: its reader is woken by the socket's end, not by the next event or the join's bound."""
@@ -537,10 +583,10 @@ class CloneChain(setup.Chain):
         proc.append_jsonl(self.base / tui_event.PROCS, dict(burst=n, asked=dict(load), seen=seen))
         proc.write_json_new(self.agent / f't10-load-{n}.release', dict(run=self.run_id, attempt=self.appender, burst=n, **process))
 
-    def record_of(self, n):
+    def record_of(self, n, name=tui_event.LOADS):
         """The record the process of the `n`th burst wrote of itself, the `n`th line of the file, as the witness's reader has it;
         None before that line is there whole. One that is there and is no such record is refused."""
-        path = self.agent / tui_event.LOADS
+        path = self.agent / name
         *lines, _half = path.read_bytes().split(b'\n') if path.exists() else [b'']
         check('agent', len(lines) <= n, 'more processes than bursts')
         if len(lines) < n:
@@ -550,11 +596,13 @@ class CloneChain(setup.Chain):
         except ValueError as exc:
             check('agent', False, f'burst {n}: the record of the load\'s process: {exc}')
 
-    def agent_of(self, n):
+    def agent_of(self, n, attempt=None, record=None):
         """(who runs the `n`th burst by its own record, what /proc says of it, all from one directory of it): its identity, its
         clock, that it is the measured program and lives below the cgroup its Attempt is tracked by. Raises when the two
-        differ in anything, or it is no process of this burst, Attempt, clock or program."""
-        record = self.wait('agent', 'the load\'s process', lambda: self.record_of(n), READY_S)
+        differ in anything, or it is no process of this burst, Attempt, clock or program. `attempt` and `record`, which reads
+        its record: the appender's unless given."""
+        attempt = attempt or self.appender
+        record = self.wait('agent', 'the load\'s process', record or (lambda: self.record_of(n)), READY_S)
         pid = record['process']['pid']
         try:
             with proc.proc_dir(pid) as d:
@@ -565,13 +613,13 @@ class CloneChain(setup.Chain):
             check('agent', False, f'the load\'s process was not read: {type(exc).__name__}')
         at = time.monotonic_ns()
         tracked = [e['payload'].get('cgroup') for e in self.matching('attempt.tracking', self.run_id)
-                   if e['payload'].get('attempt_id') == self.appender]
+                   if e['payload'].get('attempt_id') == attempt]
         measured, ident = Path(self.m4_measure).stat(), record['ident']
         under = len(tracked) == 1 and (str(own) == str(tracked[0]) or candidate_readback.under(str(own), str(tracked[0])))
         same = {'program': (program.st_dev, program.st_ino) == (measured.st_dev, measured.st_ino), 'cgroup': under,
                 'process': tui_chain.same(record['process'], dict(pid=pid, start_time=str(start))),
                 'clock': record['clock'] == clock and clock['time_ns'] == os.readlink('/proc/self/ns/time'),
-                'ident': tui_chain.same([ident.get(k) for k in ('burst', 'attempt_id', 'run_id')], [n, self.appender, self.run_id])}
+                'ident': tui_chain.same([ident.get(k) for k in ('burst', 'attempt_id', 'run_id')], [n, attempt, self.run_id])}
         check('agent', all(same.values()), 'the load\'s process is another one: ' + ', '.join(k for k, v in same.items() if not v))
         return record['process'], dict(process=dict(pid=pid, start_time=start), clock=clock, mono_ns=at,
                                        under_attempt=under, measured_program=same['program'])
@@ -601,6 +649,40 @@ class CloneChain(setup.Chain):
         got = Deadline.after(END_S).earliest(self.end).wait(lambda: self.settled(self.appender), STEP_S)
         return dict(attempt_id=self.appender, state='SETTLED' if got.ok else None,
                     ended_mono_ns=time.monotonic_ns() if got.ok else None)
+
+    def slow_load(self, load):
+        """`start` of slow_round.measure: one STEER, never sent again, has the Commander make the Task of this load in the same Run;
+        its Attempt runs it under names of its own. (that Attempt, what waits for its end and gives the load's facts)."""
+        try:
+            self.steer(SLOW)
+            [ready] = self.wait('slow', "the slow load's Attempt", lambda: self.fixture_rows('t10-slow-ready.jsonl'), READY_S)
+            check('slow', (ready['run_id'], ready['task_id']) == (self.run_id, self.run_id + '-slow'), 'another Task answered')
+        except (setup.StepFailed, private.SetupError, http.client.HTTPException, OSError, ValueError, KeyError) as exc:
+            raise private.SetupError('CLONE_LOAD_UNAVAILABLE', type(exc).__name__) from exc
+        attempt, ledger = ready['attempt_id'], self.agent / 't10-slow.json'
+        proc.write_json(self.agent / 't10-slow-burst', load)
+
+        def record():
+            return self.record_of(1, 't10-slow.jsonl')
+        process, seen = self.agent_of(SLOW, attempt, record)
+        proc.write_json_new(self.agent / 't10-slow.release', dict(run=self.run_id, attempt=attempt, burst=SLOW, **process))
+
+        def finish():
+            self.wait('ledger', "the slow load's ledger", ledger.exists, END_S)
+            self.wait('settled', 'the end of its Attempt', lambda: self.settled(attempt), END_S)
+            return dict(asked=load, seen=seen, record=record(), ledger=json.loads(ledger.read_text()))
+        return attempt, finish
+
+    def standing(self):
+        """What the measured bursts and the slow client's pair have in common, as it is now."""
+        host = confirmed(self.host_identity())
+        exe, project = os.stat(f'/proc/{host["pid"]}/exe'), self.project.stat()
+        said, state = json.loads((self.project / '.hoh/host.json').read_text())['pid'], self.snapshot(self.run_id)['state']
+        cgroup = self.p.records['slice']['ControlGroup']
+        check('standing', said == host['pid'] and state == 'RUNNING' and not setup.envelope(cgroup)['problems'],
+              'the host, the Run or the slice is not as it was')
+        return dict(host=host, exe=[exe.st_dev, exe.st_ino], run=self.run_id, project=[project.st_dev, project.st_ino],
+                    slice=[cgroup, lifecycle.cgroup_id(cgroup)])
 
     def index(self):
         """One read of Run L's index state over TCP, between two stamps."""

@@ -268,6 +268,30 @@ def _load(load, run, design, committed):
     return lines
 
 
+def _steered(committed, run, steer, load, lines):
+    """The STEER that asked for the load, in the replay: its input accepted and queued, the one decision, on that input's own wake,
+    that made the load's Task and no other, each once and in this order, before the first line; the lines are of that Task."""
+    def one(kind, code, own=lambda _payload: True):
+        found = [f for f in committed if f.event['kind'] == kind and own(f.event['payload'])]
+        if len(found) != 1:
+            _bad(code, source='steer', kind=kind, count=len(found))
+        return found[0].seq, found[0].event['payload']
+
+    def steers(payload):
+        return payload.get('kind') == 'STEER'
+    task, mine, first = f'{run}-slow', f'{steer}/input', committed[lines[0][2]].seq
+    (accepted, a), (queued, q) = one('input.accepted', 'STEER', steers), one('input.queued', 'STEER', steers)
+    if (a['command_id'], a['input_id'], q['input_id'], q['target_role']) != (steer, mine, mine, 'commander') or accepted > queued:
+        _bad('STEER', source='steer', accepted=accepted, queued=queued)
+    applied, d = one('decision.applied', 'DECISION')
+    if (d['kind'], d['causation_id']) != ('create_tasks', f'{run}/trigger/{queued}') or not queued < applied < first \
+            or [(t['task_id'], t['role']) for t in d['payload']['plan']['tasks']] != [(task, 'researcher')]:
+        _bad('DECISION', source='steer', applied=applied, first_line=first)
+    if any(committed[i].event['payload'].get('task_id') != task for _, _, i in lines):
+        _bad('FOREIGN', source='steer', field='task_id', attempt=load['attempt'])
+    return dict(accepted=accepted, queued=queued, applied=applied, first_line=first)
+
+
 def _latencies(stream, lines):
     out = [stream.stamps[i] - emit for _, emit, i in lines]
     if min(out) < 0:
@@ -402,6 +426,7 @@ def _judged(files, said, design):
     _connections(streams, run, load)
     committed = _same_events(streams, a, e)
     lines = _load(load, run, design, committed)
+    steer = dict(steer=_steered(committed, run['run'], said['steer'], load, lines)) if 'steer' in said else {}
     _covered(streams, run)
     latency = {name: _latencies(streams[name], lines) for name in ('fast', 'slow')}
     start, resume, pause = _pause(streams, lines, load['ledger'])
@@ -413,7 +438,7 @@ def _judged(files, said, design):
                late_at_source_ns=max(emit - deadline for _, deadline, emit, _ in load['ledger']),
                kinds=dict(tool=kinds['public.tool_started'] + kinds['public.tool_completed'], decision=kinds['decision.applied'],
                           acceptance=kinds['candidate.accepted'] + kinds['task.accepted']),
-               **{name: dict(count=len(ns), p95_ns=judge.p95(ns), max_ns=max(ns)) for name, ns in latency.items()})
+               **steer, **{name: dict(count=len(ns), p95_ns=judge.p95(ns), max_ns=max(ns)) for name, ns in latency.items()})
     for name, g in gauges.items():
         for gauge, limit in (('max_pending_items', MAX_ITEMS), ('max_pending_bytes', MAX_BYTES), ('oversized_events', 0)):
             if g[gauge] > limit:
@@ -425,7 +450,7 @@ def _judged(files, said, design):
 
 def clause(files: dict, said: dict, design: dict = DESIGN) -> dict:
     """The pair's decision on the bytes of its FILES. `said`: the execution, the Run and the host's identity as the round has
-    them, not as the client does."""
+    them, not as the client does; `steer`: the command that asked for the load, where one did (`_steered`)."""
     try:
         return _judged(files, said, design)
     except Broken as exc:

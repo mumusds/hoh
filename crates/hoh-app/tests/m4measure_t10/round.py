@@ -1,7 +1,7 @@
 # After m4measure_bound::BOUND. The round's own session (tui_round._session) and its own record on a small prepared project: the
 # eight detaches inside the block, then the main attach (argv after the executable: the bytes of the block, the inputs of a size,
 # "fifth" to have the scope of the fifth of the eight in use already, so that this attach fails, "without" to make none of the
-# eight, else "all"). The native roles are scripted. Component evidence, never a gate's.
+# eight, "keys" to have the slow client's pair after it all, which no other one has, else "all"). The native roles are scripted. Component evidence, never a gate's.
 import hashlib
 import shutil
 import collect
@@ -9,6 +9,7 @@ from unittest import mock
 
 import deadline
 import lifecycle
+import slow_judge
 import owned
 import private
 import proc
@@ -68,7 +69,8 @@ def component(root, hoh, exe, size, inputs, fault):
                     children=len(proc.all_children()), host_kib=rss(chain.host['pid']))
                 return drive(*a, **kw)
             try:
-                with mock.patch.object(tui_detach, 'Eight', Kept), mock.patch.object(tui_round, 'drive', main):
+                with mock.patch.object(tui_detach, 'Eight', Kept), mock.patch.object(tui_round, 'drive', main), \
+                        mock.patch.object(tui_round, 'pair', tui_round.pair if fault == 'keys' else lambda *_a: None):
                     if fault == 'control':
                         chain.enable_keys = lambda: None
                     if fault == 'fifth':
@@ -93,7 +95,7 @@ def component(root, hoh, exe, size, inputs, fault):
         out['main_attach_mono_ns'] = tui_path.attach_window(model).get('start_mono_ns')
         out['focus'] = [(s.via, s.name) for s in model.sights if s.view == 'focus']
         out['held'] = (chain.agent / 'review.hold').exists()
-        out['setup_s'] = chain.facts.get('setup_s')
+        out['setup_s'], out['cut'] = chain.facts.get('setup_s'), chain.facts.get('cut')
         out['bursts'] = this.seen['bursts']
         ticks = [json.loads(x) for x in this.files['rss-ticks.jsonl'].splitlines()]
         out['rss'] = dict(ticks=len(ticks), first=ticks[0], peak_kib=max(t['host']['vm_rss_kib'] for t in ticks))
@@ -102,9 +104,16 @@ def component(root, hoh, exe, size, inputs, fault):
             shutil.copytree(at, keep / f'round-{fault}', dirs_exist_ok=True)
             if fault in ('keys', 'control'):
                 shutil.copytree(ev / 'm4' / tui_round.EVENTS, keep / 'events')
+            for path in (ev / 'm4' / slow_judge.ROUND).glob('*.json'):       # not the streams, some 90 MB each
+                shutil.copy(path, keep / f'slow-{path.name}')
     finally:
         out['problems'] = p.close()['problems']
         print(json.dumps(out, default=str))
+    if fault == 'keys':
+        clauses, resources = out['record']['clauses'], [r['kind'] for r in out['resources']]
+        assert clauses['start_identity']['status'] == 'PASS', clauses['start_identity']
+        assert clauses['slow']['status'] == 'PASS' and clauses['slow']['fast']['count'] == 10_000, clauses['slow']
+        assert resources.count('events') == 1 and out['cut']['seq'] < clauses['slow']['steer']['accepted'], out['cut']
 
 
 try:

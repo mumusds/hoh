@@ -15,14 +15,6 @@ import tui_event
 import tui_setup
 from deadline import Deadline
 
-CLAUDE = Path(t10_chain.__file__).with_name('slow_claude.py')
-
-
-class LoadChain(t10_chain.SmallChain):
-    def _launcher(self, name, *args):
-        super()._launcher(name, *([CLAUDE] if name == 'claude' else []), *args)
-
-
 def load_of(chain):
     """`start` of slow_round.measure: the appender's one load."""
     def finish():
@@ -47,8 +39,8 @@ def component(root, hoh, exe):
         p.start_slice()
         project, run = t10_chain.seeded(p, hoh, exe, root)
         with owned.Owned('t10-slow-row') as ledger:
-            chain = LoadChain(p, hoh, exe, root / 'no-helper', ledger=ledger, project=project, fixture_run=run,
-                              end=Deadline.after(600), requirement='REQ-901')
+            chain = t10_chain.SmallChain(p, hoh, exe, root / 'no-helper', ledger=ledger, project=project, fixture_run=run,
+                                         end=Deadline.after(600), requirement='REQ-901')
             try:
                 chain.prepare()
                 chain.produce()

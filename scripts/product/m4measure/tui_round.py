@@ -34,6 +34,8 @@ import proc
 import release
 import rss_poll
 import setup
+import slow_judge
+import slow_round
 import tui_bind
 import tui_detach
 import tui_event
@@ -56,8 +58,11 @@ IDLE_S = 10.5
 # is left has 1 s (deadline.Guard), and the phase's own scope ends what is left. The round has failed by then.
 PHASE_RESERVE_S, CLEANUP_S = 20, 90
 INTERRUPTED_S = 3                    # a stopped phase gives its leader 5 s (phases.STOP_GRACE)
-LEAST_S = 120                        # plan section 7's lower estimate: with less left nothing starts
-JUDGED = ('input', 'event', 'keys', 'windows', 'start_identity', 'rss', 'markers', 'anchors', 'cache')
+SLOW_S = 104                         # the slow client's pair, by the small project's rows
+LEAST_S = 120 + SLOW_S               # plan section 7's lower estimate and the pair: with less left nothing starts
+JUDGED = ('input', 'event', 'keys', 'windows', 'start_identity', 'rss', 'markers', 'anchors', 'cache', 'slow')
+
+STANDING = ('host', 'events', 'run', 'fixture-git', 'review-hold')     # the ledger's duties that outlive the main attach
 
 
 class Refused(Exception):
@@ -376,6 +381,36 @@ def _session(this, chain, ledger):
     this.mark('detach_judge')
     if seen['driver_exit'] != 0 or bound.get('valid') is not True:
         this.fail('DRIVER_EXIT' if seen['driver_exit'] != 0 else 'RUN_NOT_BOUND')
+    elif not this.failures and chain.keys:
+        pair(this, chain, ledger)
+        this.mark('slow')
+
+
+def pair(this, chain, ledger):
+    """The slow client's pair (slow_round.measure) on the round's own host, Run, clone and slice, once all of the TUI, its proxy, its
+    driver and the sampler is proven over: a load of its own, no stream of the round's beside the two, the same host and Run after
+    it. The clause is read back from its bound files for what the round knows, not for what its record says."""
+    if chain.end.remaining() < SLOW_S:
+        this.clauses['slow'] = result('NOT_RUN', 'ROUND_BUDGET')
+        return
+    for duty in ledger.stop_order():
+        if duty.kind not in STANDING:
+            ledger.end(duty)
+            tui_setup.check('over', duty.row is None and duty.child.ended() if duty.child is not None else duty.row['ended'] is True,
+                            'something of the measured part has not ended')
+    tui_setup.check('over', all(tui_setup.gone(r) is True for r in this.seen['processes']), 'a process of the driver is there')
+    p, host, steer = chain.p, chain.host_identity(), chain.steer_id(tui_setup.SLOW)
+    tui_setup.check('execution', collect.begin(this.evidence)['exec_id'] == p.exec_id, 'the evidence is another execution\'s')
+    chain.facts['standing'] = standing = chain.standing()
+    chain.cut_events()
+    slow_round.measure(p, ledger, this.evidence, chain.end, host=dict(host, project=chain.project, exe=chain.m4_measure),
+                       run=chain.run_id, start=lambda: chain.slow_load(dict(slow_judge.DESIGN)), steer=steer, look=chain.look,
+                       say=this.say)
+    tui_setup.check('standing', chain.standing() == standing, 'the host, the Run, the clone or the slice was replaced')
+    chain.open_events()          # the cancellation's
+    said = dict(execution=p.exec_id, run=chain.run_id, host=dict(host, start_time=str(host['start_time'])), steer=steer)
+    # 'acceptance' among the key events is not asked for in this pair: AC-064-05's own path has it.
+    this.clauses['slow'] = dict(slow_judge.read(this.evidence, said), not_asked=dict(acceptance='AC-064-05'))
 
 
 def drive(chain, d, plan, ledger, seen, files, idle_s=IDLE_S, **kw):

@@ -393,7 +393,7 @@ record, files}`，`files` 为原始样本文件的证据目录相对路径与 sh
 | 键 | 内容 |
 | --- | --- |
 | `gate`、`mode` | 布尔与匹配的 `gate`/`component`（`collect.check_mode`） |
-| `clauses` | 恰好 `input`、`event`、`keys`、`windows`、`start_identity`、`rss`、`markers`、`anchors`、`cache`，各为一个决定：`PASS` 不带 reason，`FAIL` 或 `NOT_RUN` 带非空 reason；没有观察到的子句为 `NOT_RUN` |
+| `clauses` | 恰好 `input`、`event`、`keys`、`windows`、`start_identity`、`rss`、`markers`、`anchors`、`cache`、`slow`，各为一个决定：`PASS` 不带 reason，`FAIL` 或 `NOT_RUN` 带非空 reason；没有观察到的子句为 `NOT_RUN` |
 | `detach` | 一个决定（`done_when`，不成为 TEST 行）：八次脱离的判定（S3-A R4，见「锁忙时的脱离」） |
 | `identities` | 恰好 `timer`、`renderer`、`host`、`agent`，各为 `{pid, start_time}` 或 null（会话没走到那一步时；`agent` 为 null 表示没有指名单独一个负载 agent：或者没有，或者像 `tui-block` 那样有两个进程，它们各自的身份与时钟在 `session.json` 的 `load_runs` 里）：记录也声明本轮的角色（DC-T10S2A-CLOCKS D3） |
 | `clocks` | 名称到 `{boot_id, time_ns}` 或 null，必须有 `driver`；对记录的 identities 求 `required_clock_sources`（计时器即驱动，`identities.agent` 决定是否要 `agent`），每个必需来源都要有键：缺键是形状问题（`clocks: missing key <名称>`），显式 null 在形状上允许（由判定函数判 FAIL） |
@@ -1378,10 +1378,10 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
 | `EARLIER_NOT_PROVEN` | 更早阶段、克隆或 backfill 的记录缺失、读不出、自相矛盾、是 `SKIPPED`，或没有写明资源已结束 | 是 |
 | `EARLIER_NOT_ENDED` | 阶段的 slice 里还有进程，或读不出它的状态 | 是 |
 | `ROUND_INPUT` | 没有 `HOH_M4_PHASE_END_MONO`，或 slice 的记录与身份、本进程的子进程读不出 | 是 |
-| `ROUND_BUDGET` | 离阶段结束不足 230 s：20 s（阶段自己的收尾）、90 s（本轮的收尾）、120 s（本轮至少需要的） | 是 |
+| `ROUND_BUDGET` | 离阶段结束不足 334 s：20 s（阶段自己的收尾）、90 s（本轮的收尾）、224 s（本轮至少需要的：120 s，加慢客户端对的 104 s） | 是 |
 
 只有「自己的记录已写明的失败」不再加一次，是因为 `cargo-tests.sh` 在 backfill 失败之后仍然运行 measure，以保住 SSE 的各行；其余的拒绝没有别人算，由本轮算。以今天冻结的
-`measure` 330 s，本轮可能因 `ROUND_BUDGET` 不启动；时限由 lead 在 C2 的记录运行之后重分。
+`measure` 330 s，本轮会因 `ROUND_BUDGET` 不启动；时限由 lead 在记录运行之后重分，这里不改。
 
 **一个截止时刻。** 阶段运行器（`phases.py`）把它自己判超时用的那个时刻（t0 加时限，CLOCK_MONOTONIC 的绝对秒数）放进命令的环境变量 `HOH_M4_PHASE_END_MONO`，正式运行与可行性运行一样；本轮不再估计
 自己晚启动了多久，也不再读一次时限。会话在它之前 110 s 结束，收尾在它之前 20 s 结束；两者都是绝对时刻，由间隔定时器（`deadline.Guard.attempt`，SIGALRM）在主线程里强制执行，之后每秒再来一次，
@@ -1448,6 +1448,7 @@ host 的结束有三个答案，只由 `CloneChain.process_ended` 给出：从�
 | `keys` | `tui_keys.clause` 逐尺寸核对 Tool、决策与验收，另记实际 join 次数 |
 | `windows` | 由 W2 独立读取 host 诊断、负载发送与已提交消息 |
 | `detach` | 八次脱离的判定（下文「锁忙时的脱离」） |
+| `slow` | 慢客户端对的判定（下文「慢客户端对」），由 `slow_judge.read` 从绑定的文件重算，另有 `not_asked`：这一对不要求验收事件，它由 AC-064-05 自己的路径负责。没有启动这一对时为 `NOT_RUN` 并带原因 |
 | `start_identity` | `tui_judge.start_identity` 逐尺寸、逐种类判定已绑定的样本（`tui_round.start_identity`）：输入的起点由驱动读，事件的起点由该尺寸自己的那次负载进程读，身份与时钟都取自那次运行自己的记录。全部 `PASS` 才是 `PASS`，附每个尺寸的样本数；否则是第一个不通过的判定，另带 `size` 与 `kind`。事件子句已拒绝见证时，原样给出那个判定。两次负载是两个进程，所以记录的身份 `agent` 仍是 null |
 
 **事件子句（S3-A R1、R2；`tui_event.py`）。** 一个读者、一个判定，本轮的记录与带负载的扰动对照共用。
@@ -1672,11 +1673,24 @@ host 启动时只认精确值 `1`，默认关闭。启用时在 host.log 说明�
 ## 慢客户端对 `t10-slow`（M4-T10 S3-A R6，`m4_measure slow`、`slow_round.py`、`slow_judge.py`）
 
 对应 AC-064-01 的“慢客户端不阻塞”。只记录：`gate` 为 false，`mode` 为 `component`，不改 `derive.REQUIRED`，也不代替 TEST-064-05 的既有各行。
-**目前只有前一半**：客户端、内核证据、关闭与判定，以及一个入口。`tui_round.py` 还不调用它，正式轮次里没有这份记录。
+本轮（`tui_round.pair`）在判定与 `detach_judge` 之后、取消 Run 与停 host 之前调用它，结果是记录里的子句 `slow`。
+
+**在本轮里。** 只有本轮到此没有失败、驱动退出为 0、绑定有效、关键事件的刺激已开启时才启动；余下的时间不足 104 s 时为 `NOT_RUN / ROUND_BUDGET`。次序：
+
+1. 账本里除 host、事件流、Run、一次性 Git 与 Reviewer 的占位之外，每一项都停止并重新读回为已结束，驱动、代理与 TUI 的进程都不在了，否则是步骤 `over` 的失败。
+2. 证据清单的 `exec_id` 就是本次执行的，否则是步骤 `execution` 的失败。
+3. 记下两侧共有的东西（`chain.standing`）：host 的 pid 与 start_time、可执行文件、Run 编号、克隆目录、slice；Run 是 `RUNNING`，slice 在规定之内。这一对之后再读一次，有一项不同就是步骤 `standing` 的失败。
+4. 本轮自己的事件流在这里切断（`cut_events`）：读者结束，host.log 里恰好多出一行 `sse.stream_ended`，发送数不少于读到的帧数，由本轮认领（`chain.cut`）。
+   已测两轮的见证在此之前就已绑定。切断之后要看的事件改由 `GET /v1/runs/{run}/events` 按类型读。这一对结束后从当时的水位另开一条流，供取消使用，原始文件是另一个。
+5. 负载：第二个客户端再发一次 STEER（`P4STEER0003`），Commander 只建一个只读 `researcher` 任务 `<Run>-slow`，没有依赖。它的 Attempt 写出 `t10-slow-ready.jsonl`，之后的占位、放行、记录与账是
+   `t10-slow-burst`、`t10-slow.release`、`t10-slow.jsonl`、`t10-slow.json`，burst 编号 3；已测两轮的文件和编号都不再使用。进程与 `/proc` 的核对同事件子句。
+   派发没有来（被拒、没有等到 Attempt、或回答的是别的任务）是 `CLONE_LOAD_UNAVAILABLE`：不发第二次，不换 Run。
+
+这一对里抛出的任何错误都使本轮失败，客户端与负载由本轮的账本停止；`slow` 自己的 `FAIL` 只记录。
 
 **入口。** `slow_round.measure(p, ledger, evidence, end, host=…, run=…, start=…)`：host 的事实（`project`、`pid`、`start_time`、被测的 `m4_measure`）、
 Run，和启动负载的 `start()`。`start()` 返回负载的 Attempt 编号与 `finish`；`finish()` 等到该 Attempt `SETTLED`、负载的每条命令都有结果，返回
-`{asked, seen, record, ledger}`（与 `CloneChain.ask_burst`、`agent_of` 的事实同形）。本模块不建 Run，不停 host，只关闭自己开的流。客户端是调用者账本的一个子账本。
+`{asked, seen, record, ledger}`（与 `CloneChain.ask_burst`、`agent_of` 的事实同形）。`steer`：要来负载的那条命令，有的话写进 `said`；`look`：每次等待都看一眼的东西（`Guard.look`）。本模块不建 Run，不停 host，只关闭自己开的流。客户端是调用者账本的一个子账本。
 
 **顺序。** 客户端经 `getRun` 读水位 A，在 TCP 上开两个互相独立、不带过滤的 `GET /v1/events?after=A`：`fast` 与 `slow`。`slow` 在连接之前设
 `SO_RCVBUF` 为 32768，记下内核给出的大小。两个流都得到 200 与 chunked、并在 host 的描述符里找到对端之后才启动负载：10,000 行，每行 8192 字节，每秒 100 行。
@@ -1699,6 +1713,9 @@ Run，和启动负载的 `start()`。`start()` 返回负载的 Attempt 编号与
 - `reference` 到 E 为止是 A+1、A+2、……、E，没有空洞，否则 `STREAM_DIFFERS / MISSING`。产品只有一处 `INSERT INTO events`（`persistence/writer.rs` 的 `insert`），
   编号在写入事件的同一事务里取得（`AUTOINCREMENT`，回滚时归还），事件不删除，不带过滤的 `/v1/events` 不跳过任何一条。它的 `: upto` 紧跟在所覆盖的最后一条之后，且不小于 E。
 - H 与 E 都不小于发出该次请求之前任何一个流已经收到的 seq，否则 `STALE`：过早的 E 会把已经看到的差异截掉。
+- `said` 带 `steer` 时，`reference` 里 STEER 类输入的 `input.accepted` 与 `input.queued` 各恰好一个，都是这条命令的；`decision.applied` 恰好一个，由这次输入的唤醒引起，恰好建出
+  `<Run>-slow` 一个任务；四者依次早于负载的第一行，且负载的每一行都属于这个任务。否则是 `OBSERVATION_INVALID`，`code` 为 `STEER`、`DECISION` 或 `FOREIGN`。
+  负载的 Attempt 在 H 之前 `SETTLED`，本来就要求。验收事件只计数，不要求。
 - 每个负载标记的 `native_item_id` 是该次负载自己的第 k 条。三个连接都一样的、其他事件载荷的改动，这里看不出来：那由产品自己的 HTTP 与存储测试负责。
 - 三个流到 E 为止逐个相同（seq、整行数据的摘要、次序），重复、倒序、缺少、多出都是 `STREAM_DIFFERS`，不排序也不过滤。三个流里都没有的标记是 `SAMPLE_LOST`。
 - 暂停不少于 30 s，从第一个完整标记后 10 s 起（至多晚 1 s），整个落在负载的首末 emit 之内，其间没有一次读取，之后在同一连接上继续。
@@ -1721,4 +1738,4 @@ Run，和启动负载的 `start()`。`start()` 返回负载的 Attempt 编号与
 
 小项目上的一行（release 构建，约三分钟，需手动运行）：
 `cargo test --release -p hoh-app --test m4measure_tui -- --ignored --exact m4measure_t10::slow::t10s3a_a_slow_client_holds_up_no_other_on_a_small_project`。
-它的负载由现有 appender 发出（`tests/m4measure_t10/slow_claude.py` 只多传一个字节数），是组件证据。百万事件克隆上的正式运行为 `NOT_RUN`。
+它的负载由现有 appender 发出，没有 STEER。整轮带这一对的是 `t10s3a_key_boundaries_on_the_small_project`。两者都是组件证据，百万事件克隆上的正式运行为 `NOT_RUN`。
