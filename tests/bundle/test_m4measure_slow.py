@@ -323,6 +323,17 @@ class SlowJudge(unittest.TestCase):
                 self.refused(Made(lists=dict.fromkeys(('fast', 'slow', 'reference'), gone)), 'MISSING', 'STREAM_DIFFERS',
                              source='reference', seq=seq)
 
+    def test_the_last_event_is_missing_when_all_three_lack_it(self):
+        # T10S3P5-R-150: E was committed and all three went on to E + 1, which came between the request for E and its answer.
+        whole = events()
+        later = event(whole[-1]['seq'] + 1, 'task.moved', {}, None)
+        gone = [*whole[:-1], later]
+        made = Made(lists=dict.fromkeys(('fast', 'slow', 'reference'), gone))
+        reference = made.streams['reference']
+        reference.raw = bytearray(bytes(reference.raw).replace(b': upto %d\n' % made.e, b': upto %d\n' % later['seq'], 1))
+        made.result['end'].update(watermark=later['seq'])
+        self.refused(made, 'MISSING', 'STREAM_DIFFERS', source='reference', ordinal=len(whole) - 1, seq=made.e)
+
     def test_a_line_has_the_native_identity_of_its_own_k(self):
         whole = events()
         i = next(i for i, e in enumerate(whole) if e['payload'].get('native_item_id', '').endswith('000000000900'))
@@ -356,6 +367,29 @@ class SlowJudge(unittest.TestCase):
         made.gauge('reference', events_sent=len(later))
         self.assertEqual(clause(made)['status'], 'PASS', 'an event after the replay follows its mark')
         self.refused(Made(lists=dict(reference=later)), 'MALFORMED', source='reference', field='upto')
+
+    def test_the_replays_mark_is_a_block_of_its_own(self):
+        # T10S3P5-R-152: inside the frame after it, the mark would be placed as if it stood before that frame.
+        whole = events()
+        later = [*whole, event(whole[-1]['seq'] + 1, 'wal.checkpointed', dict(n=2), None)]
+        made = Made(lists=dict(reference=later), replayed=len(whole))
+        made.result['end'].update(watermark=made.e + 1)
+        made.gauge('reference', events_sent=len(later))
+        self.assertEqual(clause(made)['status'], 'PASS')
+        reference, mark, frame = made.streams['reference'], b': upto %d\n' % made.e, wire(later[-1])
+        for inside in (mark + frame, frame.replace(b'\ndata', b'\n' + mark + b'data'), frame[:-1] + mark + b'\n'):
+            with self.subTest(inside[:40]):
+                forged = copy.deepcopy(made)
+                s, old = forged.streams['reference'], (chunk(mark + b'\n'), chunk(frame))
+                self.assertTrue(bytes(s.raw).endswith(b''.join(old)))
+                s.raw = bytearray(bytes(s.raw).removesuffix(b''.join(old)) + chunk(inside))
+                i = [i for i, r in enumerate(s.rows) if r[0] == 'r' and r[3] > 0][-2]     # the mark's read, then the frame's
+                s.rows[i + 1][3] = len(chunk(inside))
+                del s.rows[i]
+                s.rows[i + 1][3] -= 1
+                s.reads -= 1
+                self.refused(forged, 'MALFORMED', source='reference', field='upto')
+        self.assertEqual(bytes(reference.raw), bytes(made.streams['reference'].raw))
 
     def test_a_stream_or_replay_that_ends_before_e_is_refused(self):
         whole = events()
@@ -426,6 +460,33 @@ class SlowJudge(unittest.TestCase):
         made = copy.deepcopy(WHOLE)
         without(60, 64)(made)            # one second and no more
         self.assertEqual(clause(made)['status'], 'PASS')
+
+    def test_a_sample_is_in_the_pause_when_the_queues_were_read_in_it(self):
+        # T10S3P5-R-151: who the process is, is read after the queues; the pause may end meanwhile. The samples between are left
+        # out, so that the pause is covered by this one alone.
+        def late(made, **edit):
+            made = copy.deepcopy(made)
+            i = max(i for i, s in enumerate(made.pressure) if s['end'] <= made.pause[1])
+            resume = made.pause[1]
+            last = made.pressure[i]
+            at = resume - 400 * MS
+            last.update(begin=at, table=[at + 1000, at + 2000], unread=[at + 3000, at + 4000], end=resume, late=True)
+            last.update(edit)
+            for s in made.pressure[i + 1:]:
+                for key in ('begin', 'end'):
+                    s[key] += S
+                s['table'], s['unread'] = ([t + S for t in s[k]] for k in ('table', 'unread'))
+            made.pressure[i - 4:i] = []
+            for n, s in enumerate(made.pressure):
+                s['n'] = n
+            return made
+        resume = WHOLE.pause[1]
+        good = clause(late(WHOLE))
+        self.assertEqual(good['status'], 'PASS', str(good)[:300])
+        self.assertEqual(clause(late(WHOLE, end=resume + 1)), good)
+        at = resume - 400 * MS
+        self.assertEqual(clause(late(WHOLE, unread=[at + 3000, resume], end=resume + 1)), good)
+        self.refused(late(WHOLE, unread=[at + 3000, resume + 1], end=resume + 2), 'HOLE', source='pressure')
 
     def test_samples_that_took_long_say_so_and_leave_time_between_them(self):
         # T10S3P5-R-106: 220 ms each, and a whole interval after each; the condition for pressure is the same one.
