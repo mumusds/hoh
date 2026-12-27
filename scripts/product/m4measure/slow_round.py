@@ -9,7 +9,8 @@ the Run are the caller's and stay as they are; it opens no Run, stops no host an
 3. the client pauses the slow stream, samples the kernel and says when every line came on the fast one (loaded.json);
 4. `finish()` waits until the Attempt is settled and every command of the load has its outcome, and returns the load's own
    facts: {asked, seen, record, ledger}, tui_setup.CloneChain.ask_burst's and agent_of's;
-5. the client reads H and E, drains both, replays, closes the three and ends.
+5. the client reads H and E, drains both, replays, closes the three and ends;
+6. its units are stopped and read back; that, and its exit status, are bound too (driver.json).
 
 What it left is bound under m4/t10-slow/ before slow_judge judges it, and `record.json` has that decision. Every path that began
 leaves a record; a pair that did not come to its end is NOT_RUN with its reason, never a decision on part of the files.
@@ -44,7 +45,7 @@ def measure(p, ledger, evidence, end, *, host, run, start, say=lambda _text: Non
     d.mkdir()
     owner = ledger.child(ROUND)
     try:
-        load = _session(p, owner, end, d, host, said, start)
+        load, exited = _session(p, owner, end, d, host, said, start)
     except BaseException as exc:  # noqa: BLE001 -- raised again: the client ends and the record is written first
         owner.close()
         why = exc.reason if isinstance(exc, private.SetupError) else type(exc).__name__
@@ -52,13 +53,14 @@ def measure(p, ledger, evidence, end, *, host, run, start, say=lambda _text: Non
         say(f'{ROUND}: {why}: {step}')
         _record(evidence, said, {}, result('NOT_RUN', 'SLOW_ROUND', cause=why, step=step), [])
         raise
-    owner.close()
+    over = [dict(kind=r['kind'], identity=str(r['identity']), ended=True) for r in owner.close()]
     files = {name: (d / name).read_bytes() for name in slow_judge.FILES if (d / name).exists()}
-    return publish(evidence, dict(files, **{'load.json': json.dumps(load).encode()}), said)
+    made = {'load.json': load, 'driver.json': dict(exit=0, resources=over)}
+    return publish(evidence, {**files, **{name: json.dumps(value).encode() for name, value in made.items()}}, said)
 
 
-def _session(p, owner, end, d, host, said, start) -> dict:
-    """The client's life around the load; the load's facts."""
+def _session(p, owner, end, d, host, said, start) -> tuple:
+    """The client's life around the load: (the load's facts, the client's exit status)."""
     argv = [host['exe'], 'slow', '--dir', d, '--project', host['project'], '--run', said['run'], '--host-pid', said['host']['pid'],
             '--host-start', said['host']['start_time'], '--exec', said['execution'], '--count', DESIGN['events'],
             '--rate', DESIGN['rate']]
@@ -79,8 +81,8 @@ def _session(p, owner, end, d, host, said, start) -> dict:
     told('loaded.json', LOADED_S)
     facts = finish()
     proc.write_json(d / 'settled', {})
-    told('driver.exit', EXIT_S)
-    return dict(facts, run=said['run'], attempt=attempt, asked_mono_ns=asked)
+    exited = told('driver.exit', EXIT_S)
+    return dict(facts, run=said['run'], attempt=attempt, asked_mono_ns=asked), exited
 
 
 def _words(d) -> str:

@@ -53,15 +53,17 @@ def component(root, hoh, exe):
                 chain.prepare()
                 chain.produce()
                 chain.build()
-                began = time.monotonic()
+                began, host = time.monotonic(), chain.host_identity()
+                said_of = dict(execution=p.exec_id, run=chain.run_id,
+                               host=dict(pid=int(host['pid']), start_time=str(host['start_time'])))
                 out['clause'] = slow_round.measure(
-                    p, ledger, ev, chain.end, host=dict(chain.host_identity(), project=chain.project, exe=chain.m4_measure),
+                    p, ledger, ev, chain.end, host=dict(host, project=chain.project, exe=chain.m4_measure),
                     run=chain.run_id, start=load_of(chain), say=said.append)
                 out['pair_s'] = round(time.monotonic() - began, 1)
             finally:
                 chain.end = Deadline.after(90)
         began = time.monotonic()
-        out['reread'] = slow_judge.read(ev) == out['clause']
+        out['reread'] = slow_judge.read(ev, said_of) == out['clause']
         out['reread_s'] = round(time.monotonic() - began, 1)
         out['resources'] = [dict(kind=r['kind'], ended=r['ended']) for r in ledger.rows()]
     finally:

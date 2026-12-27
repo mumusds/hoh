@@ -4,8 +4,9 @@ The records are synthetic, in the shape `m4_measure slow` writes: a load of 10,0
 where the design has 8192), read by a fast stream 20 ms after each emit and by a slow one that stops for 30 s, a reference
 replay, the kernel's samples and the three closes. Each case below changes one thing in them. Nothing here is measurement
 evidence, and no test name carries a TEST id."""
-import copy, gzip, hashlib, json, sys, tempfile, time, unittest
+import copy, gzip, hashlib, json, sys, tempfile, threading, time, types, unittest
 from pathlib import Path
+from unittest import mock
 from helpers import ROOT
 
 PKG = ROOT / 'scripts/product/m4measure'
@@ -59,7 +60,8 @@ def chunk(raw):
 
 
 class Stream:
-    """One stream's raw bytes and its journal: `arrivals`, when each event's own read returned; its replay mark after `mark`."""
+    """One stream's raw bytes and its journal: `arrivals`, when each event's own read returned; `mark`: the seq its replay went
+    to, and how many events its host sent before it said so."""
 
     def __init__(self, name, sent, arrivals, opened, mark, closed, pause=None):
         self.name, self.raw = name, bytearray()
@@ -69,9 +71,11 @@ class Stream:
             opened_mono_ns=opened, connected_mono_ns=opened + MS)
         self.rows, self.last, self.n, self.reads = [], opened + 2 * MS, 0, 0
         head = b'HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n'
-        self.read(head + chunk(b': upto %d\n\n' % mark), opened + 3 * MS)
-        paused = False
-        for e, at in zip(sent, arrivals):
+        self.read(head, opened + 3 * MS)
+        said, paused = chunk(b': upto %d\n\n' % mark[0]), False
+        for i, (e, at) in enumerate(zip(sent, arrivals)):
+            if i == mark[1]:
+                self.read(said, self.last + 5000)
             if pause and at >= pause[1] and not paused:
                 paused = True
                 self.rows.append(['p', *pause])
@@ -79,6 +83,8 @@ class Stream:
             self.read(chunk(wire(e)), at)
             self.n += 1
             self.rows.append(['f', self.n, e['seq'], self.reads - 1, at + 10_000])
+        if mark[1] == len(sent):
+            self.read(said, self.last + 5000)
         self.rows.append(['r', self.last, closed + MS, 0])
 
     def read(self, raw, at):
@@ -87,7 +93,8 @@ class Stream:
         self.reads, self.last = self.reads + 1, at + 20_000
 
     def journal(self):
-        return lines([self.header, *self.rows])
+        reads, frames = (sum(r[0] == kind for r in self.rows) for kind in 'rf')
+        return lines([self.header, *self.rows, ['e', reads, frames, len(self.raw), 'the connection ended']])
 
 
 def lines(rows):
@@ -116,23 +123,25 @@ def pressures(start, pause):
                 server=tcp_row(n + 1, PORT, LOCAL[name], INODE[name][1], tx=2_500_000 if stuck and held else 0,
                                timer='04:0000001E' if stuck and held else '00:00000000'),
                 client_link=f'socket:[{INODE[name][0]}]', server_link=f'socket:[{INODE[name][1]}]', unread=unread if stuck else 0)
-        out.append(dict(n=n, begin=at, table=[at + 1000, at + 2000], unread=[at + 3000, at + 4000], end=at + 5000, host=dict(HOST),
-                        net=[NETNS, NETNS], **ends))
+        out.append(dict(n=n, late=False, begin=at, table=[at + 1000, at + 2000], unread=[at + 3000, at + 4000], end=at + 5000,
+                        host=dict(HOST), net=[NETNS, NETNS], **ends))
     return out
 
 
 class Made:
     """The records of a whole run; `latency(k)`: from line k's emit to the fast stream's read of it. `lists`: what each stream
-    was sent, by its name."""
+    was sent, by its name, where that is not `whole`; `replayed`: how many events the reference had before its replay's mark."""
 
-    def __init__(self, latency=lambda _k: 20 * MS, lists=None, pause=None, settled=START + 105 * S):
-        whole = events()
+    def __init__(self, latency=lambda _k: 20 * MS, lists=None, pause=None, settled=START + 105 * S, whole=None, replayed=None):
+        whole = whole or events()
         lists = {**dict.fromkeys(('fast', 'slow', 'reference'), whole), **(lists or {})}
         def at_of(e):
             text = e['payload'].get('text')
             if text is not None:
                 k = int(text.removeprefix('command: ').split(':')[1])
                 return emit_of(k) + latency(k)
+            if e['kind'] == 'task.moved':          # the last one: committed after H was read, and there before E is asked for
+                return settled + MS // 5
             return START - S + e['seq'] * MS if e['seq'] < A + 5 else (
                 emit_of(4999) + latency(4999) if e['kind'] == 'wal.checkpointed' else settled - 4 * S)
         first = emit_of(1) + latency(1) + 10_000
@@ -149,10 +158,11 @@ class Made:
         closed = [settled + 2 * S, settled + 3 * S, settled + 4 * S]
         opened = START - 5 * S
         self.streams = dict(
-            fast=Stream('fast', lists['fast'], arrivals(lists['fast']), opened, A, closed[1]),
-            slow=Stream('slow', lists['slow'], arrivals(lists['slow'], pause), opened + 10 * MS, A, closed[2], pause),
+            fast=Stream('fast', lists['fast'], arrivals(lists['fast']), opened, (A, 0), closed[1]),
+            slow=Stream('slow', lists['slow'], arrivals(lists['slow'], pause), opened + 10 * MS, (A, 0), closed[2], pause),
             reference=Stream('reference', lists['reference'],
-                             (settled + S + i * 30_000 for i in range(len(lists['reference']))), settled + S // 2, self.e, closed[0]))
+                             (settled + S + i * 30_000 for i in range(len(lists['reference']))), settled + S // 2,
+                             (self.e, len(lists['reference']) if replayed is None else replayed), closed[0]))
         self.pressure = pressures(first, pause)
         size = max(len(wire(e)) for e in whole)
         sent = len(whole)
@@ -160,12 +170,15 @@ class Made:
                 'oversized_events=0' for i in (500, 3, 490)]
         self.result = dict(
             execution='x1', run=RUN, host=dict(HOST), host_after=dict(HOST), client=dict(CLIENT), clock=dict(CLOCK),
-            after=dict(watermark=A, mono_ns=opened - MS), h=dict(watermark=self.h, mono_ns=settled),
-            e=dict(watermark=self.e, mono_ns=settled + MS), end=dict(watermark=self.e, mono_ns=settled + 6 * S), error=None,
+            after=dict(watermark=A, asked_mono_ns=opened - 2 * MS, mono_ns=opened - MS),
+            h=dict(watermark=self.h, asked_mono_ns=settled - MS, mono_ns=settled),
+            e=dict(watermark=self.e, asked_mono_ns=settled + MS // 2, mono_ns=settled + MS),
+            end=dict(watermark=self.e, asked_mono_ns=settled + 6 * S - MS, mono_ns=settled + 6 * S), error=None,
             server={n: dict(fd=20 + i, inode=INODE[n][1]) for i, n in enumerate(LOCAL)},
             closes=[dict(stream=n, closed_mono_ns=at, baseline=i, line=text, line_mono_ns=at + 5 * MS)
                     for i, (n, at, text) in enumerate(zip(('reference', 'fast', 'slow'), closed, said))],
             stream_ended=[[text, at + 5 * MS] for at, text in zip(closed, said)])
+        self.driver = dict(exit=0, resources=[dict(kind=k, identity=f'x1-{k}', ended=True) for k in ('scope', 'unit')])
         self.load = dict(
             run=RUN, attempt=ATTEMPT, asked_mono_ns=START - 2 * S, asked=dict(events=COUNT, rate=100, bytes=DESIGN['bytes']),
             seen=dict(process=dict(pid=400, start_time=40), clock=dict(CLOCK), mono_ns=START - MS, under_attempt=True,
@@ -176,7 +189,8 @@ class Made:
 
     def files(self):
         out = {'result.json': json.dumps(self.result).encode(), 'load.json': json.dumps(self.load).encode(),
-               'pressure.jsonl': lines(self.pressure)}
+               'driver.json': json.dumps(self.driver).encode(),
+               'pressure.jsonl': lines([*self.pressure, dict(samples=len(self.pressure))])}
         for name, s in self.streams.items():
             out.update({f'{name}.jsonl': s.journal(), f'{name}.bin': bytes(s.raw)})
         return out
@@ -236,6 +250,9 @@ class SlowJudge(unittest.TestCase):
         self.assertEqual(clause(late(500))['status'], 'PASS')
         got = clause(late(501))
         self.assertEqual((got['status'], got['reason'], got['fast']['p95_ns']), ('FAIL', 'LATENCY', 501 * MS + 10_000))
+        # Their reads returned at the limit, and they were whole 10 us later: the end is the stamp (T10S3P5-R-105).
+        got = clause(Made(latency=lambda k: 500 * MS if k > COUNT - 501 else 20 * MS))
+        self.assertEqual((got['status'], got['reason'], got['fast']['p95_ns']), ('FAIL', 'LATENCY', 500 * MS + 10_000))
 
     def test_a_frame_stamp_that_is_not_its_own_reads_is_refused(self):
         def early(made):                 # stamped before the read that brought it: the first byte's clock
@@ -276,7 +293,51 @@ class SlowJudge(unittest.TestCase):
 
     def test_a_lost_marker_is_lost_in_all_three_too(self):
         gone = [e for e in events() if not e['payload'].get('text', '').startswith(f'm4s:{3 * 1111}:')]
-        self.refused(Made(lists=dict.fromkeys(('fast', 'slow', 'reference'), gone)), 'MISSING', 'SAMPLE_LOST', k=3333)
+        # The host never committed it: no seq is missing.
+        self.refused(Made(whole=[dict(e, seq=A + 1 + i) for i, e in enumerate(gone)]), 'MISSING', 'SAMPLE_LOST', k=3333)
+
+    def test_an_event_that_all_three_lack_is_missing(self):
+        # T10S3P5-R-100: a gap in the replay's own numbers, whatever the event was, in the middle, at A or in the load.
+        whole = events()
+        for i, seq in ((4999 + 2, A + 5002), (0, A + 1), (3000, A + 3001)):
+            with self.subTest(seq=seq):
+                gone = [*whole[:i], *whole[i + 1:]]
+                self.refused(Made(lists=dict.fromkeys(('fast', 'slow', 'reference'), gone)), 'MISSING', 'STREAM_DIFFERS',
+                             source='reference', seq=seq)
+
+    def test_a_line_has_the_native_identity_of_its_own_k(self):
+        whole = events()
+        i = next(i for i, e in enumerate(whole) if e['payload'].get('native_item_id', '').endswith('000000000900'))
+        for native in ('00000000-0001-4000-8000-000000000901', '00000000-0002-4000-8000-000000000900', None):
+            with self.subTest(native):
+                forged = [*whole[:i], dict(whole[i], payload=dict(whole[i]['payload'], native_item_id=native)), *whole[i + 1:]]
+                self.refused(Made(whole=forged), 'CONTENT_MISMATCH', source='load', k=900)
+
+    def test_h_and_e_cover_what_was_there_before_they_were_asked_for(self):
+        # T10S3P5-R-101: with an E before its last event nobody would see that the fast stream had another one there.
+        whole = events()
+        for lists in ({}, dict(fast=[*whole[:-1], dict(whole[-1], payload=dict(other=1))])):
+            made = Made(lists=lists)
+            made.result['e'].update(watermark=made.h)
+            self.refused(made, 'STALE', source='fast', field='e', seq=made.e)
+        last = whole[-1]
+        more = [*whole[:-1], event(last['seq'], 'wal.checkpointed', dict(n=2), None), dict(last, seq=last['seq'] + 1)]
+        made = Made(whole=more)
+        self.assertEqual(clause(made)['status'], 'PASS')
+        made.result['h'].update(watermark=made.h - 1)
+        self.refused(made, 'STALE', source='fast', field='h', seq=made.h)
+
+    def test_the_replays_mark_is_right_after_the_last_event_it_covers(self):
+        whole = events()
+        for replayed in (0, 1, len(whole) - 1):
+            with self.subTest(replayed):
+                self.refused(Made(replayed=replayed), 'MALFORMED', source='reference', field='upto')
+        later = [*whole, event(whole[-1]['seq'] + 1, 'wal.checkpointed', dict(n=2), None)]
+        made = Made(lists=dict(reference=later), replayed=len(whole))
+        made.result['end'].update(watermark=made.e + 1)
+        made.gauge('reference', events_sent=len(later))
+        self.assertEqual(clause(made)['status'], 'PASS', 'an event after the replay follows its mark')
+        self.refused(Made(lists=dict(reference=later)), 'MALFORMED', source='reference', field='upto')
 
     def test_a_stream_or_replay_that_ends_before_e_is_refused(self):
         whole = events()
@@ -312,11 +373,85 @@ class SlowJudge(unittest.TestCase):
                     got = slow_judge.clause(files, SAID, DESIGN)
                     self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBSERVATION_INVALID'), str(got)[:300])
 
+    def cut(self, name, edit, code, **what):
+        """`edit` of one file's rows, as they stand in it."""
+        files = WHOLE.files()
+        files[name] = lines(edit([json.loads(r) for r in files[name].splitlines()]))
+        got = slow_judge.clause(files, SAID, DESIGN)
+        self.assertEqual((got['status'], got.get('reason'), got.get('code')), ('FAIL', 'OBSERVATION_INVALID', code), str(got)[:300])
+        self.assertEqual({k: got.get(k) for k in what}, what)
+
+    def test_a_journal_cut_at_a_whole_row_is_seen(self):
+        # T10S3P5-R-102: every row that is left is whole.
+        for name in ('fast', 'slow', 'reference'):
+            with self.subTest(name):
+                self.cut(f'{name}.jsonl', lambda rows: rows[:-1], 'TRUNCATED', source=name)
+                self.cut(f'{name}.jsonl', lambda rows: [*rows[:-2], rows[-1]], 'TRUNCATED', source=name)
+                for i in (1, 2, 3):
+                    self.cut(f'{name}.jsonl', lambda rows, i=i: [*rows[:-1], [*rows[-1][:i], rows[-1][i] + 1, *rows[-1][i + 1:]]],
+                             'TRUNCATED', source=name, field='end')
+
+    def test_the_samples_are_all_there_and_cover_the_pause(self):
+        self.cut('pressure.jsonl', lambda rows: rows[:-1], 'TRUNCATED', source='pressure')
+        self.cut('pressure.jsonl', lambda rows: [*rows[:6], rows[-1]], 'TRUNCATED', source='pressure')
+
+        def without(first, last):        # the samples from the first until the last, the others numbered anew
+            def go(made):
+                made.pressure[first:last] = []
+                for n, s in enumerate(made.pressure):
+                    s['n'] = n
+            return go
+        self.one(without(60, len(WHOLE.pressure)), 'HOLE', source='pressure')
+        self.one(without(60, 65), 'HOLE', source='pressure', hole_ns=1200 * MS)
+        self.one(without(3, 8), 'HOLE', source='pressure', hole_ns=1100 * MS)
+        self.one(without(148, 153), 'HOLE', source='pressure')
+        made = copy.deepcopy(WHOLE)
+        without(60, 64)(made)            # one second and no more
+        self.assertEqual(clause(made)['status'], 'PASS')
+
+    def test_samples_that_took_long_say_so_and_leave_time_between_them(self):
+        # T10S3P5-R-106: 220 ms each, and a whole interval after each; the condition for pressure is the same one.
+        def slowly(gap):
+            made, at = copy.deepcopy(WHOLE), WHOLE.pressure[0]['begin']
+            old, made.pressure = made.pressure, []
+            while at < old[-1]['begin']:
+                s = copy.deepcopy(min(old, key=lambda s, at=at: abs(s['begin'] - at)))
+                s.update(n=len(made.pressure), late=True, begin=at, table=[at + 1000, at + 2000], unread=[at + 3000, at + 4000],
+                         end=at + 220 * MS)
+                made.pressure.append(s)
+                at += 220 * MS + gap
+            return made
+        got = clause(slowly(200 * MS))
+        self.assertEqual((got['status'], got['pressure']['late']), ('PASS', got['pressure']['samples']))
+        self.refused(slowly(30_000), 'NO_PRESSURE')
+        self.assertEqual(clause(WHOLE)['pressure']['late'], 0)
+        self.one(lambda made: made.pressure[7].update(late=None), 'MALFORMED', source='pressure', field='late')
+
+    def test_the_end_of_the_hosts_answer_is_the_end_of_the_stream(self):
+        # T10S3P5-R-103: the zero-length chunk came before our close, the connection stayed.
+        for name in ('fast', 'slow', 'reference'):
+            for after in (b'', chunk(b':\n\n')):
+                with self.subTest(name, after=after):
+                    made = copy.deepcopy(WHOLE)
+                    s = made.streams[name]
+                    s.raw += b'0\r\n\r\n' + after
+                    next(r for r in reversed(s.rows) if r[0] == 'r' and r[3] > 0)[3] += 5 + len(after)
+                    self.refused(made, 'ENDED', source=name)
+
+    def test_the_client_exited_with_0_and_nothing_of_it_is_left(self):
+        # T10S3P5-R-107.
+        for status in (1, 137, None, False):
+            self.one(lambda made, status=status: made.driver.update(exit=status), 'CLIENT', exit=status)
+        for ended in (False, None):
+            self.one(lambda made, ended=ended: made.driver['resources'][0].update(ended=ended), 'NOT_ENDED')
+        self.one(lambda made: made.driver.update(resources=[]), 'NOT_ENDED')
+
     def test_every_field_of_the_result_is_needed(self):
         for key in WHOLE.result:
             with self.subTest(key):
                 self.one(lambda made, key=key: made.result.pop(key), 'MALFORMED')
         self.one(lambda made: made.result.update(error='the drain was not seen'), 'CLIENT')
+        self.one(lambda made: made.result['e'].pop('asked_mono_ns'), 'MALFORMED')
 
     def test_a_refused_or_filtered_or_shared_connection_is_no_pair(self):
         def header(name, **what):
@@ -528,7 +663,15 @@ class SlowRecord(unittest.TestCase):
         self.assertEqual((record['record']['gate'], record['record']['mode'], record['record']['clause']), (False, 'component', said))
         self.assertEqual({f['path'].rpartition('/')[2] for f in record['files']},
                          {n + '.gz' if n.endswith('.bin') else n for n in WHOLE.files()})
-        self.assertEqual(slow_judge.read(self.evidence, DESIGN), said)
+        self.assertEqual(slow_judge.read(self.evidence, SAID, DESIGN), said)
+
+    def test_a_record_of_another_execution_run_or_host_is_not_the_callers(self):
+        # T10S3P5-R-108: whole and bound, and not the one that is asked for.
+        self.published(WHOLE)
+        for other in (dict(execution='x2'), dict(run='r2'), dict(host=dict(HOST, pid=201))):
+            with self.subTest(**other):
+                got = slow_judge.read(self.evidence, dict(SAID, **other), DESIGN)
+                self.assertEqual((got['status'], got.get('reason')), ('FAIL', 'OBSERVATION_INVALID'))
 
     def test_a_record_changed_after_it_was_bound_is_refused(self):
         self.published(WHOLE)
@@ -537,7 +680,7 @@ class SlowRecord(unittest.TestCase):
         record = json.loads((at / 'record.json').read_text())
 
         def refused(why):
-            got = slow_judge.read(self.evidence, DESIGN)
+            got = slow_judge.read(self.evidence, SAID, DESIGN)
             self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBSERVATION_INVALID'), why)
             for f, raw in kept.items():
                 f.write_bytes(raw)
@@ -555,48 +698,84 @@ class SlowRecord(unittest.TestCase):
                 f['sha256'] = hashlib.sha256(packed).hexdigest()
         (at / 'record.json').write_text(json.dumps(again))
         refused('a packed file that holds more than was collected')
-        self.assertEqual(slow_judge.read(self.evidence, DESIGN)['status'], 'PASS')
+        self.assertEqual(slow_judge.read(self.evidence, SAID, DESIGN)['status'], 'PASS')
 
 
 class FakePrivate:
-    """The private manager's part of a pair: its launcher starts nothing, and what the client would leave is there at once."""
+    """The private manager's part of a pair: its launcher starts nothing. What the client would leave comes stage by stage, as
+    the client leaves it: each of `stages` is (what it waits for: a file of the caller's or a word said here, its files)."""
 
-    def __init__(self, root, leaves):
-        self.root, self.exec_id, self.leaves, self.said = root, 'x1', leaves, []
+    def __init__(self, root, stages, ended=True):
+        self.root, self.exec_id, self.stages, self.ended, self.said = root, 'x1', stages, ended, []
+        self.over = threading.Event()
 
     def launcher(self, name, argv, cwd, files, owner):
         self.argv = [str(a) for a in argv]
-        owner.register('unit', name, stop=lambda: self.said.append('client stopped'), ended=lambda: True)
-        for file, raw in self.leaves.items():
-            (files / file).write_bytes(raw)
+        self.client = threading.Thread(target=self.leave, args=(files,))
+        owner.register('unit', name, stop=self.stop, ended=lambda: self.ended, stop_s=0)
+        self.client.start()
         return dict(exit_file=str(files / 'driver.exit'))
+
+    def leave(self, files):
+        for awaited, left in self.stages:
+            while awaited and not (files / awaited).exists() and awaited not in self.said:
+                if self.over.wait(0.005):
+                    return
+            if awaited == LOADING:       # the load takes its time: what does not wait for its end is there first
+                time.sleep(0.2)
+                self.said.append('every line came')
+            for file, raw in left.items():
+                (files / f'{file}.part').write_bytes(raw)
+                (files / f'{file}.part').rename(files / file)
+
+    def stop(self):
+        if not self.over.is_set():
+            self.over.set()
+            self.client.join()
+            self.said.append('client stopped')
 
     def driver_readback(self, _launch, pid):
         self.said.append(f'client {pid} read back')
 
 
+LOADING = 'the load started'
+
+
 class SlowRound(unittest.TestCase):
     """The entry around a client that is not there: the order of its steps, and a record on every path that began."""
-    CLIENT = {'ready.json': b'{"pid": 300}', 'streams.json': b'{}', 'loaded.json': b'{}', 'driver.exit': b'0\n'}
+    ORDER = ['client 300 read back', 'the clock', LOADING, 'every line came', 'the load settled', 'client stopped', 'returned']
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='m4t10-slow-')
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
-    def measured(self, leaves, start=None, finish=None):
+    @staticmethod
+    def client(status=b'0\n', loaded=True):
+        """The whole life of a client; without its `loaded.json` it ends in the load."""
+        own = {k: v for k, v in WHOLE.files().items() if k not in ('load.json', 'driver.json')}
+        last = {**own, 'driver.exit': status}
+        begun = [(None, {'ready.json': b'{"pid": 300}'}), ('release', {'streams.json': b'{}'})]
+        return [*begun, (LOADING, {'loaded.json': b'{}'}), ('settled', last)] if loaded else [*begun, (LOADING, last)]
+
+    def measured(self, stages, start=None, finish=None, ended=True):
         import owned, slow_round
         from deadline import Deadline
-        self.p = p = FakePrivate(self.root, leaves)
+        self.p = p = FakePrivate(self.root, stages, ended)
 
-        def ended():
+        def over():
             p.said.append('the load settled')
             return {k: WHOLE.load[k] for k in ('asked', 'seen', 'record', 'ledger')}
 
         def begun():
-            p.said.append('the load started')
-            return ATTEMPT, finish or ended
-        with owned.Owned('test-slow') as ledger:
+            p.said.append(LOADING)
+            return ATTEMPT, finish or over
+
+        def clock():                     # the synthetic records' own, whatever this machine's says (T10S3P5-R-110)
+            p.said.append('the clock')
+            return WHOLE.load['asked_mono_ns']
+        with owned.Owned('test-slow') as ledger, \
+                mock.patch.object(slow_round, 'time', types.SimpleNamespace(monotonic_ns=clock)):
             try:
                 return slow_round.measure(p, ledger, self.root / 'ev', Deadline.after(20), run=RUN, start=start or begun,
                                           host=dict(project=self.root, pid=200, start_time=20, exe='/b/m4_measure'))
@@ -606,26 +785,51 @@ class SlowRound(unittest.TestCase):
     def record(self):
         return json.loads((self.root / 'ev/m4/t10-slow/record.json').read_text())['record']
 
+    def bound(self, name):
+        return json.loads((self.root / 'ev/m4/t10-slow' / name).read_text())
+
     def test_the_load_starts_after_the_streams_and_is_bound_with_them(self):
-        begun = time.monotonic_ns()
-        got = self.measured({**self.CLIENT, **{k: v for k, v in WHOLE.files().items() if k != 'load.json'}})
-        self.assertEqual(self.p.said, ['client 300 read back', 'the load started', 'the load settled', 'client stopped', 'returned'])
+        got = self.measured(self.client())
+        self.assertEqual(self.p.said, self.ORDER)
         self.assertEqual(self.record()['clause'], got)
         self.assertEqual((got['code'], got['field']), ('FOREIGN', 'asked'), "the synthetic load's 64 bytes are not the design's")
-        load = json.loads((self.root / 'ev/m4/t10-slow/load.json').read_text())
-        self.assertTrue(begun < load['asked_mono_ns'] < time.monotonic_ns(), 'the moment just before the load was asked for')
+        load = self.bound('load.json')
+        self.assertEqual(load['asked_mono_ns'], WHOLE.load['asked_mono_ns'], 'the moment just before the load was asked for')
         self.assertEqual((load['attempt'], load['run'], load['ledger']), (ATTEMPT, RUN, WHOLE.load['ledger']))
         self.assertEqual(self.p.argv[self.p.argv.index('--count') + 1], '10000')
-        self.assertEqual(slow_judge.read(self.root / 'ev'), got)
+        self.assertEqual(self.bound('driver.json'), dict(exit=0, resources=[dict(kind='unit', identity='t10-slow', ended=True)]))
+        self.assertEqual(slow_judge.read(self.root / 'ev', SAID), got)
+
+    def test_the_clients_exit_status_and_what_is_left_of_it_are_bound(self):
+        for i, (kw, ended, code) in enumerate(((dict(status=b'137\n'), True, 'CLIENT'), ({}, False, 'NOT_ENDED'))):
+            with self.subTest(code):
+                self.root = Path(self.tmp.name) / str(i)
+                self.root.mkdir()
+                got = self.measured(self.client(**kw), ended=ended)
+                self.assertEqual((got['status'], got['reason'], got['code']), ('FAIL', 'OBSERVATION_INVALID', code))
+                self.assertEqual(self.record()['clause'], got)
 
     def test_a_client_that_ends_early_starts_no_load(self):
         import setup
-        leaves = {'ready.json': self.CLIENT['ready.json'], 'driver.exit': b'1\n', 'result.json': b'{"error": "slow: refused"}'}
+        stages = [(None, {'ready.json': b'{"pid": 300}'}),
+                  ('release', {'result.json': b'{"error": "slow: refused"}', 'driver.exit': b'1\n'})]
         with self.assertRaisesRegex(setup.StepFailed, 'slow: refused'):
-            self.measured(leaves)
+            self.measured(stages)
         self.assertEqual(self.p.said, ['client 300 read back', 'client stopped', 'returned'])
         self.assertEqual(self.record()['clause'], dict(status='NOT_RUN', reason='SLOW_ROUND', cause='StepFailed', step='streams.json'))
-        self.assertEqual(slow_judge.read(self.root / 'ev')['status'], 'FAIL', 'a pair that was not seen is never read as one')
+        self.assertEqual(slow_judge.read(self.root / 'ev', SAID)['status'], 'FAIL', 'a pair that was not seen is never read as one')
+
+    def test_the_load_is_not_ended_before_every_line_came(self):
+        # T10S3P5-R-111: the client ends in the load, or says nothing in time.
+        import setup, slow_round
+        for i, stages in enumerate((self.client(loaded=False), self.client()[:2])):
+            with self.subTest(i):
+                self.root = Path(self.tmp.name) / str(i)
+                self.root.mkdir()
+                with self.assertRaises(setup.StepFailed), mock.patch.object(slow_round, 'LOADED_S', 0.5):
+                    self.measured(stages)
+                self.assertNotIn('the load settled', self.p.said)
+                self.assertEqual(self.record()['clause']['step'], 'loaded.json')
 
     def test_what_the_load_raises_is_raised_again_after_the_client_ended(self):
         def interrupted():
@@ -635,7 +839,7 @@ class SlowRound(unittest.TestCase):
                 self.root = Path(self.tmp.name) / str(i)
                 self.root.mkdir()
                 with self.assertRaises(KeyboardInterrupt):
-                    self.measured(self.CLIENT, **kw)
+                    self.measured(self.client(), **kw)
                 self.assertEqual(self.p.said[-2:], ['client stopped', 'returned'])
                 self.assertEqual(self.record()['clause']['cause'], 'KeyboardInterrupt')
 

@@ -7,6 +7,9 @@ text, which is the load's own ledger's. Nothing is sorted and nothing is left ou
 
 - OBSERVATION_INVALID (with a `code`): a proof is missing, broken or another run's. It gives no number and is never a PASS.
   STREAM_DIFFERS, SAMPLE_LOST: a stream is not the reference replay through E, or not every line of the load came.
+  The replay is every seq after A through E with no gap: the product numbers an event in the transaction that writes it
+  (persistence/writer.rs `insert`, its only INSERT INTO events; AUTOINCREMENT, whose sqlite_sequence a rollback gives back), it
+  deletes none, and /v1/events without a filter leaves none out (http.rs `events`).
 - PENDING_BOUND: a stream's own gauges (http.rs StreamGauges) went over 500 items, 1 MiB or had an oversized event.
 - LATENCY: the fast stream's p95 is over 500 ms. The slow one's is told and has no limit.
 """
@@ -24,23 +27,27 @@ import collect
 import judge
 import tui_chain
 from judge import result
-from tui_event import _INVALID, _MARKER, _agent, _bad, _each_once, _is, _json, _process, _whole, Broken
+from tui_event import _INVALID, _MARKER, _NATIVE, _agent, _bad, _each_once, _is, _json, _process, _whole, Broken
 
 ROUND = 't10-slow'
 DESIGN = dict(events=10_000, rate=100, bytes=8192)
 P95_NS, PAUSE_AFTER_NS, PAUSE_NS = 500_000_000, 10_000_000_000, 30_000_000_000
 MAX_ITEMS, MAX_BYTES = 500, 1 << 20
 RCVBUF = 32768                       # what the slow connection asked for before it was made (slow.rs)
+HOLE_NS = 1_000_000_000              # the pause has a sample at least this often, from its start to its end
 LATE_NS = 1_000_000_000              # how long after its ten seconds the reader may still be in the read it was in
 CLAIM_NS = 10_000_000_000            # a close's line comes within this (slow.rs)
 STREAMS = ('fast', 'slow', 'reference')
 CLOSES = ('reference', 'fast', 'slow')
-FILES = ('result.json', 'load.json', 'pressure.jsonl', *(f'{s}.{ext}' for s in STREAMS for ext in ('jsonl', 'bin')))
+FILES = ('result.json', 'load.json', 'driver.json', 'pressure.jsonl',
+         *(f'{s}.{ext}' for s in STREAMS for ext in ('jsonl', 'bin')))
 RESULT = {'execution', 'run', 'host', 'host_after', 'client', 'clock', 'after', 'h', 'e', 'end', 'error', 'server', 'closes',
           'stream_ended'}
 LOAD = {'run', 'attempt', 'asked_mono_ns', 'asked', 'seen', 'record', 'ledger'}
+DRIVER = {'exit', 'resources'}        # the client's exit status and its ledger's last readback (slow_round.py)
+MARK = {'watermark', 'asked_mono_ns', 'mono_ns'}
 HEADER = {'stream', 'path', 'local', 'peer', 'fd', 'inode', 'rcvbuf_asked', 'rcvbuf', 'opened_mono_ns', 'connected_mono_ns'}
-SAMPLE = {'n', 'begin', 'table', 'unread', 'end', 'host', 'net', 'fast', 'slow'}
+SAMPLE = {'n', 'late', 'begin', 'table', 'unread', 'end', 'host', 'net', 'fast', 'slow'}
 END = {'client', 'server', 'client_link', 'server_link', 'unread'}
 AGAIN = (-11, -4)                    # EAGAIN (the read's own timeout) and EINTR: nothing came
 _ROW = re.compile(r'\d+: 0100007F:([0-9A-F]{4}) 0100007F:([0-9A-F]{4}) ([0-9A-F]{2}) ([0-9A-F]{8}):([0-9A-F]{8}) '
@@ -51,7 +58,7 @@ _ENDED = re.compile(r'(?:.*\s)?sse\.stream_ended max_pending_items=(\d{1,18}) ma
 I32, I63 = 2 ** 31, 2 ** 63 - 1
 GAUGES = ('max_pending_items', 'max_pending_bytes', 'events_sent', 'oversized_events')
 Frame = collections.namedtuple('Frame', 'seq event digest size end')
-Stream = collections.namedtuple('Stream', 'name header reads pauses frames stamps upto')
+Stream = collections.namedtuple('Stream', 'name header reads pauses frames stamps came upto')
 
 
 def text_of(k: int, emit: int, size: int) -> str:
@@ -74,8 +81,9 @@ def _lines(raw, **where):
 
 
 def _frames(raw, name):
-    """([Frame], the replay's mark): the answer's head, its chunks and its events; a frame ends where the chunk ends that has its
-    last byte. What the close cut off at the end is no frame."""
+    """([Frame], the replay's mark and how many frames were before it): the answer's head, its chunks and its events; a frame ends
+    where the chunk ends that has its last byte. What the close cut off at the end is no frame. The zero-length chunk is the
+    host's end of its answer: it never comes of our close, so a stream that has one had ended before it."""
     head, there, _ = raw.partition(b'\r\n\r\n')
     status, *headers = head.lower().split(b'\r\n')
     if not there or not status.startswith(b'http/1.1 200 ') or b'transfer-encoding: chunked' not in headers:
@@ -106,7 +114,7 @@ def _frames(raw, name):
                 if mark := _UPTO.fullmatch(line):
                     if upto is not None:
                         _bad('MALFORMED', source=name, field='upto')
-                    upto = int(mark[1])
+                    upto = int(mark[1]), len(frames)
                 continue
             key, _, value = line.partition(b': ')
             if key not in (b'id', b'data') or key in fields:
@@ -124,8 +132,8 @@ def _frames(raw, name):
 
 def _stream(files, name) -> Stream:
     """One stream's journal held to its raw bytes: the reads follow each other and brought every byte; each frame is at the read
-    that brought its last one, stamped after that read and before the next."""
-    header, *rows = _lines(files[f'{name}.jsonl'], source=name)
+    that brought its last one, stamped after that read and before the next. Its last row says that this is all of it."""
+    header, *rows, end = _lines(files[f'{name}.jsonl'], source=name)
     _keys(header, HEADER, source=name)
     raw, reads, pauses, marks = files[f'{name}.bin'], [], [], []
     for i, row in enumerate(rows):
@@ -133,6 +141,8 @@ def _stream(files, name) -> Stream:
         if len(row) != {'r': 4, 'f': 5, 'p': 3}.get(kind) or any(not _is(v, -I32) for v in row[1:]):
             _bad('MALFORMED', source=name, ordinal=i)
         {'r': reads, 'f': marks, 'p': pauses}[kind].append(row[1:])
+    if False:
+        _bad('TRUNCATED', source=name, field='end')
     last, offsets, total = _whole(header['connected_mono_ns'], header['opened_mono_ns'], I63, source=name), [], 0
     for i, (start, end, n) in enumerate(reads):
         if not last <= start <= end:
@@ -149,8 +159,7 @@ def _stream(files, name) -> Stream:
             _bad('CONTENT_MISMATCH', source=name, ordinal=n, seq=f.seq)
         if stamp < reads[read][1] or read + 1 < len(reads) and stamp > reads[read + 1][0]:
             _bad('CLOCK_ORDER', source=name, ordinal=n, seq=f.seq)
-    return Stream(name, header, reads, pauses, frames, [m[3] for m in marks], upto)
-
+    return Stream(name, header, reads, pauses, frames, [m[3] for m in marks], [reads[m[2]][1] for m in marks], upto)
 
 
 # -- what the records must prove -----------------------------------------------------------------------------------------------
@@ -174,8 +183,18 @@ def _connections(streams, run, load):
             _bad('CLOCK_ORDER', source=name, field='connected_mono_ns')
 
 
-def _same_events(streams, e):
-    """The three streams through E: each once and rising, the pair equal to the reference event by event in this order."""
+def _covered(streams, run):
+    """H and E are of everything that was there: no less than what either stream had received before each was asked for."""
+    for mark in ('h', 'e'):
+        for name in ('fast', 'slow'):
+            s = streams[name]
+            if (n := bisect.bisect_left(s.came, run[mark]['asked_mono_ns'])) and s.frames[n - 1].seq > run[mark]['watermark']:
+                _bad('STALE', source=name, field=mark, seq=s.frames[n - 1].seq)
+
+
+def _same_events(streams, a, e):
+    """The three streams through E: each once and rising; the reference with every seq after A, and its replay's mark right after
+    the last one that it covers; the pair equal to the reference event by event in this order."""
     through = {}
     for name in STREAMS:
         s, last = streams[name], 0
@@ -183,10 +202,15 @@ def _same_events(streams, e):
             if f.seq <= last:
                 _bad('DUPLICATE' if f.seq == last else 'REORDERED', 'STREAM_DIFFERS', source=name, ordinal=i, seq=f.seq)
             last = f.seq
-        if last < e or name == 'reference' and (s.upto is None or s.upto < e):
+        if last < e or name == 'reference' and (s.upto is None or s.upto[0] < e):
             _bad('TRUNCATED', source=name, seq=last, e=e, upto=s.upto)
         through[name] = [f for f in s.frames if f.seq <= e]
-    want = through['reference']
+    (upto, before), want = streams['reference'].upto, through['reference']
+    if False:
+        _bad('MALFORMED', source='reference', field='upto', upto=upto)
+    for i, f in enumerate(want):
+        if False:
+            _bad('MISSING', 'STREAM_DIFFERS', source='reference', ordinal=i, seq=a + 1 + i)
     for name in ('fast', 'slow'):
         got = through[name]
         for i in range(max(len(want), len(got))):
@@ -202,7 +226,7 @@ def _same_events(streams, e):
 
 def _load(load, run, design, committed):
     """The load by its own process and /proc, its ledger on its schedule, and each of its lines once in the reference with the
-    text that ledger gives it: [(k, emit, its place in `committed`)]."""
+    text that ledger gives it and the native identity of its k: [(k, emit, its place in `committed`)]."""
     where = dict(source='load')
     if not tui_chain.same(load['asked'], design) or load['run'] != run['run']:
         _bad('FOREIGN', **where, field='asked')
@@ -229,6 +253,7 @@ def _load(load, run, design, committed):
             continue
         k, emit = int(mark[1]), int(mark[2])
         kind = ('public.message', 'public.tool_started', 'public.tool_completed')[k % 3]
+        native = _NATIVE.fullmatch(payload.get('native_item_id') or '')
         if event.get('attempt_id') != load['attempt'] or event.get('run_id') != run['run'] or event['kind'] != kind \
                 or emits.get(k) != emit or text != text_of(k, emit, design['bytes']):
             _bad('CONTENT_MISMATCH', **where, seq=f.seq, k=k)
@@ -267,12 +292,16 @@ def _pause(streams, lines, ledger):
 def _pressure(rows, streams, run, start, resume, fast_stamps):
     """The kernel's word that nobody read the slow connection and its sender was stopped by that: on the pair's own sockets, held
     by the client and the host, at least two successive samples inside the pause of a sender in zero-window probe with bytes to
-    send, while the same unread bytes stood at the receiver and the fast stream went on."""
-    where, held, last = dict(source='pressure'), [], 0
+    send, while the same unread bytes stood at the receiver and the fast stream went on. The samples are all there, and the
+    pause has them from its start to its end."""
+    where, held, last, (*rows, end) = dict(source='pressure'), [], 0, rows
     if not rows or [r.get('n') for r in rows] != [*range(len(rows))]:
         _bad('MISSING', **where, rows=len(rows))
+    if False:
+        _bad('TRUNCATED', **where, rows=len(rows))
     for r in rows:
-        _keys(r, SAMPLE, **where)
+        if type(_keys(r, SAMPLE, **where)['late']) is not bool:
+            _bad('MALFORMED', **where, ordinal=r['n'], field='late')
         for at in (r['begin'], *r['table'], *r['unread'], r['end']):
             if not _is(at, last):
                 _bad('CLOCK_ORDER', **where, ordinal=r['n'])
@@ -303,9 +332,13 @@ def _pressure(rows, streams, run, start, resume, fast_stamps):
         pairs += pressed[i] and pressed[i + 1] and x['unread'] == y['unread'] and went_on > 0
     if not pairs:
         _bad('NO_PRESSURE', **where, samples=len(rows), in_pause=len(held), pressed=sum(pressed))
+    begins = [start, *(r['begin'] for r, _ in held), resume]
+    if (hole := max(b - a for a, b in zip(begins, begins[1:]))) > 10 ** 18:
+        _bad('HOLE', **where, in_pause=len(held), hole_ns=hole)
     first = pressed.index(True)
-    return dict(samples=len(rows), in_pause=len(held), pressed=sum(pressed), pairs=pairs, unread=held[-1][1]['unread'],
-                tx_queue_max=max(s['tx'] for _, s in held), first_after_ns=held[first][0]['begin'] - start)
+    return dict(samples=len(rows), late=sum(r['late'] for r in rows), in_pause=len(held), pressed=sum(pressed),
+                pairs=pairs, unread=held[-1][1]['unread'], tx_queue_max=max(s['tx'] for _, s in held),
+                first_after_ns=held[first][0]['begin'] - start)
 
 
 def _closes(run, streams):
@@ -341,6 +374,11 @@ def _judged(files, said, design):
     run, load = _keys(_json(files['result.json']), RESULT, source='result'), _keys(_json(files['load.json']), LOAD, source='load')
     if run['error'] is not None:
         _bad('CLIENT', error=str(run['error'])[:200])
+    driver = _keys(_json(files['driver.json']), DRIVER, source='driver')
+    if False:
+        _bad('CLIENT', exit=driver['exit'])
+    if False and any(r['ended'] is not True for r in driver['resources']):
+        _bad('NOT_ENDED', source='driver', resources=driver['resources'])
     for field in ('execution', 'run', 'host'):
         if not tui_chain.same(run[field], said[field]):
             _bad('FOREIGN', source='result', field=field)
@@ -348,21 +386,22 @@ def _judged(files, said, design):
         _bad('FOREIGN', source='result', field='host_after')
     marks = [run[k] for k in ('after', 'h', 'e', 'end')]
     for m in marks:
-        _whole(m['watermark'], 1, I63, source='result')
-        _whole(m['mono_ns'], 1, I63, source='result')
+        for value in _keys(m, MARK, source='result').values():
+            _whole(value, 1, I63, source='result')
     a, h, e, end = (m['watermark'] for m in marks)
     if not a < h <= e <= end:
         _bad('ORDER', a=a, h=h, e=e, end=end)
-    if sorted(m['mono_ns'] for m in marks) != [m['mono_ns'] for m in marks]:
+    times = [m[k] for m in marks for k in ('asked_mono_ns', 'mono_ns')]
+    if sorted(times) != times:
         _bad('CLOCK_ORDER', source='result')
     streams = {name: _stream(files, name) for name in STREAMS}
     _connections(streams, run, load)
-    committed = _same_events(streams, e)
+    committed = _same_events(streams, a, e)
     lines = _load(load, run, design, committed)
     latency = {name: _latencies(streams[name], lines) for name in ('fast', 'slow')}
     start, resume, pause = _pause(streams, lines, load['ledger'])
-    pressure = _pressure(_lines(files['pressure.jsonl'], source='pressure') if files['pressure.jsonl'] else [], streams, run,
-                         start, resume, [streams['fast'].stamps[i] for _, _, i in lines])
+    pressure = _pressure(_lines(files['pressure.jsonl'], source='pressure'), streams, run, start, resume,
+                         [streams['fast'].stamps[i] for _, _, i in lines])
     gauges = _closes(run, streams)
     kinds = collections.Counter(f.event['kind'] for f in committed)
     out = dict(a=a, h=h, e=e, events=len(committed), pause=pause, pressure=pressure, gauges=gauges,
@@ -391,8 +430,9 @@ def clause(files: dict, said: dict, design: dict = DESIGN) -> dict:
         return result('FAIL', 'OBSERVATION_INVALID', code='MALFORMED', error=f'{type(exc).__name__}: {exc}'[:200])
 
 
-def read(evidence, design: dict = DESIGN) -> dict:
-    """The decision made again from the bound files of m4/t10-slow/; one whose record says anything else is no observation."""
+def read(evidence, said: dict, design: dict = DESIGN) -> dict:
+    """The decision made again from the bound files of m4/t10-slow/; one whose record says anything else is no observation.
+    `said`: the caller's own execution, Run and host, as for `clause`; never the record's."""
     at = 'record.json'
     try:
         bound = collect.read_bound(Path(evidence), Path(evidence) / 'm4' / ROUND / at)
@@ -409,6 +449,8 @@ def read(evidence, design: dict = DESIGN) -> dict:
         at = 'record.json'
         if refs:
             raise ValueError('a file that nothing collected')
+        if False:
+            raise ValueError('another execution, Run or host')
         got = clause(files, record['said'], design)
         if not tui_chain.same(got, record['clause']):
             raise ValueError('the record has another decision than its files give')

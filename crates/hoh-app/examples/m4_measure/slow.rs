@@ -7,7 +7,8 @@
 //! kernel's own evidence of the pressure is sampled (`pressure.jsonl`: both ends' /proc/net/tcp rows, the descriptors of
 //! both processes that hold them, FIONREAD). After the load H and E are read from the host, both streams read on to E, and a
 //! fresh third one, `reference`, replays after A to its own replay mark. Then reference, fast and slow are closed in this
-//! order, each with the one host.log `sse.stream_ended` line that came of it (`result.json`).
+//! order, each with the one host.log `sse.stream_ended` line that came of it (`result.json`). The last row of each `.jsonl`
+//! says how much there is of it; what could not be written, or a reader that did not end, is result.json's `error`.
 //!
 //! It decides nothing: scripts/product/m4measure/slow_judge.py recomputes every number from these files.
 
@@ -15,7 +16,7 @@ use super::{Args, Host, R, SECOND, Shared, api, claim, clock, ended_count, ident
 use super::{tail_host_log, wait_file, wait_until, write_json};
 use serde_json::{Map, Value, json};
 use std::fs::{File, read_link, read_to_string};
-use std::io::{BufWriter, Read as _, Write as _};
+use std::io::{BufWriter, Read as _, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream};
 use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
@@ -155,6 +156,10 @@ struct Reader {
     seen: Arc<Seen>,
     pause: Option<Pause>,
     markers: bool,
+    /// [`Wire::feed`]; a test's own takes a known time.
+    decode: fn(&mut Wire, &[u8]) -> Result<Vec<parts::Frame>, String>,
+    /// What the files have: reads, frames, raw bytes.
+    held: [u64; 3],
 }
 
 impl Reader {
@@ -163,11 +168,30 @@ impl Reader {
         Ok(())
     }
 
+    /// [`Self::run`], then the row that says how much there is and why it ended, and both files whole. Anything but the end
+    /// of a connection that this process closed is what broke the stream.
+    fn finish(mut self) {
+        let ended = self.run();
+        let closing = self.seen.closing.load(Ordering::SeqCst);
+        let why = match &ended {
+            Ok(why) => why.clone(),
+            Err(e) => e.to_string(),
+        };
+        let [reads, frames, bytes] = self.held;
+        let kept = self
+            .row(&json!(["e", reads, frames, bytes, why]))
+            .and_then(|()| Ok(self.raw.flush().and_then(|()| self.log.flush())?));
+        if let Ok(mut broken) = self.seen.broken.lock() {
+            let ended = (!closing || ended.is_err()).then_some(why);
+            *broken = kept.err().map(|e| e.to_string()).or(ended);
+        }
+    }
+
     /// Every read until the connection ends, each with its row: when it began and returned, and its bytes or its error. A
-    /// frame's row follows the read that completed it, stamped once it is decoded and before anything is done with it.
-    fn run(&mut self) -> R {
+    /// frame's row follows the read that completed it, stamped once it is decoded and before anything is done with it. Says
+    /// how the connection ended; an answer that the host ended is an error, and so is what could not be written.
+    fn run(&mut self) -> R<String> {
         let (mut wire, mut piece) = (Wire::default(), vec![0u8; 1 << 16]);
-        let (mut reads, mut frames) = (0u64, 0u64);
         loop {
             if let Some(p) = &self.pause {
                 let first = p.from.first_marker_ns.load(Ordering::SeqCst);
@@ -186,23 +210,25 @@ impl Reader {
                 Err(e) => -i64::from(e.raw_os_error().ok_or("a read error without a number")?),
             };
             self.row(&json!(["r", begin, end, n]))?;
-            reads += 1;
+            self.held[0] += 1;
             let read = match got {
-                Ok(0) => return Err("the connection ended".into()),
+                Ok(0) => return Ok("the connection ended".to_owned()),
                 Ok(n) => &piece[..n],
                 Err(e) => match e.kind() {
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => continue,
-                    _ => return Err(e.into()),
+                    _ => return Ok(e.to_string()),
                 },
             };
-            let found = wire.feed(read)?;
+            let found = (self.decode)(&mut wire, read)?;
             let stamp = parts::mono_ns();
             self.raw.write_all(read)?;
+            self.held[2] += u64::try_from(n)?;
             self.seen.open.store(wire.open, Ordering::SeqCst);
             for frame in &found {
-                frames += 1;
+                self.held[1] += 1;
                 let id = frame.id.as_deref().ok_or("an event without an id")?;
                 let seq: i64 = id.parse()?;
+                let [reads, frames, _] = self.held;
                 self.row(&json!(["f", frames, seq, reads - 1, stamp]))?;
                 if self.markers {
                     let data: Value = serde_json::from_str(&frame.data)?;
@@ -284,19 +310,13 @@ impl Stream {
             seen: seen.clone(),
             pause,
             markers: name == "fast",
+            decode: Wire::feed,
+            held: [0; 3],
         };
         reader.row(&header)?;
         let thread = std::thread::Builder::new()
             .name(format!("m4-{name}"))
-            .spawn(move || {
-                let ended = reader.run().err().map(|e| e.to_string());
-                let closing = reader.seen.closing.load(Ordering::SeqCst);
-                let kept = reader.raw.flush().and_then(|()| reader.log.flush());
-                let why = kept.err().map(|e| e.to_string());
-                if let Ok(mut broken) = reader.seen.broken.lock() {
-                    *broken = why.or(ended.filter(|_| !closing));
-                }
-            })?;
+            .spawn(move || reader.finish())?;
         Ok(Self {
             name,
             socket: stream,
@@ -342,13 +362,14 @@ impl Stream {
         }))
     }
 
-    /// End the connection and wait for its reader, whose files are whole then.
-    fn close(&mut self) {
+    /// End the connection and wait for its reader, whose files are whole then; or why they are not.
+    fn close(&mut self) -> R {
         self.seen.closing.store(true, Ordering::SeqCst);
         let _ = self.socket.shutdown(Shutdown::Both);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        let ended = self.thread.take().is_none_or(|t| t.join().is_ok());
+        let why = (!ended).then(|| "its reader panicked".to_owned());
+        why.or_else(|| self.seen.broken())
+            .map_or(Ok(()), |_| Ok(()))
     }
 }
 
@@ -420,13 +441,16 @@ pub(super) fn run(args: &Args) -> R<i32> {
     });
     let tail = tail_host_log(project.join(".hoh/host.log"), shared.clone())?;
     let mut streams = Vec::new();
-    let error = pair.measure(&shared, &mut streams).err();
-    // Whatever stopped it, its connections end and their files are whole.
+    let mut error = pair.measure(&shared, &mut streams).err();
+    // Whatever stopped it, its connections end and their files are whole, or that is an error too.
     for stream in &mut streams {
-        stream.close();
+        let closed = stream.close();
+        error = error.or(closed.err());
     }
     shared.stop.store(true, Ordering::SeqCst);
-    let _ = tail.join();
+    if tail.join().is_err() {
+        error = error.or(Some("host.log was not read to its end".into()));
+    }
     pair.note("error", json!(error.as_ref().map(ToString::to_string)));
     let lines = shared.ended.lock().map_err(|_| "log lock")?.clone();
     pair.note("stream_ended", json!(lines));
@@ -439,14 +463,15 @@ impl Pair {
         self.record.insert(key.to_owned(), value);
     }
 
-    /// The Run's watermark as getRun says it now.
+    /// The Run's watermark as getRun says it now, with the stamps of the request and of the answer.
     fn watermark(&mut self, key: &str) -> R<i64> {
+        let asked = parts::mono_ns();
         let (status, snapshot) = api(&self.host, "GET", &format!("/v1/runs/{}", self.run), None)?;
         let watermark = snapshot["watermark"].as_i64().filter(|_| status == 200);
         let watermark = watermark.ok_or_else(|| format!("getRun for {key}: {status}"))?;
         self.note(
             key,
-            json!({"watermark": watermark, "mono_ns": parts::mono_ns()}),
+            json!({"watermark": watermark, "asked_mono_ns": asked, "mono_ns": parts::mono_ns()}),
         );
         Ok(watermark)
     }
@@ -511,7 +536,7 @@ impl Pair {
         for i in [2, 0, 1] {
             let (stream, baseline) = (&mut streams[i], ended_count(shared));
             let at = parts::mono_ns();
-            stream.close();
+            stream.close()?;
             let line = claim(shared, baseline);
             closes.push(json!({"stream": stream.name, "closed_mono_ns": at, "baseline": baseline,
                 "line": line.as_ref().map(|(l, _)| l), "line_mono_ns": line.as_ref().map(|(_, at)| at)}));
@@ -527,24 +552,39 @@ impl Pair {
         Ok(())
     }
 
-    /// A sample each 200 ms on the absolute clock, from half a second before the pause until three seconds after it.
+    /// The kernel's samples from half a second before the pause until three seconds after it.
     fn pressure(&self, streams: &[Stream], first: i64) -> R {
-        let mut out = BufWriter::new(File::create_new(self.dir.join("pressure.jsonl"))?);
+        let out = File::create_new(self.dir.join("pressure.jsonl"))?;
         let from = first + PAUSE_AFTER - SECOND / 2;
-        let count = (PAUSE + 7 * SECOND / 2) / SAMPLE_EVERY;
-        for n in 0..count {
-            parts::sleep_until(from + n * SAMPLE_EVERY)?;
-            let row = sample(
-                usize::try_from(n)?,
-                &self.identity,
-                &streams[0],
-                &streams[1],
-            )?;
-            writeln!(out, "{row}")?;
-        }
-        out.flush()?;
-        Ok(())
+        let until = first + PAUSE_AFTER + PAUSE + 3 * SECOND;
+        sampled(BufWriter::new(out), from, until, |n| {
+            sample(n, &self.identity, &streams[0], &streams[1])
+        })
     }
+}
+
+/// `one`'s rows from `from` until `until`, each 200 ms on the absolute clock, and at the end how many there are. One that is
+/// not over half of that after its time is `late`: the next is a whole interval after its end, so that there is always time
+/// between two samples in which the fast stream can be seen to go on.
+fn sampled(
+    mut out: impl Write,
+    from: i64,
+    until: i64,
+    mut one: impl FnMut(usize) -> R<Value>,
+) -> R {
+    let (mut n, mut at) = (0, from);
+    while at < until {
+        parts::sleep_until(at)?;
+        let mut row = one(n)?;
+        let end = parts::mono_ns();
+        let late = end > at + SAMPLE_EVERY / 2;
+        row["late"] = json!(late);
+        writeln!(out, "{row}")?;
+        at += SAMPLE_EVERY;
+        n += 1;
+    }
+    writeln!(out, "{}", json!({"samples": n}))?;
+    Ok(out.flush()?)
 }
 
 /// Wait for `done`; a stream that broke meanwhile ends the wait.
@@ -654,6 +694,205 @@ mod tests {
             .collect()
     }
 
+    /// The journal's last row says what is in it and in the raw file.
+    fn whole(path: &Path, bytes: u64) {
+        let log = rows(path);
+        let of = |kind: &str| log.iter().filter(|r| r[0] == kind).count();
+        let end = json!(["e", of("r"), of("f"), bytes, "the connection ended"]);
+        assert_eq!(log.last().unwrap(), &end, "{}", path.display());
+    }
+
+    const HEAD: &[u8] = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+
+    /// A connection to this test: a reader of it that is not started, its files in `dir`; the test's end; the client's.
+    fn reader_in(dir: &Path) -> (Reader, TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+        let new = |ext| BufWriter::new(File::create_new(dir.join(format!("one.{ext}"))).unwrap());
+        let reader = Reader {
+            stream: client.try_clone().unwrap(),
+            raw: new("bin"),
+            log: new("jsonl"),
+            seen: Arc::default(),
+            pause: None,
+            markers: false,
+            decode: Wire::feed,
+            held: [0; 3],
+        };
+        (reader, listener.accept().unwrap().0, client)
+    }
+
+    fn begun(reader: Reader, socket: TcpStream) -> Stream {
+        Stream {
+            name: "one",
+            socket,
+            local: at(1),
+            peer: at(2),
+            server: None,
+            seen: reader.seen.clone(),
+            thread: Some(std::thread::spawn(move || reader.finish())),
+        }
+    }
+
+    /// What the peer has sent, all of it in the buffers, is what the journal has before the pause and FIONREAD at its end: a
+    /// byte that was taken meanwhile is in neither, whatever the reader does with it afterwards (T10S3P5-R-104).
+    #[test]
+    fn t10s3a_slow_every_byte_sent_was_read_before_the_pause_or_is_unread_at_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reader, mut peer, client) = reader_in(dir.path());
+        let from = Arc::new(Seen::default());
+        reader.pause = Some(Pause {
+            from: from.clone(),
+            after_ns: SECOND / 4,
+            hold_ns: 2 * SECOND,
+        });
+        let mut stream = begun(reader, client);
+        peer.write_all(HEAD).unwrap();
+        from.first_marker_ns
+            .store(parts::mono_ns(), Ordering::SeqCst);
+        // Some 5 KB in a second: the pause begins among them.
+        let mut sent = HEAD.len();
+        for k in 1..=160 {
+            let event = format!("id: {k}\ndata: {{\"seq\":{k}}}\n\n");
+            let chunk = format!("{:x}\r\n{event}\r\n", event.len());
+            peer.write_all(chunk.as_bytes()).unwrap();
+            sent += chunk.len();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let sent = i64::try_from(sent).unwrap();
+        let (mut unread, end) = (Vec::new(), parts::mono_ns() + 2 * SECOND);
+        while parts::mono_ns() < end {
+            let bytes = rustix::io::ioctl_fionread(&stream.socket).unwrap();
+            unread.push((parts::mono_ns(), i64::try_from(bytes).unwrap()));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        stream.close().unwrap();
+        let log = rows(&dir.path().join("one.jsonl"));
+        let paused = log.iter().position(|r| r[0] == "p").unwrap();
+        let resume = log[paused][2].as_i64().unwrap();
+        let read: i64 = log[..paused]
+            .iter()
+            .filter(|r| r[0] == "r")
+            .map(|r| r[3].as_i64().unwrap().max(0))
+            .sum();
+        let last = unread.iter().rfind(|(at, _)| *at < resume).unwrap();
+        assert!(read > 0 && last.1 > 0, "{read} {last:?}");
+        assert_eq!(
+            read + last.1,
+            sent,
+            "read before the pause, unread at its end"
+        );
+    }
+
+    /// A frame's stamp is taken once it is decoded, not when its bytes came (T10S3P5-R-105).
+    #[test]
+    fn t10s3a_slow_a_frame_is_stamped_after_its_decoding() {
+        const TAKES: Duration = Duration::from_millis(40);
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reader, mut peer, client) = reader_in(dir.path());
+        reader.decode = |wire, raw| {
+            let found = wire.feed(raw);
+            std::thread::sleep(TAKES);
+            found
+        };
+        let seen = reader.seen.clone();
+        let mut stream = begun(reader, client);
+        peer.write_all(HEAD).unwrap();
+        peer.write_all(b"10\r\nid: 1\ndata: {}\n\n\r\n").unwrap();
+        wait_until(|| seen.last_seq.load(Ordering::SeqCst) == 1, 10).unwrap();
+        stream.close().unwrap();
+        let log = rows(&dir.path().join("one.jsonl"));
+        let frame = log.iter().find(|r| r[0] == "f").unwrap();
+        let nth = usize::try_from(frame[3].as_u64().unwrap()).unwrap();
+        let read = log.iter().filter(|r| r[0] == "r").nth(nth).unwrap();
+        let after = frame[4].as_i64().unwrap() - read[2].as_i64().unwrap();
+        assert!(after >= i64::try_from(TAKES.as_nanos()).unwrap(), "{after}");
+    }
+
+    /// The zero-length chunk is the end of the answer, though the connection stays: the stream has ended, not been closed, and
+    /// its journal says so (T10S3P5-R-103).
+    #[test]
+    fn t10s3a_slow_an_answer_that_the_host_ended_is_no_healthy_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let (reader, mut peer, client) = reader_in(dir.path());
+        let seen = reader.seen.clone();
+        let mut stream = begun(reader, client);
+        peer.write_all(HEAD).unwrap();
+        peer.write_all(b"0\r\n\r\n").unwrap();
+        let told = wait_until(|| seen.broken().is_some(), 5);
+        let why = stream.close().map_err(|e| e.to_string());
+        assert_eq!(why, Err("one: the host ended its answer".to_owned()));
+        told.unwrap();
+        let log = rows(&dir.path().join("one.jsonl"));
+        let end = log.last().unwrap();
+        assert_eq!((&end[0], &end[3]), (&json!("e"), &json!(HEAD.len() + 5)));
+        assert_eq!(end[4], "the host ended its answer");
+    }
+
+    /// A file that could not be written and a reader that did not end are the pair's error, also when they show only after the
+    /// close (T10S3P5-R-102).
+    #[test]
+    fn t10s3a_slow_what_is_not_written_or_not_joined_is_an_error() {
+        let full = || BufWriter::new(File::options().write(true).open("/dev/full").unwrap());
+        for raw in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut reader, mut peer, client) = reader_in(dir.path());
+            *(if raw {
+                &mut reader.raw
+            } else {
+                &mut reader.log
+            }) = full();
+            let seen = reader.seen.clone();
+            let mut stream = begun(reader, client);
+            peer.write_all(HEAD).unwrap();
+            wait_until(|| seen.open.load(Ordering::SeqCst), 5).unwrap();
+            assert_eq!(seen.broken(), None, "it shows when the file is flushed");
+            let why = stream.close().unwrap_err().to_string();
+            assert!(why.contains("No space left"), "{why}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (reader, _peer, client) = reader_in(dir.path());
+        let mut stream = begun(reader, client);
+        let lost = std::thread::spawn(|| std::panic::resume_unwind(Box::new(())));
+        let reader = stream.thread.replace(lost).unwrap();
+        assert!(stream.close().is_err());
+        reader.join().unwrap();
+        assert!(sampled(full(), 0, 1, |_| Ok(json!({}))).is_err());
+    }
+
+    /// The samples are on the absolute clock; after a late one, which says so, the next is a whole interval after its end and
+    /// never at once; the last row is their number (T10S3P5-R-106, R-102).
+    #[test]
+    fn t10s3a_slow_after_a_late_sample_there_is_a_whole_interval() {
+        let (mut out, from) = (Vec::new(), parts::mono_ns() + SECOND / 10);
+        sampled(&mut out, from, from + 2 * SECOND, |n| {
+            let begin = parts::mono_ns();
+            if (2..5).contains(&n) {
+                std::thread::sleep(Duration::from_millis(220));
+            }
+            Ok(json!({"n": n, "begin": begin, "end": parts::mono_ns()}))
+        })
+        .unwrap();
+        let mut rows: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.pop().unwrap(), json!({"samples": rows.len()}));
+        let ns = |r: &Value, key: &str| r[key].as_i64().unwrap();
+        for (n, two) in rows.windows(2).enumerate() {
+            let late = two[0]["late"] == true;
+            assert!(late || !(2..5).contains(&n), "{:?}", two[0]);
+            let least = if late { SAMPLE_EVERY } else { SAMPLE_EVERY / 2 };
+            assert!(
+                ns(&two[1], "begin") - ns(&two[0], "end") >= least,
+                "{two:?}"
+            );
+        }
+        assert!(rows.len() > 5 && ns(&rows[0], "begin") >= from);
+    }
+
     /// On a real pair of connections: no read of the slow one touches its pause, whose length is the clock's; the kernel shows
     /// its sender's zero-window probe and bytes that nobody reads, on the sockets this process holds, while the fast one
     /// goes on; then the same connection is read again. Every byte is in the raw file and in one read's row.
@@ -686,8 +925,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         for stream in [&mut fast, &mut slow] {
-            stream.close();
-            assert_eq!(stream.seen.broken(), None);
+            stream.close().unwrap();
         }
         server.join().unwrap();
 
@@ -716,6 +954,7 @@ mod tests {
                 .sum();
             let raw = std::fs::metadata(dir.path().join(format!("{name}.bin"))).unwrap();
             assert_eq!(u64::try_from(got).unwrap(), raw.len(), "{name}");
+            whole(&dir.path().join(format!("{name}.jsonl")), raw.len());
         }
         let held: Vec<_> = samples
             .iter()
