@@ -38,7 +38,7 @@ from deadline import Deadline
 ARMS = ('on', 'off')
 PAIRS = 3
 QUIET_PAIRS = 48  # DC-B7-RATE B3, docs/m4-fixture-verification.md
-LOADED_REPEATS = None  # D4: await the lead's new quiet-machine study before fixing k (4 or 8).
+LOADED_REPEATS = 8     # D4: by the lead's study of 2026-12-27, before the one judging run (docs/m4-fixture-verification.md).
 UNPACED_INPUTS = 7000  # D1: per size, rounded up to whole edit units (budget in m4-fixture-verification.md).
 RATE_WINDOW = 500      # D2: non-overlapping groups, diagnostic only.
 _DEFAULT_PAIRS = object()

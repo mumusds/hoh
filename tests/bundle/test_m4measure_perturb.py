@@ -107,10 +107,14 @@ class B7Rate(unittest.TestCase):
 
     def test_b5_no_loaded_judgment_before_lead_study(self):
         # B5 stops before a formal arm can be launched, even if all its measurements would be good.
-        self.assertIsNone(tui_perturb.LOADED_REPEATS)
-        for operation in (tui_perturb.loaded_repeats, lambda: tui_perturb.loaded_verdict([])):
-            with self.assertRaisesRegex(tui_perturb.Unusable, 'B5.4.*lead'):
-                operation()
+        with patch.object(tui_perturb, 'LOADED_REPEATS', None):
+            for operation in (tui_perturb.loaded_repeats, lambda: tui_perturb.loaded_verdict([])):
+                with self.assertRaisesRegex(tui_perturb.Unusable, 'B5.4.*lead'):
+                    operation()
+
+    def test_the_formal_design_is_the_one_that_the_study_chose(self):
+        # D4: k and the inputs are fixed before the judging run, by the study of 2026-12-27 in the document.
+        self.assertEqual((tui_perturb.loaded_repeats(), tui_perturb.UNPACED_INPUTS), (8, 7000))
 
     def test_one_sided_t_and_sample_sd(self):
         # One-sided 95% Student critical values (df 5, 11, 23, 35, 47), rounded to 6 decimals.
