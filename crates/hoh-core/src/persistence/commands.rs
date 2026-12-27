@@ -977,7 +977,7 @@ pub type RunProjection = (
     i64,
     Vec<super::questions::Question>,
     Vec<DegradedTracking>,
-    Vec<String>,
+    Vec<ActiveAttempt>,
     Vec<super::readiness::SpecQuestion>,
     Option<crate::readiness::Readiness>,
     serde_json::Value,
@@ -988,6 +988,15 @@ pub type RunProjection = (
     crate::verification::activity_view::ActivityView,
     super::status_projection::StatusView,
 );
+
+/// An attempt that runs for a running task under its role's present binding, as getRun shows it at its watermark
+/// (docs/adr/ADR-036.md S5, FLAKE-129).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ActiveAttempt {
+    pub role: String,
+    pub role_epoch: i64,
+    pub attempt_id: String,
+}
 
 /// An attempt of a run whose processes are tracked by the degraded /proc scan, as its `attempt.tracking` recorded it
 /// (docs/adr/ADR-021.md decision 8d, M2T06R-560): the attempt and why.
@@ -1060,8 +1069,14 @@ pub(super) fn run_projection(
     let live = run_live_attempts(tx, run_id)?;
     // A client resolves a multi-role agent against running tasks at the current binding epoch.
     let mut statement = tx.statement(ReadSql::ActiveRoles)?;
-    let active_roles = statement
-        .query_map(params![run_id], |r| r.get::<_, String>(0))
+    let active_attempts = statement
+        .query_map(params![run_id], |r| {
+            Ok(ActiveAttempt {
+                role: r.get(0)?,
+                role_epoch: r.get(1)?,
+                attempt_id: r.get(2)?,
+            })
+        })
         .map_err(sqlite_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(sqlite_error)?;
@@ -1098,7 +1113,7 @@ pub(super) fn run_projection(
         watermark,
         questions,
         degraded,
-        active_roles,
+        active_attempts,
         open_questions,
         readiness,
         trace,

@@ -55,7 +55,7 @@ const PLANS: &[(&str, &[&str])] = &[
             "SEARCH t USING INDEX tasks_run_state (run_id=? AND state=?)",
             "SEARCH b USING INDEX sqlite_autoindex_role_bindings_1 (run_id=? AND role=?)",
             "SEARCH a USING INDEX attempts_task (task_id=? AND state=?)",
-            "USE TEMP B-TREE FOR DISTINCT",
+            "USE TEMP B-TREE FOR ORDER BY",
         ],
     ),
     ("H", &["SEARCH events"]),
