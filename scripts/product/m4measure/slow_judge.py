@@ -7,9 +7,9 @@ text, which is the load's own ledger's. Nothing is sorted and nothing is left ou
 
 - OBSERVATION_INVALID (with a `code`): a proof is missing, broken or another run's. It gives no number and is never a PASS.
   STREAM_DIFFERS, SAMPLE_LOST: a stream is not the reference replay through E, or not every line of the load came.
-  The replay is every seq after A through E with no gap: the product numbers an event in the transaction that writes it
-  (persistence/writer.rs `insert`, its only INSERT INTO events; AUTOINCREMENT, whose sqlite_sequence a rollback gives back), it
-  deletes none, and /v1/events without a filter leaves none out (http.rs `events`).
+  The replay is every seq after A through E with no gap: the product has one writer of events (persistence/writer.rs `insert`),
+  which numbers each in the transaction that writes it, so that a rollback gives the number back; it deletes none, and
+  /v1/events without a filter leaves none out (http.rs `events`).
 - PENDING_BOUND: a stream's own gauges (http.rs StreamGauges) went over 500 items, 1 MiB or had an oversized event.
 - LATENCY: the fast stream's p95 is over 500 ms. The slow one's is told and has no limit.
 """
@@ -97,7 +97,9 @@ def _frames(raw, name):
             _bad('MALFORMED', source=name, field='chunk', offset=at)
         size = int(raw[at:line], 16)
         stop = line + 4 + size
-        if size == 0 or stop > len(raw):
+        if size == 0:
+            _bad('ENDED', source=name, offset=at)
+        if stop > len(raw):
             break
         if raw[stop - 2:stop] != b'\r\n':
             _bad('MALFORMED', source=name, field='chunk', offset=at)
@@ -141,7 +143,8 @@ def _stream(files, name) -> Stream:
         if len(row) != {'r': 4, 'f': 5, 'p': 3}.get(kind) or any(not _is(v, -I32) for v in row[1:]):
             _bad('MALFORMED', source=name, ordinal=i)
         {'r': reads, 'f': marks, 'p': pauses}[kind].append(row[1:])
-    if False:
+    if type(end) is not list or len(end) != 5 or type(end[4]) is not str \
+            or not tui_chain.same(end[:4], ['e', len(reads), len(marks), len(raw)]):
         _bad('TRUNCATED', source=name, field='end')
     last, offsets, total = _whole(header['connected_mono_ns'], header['opened_mono_ns'], I63, source=name), [], 0
     for i, (start, end, n) in enumerate(reads):
@@ -206,10 +209,10 @@ def _same_events(streams, a, e):
             _bad('TRUNCATED', source=name, seq=last, e=e, upto=s.upto)
         through[name] = [f for f in s.frames if f.seq <= e]
     (upto, before), want = streams['reference'].upto, through['reference']
-    if False:
+    if before == 0 or streams['reference'].frames[before - 1].seq != upto:
         _bad('MALFORMED', source='reference', field='upto', upto=upto)
     for i, f in enumerate(want):
-        if False:
+        if f.seq != a + 1 + i:
             _bad('MISSING', 'STREAM_DIFFERS', source='reference', ordinal=i, seq=a + 1 + i)
     for name in ('fast', 'slow'):
         got = through[name]
@@ -254,7 +257,8 @@ def _load(load, run, design, committed):
         k, emit = int(mark[1]), int(mark[2])
         kind = ('public.message', 'public.tool_started', 'public.tool_completed')[k % 3]
         native = _NATIVE.fullmatch(payload.get('native_item_id') or '')
-        if event.get('attempt_id') != load['attempt'] or event.get('run_id') != run['run'] or event['kind'] != kind \
+        if not native or (int(native[1]), int(native[2])) != (load['record']['ident']['burst'], k) \
+                or event.get('attempt_id') != load['attempt'] or event.get('run_id') != run['run'] or event['kind'] != kind \
                 or emits.get(k) != emit or text != text_of(k, emit, design['bytes']):
             _bad('CONTENT_MISMATCH', **where, seq=f.seq, k=k)
         lines.append((k, emit, i))
@@ -297,7 +301,7 @@ def _pressure(rows, streams, run, start, resume, fast_stamps):
     where, held, last, (*rows, end) = dict(source='pressure'), [], 0, rows
     if not rows or [r.get('n') for r in rows] != [*range(len(rows))]:
         _bad('MISSING', **where, rows=len(rows))
-    if False:
+    if not tui_chain.same(end, dict(samples=len(rows))):
         _bad('TRUNCATED', **where, rows=len(rows))
     for r in rows:
         if type(_keys(r, SAMPLE, **where)['late']) is not bool:
@@ -333,7 +337,7 @@ def _pressure(rows, streams, run, start, resume, fast_stamps):
     if not pairs:
         _bad('NO_PRESSURE', **where, samples=len(rows), in_pause=len(held), pressed=sum(pressed))
     begins = [start, *(r['begin'] for r, _ in held), resume]
-    if (hole := max(b - a for a, b in zip(begins, begins[1:]))) > 10 ** 18:
+    if (hole := max(b - a for a, b in zip(begins, begins[1:]))) > HOLE_NS:
         _bad('HOLE', **where, in_pause=len(held), hole_ns=hole)
     first = pressed.index(True)
     return dict(samples=len(rows), late=sum(r['late'] for r in rows), in_pause=len(held), pressed=sum(pressed),
@@ -375,9 +379,9 @@ def _judged(files, said, design):
     if run['error'] is not None:
         _bad('CLIENT', error=str(run['error'])[:200])
     driver = _keys(_json(files['driver.json']), DRIVER, source='driver')
-    if False:
+    if not tui_chain.same(driver['exit'], 0):
         _bad('CLIENT', exit=driver['exit'])
-    if False and any(r['ended'] is not True for r in driver['resources']):
+    if not driver['resources'] or any(r['ended'] is not True for r in driver['resources']):
         _bad('NOT_ENDED', source='driver', resources=driver['resources'])
     for field in ('execution', 'run', 'host'):
         if not tui_chain.same(run[field], said[field]):
@@ -398,6 +402,7 @@ def _judged(files, said, design):
     _connections(streams, run, load)
     committed = _same_events(streams, a, e)
     lines = _load(load, run, design, committed)
+    _covered(streams, run)
     latency = {name: _latencies(streams[name], lines) for name in ('fast', 'slow')}
     start, resume, pause = _pause(streams, lines, load['ledger'])
     pressure = _pressure(_lines(files['pressure.jsonl'], source='pressure'), streams, run, start, resume,
@@ -449,9 +454,9 @@ def read(evidence, said: dict, design: dict = DESIGN) -> dict:
         at = 'record.json'
         if refs:
             raise ValueError('a file that nothing collected')
-        if False:
+        if not tui_chain.same(record['said'], said):
             raise ValueError('another execution, Run or host')
-        got = clause(files, record['said'], design)
+        got = clause(files, said, design)
         if not tui_chain.same(got, record['clause']):
             raise ValueError('the record has another decision than its files give')
         return got
