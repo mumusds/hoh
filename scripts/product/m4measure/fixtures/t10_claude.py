@@ -130,7 +130,7 @@ def turn(prompt):
     ident = base.section(prompt, '#### 本次 Attempt')
     if answer is not None or ident.get('role') != 'researcher':
         return answer
-    if ident['task_id'] == ident['run_id'] + '-slow':
+    if ident.get('task_id') == ident['run_id'] + '-slow':
         return slow(ident)
     print(json.dumps(dict(type='assistant', session_id=base.SESSION, uuid=str(uuid.uuid4()), parent_tool_use_id=None,
                           message=dict(model='claude-opus-5-5', id='msg_t10_ready', type='message', role='assistant',
