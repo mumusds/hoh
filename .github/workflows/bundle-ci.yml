@@ -26,6 +26,8 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install -r requirements-dev.txt
+      # Before the first cargo call: else a test installs it, under its own time limit, beside others (FLAKE-131).
+      - run: rustup toolchain install
       - run: shellcheck -S warning scripts/*.sh scripts/product/*.sh scripts/dev/*.sh
       - run: bash scripts/bootstrap.sh --yolo --dry-run
       # The protocol recorder runs every agent CLI in a transient systemd user scope (M0-T06); give the runner user
