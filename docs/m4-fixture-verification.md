@@ -1378,7 +1378,7 @@ B6、B8、B9，修订 3 C1–C3，修订 4 C5）。**
 | `EARLIER_NOT_PROVEN` | 更早阶段、克隆或 backfill 的记录缺失、读不出、自相矛盾、是 `SKIPPED`，或没有写明资源已结束 | 是 |
 | `EARLIER_NOT_ENDED` | 阶段的 slice 里还有进程，或读不出它的状态 | 是 |
 | `ROUND_INPUT` | 没有 `HOH_M4_PHASE_END_MONO`，或 slice 的记录与身份、本进程的子进程读不出 | 是 |
-| `ROUND_BUDGET` | 离阶段结束不足 334 s：20 s（阶段自己的收尾）、90 s（本轮的收尾）、224 s（本轮至少需要的：120 s，加慢客户端对的 104 s） | 是 |
+| `ROUND_BUDGET` | 离阶段结束不足 340 s：20 s（阶段自己的收尾）、90 s（本轮的收尾）、230 s（本轮至少需要的：120 s，加慢客户端对的 110 s，小项目两轮实测 107.3 s 与 107.0 s） | 是 |
 
 只有「自己的记录已写明的失败」不再加一次，是因为 `cargo-tests.sh` 在 backfill 失败之后仍然运行 measure，以保住 SSE 的各行；其余的拒绝没有别人算，由本轮算。以今天冻结的
 `measure` 330 s，本轮会因 `ROUND_BUDGET` 不启动；时限由 lead 在记录运行之后重分，这里不改。
@@ -1675,7 +1675,7 @@ host 启动时只认精确值 `1`，默认关闭。启用时在 host.log 说明�
 对应 AC-064-01 的“慢客户端不阻塞”。只记录：`gate` 为 false，`mode` 为 `component`，不改 `derive.REQUIRED`，也不代替 TEST-064-05 的既有各行。
 本轮（`tui_round.pair`）在判定与 `detach_judge` 之后、取消 Run 与停 host 之前调用它，结果是记录里的子句 `slow`。
 
-**在本轮里。** 只有本轮到此没有失败、驱动退出为 0、绑定有效、关键事件的刺激已开启时才启动；余下的时间不足 104 s 时为 `NOT_RUN / ROUND_BUDGET`。次序：
+**在本轮里。** 只有本轮到此没有失败、驱动退出为 0、绑定有效、关键事件的刺激已开启时才启动；余下的时间不足 110 s 时为 `NOT_RUN / ROUND_BUDGET`。次序：
 
 1. 账本里除 host、事件流、Run、一次性 Git 与 Reviewer 的占位之外，每一项都停止并重新读回为已结束，驱动、代理与 TUI 的进程都不在了，否则是步骤 `over` 的失败。
 2. 证据清单的 `exec_id` 就是本次执行的，否则是步骤 `execution` 的失败。
