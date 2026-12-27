@@ -737,6 +737,21 @@ impl App {
     }
 
     pub(super) fn reserve_descriptors(&mut self, incoming: usize) {
+        // Older rows are read: what is farthest from them makes the room, if that is enough (T04PRE-R-102).
+        if let Some(reading) = self.reading().filter(|_| self.reads_history()) {
+            let held = Room {
+                slots: self.transcript.slots + incoming,
+                ..Room::default()
+            };
+            let far = Admission::Open {
+                window: Some(reading),
+                keep: None,
+            };
+            if let Some(leaving) = self.plan(held, far, &[]) {
+                self.evict(&leaving, &[]);
+                self.reanchor(Some(reading));
+            }
+        }
         while self.transcript.slots + incoming > self.capacity() {
             let Some(s) = self.transcript.entries.keys().next().copied() else {
                 break;

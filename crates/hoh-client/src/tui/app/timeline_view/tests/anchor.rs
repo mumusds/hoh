@@ -54,7 +54,7 @@ fn load_page(fold: TimelineFold) -> (tempfile::TempDir, App) {
 
 /// Queue the read PageUp (`older`) or PageDown makes at the edge of a page that has a neighbour.
 /// Only `load_timeline` gives a fold its edges, so the test stores the same seek.
-fn queue_seek(app: &mut App, older: bool) {
+pub(in crate::tui::app) fn queue_seek(app: &mut App, older: bool) {
     let shown = hoh_core::persistence::TimelinePage {
         items: app.timeline.fold.blocks().cloned().collect(),
         next_cursor: Some("c-next".to_owned()),

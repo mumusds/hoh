@@ -6184,7 +6184,7 @@ impl App {
             let scroll = if edge.older { 0 } else { usize::MAX };
             if self.focus_room.get().is_some() {
                 self.focus_scroll = scroll;
-            } else {
+            } else if self.view == View::Focus {
                 // The transcript's pane shares this place.
                 if self.body_scroll != scroll {
                     self.end_opening();

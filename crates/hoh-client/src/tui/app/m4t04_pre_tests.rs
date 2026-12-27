@@ -1495,18 +1495,11 @@ fn m4t04_pre_r102_a_timeline_answer_after_the_page_was_left_moves_nothing_of_the
         palette(&mut app, Action::Timeline);
         let mut query = app.take_pending_timeline_read().ok_or("no read")?;
         if let Some(older) = seek {
-            // A first page with one on either side; the page key at its edge asks for that one.
-            let page = listed(vec![descriptor("b150", 150)], json!("more"))?;
-            let fold = crate::timeline::TimelineFold::from_snapshot(&[page]).expect("a fold");
-            app.apply_timeline_read(&query, Ok(fold));
-            let _ = screen(&app, 120, 30);
-            app.key(key(if older {
-                KeyCode::PageUp
-            } else {
-                KeyCode::PageDown
-            }));
-            query = app.take_pending_timeline_read().unwrap_or(query);
-            assert!(!older || query.seek.is_some(), "the scene: a page read");
+            // The page key at the edge of a first page asks for the one on that side.
+            app.apply_timeline_read(&query, Ok(timeline("", 150..=150)?));
+            super::timeline_view::tests::anchor::queue_seek(&mut app, older);
+            query = app.take_pending_timeline_read().ok_or("no page read")?;
+            assert!(query.seek.is_some(), "the scene: a page read");
         }
         let _ = screen(&app, 120, 30);
         app.key(key(KeyCode::Esc));
@@ -1613,11 +1606,13 @@ fn m4t04_pre_r102_a_focus_page_after_the_page_was_left_scrolls_nothing() -> R {
     let page = |seq| listed(vec![descriptor(&format!("f{seq}"), seq)], json!("more"));
     let view =
         |seq| -> R<_> { Ok(crate::focus::fold_focus_pages(&[page(seq)?], None).expect("a view")) };
-    let seek = view(90)?.seek(true).ok_or("the scene: an older page")?;
+    let seek = crate::focus::Edges::from_page(&page(90)?, None)
+        .get(true)
+        .ok_or("the scene: an older page")?;
     let before = screen(&app, 120, 30);
-    let scroll = (app.body_scroll, app.scroll_doc);
+    let place = (app.body_scroll, app.reading_bounds());
     app.accept_focus_page(&query, Some(&seek), Ok(view(80)?));
-    assert_eq!((app.body_scroll, app.scroll_doc), scroll);
+    assert_eq!((app.body_scroll, app.reading_bounds()), place);
     assert_eq!(body_rows(&screen(&app, 120, 30)), body_rows(&before));
     let shown = app
         .focus_view
