@@ -393,7 +393,7 @@ record, files}`，`files` 为原始样本文件的证据目录相对路径与 sh
 | 键 | 内容 |
 | --- | --- |
 | `gate`、`mode` | 布尔与匹配的 `gate`/`component`（`collect.check_mode`） |
-| `clauses` | 恰好 `input`、`event`、`keys`、`windows`、`start_identity`、`rss`、`markers`、`anchors`、`cache`，各为一个决定：`PASS` 不带 reason，`FAIL` 或 `NOT_RUN` 带非空 reason；尚未交付的子句为 `NOT_RUN`（如 S3-A 后续各包之前的 `windows`、`start_identity`） |
+| `clauses` | 恰好 `input`、`event`、`keys`、`windows`、`start_identity`、`rss`、`markers`、`anchors`、`cache`，各为一个决定：`PASS` 不带 reason，`FAIL` 或 `NOT_RUN` 带非空 reason；没有观察到的子句为 `NOT_RUN` |
 | `detach` | 一个决定（`done_when`，不成为 TEST 行）：八次脱离的判定（S3-A R4，见「锁忙时的脱离」） |
 | `identities` | 恰好 `timer`、`renderer`、`host`、`agent`，各为 `{pid, start_time}` 或 null（会话没走到那一步时；`agent` 为 null 表示没有指名单独一个负载 agent：或者没有，或者像 `tui-block` 那样有两个进程，它们各自的身份与时钟在 `session.json` 的 `load_runs` 里）：记录也声明本轮的角色（DC-T10S2A-CLOCKS D3） |
 | `clocks` | 名称到 `{boot_id, time_ns}` 或 null，必须有 `driver`；对记录的 identities 求 `required_clock_sources`（计时器即驱动，`identities.agent` 决定是否要 `agent`），每个必需来源都要有键：缺键是形状问题（`clocks: missing key <名称>`），显式 null 在形状上允许（由判定函数判 FAIL） |
@@ -1448,7 +1448,7 @@ host 的结束有三个答案，只由 `CloneChain.process_ended` 给出：从�
 | `keys` | `tui_keys.clause` 逐尺寸核对 Tool、决策与验收，另记实际 join 次数 |
 | `windows` | 由 W2 独立读取 host 诊断、负载发送与已提交消息 |
 | `detach` | 八次脱离的判定（下文「锁忙时的脱离」） |
-| `start_identity` | `NOT_RUN`，原因 `S3-A` |
+| `start_identity` | `tui_judge.start_identity` 逐尺寸、逐种类判定已绑定的样本（`tui_round.start_identity`）：输入的起点由驱动读，事件的起点由该尺寸自己的那次负载进程读，身份与时钟都取自那次运行自己的记录。全部 `PASS` 才是 `PASS`，附每个尺寸的样本数；否则是第一个不通过的判定，另带 `size` 与 `kind`。事件子句已拒绝见证时，原样给出那个判定。两次负载是两个进程，所以记录的身份 `agent` 仍是 null |
 
 **事件子句（S3-A R1、R2；`tui_event.py`）。** 一个读者、一个判定，本轮的记录与带负载的扰动对照共用。
 
@@ -1476,7 +1476,7 @@ host 的结束有三个答案，只由 `CloneChain.process_ended` 给出：从�
 - 这些文件在判定之前以文件名、长度与 SHA-256 绑进 `m4/tui-block-events/record.json`（`tui_event.bind`），判定只经 `collect.checked_file` 读回（`tui_event.read`）；
   清单（`record.json` 的 `files`）里的每一项先逐项核对：路径恰好是 `m4/<name>/<文件名>`，一个文件名只出现一次。清单里改过、缺少、多出或不完整的文件是 `NO_WITNESS`，并写出它的名字。
   只看清单，不列目录：目录里没有登记的文件不属于这份记录，也没有人读它。所有原始事实的串通伪造不在这个设计之内（S3-A 计划 2.1）。
-- 限度：`start_identity` 仍为 `NOT_RUN`。测试在 `tests/bundle/test_m4measure_event.py`。
+- 测试在 `tests/bundle/test_m4measure_event.py`；谁读了样本的起点由 `start_identity` 子句判定（上表）。
 
 采样进程的两个文件在它结束之后只读一次：同一份字节被核对、判定、计算摘要（`session.json` 的 `rss_files`）并写进记录目录。采样进程自己把它写出的 tick 字节的长度与 SHA-256 放进事实（`ticks_bytes`、`ticks_sha256`）。
 核对是用 `rss_poll.Sampler` 自己的记账把这些字节重算一遍，所得的事实（含长度与摘要）须与它的事实文件逐字节相同；每一行须是它所解析出的值的规范写法（所以重复的键与任何重排都不行），每一行与事实里的两个 pid 都是本轮的

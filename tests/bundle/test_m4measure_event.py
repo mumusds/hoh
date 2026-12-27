@@ -872,7 +872,8 @@ class S3AStartIdentity(unittest.TestCase):
         return got
 
     def test_s3a_every_size_has_its_inputs_read_by_the_driver_and_its_events_by_its_own_load(self):
-        self.assertEqual(self.clause(), dict(status='PASS', samples={size: dict(input=INPUTS, event=120) for size in SIZES}))
+        self.assertEqual(self.clause(), dict(status='PASS', samples={         # the resize is the second size's own input
+            size: dict(input=INPUTS + extra, event=120) for size, extra in zip(SIZES, (0, 1))}))
 
     def test_s3a_the_event_samples_of_a_burst_are_its_own_loads(self):
         def readers(of):
