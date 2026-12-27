@@ -390,7 +390,7 @@ def pair(this, chain, ledger):
     """The slow client's pair (slow_round.measure) on the round's own host, Run, clone and slice, once all of the TUI, its proxy, its
     driver and the sampler is proven over: a load of its own, no stream of the round's beside the two, the same host and Run after
     it. The clause is read back from its bound files for what the round knows, not for what its record says."""
-    if chain.end.remaining() < SLOW_S:
+    if not Deadline(chain.end.end - SLOW_S).remaining():
         this.clauses['slow'] = result('NOT_RUN', 'ROUND_BUDGET')
         return
     for duty in ledger.stop_order():
