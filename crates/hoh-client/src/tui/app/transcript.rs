@@ -758,8 +758,12 @@ impl App {
     /// The pane is seen again when no block covers it any more: its rows are where they were.
     pub(super) fn uncover(&mut self) {
         if !self.covered() {
-            let place = self.transcript.beneath.take();
-            self.reanchor(place);
+            let Some(place) = self.transcript.beneath.take() else {
+                return;
+            };
+            self.reanchor(Some(place));
+            // What came after the place may have left: its rows then end the pane, and the reader is not at the end.
+            self.transcript.away |= self.lacks_newest();
         }
     }
 
