@@ -15,8 +15,8 @@
 
 use crate::artifact::{ArtifactSearchPage, BodySegment, get_range};
 use crate::block_action::{
-    ActionLayer, Anchor, BlockAction, BlockDescriptor, BlockEffect, BlockKind,
-    MAX_CACHED_BODY_BYTES, MAX_IN_FLIGHT_PAGES, MAX_PAGE_BYTES, MAX_SEARCH_MATCHES,
+    ActionLayer, Anchor, BlockAction, BlockBody, BlockDescriptor, BlockEffect, BlockKind,
+    BlockState, MAX_CACHED_BODY_BYTES, MAX_IN_FLIGHT_PAGES, MAX_PAGE_BYTES, MAX_SEARCH_MATCHES,
     MAX_SEARCH_QUERY_BYTES, Notice, byte_offset_for_grapheme,
 };
 use crate::block_cache::{
@@ -2670,6 +2670,30 @@ impl Blocks {
             self.open();
         }
         self.act(BlockAction::SetGraphemeOffset(anchor.grapheme_offset));
+    }
+    /// The block `lost`, last known at `seq` in `run`, is not in the list and cannot be brought back. What takes its
+    /// place among the blocks of the `window`, and what is said, is the one rule of a block lost in the list
+    /// ([`BlockAction::MarkUnrecoverable`], [`Blocks::lost`]).
+    pub(super) fn replace(&mut self, lost: &str, run: &str, seq: u64, window: &BTreeSet<String>) {
+        let known = self.list.state().descriptors().iter();
+        let known = known.filter(|d| window.contains(&d.block_id));
+        let gone = BlockDescriptor {
+            block_id: lost.to_owned(),
+            kind: BlockKind::Message,
+            run_id: Some(run.to_owned()),
+            seq,
+        };
+        let mut state = BlockState::new();
+        for descriptor in known.cloned().chain([gone]) {
+            let body = BlockBody::NotLoaded;
+            state.apply(BlockAction::UpsertBlock { descriptor, body });
+        }
+        state.apply(BlockAction::Select(lost.to_owned()));
+        let outcome = state.apply(BlockAction::MarkUnrecoverable(lost.to_owned()));
+        if let Some(next) = state.anchor() {
+            self.select(&next.block_id);
+        }
+        self.notices(&outcome.notices);
     }
     /// The blocks `ids` leave the list, but no kept one.
     pub(super) fn forget(&mut self, ids: &[String]) {
