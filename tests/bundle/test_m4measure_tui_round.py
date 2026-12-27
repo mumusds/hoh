@@ -1829,7 +1829,7 @@ class T10S2CRound(unittest.TestCase):
         (ev / 'm4' / path).write_text(json.dumps(data))
         self.refer(ev)
 
-    def measured(self, ev, session=None, *, unended=(), path=None, t05='PASS', broken=False,
+    def measured(self, ev, session=None, *, unended=(), path=None, t05='PASS', paste='PASS', broken=False,
                  unrun=None):
         """measure.run with the round's session replaced by `session(round, ledger)`: (its exit, the round's record)."""
         test = self
@@ -1849,9 +1849,15 @@ class T10S2CRound(unittest.TestCase):
                 return self.name not in unended
 
         def t05_run(_ev, _priv, _hoh, _exe, _helper, ledger, _say):
-            test.order.append('t05')
-            ledger.register('host', 'T05', stop=lambda: dict(ok=True), ended=lambda: 't05' not in unended)
-            return dict(gate=False, mode='component', status=t05, reason=None if t05 == 'PASS' else 'DRIVER_EXIT')
+            return round_run('t05', t05, ledger)
+
+        def paste_run(_ev, _priv, _hoh, _exe, _helper, ledger, _say):
+            return round_run('paste', paste, ledger)
+
+        def round_run(name, status, ledger):
+            test.order.append(name)
+            ledger.register('host', name, stop=lambda: dict(ok=True), ended=lambda: name not in unended)
+            return dict(gate=False, mode='component', status=status, reason=None if status == 'PASS' else 'DRIVER_EXIT')
 
         def tui_session(this, chain, ledger):
             test.order.append('tui-block')
@@ -1865,6 +1871,7 @@ class T10S2CRound(unittest.TestCase):
         with mock.patch.object(m.private, 'Private', return_value=priv), mock.patch.object(m.disk, 'on_disk'), \
                 mock.patch.object(m, 'real_state', return_value=dict(units={}, hosts=[])), \
                 mock.patch.object(m.setup, 'Chain', Chain), mock.patch.object(m.t05_round, 'run', t05_run), \
+                mock.patch.object(m.paste_round, 'run', paste_run), \
                 mock.patch.object(self.round, '_session', tui_session), hearing():
             code = m.run(ev, self.said.append, False)
         return code, self.record(ev, unrun)
@@ -1895,7 +1902,7 @@ class T10S2CRound(unittest.TestCase):
             this.clauses.update({c: dict(status='PASS') for c in JUDGED})
             _ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True)
         code, record = self.measured(ev, passed)
-        self.assertEqual(self.order, ['service', 'scope', 't05', 'tui-block'])
+        self.assertEqual(self.order, ['service', 'scope', 't05', 'paste', 'tui-block'])
         self.assertEqual(self.chain.project, self.clone_of(ev) / 'project')
         self.assertEqual(self.chain.fixture_run, FIXTURE_RUN)
         self.assertEqual((code, self.reasons(record), record['failures']), (0, ('PASS', None), []))
@@ -1916,7 +1923,7 @@ class T10S2CRound(unittest.TestCase):
         return code
 
     def test_s2c_round_never_starts_when_an_earlier_resource_is_not_proven_stopped(self):
-        for name in ('service', 'scope', 't05'):
+        for name in ('service', 'scope', 't05', 'paste'):
             with self.subTest(unended=name):
                 self.assertEqual(self.refused(self.evidence(), 'EARLIER_FAILED', unended=(name,)), 1)
 
@@ -1937,6 +1944,7 @@ class T10S2CRound(unittest.TestCase):
 
     def test_s2c_round_never_starts_when_an_earlier_round_or_phase_did_not_pass(self):
         self.assertEqual(self.refused(self.evidence(), 'EARLIER_FAILED', t05='FAIL'), 1)
+        self.assertEqual(self.refused(self.evidence(), 'EARLIER_FAILED', paste='FAIL'), 1)
         self.assertEqual(self.refused(self.evidence(), 'EARLIER_FAILED', path=dict(status='FAIL', reason='X')), 1)
         for phase in ('debug_integration', 'release_build', 'fixture_verify', 'backfill'):
             for status, reason, code in (('FAIL', 'EARLIER_FAILED', 0), ('SKIPPED', 'EARLIER_NOT_PROVEN', 1),

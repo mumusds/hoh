@@ -267,6 +267,7 @@ def stand_ins():
                 (collect, 'read_bound', lambda *_a: dict(builds=dict(candidate=dict(binaries=dict(
                     hoh=dict(path='/h'), m4_measure=dict(path='/m'))), helper=dict(binary='/b')))),
                 (collect, 'begin', lambda _ev: dict(exec_id='x' * 16)), (collect, 't05_record', lambda *_a: None),
+                (collect, 'paste_record', lambda *_a: None), (measure.paste_round, 'run', lambda *_a: dict(status='PASS')),
                 (collect, 'bound_json', lambda _ev, path, _data: world.records.append(path.name)),
                 (collect, 'subrecord', subrecord), (proc, 'write_json', lambda *_a: None),
                 (proc, 'children', lambda: ([(1, 1)], True)), (measure.private, 'Private', lambda *_a: private),
