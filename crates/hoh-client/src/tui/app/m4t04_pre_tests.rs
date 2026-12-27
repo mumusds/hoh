@@ -199,7 +199,7 @@ fn open_at(app: &mut App, offset: usize) {
         block_id: "b10".into(),
         grapheme_offset: offset,
     };
-    app.blocks.restore(&anchor, true);
+    app.blocks.restore(&anchor, 0, true);
     assert!(app.blocks.is_expanded("b10"));
     assert_eq!(app.blocks.anchor(), Some(&anchor), "the scene: its offset");
 }
@@ -1016,6 +1016,10 @@ fn place_kept(
     (what, size, came_back, inside): &(&str, u64, Vec<Value>, bool),
     (folded, again): (bool, bool),
 ) -> Option<String> {
+    // A body that the first of two renewals loads at once is no such case.
+    if again && *what == "beyond, short" {
+        return None;
+    }
     let fetch = std::sync::Arc::new(Lines::default());
     let (_dir, mut app) = app().expect("an app");
     app.set_block_fetch(fetch.clone());
@@ -1144,20 +1148,28 @@ fn m4t04_pre_r101_the_newest_version_seen_is_read_and_never_an_older_one_shown()
     Ok(())
 }
 
-/// R-101: a version the window of a reader of older rows refused, and one only the Timeline named, were seen too.
+/// R-101: a version the window of a reader of older rows refused, and one only the Timeline or the Focus named, were
+/// seen too.
 #[test]
 fn m4t04_pre_r101_a_version_that_never_was_in_the_window_was_seen() -> R {
-    for refused in [true, false] {
+    for named in ["refused", "Timeline", "Focus"] {
         let rows = (11..=50).map(|n| block_event(n, &format!("b{n}"), &format!("row {n}")));
         let (_dir, mut app, peer) = waiting(1, rows.collect(), 50)?;
         let read = asked(&peer)?;
-        if refused {
+        if named == "refused" {
             let _ = screen(&app, 120, 30);
             app.key(key(KeyCode::PageUp));
             let _ = screen(&app, 120, 30);
             arrive(&mut app, 51, 90);
             app.event(&block_event(91, "b10", "NEW-BODY"));
             assert!(!app.transcript.has(91), "the scene: refused");
+        } else if named == "Focus" {
+            let query = focus(&mut app);
+            // A text without an object is no block of the Workspace until its event comes.
+            let page = listed(vec![descriptor("b10", 91)], Value::Null)?;
+            let view = crate::focus::fold_focus_pages(&[page], None).expect("a view");
+            app.accept_focus_page(&query, None, Ok(view));
+            assert!(!app.blocks.knows("b10"));
         } else {
             palette(&mut app, Action::Timeline);
             let query = app.take_pending_timeline_read().ok_or("no read")?;
@@ -1166,8 +1178,8 @@ fn m4t04_pre_r101_a_version_that_never_was_in_the_window_was_seen() -> R {
         }
         let old = vec![block_event(10, "b10", "STALE body")];
         answers(&mut app, &peer, read, Ok(old))?;
-        assert!(app.blocks.anchor().is_none(), "refused {refused}");
-        assert_eq!(asked(&peer)?.1, 91, "refused {refused}");
+        assert!(app.blocks.anchor().is_none(), "{named}");
+        assert_eq!(asked(&peer)?.1, 91, "{named}");
     }
     Ok(())
 }
@@ -1579,10 +1591,8 @@ fn m4t04_pre_r102_a_detail_answer_after_the_page_was_left_is_there_on_return() -
     Ok(())
 }
 
-/// R-102: the page of a Focus that is not on the screen does not scroll the Workspace.
-#[test]
-fn m4t04_pre_r102_a_focus_page_after_the_page_was_left_scrolls_nothing() -> R {
-    let (_dir, mut app, _) = reader(1, "b160")?;
+/// A Focus is pinned, though its page is not on the screen.
+fn focus(app: &mut App) -> crate::focus::FocusQuery {
     app.focus_target = Some(FocusTarget {
         role: "developer".into(),
         agent: "codex".into(),
@@ -1592,7 +1602,14 @@ fn m4t04_pre_r102_a_focus_page_after_the_page_was_left_scrolls_nothing() -> R {
         attempt_id: None,
         session_filter: true,
     });
-    let query = app.focus_query().ok_or("a query")?;
+    app.focus_query().expect("a query")
+}
+
+/// R-102: the page of a Focus that is not on the screen does not scroll the Workspace.
+#[test]
+fn m4t04_pre_r102_a_focus_page_after_the_page_was_left_scrolls_nothing() -> R {
+    let (_dir, mut app, _) = reader(1, "b160")?;
+    let query = focus(&mut app);
     let page = |seq| listed(vec![descriptor(&format!("f{seq}"), seq)], json!("more"));
     let view =
         |seq| -> R<_> { Ok(crate::focus::fold_focus_pages(&[page(seq)?], None).expect("a view")) };

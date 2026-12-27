@@ -1423,6 +1423,8 @@ enum Back {
     Above,
     /// The last screen, the byte's row the last (End).
     Ending,
+    /// This many graphemes after the byte: the place kept over a renewed attachment ([`Blocks::restore`]).
+    Place(usize),
 }
 
 /// What became of a search (DC-S5B12-LIFETIME L4). One that waits or runs has a read that will answer it, out or in the
@@ -2663,13 +2665,41 @@ impl Blocks {
     pub(super) fn version(&self, id: &str) -> Option<u64> {
         self.facts.get(id).map(|f| f.seq)
     }
-    pub(super) fn restore(&mut self, anchor: &Anchor, expanded: bool) {
+    /// The selected block and the place in it: its anchor, whose offset counts from this byte of the body (0 but for a
+    /// body above the bound). While a move is pending, what was shown before it.
+    pub(super) fn place(&self) -> Option<(Anchor, u64)> {
+        let mut anchor = self.anchor()?.clone();
+        let mut base = 0;
+        if let Some(seek) = self.seeks.get(&anchor.block_id) {
+            (base, anchor.grapheme_offset) = seek.from;
+        } else if self.big(&anchor.block_id) {
+            base = self.base(&anchor.block_id);
+        }
+        Some((anchor, base))
+    }
+    /// The block of `anchor` is selected again at the place that [`Self::place`] gave.
+    pub(super) fn restore(&mut self, anchor: &Anchor, base: u64, expanded: bool) {
         self.layout_revision += 1;
-        self.select(&anchor.block_id);
+        let (id, offset) = (&anchor.block_id, anchor.grapheme_offset);
+        self.select(id);
+        if base > 0
+            && let Some(seq) = self.version(id)
+        {
+            self.bases.insert(id.clone(), (seq, base));
+            let seek = Seek {
+                at: base,
+                back: Back::Place(offset),
+                ticket: self.ticket(id, Purpose::Window(base)),
+                from: (base, offset),
+            };
+            self.seeks.insert(id.clone(), seek);
+        }
         if expanded {
             self.open();
         }
-        self.act(BlockAction::SetGraphemeOffset(anchor.grapheme_offset));
+        if base == 0 || !expanded {
+            self.act(BlockAction::SetGraphemeOffset(offset));
+        }
     }
     /// The block `lost`, last known at `seq` in `run`, is not in the list and cannot be brought back. What takes its
     /// place among the blocks of the `window`, and what is said, is the one rule of a block lost in the list
@@ -2922,7 +2952,7 @@ impl Blocks {
                 };
                 start <= seek.at && seek.at.saturating_add(reach) <= end
             }
-            Back::Above => false,
+            Back::Above | Back::Place(_) => false,
             Back::Ending => {
                 let text = self.list.state().loaded_body(block_id)?;
                 let (width, rows) = self.geometry();
@@ -2937,11 +2967,10 @@ impl Blocks {
         shown.then_some(start)
     }
 
-    /// The anchor of `block_id` at the body byte `seek.at` of its window held now (one screen back with `seek.back`).
+    /// The anchor of `block_id` at the body byte `seek.at` of its window held now (one screen back with `seek.back`), or
+    /// of its whole body.
     fn apply_seek(&mut self, block_id: &str, seek: &Seek) {
-        let Some((start, _)) = self.list.window(block_id) else {
-            return;
-        };
+        let start = self.list.window(block_id).map_or(0, |(start, _)| start);
         let Some(text) = self.list.state().loaded_body(block_id) else {
             return;
         };
@@ -2953,7 +2982,7 @@ impl Blocks {
         }
         let mut g = Offset::from(crate::block_action::grapheme_count(&text[..at]));
         let keep = match seek.back {
-            Back::None => 0,
+            Back::None | Back::Place(_) => 0,
             Back::Above => self.geometry().1 + 1,
             Back::Ending => self.geometry().1,
         };
@@ -2965,7 +2994,12 @@ impl Blocks {
                 .unwrap_or_default();
         }
         if self.anchor().is_some_and(|a| a.block_id == block_id) {
-            self.show_offset(block_id, g);
+            if let Back::Place(offset) = seek.back {
+                // Beyond the body it goes to the last grapheme, and that is said.
+                self.act(BlockAction::SetGraphemeOffset(g.at + offset));
+            } else {
+                self.show_offset(block_id, g);
+            }
         }
     }
 
@@ -3840,7 +3874,12 @@ impl Blocks {
         let (seq, pieces) = (fact.seq, fact.pieces.values().cloned().collect());
         self.list.reader_mut().bind(block_id, seq, pieces);
         // A body above the bound keeps its references bound: its search pages read them too.
-        let big = self.big(block_id);
+        let (big, len) = (self.big(block_id), fact.body_len());
+        if big && self.base(block_id) >= len {
+            // The place kept is beyond the body: its last window.
+            let last = len.saturating_sub(MAX_PAGE_BYTES as u64);
+            self.bases.insert(block_id.to_owned(), (seq, last));
+        }
         let ticket = self.ticket(block_id, Purpose::Window(self.base(block_id)));
         let request = if big {
             let base = usize::try_from(self.base(block_id)).unwrap_or(usize::MAX);
@@ -3850,13 +3889,7 @@ impl Blocks {
         };
         if matches!(request, BodyRequest::Started { .. }) {
             self.reads.insert(block_id.to_owned(), ticket);
-            if self.seeks.contains_key(block_id)
-                && self.anchor().is_some_and(|a| a.block_id == block_id)
-            {
-                // A window elsewhere: the anchor starts again at its start (never clamped by its length) until the
-                // move is applied.
-                self.act(BlockAction::SetGraphemeOffset(0));
-            }
+            self.start_seek(block_id);
         } else if !big {
             self.unbind(block_id, seq);
         }
@@ -3878,6 +3911,16 @@ impl Blocks {
         };
         self.after_list();
         started
+    }
+
+    /// A window elsewhere, when a move is pending: the anchor starts again at its start (never clamped by its length)
+    /// until the move is applied.
+    fn start_seek(&mut self, block_id: &str) {
+        if self.seeks.contains_key(block_id)
+            && self.anchor().is_some_and(|a| a.block_id == block_id)
+        {
+            self.act(BlockAction::SetGraphemeOffset(0));
+        }
     }
 
     /// A read of `block_id` at version `seq` ended: the reader keeps its references only while another read of that
@@ -3954,6 +3997,7 @@ impl Blocks {
                 _ => return Whole::NotCached,
             }
         }
+        self.start_seek(block_id);
         let id = block_id.to_owned();
         let cached = |reader: &BodyReader| {
             reader
@@ -4007,7 +4051,7 @@ impl Blocks {
         if big && !self.window_matches(block_id) {
             // A window asked for elsewhere since this one was: that one is read next.
             self.load(block_id);
-        } else if big && let Some(seek) = self.seeks.remove(block_id) {
+        } else if let Some(seek) = self.seeks.remove(block_id) {
             self.apply_seek(block_id, &seek);
         }
         if self.awaits(block_id) {

@@ -37,12 +37,25 @@ struct Edge {
     ordinal: i64,
 }
 
-#[derive(Debug, Clone)]
+/// The selected block over a renewed attachment, until it is selected again, is known to be gone, the user selects
+/// another, or another Run is attached (T04PRE-R-100, R-101, R-105).
+#[derive(Debug, Clone, PartialEq)]
 pub(in crate::tui) struct Bookmark {
     pub(in crate::tui) run: String,
     pub(in crate::tui) anchor: Anchor,
+    /// The byte its body window started from: the offset of `anchor` counts from there.
+    base: u64,
+    /// The newest version of the block that this client has seen, whether or not its event is still in the window.
     pub(in crate::tui) version: u64,
-    pub(in crate::tui) expanded: bool,
+    expanded: bool,
+}
+
+/// What the answer to the exact read of the bookmark's event says (T04PRE-R-103).
+enum Found<'a> {
+    Block(&'a Value),
+    /// The host has no event there, or it is another block's.
+    NotThere,
+    NoAnswer,
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +146,8 @@ pub(super) struct Transcript {
     pub(super) older: bool,
     pub(super) demand: Option<bool>,
     pub(super) bookmark: Option<Bookmark>,
+    /// The bookmark's event was asked for in this attachment, and no fact of its block came since.
+    asked: bool,
     /// The reader paged up and has not come back to the end of the pane.
     pub(super) away: bool,
     /// The pane went to its end by itself: a step of the reader still in flight reads for the tail now.
@@ -385,6 +400,40 @@ fn slots(event: &Value) -> usize {
     ids.len().max(1)
 }
 
+impl Bookmark {
+    /// The one judge of that answer, before anything of it is taken in.
+    fn found<'a>(&self, answer: &'a Result<Value, crate::client::Failure>) -> Found<'a> {
+        let page = match answer {
+            Ok(page) => page,
+            Err(e) if e.status == Some(404) => return Found::NotThere,
+            Err(_) => return Found::NoAnswer,
+        };
+        let event = match page["items"].as_array().map(Vec::as_slice) {
+            _ if !page["next_cursor"].is_null() => return Found::NoAnswer,
+            Some([]) => return Found::NotThere,
+            Some([event]) => event,
+            _ => return Found::NoAnswer,
+        };
+        let text = |key: &str| event[key].as_str().unwrap_or_default();
+        let (kind, payload) = (text("kind"), &event["payload"]);
+        if event["seq"].as_u64() != Some(self.version)
+            || text("run_id") != self.run
+            || text("event_id").is_empty()
+            || kind.is_empty()
+            || !payload.is_object()
+        {
+            return Found::NoAnswer;
+        }
+        let blocks =
+            crate::block_kinds::blocks_of(text("project_id"), self.version as i64, kind, payload);
+        if blocks.iter().any(|(_, id)| *id == self.anchor.block_id) {
+            Found::Block(event)
+        } else {
+            Found::NotThere
+        }
+    }
+}
+
 /// The input whose text `view` is the host's echo of.
 fn echoed(view: &SeqView) -> Option<&str> {
     let input = view.input_id.as_deref()?;
@@ -442,11 +491,12 @@ impl App {
 
     pub(super) fn remember_anchor(&mut self) {
         let Some(run) = self.run.as_ref() else { return };
-        if let Some(anchor) = self.blocks.anchor().cloned()
+        if let Some((anchor, base)) = self.blocks.place()
             && let Some(version) = self.blocks.version(&anchor.block_id)
         {
             self.transcript.bookmark = Some(Bookmark {
                 run: run.run_id.clone(),
+                base,
                 version,
                 expanded: self.blocks.is_expanded(&anchor.block_id),
                 anchor,
@@ -454,70 +504,108 @@ impl App {
         }
     }
 
-    pub(in crate::tui) fn restore_anchor(&mut self, bookmark: &Bookmark, event: Option<&Value>) {
-        if self.attached_run_id() != Some(&bookmark.run) {
-            return;
-        }
-        self.transcript.bookmark = None;
-        // What the user selected while the anchor was read stands.
-        if self.blocks.anchor().is_some() {
-            return;
-        }
-        let id = &bookmark.anchor.block_id;
-        // A newer version that came while the anchor was read stands: the old one is not taken in.
-        let event = event.filter(|_| self.blocks.version(id) <= Some(bookmark.version));
-        if let Some(event) = event {
-            if event["seq"].as_u64() != Some(bookmark.version) || event["run_id"] != bookmark.run {
-                return;
-            }
-            let kind = event["kind"].as_str().unwrap_or_default();
-            let p = &event["payload"];
-            let project = event["project_id"].as_str().unwrap_or_default();
-            self.reserve_descriptors(slots(event) + 1);
-            if kind == "plan.imported" {
-                self.blocks
-                    .observe_plan(project, Some(&bookmark.run), bookmark.version as i64, p);
-            } else {
-                self.blocks.observe_event(
-                    project,
-                    Some(&bookmark.run),
-                    Some(&bookmark.run),
-                    bookmark.version as i64,
-                    kind,
-                    p,
-                );
-            }
-        }
-        if self.reselect(bookmark) {
-            if let Some(ev) = event {
-                // The anchored block is a separate view. Its seq is not an
-                // adjacent transcript range and cannot increase the loaded count.
-                // It is drawn only while no row of the block is ([`App::preview`]).
-                let view = fold::view_of(ev);
-                self.transcript_preview = Some(Row {
-                    summary_seq: None,
-                    breaks: Default::default(),
-                    id: self.next_row,
-                    text: format!("锚点 #{} {}", bookmark.version, view.text),
-                    block: Some(id.clone()),
-                });
-                self.next_row += 1;
-            }
-        } else {
-            self.say(format!("锚点 {id} #{} 暂不可用", bookmark.version));
-            self.replace_anchor(bookmark);
+    /// A fact of the block `id` at `seq` came, whatever becomes of its event: the bookmark waits for no older version,
+    /// and the view of an older one that was read back leaves.
+    pub(super) fn block_seen(&mut self, id: &str, seq: i64) {
+        let seq = u64::try_from(seq).unwrap_or_default();
+        let known = self.blocks.version(id);
+        self.transcript_preview
+            .take_if(|row| row.block.as_deref() == Some(id) && known < Some(seq));
+        if let Some(mark) = &mut self.transcript.bookmark
+            && mark.anchor.block_id == id
+        {
+            mark.version = mark.version.max(seq);
+            self.transcript.asked = false;
         }
     }
 
-    /// The bookmark's block is selected as it was when it is known, by the bookmark's version or a newer one: it is the
-    /// same block (AC-012-04).
-    fn reselect(&mut self, bookmark: &Bookmark) -> bool {
-        let version = self.blocks.version(&bookmark.anchor.block_id);
-        let known = version >= Some(bookmark.version);
-        if known {
-            self.blocks.restore(&bookmark.anchor, bookmark.expanded);
+    /// The bookmark's block is known by the newest version seen: it is the same block, selected as it was (AC-012-04).
+    /// True when that was done now.
+    pub(in crate::tui) fn anchor_back(&mut self) -> bool {
+        // What the user selected meanwhile stands.
+        if self.blocks.anchor().is_some() {
+            self.transcript.bookmark = None;
         }
-        known
+        let blocks = &self.blocks;
+        let back =
+            |mark: &mut Bookmark| blocks.version(&mark.anchor.block_id) >= Some(mark.version);
+        if self.transcript.h == 0 {
+            return false;
+        }
+        let Some(mark) = self.transcript.bookmark.take_if(back) else {
+            return false;
+        };
+        self.blocks.restore(&mark.anchor, mark.base, mark.expanded);
+        true
+    }
+
+    /// The bookmark whose event is to be read: once in an attachment, and again when a fact of its block came.
+    pub(in crate::tui) fn take_anchor(&mut self) -> Option<Bookmark> {
+        let tx = &mut self.transcript;
+        if tx.h == 0 || tx.bookmark.is_none() || std::mem::replace(&mut tx.asked, true) {
+            return None;
+        }
+        tx.bookmark.clone()
+    }
+
+    /// The host's answer to the read of the event of `asked`. What is to be said of it when it is no block.
+    pub(in crate::tui) fn anchor_read(
+        &mut self,
+        asked: &Bookmark,
+        answer: Result<Value, crate::client::Failure>,
+    ) -> Option<crate::client::Failure> {
+        // The block is back, another is selected, or a newer version was seen: that answer is about nothing any more.
+        let waits = !self.anchor_back() && self.transcript.h > 0;
+        if !waits || self.transcript.bookmark.as_ref() != Some(asked) {
+            return None;
+        }
+        match asked.found(&answer) {
+            Found::Block(event) => {
+                self.read_back(asked, event);
+                None
+            }
+            Found::NotThere => {
+                self.transcript.bookmark = None;
+                if answer.is_ok() {
+                    let id = &asked.anchor.block_id;
+                    self.say(format!("锚点 {id} #{} 暂不可用", asked.version));
+                }
+                self.replace_anchor(asked);
+                answer.err()
+            }
+            Found::NoAnswer => Some(
+                answer
+                    .err()
+                    .unwrap_or_else(|| crate::client::Failure::unreachable("invalid Event page")),
+            ),
+        }
+    }
+
+    /// `event` is the newest version seen of the bookmark's block: it is taken in, and the block is selected again.
+    fn read_back(&mut self, mark: &Bookmark, event: &Value) {
+        let kind = event["kind"].as_str().unwrap_or_default();
+        let project = event["project_id"].as_str().unwrap_or_default();
+        let (run, seq, p) = (Some(&*mark.run), mark.version as i64, &event["payload"]);
+        self.reserve_descriptors(slots(event) + 1);
+        if kind == "plan.imported" {
+            self.blocks.observe_plan(project, run, seq, p);
+        } else {
+            self.blocks.observe_event(project, run, run, seq, kind, p);
+        }
+        let back = self.anchor_back();
+        debug_assert!(back, "the block that was read back is known");
+        // The anchored block is a separate view. Its seq is not an
+        // adjacent transcript range and cannot increase the loaded count.
+        // It is drawn only while no row of the block is ([`App::preview`]).
+        let view = fold::view_of(event);
+        self.transcript_preview = Some(Row {
+            summary_seq: None,
+            breaks: Default::default(),
+            id: self.next_row,
+            text: format!("锚点 #{seq} {}", view.text),
+            block: Some(mark.anchor.block_id.clone()),
+        });
+        self.next_row += 1;
     }
 
     /// The bookmark's block cannot be brought back: its neighbour in the window is selected (AC-012-04).
@@ -526,36 +614,6 @@ impl App {
         let window = self.transcript_blocks(&own).map(str::to_owned).collect();
         let (id, run) = (&bookmark.anchor.block_id, &bookmark.run);
         self.blocks.replace(id, run, bookmark.version, &window);
-    }
-
-    pub(in crate::tui) fn take_anchor(&mut self) -> Option<Bookmark> {
-        if self.transcript.h == 0 {
-            return None;
-        }
-        // Kept until it is restored: a window installed before the read answers asks again.
-        let bookmark = self.transcript.bookmark.clone()?;
-        if self.blocks.version(&bookmark.anchor.block_id) >= Some(bookmark.version) {
-            self.restore_anchor(&bookmark, None);
-            return None;
-        }
-        Some(bookmark)
-    }
-
-    /// The bookmark's event cannot be read, and is `gone` when the host does not have it. False when nothing is missing:
-    /// its block came back by a newer version.
-    pub(in crate::tui) fn drop_anchor(&mut self, bookmark: &Bookmark, gone: bool) -> bool {
-        self.transcript.bookmark = None;
-        // What the user selected while the anchor was read stands.
-        if self.blocks.anchor().is_some() {
-            return true;
-        }
-        if self.reselect(bookmark) {
-            return false;
-        }
-        if gone {
-            self.replace_anchor(bookmark);
-        }
-        true
     }
 
     pub(super) fn evict_transcript_seq(&mut self, seq: i64) {
@@ -1467,6 +1525,14 @@ impl App {
         let Some(seq) = event["seq"].as_i64() else {
             return false;
         };
+        if self.transcript.bookmark.is_some() || self.transcript_preview.is_some() {
+            let project = event["project_id"].as_str().unwrap_or_default();
+            for (_, id) in
+                crate::block_kinds::blocks_of(project, seq, &view.kind, &event["payload"])
+            {
+                self.block_seen(&id, seq);
+            }
+        }
         let live = matches!(admission, Admission::Live(_));
         let Some(reserved) = self.reserve_event(event, &view, &mut rows, admission) else {
             // A live event cannot take the last protected slot while the
