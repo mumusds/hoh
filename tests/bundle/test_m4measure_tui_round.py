@@ -105,7 +105,8 @@ class FakeHost:
 
     def ended(self, sent):
         """The host's one line on a stream that ended (http.rs StreamGauges)."""
-        with contextlib.suppress(FileNotFoundError), self.lock, open(self.log, 'a') as log:       # the test may be over
+        with contextlib.suppress(FileNotFoundError), self.lock, open(self.log, 'r+') as log:      # the test may be over: never made
+            log.seek(0, os.SEEK_END)
             log.write(f'hoh host: sse.stream_ended max_pending_items=1 max_pending_bytes=900 events_sent={sent} oversized_events=0\n')
 
     def stop(self):
@@ -1099,6 +1100,12 @@ class T10S3Slow(unittest.TestCase):
             self.assertEqual(self.refused('standing'), {})
         self.host.states[RUN] = 'PAUSED'
         self.assertEqual(self.refused('standing'), {})
+
+    def test_flake133_a_stream_that_ends_after_the_test_makes_no_file(self):
+        # Its thread may write between the removal of the log and the removal of its directory, which then was not empty.
+        self.host.log.unlink()
+        self.host.ended(7)
+        self.assertFalse(self.host.log.exists())
 
     def test_s3a_a_manifest_of_another_execution_or_too_little_time_starts_no_pair(self):
         self.assertEqual(self.refused('execution', begun='y' * 16), {})
