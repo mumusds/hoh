@@ -94,7 +94,7 @@ enum Admission {
     Unordered,
 }
 
-/// The events and the settled texts (their exchanges) that leave for a reservation.
+/// The events and the settled texts without one (their exchanges) that leave for a reservation.
 type Leaving = (Vec<i64>, Vec<usize>);
 
 /// What a refused reservation for an opened block saw: the block, the bytes, the place read, the page last drawn, the
@@ -512,6 +512,11 @@ impl App {
     }
 
     pub(super) fn evict_transcript_seq(&mut self, seq: i64) {
+        self.evict_event(seq, &[]);
+    }
+
+    /// The event `seq` leaves. A settled text leaves with it, but not one of `stays`.
+    fn evict_event(&mut self, seq: i64, stays: &[usize]) {
         self.hold_texts();
         let Some(entry) = self.transcript.entries.remove(&seq) else {
             return;
@@ -547,10 +552,13 @@ impl App {
             }
             stays
         });
-        self.forget_unseen(gone);
-        if let Some(index) = settled {
-            self.drop_settled(index);
+        match settled {
+            // It is one without its event now: what keeps its block is asked again.
+            Some(index) if stays.contains(&index) => self.hold_texts(),
+            Some(index) => self.drop_settled(index),
+            None => {}
         }
+        self.forget_unseen(gone);
         self.account();
     }
 
@@ -677,6 +685,23 @@ impl App {
     /// With no laid-out row yet use the resident tail. Only an empty
     /// transcript has no reading window.
     fn reading(&self) -> Option<Reading> {
+        self.reading_in(self.history_layout().as_ref(), true)
+    }
+
+    /// The settled texts (their exchanges) with a row on the screen.
+    fn texts_in(&self, pane: &Laid) -> Vec<usize> {
+        let end = pane.doc_len.saturating_sub(pane.reveal.from_end);
+        let start = end.saturating_sub(pane.reveal.room);
+        let rows = pane.reveal.owners.events();
+        let rows = rows.filter(|(_, rows)| rows.start < end && start < rows.end);
+        let rows: BTreeSet<_> = rows.map(|(i, _)| self.messages[i].id).collect();
+        let texts = self.exchanges.iter().enumerate();
+        let texts = texts.filter(|(_, e)| rows.range(e.rows.clone()).next().is_some());
+        texts.map(|(index, _)| index).collect()
+    }
+
+    /// Without `texts` a settled text is no place: only the rows of events are.
+    fn reading_in(&self, pane: Option<&Laid>, texts: bool) -> Option<Reading> {
         let (&tail, entry) = self.transcript.entries.last_key_value()?;
         let fallback = Reading {
             first: tail,
@@ -687,7 +712,7 @@ impl App {
             top_gap: None,
             bottom_gap: None,
         };
-        let Some(pane) = self.history_layout() else {
+        let Some(pane) = pane else {
             return Some(fallback);
         };
         let view = &pane.reveal;
@@ -703,7 +728,8 @@ impl App {
             .map(|(&seq, e)| (e.rows.start, (seq, e.rows.end)))
             .collect();
         // A settled text sent from here has the row of its echo.
-        by_row.extend(self.transcript.echoes.iter().filter_map(|(input, seq)| {
+        let echoes = self.transcript.echoes.iter().filter(|_| texts);
+        by_row.extend(echoes.filter_map(|(input, seq)| {
             let exchange = &self.exchanges[self.exchange_index(input)?];
             let rows = &exchange.rows;
             (!rows.is_empty()).then_some((rows.start, (*seq, rows.end)))
@@ -938,9 +964,17 @@ impl App {
 
     /// `missing` bytes leave the window for the opened block `id`, or nothing does.
     fn give_way(&mut self, id: &str, missing: usize) -> bool {
-        let reading = self.reading();
-        // The latest text is drawn from its exchange, not from its event.
-        let keep = (self.pinned_block() != Some(id))
+        let pane = self.history_layout();
+        let reading = self.reading_in(pane.as_ref(), true);
+        // What stays is what has a row on the screen: events by their own rows, and settled texts, whose echoes may be
+        // far older and leave without them (T07S5B-R-450).
+        let window = self.reading_in(pane.as_ref(), false);
+        let mut stays = pane.map_or_else(Vec::new, |pane| self.texts_in(&pane));
+        // A text sent from here is not drawn from its event: the opened block may be one.
+        let mut settled = self.exchanges.iter();
+        let own = settled.position(|e| !e.rows.is_empty() && self.known_block(e) == Some(id));
+        stays.extend(own);
+        let keep = (own.is_none() && self.pinned_block() != Some(id))
             .then(|| self.blocks.version(id))
             .flatten()
             .and_then(|seq| i64::try_from(seq).ok());
@@ -950,11 +984,11 @@ impl App {
             slots: self.transcript.slots,
         };
         // A fullscreen block is all there is to see.
-        let window = reading.filter(|_| !self.covered());
-        let Some(leaving) = self.plan(held, Admission::Open { window, keep }) else {
+        let window = window.filter(|_| !self.covered());
+        let Some(leaving) = self.plan(held, Admission::Open { window, keep }, &stays) else {
             return false;
         };
-        self.evict(&leaving);
+        self.evict(&leaving, &stays);
         if self.body_scroll > 0 {
             self.reanchor(reading);
         }
@@ -979,11 +1013,11 @@ impl App {
             metadata: tx.metadata + incoming.metadata,
             slots: tx.slots + incoming.slots,
         };
-        let Some(leaving) = self.plan(held, admission) else {
+        let Some(leaving) = self.plan(held, admission, &[]) else {
             self.blocks.set_external(external);
             return None;
         };
-        self.evict(&leaving);
+        self.evict(&leaving, &[]);
         let external = self.external() + incoming.bodies;
         self.blocks.set_external(external);
         // The high water includes the replacement's reservation, not only
@@ -994,20 +1028,21 @@ impl App {
         Some(leaving.0)
     }
 
-    fn evict(&mut self, (events, texts): &Leaving) {
+    fn evict(&mut self, (events, texts): &Leaving, stays: &[usize]) {
         for index in texts {
             self.drop_settled(*index);
         }
+        self.hold_texts();
         for seq in events {
-            self.evict_transcript_seq(*seq);
+            self.evict_event(*seq, stays);
         }
         self.account();
     }
 
     /// What of the victims of `admission` leaves until `held` is inside the bounds, or `None` when all of them are not
     /// enough. A large row may need several victims. Plan the entire reservation first so that a refused row never
-    /// consumes part of the cache.
-    fn plan(&self, held: Room, admission: Admission) -> Option<Leaving> {
+    /// consumes part of the cache. The settled texts `stays` keep their rows whatever leaves.
+    fn plan(&self, held: Room, admission: Admission, stays: &[usize]) -> Option<Leaving> {
         let tx = &self.transcript;
         let mut cap = self.capacity();
         let (mut slots, mut cost, mut metadata) = (held.slots, held.bodies, held.metadata);
@@ -1016,13 +1051,10 @@ impl App {
             return Some((plan, texts));
         }
         let follows = matches!(admission, Admission::Live(None) | Admission::Unordered);
-        // The texts from this row on are seen, and the event `keep` stays, whatever leaves for an opened block.
-        let (opening, keep, seen) = match admission {
-            Admission::Open { window, keep } => {
-                let first = window.map(|v| tx.entries[&v.first].rows.start);
-                (true, keep, first.unwrap_or(u64::MAX))
-            }
-            _ => (false, None, u64::MAX),
+        // The event `keep` stays, whatever leaves for an opened block.
+        let (opening, keep) = match admission {
+            Admission::Open { keep, .. } => (true, keep),
+            _ => (false, None),
         };
         let at_the_end = follows
             || matches!(admission, Admission::Tail { .. })
@@ -1032,24 +1064,40 @@ impl App {
         let choices = tx.victims(admission);
         let choices = choices.take_while(|seq| !ends || Some(*seq) != keep);
         let mut choices = choices.filter(|seq| Some(*seq) != keep).peekable();
-        // A settled text without an echo here has no event to leave with. It leaves in its place among them.
+        // A settled text without an echo here has no event to leave with. It leaves in its place among them, and after
+        // all of them while older rows are read.
         let newest = tx.entries.keys().next_back();
         let alone = self.exchanges.iter().enumerate();
-        let mut alone = alone
-            .filter(|(_, e)| {
-                at_the_end && !e.rows.is_empty() && e.rows.start < seen && self.without_echo(e)
+        let mut alone: Vec<_> = alone
+            .filter(|(index, e)| {
+                (at_the_end || opening)
+                    && !e.rows.is_empty()
+                    && !stays.contains(index)
+                    && self.without_echo(e)
             })
-            .peekable();
+            .collect();
+        let shown = |id: &str| self.focus_blocks().any(|shown| shown == id);
         while slots > cap || cost > MAX_CACHED_BODY_BYTES || metadata > METADATA {
-            if cost > MAX_CACHED_BODY_BYTES
-                && let Some((index, exchange)) = alone.next_if(|(_, exchange)| {
-                    // The newest event is the last to leave.
-                    choices.peek().is_none_or(|seq| {
-                        Some(seq) == newest || exchange.rows.start < tx.entries[seq].rows.start
-                    })
-                })
-            {
+            // The place of the event that would leave next. The newest one is the last to leave.
+            let place = match choices.peek() {
+                None => u64::MAX,
+                Some(_) if !at_the_end => 0,
+                next if next == newest => u64::MAX,
+                Some(seq) => tx.entries[seq].rows.start,
+            };
+            // Beside its bytes it gives the place its block has without an event, when that is known.
+            let gives = |exchange: &Exchange| {
+                cost > MAX_CACHED_BODY_BYTES || slots > cap && self.known_block(exchange).is_some()
+            };
+            let first = alone
+                .iter()
+                .position(|(_, e)| e.rows.start < place && gives(e));
+            if let Some((index, exchange)) = first.map(|at| alone.remove(at)) {
                 cost -= exchange.row_bytes;
+                let selected = self.blocks.anchored();
+                let block = self.known_block(exchange);
+                let freed = block.filter(|id| !shown(id) && selected.as_deref() != Some(id));
+                cap += usize::from(freed.is_some());
                 texts.push(index);
                 continue;
             }
@@ -1061,23 +1109,24 @@ impl App {
             };
             let entry = &tx.entries[&seq];
             plan.push(seq);
-            cost = cost.saturating_sub(entry.bodies + self.leaves_with(seq, &plan));
+            cost = cost.saturating_sub(entry.bodies + self.leaves_with(seq, &plan, stays));
             metadata = metadata.saturating_sub(entry.metadata);
             slots -= entry.slots;
             // A kept block stays when its event leaves, and counts for itself from then on.
-            let shown = |id: &str| self.focus_blocks().any(|shown| shown == id);
             cap = cap.saturating_sub(self.blocks.kept_at(seq, shown));
         }
         Some((plan, texts))
     }
 
-    /// The bytes of the settled text that leaves with the event `seq`, the last echo of it that is not in `plan`.
-    fn leaves_with(&self, seq: i64, plan: &[i64]) -> usize {
+    /// The bytes of the settled text that leaves with the event `seq`, the last echo of it that is not in `plan`; none
+    /// of a text that `stays`.
+    fn leaves_with(&self, seq: i64, plan: &[i64], stays: &[usize]) -> usize {
         let run = self.run.as_ref();
         let view = run.and_then(|run| run.folded.seqs.get(&seq));
         let index = view
             .and_then(echoed)
-            .and_then(|input| self.exchange_index(input));
+            .and_then(|input| self.exchange_index(input))
+            .filter(|index| !stays.contains(index));
         index.map_or(0, |index| {
             let exchange = &self.exchanges[index];
             let mut echoes = self.transcript.echo(&exchange.aliases);
