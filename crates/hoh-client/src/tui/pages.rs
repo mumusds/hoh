@@ -1,6 +1,7 @@
 //! Short, independently polled HTTP reads. The receiver belongs to the current attachment.
 //! Replacing it discards a late answer. Only the transport releases an in-flight permit.
 use super::{App, Conn, Connection, Failure, HostInfo, InputsPageRequest, load_inputs_history};
+use crate::block_cache::ReaderErrorKind;
 use crate::client::{self, RunsPage};
 use hoh_core::persistence::InputsPage;
 use serde_json::Value;
@@ -319,7 +320,10 @@ fn poll_workspace(app: &mut App, conn: &Conn) -> bool {
                     Ok(())
                 },
             )
-            .map_err(|e| Failure::unreachable(e.detail))?;
+            .map_err(|e| Failure {
+                status: (e.kind == ReaderErrorKind::NotFound).then_some(404),
+                ..Failure::unreachable(e.detail)
+            })?;
             Ok(found)
         }));
     }
@@ -331,8 +335,9 @@ fn poll_workspace(app: &mut App, conn: &Conn) -> bool {
         match result {
             Ok(ev) => app.restore_anchor(&bookmark, Some(&ev)),
             Err(e) => {
-                app.drop_anchor();
-                failed(app, conn, &bookmark.run, e);
+                if app.drop_anchor(&bookmark, e.status == Some(404)) {
+                    failed(app, conn, &bookmark.run, e);
+                }
             }
         }
     }

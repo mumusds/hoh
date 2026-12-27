@@ -462,6 +462,8 @@ impl App {
             return;
         }
         let id = &bookmark.anchor.block_id;
+        // A newer version that came while the anchor was read stands: the old one is not taken in.
+        let event = event.filter(|_| self.blocks.version(id) <= Some(bookmark.version));
         if let Some(event) = event {
             if event["seq"].as_u64() != Some(bookmark.version) || event["run_id"] != bookmark.run {
                 return;
@@ -484,8 +486,7 @@ impl App {
                 );
             }
         }
-        if self.blocks.version(id) == Some(bookmark.version) {
-            self.blocks.restore(&bookmark.anchor, bookmark.expanded);
+        if self.reselect(bookmark) {
             if let Some(ev) = event {
                 // The anchored block is a separate view. Its seq is not an
                 // adjacent transcript range and cannot increase the loaded count.
@@ -502,7 +503,27 @@ impl App {
             }
         } else {
             self.say(format!("锚点 {id} #{} 暂不可用", bookmark.version));
+            self.replace_anchor(bookmark);
         }
+    }
+
+    /// The bookmark's block is selected as it was when it is known, by the bookmark's version or a newer one: it is the
+    /// same block (AC-012-04).
+    fn reselect(&mut self, bookmark: &Bookmark) -> bool {
+        let version = self.blocks.version(&bookmark.anchor.block_id);
+        let known = version >= Some(bookmark.version);
+        if known {
+            self.blocks.restore(&bookmark.anchor, bookmark.expanded);
+        }
+        known
+    }
+
+    /// The bookmark's block cannot be brought back: its neighbour in the window is selected (AC-012-04).
+    fn replace_anchor(&mut self, bookmark: &Bookmark) {
+        let own = self.own_texts();
+        let window = self.transcript_blocks(&own).map(str::to_owned).collect();
+        let (id, run) = (&bookmark.anchor.block_id, &bookmark.run);
+        self.blocks.replace(id, run, bookmark.version, &window);
     }
 
     pub(in crate::tui) fn take_anchor(&mut self) -> Option<Bookmark> {
@@ -511,16 +532,28 @@ impl App {
         }
         // Kept until it is restored: a window installed before the read answers asks again.
         let bookmark = self.transcript.bookmark.clone()?;
-        if self.blocks.version(&bookmark.anchor.block_id) == Some(bookmark.version) {
+        if self.blocks.version(&bookmark.anchor.block_id) >= Some(bookmark.version) {
             self.restore_anchor(&bookmark, None);
             return None;
         }
         Some(bookmark)
     }
 
-    /// The bookmark's event cannot be read.
-    pub(in crate::tui) fn drop_anchor(&mut self) {
+    /// The bookmark's event cannot be read, and is `gone` when the host does not have it. False when nothing is missing:
+    /// its block came back by a newer version.
+    pub(in crate::tui) fn drop_anchor(&mut self, bookmark: &Bookmark, gone: bool) -> bool {
         self.transcript.bookmark = None;
+        // What the user selected while the anchor was read stands.
+        if self.blocks.anchor().is_some() {
+            return true;
+        }
+        if self.reselect(bookmark) {
+            return false;
+        }
+        if gone {
+            self.replace_anchor(bookmark);
+        }
+        true
     }
 
     pub(super) fn evict_transcript_seq(&mut self, seq: i64) {
