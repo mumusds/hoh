@@ -700,7 +700,8 @@ impl App {
         texts.map(|(index, _)| index).collect()
     }
 
-    /// Without `texts` a settled text is no place: only the rows of events are.
+    /// Without `texts` a settled text is no place: only the lines of events are, and with none of them on the screen the
+    /// window is the empty place between its neighbours (T07S5B-R-500).
     fn reading_in(&self, pane: Option<&Laid>, texts: bool) -> Option<Reading> {
         let (&tail, entry) = self.transcript.entries.last_key_value()?;
         let fallback = Reading {
@@ -749,7 +750,7 @@ impl App {
             let Some((_, &(seq, until))) = by_row.range(..=row).next_back() else {
                 continue;
             };
-            if row >= until {
+            if row >= until || !texts && rows.is_empty() {
                 continue;
             }
             if gap.start < end && start < gap.end && gaps.contains_key(&row) {
@@ -779,14 +780,21 @@ impl App {
         let Some((seq, row, top)) = first.or(before).or(after) else {
             return Some(fallback);
         };
+        // At the end of the pane the events after the last row are seen: the echo that the latest text draws.
+        let until = if view.from_end == 0 && after.is_none() {
+            tail
+        } else {
+            last.or(after).map_or(seq, |v| v.0)
+        };
+        let next = after.map_or(tail + 1, |v| v.0);
+        let (first, last) = if texts || first.is_some() {
+            (seq, until)
+        } else {
+            (next, next - 1)
+        };
         Some(Reading {
-            first: seq,
-            // At the end of the pane the events after the last row are seen: the echo that the latest text draws.
-            last: if view.from_end == 0 && after.is_none() {
-                tail
-            } else {
-                last.or(after).map_or(seq, |v| v.0)
-            },
+            first,
+            last,
             row,
             distance: pane.doc_len - top,
             scroll: view.from_end + view.question_overflow.min(self.body_scroll),
@@ -1051,10 +1059,11 @@ impl App {
             return Some((plan, texts));
         }
         let follows = matches!(admission, Admission::Live(None) | Admission::Unordered);
-        // The event `keep` stays, whatever leaves for an opened block.
-        let (opening, keep) = match admission {
-            Admission::Open { keep, .. } => (true, keep),
-            _ => (false, None),
+        // The event `keep` stays, whatever leaves for an opened block. So does the last one beside a transcript that is
+        // on the screen: the next page is read from there.
+        let (opening, keep, least) = match admission {
+            Admission::Open { keep, window } => (true, keep, usize::from(window.is_some())),
+            _ => (false, None, 0),
         };
         let at_the_end = follows
             || matches!(admission, Admission::Tail { .. })
@@ -1063,7 +1072,9 @@ impl App {
         let ends = opening && self.at_the_end();
         let choices = tx.victims(admission);
         let choices = choices.take_while(|seq| !ends || Some(*seq) != keep);
-        let mut choices = choices.filter(|seq| Some(*seq) != keep).peekable();
+        let choices = choices.filter(|seq| Some(*seq) != keep);
+        let mut choices = choices.take(tx.entries.len() - least).peekable();
+        let mut beside = None;
         // A settled text without an echo here has no event to leave with. It leaves in its place among them, and after
         // all of them while older rows are read.
         let newest = tx.entries.keys().next_back();
@@ -1102,6 +1113,24 @@ impl App {
                 continue;
             }
             let Some(seq) = choices.next() else {
+                // The echo of a text that nobody sees can stay, between events on the screen most of all: without it
+                // there would be a hole. The text leaves alone and the row of the echo shows it (T07S5B-R-500).
+                let beside = beside.get_or_insert_with(|| {
+                    let texts = self.exchanges.iter().enumerate();
+                    let texts = texts.filter(|(index, e)| {
+                        let mut echoes = tx.echo(&e.aliases);
+                        opening
+                            && !e.rows.is_empty()
+                            && !stays.contains(index)
+                            && echoes.any(|(echo, _)| !plan.contains(&echo))
+                    });
+                    texts.collect::<Vec<_>>().into_iter()
+                });
+                if let Some((index, exchange)) = beside.next() {
+                    cost -= exchange.row_bytes;
+                    texts.push(index);
+                    continue;
+                }
                 if !follows || cost > MAX_CACHED_BODY_BYTES || slots > cap {
                     return None;
                 }
