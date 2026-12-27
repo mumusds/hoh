@@ -21,11 +21,9 @@ start runs:
   created; otherwise newest first. Every stop runs even when an earlier one raised. After every stop has run, `ended`
   of every resource is a fresh readback (`ended()` called again), so a cached readback never decides; each row says
   True, False or None (unknown: the readback failed or did not answer). An interrupt is raised again at the end.
-- What a stop still owes stands on two facts, each written once and never taken back (T10S3P3-R-100, R-302, R-400, R-401):
-  `over`, its end read in a readback begun after every duty that can make it (`_makers`) was over itself, and `made`, a stop
-  that came back (returned, or raised an error of its own; no interrupt, no bound's `Late`) and began after they were over.
-  Owed is what is neither: no later readback of a creator, failed or repeated, changes it. A stop before the creators' end, or
-  one that was cut, settled nothing: the next close makes it again, also when a creator is never proven ended.
+- What a stop still owes stands on one fact, written once and never taken back (T10S3P3-R-100, R-302, R-400, R-401): `over`,
+  its end read in a readback begun after every duty that can make it (`_makers`) was over itself. No later readback of a creator,
+  failed or repeated, changes it, and no stop settles anything, however it came back: until it is over each close stops it again.
 - Who closes (T10S3P3-R-202) is decided in `_take` alone, from the state and what is owed, and again after each wait for
   another thread's close. A wait without an answer (CLOSE_WAIT_S) is an error, never the rows as they are: a parent records
   it as its child's `stop_error` (a row of the kind `ledger`), and until a close of that child came back (R-304) every row
@@ -36,8 +34,9 @@ start runs:
   completion moment is taken after the readback returned, so one not after the start completed before it); otherwise
   its row is None: not found before its creators' proven end is "not yet created", never "ended". What can create a child
   ledger can create everything in it: its parent reads it so, and owes it a stop after that end (`_makers`); the child's
-  own close, which a creator still running may make (a client its unit's), reads by its own creators. One close stops a
-  thing again only if its stop began before its creators were over and they are over since (`_ripe`). The final readback
+  own close, which a creator still running may make (a client its unit's), reads by its own creators. One close (`Turn`,
+  with the children it closes) stops a thing again only if its creators are over since that stop began; that of a ledger that
+  `insists`, once more if the stop failed and the last readback says it is alive (`_due`). The final readback
   reads creators first; `all_ended` of the final rows is the only verdict.
 
 `all_ended(rows)` is True only when every row is True: unknown blocks as False does, so callers test `is not True`,
@@ -63,7 +62,7 @@ class Unanswered(Exception):
 
 class Duty:
     __slots__ = ('kind', 'identity', 'stop', 'ended', 'creates', 'creators', 'stop_s', 'started', 'value', 'end',
-                 'made', 'asked', 'proof', 'row', 'child')
+                 'proof', 'row', 'child')
 
     def __init__(self, kind, identity, stop, ended, creates=(), stop_s=STOP_S, child=None):
         self.kind, self.identity, self.stop, self.ended = kind, identity, stop, ended
@@ -75,8 +74,6 @@ class Duty:
         self.started = False     # the start returned (it may still have failed partway when this stays False)
         self.value = None
         self.end = None          # when it was over (`over`); written once
-        self.made = False        # a stop that began after all that can make it was over came back; never False again
-        self.asked = False       # its last stop began after all that can make it was over
         self.proof = None        # completion moment of the latest readback, when it proved the end (else None)
         self.row = None          # of a child ledger's place: only that its close gave no answer
         self.child = child       # a child ledger's place in its parent: its rows are the child's
@@ -88,6 +85,21 @@ class Duty:
             return self.end
         ends = [None] if self.child.state == 'open' else [d.over for d in self.child.duties]
         return None if None in ends else max(ends, default=0.0)
+
+
+class Turn:
+    """One close, from the ledger it began at: the duties it stopped, and whether all their makers were over as that began."""
+
+    def __init__(self):
+        self.insists = False                 # all was read back, and what a failed stop left alive is stopped once more
+        self.begun: dict[Duty, bool] = {}
+        self.failed: set[Duty] = set()       # its last stop raised an error of its own, or says itself that it failed
+        self.tried: set[Duty] = set()        # stopped again for that
+
+
+def failed(answer) -> bool:
+    """Whether a stop that came back says that it failed (private.stop_unit, setup.stop_host)."""
+    return isinstance(answer, dict) and (answer.get('ok') is False or bool(answer.get('stop_exit')))
 
 
 def link(creator: Duty, made: Duty) -> None:
@@ -115,6 +127,8 @@ class Owned:
         self.lock = threading.Lock()
         self.state = 'open'          # open -> closing -> closed, or cut: an interrupt came into the close, so another looks again
         self.closer = None           # the thread that closes it
+        self.turn = Turn()           # its last close
+        self.insists = False         # nobody closes it again (a round's): `_late` tries what failed once more
         self.place: Duty | None = None   # a child's duty in its parent (for `creates=`)
 
     def __enter__(self) -> 'Owned':
@@ -188,44 +202,56 @@ class Owned:
         return found
 
     def _owes(self, duty: Duty) -> bool:
-        """Whether its stop is still to be made: it is neither `over` nor `made`. Of a child: no answer, or its close is owed."""
+        """Whether it is still to be stopped: it is not `over`. Of a child: it gave no answer, or its close is owed."""
         if duty.child is not None:
             return duty.row is not None or duty.child.owed()
-        return duty.over is None and not duty.made
+        return duty.over is None
 
-    def _ripe(self, duty: Duty) -> bool:
-        """Whether it owes a stop that a close makes once more: none began yet with all its makers over, and now they are. By what
-        is known as a stop begins, not by a clock: so each is ripe once, and `_late` ends."""
+    def _due(self, duty: Duty, turn: Turn) -> bool:
+        """Whether this close is to stop it: it is owed, and was not stopped in it; or its makers are over since that stop began; or
+        the close `insists`, that stop failed and it reads alive, once. By what is known, not by a clock: so `_late` ends."""
+        if not self._owes(duty) or duty not in turn.begun:
+            return self._owes(duty)
         if duty.child is not None:
-            return duty.row is None and any(duty.child._ripe(d) for d in duty.child.duties)
-        return self._owes(duty) and not duty.asked and all(m.over is not None for m in self._makers(duty))
+            return duty.row is None and any(duty.child._due(d, turn) for d in duty.child.duties)
+        return self._ready(duty) and not turn.begun[duty] or (
+            turn.insists and duty in turn.failed - turn.tried and duty.row['ended'] is False)
 
-    def _stop(self, duty: Duty) -> None:
-        """Run one duty's stop if it is owed. An error of its own is recorded (the readback decides), a bound's Late too, so that
-        each later stop gets its turn, and an interrupt is raised after it."""
-        if not self._owes(duty):
-            return
+    def _ready(self, duty: Duty) -> bool:
+        return all(m.over is not None for m in self._makers(duty))
+
+    def _stop(self, duty: Duty, turn: Turn) -> None:
+        """Run one duty's stop. An error of its own is recorded (the readback decides), a bound's Late too, so that each later
+        stop gets its turn, and an interrupt is raised after it."""
+        ready = self._ready(duty)
         if duty.child is not None:
+            turn.begun[duty] = ready
             try:
                 duty.child.close()
                 duty.row = None
             except Unanswered as exc:
                 duty.row = {**base_row(duty), 'stop_error': f'{type(exc).__name__}: {exc}', 'ended': None}
             return
-        duty.asked = all(m.over is not None for m in self._makers(duty))
+        if turn.begun.get(duty) is ready:
+            turn.tried.add(duty)
+        turn.begun[duty] = ready
+        turn.failed.discard(duty)
         key = 'restop' if duty.row is not None and {'stop', 'stop_error'} & duty.row.keys() else 'stop'
         duty.proof = None        # what was read before this stop says nothing after it
         if key == 'stop':
             duty.row = base_row(duty)
         duty.row['ended'] = None
         try:
-            duty.row[key], duty.made = duty.stop(), duty.asked
+            answer = duty.stop()
+            if not failed(duty.row.get(key)):        # the row keeps an answer that says so
+                duty.row[key] = answer
+            turn.failed.update({duty} if failed(answer) else ())
         except BaseException as exc:  # noqa: BLE001 -- recorded; the readback decides
             duty.row[f'{key}_error'] = f'{type(exc).__name__}: {exc}'[-2000:]
             if not isinstance(exc, Exception):
                 raise
             if not isinstance(exc, Late):
-                duty.made = duty.asked
+                turn.failed.add(duty)
 
     def _read(self, duty: Duty, above=()):
         """A fresh readback of one duty's end into its row: True, False or None (unknown). A resource others can
@@ -265,8 +291,9 @@ class Owned:
 
     def end(self, duty: Duty) -> dict | None:
         """Stop one duty now and read its end back; its row (read back again when the ledger closes, and stopped
-        again there when its creators were not proven ended before this stop)."""
-        self._stop(duty)
+        again there when it was not `over`)."""
+        if self._owes(duty):
+            self._stop(duty, Turn())
         self._read(duty)
         return duty.row
 
@@ -292,30 +319,30 @@ class Owned:
         for duty in self.stop_order():
             self._read(duty, above)
 
-    def _halt(self, again: bool = False):
-        """Every stop that is owed, in dependency order, each creator waited for (`stop_s`) until it reads back ended before what
+    def _halt(self, turn: Turn, again: bool = False):
+        """Every stop that is due, in dependency order, each creator waited for (`stop_s`) until it reads back ended before what
         it can create is stopped; then one more pass, the only one of `again`: the creators not over are waited for again (at
-        most the longest of their `stop_s`), and what is `_ripe` is stopped again (DC-R23d item 2). Returns the first
+        most the longest of their `stop_s`), and what is due since is stopped (DC-R23d item 2). Returns the first
         interrupt (raised by the caller after the readback)."""
         interrupted, order = None, self.stop_order()
-        for ripe in (True,) if again else (False, True):
+        for last in (True,) if again else (False, True):
             bound = Deadline.after(max((d.stop_s for d in order if d.creates and d.over is None), default=0))
             for duty in order:
                 try:
-                    if stops := not ripe or self._ripe(duty):
-                        self._stop(duty)
-                    if duty.creates and (stops or not again):
-                        bound = bound if ripe else Deadline.after(duty.stop_s)
+                    if stops := self._due(duty, turn):
+                        self._stop(duty, turn)
+                    if duty.creates and (stops or last and not again):
+                        bound = bound if last else Deadline.after(duty.stop_s)
                         bound.wait(lambda d=duty: d.over is not None or self._read(d) is True)
                 except BaseException as exc:  # noqa: BLE001 -- every other duty is still stopped first
                     interrupted = interrupted or exc
         return interrupted
 
-    def _late(self):
-        """What the last readback proved due is stopped, and all read again. It ends, for no end is taken back."""
-        interrupted = None
-        while interrupted is None and any(self._ripe(duty) for duty in self.duties):
-            interrupted = self._halt(again=True)
+    def _late(self, turn: Turn):
+        """What the last readback made due is stopped, and all read again. It ends, for no end is taken back."""
+        interrupted, turn.insists = None, turn.insists or self.insists
+        while interrupted is None and any(self._due(duty, turn) for duty in self.duties):
+            interrupted = self._halt(turn, again=True)
             self.readback()
         return interrupted
 
@@ -350,7 +377,7 @@ class Owned:
                 self.closer = None
 
     def close(self) -> list[dict]:
-        """Stop every duty (`_halt`), then read every resource back, creators first (and act on what that proved, `_late`). Returns
+        """Stop every duty (`_halt`), then read every resource back, creators first (and act on what that said, `_late`). Returns
         the rows in registration order: the final rows, the only ones `all_ended` judges. A second caller (the parent of a child
         another thread is closing) waits for the first; it makes what that one, or one that was cut, left (`_take`). It is given
         back on every way out (T10S3P3-R-303), twice, so that one cut anywhere, in the giving back too, leaves it `cut` and never
@@ -360,9 +387,12 @@ class Owned:
             try:
                 if not self._take():
                     return self.rows()
-                interrupted = self._halt()
+                # Made by this thread's close of the ledger above, it is part of that one.
+                part = self.parent is not None and self.parent.closer == threading.get_ident()
+                turn = self.turn = self.parent.turn if part else Turn()
+                interrupted = self._halt(turn, again=turn.insists)      # all was stopped and read back before that
                 self.readback()
-                interrupted = interrupted or self._late()
+                interrupted = interrupted or self._late(turn)
                 state = 'closed' if interrupted is None else 'cut'
             except BaseException as exc:  # noqa: BLE001 -- raised once it is given back
                 interrupted = interrupted or exc
