@@ -4,7 +4,7 @@
 # eight, else "all"). The native roles are scripted. Component evidence, never a gate's.
 import hashlib
 import shutil
-import uuid
+import collect
 from unittest import mock
 
 import deadline
@@ -33,14 +33,14 @@ def rss(pid):
 def component(root, hoh, exe, size, inputs, fault):
     out, said = {}, []
     tui_round.INPUTS = inputs
-    p = private.Private(root, uuid.uuid4().hex[:16], register=[].append)
+    ev = evidence(root, exe)
+    p = private.Private(root, collect.begin(ev)['exec_id'], register=[].append)
     try:
         p.start()
         p.start_slice()
         project, run = t10_chain.seeded(p, hoh, exe, root)
         cgroup = p.records['slice']['ControlGroup']
         measured = cgroup, lifecycle.cgroup_id(cgroup)
-        ev = evidence(root, exe)
         this = tui_round.Round(ev, said.append)
         this.started, this.marked = True, deadline.now()
         this.seen['children'] = dict(before=proc.all_children())
@@ -69,6 +69,8 @@ def component(root, hoh, exe, size, inputs, fault):
                 return drive(*a, **kw)
             try:
                 with mock.patch.object(tui_detach, 'Eight', Kept), mock.patch.object(tui_round, 'drive', main):
+                    if fault == 'control':
+                        chain.enable_keys = lambda: None
                     if fault == 'fifth':
                         unit = private.tui_unit(p.exec_id, tui_detach.FIRST_UNIT + 4)
                         ledger.popen(['systemd-run', '--user', '--scope', '--quiet', f'--unit={unit}', 'sleep', '300'], env=p.env())
@@ -87,11 +89,19 @@ def component(root, hoh, exe, size, inputs, fault):
             path = at / name
             out.setdefault('published', {})[name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
         out['detach'] = json.loads((at / tui_detach.SAID).read_text())
-        out['main_attach_mono_ns'] = tui_path.attach_window(tui_path.read_run(ev, tui_round.BOUND_RUN)).get('start_mono_ns')
+        model = tui_path.read_run(ev, tui_round.BOUND_RUN)
+        out['main_attach_mono_ns'] = tui_path.attach_window(model).get('start_mono_ns')
+        out['focus'] = [(s.via, s.name) for s in model.sights if s.view == 'focus']
+        out['held'] = (chain.agent / 'review.hold').exists()
+        out['setup_s'] = chain.facts.get('setup_s')
+        out['bursts'] = this.seen['bursts']
         ticks = [json.loads(x) for x in this.files['rss-ticks.jsonl'].splitlines()]
         out['rss'] = dict(ticks=len(ticks), first=ticks[0], peak_kib=max(t['host']['vm_rss_kib'] for t in ticks))
         if os.environ.get('HOH_M4T10_RECORD'):
-            shutil.copytree(at, Path(os.environ['HOH_M4T10_RECORD']) / f'round-{fault}', dirs_exist_ok=True)
+            keep = Path(os.environ['HOH_M4T10_RECORD'])
+            shutil.copytree(at, keep / f'round-{fault}', dirs_exist_ok=True)
+            if fault in ('keys', 'control'):
+                shutil.copytree(ev / 'm4' / tui_round.EVENTS, keep / 'events')
     finally:
         out['problems'] = p.close()['problems']
         print(json.dumps(out, default=str))
