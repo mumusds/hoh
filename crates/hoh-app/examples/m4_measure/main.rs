@@ -39,6 +39,7 @@ mod proxy_env;
 mod proxy_replay;
 mod schema;
 mod screen;
+mod slow;
 mod tui;
 mod tui_env;
 mod tui_replay;
