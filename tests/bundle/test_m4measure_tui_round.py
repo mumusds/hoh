@@ -1316,6 +1316,11 @@ class T10S2CRound(unittest.TestCase):
                 mock.patch.dict(os.environ, HOH_M4_PHASE_END_MONO=repr(end)):
             yield
 
+    def slowly(self, seconds=0.7):
+        """A machine on which the round comes to its start only after this long (FLAKE-132)."""
+        clear = self.round.Round.clear
+        return mock.patch.object(self.round.Round, 'clear', lambda *args: time.sleep(seconds) or clear(*args))
+
     def populated(self, value):
         (self.slice / 'cgroup.events').write_text(f'populated {int(value)}\nfrozen 0\n')
 
@@ -1668,7 +1673,7 @@ class T10S2CRound(unittest.TestCase):
             host(ledger, lambda: time.sleep(20))
         for session, reason, unproven, others in ((work, 'ROUND_LATE', (), ('NOT_RUN', 'ROUND_LATE')), (
                 clean_up, 'CLEANUP_LATE', ('END_NOT_PROVEN',), ('NOT_RUN', 'CLEANUP_LATE'))):
-            with self.subTest(reason), self.budget(0.5, 0.5):
+            with self.subTest(reason), self.slowly(), self.budget(0.5, 0.5):
                 began = time.monotonic()
                 code, record = self.measured(self.evidence(), session)
                 self.assertLess(time.monotonic() - began, 8)
@@ -1902,7 +1907,7 @@ class T10S2CRound(unittest.TestCase):
         for late, reason in ((dict(session=0.4), 'ROUND_LATE'), (dict(stop=0.8), 'CLEANUP_LATE'),
                              (dict(diagnostics=0.8), 'CLEANUP_LATE'), ({}, None)):
             slow = late.pop('diagnostics', 0)
-            with self.subTest(late, diagnostics=slow), self.budget(0.3, 0.3), \
+            with self.subTest(late, diagnostics=slow), self.slowly(), self.budget(0.3, 0.3), \
                     mock.patch.object(tui_setup, 'socket_names', lambda project, slow=slow: time.sleep(slow) or names(project)), \
                     mock.patch.object(deadline.signal, 'setitimer'):
                 code, record = self.measured(self.evidence(), lambda this, ledger: judged(this, ledger, **late))
