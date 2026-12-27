@@ -24,6 +24,14 @@ SHARES = 6                                                  # processes that sha
 # whose it is, what it does. An alarm in no work is over at once. A guard's have each kind as the second one, entry's the pairs.
 WAYS = {f'{sig}, {by}: {does}': 60 for sig in ('SIGTERM', 'SIGHUP') for by in ('entry', 'guard') for does in ('raised', 'noted')}
 WAYS.update({'SIGALRM, guard: raised': 60, 'SIGALRM, guard: noted': 0})
+# Five places in the work for the first one, with a second one at every bytecode of its handler: which function, which signal, and
+# what was so when it came: the parts before the session, the session's work, the children forked and handed over, the step.
+PATHS, MORE = ['path', 'path', 't05'], ['begun', 'sampled']
+PLACES = {'early': ('t05.<locals>.noted', TERM, [PATHS, [], [0, 0], None]),
+          'session': ('session.<locals>.more', TERM, [PATHS, MORE, [1, 1], None]),
+          'handover': ('popen.<locals>.over', TERM, [PATHS, MORE[:1], [1, 0], None]),
+          'end': ('session.<locals>.stop', TERM, [PATHS, [*MORE, 'over'], [1, 1], 'ledger']),
+          'its bound': ('session.<locals>.more', ALRM, [PATHS, MORE, [1, 1], None])}
 
 
 class Place:
@@ -43,21 +51,34 @@ def early(site):
     return dict(status='PASS', gate=False, mode='component')
 
 
+def t05(*_a):
+    def noted(answer):
+        return answer
+    return noted(early('t05'))
+
+
 def session(this, chain, ledger):
     """The work: a child handed over to the ledger by the round's own code, then some more, then its end."""
+    def stop():
+        return dict(ok=True)
+
+    def more():
+        world.work.append('over')
     world.work.append('begun')
-    ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True)
+    ledger.register('host', 'h', stop=stop, ended=lambda: True)
     tui_round._sample(chain, dict(pid=2), ledger, this.seen, this.files, Place())
     world.work.append('sampled')
-    world.work.append('over')
+    more()
     if world.fails:
         raise setup.StepFailed('driver', 'x')
 
 
 def popen(ledger, _argv, *, kind, **_kw):
+    def over():
+        ledger.register(kind, 'a child', stop=lambda: None, ended=lambda: True)
+        world.handed += 1
     world.forked += 1
-    ledger.register(kind, 'a child', stop=lambda: None, ended=lambda: True)
-    world.handed += 1
+    over()
 
 
 class Ended(BaseException):
@@ -109,8 +130,8 @@ class Kept(tui_round.Round):
 
 # A guard made of a generator would be left through contextlib's own frames.
 HERE = codes(*[v for v in vars(deadline).values() if getattr(v, '__module__', None) == 'deadline'], release.entry, release.run,
-             release.Interrupted, measure.run, tui_round.Round, tui_round._take, tui_round._sample, early, session, popen, say,
-             contextlib._GeneratorContextManager.__enter__, contextlib._GeneratorContextManager.__exit__)
+             release.Interrupted, measure.run, tui_round.Round, tui_round._take, tui_round._sample, early, t05, session, popen,
+             say, contextlib._GeneratorContextManager.__enter__, contextlib._GeneratorContextManager.__exit__)
 world, MEASURE = types.SimpleNamespace(on=False, within=0), measure.run.__code__
 
 
@@ -163,7 +184,8 @@ def come(frame):
     came = types.SimpleNamespace(
         sig=sig, by=whose(handler), step=step, measuring=measuring, work=list(world.work), early=list(world.early), late=False,
         ending=step is not None or any('end_steps' in this.seen for this in world.rounds), records=list(world.records),
-        where=f'{frame.f_code.co_name}:{frame.f_lineno}')
+        where=f'{frame.f_code.co_name}:{frame.f_lineno}', place=frame.f_code.co_qualname,
+        state=[list(world.early), list(world.work), [world.forked, world.handed], step])
     world.came.append(came)
     if handler is before:
         world.on, world.ended = False, True
@@ -249,7 +271,7 @@ def stand_ins():
                 (collect, 'subrecord', subrecord), (proc, 'write_json', lambda *_a: None),
                 (proc, 'children', lambda: ([(1, 1)], True)), (measure.private, 'Private', lambda *_a: private),
                 (measure.disk, 'on_disk', lambda *_a: None), (measure, 'real_state', lambda _id: dict(units={}, hosts=[])),
-                (setup, 'Chain', Chain), (tui_setup, 'CloneChain', Chain), (measure.t05_round, 'run', lambda *_a: early('t05')),
+                (setup, 'Chain', Chain), (tui_setup, 'CloneChain', Chain), (measure.t05_round, 'run', t05),
                 (tui_round, 'Round', Kept), (tui_round, '_session', session), (tui_round, '_given', lambda *_a: ('/p', 'R')),
                 (tui_round.lifecycle, 'cgroup_id', lambda _c: (1, 1)), (tui_setup, 'slice_state', lambda *_a: 'empty'),
                 (tui_setup, 'socket_names', lambda _p: {}), (owned.Owned, 'popen', popen)):
@@ -342,6 +364,7 @@ def cells(argument):
     if not by_trace:
         monitored(within if job['part'] == 'base' else come)
     heard, kinds, shown, bad, lives, sites = collections.Counter(), collections.Counter(), set(), [], [], []
+    inside = collections.Counter()
     with stand_ins():
         go({})          # 3.12 sees the bytecodes of a function by sys.settrace from its second life on
         starts = {}
@@ -368,12 +391,19 @@ def cells(argument):
             [*_, (at, sig)] = plan.items()
             if job['part'] == 'single':
                 lives.append([at, sig, dict(long=world.n, spans=world.spans)])
+                if world.came and (world.came[0].place, world.came[0].by) == ('Guard.own', 'guard'):
+                    world.records.append('private.json')            # S2C2-R-700: the judge knows this function in a real cell
+                    kinds[f'one record too many in Guard.own: {"" if judged(clean) else "not "}seen'] += 1
+            elif job['part'] == 'in the handler' and len(world.came) == 2:
+                first, second = world.came
+                inside[next(iter(plan)), first.place, first.sig, json.dumps(first.state), second.sig] += 1
             elif job['part'] == 'base' and world.came[0].by in ('entry', 'guard'):
                 # A place for a second one in the first one's handler: how many bytecodes that runs, by the trace of its own; what
                 # comes there (each kind in what stands in for the work, elsewhere as in the pairs); which way it goes.
                 does = 'raised' if world.raised or world.came[0].late else 'noted'
                 sites.append([at, sig, world.within, KINDS if at in stands_in else [b for a, b in PAIRS if a == sig],
                               f'{signal.Signals(sig).name}, {world.came[0].by}: {does}'])
+    lives = lives or [[*k, n] for k, n in inside.items()]
     print(json.dumps(dict(base, heard=heard, kinds=kinds, examples=bad, lives=lives, sites=sites)))
 
 
@@ -435,6 +465,9 @@ class T10S2CEveryBytecode(unittest.TestCase):
               f'{deliveries(ran)} ran, by {dict(ran)}; bad: {dict(kinds)}, {time.monotonic() - began:.1f} s', flush=True)
         with self.subTest(name, what='its size'):
             self.assertEqual(short(got, due), [])
+        with self.subTest(name, what='one record too many'):
+            told = [kinds[f'one record too many in Guard.own: {how}seen'] for how in ('', 'not ')]
+            self.assertEqual([told[0] > 0, told[1]], [job['part'] == 'single', 0])
         with self.subTest(name):
             self.assertEqual(kinds['bad'], 0, json.dumps([e for g in got for e in g['examples']][:40], indent=1))
         return [life for g in got for life in g['lives']]
@@ -469,7 +502,14 @@ class T10S2CEveryBytecode(unittest.TestCase):
             self.assertEqual(wanted - {(way, b) for (way, b), long in least.items() if long > WAYS[way]}, set())
             due = [f'{hearer(base, a, i)} {hearer(base, b, i)}'
                    for i, a, long, seconds, _ in sites for b in seconds for _ in range(long)]
-            self.part(due, part='in the handler', sites=[site[:4] for site in sites], **job)
+            ran, places = collections.Counter(), set()          # by what the cells saw themselves
+            for at, where, a, state, b, many in self.part(due, part='in the handler', sites=[site[:4] for site in sites], **job):
+                places.add((at, a))
+                ran[where, a, state, b] += many
+            self.assertGreater(len(places), 60)
+            for name, (where, a, state) in PLACES.items():
+                with self.subTest(name):
+                    self.assertGreater(min(ran[where, a, json.dumps(state), b] for b in KINDS), 60)
         print(f'{time.monotonic() - began:.1f} s', flush=True)
 
     def test_s2c_a_signal_or_the_alarm_at_any_bytecode_cuts_the_work_or_nothing(self):
