@@ -53,9 +53,9 @@ def measure(p, ledger, evidence, end, *, host, run, start, say=lambda _text: Non
         say(f'{ROUND}: {why}: {step}')
         _record(evidence, said, {}, result('NOT_RUN', 'SLOW_ROUND', cause=why, step=step), [])
         raise
-    over = [dict(kind=r['kind'], identity=str(r['identity']), ended=True) for r in owner.close()]
+    over = [dict(kind=r['kind'], identity=str(r['identity']), ended=r['ended']) for r in owner.close()]
     files = {name: (d / name).read_bytes() for name in slow_judge.FILES if (d / name).exists()}
-    made = {'load.json': load, 'driver.json': dict(exit=0, resources=over)}
+    made = {'load.json': load, 'driver.json': dict(exit=exited, resources=over)}
     return publish(evidence, {**files, **{name: json.dumps(value).encode() for name, value in made.items()}}, said)
 
 

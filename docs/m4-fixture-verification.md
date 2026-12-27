@@ -1682,26 +1682,41 @@ Run，和启动负载的 `start()`。`start()` 返回负载的 Attempt 编号与
 `SO_RCVBUF` 为 32768，记下内核给出的大小。两个流都得到 200 与 chunked、并在 host 的描述符里找到对端之后才启动负载：10,000 行，每行 8192 字节，每秒 100 行。
 `fast` 上第一个完整标记之后 10 s，`slow` 停止一切读取 30 s，都按 CLOCK_MONOTONIC 的绝对时刻。负载结束后由 `getRun` 读 H，再读一次得 E，两个流都读到 E；
 第三个新连接 `reference` 从 A 重放，直到 host 的 `: upto` 标记不小于 E。最后依次关闭 `reference`、`fast`、`slow`，每次关闭认领 host.log 里恰好一行新的 `sse.stream_ended`。
+客户端退出后，它的 scope 与 unit 由子账本停止并读回，然后才绑定和判定。
 
 | 文件（`m4/t10-slow/`） | 内容 |
 | --- | --- |
-| `<流>.jsonl` | 首行为连接（两端地址、描述符、inode、接收缓冲）；其后 `["r", 开始, 返回, 字节数或负的 errno]` 为每次读取，失败与超时也在内；`["f", 序号, seq, 第几次读取, 戳]` 为每个完整帧，戳在解码之后、处理之前；`["p", 停, 续]` 为暂停 |
+| `<流>.jsonl` | 首行为连接（两端地址、描述符、inode、接收缓冲）；其后 `["r", 开始, 返回, 字节数或负的 errno]` 为每次读取，失败与超时也在内；`["f", 序号, seq, 第几次读取, 戳]` 为每个完整帧，戳在解码之后、处理之前；`["p", 停, 续]` 为暂停；末行 `["e", 读取数, 帧数, 原始字节数, 原因]` 说明到此为止 |
 | `<流>.bin.gz` | 收到的原始字节，应答头在内；请求与令牌不在内。记录里的摘要与长度是压缩之前的 |
-| `pressure.jsonl` | 从暂停前 0.5 s 到之后 3 s，每 200 ms 一个样本：`/proc/net/tcp` 中这两条连接两端的原始行、客户端与 host 的描述符此刻指向的套接字、两者的网络命名空间、host 的 start_time，以及 FIONREAD（不取走字节） |
+| `pressure.jsonl` | 从暂停前 0.5 s 到之后 3 s，每 200 ms 一个样本：`/proc/net/tcp` 中这两条连接两端的原始行、客户端与 host 的描述符此刻指向的套接字、两者的网络命名空间、host 的 start_time，以及 FIONREAD（不取走字节）。过了自己的时刻 100 ms 还没结束的样本记 `late`，下一个在它结束之后整整 200 ms 才开始。末行 `{"samples": 个数}` |
 | `load.json` | 负载进程自己的记录、`/proc` 对它的说法和它的发送账 |
-| `result.json` | A、H、E 与最后的水位、三次关闭、期间 host.log 的全部 `sse.stream_ended` 行 |
+| `driver.json` | 客户端的退出码，和它的 scope、unit 最后一次读回是否已结束 |
+| `result.json` | A、H、E 与最后的水位（各带请求时刻与返回时刻）、三次关闭、期间 host.log 的全部 `sse.stream_ended` 行 |
 
 **判定（`slow_judge.py`）。** 不取客户端的任何结论：从原始字节重新解码每个流，帧落在带来它最后一个字节的那次读取上，延迟是那次读取之后的戳减去负载账里的 emit。
 
 - 全部 10,000 个样本都算，`fast` 的 p95 ≤ 500 ms，否则 `LATENCY`；`slow` 的 p95 只记录，没有上限。
+- `reference` 到 E 为止是 A+1、A+2、……、E，没有空洞，否则 `STREAM_DIFFERS / MISSING`。产品只有一处 `INSERT INTO events`（`persistence/writer.rs` 的 `insert`），
+  编号在写入事件的同一事务里取得（`AUTOINCREMENT`，回滚时归还），事件不删除，不带过滤的 `/v1/events` 不跳过任何一条。它的 `: upto` 紧跟在所覆盖的最后一条之后，且不小于 E。
+- H 与 E 都不小于发出该次请求之前任何一个流已经收到的 seq，否则 `STALE`：过早的 E 会把已经看到的差异截掉。
+- 每个负载标记的 `native_item_id` 是该次负载自己的第 k 条。三个连接都一样的、其他事件载荷的改动，这里看不出来：那由产品自己的 HTTP 与存储测试负责。
 - 三个流到 E 为止逐个相同（seq、整行数据的摘要、次序），重复、倒序、缺少、多出都是 `STREAM_DIFFERS`，不排序也不过滤。三个流里都没有的标记是 `SAMPLE_LOST`。
 - 暂停不少于 30 s，从第一个完整标记后 10 s 起（至多晚 1 s），整个落在负载的首末 emit 之内，其间没有一次读取，之后在同一连接上继续。
 - 压力：暂停之内至少两个相邻样本，host 端 `timer` 为 04（零窗口探测）且 `tx_queue` 非零，客户端未读字节非零、不变、与行内的 `rx_queue` 相等，而 `fast` 在两者之间有新标记。
+  整个暂停都有样本：从开始到结束，相邻两个的开始时刻相差不超过 1 s，两端也一样，否则 `HOLE`。
   未读字节在暂停中变少就是 `HIDDEN_READ`。套接字、进程或命名空间不同是 `FOREIGN`。没有压力是 `NO_PRESSURE`，不是通过。
 - 每个流自己的计量：`max_pending_items` ≤ 500，`max_pending_bytes` ≤ 1048576，`oversized_events` 为 0，否则 `PENDING_BOUND`。计量含正在发送的一项，所以峰值小于该流收到的最大一帧、
-  或发送数与它读到的对不上，是 `OBSERVATION_INVALID / GAUGE`。
+  或发送数与它读到的对不上，是 `OBSERVATION_INVALID / GAUGE`。“正在发送的一项计算在内”由产品自己的测试断言：
+  `crates/hoh-app/tests/ui_queries.rs`，`+ in_flight_bytes` would leave only the small trailing frame 一处；这里只能查出小于最大一帧的峰值。
+- 每个文件都证明自己完整：末行的个数与内容一致，否则 `TRUNCATED`。写入、落盘失败或读取线程没有正常结束，都是 `result.json` 的 `error`。
+- 长度为 0 的 chunk 是 host 结束了应答，连接还在也是 `ENDED`：我们的关闭不会带来它。
+- 客户端退出码为 0，它的资源全部读回为已结束，否则 `CLIENT` 或 `NOT_ENDED`。
 
-任何证据缺失、残缺或属于别的运行都是 `OBSERVATION_INVALID`，带 `code`，不给数字。文件先连同摘要绑定，`slow_judge.read` 从绑定的字节重算，与记录里的决定不同即拒绝。
+它负责的是产品、机器或这次运行的故障：丢事件、流中断、进程死亡、证据被截断，都不能得到 PASS。客户端自己是否照它说的读取、打戳和关闭，由它的单元测试（`E/slow.rs`）和审查保证，
+判定器不从记录里识别一个被改过的客户端。
+
+任何证据缺失、残缺或属于别的运行都是 `OBSERVATION_INVALID`，带 `code`，不给数字。文件先连同摘要绑定，`slow_judge.read(evidence, said)` 从绑定的字节重算，与记录里的决定不同即拒绝；
+`said` 是调用者自己的执行、Run 与 host，写入和读回时都拿它比较，不取记录里的。
 没有走到结尾的一对记为 `NOT_RUN / SLOW_ROUND`，带步骤，异常照常抛给调用者。
 
 小项目上的一行（release 构建，约三分钟，需手动运行）：

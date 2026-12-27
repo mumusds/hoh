@@ -245,6 +245,9 @@ impl Reader {
             if let Some(upto) = wire.upto {
                 self.seen.upto.store(upto, Ordering::SeqCst);
             }
+            if wire.chunked.done {
+                return Err("the host ended its answer".into());
+            }
         }
     }
 }
@@ -369,7 +372,7 @@ impl Stream {
         let ended = self.thread.take().is_none_or(|t| t.join().is_ok());
         let why = (!ended).then(|| "its reader panicked".to_owned());
         why.or_else(|| self.seen.broken())
-            .map_or(Ok(()), |_| Ok(()))
+            .map_or(Ok(()), |why| Err(format!("{}: {why}", self.name).into()))
     }
 }
 
@@ -580,7 +583,7 @@ fn sampled(
         let late = end > at + SAMPLE_EVERY / 2;
         row["late"] = json!(late);
         writeln!(out, "{row}")?;
-        at += SAMPLE_EVERY;
+        at = SAMPLE_EVERY + if late { end } else { at };
         n += 1;
     }
     writeln!(out, "{}", json!({"samples": n}))?;
@@ -694,12 +697,17 @@ mod tests {
             .collect()
     }
 
-    /// The journal's last row says what is in it and in the raw file.
+    /// The journal's last row says what is in it and in the raw file, and that the connection ended: read to its end, or reset
+    /// because the peer was still sending when this side closed it.
     fn whole(path: &Path, bytes: u64) {
         let log = rows(path);
         let of = |kind: &str| log.iter().filter(|r| r[0] == kind).count();
-        let end = json!(["e", of("r"), of("f"), bytes, "the connection ended"]);
-        assert_eq!(log.last().unwrap(), &end, "{}", path.display());
+        let end = log.last().unwrap();
+        let reset = std::io::Error::from_raw_os_error(104).to_string();
+        let why = end[4].as_str().unwrap();
+        assert!(why == "the connection ended" || why == reset, "{why}");
+        let all = json!(["e", of("r"), of("f"), bytes, why]);
+        assert_eq!(end, &all, "{}", path.display());
     }
 
     const HEAD: &[u8] = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
