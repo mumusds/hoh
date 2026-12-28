@@ -3,7 +3,7 @@
 
 T10S2RssPoll runs the sampler on processes these tests start (python sleepers), or in-process on a /proc tree of its own
 with a clock of its own. T10S2TuiJudge feeds synthetic facts. Nothing here is measurement evidence, and no test name
-carries a TEST id: S2-A closes no AC (derive.REQUIRED keeps TEST-015-05 and TEST-064-02 release None)."""
+carries a TEST id: S2-A closes no AC."""
 import copy, hashlib, inspect, json, os, shutil, signal, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
@@ -1531,8 +1531,8 @@ class T10S2TuiJudge(unittest.TestCase):
     def test_s2_derive_rows_identical_in_gate_mode_with_a_complete_admission(self):
         # S2A-R-111, kills N30 (a row only in gate mode): the successful gate path (Codex's verify.py construction: the
         # reference, admission and teardown records, all eight SSE rows, HOH_M4_LOCKS set) derives the same bytes with
-        # no TUI record and with one in gate or component mode of each status; TEST-064-02 and TEST-015-05 stay
-        # NOT_DELIVERED. Synthetic component facts, never release evidence.
+        # no TUI record and with an unrelated m4/tui record in either mode. All 23 S4 rows are missing.
+        from test_m4measure import t10_names
         seqs = list(range(1, derive.LOAD_COUNT + 1))
         facts = {'status': 'PASS', 'committed_seqs': seqs, 'received_seqs': seqs,
                  'clock': {'agent_boot_id': 'b', 'driver_boot_id': 'b', 'agent_time_ns': 'time:[1]', 'driver_time_ns': 'time:[1]'},
@@ -1590,20 +1590,20 @@ class T10S2TuiJudge(unittest.TestCase):
         without = derived(None, None)
         code, data = without
         rows = [json.loads(line) for line in data.splitlines()]
-        self.assertEqual(code, 0, rows)
-        self.assertEqual([r for r in rows if r['status'] not in ('PASS', 'SKIPPED')], [], rows)
-        skipped = {r['test_id']: json.loads(r['detail']).get('reason') for r in rows if r['status'] == 'SKIPPED'}
-        self.assertEqual((skipped.get('TEST-064-02'), skipped.get('TEST-015-05')), ('NOT_DELIVERED', 'NOT_DELIVERED'), rows)
+        self.assertEqual(code, 1)
+        bad = [(r['test_id'], r['name'], json.loads(r['detail'])['reason']) for r in rows if r['status'] == 'FAIL']
+        self.assertEqual(bad, [(t, n, 'SUBSCENARIO_MISSING') for t, n in t10_names()])
+        self.assertEqual([r['test_id'] for r in rows if r['status'] == 'SKIPPED'], ['TEST-015-03'])
         for gate in (True, False):
             for status in ('PASS', 'FAIL', 'NOT_RUN'):
                 with self.subTest(gate=gate, status=status):
                     self.assertEqual(derived(gate, status), without)
 
     def test_s2_derive_rows_identical_with_and_without_a_tui_subcase(self):
-        # derive.REQUIRED keeps release None for TEST-015-05 and TEST-064-02, and derive_files writes the same rows
-        # whether or not m4/tui/record.json holds clauses, PASS or FAIL (S4 wires them).
+        # The measured subcase is tui-block. An unrelated tui record cannot pay any row.
+        from test_m4measure import T10_RELEASE
         for t in ('TEST-015-05', 'TEST-064-02'):
-            self.assertEqual((derive.REQUIRED[t]['owner'], derive.REQUIRED[t]['release']), ('M4-T10', None), t)
+            self.assertEqual((derive.REQUIRED[t]['owner'], derive.REQUIRED[t]['release']), ('M4-T10', T10_RELEASE[t]), t)
         debug = [{'schema_version': '1.0', 'test_id': t, 'name': n, 'status': 'PASS'} for t, q in derive.REQUIRED.items()
                  for n in q['debug']]
 

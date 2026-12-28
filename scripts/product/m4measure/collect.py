@@ -121,8 +121,9 @@ def _read_subcase(evidence, rec_path):
 
 def _subcases(evidence, *, deriving=False, require_gate=True):
     """Strict for sealing. During derivation also publish explicit failures
-    for refused T05 or paste inputs and missing proofs, without merging refused data.
+    for refused T05, paste and T10 inputs and missing proofs, without merging refused data.
     """
+    import t10_rows
     subcases = {}
     evaluation = paste = None
     for path in sorted((evidence / 'm4').glob('*/record.json')):
@@ -145,6 +146,8 @@ def _subcases(evidence, *, deriving=False, require_gate=True):
                 evaluation = dict(status='FAIL', reason='OBSERVATION_INVALID')
             elif name == PASTE:
                 paste = dict(status='FAIL', reason='OBSERVATION_INVALID')
+            elif name in t10_rows.CASES + t10_rows.SUPPORT:
+                subcases[name] = None     # refused, as distinct from never published
             elif name not in ('reference', 'admission', 'teardown'):
                 raise
     return subcases, evaluation, paste
@@ -237,10 +240,15 @@ def inputs(evidence: Path, *, deriving=False, require_gate=True):
     phases = [read_bound(evidence, p) for p in sorted((evidence / 'm4/phases').glob('*.json'))]
     for phase in phases:
         if phase.get('fixture_record'):
-            checked_file(evidence, phase['fixture_record'])
-            actual = subs.get('fixture', {}).get('record', {}).get('mismatches')
-            if phase.get('mismatches') != actual:
-                raise CollectError('fixture phase mismatches differ from the verified record')
+            try:
+                checked_file(evidence, phase['fixture_record'])
+                actual = (subs.get('fixture') or {}).get('record', {}).get('mismatches')
+                if phase.get('mismatches') != actual:
+                    raise CollectError('fixture phase mismatches differ from the verified record')
+            except (CollectError, KeyError, TypeError, OSError, AttributeError):
+                if not deriving:
+                    raise
+                subs['fixture'] = None
     import phases as phase_module
     phases.sort(key=lambda p: phase_module.PHASES.index(p['phase']))
     release, samples, raw = release_data(evidence)
@@ -315,7 +323,7 @@ def collect(evidence: Path) -> dict:
 
 
 def derive_files(evidence: Path, say) -> int:
-    import derive
+    import derive, t10_rows
     started = time.monotonic()
     _run, subcases, phases, release, _samples, _raw, t05 = inputs(evidence, deriving=True)
     path = evidence / 'test-results.jsonl'
@@ -330,7 +338,7 @@ def derive_files(evidence: Path, say) -> int:
     sub = lambda name: subcases.get(name, {}).get('record')
     rows, code = derive.derive(debug, release, wrapped='HOH_M4_LOCKS' in os.environ, phases=phases,
                               reference=sub('reference'), teardown=sub('teardown'), admission_record=sub('admission'),
-                              t05=t05)
+                              t05=t05, t10=t10_rows.read(evidence, subcases, phases))
     for p in phases:
         if p.get('status') == 'FAIL' and (p['phase'] != 'debug_integration' or p.get('reason')):
             say(f'PHASE_FAILED phase={p["phase"]} reason={p.get("reason")}')

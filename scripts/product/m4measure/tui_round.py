@@ -1,18 +1,17 @@
-"""The record-only TUI round on the million-event clone (M4-T10 S2-C; plan section 3; AC-064-02, AC-015-05).
+"""The measured TUI round on the million-event clone (M4-T10 S2-C; plan section 3; AC-064-02, AC-015-05).
 
 measure.run calls it once, after the t05 round, in the measure phase's own process: a record that is published starts
-nothing. `Round` holds what was seen and writes m4/tui-block/record.json on every path, once: gate false, mode component,
+nothing. `Round` holds what was seen and writes m4/tui-block/record.json on every path, once, with measure.run's gate stamp,
 each clause a decision, NOT_RUN with its reason when nothing was seen for it.
 
 - `clear`: nothing starts unless every earlier phase and round of this execution passed, the clone is the one whose
-  backfill passed, the phase has the time and its slice, which holds every unit of it, is empty. A failure that its own
-  record states is counted there (cargo-tests.sh); every other refusal makes this phase fail.
+  backfill passed, the phase has the time and its slice, which holds every unit of it, is empty. A refusal leaves this round NOT_RUN and fails the phase.
 - the session: the clone's project (tui_setup.py), the block, the driver with its bursts and its idle window, the bound
   replay, the judges. It ends PHASE_RESERVE_S + CLEANUP_S before the phase does, the end CLEANUP_S later; a signal
   ends it and waits for the end and the record (deadline.Guard: only what an attempt runs is ever cut, never what is around it).
 - the end: from the session's start on the record has the failure END_NOT_PROVEN, and `prove` alone takes it away.
 - a failure of a started round makes the phase fail (`blocked`), and no clause of a record with `failures` is worth a row.
-  A clause that fails is recorded and does not, until S4.
+  Publish before failing measure on a non-PASS clause or detach.
 """
 import hashlib
 import json
@@ -80,7 +79,7 @@ class Round:
         self.identities = dict.fromkeys(tui_judge.RECORD_IDENTITIES)
         self.clocks = {'driver': None, 'proxy': None, 'lock_poller': None}
         self.seen, self.files = {}, {}
-        self.blocked = self.started = self.published = False
+        self.gate = self.blocked = self.started = self.published = False
         self.end = self.over = self.slice = self.project = self.fixture_run = None
 
     # -- before anything starts ---------------------------------------------------------------------------------------
@@ -106,7 +105,7 @@ class Round:
         except (OSError, ValueError, KeyError) as exc:
             why = 'ROUND_INPUT', type(exc).__name__
         self.fail(*why)
-        self.blocked = why[0] != 'EARLIER_FAILED'
+        self.blocked = True
         return False
 
     # -- what happened ----------------------------------------------------------------------------------------------------
@@ -259,7 +258,7 @@ class Round:
             failures = self.failures + self.standing
             self.blocked = self.blocked or self.standing != []
             clauses = self.settled(failures)
-            record = dict(gate=False, mode='component', detach=clauses.pop('detach'), clauses=clauses,
+            record = dict(gate=self.gate, mode='gate' if self.gate else 'component', detach=clauses.pop('detach'), clauses=clauses,
                           identities=self.identities, clocks=self.clocks, seconds=self.seconds, failures=failures)
             problems = tui_judge.record_problems(record)
             if problems:
@@ -278,6 +277,9 @@ class Round:
             for name, held in files.items():
                 (out / name).write_bytes(held)
             collect.subrecord(self.evidence, ROUND, record, [out / n for n in (*session, *files)])
+            # S4 R2. Publish every decision before failing measure, including the done_when-only detaches.
+            if any(c['status'] != 'PASS' for c in (*record['clauses'].values(), record['detach'])):
+                self.blocked = True
         except Exception as exc:  # noqa: BLE001 -- no second file, no other writer: the phase says it and fails
             self.blocked = True
             self.say(f'{ROUND}: RECORD_NOT_WRITTEN: {type(exc).__name__}: {exc}'[:2000])

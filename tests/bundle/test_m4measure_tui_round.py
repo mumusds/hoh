@@ -1674,7 +1674,8 @@ def life(table):
             """(what measure.run raised, its exit code, what was raised by then, whether all is as it was before the guard)"""
             nonlocal raised, code
             try:
-                code, _ = test.measured(ev, seen if session else None, **kw)
+                complete = end == 'well' and act not in ('an exception', 'Late')
+                code, _ = test.measured(ev, seen if session else None, complete=complete, **kw)
             except BaseException as exc:  # noqa: BLE001 -- the cell's answer
                 raised = signal.Signals(exc.sig).name if isinstance(exc, release.Interrupted) else type(exc).__name__
             return list(given), heard.owner is heard and signal.getsignal(signal.SIGALRM) == signal.SIG_DFL and all(
@@ -1904,16 +1905,16 @@ class T10S2CRound(unittest.TestCase):
         def passed(this, _ledger):
             this.clauses.update({c: dict(status='PASS') for c in JUDGED})
             _ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True)
-        code, record = self.measured(ev, passed)
+        code, record = self.measured(ev, passed, complete=True)
         self.assertEqual(self.order, ['service', 'scope', 't05', 'paste', 'tui-block'])
         self.assertEqual(self.chain.project, self.clone_of(ev) / 'project')
         self.assertEqual(self.chain.fixture_run, FIXTURE_RUN)
         self.assertEqual((code, self.reasons(record), record['failures']), (0, ('PASS', None), []))
         self.assertEqual(set(record['seconds']), {'other', 'cleanup'})
-        # A judged FAIL is recorded; the phase's exit does not know it before S4.
+        # S4 R2: a judged FAIL is recorded before the phase fails.
         code, record = self.measured(self.evidence(), lambda this, ledger: (
-            passed(this, ledger), this.clauses.update(rss=dict(status='FAIL', reason='RSS_LIMIT'))))
-        self.assertEqual((code, record['clauses']['rss']['reason']), (0, 'RSS_LIMIT'))
+            passed(this, ledger), this.clauses.update(rss=dict(status='FAIL', reason='RSS_LIMIT'))), complete=True)
+        self.assertEqual((code, record['clauses']['rss']['reason']), (1, 'RSS_LIMIT'))
 
     def refused(self, ev, reason, **kw):
         before = len(self.order)
@@ -1950,7 +1951,7 @@ class T10S2CRound(unittest.TestCase):
         self.assertEqual(self.refused(self.evidence(), 'EARLIER_FAILED', paste='FAIL'), 1)
         self.assertEqual(self.refused(self.evidence(), 'EARLIER_FAILED', path=dict(status='FAIL', reason='X')), 1)
         for phase in ('debug_integration', 'release_build', 'fixture_verify', 'backfill'):
-            for status, reason, code in (('FAIL', 'EARLIER_FAILED', 0), ('SKIPPED', 'EARLIER_NOT_PROVEN', 1),
+            for status, reason, code in (('FAIL', 'EARLIER_FAILED', 1), ('SKIPPED', 'EARLIER_NOT_PROVEN', 1),
                                          ('another', 'EARLIER_NOT_PROVEN', 1), (None, 'EARLIER_NOT_PROVEN', 1)):
                 with self.subTest(phase=phase, status=status):
                     ev = self.evidence()
@@ -1960,8 +1961,7 @@ class T10S2CRound(unittest.TestCase):
                         self.bound(ev, f'phases/{phase}.json', dict(phase='measure', status='PASS'))
                     else:
                         self.bound(ev, f'phases/{phase}.json', dict(phase=phase, status=status))
-                    # The phase that failed has said so: the SSE and T05 rows of this one keep their exit. Nobody says the
-                    # rest, so this phase does (S2C2-R-102).
+                    # S4 R2: even a refusal explained by an earlier phase leaves the round NOT_RUN.
                     self.assertEqual(self.refused(ev, reason), code)
         ev = self.evidence()
         code, record = self.measured(ev, broken=True)
@@ -1998,12 +1998,12 @@ class T10S2CRound(unittest.TestCase):
                             k: v for k, v in dict(data['backfill'], **change).items() if v is not KeyError}
                     self.edit(ev, 'backfill/backfill-normal.json', done)
                 self.assertEqual(self.refused(ev, 'EARLIER_NOT_PROVEN'), 1)
-        # A backfill phase whose own record says FAIL has counted it.
+        # A refused clone means the TUI clauses were not run, so S4 also fails measure.
         ev = self.evidence()
         self.edit(ev, 'backfill/backfill-normal.json', lambda data: data['backfill'].update(status='FAIL'))
         self.refer(ev, status='FAIL')
         self.bound(ev, 'phases/backfill.json', dict(phase='backfill', status='FAIL'))
-        self.assertEqual(self.refused(ev, 'EARLIER_FAILED'), 0)
+        self.assertEqual(self.refused(ev, 'EARLIER_FAILED'), 1)
         for change in (dict(status='FAIL'), dict(clones=[])):
             ev = self.evidence()
             self.refer(ev, **change)
@@ -2250,7 +2250,7 @@ class T10S2CRound(unittest.TestCase):
         for unread, failures in (((0,), ['ROUND_INPUT: OSError']), ((1,), []), ((1, 2, 4, 5), [])):
             started = len(self.order)
             with self.subTest(unread=unread), self.unread(*unread):
-                code, record = self.measured(self.evidence(), well)
+                code, record = self.measured(self.evidence(), well, complete=not failures)
                 self.assertEqual((code, record['failures']), (int(failures != []), failures))
                 self.assertEqual('tui-block' in self.order[started:], unread != (0,))
         with self.subTest('none in the last step'), self.budget(1, 1), self.unread(*range(2, 9999), hangs=True):
@@ -2289,7 +2289,7 @@ class T10S2CRound(unittest.TestCase):
         def session(this, ledger):
             ledger.popen(['sleep', '600'])
             ledger.register('unit', 'a-pid.service', stop=lambda: None, ended=lambda: True)     # known by a name
-        code, record = self.measured(ev, session)
+        code, record = self.measured(ev, session, complete=True)
         self.assertIsNone(mine.poll())
         self.assertIn([mine.pid, int(proc.start_time(mine.pid))], self.children(ev)[0])
         self.assertEqual((code, record['failures'], self.children(ev)[1]), (0, [], 0))
@@ -2384,7 +2384,7 @@ class T10S2CRound(unittest.TestCase):
                 return names(project)
             with self.subTest(late=late), self.slowly(), mock.patch.object(tui_setup, 'socket_names', socket_names), \
                     mock.patch.object(deadline.signal, 'setitimer'):
-                code, record = self.measured(self.evidence(), judged)
+                code, record = self.measured(self.evidence(), judged, complete=reason is None)
                 self.assertEqual((code, self.reasons(record)), (0, ('PASS', None)) if reason is None
                                  else (1, ('FAIL', reason)))
 
@@ -2692,7 +2692,7 @@ class T10S2CRound(unittest.TestCase):
             self.chain.agent.mkdir(parents=True)
             (self.chain.agent / 't10-load.jsonl').write_text('{"ident":')
         ev = self.evidence()
-        code, record = self.measured(ev, session)
+        code, record = self.measured(ev, session, complete=True)
         self.assertEqual((code, record['failures']), (0, []))
         self.assertEqual(json.loads((ev / 'm4/tui-block/session.json').read_text())['load_runs'],
                          dict(unreadable='JSONDecodeError'))
@@ -2732,7 +2732,7 @@ class T10S2CRound(unittest.TestCase):
                     ledger.register('host', 'h', stop=lambda: dict(ok=change() is None), ended=lambda: True)
                     time.sleep(this.end.remaining(floor=0.2) - 0.2)      # the end has less than a step's turn left
                 ev = self.evidence()
-                code, record = self.measured(ev, session)
+                code, record = self.measured(ev, session, complete=after == 'empty')
                 said = json.loads((ev / 'm4/tui-block/session.json').read_text())
                 self.assertEqual(said['slice'], dict(before='empty', after=after))
                 self.assertEqual([r['ended'] for r in said['resources']], [True])
@@ -2762,7 +2762,7 @@ class T10S2CRound(unittest.TestCase):
                         ledger.register('unit', 'the client', stop=lambda: dict(ok=True), stop_s=0.05, creates=(made,),
                                         ended=lambda: asked.append(1) or len(asked) > 2)
                 ev = self.evidence()
-                code, record = self.measured(ev, session)
+                code, record = self.measured(ev, session, complete=ok)
                 self.assertEqual((code, self.reasons(record)), (0, ('PASS', None)) if ok else (1, ('FAIL', reason)))
                 self.assertEqual(record['failures'], [] if ok else [reason, 'END_NOT_PROVEN'])
                 rows = json.loads((ev / 'm4/tui-block/session.json').read_text())['resources']
@@ -2796,7 +2796,7 @@ class T10S2CRound(unittest.TestCase):
                         return OSError(5, 'stat') if len(reads) - 2 in unread else None
                     return None
                 with stat_of(stat):
-                    code, record = self.measured(ev, session)
+                    code, record = self.measured(ev, session, complete=not failures)
                 [row] = json.loads((ev / 'm4/tui-block/session.json').read_text())['resources']
                 self.assertEqual((row['kind'], row['stop']['host_ended'], row['stop']['ok'], row['ended']),
                                  ('host', host_ended, ok, ended))
@@ -2819,7 +2819,7 @@ class T10S2CRound(unittest.TestCase):
                         ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True)
                         if at == 'the session':
                             self.round._take(this.files, this.seen)
-                    code, record = self.measured(ev, session)
+                    code, record = self.measured(ev, session, complete=not unread)
                     self.assertEqual((code, record['failures']), (
                         1, ['SAMPLE_UNREAD: rss-ticks.jsonl']) if unread else (0, []))
                     self.assertEqual([f['path'] for f in self.sub(ev)['files']],

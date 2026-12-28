@@ -896,7 +896,9 @@ class Release(unittest.TestCase):
             rows.append(derive.row('TEST-012-01', 'debug::error', 'FAIL', 'EARLIER'))
         results = ev / 'test-results.jsonl'
         results.write_text(''.join(json.dumps(r) + '\n' for r in rows))
-        with patch.dict(os.environ, {'HOH_M4_LOCKS': 'component'}):
+        from test_m4measure import t10_evaluation
+        with patch.dict(os.environ, {'HOH_M4_LOCKS': 'component'}), \
+                patch('t10_rows.read', return_value=t10_evaluation()):
             try:
                 code = collect.derive_files(ev, lambda _: None)
             except (collect.CollectError, json.JSONDecodeError) as exc:
@@ -1091,6 +1093,11 @@ class Release(unittest.TestCase):
                 ledger.register(kind, 'T05', stop=lambda: dict(ok=True), ended=lambda: True)
             return rec
 
+        def whole(block, *_args):
+            block.started = True
+            block.clauses = {k: dict(status='PASS') for k in block.clauses}
+            block.detach = dict(status='PASS')
+
         chain = Mock()
         chain.run_load.side_effect = lambda: dict(status='PASS')
         chain.host_ended.return_value = True
@@ -1099,9 +1106,9 @@ class Release(unittest.TestCase):
                 patch.object(measure, 'real_state', return_value=dict(units={}, hosts=[])), \
                 patch.object(measure.setup, 'Chain', return_value=chain), \
                 patch.object(measure.t05_round, 'run', run_round), \
-                patch.object(measure.tui_round.Round, 'run'), \
+                patch.object(measure.tui_round.Round, 'run', whole), \
                 patch.object(measure.paste_round, 'run', lambda *a: dict(status='PASS')), \
-                patch.object(collect, 'paste_record'):   # the rounds after it have tests of their own (S2-C, M4-T07 S5b)
+                patch.object(collect, 'paste_record'):   # the paste round has tests of its own (M4-T07 S5b)
             if writer in ('omitted', 'no gate'):
                 kwargs = {} if writer == 'omitted' else dict(lock_context=dict(exec_id=collect.begin(ev)['exec_id']))
                 with patch.dict(os.environ, HOH_M4_FEASIBILITY='0'), deadline.Handler(release.Interrupted):
@@ -1117,14 +1124,14 @@ class Release(unittest.TestCase):
         from test_m4measure import S0DeriveUnchanged, compared_reference
         import collect, reference
 
-        # SHA-256 of the complete ordered JSONL bytes of the rows that are neither T05's nor TEST-015-03's, from
-        # 5197295fa's derive, using S0's passing SSE inputs. Include the final newline and every detail field.
-        # TEST-015-03 is delivered since M4-T07 S5b: its rows are in test_m4measure_paste.py, and these digests were
-        # taken again without them on the commit before it, beside the old ones, so every other row is unchanged.
-        clean = 'e0116fd0d0d75022b589ea8f7ea5917c3535aa281bfacbbc98da0c86fcae6d21'
-        incomplete = '23421fe650ab9870c540183e83478b1337de357c6f23c080aa21faab68fde18e'
-        unadmitted = 'f166ec23f0cc393e9b79f46d0ee7c410c1509ffde6e20fa1a96f9ea0ee413f5f'
-        mismatch = 'f358de53ad6c26d3877f2df77f7cdf531d5d0def6d0e68adcea4efa3108b481b'
+        # Ordered bytes of the rows that are neither T05's nor TEST-015-03's, from 342aaa41a, projecting S4's literal debug,
+        # release and phase obligations before admission.merge. S0's passing SSE inputs. Include the final newline and
+        # every detail field. TEST-015-03 is delivered since M4-T07 S5b: its rows are in test_m4measure_paste.py, and these
+        # digests were taken without them on S4's own commit, beside the ones with them, so every other row is unchanged.
+        clean = '43ca39cb79f0256c8f4a4808151b8105f9f63af8988ec62330ff1d230a9cd142'
+        incomplete = '7dd0be11cbfe2f3576dc420b8ccdd1172d8b08aeeb0aa96d382e593945602201'
+        unadmitted = '6fbb070611b0954616a8a299b29f996e687712d03c49ed661a1e823ab4efb7f0'
+        mismatch = '1f9de299785c53836bb4a8bb529ff9caaf50f2b2da886993ae52f7511968b2a0'
         passed = [('PASS', None)] * 8
         invalid = [('FAIL', 'OBSERVATION_INVALID')] * 8
         missing = [('FAIL', 'DEBUG_ROW_MISSING')] * 8
@@ -1155,20 +1162,20 @@ class Release(unittest.TestCase):
             ('ninth kind', dict(ninth=True), invalid, 1, clean),
             ('no round', dict(no_round=True), [('FAIL', 'SUBSCENARIO_MISSING')] * 8, 1, clean),
             ('teardown', dict(unproven='teardown'), [('FAIL', 'CLEANUP_UNPROVEN')] * 8, 1,
-             'cb821c2b2a71c22417a1ef78019dd58bc9c24dee0bee799c7a94424cbbe3bc95'),
+             '17dfff55cd04c21c4dd1a8b09723838cb714eb04f2e9481fed5556f5815ded14'),
             ('admission', dict(unproven='admission'), unproven, 1, unadmitted),
             ('empty verdict', dict(empty_verdict=True), unproven, 1, unadmitted),
             ('reference missing', dict(missing=True), bad_ref, 1, incomplete),
             ('reference truncated', dict(corrupt='truncated'), bad_ref, 1, incomplete),
             ('reference damaged', dict(mismatch=True, corrupt=True), bad_ref, 1, incomplete),
             ('LOCK_INHERITANCE_FAILED', dict(lock_failure=True), bad_ref, 1,
-             'd4abbf477efc96235808150d532d131976e3ac064c0b26dae536298af2f5c784'),
+             '0f38b5daca6bcb3ef3efa3c6edca640ac1209a6bd6dc7cd6b07631821725b90a'),
             ('mismatch', dict(mismatch=True), skipped, 78, mismatch),
             ('mismatch without round', dict(mismatch=True, no_round=True), skipped, 78, mismatch),
             ('mismatch with slow tool', dict(mismatch=True, capture=dict(slow=6)),
              skipped[:2] + [('FAIL', 'FIRST_SCREEN_P95')] + skipped[3:], 1, mismatch),
             ('refused with mismatch', dict(mismatch=True, no_round=True, phase=('measure', 'PHASE_REFUSED')),
-             failed, 1, '25015bb23ca521c4f7133c46057aec9af96aa5b16dcb59005a4bcdba9ed50942'),
+             failed, 1, '6149d7b2726cdb822d2f1cfcc788bc34b95e41b555e325d82e2d017af754bf62'),
         ]
         for i, name in enumerate(DEBUG):
             rows = debug()
@@ -1181,48 +1188,48 @@ class Release(unittest.TestCase):
 
         # A plain debug cargo failure is already in its debug rows. Backfill does not
         # prevent measure except on timeout. A workload exit alone still needs per-kind clocks.
-        measure_exit = '054e1debd832c01bc7b29731f1aec858dea88ed5f3d3a4c0a38597be61cb9f83'
+        measure_exit = 'b641a1a843a7688c7aab850ae4775f65ad444fd920a7afa106a3ca233a9d7093'
         for phase, cause, expected, code, others in [
             ('debug_integration', None, passed, 0, clean),
             ('debug_integration', 'PHASE_FAULT', failed, 1,
-             '09ce2585c20124dd710fa16f7a2b14ba820cc4afc58fbaa8db0aa2daaf989718'),
+             'e73abedc10017bdd1072fe6c79daedf4f4f04ca3e3229437a9bfbd3f91c8ae9c'),
             ('debug_integration', 'PHASE_TIMEOUT', timeout, 1,
-             '43f996431759414eafe3dc1f78bc7c4c684a4f5f7949000129114ef1909a1137'),
+             'fa2f4b34f90595b3d4aff2a703ac40cd2462416f009e977516083ecf203cfba4'),
             ('debug_integration', 'cancelled_by', passed, 0, clean),
             ('release_build', None, failed, 1,
-             'd7b384308d6bfdd26bd4e7854664972a1607f2028bd09683b0335326bb57cb6e'),
+             'd0fd35239b29d63aee83ab8582bedb334af949706fac7e367ab9cbfc269aa97f'),
             ('release_build', 'PHASE_FAULT', failed, 1,
-             'fb6816d7d1c2e41e5a03c682784b37ddaa820fe17c7eb3f4905467ef2c91689e'),
+             '4c8f70b1f7adbf3f56b5396776ecba2ef957087e18ca330d24ddc5340165ca9b'),
             ('release_build', 'PHASE_TIMEOUT', timeout, 1,
-             'd3c7d0942c2fa8fcd08dfe068b0d7832c29070f9904ed2a6f78cb74d37d919bf'),
+             '885f35ac04ace1573312ceae2b2f5769c96dfb1493a511e1f1955dbc7f23be9c'),
             ('release_build', 'cancelled_by', failed, 1,
-             'd7b384308d6bfdd26bd4e7854664972a1607f2028bd09683b0335326bb57cb6e'),
+             'd0fd35239b29d63aee83ab8582bedb334af949706fac7e367ab9cbfc269aa97f'),
             ('fixture_verify', None, failed, 1,
-             '2faff42d9eb7dfd3fdad62b7591b19a1da681fffa4d42e25dd25a15403015cb5'),
+             '3be8b977790514d2676290c98426ab54e1a77f79992dc72c7516b053a9a9a247'),
             ('fixture_verify', 'PHASE_FAULT', failed, 1,
-             '564d3af084c6c2b68a05359f2d6046aa4b83951afa17d8e6b766b26d99b0f17f'),
+             '1d1c31cb9339999275d7d94c075b3827b2acc1ef70b0b57c2b469e94f121d174'),
             ('fixture_verify', 'PHASE_TIMEOUT', timeout, 1,
-             'd3af582a469064f8e99f5a4aee65bcbf2e82ba04c2c759cb72b4332fbf9976bc'),
+             'bfbede8e4e2bbd4f963f2187c9f62c89879830527b500d75f285977fcd151718'),
             ('fixture_verify', 'cancelled_by', failed, 1,
-             '2faff42d9eb7dfd3fdad62b7591b19a1da681fffa4d42e25dd25a15403015cb5'),
+             '3be8b977790514d2676290c98426ab54e1a77f79992dc72c7516b053a9a9a247'),
             ('backfill', None, passed, 1,
-             'e050b4adf02791c07b90a396ebf18ea8325bbc123989a10cec7a14155302a052'),
+             '3a5ff46e4ab84d23b0b8224907b9b6d0f040be54e8c3e54e57a380bcdbf95d67'),
             ('backfill', 'PHASE_FAULT', passed, 1,
-             'a8b087db16a1d2b7d7398d51dfd98331583f2601d16b774ce219f7bdf7b7bdcc'),
+             'edd63e399f0b0a03116da4009d9a68bc2ec544d81d3c2c01e301bb36343d228c'),
             ('backfill', 'PHASE_TIMEOUT', timeout, 1,
-             '893cc6ebf9b8bb5734ade1ed505a5b80b65968e8dbf504958de488fb28fd2878'),
+             'aa68512ce85c734fca0ebb6c602968a3d0e2301849555f842979333f6690a0ba'),
             ('backfill', 'cancelled_by', passed, 1,
-             'e050b4adf02791c07b90a396ebf18ea8325bbc123989a10cec7a14155302a052'),
+             '3a5ff46e4ab84d23b0b8224907b9b6d0f040be54e8c3e54e57a380bcdbf95d67'),
             ('measure', None, passed, 1, measure_exit),
             ('measure', 'PHASE_FAULT', failed, 1,
-             '01798db20a1b80506859a6a26ab284bb6edf613ceca645d36341792c11bb45f6'),
+             '1a9fecc1a602380534027aba153e1ca8a215397554705d5ad1cb6048b3d6aa7f'),
             ('measure', 'PHASE_TIMEOUT', timeout, 1,
-             '52a9b6903d06db946224691c36eb711a4455faf5195cc33c58f705619ba6c952'),
+             '3701784553365811eb3ba09076feb0c73eb597cb482949a6e9da9fb0df21156c'),
             ('measure', 'cancelled_by', failed, 1, measure_exit),
             ('measure', 'PHASE_RESIDUE', failed, 1,
-             '7aa8fb27eaa55e1b4f187125bda57aa71f5efdaf7f04d01a3c6225be67f42ceb'),
+             '4b2f9c28828a4eaf0807099c0b214ef031e1e0fc703e963027034190c70d6c4a'),
             ('measure', 'PHASE_REFUSED', failed, 1,
-             '88449df9ccaf3304c26c40aa539651abb7634867767f56a1641512edf8a9a1cf'),
+             '4199dec5648b16069c45e34d358a0728ccae681ab64d940466b5376dc6129d39'),
         ]:
             cases.append((f'{phase}/{cause}', dict(phase=(phase, cause)), expected, code, others))
         cases.append(('measure/slow tool', dict(phase=('measure', None), capture=dict(slow=6),
