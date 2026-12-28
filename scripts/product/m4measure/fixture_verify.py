@@ -508,16 +508,17 @@ class Verifier:
             with self.source.file(listed['path']) as src, binary.open('xb') as dst:
                 shutil.copyfileobj(src, dst, 1 << 20)
             binary.chmod(0o500)
-            env = {'PATH': '/usr/bin:/bin', 'HOME': str(home), 'XDG_RUNTIME_DIR': str(home / 'run'), 'LANG': 'C.UTF-8'}
-            self.command('old-binary-git', ['git', 'init', '-q', project], env=env)
-            state = lambda: {p.name: build.sha256_file(p) for p in sorted(db.parent.glob('state.db*'))}
-            before = state()
-            ran = self.children.run([binary, '-p', 'refused', '--detach', '--output', 'json'], cwd=project, env=env,
-                                    stdout=self.out / 'old-binary.stdout', stderr=self.out / 'old-binary.stderr')
-            facts = {'argv': ran['argv'], 'exit': ran['exit'], 'stderr': Path(ran['stderr']).read_text(),
-                     'binary': {'path': listed['path'], 'sha256': build.sha256_file(binary), 'pinned': listed['sha256']},
-                     'database': {**upgraded, 'version': subcase['record']['versions']['after_upgrade'],
-                                  'before': before, 'after': state()}}
+            facts = {'binary': {'path': listed['path'], 'sha256': build.sha256_file(binary), 'pinned': listed['sha256']}}
+            if facts['binary']['sha256'] == listed['sha256']:   # another binary is never started (T10S4A-R-111)
+                env = {'PATH': '/usr/bin:/bin', 'HOME': str(home), 'XDG_RUNTIME_DIR': str(home / 'run'), 'LANG': 'C.UTF-8'}
+                self.command('old-binary-git', ['git', 'init', '-q', project], env=env)
+                state = lambda: {p.name: build.sha256_file(p) for p in sorted(db.parent.glob('state.db*'))}
+                before = state()
+                ran = self.children.run([binary, '-p', 'refused', '--detach', '--output', 'json'], cwd=project, env=env,
+                                        stdout=self.out / 'old-binary.stdout', stderr=self.out / 'old-binary.stderr')
+                facts.update(argv=ran['argv'], exit=ran['exit'], stderr=Path(ran['stderr']).read_text(),
+                             database={**upgraded, 'version': subcase['record']['versions']['after_upgrade'],
+                                       'before': before, 'after': state()})
             shutil.rmtree(root)
         clause = scale_judge.old_binary_clause(facts)
         self.record.update(old_binary=facts, clauses={'old_binary': clause})

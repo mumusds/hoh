@@ -41,7 +41,7 @@ class OldBinary(unittest.TestCase):
         cases = [('OLD_BINARY_NOT_REFUSED', 'exit', 0), ('OLD_BINARY_NOT_REFUSED', 'exit', 69),
                  ('OLD_BINARY_NOT_REFUSED', 'stderr', 'hoh: the host did not start'),
                  ('OLD_BINARY_VERSIONS', 'stderr', SAYS.replace('8', '9')),
-                 ('OLD_BINARY_VERSIONS', 'stderr', SAYS.replace('(2)', '(8)')),
+                 *(('OLD_BINARY_VERSIONS', 'stderr', SAYS.replace('(2)', f'({n})')) for n in (1, 3, 7, 8)),
                  ('OLD_BINARY_DIGEST', 'binary', {'path': 'bin/hoh', 'sha256': 'c' * 64, 'pinned': 'a' * 64})]
         cases += [('OLD_BINARY_DATABASE_CHANGED', 'database', dict(self.facts()['database'], **change)) for change in (
             {'after': {'state.db': 'c' * 64}}, {'after': {'state.db': 'b' * 64, 'state.db-wal': 'd' * 64}},
@@ -90,6 +90,19 @@ class OldBinary(unittest.TestCase):
                 self.assertTrue((v.out / 'old-binary.stderr').is_file())
                 self.assertEqual(sha(v.evidence / 'm4/migration/upgraded.db'), kept)
                 self.assertFalse((v.work / 'old-binary').exists())
+
+    def test_a_binary_that_is_not_the_pinned_one_is_never_started(self):
+        """T10S4A-R-111."""
+        with tempfile.TemporaryDirectory() as d:
+            started = Path(d) / 'started'
+            v = self.verifier(d, f'#!/bin/sh\n: > {started}\necho "{SAYS}" >&2\nexit 78\n')
+            self.upgraded(v.evidence)
+            v.manifest['binaries']['hoh']['sha256'] = 'a' * 64
+            v.old_binary()
+            self.assertEqual(v.record['clauses']['old_binary']['reason'], 'OLD_BINARY_DIGEST')
+            self.assertEqual([m['code'] for m in v.record['mismatches']], ['FIXTURE_OLD_BINARY'])
+            self.assertFalse(started.exists())
+            self.assertFalse((v.work / 'old-binary').exists())
 
     def test_it_runs_before_a_clone_is_made_and_says_when_there_is_no_database(self):
         with tempfile.TemporaryDirectory() as d:
