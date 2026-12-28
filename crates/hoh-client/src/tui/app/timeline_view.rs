@@ -636,6 +636,10 @@ impl App {
         query: &TimelineQuery,
         result: Result<TimelineFold, String>,
     ) {
+        if let Ok(fold) = &result {
+            let run = self.attached_run_id().map(str::to_owned);
+            self.received(transcript::listed(run.as_deref(), fold.blocks()));
+        }
         if self.timeline.reading.as_ref() != Some(query) {
             return;
         }
@@ -656,10 +660,6 @@ impl App {
             }
         };
         self.timeline.error = None;
-        let run = self.attached_run_id().map(str::to_owned);
-        for block in fold.blocks().filter(|block| block.run_id == run) {
-            self.block_seen(&block.block_id, block.seq);
-        }
         // An unselected level first discovers its actual committed identities. Subsequent
         // refreshes keep the user's exact filter, even when it becomes an empty set.
         match query.level {

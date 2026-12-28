@@ -3363,6 +3363,7 @@ impl App {
     /// An event of the attached run: shown and counted once (its seq past the latest one's); the acceptance of an
     /// input sent says whether it answered a question. True for a new `run.*` event (the run's label may change).
     pub fn event(&mut self, event: &Value) -> bool {
+        self.received(transcript::versions(std::slice::from_ref(event)));
         let Some((applied_seq, ordinal, reading)) = self.begin_event(event) else {
             return false;
         };
@@ -6177,6 +6178,10 @@ impl App {
         seek: Option<&crate::focus::Seek>,
         view: Result<crate::focus::FocusView, String>,
     ) {
+        if let Ok(view) = &view {
+            let run = self.attached_run_id().map(str::to_owned);
+            self.received(transcript::listed(run.as_deref(), view.blocks.iter()));
+        }
         if self.focus_query().as_ref() != Some(query) {
             return;
         }
@@ -6213,7 +6218,6 @@ impl App {
                     .flat_map(|group| group.blocks.iter())
                     .filter(|block| is_focus_display_block(block))
                 {
-                    self.block_seen(&block.block_id, block.seq);
                     self.blocks.observe_descriptor(block);
                 }
             }
