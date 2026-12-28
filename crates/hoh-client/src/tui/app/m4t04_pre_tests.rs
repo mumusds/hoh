@@ -946,12 +946,16 @@ fn m4t04_pre_flk118_obs_the_place_is_back_when_the_covering_block_is_lost() -> R
 
 /// `b10` opened at `at` in the window, the connection renewed, nothing of `b10` in the window that came back.
 fn waiting(at: usize, came_back: Vec<Value>, h: i64) -> R<(tempfile::TempDir, App, Peer)> {
+    waiting_in(at, window(h, came_back))
+}
+
+fn waiting_in(at: usize, came_back: feed::Window) -> R<(tempfile::TempDir, App, Peer)> {
     let (dir, mut app) = app()?;
     app.set_transcript_capacity(40);
     app.install_window(window(10, vec![block_event(10, "b10", "STALE body")]));
     open_at(&mut app, at);
     app.reset_blocks();
-    app.install_window(window(h, came_back));
+    app.install_window(came_back);
     let peer = Peer::new()?;
     pages::poll(&mut app, &peer.conn);
     Ok((dir, app, peer))
@@ -1258,6 +1262,24 @@ fn m4t04_pre_r103_a_bad_page_is_no_answer_and_a_valid_one_without_the_block_is()
     more["next_cursor"] = json!("more");
     let mut later = page(json!([old()]));
     later["watermark"] = json!(11);
+    let oversize = |value: Value| {
+        let mut page = page(json!([]));
+        page["oversize"] = value;
+        page
+    };
+    let nameless = |project: Value| {
+        with(|e| {
+            e["payload"]
+                .as_object_mut()
+                .expect("a payload")
+                .remove("block_id");
+        })
+        .as_object_mut()
+        .map(|e| {
+            e.insert("project_id".into(), project);
+            json!([e])
+        })
+    };
     let cases = [
         ("no event at that seq", page(json!([])), Some("b7")),
         ("another block", page(json!([other()])), Some("b7")),
@@ -1297,6 +1319,33 @@ fn m4t04_pre_r103_a_bad_page_is_no_answer_and_a_valid_one_without_the_block_is()
         ("no items", json!({"watermark":10,"next_cursor":null}), None),
         ("a further page", more, None),
         ("another watermark", later, None),
+        // R-153: a page is judged only when it is one.
+        ("no next_cursor", json!({"items":[],"watermark":10}), None),
+        (
+            "no next_cursor, the event",
+            json!({"items":[old()],"watermark":10}),
+            None,
+        ),
+        ("oversize a text", oversize(json!("false")), None),
+        ("oversize null", oversize(json!(null)), None),
+        ("oversize a boolean", oversize(json!(false)), Some("b7")),
+        (
+            "no project",
+            page(json!([with(|e| {
+                e.as_object_mut().expect("an event").remove("project_id");
+            })])),
+            None,
+        ),
+        (
+            "no project, no block named",
+            page(nameless(json!("")).expect("an event")),
+            None,
+        ),
+        (
+            "a project, no block named",
+            page(nameless(json!("P")).expect("an event")),
+            Some("b7"),
+        ),
     ];
     let mut red = Vec::new();
     for (what, page, selected) in cases {
@@ -1613,17 +1662,21 @@ fn m4t04_pre_r102_a_timeline_answer_after_the_page_was_left_moves_nothing_of_the
 /// R-102: the descriptors of an answer nobody looks at make their room far from the rows that are read.
 #[test]
 fn m4t04_pre_r102_the_room_for_a_page_that_is_not_shown_is_not_the_rows_that_are_read() -> R {
-    for covered in [false, true] {
+    // At the start of the window, and in the middle of it: what leaves is below the rows that are read.
+    for (covered, pages) in [(false, 5), (true, 5), (false, 2), (true, 2)] {
+        let what = format!("covered {covered}, {pages} pages up");
         let (_dir, mut app, _) = reader(0, "b190")?;
         palette(&mut app, Action::Timeline);
         let query = app.take_pending_timeline_read().ok_or("no read")?;
         app.key(key(KeyCode::Esc));
-        for _ in 0..5 {
+        for _ in 0..pages {
             let _ = screen(&app, 120, 30);
             app.key(key(KeyCode::PageUp));
         }
         let read = body_rows(&screen(&app, 120, 30));
-        assert!(read.iter().any(|row| row.ends_with("row 101")), "{read:?}");
+        let place = app.reading_bounds();
+        let first = read.iter().any(|row| row.ends_with("row 101"));
+        assert_eq!(first, pages == 5, "the scene: {read:?}");
         if covered {
             app.key(key(KeyCode::Tab));
             app.key(key(KeyCode::Char('f')));
@@ -1635,7 +1688,12 @@ fn m4t04_pre_r102_the_room_for_a_page_that_is_not_shown_is_not_the_rows_that_are
         if covered {
             app.key(key(KeyCode::Esc));
         }
-        assert_eq!(body_rows(&screen(&app, 120, 30)), read, "{covered}");
+        assert!(
+            !app.transcript.has(200),
+            "the scene: the tail made the room"
+        );
+        assert_eq!(body_rows(&screen(&app, 120, 30)), read, "{what}");
+        assert_eq!(app.reading_bounds(), place, "{what}");
     }
     Ok(())
 }
@@ -1710,5 +1768,345 @@ fn m4t04_pre_r102_a_focus_page_after_the_page_was_left_scrolls_nothing() -> R {
         shown.is_some_and(|view| view.blocks[0].seq == 80),
         "what came"
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// DC-T04-PRE Amendment 3 (Codex's review round 2, T04PRE-R-150, R-152, R-153, R-155).
+// ---------------------------------------------------------------------------
+
+/// `b10` waits at #10 and its read is on the way. The window that came back is full (#111 to #150), older pages are there.
+fn waiting_full() -> R<(tempfile::TempDir, App, Peer)> {
+    let rows = (111..=150).map(|n| block_event(n, &format!("b{n}"), &format!("row {n}")));
+    let mut came_back = window(150, rows.collect());
+    came_back.older = true;
+    waiting_in(1, came_back)
+}
+
+/// A Timeline read that is on the way, and the page left.
+fn timeline_read(app: &mut App) -> R<crate::timeline::TimelineQuery> {
+    palette(app, Action::Timeline);
+    Ok(app.take_pending_timeline_read().ok_or("no read")?)
+}
+
+/// R-150: a version of the bookmark's block that came in a valid answer or by the stream was seen, whatever became of
+/// it: refused, behind one that was refused, or in an answer nobody waits for any more. The old version's answer is
+/// not shown, the newest one is read.
+#[test]
+fn m4t04_pre_r150_a_version_that_came_was_seen_whatever_became_of_it() -> R {
+    type Way = fn(&mut App) -> R<i64>;
+    let ways: [(&str, Way); 6] = [
+        ("live, refused", |app| {
+            app.key(key(KeyCode::PageUp));
+            let _ = screen(app, 120, 30);
+            // The older page of that step is not this scene's.
+            assert!(app.history_query().is_some());
+            arrive(app, 151, 190);
+            app.event(&block_event(191, "b10", "NEW-BODY"));
+            assert!(!app.transcript.has(191), "the scene: refused");
+            Ok(191)
+        }),
+        ("a history page, behind a refused one", |app| {
+            app.key(key(KeyCode::PageUp));
+            let _ = screen(app, 120, 30);
+            let query = app.history_query().ok_or("no older page")?;
+            assert!(query.limit >= 3 && query.older && query.boundary == 111);
+            app.key(key(KeyCode::PageDown));
+            let _ = screen(app, 120, 30);
+            assert_eq!(app.body_scroll, 0, "the scene: back at the end");
+            let items = vec![
+                block_event(110, "b110", "row 110"),
+                block_event(109, "b10", "NEW-BODY"),
+                block_event(108, "b10", "between"),
+            ];
+            app.install_history(json!({"items":items,"next_cursor":"more"}), &query);
+            assert!(!app.transcript.has(110) && !app.transcript.has(109));
+            Ok(109)
+        }),
+        ("the page around an anchor that waits no more", |app| {
+            let mark = app.transcript.bookmark.clone().ok_or("no bookmark")?;
+            let mut left = mark.clone();
+            left.anchor.block_id = "entity:test:E1".into();
+            left.version = 91;
+            let mut event = block_event(91, "b10", "NEW-BODY");
+            event["kind"] = json!("evidence.recorded");
+            event["payload"]["kind"] = json!("check");
+            event["payload"]["evidence_id"] = json!("E1");
+            let page = json!({"items":[event],"watermark":91,"next_cursor":null});
+            assert!(app.anchor_read(&left, Ok(page)).is_none());
+            Ok(91)
+        }),
+        ("the Timeline's list, of a level that was left", |app| {
+            let query = timeline_read(app)?;
+            app.key(key(KeyCode::Char('i')));
+            app.apply_timeline_read(&query, Ok(timeline("b10", 91..=91)?));
+            assert_eq!(app.timeline_descriptors(), 0, "the scene: not taken in");
+            app.key(key(KeyCode::Esc));
+            Ok(91)
+        }),
+        ("the Timeline's list, taken in", |app| {
+            let query = timeline_read(app)?;
+            app.apply_timeline_read(&query, Ok(timeline("b10", 91..=91)?));
+            app.key(key(KeyCode::Esc));
+            Ok(91)
+        }),
+        ("the Focus, of a target that was left", |app| {
+            let query = focus(app);
+            if let Some(target) = &mut app.focus_target {
+                target.session = "S2".into();
+            }
+            let page = listed(vec![descriptor("b10", 91)], Value::Null)?;
+            let view = crate::focus::fold_focus_pages(&[page], None).expect("a view");
+            app.accept_focus_page(&query, None, Ok(view));
+            assert!(app.focus_view.is_none(), "the scene: not taken in");
+            Ok(91)
+        }),
+    ];
+    let mut red = Vec::new();
+    for (what, way) in ways {
+        let (_dir, mut app, peer) = waiting_full()?;
+        let read = asked(&peer)?;
+        let _ = screen(&app, 120, 30);
+        let newest = way(&mut app)?;
+        let mark = app.transcript.bookmark.as_ref().map(|mark| mark.version);
+        let old = vec![block_event(10, "b10", "STALE body")];
+        answers(&mut app, &peer, read, Ok(old))?;
+        let stale = shown(&app).contains("TALE body");
+        let selected = app.blocks.anchored();
+        if stale || selected.is_some() || mark != u64::try_from(newest).ok() {
+            red.push(format!(
+                "{what}: seen {mark:?} of #{newest}, selected {selected:?}, the old text shown {stale}"
+            ));
+            continue;
+        }
+        assert_eq!(asked(&peer)?.1, newest, "{what}");
+    }
+    assert!(red.is_empty(), "T04PRE-R-150:\n{}", red.join("\n"));
+    Ok(())
+}
+
+/// R-150: the same on the wire, as Codex found it: the exact read and the older page are both on the way.
+#[test]
+fn m4t04_pre_r150_an_older_page_that_finds_no_room_was_seen_before_the_old_answer() -> R {
+    let (_dir, mut app, peer) = waiting_full()?;
+    let exact = asked(&peer)?;
+    let _ = screen(&app, 120, 30);
+    app.key(key(KeyCode::PageUp));
+    let _ = screen(&app, 120, 30);
+    pages::poll(&mut app, &peer.conn);
+    let (mut history, path) = peer.accept()?;
+    assert!(path.contains("order=desc&before_seq=111"), "{path}");
+    app.key(key(KeyCode::PageDown));
+    let _ = screen(&app, 120, 30);
+    let items = vec![
+        block_event(110, "b110", "row 110"),
+        block_event(109, "b10", "NEW-BODY"),
+    ];
+    let page = json!({"items":items,"watermark":150,"next_cursor":"more"});
+    reply(&mut history, 200, page)?;
+    taken_in(&mut app, &peer)?;
+    let old = vec![block_event(10, "b10", "STALE body")];
+    answers(&mut app, &peer, exact, Ok(old))?;
+    assert!(!shown(&app).contains("TALE body"), "{}", shown(&app));
+    let read = asked(&peer)?;
+    assert_eq!(read.1, 109);
+    let new = vec![block_event(109, "b10", "NEW-BODY")];
+    answers(&mut app, &peer, read, Ok(new))?;
+    let m = met(&mut app, "b10");
+    assert_eq!(
+        (m.selected.as_deref(), m.expanded, m.offset),
+        (Some("b10"), true, 1)
+    );
+    assert!(shown(&app).contains("EW-BODY"), "{}", shown(&app));
+    Ok(())
+}
+
+/// R-150: one fact that is seen again asks for nothing, though its read had no answer.
+#[test]
+fn m4t04_pre_r150_a_fact_seen_twice_is_read_once() -> R {
+    let (_dir, mut app, peer) = waiting_full()?;
+    let _old = asked(&peer)?;
+    let query = timeline_read(&mut app)?;
+    app.apply_timeline_read(&query, Ok(timeline("b10", 91..=91)?));
+    app.pages = Default::default();
+    pages::poll(&mut app, &peer.conn);
+    let read = asked(&peer)?;
+    assert_eq!(read.1, 91);
+    answers(&mut app, &peer, read, Err(503))?;
+    for seqs in [91..=91, 90..=90] {
+        app.timeline_changed();
+        let query = app.take_pending_timeline_read().ok_or("no read")?;
+        app.apply_timeline_read(&query, Ok(timeline("b10", seqs)?));
+        asks_nothing(&mut app, &peer, 50);
+    }
+    let mark = app.transcript.bookmark.as_ref();
+    assert_eq!(mark.map(|mark| mark.version), Some(91));
+    Ok(())
+}
+
+/// R-150: what is no version of the block is not one because it was listed: another event that carries its id (the
+/// host's `public.gap`), a block of another Run, and the rows of a detail's sources, which name no version.
+#[test]
+fn m4t04_pre_r150_what_is_no_version_of_the_block_does_not_raise_it() -> R {
+    let mut gap = descriptor("b10", 91);
+    gap["kind"] = json!("public.gap");
+    let mut other = descriptor("b10", 91);
+    other["run_id"] = json!("S");
+    let mut red = Vec::new();
+    for (what, row) in [
+        ("a gap", Some(gap)),
+        ("another Run", Some(other)),
+        ("a detail", None),
+    ] {
+        for on_focus in [false, true] {
+            let (_dir, mut app, peer) = waiting_full()?;
+            let read = asked(&peer)?;
+            match &row {
+                Some(row) if on_focus => {
+                    let query = focus(&mut app);
+                    let page = listed(vec![row.clone()], Value::Null)?;
+                    let view = crate::focus::fold_focus_pages(&[page], None).expect("a view");
+                    app.accept_focus_page(&query, None, Ok(view));
+                }
+                Some(row) => {
+                    let query = timeline_read(&mut app)?;
+                    let page = listed(vec![row.clone()], Value::Null)?;
+                    let fold = crate::timeline::TimelineFold::from_snapshot(&[page]);
+                    app.apply_timeline_read(&query, Ok(fold.expect("a fold")));
+                    app.key(key(KeyCode::Esc));
+                }
+                None => {
+                    let query = timeline_read(&mut app)?;
+                    app.apply_timeline_read(&query, Ok(timeline("", 91..=91)?));
+                    let _ = screen(&app, 120, 30);
+                    app.key(key(KeyCode::Enter));
+                    let query = app.take_pending_timeline_detail().ok_or("no detail")?;
+                    let sources = crate::timeline::detail::DetailSources {
+                        evidence: vec![json!({"evidence_id":"b10","kind":"check"})],
+                        ..Default::default()
+                    };
+                    app.apply_timeline_detail(&query, Ok(sources));
+                    app.key(key(KeyCode::Esc));
+                    app.key(key(KeyCode::Esc));
+                }
+            }
+            let old = vec![block_event(10, "b10", "the body")];
+            answers(&mut app, &peer, read, Ok(old))?;
+            let m = met(&mut app, "b10");
+            if m.selected.as_deref() != Some("b10") || !m.told.is_empty() {
+                red.push(format!("{}, on the Focus {on_focus}", m.met(what)));
+            }
+        }
+    }
+    assert!(red.is_empty(), "T04PRE-R-150:\n{}", red.join("\n"));
+    Ok(())
+}
+
+/// The descriptors held, and the events of the window.
+#[cfg(debug_assertions)]
+fn held(app: &App) -> (u64, u64) {
+    let sample = app.owner_sample([0; 4], (0, 0)).expect("a sample");
+    let resident = |at: usize| sample["resident"][at].as_u64().expect("a count");
+    (resident(0), resident(19))
+}
+
+/// R-152: the room for a page that replaces another is what is there after it: its distinct blocks and the old anchor
+/// that is kept. Not one more is held, and nothing leaves for what is not there.
+#[cfg(debug_assertions)]
+#[test]
+fn m4t04_pre_r152_the_room_for_a_replacing_page_is_what_is_there_after_it() -> R {
+    let mut red = Vec::new();
+    // The page, and how many events leave the window for it.
+    for (what, page, leave) in [
+        ("as many others", timeline("", 1..=20)?, 1),
+        ("one fewer", timeline("", 2..=20)?, 0),
+        ("the anchor among them", timeline("", 11..=40)?, 10),
+        ("one block many times", timeline("other", 1..=40)?, 0),
+    ] {
+        let (_dir, mut app) = app()?;
+        app.set_transcript_capacity(100);
+        let rows = (101..=200).map(|n| block_event(n, &format!("b{n}"), &format!("row {n}")));
+        app.install_window(window(200, rows.collect()));
+        let _ = screen(&app, 120, 30);
+        let query = timeline_read(&mut app)?;
+        app.apply_timeline_read(&query, Ok(timeline("", 21..=40)?));
+        let _ = screen(&app, 120, 30);
+        super::timeline_view::tests::anchor::queue_seek(&mut app, true);
+        let query = app.take_pending_timeline_read().ok_or("no page read")?;
+        app.key(key(KeyCode::Esc));
+        let _ = screen(&app, 120, 30);
+        app.key(key(KeyCode::PageUp));
+        let read = body_rows(&screen(&app, 120, 30));
+        let before = held(&app);
+        assert_eq!(before, (100, 80), "the scene: {what}");
+        app.apply_timeline_read(&query, Ok(page));
+        let after = held(&app);
+        if after.0 > 100 || after.1 != before.1 - leave {
+            red.push(format!("{what}: {before:?} -> {after:?}, to leave {leave}"));
+        }
+        assert_eq!(body_rows(&screen(&app, 120, 30)), read, "{what}");
+    }
+    assert!(red.is_empty(), "T04PRE-R-152:\n{}", red.join("\n"));
+    Ok(())
+}
+
+/// The Run that is attached is chosen in the Resume picker, and its window comes back.
+fn resumed(app: &mut App, peer: &Peer, next: feed::Window) -> R {
+    app.list(&[json!({"run_id":"R","state":"RUNNING","created_at":"2026-12-27T20:00:00Z"})]);
+    let _ = screen(app, 120, 30);
+    palette(app, Action::Resume);
+    app.key(key(KeyCode::Enter));
+    let requests = app.take_held_requests();
+    let [(_, Request::Attach(run))] = requests.as_slice() else {
+        return Err(format!("the scene: {requests:?}").into());
+    };
+    // As `attach_to` does it.
+    app.attach(run, "RUNNING");
+    app.projection(&next.snapshot);
+    app.mark_stale();
+    app.install_window(next);
+    pages::poll(app, &peer.conn);
+    Ok(())
+}
+
+/// R-155: to attach the Run that is attached is a renewed attachment: the bookmark waits on, and is read once more.
+#[test]
+fn m4t04_pre_r155_the_same_run_attached_again_keeps_the_bookmark() -> R {
+    let failed = || -> R<_> {
+        let (dir, mut app, peer) = waiting(2, vec![block_event(30, "b30", "tail")], 30)?;
+        let read = asked(&peer)?;
+        answers(&mut app, &peer, read, Err(503))?;
+        Ok((dir, app, peer))
+    };
+    let back = |app: &mut App, what: &str| {
+        let m = met(app, "b10");
+        assert_eq!(
+            (m.selected.as_deref(), m.expanded, m.offset),
+            (Some("b10"), true, 2),
+            "T04PRE-R-155 {}",
+            m.met(what)
+        );
+    };
+    // Its window has the block.
+    let (_dir, mut app, peer) = failed()?;
+    let next = window(40, vec![block_event(40, "b10", "back again")]);
+    resumed(&mut app, &peer, next)?;
+    back(&mut app, "in the window");
+    // The block that is selected when the Run is attached again is a bookmark as at any renewal.
+    let next = window(50, vec![block_event(50, "b10", "and again")]);
+    resumed(&mut app, &peer, next)?;
+    back(&mut app, "it was selected");
+    // Its window does not have it: it may be read again.
+    let (_dir, mut app, peer) = failed()?;
+    let next = window(40, vec![block_event(40, "b40", "tail")]);
+    resumed(&mut app, &peer, next)?;
+    let read = asked(&peer)?;
+    assert_eq!(read.1, 10);
+    let old = vec![block_event(10, "b10", "the body")];
+    answers(&mut app, &peer, read, Ok(old))?;
+    back(&mut app, "read again");
+    // Another Run ends it, though a block is selected.
+    app.attach("S", "RUNNING");
+    assert!(app.transcript.bookmark.is_none(), "another Run");
     Ok(())
 }
