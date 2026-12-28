@@ -1055,7 +1055,7 @@ class Complete(unittest.TestCase):
     """S2D1-R-150, R-151: a judge never passes, and never raises, on facts that are not all there and typed."""
     GOOD = ((enospc.judge_log_rotation, _pass_rotation()), (enospc.judge_reference, _reference()),
             (enospc.judge_low_space, _low()), (enospc.judge_range, _range()),
-            (enospc.judge_log_failure, {'line': World.log_failed, 'healthz': 200}),
+            (enospc.judge_log_failure, {'line': World.log_failed, 'in_time': True, 'healthz': 200}),
             (enospc.judge_step_times, {'steps_s': {name: 1.0 for name in enospc.PHASE_STEPS}}))
 
     # Facts that are typed and all there, and that fail for what they say.
@@ -1299,12 +1299,13 @@ class LogFailure(unittest.TestCase):
 
     def test_s4_the_log_failure_is_the_product_s_own_line_and_the_host_lives(self):
         judge = enospc.judge_log_failure
-        self.assertEqual(judge({'line': World.log_failed, 'healthz': 200})['status'], 'PASS')
-        self.assertEqual(_codes(judge({'line': World.log_failed, 'healthz': 0})), ['HOST_DIED'])
+        self.assertEqual(judge({'line': World.log_failed, 'in_time': True, 'healthz': 200})['status'], 'PASS')
+        self.assertEqual(_codes(judge({'line': World.log_failed, 'in_time': True, 'healthz': 0})), ['HOST_DIED'])
+        self.assertEqual(_codes(judge({'line': World.log_failed, 'in_time': False, 'healthz': 200})), ['LOG_FAILURE_ABSENT'])
         for line in (None, World.log_failed.replace('No space left on device (os error 28)', 'Disk quota exceeded (os error 122)'),
                      'hoh host: diagnostic log failed: No sp'):
             with self.subTest(line=line):
-                self.assertEqual(_codes(judge({'line': line, 'healthz': 200})), ['LOG_FAILURE_ABSENT'])
+                self.assertEqual(_codes(judge({'line': line, 'in_time': True, 'healthz': 200})), ['LOG_FAILURE_ABSENT'])
 
     def test_s4_the_host_s_log_fails_on_the_full_disk_and_the_file_is_readable_again(self):
         world = World(self)
@@ -1325,6 +1326,38 @@ class LogFailure(unittest.TestCase):
                 self.assertEqual((rec['status'], rec['reason']), ('FAIL', 'LOG_FAILURE_ABSENT'))
                 self.assertEqual(len(world.unread), enospc_round.LOG_REQUESTS)
                 self.assertEqual(rec['reference']['status'], 'PASS')
+
+    def test_s4_a_line_of_the_fill_itself_is_no_evidence(self):
+        """T10S4A-R-105: the log failed while the disk still took bytes: before the mark, so it says nothing."""
+        world, fill = World(self), enospc_round.Round._fill
+        world.log_left = None
+
+        def before_full(task, name, leave=None):
+            if name == 'full':
+                self.assertGreater(world.disk.available(), 0)
+                with world.stderr_file.open('ab') as fh:
+                    fh.write(World.log_failed.encode() + b'\n')
+            return fill(task, name, leave)
+        with mock.patch.object(enospc_round.Round, '_fill', before_full):
+            rec = world.round(LOG_WAIT_S=0.05)
+        self.assertEqual((rec['status'], rec['reason']), ('FAIL', 'LOG_FAILURE_ABSENT'))
+
+    def test_s4_a_line_first_seen_after_its_wait_is_no_evidence(self):
+        """T10S4A-R-105: the bounded observation decides; the line comes with the look after it."""
+        world, look = World(self), enospc_round.Round._log_failed
+        world.log_left, looks = None, []
+
+        def late(task):
+            if len(world.unread) == enospc_round.LOG_REQUESTS and not look(task):
+                looks.append(None)
+                if len(looks) == 3:       # after the requests' own look and the first of the wait
+                    time.sleep(0.1)
+                    with world.stderr_file.open('ab') as fh:
+                        fh.write(World.log_failed.encode() + b'\n')
+            return look(task)
+        with mock.patch.object(enospc_round.Round, '_log_failed', late):
+            rec = world.round(LOG_WAIT_S=0.02)
+        self.assertEqual((rec['status'], rec['reason']), ('FAIL', 'LOG_FAILURE_ABSENT'))
 
     def test_s4_the_file_is_readable_again_when_an_answer_does_not_come(self):
         world = World(self)

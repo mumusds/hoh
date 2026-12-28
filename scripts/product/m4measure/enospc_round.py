@@ -281,8 +281,9 @@ class Round:
     def full_disk(self):
         import private
         self.stderr = self.service.p.runtime / private.host_unit(self.project).replace('.service', '.stderr')
-        self.said = self.stderr.stat().st_size
         filled = self._fill('full')
+        # The mark of log_failure: only what the host says once the disk is proven full counts (T10S4A-R-105).
+        self.said = self.stderr.stat().st_size if filled['errno'] == errno.ENOSPC else None
         self.sent['full'] = self._send('SendInput', 'full_disk', self.survivor)
         after = {path.name: {'sha256': enospc._sha256(path), 'bytes': path.stat().st_size}
                  for path in (self.project / '.hoh').glob('host.log*')}
@@ -303,7 +304,9 @@ class Round:
         return 200 if alive else 0
 
     def _log_failed(self):
-        """The host's word, since the fill began, that its log failed: its unit's stderr is outside the full disk."""
+        """The host's word, since the disk was full, that its log failed: its unit's stderr is outside the full disk."""
+        if self.said is None:
+            return None
         said = self.stderr.read_bytes()[self.said:].decode(errors='replace').splitlines()
         return next((line for line in said if line.startswith('hoh host: diagnostic log failed')), None)
 
@@ -324,8 +327,14 @@ class Round:
         finally:
             os.chmod(file, mode)
         within = Deadline.after(LOG_WAIT_S).earliest(self.work)
-        within.wait(lambda: self._log_failed() == enospc.LOG_FAILED, 0.05)
-        self._judge('log_failure', enospc.judge_log_failure, {'line': self._log_failed(), 'healthz': self._healthz()})
+        looks = []
+
+        def seen():
+            looks.append(self._log_failed())
+            return looks[-1] == enospc.LOG_FAILED
+        got = within.wait(seen, 0.05)   # this one observation decides: no look after it (T10S4A-R-105)
+        self._judge('log_failure', enospc.judge_log_failure,
+                    {'line': looks[-1], 'in_time': got.ok, 'healthz': self._healthz()})
 
     def recover(self):
         self._discard()

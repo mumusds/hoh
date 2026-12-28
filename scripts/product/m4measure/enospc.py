@@ -422,11 +422,12 @@ def judge_range(facts) -> list:
 LOG_FAILED = f'hoh host: diagnostic log failed: {os.strerror(errno.ENOSPC)} (os error {errno.ENOSPC}); stderr restored'
 
 
-@_judge({'line': {str, None}, 'healthz': int})
+@_judge({'line': {str, None}, 'in_time': bool, 'healthz': int})
 def judge_log_failure(facts) -> list:
-    """S4 R3.8: a write of the host's own log failed on the full disk, in the product's own words; the host lives."""
+    """S4 R3.8: a write of the host's own log failed on the full disk, in the product's own words, seen within the bounded
+    wait for it; the host lives."""
     failures = []
-    if facts['line'] != LOG_FAILED:
+    if facts['line'] != LOG_FAILED or not facts['in_time']:
         failures.append({'code': 'LOG_FAILURE_ABSENT', 'detail': facts['line']})
     if facts['healthz'] != 200:
         failures.append({'code': 'HOST_DIED', 'detail': f'healthz {facts["healthz"]}'})
