@@ -181,6 +181,84 @@ fn inherited() -> R<Option<Value>> {
     Ok(Some(serde_json::from_slice(&out.stdout)?))
 }
 
+/// The device and inode of a lock file.
+fn lock_id(path: &Value) -> R<Value> {
+    use std::os::unix::fs::MetadataExt as _;
+    let file = std::fs::metadata(path.as_str().ok_or("lock path")?)?;
+    Ok(json!({"dev": file.dev(), "ino": file.ino()}))
+}
+
+/// What the child's wrapper.json must say.
+fn busy_checks(record: &Value, _pair: &Value, cap: f64) -> Value {
+    json!({
+        "reason_busy": record["reason"] == "MEASUREMENT_BUSY",
+        "load_started_0": record["load_started"] == 0,
+        "waited_within_cap": record["waited_s"].as_f64().is_some_and(|w| w <= cap + 0.5),
+    })
+}
+
+/// S4 R3.6: the joint round's child was refused before any lock (another test's preparation scope was loaded), and the
+/// subcase passed. Only a refusal by the pair the parent holds, after the whole wait, proves the contention.
+#[test]
+fn m4_busy_counts_only_a_refusal_by_the_pair() -> R {
+    let pair = json!({"slot": {"dev": 2050, "ino": 7}, "measure": {"dev": 29, "ino": 9}});
+    let slot =
+        json!({"lock": "slot", "dev": 2050, "ino": 7, "acquired_mono": null, "waited_s": 30.0});
+    let record = |changes: Value| {
+        let mut r = json!({"reason": "MEASUREMENT_BUSY", "load_started": 0, "waited_s": 30.0, "admission": [slot]});
+        for (key, value) in changes.as_object().into_iter().flatten() {
+            r[key] = value.clone();
+        }
+        r
+    };
+    let counts = |r: &Value| -> R<bool> {
+        let checks = busy_checks(r, &pair, 30.0);
+        Ok(checks
+            .as_object()
+            .ok_or("checks")?
+            .values()
+            .all(|ok| ok == &json!(true)))
+    };
+    let with = |changes: Value| {
+        let mut lock = slot.clone();
+        for (key, value) in changes.as_object().into_iter().flatten() {
+            lock[key] = value.clone();
+        }
+        record(json!({"admission": [lock]}))
+    };
+    assert!(counts(&record(json!({})))?);
+    assert!(counts(&record(json!({"waited_s": 29.95})))?);
+    let mut taken = slot.clone();
+    taken["acquired_mono"] = json!(5.0);
+    let measure =
+        json!({"lock": "measure", "dev": 29, "ino": 9, "acquired_mono": null, "waited_s": 30.0});
+    assert!(counts(&record(
+        json!({"admission": [taken.clone(), measure]})
+    ))?);
+    for (name, refused) in [
+        // The joint round's wrapper.json (jointround1/kept, 2026-12-25).
+        (
+            "a loaded preparation scope",
+            record(json!({"classes": ["prepare_residue"], "admission": null, "waited_s": 0})),
+        ),
+        (
+            "a residue found with both locks held",
+            record(json!({"classes": ["prepare_residue"]})),
+        ),
+        ("no attempt", record(json!({"admission": []}))),
+        ("the registry", with(json!({"lock": "registry"}))),
+        ("another inode", with(json!({"ino": 8}))),
+        ("another device", with(json!({"dev": 29}))),
+        ("a lock it took", record(json!({"admission": [taken]}))),
+        ("too short a wait", record(json!({"waited_s": 29.949}))),
+        ("a wait over the cap", record(json!({"waited_s": 30.001}))),
+        ("a start", record(json!({"load_started": 1}))),
+    ] {
+        assert!(!counts(&refused)?, "{name}: {refused}");
+    }
+    Ok(())
+}
+
 #[test]
 fn test_064_01_busy() -> R {
     let context = inherited()?;
@@ -193,6 +271,13 @@ fn test_064_01_busy() -> R {
         None
     } else {
         Some(FixtureHold::take(&fixture)?)
+    };
+    let pair = match &context {
+        Some(c) if gate => {
+            json!({"slot": lock_id(&c["slot"]["path"])?, "measure": lock_id(&c["measure"]["path"])?})
+        }
+        _ => json!({"slot": lock_id(&json!(fixture.join("slot.lock")))?,
+                    "measure": lock_id(&json!(fixture.join("measure.lock")))?}),
     };
     let mut args: Vec<String> = vec![
         "exclusive".into(),
@@ -220,15 +305,18 @@ fn test_064_01_busy() -> R {
     raw.push(out_dir.join("wrapper.json"));
     raw.push(out_dir.join("busy.json"));
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let checks = json!({
+    let mut checks = busy_checks(&record, &pair, cap);
+    let more = json!({
         "exit_78": out.status.code() == Some(78),
-        "reason_busy": record["reason"] == "MEASUREMENT_BUSY" && stderr.contains("MEASUREMENT_BUSY"),
-        "load_started_0": record["load_started"] == 0 && !marker.exists(),
-        "waited_within_cap": record["waited_s"].as_f64().is_some_and(|w| w <= cap + 0.5),
+        "stderr_says_busy": stderr.contains("MEASUREMENT_BUSY"),
+        "no_start_marker": !marker.exists(),
         "elapsed_within_cap": elapsed <= Duration::from_secs_f64(cap + 10.0),
         "gate_flag": record["gate"] == gate,
         "inherited_context_still_verifies": !gate || inherited()?.is_some(),
     });
+    for (name, ok) in more.as_object().ok_or("more")? {
+        checks[name] = ok.clone();
+    }
     place.record(
         "busy",
         &json!({
