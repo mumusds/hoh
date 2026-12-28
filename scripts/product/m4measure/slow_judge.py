@@ -231,11 +231,11 @@ def _same_events(streams, a, e):
 
 def _own(frame, run, attempt=None, task=None, **where):
     """An event that is used as a proof is this Run's by its own word, and, where it is an Attempt's, that Attempt's and its Task's:
-    by every name of the three that it carries, at its top and in its payload (the shapes: commands.rs sse_event_json)."""
+    by every name of the three that it carries, at its top and in its payload (the shapes: commands.rs sse_event_json). One that
+    is the Run's alone names no Attempt and no Task, not even another's."""
     event, payload = frame.event, frame.event['payload']
-    names = dict(run_id=run) if attempt is None else dict(run_id=run, attempt_id=attempt, task_id=task)
     for said, must in ((event, ('run_id', 'attempt_id')), (payload, ('attempt_id', 'task_id'))):
-        for field, name in names.items():
+        for field, name in dict(run_id=run, attempt_id=attempt, task_id=task).items():
             if (field in must or field in said) and said.get(field) != name:
                 _bad('FOREIGN', **where, kind=event['kind'], field=field, seq=frame.seq)
 

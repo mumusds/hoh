@@ -419,7 +419,8 @@ class SlowJudge(unittest.TestCase):
             forged = [*whole[:i], dict(whole[i], payload=payload), *whole[i + 1:]]
             self.refused(Made(lists=dict.fromkeys(('fast', 'slow', 'reference'), forged)), 'CONTENT_MISMATCH', k=900)
         foreign = [*whole[:i], dict(whole[i], attempt_id='a-other'), *whole[i + 1:]]
-        self.refused(Made(lists=dict.fromkeys(('fast', 'slow', 'reference'), foreign)), 'FOREIGN', source='load', field='attempt_id')
+        self.refused(Made(lists=dict.fromkeys(('fast', 'slow', 'reference'), foreign)), 'FOREIGN', source='load', field='attempt_id',
+                     seq=whole[i]['seq'])
 
     # -- the raw records themselves -------------------------------------------------------------------------------------------
     def test_a_missing_or_broken_file_is_no_observation(self):
@@ -821,7 +822,8 @@ class SlowSteer(unittest.TestCase):
             for place in ('top', 'payload'):
                 named = whole[i] if place == 'top' else whole[i]['payload']
                 for field in ('run_id', 'attempt_id', 'task_id'):
-                    for other in ('another', None, 'gone') if named.get(field) else ():
+                    # A name that is not there today, or is null, is one that no other may come to stand in (R-191).
+                    for other in ('another', None, 'gone') if named.get(field) else ('another',):
                         if other == 'gone' and (place, field) == ('payload', 'run_id'):
                             continue
                         with self.subTest(kind, place=place, field=field, other=other):
@@ -833,7 +835,7 @@ class SlowSteer(unittest.TestCase):
                                 del held[field]
                             got = judged(i, made)
                             self.assertEqual((got['status'], got.get('reason')), ('FAIL', 'OBSERVATION_INVALID'), str(got)[:300])
-        self.assertEqual(len({*tried}), 26)
+        self.assertEqual(len({*tried}), 8 * 2 * 3)
 
     def test_the_tracking_that_the_release_was_given_on_is_the_replays(self):
         self.assertEqual(self.judged()['status'], 'PASS')

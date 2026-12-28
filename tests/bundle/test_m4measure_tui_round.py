@@ -2,7 +2,7 @@
 its place, preconditions, cleanup and record (tui_round.py, measure.py) with every start faked. The product side of the same
 code runs in crates/hoh-app/tests/m4measure_tui.rs's component row; the million-event round itself is the lead's. Nothing
 here is measurement evidence, and no test name carries a TEST id."""
-import ast, contextlib, hashlib, http.server, io, itertools, json, os, re, signal, socket, subprocess, sys, tempfile, threading, time, types, unittest
+import ast, contextlib, copy, hashlib, http.server, io, itertools, json, os, re, signal, socket, subprocess, sys, tempfile, threading, time, types, unittest
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
@@ -951,8 +951,24 @@ class T10S3Slow(unittest.TestCase):
                    ident=dict(burst=3, run_id=RUN, task_id=RUN + '-slow', attempt_id=SLOW_ATTEMPT))
         (self.chain.agent / 't10-slow.jsonl').write_text(json.dumps(row) + '\n')
         self.chain.host['cgroup'] = place.rsplit('/', 1)[0] or '/'
-        self.host.add('attempt.tracking', dict(dict(attempt_id=SLOW_ATTEMPT, tracking='cgroup', cgroup=own), **tracked))
+        self.of_the_load('attempt.tracking', **dict(dict(tracking='cgroup', cgroup=own), **tracked))
         return row
+
+    def of_the_load(self, kind, **payload):
+        """An event of the pair's load as the host's page has it: its Attempt at the top and in the payload, its Task there."""
+        self.host.add(kind, dict(dict(attempt_id=SLOW_ATTEMPT, task_id=RUN + '-slow'), **payload), SLOW_ATTEMPT)
+
+    def misnamed(self):
+        """The last event as it would be with one of its names another's or gone: (what, that event)."""
+        kept = self.host.events[-1]
+        for place, field in (('top', 'attempt_id'), ('payload', 'attempt_id'), ('payload', 'task_id')):
+            for other in ('another', None, 'gone'):
+                made = copy.deepcopy(kept)
+                held = made if place == 'top' else made['payload']
+                held[field] = other
+                if other == 'gone':
+                    del held[field]
+                yield (place, field, other), made
 
     def test_s3a_the_pairs_load_is_a_task_of_its_own_and_touches_no_file_of_the_measured_bursts(self):
         chain = self.chain
@@ -970,10 +986,11 @@ class T10S3Slow(unittest.TestCase):
                          dict(run=RUN, attempt=SLOW_ATTEMPT, burst=3, **row['process']))
         ledger = [[1, 70, 71, 72]]
         (chain.agent / 't10-slow.json').write_text(json.dumps(ledger))
+        self.of_the_load('attempt.moved', to='RUNNING')
         with mock.patch.object(sys.modules['tui_setup'], 'END_S', 0.3), self.assertRaises(setup.StepFailed) as unsettled:
             finish()                                             # it is there whole, and its Attempt has not settled
         self.assertEqual(unsettled.exception.step, 'settled')
-        self.host.add('attempt.moved', dict(attempt_id=SLOW_ATTEMPT, to='SETTLED'))
+        self.of_the_load('attempt.moved', to='SETTLED')
         got = finish()
         self.assertEqual((got['asked'], got['record'], got['ledger']), (self.design, row, ledger))
         self.assertEqual((got['seen']['process']['pid'], got['seen']['under_attempt'], got['seen']['measured_program']),
@@ -1028,8 +1045,49 @@ class T10S3Slow(unittest.TestCase):
         self.assertEqual(asked.count('attempt.tracking'), 1)
         tracked = self.host.events[-1]
         (chain.agent / 't10-slow.json').write_text('[]')
-        self.host.add('attempt.moved', dict(attempt_id=SLOW_ATTEMPT, to='SETTLED'), SLOW_ATTEMPT)
+        self.of_the_load('attempt.moved', to='SETTLED')
         self.assertEqual(finish()['seen']['tracking'], dict(seq=tracked['seq'], cgroup=tracked['payload']['cgroup']))
+
+    def test_s3a_the_tracking_of_the_load_names_it_everywhere_or_nothing_is_let_go(self):
+        # T10S3P5-R-190: a row that says this Attempt in one place and another, no one or another Task in the next is no proof.
+        chain = self.chain
+        chain.cut_events()
+        self.running()
+        self.ready()
+        tried = 0
+        for what, row in list(self.misnamed()):
+            self.host.events[-1] = row
+            for name in ('t10-slow-burst', 't10-slow.release'):
+                (chain.agent / name).unlink(missing_ok=True)
+            with self.subTest(what):
+                tried += 1
+                with self.assertRaises(setup.StepFailed) as refused:
+                    chain.slow_load(self.design)
+                self.assertEqual(refused.exception.step, 'identity')
+                self.assertFalse((chain.agent / 't10-slow.release').exists(), 'it was let go')
+        self.assertEqual(tried, 9)
+
+    def test_s3a_the_end_of_the_load_names_it_everywhere_or_it_is_none(self):
+        chain = self.chain
+        chain.cut_events()
+        self.running()
+        self.ready()
+        _attempt, finish = chain.slow_load(self.design)
+        (chain.agent / 't10-slow.json').write_text('[]')
+        self.of_the_load('attempt.moved', to='SETTLED')
+        whole, tried = self.host.events[-1], 0
+        for what, row in list(self.misnamed()):
+            self.host.events[-1] = row
+            with self.subTest(what):
+                tried += 1
+                with self.assertRaises(setup.StepFailed) as refused:
+                    finish()
+                self.assertEqual(refused.exception.step, 'identity')
+        self.assertEqual(tried, 9)
+        # Another Attempt's end is not this one's, and says nothing against it.
+        self.host.events[-1] = whole
+        self.host.add('attempt.moved', dict(attempt_id='late', task_id=RUN + '-append', to='SETTLED'), 'late')
+        self.assertEqual(finish()['ledger'], [])
 
     def test_s3a_the_load_of_another_task_is_not_let_go(self):
         self.chain.cut_events()

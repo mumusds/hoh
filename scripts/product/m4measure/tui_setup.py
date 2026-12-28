@@ -552,6 +552,13 @@ class CloneChain(setup.Chain):
         return [e for e in self.matching('attempt.moved', self.run_id)
                 if e['payload']['attempt_id'] == attempt and e['payload']['to'] == 'SETTLED']
 
+    def of_the_load(self, kind, attempt, task):
+        """The events of the slow load's Attempt. One that has its name at the top or in the payload has it in both, and its Task."""
+        rows = [e for e in self.matching(kind, self.run_id) if attempt in (e.get('attempt_id'), e['payload'].get('attempt_id'))]
+        check('identity', all((e.get('attempt_id'), e['payload'].get('attempt_id'), e['payload'].get('task_id')) == (attempt, attempt, task)
+                              for e in rows), f"{kind} of the slow load names another Attempt or Task")
+        return rows
+
     def under_host(self, tracking):
         """This Attempt is tracked by a cgroup below the live host's."""
         return tracking.get('tracking') == 'cgroup' and candidate_readback.under(
@@ -639,7 +646,8 @@ class CloneChain(setup.Chain):
         except OSError as exc:
             check('agent', False, f'the load\'s process was not read: {type(exc).__name__}')
         at = time.monotonic_ns()
-        rows = [e for e in self.matching('attempt.tracking', self.run_id) if e['payload'].get('attempt_id') == attempt]
+        rows = [e for e in self.matching('attempt.tracking', self.run_id) if e['payload'].get('attempt_id') == attempt] \
+            if task is None else self.of_the_load('attempt.tracking', attempt, task)
         tracked = [e['payload'].get('cgroup') for e in rows]
         measured, ident = Path(self.m4_measure).stat(), record['ident']
         under = len(tracked) == 1 and (str(own) == str(tracked[0]) or candidate_readback.under(str(own), str(tracked[0])))
@@ -701,7 +709,8 @@ class CloneChain(setup.Chain):
 
         def finish():
             self.wait('ledger', "the slow load's ledger", ledger.exists, END_S)
-            self.wait('settled', 'the end of its Attempt', lambda: self.settled(attempt), END_S)
+            self.wait('settled', 'the end of its Attempt', lambda: [
+                e for e in self.of_the_load('attempt.moved', attempt, ready['task_id']) if e['payload']['to'] == 'SETTLED'], END_S)
             return dict(asked=load, seen=seen, record=record(), ledger=json.loads(ledger.read_text()))
         return attempt, finish
 
