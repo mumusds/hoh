@@ -568,7 +568,8 @@ class Stimuli(unittest.TestCase):
             chain.hold_review()
             sent = []
             chain.snapshot = lambda run: dict(revision=10)
-            chain.http = lambda method, path, body: sent.append((method, path, body)) or (202, {})
+            chain.http = lambda method, path, body: sent.append((method, path, body)) or (
+                202, dict(command_id=body['command_id'], run_id=body['run_id'], revision=11, status='ACCEPTED'))
             for n in (1, 2):
                 root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='t10s3k5-')))
                 size = SIZES[n-1]
