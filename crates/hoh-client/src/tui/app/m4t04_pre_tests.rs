@@ -1170,14 +1170,14 @@ fn m4t04_pre_r101_a_version_that_never_was_in_the_window_was_seen() -> R {
         } else if named == "Focus" {
             let query = focus(&mut app);
             // A text without an object is no block of the Workspace until its event comes.
-            let page = listed(vec![descriptor("b10", 91)], Value::Null)?;
-            let view = crate::focus::fold_focus_pages(&[page], None).expect("a view");
+            let view = focus_read(&peer, &query, vec![descriptor("b10", 91)])?;
             app.accept_focus_page(&query, None, Ok(view));
             assert!(!app.blocks.knows("b10"));
         } else {
             palette(&mut app, Action::Timeline);
             let query = app.take_pending_timeline_read().ok_or("no read")?;
-            app.apply_timeline_read(&query, Ok(timeline("b10", 91..=91)?));
+            let fold = list_read(&peer, &query, vec![descriptor("b10", 91)])?;
+            app.apply_timeline_read(&query, Ok(fold));
             app.key(key(KeyCode::Esc));
         }
         let old = vec![block_event(10, "b10", "STALE body")];
@@ -1201,8 +1201,10 @@ fn m4t04_pre_r101_an_older_version_that_a_page_brings_selects_nothing() -> R {
     app.install_window(came_back);
     palette(&mut app, Action::Timeline);
     let query = app.take_pending_timeline_read().ok_or("no read")?;
-    app.apply_timeline_read(&query, Ok(timeline("b10", 91..=91)?));
+    let fold = list_read(&peer, &query, vec![descriptor("b10", 91)])?;
+    app.apply_timeline_read(&query, Ok(fold));
     app.key(key(KeyCode::Esc));
+    pages::poll(&mut app, &peer.conn);
     let _ = screen(&app, 120, 30);
     app.key(key(KeyCode::PageUp));
     let query = app.history_query().ok_or("the scene: an older page")?;
@@ -1563,6 +1565,53 @@ fn descriptor(id: &str, seq: i64) -> Value {
         "summary":format!("listed {seq}"),"refs":[]})
 }
 
+/// The host answers the one request of `read`, a reader on its own thread, with `doc`: what it hands on.
+fn over_the_wire<T: Send>(
+    peer: &Peer,
+    read: impl FnOnce(&crate::client::HostInfo) -> T + Send,
+    doc: Value,
+) -> R<T> {
+    let host = peer.conn.host();
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || read(&host));
+        let (mut socket, _) = peer.accept()?;
+        reply(&mut socket, 200, doc)?;
+        Ok(reader.join().map_err(|_| "the reader")?)
+    })
+}
+
+fn page_of(items: Vec<Value>, h: i64) -> Value {
+    json!({"items":items,"watermark":h,"next_cursor":null})
+}
+
+/// The Focus's reader gets the list `items`.
+fn focus_read(
+    peer: &Peer,
+    query: &crate::focus::FocusQuery,
+    items: Vec<Value>,
+) -> R<crate::focus::FocusView> {
+    let read = |host: &_| crate::focus::focus_page(host, query, None);
+    Ok(over_the_wire(peer, read, page_of(items, 200))??)
+}
+
+/// The Timeline's reader gets the list `items`.
+fn list_read(
+    peer: &Peer,
+    query: &crate::timeline::TimelineQuery,
+    items: Vec<Value>,
+) -> R<crate::timeline::TimelineFold> {
+    let read = |host: &_| crate::timeline::load_timeline(host, query);
+    Ok(over_the_wire(peer, read, page_of(items, 200))??)
+}
+
+/// The reader of event pages gets `items`, pinned at `h`.
+fn events_read(peer: &Peer, h: i64, items: Vec<Value>) -> R<Value> {
+    let read = |host: &_| feed::event_page(host, "R", h, "limit=3").map_err(|e| e.message);
+    let mut page = page_of(items, h);
+    page["next_cursor"] = json!("more");
+    Ok(over_the_wire(peer, read, page)??)
+}
+
 fn listed(items: Vec<Value>, more: Value) -> R<hoh_core::persistence::TimelinePage> {
     let page = json!({"watermark":200,"next_cursor":more,"items":items});
     Ok(serde_json::from_value(page)?)
@@ -1794,9 +1843,9 @@ fn timeline_read(app: &mut App) -> R<crate::timeline::TimelineQuery> {
 /// not shown, the newest one is read.
 #[test]
 fn m4t04_pre_r150_a_version_that_came_was_seen_whatever_became_of_it() -> R {
-    type Way = fn(&mut App) -> R<i64>;
+    type Way = fn(&mut App, &Peer) -> R<i64>;
     let ways: [(&str, Way); 6] = [
-        ("live, refused", |app| {
+        ("live, refused", |app, _| {
             app.key(key(KeyCode::PageUp));
             let _ = screen(app, 120, 30);
             // The older page of that step is not this scene's.
@@ -1806,7 +1855,7 @@ fn m4t04_pre_r150_a_version_that_came_was_seen_whatever_became_of_it() -> R {
             assert!(!app.transcript.has(191), "the scene: refused");
             Ok(191)
         }),
-        ("a history page, behind a refused one", |app| {
+        ("a history page, behind a refused one", |app, peer| {
             app.key(key(KeyCode::PageUp));
             let _ = screen(app, 120, 30);
             let query = app.history_query().ok_or("no older page")?;
@@ -1819,44 +1868,56 @@ fn m4t04_pre_r150_a_version_that_came_was_seen_whatever_became_of_it() -> R {
                 block_event(109, "b10", "NEW-BODY"),
                 block_event(108, "b10", "between"),
             ];
-            app.install_history(json!({"items":items,"next_cursor":"more"}), &query);
+            app.install_history(events_read(peer, query.h, items)?, &query);
             assert!(!app.transcript.has(110) && !app.transcript.has(109));
             Ok(109)
         }),
-        ("the page around an anchor that waits no more", |app| {
-            let mark = app.transcript.bookmark.clone().ok_or("no bookmark")?;
-            let mut left = mark.clone();
-            left.anchor.block_id = "entity:test:E1".into();
-            left.version = 91;
-            let mut event = block_event(91, "b10", "NEW-BODY");
-            event["kind"] = json!("evidence.recorded");
-            event["payload"]["kind"] = json!("check");
-            event["payload"]["evidence_id"] = json!("E1");
-            let page = json!({"items":[event],"watermark":91,"next_cursor":null});
-            assert!(app.anchor_read(&left, Ok(page)).is_none());
-            Ok(91)
-        }),
-        ("the Timeline's list, of a level that was left", |app| {
+        (
+            "the page around an anchor that waits no more",
+            |app, peer| {
+                let mark = app.transcript.bookmark.clone().ok_or("no bookmark")?;
+                let mut left = mark.clone();
+                left.anchor.block_id = "entity:test:E1".into();
+                left.version = 91;
+                let mut event = block_event(91, "b10", "NEW-BODY");
+                event["kind"] = json!("evidence.recorded");
+                event["payload"]["kind"] = json!("check");
+                event["payload"]["evidence_id"] = json!("E1");
+                let mut page = events_read(peer, 91, vec![event])?;
+                page["next_cursor"] = Value::Null;
+                assert!(app.anchor_read(&left, Ok(page)).is_none());
+                Ok(91)
+            },
+        ),
+        (
+            "the Timeline's list, of a level that was left",
+            |app, peer| {
+                let query = timeline_read(app)?;
+                app.key(key(KeyCode::Char('i')));
+                app.apply_timeline_read(
+                    &query,
+                    Ok(list_read(peer, &query, vec![descriptor("b10", 91)])?),
+                );
+                assert_eq!(app.timeline_descriptors(), 0, "the scene: not taken in");
+                app.key(key(KeyCode::Esc));
+                Ok(91)
+            },
+        ),
+        ("the Timeline's list, taken in", |app, peer| {
             let query = timeline_read(app)?;
-            app.key(key(KeyCode::Char('i')));
-            app.apply_timeline_read(&query, Ok(timeline("b10", 91..=91)?));
-            assert_eq!(app.timeline_descriptors(), 0, "the scene: not taken in");
+            app.apply_timeline_read(
+                &query,
+                Ok(list_read(peer, &query, vec![descriptor("b10", 91)])?),
+            );
             app.key(key(KeyCode::Esc));
             Ok(91)
         }),
-        ("the Timeline's list, taken in", |app| {
-            let query = timeline_read(app)?;
-            app.apply_timeline_read(&query, Ok(timeline("b10", 91..=91)?));
-            app.key(key(KeyCode::Esc));
-            Ok(91)
-        }),
-        ("the Focus, of a target that was left", |app| {
+        ("the Focus, of a target that was left", |app, peer| {
             let query = focus(app);
             if let Some(target) = &mut app.focus_target {
                 target.session = "S2".into();
             }
-            let page = listed(vec![descriptor("b10", 91)], Value::Null)?;
-            let view = crate::focus::fold_focus_pages(&[page], None).expect("a view");
+            let view = focus_read(peer, &query, vec![descriptor("b10", 91)])?;
             app.accept_focus_page(&query, None, Ok(view));
             assert!(app.focus_view.is_none(), "the scene: not taken in");
             Ok(91)
@@ -1867,7 +1928,8 @@ fn m4t04_pre_r150_a_version_that_came_was_seen_whatever_became_of_it() -> R {
         let (_dir, mut app, peer) = waiting_full()?;
         let read = asked(&peer)?;
         let _ = screen(&app, 120, 30);
-        let newest = way(&mut app)?;
+        let newest = way(&mut app, &peer)?;
+        pages::poll(&mut app, &peer.conn);
         let mark = app.transcript.bookmark.as_ref().map(|mark| mark.version);
         let old = vec![block_event(10, "b10", "STALE body")];
         answers(&mut app, &peer, read, Ok(old))?;
@@ -1927,16 +1989,22 @@ fn m4t04_pre_r150_a_fact_seen_twice_is_read_once() -> R {
     let (_dir, mut app, peer) = waiting_full()?;
     let _old = asked(&peer)?;
     let query = timeline_read(&mut app)?;
-    app.apply_timeline_read(&query, Ok(timeline("b10", 91..=91)?));
+    app.apply_timeline_read(
+        &query,
+        Ok(list_read(&peer, &query, vec![descriptor("b10", 91)])?),
+    );
     app.pages = Default::default();
     pages::poll(&mut app, &peer.conn);
     let read = asked(&peer)?;
     assert_eq!(read.1, 91);
     answers(&mut app, &peer, read, Err(503))?;
-    for seqs in [91..=91, 90..=90] {
+    for seq in [91, 90] {
         app.timeline_changed();
         let query = app.take_pending_timeline_read().ok_or("no read")?;
-        app.apply_timeline_read(&query, Ok(timeline("b10", seqs)?));
+        app.apply_timeline_read(
+            &query,
+            Ok(list_read(&peer, &query, vec![descriptor("b10", seq)])?),
+        );
         asks_nothing(&mut app, &peer, 50);
     }
     let mark = app.transcript.bookmark.as_ref();
@@ -1964,15 +2032,13 @@ fn m4t04_pre_r150_what_is_no_version_of_the_block_does_not_raise_it() -> R {
             match &row {
                 Some(row) if on_focus => {
                     let query = focus(&mut app);
-                    let page = listed(vec![row.clone()], Value::Null)?;
-                    let view = crate::focus::fold_focus_pages(&[page], None).expect("a view");
+                    let view = focus_read(&peer, &query, vec![row.clone()])?;
                     app.accept_focus_page(&query, None, Ok(view));
                 }
                 Some(row) => {
                     let query = timeline_read(&mut app)?;
-                    let page = listed(vec![row.clone()], Value::Null)?;
-                    let fold = crate::timeline::TimelineFold::from_snapshot(&[page]);
-                    app.apply_timeline_read(&query, Ok(fold.expect("a fold")));
+                    let fold = list_read(&peer, &query, vec![row.clone()])?;
+                    app.apply_timeline_read(&query, Ok(fold));
                     app.key(key(KeyCode::Esc));
                 }
                 None => {
@@ -1990,6 +2056,7 @@ fn m4t04_pre_r150_what_is_no_version_of_the_block_does_not_raise_it() -> R {
                     app.key(key(KeyCode::Esc));
                 }
             }
+            pages::poll(&mut app, &peer.conn);
             let old = vec![block_event(10, "b10", "the body")];
             answers(&mut app, &peer, read, Ok(old))?;
             let m = met(&mut app, "b10");
@@ -2108,5 +2175,384 @@ fn m4t04_pre_r155_the_same_run_attached_again_keeps_the_bookmark() -> R {
     // Another Run ends it, though a block is selected.
     app.attach("S", "RUNNING");
     assert!(app.transcript.bookmark.is_none(), "another Run");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// DC-T04-PRE Amendment 4 (Codex's review round 3, T04PRE-R-200, R-201): the door is the reader.
+// ---------------------------------------------------------------------------
+
+/// getRun of R at #200, whose developer has the active attempt A1.
+fn running() -> Value {
+    json!({"run_id":"R","state":"RUNNING","watermark":200,"projection":{"mode":"AUTO","ui":{},
+        "active_roles":["developer"],
+        "active_attempts":[{"role":"developer","role_epoch":1,"attempt_id":"A1"}],
+        "team":[{"role":"developer","agent":"claude","role_epoch":1,"session_id":"S1"}]}})
+}
+
+/// `b10` as the host lists it for A1.
+fn listed_of_a1(seq: i64, kind: &str) -> Value {
+    let mut row = descriptor("b10", seq);
+    row["attempt_id"] = json!("A1");
+    row["kind"] = json!(kind);
+    row
+}
+
+/// The pages of a window at #200 in the order they are asked for: the tail, the mode, the lifecycle, the Timeline of A1.
+const PAGES: [&str; 4] = [
+    "limit=100",
+    "kinds=run.mode",
+    "attempt.created",
+    "/timeline?",
+];
+
+/// The host serves them (#101 to #200, the newest first); `more` stands in the page `place`.
+fn serves_a_window(peer: &Peer, place: usize, more: &Value) -> R {
+    for (at, name) in PAGES.into_iter().enumerate() {
+        let (mut socket, path) = peer.accept()?;
+        assert!(path.contains(name), "{path}");
+        let mut items: Vec<Value> = match at {
+            0 => (101..=200)
+                .rev()
+                .map(|n| block_event(n, &format!("b{n}"), &format!("row {n}")))
+                .collect(),
+            2 => vec![
+                json!({"seq":100,"run_id":"R","project_id":"P","event_id":"E100","kind":"attempt.moved",
+                    "payload":{"attempt_id":"A1","task_id":"T1","to":"RUNNING"}}),
+            ],
+            _ => vec![],
+        };
+        if at == place {
+            items.push(more.clone());
+        }
+        let next = (at == 0).then_some("older");
+        let page = json!({"items":items,"watermark":200,"next_cursor":next});
+        reply(&mut socket, 200, page)?;
+    }
+    Ok(())
+}
+
+/// The window's own reader reads it: what it hands on.
+fn window_read(peer: &Peer, place: usize, more: &Value, run: Value) -> R<feed::Window> {
+    let connection = peer.conn.connection.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let send = feed::Sender(tx, std::sync::Arc::new(feed::Budget::default()));
+    let reader = std::thread::spawn(move || {
+        let (stop, outage) = (Default::default(), Default::default());
+        let generation = connection.generation();
+        feed::bootstrap(
+            &connection,
+            "R",
+            Some(run),
+            &send,
+            &stop,
+            generation,
+            &outage,
+        )
+    });
+    serves_a_window(peer, place, more)?;
+    let end = reader.join().map_err(|_| "the reader")?;
+    assert_eq!(end, feed::Boot::At(200));
+    match rx.try_recv()? {
+        crate::tui::Got::Window(window) => Ok(*window),
+        _ => Err("no window".into()),
+    }
+}
+
+/// R-200, as Codex found it: the Timeline that names the binding of an active attempt names a version of the block
+/// too, and the reader folds it away. The host's `public.gap` in its place is no version.
+#[test]
+fn m4t04_pre_r200_the_timeline_of_an_active_attempt_was_seen() -> R {
+    let mut met = Vec::new();
+    for kind in ["public.gap", "public.message"] {
+        let (_dir, mut app) = app()?;
+        let peer = Peer::new()?;
+        let old = vec![block_event(10, "b10", "STALE body")];
+        app.install_window(window(10, old.clone()));
+        open_at(&mut app, 1);
+        pages::poll(&mut app, &peer.conn);
+        app.reset_blocks();
+        let window = window_read(&peer, 3, &listed_of_a1(91, kind), running())?;
+        assert_eq!(window.bindings.len(), 1, "the scene: it is folded");
+        app.install_window(window);
+        pages::poll(&mut app, &peer.conn);
+        let read = asked(&peer)?;
+        let seq = read.1;
+        if seq == 10 {
+            answers(&mut app, &peer, read, Ok(old))?;
+        }
+        met.push((kind, seq, shown(&app).contains("TALE body")));
+    }
+    assert_eq!(
+        met,
+        [("public.gap", 10, true), ("public.message", 91, false)],
+        "T04PRE-R-200"
+    );
+    Ok(())
+}
+
+/// R-200, as a person meets it: the reader of the link reads the window again by itself (more was missed than a
+/// stream replays), while the block is selected: there is no bookmark before that window is installed.
+#[test]
+fn m4t04_pre_r200_a_window_that_is_read_again_under_a_selected_block() -> R {
+    let (_dir, mut app) = app()?;
+    let peer = Peer::new()?;
+    app.install_window(window(10, vec![block_event(10, "b10", "STALE body")]));
+    open_at(&mut app, 1);
+    pages::poll(&mut app, &peer.conn);
+    assert!(app.transcript.bookmark.is_none(), "the scene");
+    let link = peer.conn.bootstrap(&running(), false);
+    serves_a_window(&peer, 3, &listed_of_a1(91, "public.message"))?;
+    let start = Instant::now();
+    while app.transcript.h != 200 {
+        assert!(start.elapsed() < Duration::from_secs(10), "no window");
+        crate::tui::take_events(&mut app, &link);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // The link opens its stream meanwhile.
+    pages::poll(&mut app, &peer.conn);
+    let (mut _streams, mut exact) = (Vec::new(), None);
+    while exact.is_none() {
+        let (socket, path) = peer.accept()?;
+        match path.split_once("/events?watermark=") {
+            Some((_, rest)) => exact = rest.split('&').next().map(str::to_owned),
+            None => _streams.push(socket),
+        }
+    }
+    assert_eq!(exact.as_deref(), Some("91"), "T04PRE-R-200");
+    Ok(())
+}
+
+/// R-201, as Codex found it: a Focus read has its answer, and another Focus read takes its receiver's place before the
+/// App polls. With the exact read on the way, and after it had no answer.
+#[cfg(debug_assertions)]
+#[test]
+fn m4t04_pre_r201_a_focus_answer_that_another_focus_read_replaced_was_seen() -> R {
+    let mut red = Vec::new();
+    for waits in [true, false] {
+        let (_dir, mut app, peer) = waiting_full()?;
+        let mut read = Some(asked(&peer)?);
+        if !waits && let Some(read) = read.take() {
+            answers(&mut app, &peer, read, Err(503))?;
+        }
+        let first = focus(&mut app);
+        app.pages.focus(&peer.conn.connection, first, None);
+        let (mut socket, _) = peer.accept()?;
+        let items = vec![descriptor("b10", 91), descriptor("b10", 10)];
+        reply(&mut socket, 200, page_of(items, 200))?;
+        let start = Instant::now();
+        while peer.conn.connection.page_counts().0 != usize::from(waits) {
+            assert!(start.elapsed() < Duration::from_secs(5), "the transport");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The transport is done; its reader has only to look at the page.
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(target) = &mut app.focus_target {
+            target.session = "S2".into();
+        }
+        let second = app.focus_query().ok_or("no query")?;
+        app.pages.focus(&peer.conn.connection, second, None);
+        let (mut socket, path) = peer.accept()?;
+        assert!(path.contains("session_id=S2"), "{path}");
+        reply(&mut socket, 200, page_of(vec![], 200))?;
+        taken_in(&mut app, &peer)?;
+        if let Some(read) = read {
+            let old = vec![block_event(10, "b10", "STALE body")];
+            answers(&mut app, &peer, read, Ok(old))?;
+        }
+        pages::poll(&mut app, &peer.conn);
+        let mark = app.transcript.bookmark.as_ref().map(|mark| mark.version);
+        let stale = shown(&app).contains("TALE body");
+        if mark != Some(91) || stale {
+            red.push(format!(
+                "the exact read waits {waits}: seen {mark:?} of #91, the old text shown {stale}"
+            ));
+            continue;
+        }
+        assert_eq!(asked(&peer)?.1, 91);
+    }
+    assert!(red.is_empty(), "T04PRE-R-201:\n{}", red.join("\n"));
+    Ok(())
+}
+
+/// What becomes of an answer that its reader has checked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Then {
+    Used,
+    /// Nobody polls it.
+    Dropped,
+    Refused,
+}
+
+/// The window's reader reads #91 of `b10` in the page `place`; then a window without it is installed.
+fn window_then(app: &mut App, peer: &Peer, place: usize, run: Value, then: Then) -> R<bool> {
+    let more = if place == 3 {
+        listed_of_a1(91, "public.message")
+    } else {
+        block_event(91, "b10", "NEW-BODY")
+    };
+    let mut read = window_read(peer, place, &more, run)?;
+    let other = window(200, vec![block_event(200, "b200", "tail")]);
+    match then {
+        // Forty events have room: #91 leaves at once.
+        Then::Used => app.install_window(read),
+        Then::Dropped => {
+            drop(read);
+            app.install_window(other);
+        }
+        Then::Refused => {
+            read.snapshot["run_id"] = json!("S");
+            app.install_window(read);
+            app.install_window(other);
+        }
+    }
+    Ok(true)
+}
+
+/// Amendment 4's table: every reader of a Run's events or Timeline, and what becomes of its answer. The answer holds
+/// #91 of the block, the bookmark says #10: #91 is what is read back, and the old text is never shown.
+#[test]
+fn m4t04_pre_r200_r201_what_a_reader_saw_was_seen_whatever_becomes_of_its_answer() -> R {
+    use blocks::SegmentFetch;
+    // Whether a window was installed after the answer: the exact read that was on the way is nobody's then.
+    type Reader = fn(&mut App, &Peer, Then) -> R<bool>;
+    let readers: [(&str, Reader); 11] = [
+        ("the window's tail", |app, peer, then| {
+            window_then(app, peer, 0, running(), then)
+        }),
+        ("the window's mode", |app, peer, then| {
+            window_then(app, peer, 1, running(), then)
+        }),
+        ("the window's lifecycle", |app, peer, then| {
+            window_then(app, peer, 2, running(), then)
+        }),
+        ("an active attempt's Timeline", |app, peer, then| {
+            window_then(app, peer, 3, running(), then)
+        }),
+        ("the same, no member for it", |app, peer, then| {
+            let mut run = running();
+            run["projection"]["team"][0]["role_epoch"] = json!(2);
+            window_then(app, peer, 3, run, then)
+        }),
+        ("a history page", |app, peer, then| {
+            app.key(key(KeyCode::PageUp));
+            let _ = screen(app, 120, 30);
+            let query = app.history_query().ok_or("no older page")?;
+            if then == Then::Refused {
+                app.key(key(KeyCode::PageDown));
+                let _ = screen(app, 120, 30);
+            }
+            let items = vec![
+                block_event(110, "b110", "row 110"),
+                block_event(91, "b10", "NEW-BODY"),
+            ];
+            let page = events_read(peer, query.h, items)?;
+            if then != Then::Dropped {
+                app.install_history(page, &query);
+                // A reader of older rows gets it; at the end of the pane it finds no room.
+                assert_eq!(app.transcript.has(91), then == Then::Used);
+            }
+            Ok(false)
+        }),
+        ("the exact read, of another bookmark", |app, peer, then| {
+            let mut left = app.transcript.bookmark.clone().ok_or("no bookmark")?;
+            left.anchor.block_id = "b91".into();
+            left.version = 91;
+            let mut page = events_read(peer, 91, vec![block_event(91, "b10", "NEW-BODY")])?;
+            page["next_cursor"] = Value::Null;
+            if then != Then::Dropped {
+                assert!(app.anchor_read(&left, Ok(page)).is_none());
+            }
+            Ok(false)
+        }),
+        ("the Focus", |app, peer, then| {
+            let query = focus(app);
+            let view = focus_read(peer, &query, vec![descriptor("b10", 91)])?;
+            if then == Then::Refused {
+                app.focus_target = None;
+            }
+            if then != Then::Dropped {
+                app.accept_focus_page(&query, None, Ok(view));
+                assert_eq!(app.focus_view.is_some(), then == Then::Used);
+            }
+            Ok(false)
+        }),
+        ("the Timeline's list", |app, peer, then| {
+            let query = timeline_read(app)?;
+            let fold = list_read(peer, &query, vec![descriptor("b10", 91)])?;
+            if then == Then::Refused {
+                app.key(key(KeyCode::Char('i')));
+            }
+            if then != Then::Dropped {
+                app.apply_timeline_read(&query, Ok(fold));
+                assert_eq!(app.timeline_descriptors() > 0, then == Then::Used);
+            }
+            app.key(key(KeyCode::Esc));
+            Ok(false)
+        }),
+        ("the earlier parts of another block", |_, peer, then| {
+            let mut own = block_event(120, "b120", "text");
+            if then == Then::Refused {
+                own["payload"]["text"] = Value::Null;
+            }
+            let page = page_of(vec![own, block_event(91, "b10", "NEW-BODY")], 120);
+            let fetch = blocks::HostFetch::new(peer.conn.connection.clone());
+            let read = |_: &_| fetch.earlier(Some("R"), 120, "b120", 0, 4);
+            let bytes = over_the_wire(peer, read, page)?;
+            assert_eq!(bytes.is_ok(), then != Then::Refused, "{bytes:?}");
+            Ok(false)
+        }),
+        ("an event read again for a body", |_, peer, then| {
+            let page = page_of(vec![block_event(91, "b10", "NEW-BODY")], 91);
+            let fetch = blocks::HostFetch::new(peer.conn.connection.clone());
+            let refused = || crate::block_cache::ReaderError {
+                kind: crate::block_cache::ReaderErrorKind::NotFound,
+                detail: "not taken".into(),
+            };
+            let read = |_: &_| {
+                fetch.replay(Some("R"), &[91], &mut |_| {
+                    (then != Then::Refused).then_some(()).ok_or_else(refused)
+                })
+            };
+            assert_eq!(
+                over_the_wire(peer, read, page)?.is_ok(),
+                then != Then::Refused
+            );
+            Ok(false)
+        }),
+    ];
+    let mut red = Vec::new();
+    for (what, reader) in readers {
+        for then in [Then::Used, Then::Dropped, Then::Refused] {
+            let (_dir, mut app, peer) = waiting_full()?;
+            let read = asked(&peer)?;
+            let _ = screen(&app, 120, 30);
+            let renewed = reader(&mut app, &peer, then)?;
+            pages::poll(&mut app, &peer.conn);
+            let old = || vec![block_event(10, "b10", "STALE body")];
+            let mut next = None;
+            if !renewed {
+                answers(&mut app, &peer, read, Ok(old()))?;
+            } else {
+                let read = asked(&peer)?;
+                next = Some(read.1);
+                if read.1 == 10 {
+                    answers(&mut app, &peer, read, Ok(old()))?;
+                }
+            }
+            if shown(&app).contains("TALE body") || app.blocks.version("b10") == Some(10) {
+                red.push(format!("{what}, {then:?}: the old text is shown"));
+                continue;
+            }
+            // It is known by #91 where a page was taken into the window; else it is read back.
+            if app.blocks.version("b10") != Some(91) {
+                let next = next.map_or_else(|| asked(&peer).map(|read| read.1), Ok)?;
+                if next != 91 {
+                    red.push(format!("{what}, {then:?}: #{next} is read back"));
+                }
+            }
+        }
+    }
+    assert!(red.is_empty(), "T04PRE-R-200, R-201:\n{}", red.join("\n"));
     Ok(())
 }
