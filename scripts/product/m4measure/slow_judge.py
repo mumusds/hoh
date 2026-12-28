@@ -44,7 +44,7 @@ FILES = ('result.json', 'load.json', 'driver.json', 'pressure.jsonl',
 RESULT = {'execution', 'run', 'host', 'host_after', 'client', 'clock', 'after', 'h', 'e', 'end', 'error', 'server', 'closes',
           'stream_ended'}
 LOAD = {'run', 'attempt', 'asked_mono_ns', 'asked', 'seen', 'record', 'ledger'}
-DRIVER = {'exit', 'resources'}        # the client's exit status and its ledger's last readback (slow_round.py)
+DRIVER = {'exit', 'client', 'resources'}      # the client's exit status, who it was and its ledger's last readback (slow_round.py)
 MARK = {'watermark', 'asked_mono_ns', 'mono_ns'}
 HEADER = {'stream', 'path', 'local', 'peer', 'fd', 'inode', 'rcvbuf_asked', 'rcvbuf', 'opened_mono_ns', 'connected_mono_ns'}
 SAMPLE = {'n', 'late', 'begin', 'table', 'unread', 'end', 'host', 'net', 'fast', 'slow'}
@@ -229,15 +229,28 @@ def _same_events(streams, a, e):
     return want
 
 
+def _own(frame, run, attempt=None, task=None, **where):
+    """An event that is used as a proof is this Run's by its own word, and, where it is an Attempt's, that Attempt's and its Task's:
+    by every name of the three that it carries, at its top and in its payload (the shapes: commands.rs sse_event_json)."""
+    event, payload = frame.event, frame.event['payload']
+    names = dict(run_id=run) if attempt is None else dict(run_id=run, attempt_id=attempt, task_id=task)
+    for said, must in ((event, ('run_id', 'attempt_id')), (payload, ('attempt_id', 'task_id'))):
+        for field, name in names.items():
+            if (field in must or field in said) and said.get(field) != name:
+                _bad('FOREIGN', **where, kind=event['kind'], field=field, seq=frame.seq)
+
+
 def _load(load, run, design, committed):
     """The load by its own process and /proc, its ledger on its schedule, and each of its lines once in the reference with the
     text that ledger gives it and the native identity of its k: [(k, emit, its place in `committed`)]."""
-    where = dict(source='load')
+    where, mine = dict(source='load'), (run['run'], load['attempt'], load['record']['ident'].get('task_id'))
     if not tui_chain.same(load['asked'], design) or load['run'] != run['run']:
         _bad('FOREIGN', **where, field='asked')
     who = {k: _process(run[k], int(run[k]['start_time']), source=k) for k in ('host', 'client')}
     _, before = _agent(load, dict(timer=who['client'], renderer=who['host'], proxy=None, clock=run['clock']),
                        dict(run=run['run'], attempt=load['attempt']), dict(where, burst=load['record']['ident']['burst']))
+    if not isinstance(mine[2], str) or not mine[2]:
+        _bad('FOREIGN', **where, field='ident')
     if load['record']['started_mono_ns'] < load['asked_mono_ns']:
         _bad('CLOCK_ORDER', **where, field='asked_mono_ns')
     period, ledger = 1_000_000_000 // design['rate'], load['ledger']
@@ -252,8 +265,7 @@ def _load(load, run, design, committed):
     for i, f in enumerate(committed):
         event, payload = f.event, f.event.get('payload') or {}
         if event['kind'] == 'attempt.moved' and payload.get('attempt_id') == load['attempt'] and payload.get('to') == 'SETTLED':
-            if event.get('run_id') != run['run']:
-                _bad('FOREIGN', **where, field='run_id', seq=f.seq)
+            _own(f, *mine, **where)
             settled = settled or f.seq <= run['h']['watermark']
         text = payload.get('text')
         if not event['kind'].startswith('public.') or not isinstance(text, str) or not (mark := _MARKER.match(text)):
@@ -262,9 +274,9 @@ def _load(load, run, design, committed):
         kind = ('public.message', 'public.tool_started', 'public.tool_completed')[k % 3]
         native = _NATIVE.fullmatch(payload.get('native_item_id') or '')
         if not native or (int(native[1]), int(native[2])) != (load['record']['ident']['burst'], k) \
-                or event.get('attempt_id') != load['attempt'] or event.get('run_id') != run['run'] or event['kind'] != kind \
-                or emits.get(k) != emit or text != text_of(k, emit, design['bytes']):
+                or event['kind'] != kind or emits.get(k) != emit or text != text_of(k, emit, design['bytes']):
             _bad('CONTENT_MISMATCH', **where, seq=f.seq, k=k)
+        _own(f, *mine, **where)
         lines.append((k, emit, i))
     _each_once([k for k, _, _ in lines], design['events'], **where, field='marker')
     if not settled:
@@ -274,13 +286,13 @@ def _load(load, run, design, committed):
 
 def _steered(committed, run, steer, load, lines):
     """The STEER that asked for the load, in the replay: its input accepted and queued, the one decision, on that input's own wake,
-    that made the load's Task and no other, each once and in this order, before the first line; the lines are of that Task."""
+    that made the load's Task and no other, each once and in this order, before the first line; the lines and the load's own record
+    are of that Task (`_load` holds the one to the other), and its Attempt's one tracking event is what it was let go on."""
     def one(kind, code, own=lambda _payload: True):
         found = [f for f in committed if f.event['kind'] == kind and own(f.event['payload'])]
         if len(found) != 1:
             _bad(code, source='steer', kind=kind, count=len(found))
-        if found[0].event.get('run_id') != run:              # whose it is, the event says itself, beside its payload
-            _bad('FOREIGN', source='steer', kind=kind, field='run_id', seq=found[0].seq)
+        _own(found[0], run, source='steer')
         return found[0].seq, found[0].event['payload']
 
     def steers(payload):
@@ -293,8 +305,17 @@ def _steered(committed, run, steer, load, lines):
     if (d['kind'], d['causation_id']) != ('create_tasks', f'{run}/trigger/{queued}') or not queued < applied < first \
             or [(t['task_id'], t['role']) for t in d['payload']['plan']['tasks']] != [(task, 'researcher')]:
         _bad('DECISION', source='steer', applied=applied, first_line=first)
-    if any(committed[i].event['payload'].get('task_id') != task for _, _, i in lines):
-        _bad('FOREIGN', source='steer', field='task_id', attempt=load['attempt'])
+    if load['record']['ident']['task_id'] != task:
+        _bad('FOREIGN', source='load', field='ident', task=load['record']['ident']['task_id'])
+    tracked = [f for f in committed if f.event['kind'] == 'attempt.tracking'
+               and load['attempt'] in (f.event.get('attempt_id'), f.event['payload'].get('attempt_id'))]
+    if len(tracked) != 1:
+        _bad('FOREIGN', source='load', field='tracking', count=len(tracked))
+    _own(tracked[0], run, load['attempt'], task, source='load')
+    place = tracked[0].event['payload']
+    if place.get('tracking') != 'cgroup' or not tui_chain.same(
+            load['seen'].get('tracking'), dict(seq=tracked[0].seq, cgroup=place.get('cgroup'))):
+        _bad('FOREIGN', source='load', field='tracking', seq=tracked[0].seq)
     return dict(accepted=accepted, queued=queued, applied=applied, first_line=first)
 
 
@@ -416,6 +437,8 @@ def _judged(files, said, design):
     for field in ('execution', 'run', 'host'):
         if not tui_chain.same(run[field], said[field]):
             _bad('FOREIGN', source='result', field=field)
+    if not tui_chain.same(run['client'], driver['client']):
+        _bad('FOREIGN', source='result', field='client')
     if not tui_chain.same(run['host_after'], run['host']):
         _bad('FOREIGN', source='result', field='host_after')
     marks = [run[k] for k in ('after', 'h', 'e', 'end')]
