@@ -5,7 +5,7 @@ use super::diagnostic::{MIB, page_until, resident};
 use super::*;
 use hoh_core::public_output::PublicKind;
 
-/// Each body fits the cache by itself; the five of them do not.
+/// Each body fits the cache by itself; the five of them do not. No two have a byte range in common.
 const BODIES: usize = 5;
 
 /// The client's debug record of its block list (`HOH_DEBUG_TUI_DRAFT`), once `ready` holds.
@@ -41,7 +41,7 @@ pub(super) fn both_stores_filled() -> R {
                 &format!("body-{i}"),
                 PublicKind::Message,
                 None,
-                &"x".repeat(MIB),
+                &i.to_string().repeat(MIB),
             );
             case.runtime
                 .block_on(case.host.store().record_public("A1", 1, part))?
@@ -78,6 +78,8 @@ pub(super) fn both_stores_filled() -> R {
         case.wait(|t| t.iter().any(|l| l == "stable"))?;
         // The block list has the keys: Up to each body, newest first; Enter reads it whole, Esc closes its rows.
         s.pty.send(b"\t")?;
+        // The bytes of each segment the client said it had read whole, once each by content (T10S4A-R-109).
+        let mut loaded = std::collections::BTreeMap::new();
         for block in blocks.iter().rev() {
             let start = Instant::now();
             loop {
@@ -93,7 +95,20 @@ pub(super) fn both_stores_filled() -> R {
                 record(&draft, |r| r["block"] != at)?;
             }
             s.pty.send(b"\r")?;
-            record(&draft, |r| r["block_load"] == "loaded")?;
+            record(&draft, |r| {
+                r["block"] == json!(block) && r["block_load"] == "loaded"
+            })?;
+            let segments = scalar(
+                case.project,
+                &format!(
+                    "SELECT json_group_object(json_extract(r.value,'$.sha256'), json_extract(r.value,'$.bytes'))
+                     FROM events e, json_each(e.payload_json,'$.refs') r
+                     WHERE json_extract(e.payload_json,'$.block_id')='{block}'"
+                ),
+            )?;
+            loaded.extend(serde_json::from_str::<
+                std::collections::BTreeMap<String, u64>,
+            >(&segments)?);
             s.pty.send(b"\x1b")?;
             record(&draft, |r| {
                 r["block_layers"].as_array().is_some_and(Vec::is_empty)
@@ -114,7 +129,12 @@ pub(super) fn both_stores_filled() -> R {
             .find_map(|l| l.strip_prefix("owners "))
             .ok_or("no owners")?;
         let peak = serde_json::from_str::<serde_json::Value>(last)?["peak"].take();
-        println!("peak descriptors {} body bytes {}", peak[0], peak[1]);
+        let read: u64 = loaded.values().sum();
+        println!(
+            "peak descriptors {} body bytes {}, distinct body bytes loaded {read}",
+            peak[0], peak[1]
+        );
+        assert!(read > 4 * MIB as u64, "distinct body bytes loaded: {read}");
         assert_eq!(peak[0], 1000, "the descriptor bound was reached");
         assert!(
             peak[1]
