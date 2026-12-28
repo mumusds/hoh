@@ -1844,6 +1844,20 @@ def load_under(events, first: int, end: int) -> dict:
             'max_gap_ns': sorted([0] + [by - since for (_, since), (by, _) in zip(under, under[1:])])[-1] if under else None}
 
 
+def resize_load(events, samples, witness):
+    """Only after tui_event proved both streams equal. No burst marker or unrelated event can cover the resize."""
+    turns = [s for size, group in samples for s in group if s.input == 'resize']
+    prefix = '00000001-0000-4000-8000-'
+    sent = [e for e in events if (e.native or '').startswith(prefix)]
+    if len(turns) != 1 or [e.native for e in sent] != [f'{prefix}{i:012}' for i in range(1, 41)] or any(
+            e.kind != 'public.message' or e.marker is not None or e.attempt != witness['attempt'] for e in sent):
+        return result('FAIL', 'RESIZE_MESSAGES', messages=len(sent))
+    load = load_under(sent, turns[0].start, turns[0].visible)
+    gap = load['max_gap_ns']
+    reason = 'LOAD_NOT_COVERING' if gap is None else 'LOAD_GAP' if gap > tui_judge.MAX_LOAD_GAP_NS else None
+    return result('FAIL' if reason else 'PASS', reason, messages=len(sent), **load)
+
+
 def pace_facts(m: Model) -> dict:
     """tui_judge.pace_clause's facts, per size: the absolute schedule as it was kept (the paced inputs, how late each was sent
     after its slot, the span of their starts) and the load under it, from the proxy's lines alone: the events logged in that

@@ -409,7 +409,7 @@ def cache_clause(facts: dict) -> dict:
     requests [{kind, start_mono_ns, headers_mono_ns, end_mono_ns (body end; null: never ended), bytes, limit, items,
     range: [first, last]}], attach {start_mono_ns, stable_mono_ns, head_seq}, sse_frames [{seq, body_bytes}].
 
-    Pages (kind descriptors or body): at no instant more than 2 in flight, each from its request start to its body end
+    Pages (descriptors, body and searches): at no instant more than 2 in flight, each from its request start to its body end
     (an unended page stays in flight), CACHE_IN_FLIGHT; a body page's range is bounded and <= 256 KiB, as are its bytes,
     CACHE_PAGE_BYTES; a descriptor page's limit is 1-500 and its items <= limit, CACHE_PAGE_LIMIT. Attach to the first
     stable screen (requests that start in [attach.start, attach.stable], both instants included) reads in all at most
@@ -421,6 +421,24 @@ def cache_clause(facts: dict) -> dict:
     (the peak after evictions) are not observable from outside the TUI: the debug half's (Q5 (ii)), with the release
     RSS as corroboration (Q5 (iii))."""
     return _guarded(_cache_clause, facts)
+
+
+def searches(requests):
+    return [r for r in requests if r['kind'] == 'other' and r.get('path', '').partition('?')[0].endswith('/search')]
+
+
+def in_flight(pages):
+    # In flight from request start to body end: at equal times a start counts before an end (a page that starts the
+    # moment another ends overlaps it), an unended page never leaves.
+    edges = sorted([(p['start_mono_ns'], 0, 1) for p in pages]
+                   + [(p['end_mono_ns'], 1, -1) for p in pages if p['end_mono_ns'] is not None])
+    level = peak = 0
+    at = None
+    for t, _order, step in edges:
+        level += step
+        if level > peak:
+            peak, at = level, t
+    return peak, at
 
 
 def _cache_clause(facts):
@@ -453,16 +471,7 @@ def _cache_clause(facts):
             pages.append(r)
     if not any(p['kind'] == 'body' for p in pages):
         return result('FAIL', 'CACHE_UNOBSERVED', what='no body page')
-    # In flight from request start to body end: at equal times a start counts before an end (a page that starts the
-    # moment another ends overlaps it), an unended page never leaves.
-    edges = sorted([(p['start_mono_ns'], 0, 1) for p in pages]
-                   + [(p['end_mono_ns'], 1, -1) for p in pages if p['end_mono_ns'] is not None])
-    level = peak = 0
-    at = None
-    for t, _order, step in edges:
-        level += step
-        if level > peak:
-            peak, at = level, t
+    peak, at = in_flight(pages + searches(requests))
     if peak > MAX_IN_FLIGHT_PAGES:
         return result('FAIL', 'CACHE_IN_FLIGHT', in_flight=peak, at_mono_ns=at, limit=MAX_IN_FLIGHT_PAGES)
     window = [r for r in requests if attach['start_mono_ns'] <= r['start_mono_ns'] <= attach['stable_mono_ns']]

@@ -583,6 +583,25 @@ class CloneChain(setup.Chain):
         self.identity()
         return block
 
+    def verify_block(self):
+        """Before attach, compare every artifact with the independent stream's part and the whole with the producer."""
+        whole, parts = hashlib.sha256(), []
+        self.facts['block']['verified_parts'] = parts
+        for i, event in enumerate(self.parts):
+            part = event['payload']
+            [ref] = part['refs']
+            raw = self.artifact(ref['artifact_id'])
+            digest = hashlib.sha256(raw).hexdigest()
+            parts.append(dict(seq=event['seq'], artifact_id=ref['artifact_id'], bytes=len(raw), sha256=digest,
+                              committed_bytes=ref['bytes'], committed_sha256=ref['sha256'], part_sha256=part['sha256']))
+            check('block', len(raw) == ref['bytes'] == PART and digest == ref['sha256'] == part['sha256']
+                  and part['complete'] is (i == len(self.parts) - 1), f'part {i + 1} differs')
+            whole.update(raw)
+        size = len(parts) * PART
+        self.facts['block'].update(verified_bytes=size, verified_sha256=whole.hexdigest(), generated_sha256=self.producer['sha256'])
+        check('block', size == self.size == self.producer['bytes'] and whole.hexdigest() == self.producer['sha256'],
+              'the complete block differs from the generated text')
+
     def served(self, offset, length):
         """The block's bytes as the host serves them (its parts' artifacts)."""
         out = b''

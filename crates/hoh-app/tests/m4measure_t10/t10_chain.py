@@ -24,8 +24,9 @@ def tool_wire(out, nonce):
     body = ''.join(tool20._body(BYTES, markers))
     completion['params']['item']['aggregatedOutput'] = body
     lines[26] = json.dumps(completion, separators=(',', ':')).encode() + b'\n'
-    tool20._verify(lines, markers[0][1], BYTES)
+    verified = tool20._verify(lines, markers[0][1], BYTES)
     Path(out).write_bytes(b''.join(lines))
+    return dict(bytes=BYTES, sha256=verified['body_sha256'])
 
 
 def seeded(p, hoh, exe, root):
@@ -54,4 +55,4 @@ class SmallChain(tui_setup.CloneChain):
     def produce(self):
         if self.size != BYTES:
             return super().produce()
-        tool_wire(self.agent / 'tool.jsonl', self.nonce)
+        self.producer = tool_wire(self.agent / 'tool.jsonl', self.nonce)

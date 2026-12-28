@@ -997,19 +997,24 @@ impl<'a, E: Env> Script<'a, '_, '_, E> {
         self.check()
     }
 
+    /// Each hold gets one answer, just its id. The two holds of the narrow-to-wide transition
+    /// surround the resize. The wide size has its own final idle hold.
+    fn hold(&mut self, size: Size, n: u8, ask: &Value, limit_ns: i64, what: &str) -> R {
+        use super::hold_file;
+        let k = format!("{}-{n}", size.name());
+        self.section.env.write_file(&hold_file(&k, "json"), ask)?;
+        let answer = json!({"id": ask["id"]});
+        self.barrier(&hold_file(&k, "on"), limit_ns, what, &answer)
+    }
+
     /// The idle hold (plan 3.6), the scenario's last step: the driver says that it sends nothing more, and keeps the TUI until
     /// the orchestrator, who ends the load and reads the index before and after the window, says that it is over. The last
     /// input's state holds all the while.
     fn idle(&mut self) -> R {
-        use super::hold_file;
-        const IDLE: &str = "t10-idle";
+        let ask = json!({"id": "t10-idle", "hold_ms": 0});
         // The orchestrator's time to end it: the load's Attempt to its end, the index to ready, the window itself.
         const IDLE_NS: i64 = if cfg!(test) { 2 } else { 150 } * SECOND;
-        let k = format!("{}-1", SIZES[1].name());
-        self.section
-            .env
-            .write_file(&hold_file(&k, "json"), &json!({"id": IDLE, "hold_ms": 0}))?;
-        self.barrier(&hold_file(&k, "on"), IDLE_NS, "idle", &json!({"id": IDLE}))?;
+        self.hold(SIZES[1], 1, &ask, IDLE_NS, "idle")?;
         self.check()
     }
 
@@ -1062,7 +1067,12 @@ impl Plan {
         script.editor()?;
         script.burst(SIZES[0])?;
         script.end()?;
+        // Both ends of the transition are outside the timed bursts. Keep parsing the
+        // stream through both waits, just as for a burst.
+        let ask = json!({"id": "t10-resize"});
+        script.hold(SIZES[0], 1, &ask, 30 * SECOND, "resize")?;
         script.resize(SIZES[1])?;
+        script.hold(SIZES[0], 2, &ask, 30 * SECOND, "resize")?;
         // The search keys and the hit's own time at this size too (Q6: per size).
         script.list()?;
         script.search(&self.markers[1])?;
@@ -1418,6 +1428,14 @@ mod tests {
             {
                 self.on = true;
                 self.write(&burst_file(size, "on"), &self.answer(size, "on"));
+            }
+            for (key, size) in [("80x24-1", SIZES[0]), ("80x24-2", SIZES[1])] {
+                let resize = |ext| hold_file(key, ext);
+                if self.dir.join(resize("json")).exists() && !self.dir.join(resize("on")).exists() {
+                    assert!(self.load.is_none());
+                    assert_eq!(self.size, size);
+                    self.write(&resize("on"), &json!({"id": "t10-resize"}));
+                }
             }
             let hold = |ext| hold_file("180x40-1", ext);
             if !self.held && self.dir.join(hold("json")).exists() {

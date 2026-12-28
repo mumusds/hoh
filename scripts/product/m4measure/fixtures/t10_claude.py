@@ -125,6 +125,20 @@ def slow(ident):
     return 't10 slow load done'
 
 
+def resize():
+    """Forty public messages on their own absolute schedule, with no timed load marker."""
+    start = time.monotonic_ns()
+    for i in range(40):
+        left = start + i * 25_000_000 - time.monotonic_ns()
+        if left > 0:
+            time.sleep(left / 1e9)
+        print(json.dumps(dict(type='assistant', session_id=base.SESSION, parent_tool_use_id=None,
+                              uuid=f'00000001-0000-4000-8000-{i + 1:012}',
+                              message=dict(model='claude-opus-5-5', id=f'msg_t10_resize_{i}', type='message',
+                                           role='assistant', content=[dict(type='text', text=f't10 resize {i}')],
+                                           stop_reason=None))), flush=True)
+
+
 def turn(prompt):
     answer = original_turn(prompt)
     ident = base.section(prompt, '#### 本次 Attempt')
@@ -138,10 +152,13 @@ def turn(prompt):
           flush=True)
     base.record('t10-append.jsonl', dict(attempt_id=ident['attempt_id'], run_id=ident['run_id']))
     deadline = time.monotonic() + 1200
-    taken = 0
+    taken, resized = 0, False
     while time.monotonic() < deadline:   # an early teardown cancels this Attempt
         barrier = base.ROOT / f't10-burst-{taken + 1}'
-        if barrier.exists():
+        if taken == 1 and not resized and (base.ROOT / 't10-resize').exists():
+            resize()
+            resized = True
+        elif barrier.exists():
             taken += 1
             burst(taken, json.loads(barrier.read_text()), ident)
         elif (base.ROOT / 't10-append-end').exists():

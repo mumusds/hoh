@@ -61,7 +61,8 @@ class Tui(unittest.TestCase):
         self.assertEqual(good['status'], 'PASS', good)
         self.assertEqual({s: r['count'] for s, r in good['sizes'].items()}, dict.fromkeys(t10.SIZES, 1000))
         gap = [t - 300 * MS if t <= 8810 * MS else t for t in times]
-        for bad, drop in [(times[:-1], None), (gap, None), ([t - 60 * MS for t in times], None),
+        # Losing the first message leaves the resize bracketed. Count and coverage must each stand on their own.
+        for bad, drop in [(times[1:], None), (times[:-1], None), (gap, None), ([t - 60 * MS for t in times], None),
                           ([(8840 + i * 2) * MS for i in range(40)], None), (times, 'reader'), (times, 'client')]:
             with self.subTest(drop=drop, first=bad[0], count=len(bad)):
                 self.assertEqual(check(bad, drop)['status'], 'FAIL')
