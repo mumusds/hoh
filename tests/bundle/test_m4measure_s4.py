@@ -11,6 +11,9 @@ import test_m4measure_t10 as t10
 from test_m4measure_perturb import transition
 from test_m4measure_tui import MS, S, cache, page
 from test_m4measure_tui_round import fixture
+from test_m4measure import S0DeriveUnchanged, T10_A1, T10_A2, T10_C, T10_DEBUG, T10_RELEASE, block_evaluation, compared_reference, t10_names
+import collect
+import derive
 import setup
 import tui_event
 import tui_judge
@@ -135,6 +138,224 @@ class Tui(unittest.TestCase):
         with mock.patch.object(t10.tui_path, 'input_verdict', return_value=dict(status='PASS')):
             self.assertEqual(judged(session())['input']['status'], 'PASS')
             self.assertEqual(judged(session(submit))['input']['status'], 'FAIL')
+
+
+class Rows(unittest.TestCase):
+    """Hand-built A/B records. Only T05 and the independent SSE decisions are stand-ins at the collector boundary."""
+
+    def setUp(self):
+        from test_m4measure_bound import Run
+        self.runlog = Run(self, logs=t10.block_run())
+        self.ev = self.runlog.ev
+        binding = self.runlog.bind('tui-block-1')
+        self.assertTrue(binding['valid'])
+        self.debug, self.sse = S0DeriveUnchanged().inputs()
+        self.debug = [r for r in self.debug if r['test_id'] not in T10_DEBUG] + [
+            derive.row(t, name, 'PASS') for t, names in T10_DEBUG.items() for name in names]
+        self.expected = dict.fromkeys(t10_names(), 'PASS')
+        self.gate = dict(gate=True, mode='gate')
+        for name, values in [('reference', compared_reference()), ('teardown', dict(ok=True)),
+                             ('admission', dict(ok=True, verdict=dict(status='OK'))), ('t05', {})]:
+            collect.subrecord(self.ev, name, dict(values, **self.gate), [])
+        for stage in ('debug_integration', 'release_build', 'fixture_verify', 'backfill', 'measure'):
+            self.bound(f'phases/{stage}.json', phase=stage, status='PASS')
+        clones = []
+        for c in ('backfill-normal', 'backfill-kill'):
+            name = f'backfill/{c}.json'
+            clones.append(name)
+            self.bound(name, backfill=dict(inputs=self.ref(self.file(f'backfill/{c}-inputs.json'))))
+        fixture = ['fixture/' + n for n in ('manifest.json', 'listing-1.jsonl', 'listing-2.jsonl', 'readback.stdout',
+                                            'backfill-normal-integrity.stdout', 'backfill-kill-integrity.stdout')]
+        self.sub('fixture', dict(status='PASS', mismatches=[], clauses={'old_binary': dict(status='PASS')}),
+                 fixture + ['fixture/old-binary.stdout', 'fixture/old-binary.stderr'])
+        self.bound('fixture.json', fixture=dict(record=self.ref('fixture/record.json')))
+        clauses = {c: dict(status='PASS') for c in ('fixture', 'rebuild_control', 'query_p95', 'paging', 'explain', 'decoded')}
+        clauses['backfill'] = dict(status='NOT_RUN', reason='SOURCE_MISSING')
+        sources = self.sources('fixture.json', 'fixture/record.json', 'phases/fixture_verify.json', *fixture, *clones)
+        self.sub('scale', dict(failures=[], clauses=clauses, sources=sources),
+                 [f'scale/{n}.json' for n in ('rebuild', 'control-readback', 'children', 'query-samples', 'pages',
+                                              'errors', 'inputs', 'explain', 'reference-seqs', 'probe', 'decoded')])
+        self.late()
+        enospc = {k: dict(status='PASS', reason=None, failures=[])
+                  for k in ('range', 'low_space', 'rotation', 'log_failure', 'reference')}
+        self.sub('enospc', dict(enospc, status='PASS', failures=[], not_observed=[]), ['enospc/inputs.json'])
+        for sub in ('tui-block-events', 'tui-windows', 't10-slow'):
+            self.sub(sub, {}, [sub + '/data'], gate=False)
+        seen = dict(binding=binding, events_sha256=self.ref('tui-block-events/record.json')['sha256'],
+                    windows=self.ref('tui-windows/record.json'))
+        self.file('tui-block/session.json', seen)
+        record = dict(clauses={c: dict(status='PASS') for c in tui_judge.TUI_CLAUSES}, detach=dict(status='PASS'),
+                      failures=[], clocks=dict.fromkeys(tui_judge.ROUND_CLOCK_SOURCES),
+                      identities=dict.fromkeys(tui_judge.RECORD_IDENTITIES), seconds={})
+        self.sub('tui-block', record, ['tui-block/session.json'])
+
+    def file(self, rel, value=None):
+        path = self.ev / 'm4' / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if value is not None or not path.exists():
+            path.write_text(json.dumps(value or {'data': rel}))
+        return rel
+
+    def bound(self, rel, **values):
+        collect.bound_json(self.ev, self.ev / 'm4' / rel, values)
+
+    def ref(self, rel):
+        return dict(path='m4/' + rel, sha256=collect.sha256_file(self.ev / 'm4' / rel))
+
+    def sources(self, *names):
+        return {r['path']: r['sha256'] for r in map(self.ref, names)}
+
+    def late(self):
+        sources = self.sources('scale/record.json', 'phases/backfill.json', 'fixture.json', 'fixture/manifest.json',
+                               'backfill/backfill-normal.json', 'backfill/backfill-kill.json')
+        sources['.m4-run.json'] = collect.sha256_file(self.ev / '.m4-run.json')
+        self.bound('scale/backfill-clause.json', clause=dict(status='PASS'), sources=sources)
+
+    def sub(self, name, body, paths, gate=True):
+        raw = [self.ev / 'm4' / self.file(p) for p in paths]
+        collect.subrecord(self.ev, name, dict(body, gate=gate, mode='gate' if gate else 'component'), raw)
+
+    def rows(self, *, debug=None, code=1):
+        path = self.ev / 'test-results.jsonl'
+        path.write_text(''.join(json.dumps(r) + '\n' for r in (self.debug if debug is None else debug)))
+        with mock.patch.dict('os.environ', HOH_M4_LOCKS='component'), \
+                mock.patch.object(collect, 'release_data', return_value=(self.sse, [], {})), \
+                mock.patch('t05_round.validate', return_value=block_evaluation()):
+            try:
+                rc = collect.derive_files(self.ev, lambda _: None)
+            except collect.CollectError:
+                self.fail('an invalid T10 subcase must produce explicit failing rows')
+        rows = [r for r in map(json.loads, path.read_text().splitlines()) if r['test_id'] in T10_DEBUG]
+        keys = [(r['test_id'], r['name']) for r in rows if r['name'].startswith('m4_measure::test_')]
+        self.assertEqual(keys, t10_names())
+        self.assertEqual(rc, code, [r for r in rows if r['status'] == 'FAIL'][:2])
+        return rows
+
+    def failures(self):
+        return {(r['test_id'], r['name'].split('[')[1][:-1]): json.loads(r['detail'])['reason'] for r in self.rows()
+                if r['status'] == 'FAIL' and '[' in r['name']}
+
+    def change(self, name, edit):
+        rel = name if '/' in name else name + '/record.json'
+        record = json.loads((self.ev / 'm4' / rel).read_text())
+        edit(record)
+        self.file(rel, record)
+
+    def test_all_rows_are_named_once_and_pass_on_their_bound_decisions(self):
+        for tid, names in T10_DEBUG.items():
+            self.assertEqual(derive.REQUIRED[tid], dict(owner='M4-T10', debug=names, release=T10_RELEASE[tid]))
+        rows = self.rows(code=0)
+        self.assertEqual(len(rows), 35)
+        self.assertEqual({(r['test_id'], r['name']): r['status'] for r in rows if '[' in r['name']}, self.expected)
+
+    def test_exact_debug_once_and_only_a_debug_failure(self):
+        for t, names in T10_DEBUG.items():
+            for name in names:
+                row = next(r for r in self.debug if r['name'] == name)
+                left = [r for r in self.debug if r is not row]
+                for replace in ([], [row, row], [dict(row, name='alien::' + name)], [dict(row, status='SKIPPED')],
+                                [dict(row, status='FAIL')], [dict(row, status='UNKNOWN')]):
+                    with self.subTest(name=name, variant=[r['status'] for r in replace]):
+                        rows, rc = derive.derive(left + replace, self.sse, **S0DeriveUnchanged.WRAPPED)
+                        self.assertEqual(rc, 1)
+                        bad = [r for r in rows if r['status'] == 'FAIL']
+                        self.assertEqual({r['test_id'] for r in bad}, {t})
+                        self.assertFalse(any('[' in r['name'] for r in bad))
+
+    def test_each_nonpass_reaches_every_dependent_row(self):
+        blocked = {
+            'input': [(T10_C, 'input'), (T10_A2, 'input')], 'event': [(T10_C, 'event'), (T10_C, 'input')],
+            'keys': [(T10_C, 'keys'), (T10_C, 'input')], 'windows': [(T10_C, 'windows')],
+            'start_identity': [(T10_C, 'start_identity'), (T10_A2, 'input')], 'rss': [(T10_A2, 'rss')],
+            'markers': [(T10_A2, 'markers'), (T10_A1, 'virtual')], 'anchors': [(T10_A2, 'anchors'), (T10_A1, 'virtual')],
+            'cache': [(T10_A2, 'cache'), (T10_A1, 'virtual')], 'slow': [(T10_A1, 'slow')]}
+        for clause, expected in blocked.items():
+            with self.subTest(clause=clause):
+                self.change('tui-block', lambda r: r['record']['clauses'].update({clause: dict(status='NOT_RUN', reason='CUT')}))
+                self.assertEqual(self.failures(), dict.fromkeys(expected, 'CUT'))
+                self.change('tui-block', lambda r: r['record']['clauses'].update({clause: dict(status='PASS')}))
+        for c, pair in [('fixture', 'fixture'), ('paging', 'paging'), ('decoded', 'paging'), ('explain', 'explain'),
+                        ('query_p95', 'query_p95'), ('rebuild_control', 'rebuild_control')]:
+            with self.subTest(clause=c):
+                self.change('scale', lambda r: r['record']['clauses'].update({c: dict(status='FAIL', reason='BAD')}))
+                self.late()
+                self.assertEqual(self.failures(), {(T10_A1, pair): 'BAD'})
+                self.change('scale', lambda r: r['record']['clauses'].update({c: dict(status='PASS')}))
+                self.late()
+        for c, pair in [('low_space', 'disk'), ('range', 'range'), ('rotation', 'rotation'), ('log_failure', 'rotation'),
+                        ('reference', 'reference')]:
+            with self.subTest(clause=c):
+                self.change('enospc', lambda r: r['record'][c].update(status='FAIL', reason='BAD'))
+                self.assertEqual(self.failures(), {(T10_A1, pair): 'BAD'})
+                self.change('enospc', lambda r: r['record'][c].update(status='PASS', reason=None))
+        self.change('fixture', lambda r: r['record']['clauses']['old_binary'].update(status='FAIL', reason='BAD'))
+        self.assertEqual(self.failures()[T10_A1, 'old_binary'], 'BAD')
+
+    def test_late_backfill_and_both_compared_maps_are_required(self):
+        self.change('scale/backfill-clause.json', lambda r: r['clause'].update(status='UNKNOWN'))
+        self.assertIn((T10_A1, 'backfill'), self.failures())
+        self.late()
+        self.file('backfill/backfill-kill-inputs.json', {'changed': True})
+        self.assertIn((T10_A1, 'backfill'), self.failures())
+
+    def test_wrong_run_component_partial_extra_or_repeated_record_inputs_fail_closed(self):
+        for sub, item in [('scale', (T10_A1, 'paging')), ('fixture', (T10_A1, 'old_binary')),
+                          ('enospc', (T10_A1, 'disk')), ('tui-block', (T10_A2, 'rss'))]:
+            rel = sub + '/record.json'
+            path = self.ev / 'm4' / rel
+            original = path.read_bytes()
+            for edit in (lambda r: r.update(run={}), lambda r: r.update(files=[]),
+                         lambda r: r['files'].append(r['files'][0]), lambda r: r['files'][0].update(sha256='0' * 64),
+                         lambda r: r['record'].update(gate=False, mode='component'),
+                         lambda r: r['record'].update({'mismatches' if sub == 'fixture' else 'failures': ['stopped']}),
+                         lambda r: r['record'].get('clauses', r['record']).update(extra={'status': 'PASS'}),
+                         lambda r: r['record'].get('clauses', r['record']).pop('rotation' if sub == 'enospc' else
+                                                                        next(iter(r['record']['clauses'])))):
+                with self.subTest(sub=sub, line=edit.__code__.co_firstlineno):
+                    try:
+                        self.change(sub, edit)
+                        self.assertIn(item, self.failures())
+                    finally:
+                        path.write_bytes(original)
+
+    def test_a_source_changed_after_the_final_backfill_clause(self):
+        self.file('fixture/manifest.json', {'changed': True})
+        failed = self.failures()
+        for name in ('backfill', 'fixture', 'old_binary'):
+            self.assertIn((T10_A1, name), failed)
+
+    def test_an_unfinished_measure_or_a_duplicate_phase_cannot_supply_release_rows(self):
+        for name, status in [('measure', 'UNKNOWN'), ('second', 'PASS')]:
+            with self.subTest(name=name):
+                self.bound(f'phases/{name}.json', phase='measure', status=status)
+                self.assertEqual(len(self.failures()), 23)
+                self.bound('phases/measure.json', phase='measure', status='PASS')
+
+    def test_no_other_source_substitutes_for_a_missing_record(self):
+        self.sse.append(dict(test_id=T10_A1, subscenario='enospc', path='range', status='PASS'))
+        (self.ev / 'm4/enospc/record.json').unlink()
+        self.assertIn((T10_A1, 'range'), self.failures())
+        self.sse.pop()
+        self.assertEqual(self.failures()[T10_A1, 'range'], 'SUBSCENARIO_MISSING')
+        self.bound('phases/backfill.json', phase='backfill', status='FAIL', reason='PHASE_TIMEOUT')
+        self.assertEqual(self.failures()[T10_A1, 'range'], 'PHASE_TIMEOUT')
+
+    def test_admission_skips_passes_and_preserves_a_real_failure(self):
+        self.change('admission', lambda r: r['record'].update(verdict=dict(status='NOISE', classes=['observation_gap'])))
+        self.assertEqual({r['status'] for r in self.rows(code=78)}, {'SKIPPED'})
+        self.change('tui-block', lambda r: r['record']['clauses']['rss'].update(status='FAIL', reason='RSS_LIMIT'))
+        self.assertEqual(self.failures(), {(T10_A2, 'rss'): 'RSS_LIMIT'})
+
+    def test_replay_still_has_to_be_bound_after_measure(self):
+        marker = self.ev / 'm4/tui-block-1/driver-invalid.json'
+        marker.write_text('refused')
+        with self.assertRaises(derive.Unbound):
+            derive.bound_replay(self.ev, 'tui-block-1')
+        self.assertIn((T10_C, 'event'), self.failures())
+        marker.unlink()
+        self.rows(code=0)
+        self.file('tui-block-events/data', dict(changed=True))
+        self.assertIn((T10_C, 'event'), self.failures())
 
 
 if __name__ == '__main__':
