@@ -431,8 +431,10 @@ impl Bookmark {
             Err(e) if e.status == Some(404) => return Found::NotThere,
             Err(_) => return Found::NoAnswer,
         };
+        let oversize = page.get("oversize");
         let event = match page["items"].as_array().map(Vec::as_slice) {
-            _ if !page["next_cursor"].is_null() => return Found::NoAnswer,
+            _ if page.get("next_cursor") != Some(&Value::Null) => return Found::NoAnswer,
+            _ if oversize.is_some_and(|value| !value.is_boolean()) => return Found::NoAnswer,
             Some([]) => return Found::NotThere,
             Some([event]) => event,
             _ => return Found::NoAnswer,
@@ -441,6 +443,7 @@ impl Bookmark {
         let (kind, payload) = (text("kind"), &event["payload"]);
         if event["seq"].as_u64() != Some(self.version)
             || text("run_id") != self.run
+            || text("project_id").is_empty()
             || text("event_id").is_empty()
             || kind.is_empty()
             || !payload.is_object()
