@@ -1643,20 +1643,32 @@ fn m4t04_pre_r102_the_room_for_a_page_that_is_not_shown_is_not_the_rows_that_are
 /// R-102: the sources of a Timeline detail that come when the page is not on the screen are there when it is again.
 #[test]
 fn m4t04_pre_r102_a_detail_answer_after_the_page_was_left_is_there_on_return() -> R {
-    let (_dir, mut app) = app()?;
-    app.install_window(window(10, vec![block_event(10, "b10", "ten")]));
-    palette(&mut app, Action::Timeline);
-    let query = app.take_pending_timeline_read().ok_or("no read")?;
-    app.apply_timeline_read(&query, Ok(timeline("", 10..=10)?));
-    let _ = screen(&app, 120, 30);
-    app.key(key(KeyCode::Enter));
-    let query = app.take_pending_timeline_detail().ok_or("no detail read")?;
-    palette(&mut app, Action::Workspace);
-    let before = screen(&app, 120, 30);
-    app.apply_timeline_detail(&query, Err("LATE-DETAIL".to_owned()));
-    assert_eq!(screen(&app, 120, 30), before);
-    palette(&mut app, Action::Timeline);
-    assert!(shown(&app).contains("LATE-DETAIL"), "{}", shown(&app));
+    // The first read of the sources, and the one that goes on from them.
+    for goes_on in [false, true] {
+        let (_dir, mut app) = app()?;
+        app.install_window(window(10, vec![block_event(10, "b10", "ten")]));
+        palette(&mut app, Action::Timeline);
+        let query = app.take_pending_timeline_read().ok_or("no read")?;
+        app.apply_timeline_read(&query, Ok(timeline("", 10..=10)?));
+        let _ = screen(&app, 120, 30);
+        app.key(key(KeyCode::Enter));
+        let query = app.take_pending_timeline_detail().ok_or("no detail read")?;
+        if goes_on {
+            app.apply_timeline_detail(&query, Ok(Default::default()));
+        }
+        palette(&mut app, Action::Workspace);
+        let before = screen(&app, 120, 30);
+        let late = Err("LATE-DETAIL".to_owned());
+        if goes_on {
+            app.detail_arrived("b10", "R", &Default::default(), late);
+        } else {
+            app.apply_timeline_detail(&query, late);
+        }
+        assert_eq!(screen(&app, 120, 30), before);
+        palette(&mut app, Action::Timeline);
+        let shown = shown(&app);
+        assert!(shown.contains("LATE-DETAIL"), "{goes_on}\n{shown}");
+    }
     Ok(())
 }
 
