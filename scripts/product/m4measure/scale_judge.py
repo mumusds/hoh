@@ -111,6 +111,7 @@ ERRORS = {('project', 'limit0'): (400, 'QUERY_INVALID'), ('project', 'limit501')
           ('run', 'unknown_run'): (404, 'RUN_NOT_FOUND'), ('inputs', 'unknown_run'): (404, 'RUN_NOT_FOUND')}
 # AC-064-01 Then "旧二进制遇新user_version返回78且DB不变" (S4 R3.3): the line both the old release and this one say.
 VERSION_REFUSAL = re.compile(r'database schema version (\d+) is newer than this binary supports \((\d+)\)')
+OLD_SCHEMA = 2   # what the release supports whose digest the manifest pins, exactly (T10S4A-R-110)
 _INVALID = (KeyError, TypeError, ValueError, AttributeError, IndexError)
 
 
@@ -196,14 +197,15 @@ def old_binary_clause(facts):
     debug subcase that upgrades one did not run)."""
     if facts is None:
         return result('NOT_RUN', 'NO_UPGRADED_DATABASE')
-    binary, database = facts['binary'], facts['database']
+    binary = facts['binary']
     if not judge.SHA256.fullmatch(binary['pinned']) or binary['sha256'] != binary['pinned']:
-        return result('FAIL', 'OLD_BINARY_DIGEST', binary=binary)
+        return result('FAIL', 'OLD_BINARY_DIGEST', binary=binary)   # it was not started: there are no other facts
+    database = facts['database']
     says = VERSION_REFUSAL.search(facts['stderr'])
     if facts['exit'] != 78 or says is None:
         return result('FAIL', 'OLD_BINARY_NOT_REFUSED', exit=facts['exit'], stderr=facts['stderr'][-500:])
     found, supported = map(int, says.groups())
-    if found != database['version'] or supported >= found:
+    if found != database['version'] or supported >= found or supported != OLD_SCHEMA:
         return result('FAIL', 'OLD_BINARY_VERSIONS', found=found, supported=supported, upgraded=database['version'])
     if database['before'] != {'state.db': database['sha256']} or database['after'] != database['before']:
         return result('FAIL', 'OLD_BINARY_DATABASE_CHANGED', before=database['before'], after=database['after'])
