@@ -514,7 +514,10 @@ impl App {
     pub(in crate::tui) fn take_note(&mut self, note: &crate::client::Note) {
         let known = |id: &String| (id.clone(), self.blocks.version(id).unwrap_or(0) as i64);
         let selected = self.blocks.anchor().map(|anchor| &anchor.block_id);
-        let read_back = self.transcript_preview.iter().flat_map(|row| &row.block);
+        let read_back = self
+            .transcript_preview
+            .iter()
+            .flat_map(|(_, row)| &row.block);
         let mark = self.transcript.bookmark.iter();
         let mark = mark.map(|mark| (mark.anchor.block_id.clone(), mark.version as i64));
         let held = read_back.chain(selected).map(known).chain(mark);
@@ -531,9 +534,8 @@ impl App {
         }
         for (id, seq) in versions {
             let seq = u64::try_from(seq).unwrap_or_default();
-            let known = self.blocks.version(&id);
             self.transcript_preview
-                .take_if(|row| row.block.as_ref() == Some(&id) && known < Some(seq));
+                .take_if(|(shown, row)| row.block.as_ref() == Some(&id) && *shown < seq);
             if let Some(mark) = &mut self.transcript.bookmark
                 && mark.anchor.block_id == id
                 && mark.version < seq
@@ -637,13 +639,14 @@ impl App {
         // adjacent transcript range and cannot increase the loaded count.
         // It is drawn only while no row of the block is ([`App::preview`]).
         let view = fold::view_of(event);
-        self.transcript_preview = Some(Row {
+        let row = Row {
             summary_seq: None,
             breaks: Default::default(),
             id: self.next_row,
             text: format!("锚点 #{seq} {}", view.text),
             block: Some(mark.anchor.block_id.clone()),
-        });
+        };
+        self.transcript_preview = Some((mark.version, row));
         self.next_row += 1;
     }
 

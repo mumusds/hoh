@@ -347,7 +347,17 @@ fn failed(app: &mut App, conn: &Conn, id: &str, e: Failure) {
 /// The answer to the exact read is in its channel: the next round takes it.
 #[cfg(test)]
 pub(super) fn answered(app: &mut App) {
-    let pending = app.pages.anchor.as_mut().expect("an exact read");
+    is_there(app.pages.anchor.as_mut().expect("an exact read"));
+}
+
+/// The page of history is in its channel: the next round takes it.
+#[cfg(test)]
+pub(super) fn history_answered(app: &mut App) {
+    is_there(app.pages.history.as_mut().expect("a read of history"));
+}
+
+#[cfg(test)]
+fn is_there<T>(pending: &mut Pending<T>) {
     let wait = std::time::Duration::from_secs(10);
     let answer = pending.done.recv_timeout(wait).expect("its answer");
     let (tx, done) = mpsc::sync_channel(1);

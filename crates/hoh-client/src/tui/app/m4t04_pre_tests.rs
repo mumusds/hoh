@@ -2836,7 +2836,7 @@ const LOWER: [&str; 5] = [
 
 /// Where `sources` ask for a Run's events or Timeline: each function that writes such a path, builds one, or has the
 /// name of what reads one without a note ([`LOWER`]) anywhere in it; and whether it raises the note. An import of such
-/// a name is one more place, `use`.
+/// a name is one more place, `use`; what stands in no function (a constant, T04PRE-R-401) is another, `item`.
 fn requests(sources: &[(String, String)]) -> std::collections::BTreeMap<String, bool> {
     let lower = |line: &str| {
         let mut names = line.split(|c: char| !c.is_alphanumeric() && c != '_');
@@ -2861,6 +2861,8 @@ fn requests(sources: &[(String, String)]) -> std::collections::BTreeMap<String, 
     for (file, text) in sources {
         let (mut test, mut inside, mut import) = (false, false, false);
         let mut functions: Vec<(String, bool, bool)> = Vec::new();
+        // The functions that the line stands in: each its place in `functions`, and its margin.
+        let mut open: Vec<(usize, String)> = Vec::new();
         for line in text.lines() {
             // An inline test module ends at the first `}` that stands at its margin.
             inside |= test && line.contains("mod ") && line.ends_with('{');
@@ -2894,11 +2896,24 @@ fn requests(sources: &[(String, String)]) -> std::collections::BTreeMap<String, 
             });
             if let Some((_, rest)) = head {
                 let name = rest.split(['(', '<']).next().unwrap_or_default();
+                let margin = &line[..line.len() - code.len()];
+                open.push((functions.len(), margin.to_owned()));
                 functions.push((format!("{file} {name}"), false, false));
             }
-            if let Some((_, asks, raises)) = functions.last_mut() {
+            if let Some((at, _)) = open.last() {
+                let (_, asks, raises) = &mut functions[*at];
                 *asks |= names(line);
                 *raises |= line.contains("saw(");
+            } else if names(line) {
+                found.insert(format!("{file} item"), false);
+            }
+            // rustfmt's text: a function ends where `}` stands at its margin, one without a body with its signature.
+            let ends = |(_, margin): &mut (usize, String)| {
+                let rest = line.strip_prefix(margin.as_str()).unwrap_or_default();
+                rest == "}" || rest.starts_with(')') && rest.ends_with(';')
+            };
+            if open.pop_if(ends).is_none() && head.is_some() && code.ends_with(['}', ';']) {
+                open.pop();
             }
         }
         for (name, _, raises) in functions.into_iter().filter(|(_, asks, _)| *asks) {
@@ -2972,6 +2987,25 @@ fn m4t04_pre_r200_r201_every_request_of_events_or_a_timeline_is_a_reader_that_ra
         let found = requests(&sources);
         assert_eq!(found.get("tui/planted.rs sneaks"), Some(&false), "{sneaks}");
         sources.pop();
+    }
+    // Codex's Mconst (T04PRE-R-401): one that stands in no function, before the first or after another.
+    for item in [
+        "const READ: Page =\n    crate::focus::fetch_page;",
+        "static READ: [Page; 1] = [\n    crate::focus::fetch_page,\n];",
+        "impl Reads {\n    const READ: Page = {\n        let a = 1;\n        crate::focus::fetch_page\n    };\n}",
+    ] {
+        for text in [
+            format!("{item}\nfn sneaks() {{\n    READ;\n}}\n"),
+            format!("fn sneaks() {{\n    saw(host);\n}}\n{item}\n"),
+            format!(
+                "trait Asks {{\n    fn asks(\n        host: &HostInfo,\n    ) -> bool;\n}}\n{item}\n"
+            ),
+        ] {
+            sources.push(("tui/planted.rs".to_owned(), text.clone()));
+            let found = requests(&sources);
+            assert_eq!(found.get("tui/planted.rs item"), Some(&false), "{text}");
+            sources.pop();
+        }
     }
     // An import of one, grouped or by another name: it is found itself, whatever its calls are called.
     for import in [
@@ -3230,5 +3264,50 @@ fn m4t04_pre_r300_nothing_is_judged_before_the_window_is_there() -> R {
     assert_eq!(app.blocks.version("b10"), Some(91), "the scene");
     pages::poll(&mut app, &peer.conn);
     assert!(app.transcript.bookmark.is_some() && app.blocks.anchor().is_none());
+    Ok(())
+}
+
+/// T04PRE-R-400: the text read back leaves for a newer version that a page of history brings, though that page is
+/// installed before the round asks the note; it is not there again when that version's row has left the window.
+#[test]
+fn m4t04_pre_r400_the_text_read_back_leaves_for_a_version_that_history_installs() -> R {
+    let row = |seq: i64| block_event(seq, &format!("b{seq}"), &format!("row {seq}"));
+    let mut came_back = window(300, (271..=300).map(row).collect());
+    came_back.older = true;
+    let (_dir, mut app, peer) = waiting_in(1, came_back)?;
+    let read = asked(&peer)?;
+    let old = vec![block_event(10, "b10", "STALE body")];
+    answers(&mut app, &peer, read, Ok(old))?;
+    assert!(app.transcript.bookmark.is_none());
+    assert!(shown(&app).contains("锚点 #10"), "{}", shown(&app));
+    app.key(key(KeyCode::PageUp));
+    let _ = shown(&app);
+    pages::poll(&mut app, &peer.conn);
+    let (mut socket, path) = peer.accept()?;
+    assert!(path.contains("before_seq=271"), "{path}");
+    let mut events = vec![block_event(270, "b10", "NEW-BODY")];
+    events.extend((265..270).rev().map(row));
+    let page = json!({"items": events, "watermark": 300, "next_cursor": "more"});
+    reply(&mut socket, 200, page)?;
+    pages::history_answered(&mut app);
+    pages::poll(&mut app, &peer.conn);
+    app.poll_blocks();
+    assert!(app.transcript.has(270), "the scene: the page is installed");
+    assert_eq!(app.blocks.version("b10"), Some(270));
+    for _ in 0..10 {
+        let _ = shown(&app);
+        app.key(key(KeyCode::PageDown));
+    }
+    for from in (301..=371).step_by(10) {
+        arrive(&mut app, from, from + 9);
+        pages::poll(&mut app, &peer.conn);
+        app.poll_blocks();
+        let _ = shown(&app);
+    }
+    assert!(!app.transcript.has(270), "the scene: its row has left");
+    assert_eq!(app.blocks.anchored().as_deref(), Some("b10"));
+    let frame = shown(&app);
+    assert!(!frame.contains("锚点 #10"), "{frame}");
+    assert!(app.transcript_preview.is_none());
     Ok(())
 }
