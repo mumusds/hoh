@@ -476,6 +476,9 @@ def run(evidence, inputs, bound, field, say) -> None:
             if not all_ended(rec['resources']):
                 _fail(rec, 'ROUND_STOP', [r['kind'] for r in rec['resources'] if r.get('ended') is not True])
             rec['not_observed'] = [name for name in JUDGED if name not in rec]
+            for name in JUDGED:   # T10S4A-R-104: PASS is every clause's own status, not an empty list of failures
+                if name in rec and rec[name]['status'] != 'PASS' and not rec[name]['failures']:
+                    _fail(rec, 'CLAUSE_NOT_PASS', name)
             if rec.get('private', {}).get('clones', {}).get('enospc', {}).get('registered'):
                 rec['host_started'] = True
             if interrupted or signal.sigpending() & INTERRUPTS:

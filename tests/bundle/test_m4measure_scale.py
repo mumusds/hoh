@@ -296,6 +296,13 @@ class T10S4Backfill(unittest.TestCase):
         self.assertEqual((rc, phase['status'], phase.get('reason'), phase.get('detail')),
                          (1, 'FAIL', 'RELEASE_CLAUSE', 'backfill: SOURCE_MISSING'))
 
+    def test_a_malformed_clone_record_is_a_reason_of_the_clause(self):
+        """T10S4A-R-113."""
+        self.facts['clones']['backfill-normal']['invariants'] = []
+        got = scale_judge.backfill_clause(self.facts['phase'], self.facts['clones'], self.facts['readback'],
+                                          self.facts['control_runs'])
+        self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBSERVATION_INVALID'))
+
     def test_missing_clone_does_not_pass(self):
         self.finish()
         missing = 'm4/backfill/backfill-kill.json'

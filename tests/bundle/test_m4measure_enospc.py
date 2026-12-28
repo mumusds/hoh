@@ -1414,6 +1414,16 @@ class Round(unittest.TestCase):
                 self.assertEqual(sorted(kept['trees']['seeded']['objects']), ['aa/one', 'bb/two'])
                 self.assertEqual(kept['registered'], {when: world.artifacts for when in ('before', 'after')})
 
+    def test_s4_a_judged_field_that_is_not_pass_is_no_round_that_passed(self):
+        """T10S4A-R-104: without a failure in its list too."""
+        for name, judge in (('log_failure', 'judge_log_failure'), ('reference', 'judge_reference')):
+            with self.subTest(name):
+                world = World(self)
+                with mock.patch.object(enospc, judge, return_value={'status': 'NOT_RUN', 'reason': 'NO_LINE', 'failures': []}):
+                    rec = world.round()
+                self.assertEqual((rec['status'], rec['reason'], world.field['status']), ('FAIL', 'CLAUSE_NOT_PASS', 'FAIL'))
+                self.assertEqual(rec['failures'], [{'code': 'CLAUSE_NOT_PASS', 'detail': name}])
+
     def test_s4_a_round_that_judged_nothing_keeps_no_inputs(self):
         world = World(self)
         world.infra.unlink()
@@ -2352,7 +2362,7 @@ class Phase(unittest.TestCase):
         import backfill
         import collect
         import scale_judge
-        unpassed = scale_judge.unpassed
+        unpassed, passed = scale_judge.unpassed, dict.fromkeys(scale_judge.SCALE_CLAUSES, {'status': 'PASS'})
 
         def sub(name, project, launch, **kw):
             del project, launch, kw
@@ -2361,7 +2371,7 @@ class Phase(unittest.TestCase):
                     'host_down': True, 'resources_ended': True, **(bad if name == 'backfill-kill' else {})}
         try:
             with mock.patch.object(backfill, 'subcase', side_effect=sub), \
-                    mock.patch.object(scale_judge, 'unpassed', lambda _clauses, field: unpassed({}, field)):
+                    mock.patch.object(scale_judge, 'unpassed', lambda _clauses, field: unpassed(passed, field)):
                 rc = backfill.release_phase(world.ev, 500, world.said.append)
         finally:
             summary = collect.read_bound(world.ev, world.ev / 'm4/backfill/phase.json')['backfill_phase']
