@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,7 @@ NOTICE = (
     "it is no evidence; the gate is `bash scripts/check.sh --bundle`\n"
 )
 REFUSAL = (
-    "bundle_runner: refused in CI or a check; it is no evidence; "
+    "bundle_runner: refused in CI, a check or a delegated session; it is no evidence; "
     "the gate is `bash scripts/check.sh --bundle`\n"
 )
 JOBS = "bundle_runner: HOH_BUNDLE_JOBS is not a positive integer\n"
@@ -60,7 +61,7 @@ def clean_env(tmp: Path) -> dict[str, str]:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["TMPDIR"] = str(tmp)
     env.pop("HOH_BUNDLE_JOBS", None)
-    for key in ("CI", "GITHUB_ACTIONS", *CHECK_NAMES):
+    for key in ("CI", "GITHUB_ACTIONS", "HOH_DELEGATED_TASK", *CHECK_NAMES):
         env.pop(key, None)
     return env
 
@@ -113,8 +114,54 @@ class LocalQuickSelfTest(unittest.TestCase):
         self.assert_bookends(got.stderr)
         self.assertTrue(got.stderr.splitlines()[-2].startswith("FAILED"), got.stderr.splitlines()[-2])
 
+    def test_m4cif_r101_a_file_that_does_not_parse_ends_with_the_notice(self) -> None:
+        # The traceback stands before the last notice, never after it.
+        got = self.run_runner(self.write("def bad(:\n"))
+        self.assertEqual(got.returncode, 1, got.stderr)
+        self.assertIn("SyntaxError", got.stderr)
+        self.assert_bookends(got.stderr)
+
+    def interrupted_in(self, name: str) -> subprocess.CompletedProcess[str]:
+        """A green run of the runner that gets a SIGINT as its function `name` begins."""
+        home = self.write(PASS_BODY, self.home / name)
+        driver = (
+            "import os, signal, sys\n"
+            f"sys.path.insert(0, {str(RUNNER.parent)!r})\n"
+            "import bundle_runner as b\n"
+            f"real = b.{name}\n"
+            "def struck(*a):\n"
+            "    os.kill(os.getpid(), signal.SIGINT)\n"
+            "    return real(*a)\n"
+            f"b.{name} = struck\n"
+            f"sys.exit(b.main(['--start', {str(home)!r}]))\n"
+        )
+        # A catchable SIGINT, whatever this process inherited.
+        previous = signal.signal(signal.SIGINT, signal.SIG_DFL)
+        try:
+            return subprocess.run([sys.executable, "-c", driver], cwd=home, env=clean_env(home), text=True, capture_output=True, timeout=30)
+        finally:
+            signal.signal(signal.SIGINT, previous)
+
+    def test_m4cif_r100_ctrl_c_after_the_result_still_ends_with_the_notice(self) -> None:
+        got = self.interrupted_in("_drop_log")
+        self.assertEqual(got.returncode, -signal.SIGINT, got.stderr)
+        self.assert_bookends(got.stderr)
+        self.assertEqual(got.stderr.splitlines()[-2], "OK")
+
+    def test_m4cif_r120_ctrl_c_as_the_last_notice_is_written_is_the_status(self) -> None:
+        got = self.interrupted_in("_close_notice")
+        self.assertEqual(got.returncode, -signal.SIGINT, got.stderr)
+        self.assert_bookends(got.stderr)
+        self.assertEqual(got.stderr.splitlines()[-2], "OK")
+
+    def test_m4cif_r101_ctrl_c_in_the_first_scan_ends_with_the_notice(self) -> None:
+        got = self.interrupted_in("collect")
+        self.assertEqual(got.returncode, -signal.SIGINT, got.stderr)
+        self.assert_bookends(got.stderr)
+        self.assertNotIn("KeyboardInterrupt", got.stderr)
+
     def test_ci_or_a_check_refuses_before_anything_runs(self) -> None:
-        triggers = [("CI", "true"), ("CI", "0"), ("GITHUB_ACTIONS", "true")]
+        triggers = [("CI", "true"), ("CI", "0"), ("GITHUB_ACTIONS", "true"), ("HOH_DELEGATED_TASK", "reviewer")]
         triggers += [(name, "x") for name in CHECK_NAMES]
         for key, value in triggers:
             with self.subTest(key=key, value=value):
@@ -170,6 +217,8 @@ class LocalQuickSelfTest(unittest.TestCase):
         ours = assigned_tuple(RUNNER, "CHECK_VARIABLES")
         theirs = assigned_tuple(ROOT / "tools" / "agent_task.py", "CHECK_VARIABLES")
         self.assertEqual(ours, theirs)
+        # The bridge takes the check variables from the agent it starts (M4CIF-R-104): its own mark is left.
+        self.assertIn("\nDELEGATED_ENV='HOH_DELEGATED_TASK'\n", (ROOT / "tools" / "agent_task.py").read_text(encoding="utf-8"))
 
     def test_tracked_gate_files_do_not_name_bundle_runner(self) -> None:
         # scripts/check.sh --bundle keeps the one unittest discovery. Nothing under the gate names the runner.
