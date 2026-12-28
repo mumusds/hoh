@@ -2825,9 +2825,23 @@ fn sources() -> R<Vec<(String, String)>> {
     Ok(found)
 }
 
-/// Where `sources` ask for a Run's events or Timeline: each function that writes such a path, builds one, or calls the
-/// transport of Timeline pages; and whether it raises the note.
+/// What reads a page or opens the stream and raises no note, by its bare name (T04PRE-R-301).
+const LOWER: [&str; 5] = [
+    "fetch_path",
+    "read_window",
+    "fetch_page",
+    "load_focus",
+    "open_scope",
+];
+
+/// Where `sources` ask for a Run's events or Timeline: each function that writes such a path, builds one, or has the
+/// name of what reads one without a note ([`LOWER`]) anywhere in it; and whether it raises the note. An import of such
+/// a name is one more place, `use`.
 fn requests(sources: &[(String, String)]) -> std::collections::BTreeMap<String, bool> {
+    let lower = |line: &str| {
+        let mut names = line.split(|c: char| !c.is_alphanumeric() && c != '_');
+        names.any(|name| LOWER.contains(&name))
+    };
     let names = |line: &str| {
         let builds = line
             .split(".path(")
@@ -2838,16 +2852,14 @@ fn requests(sources: &[(String, String)]) -> std::collections::BTreeMap<String, 
             "/timeline",
             "\"events\"",
             "\"timeline\"",
-            "fetch_path(",
-            "focus::read_window(",
-            "focus::fetch_page(",
-            "load_focus(",
+            "Events::open",
+            "EventStream::open",
         ];
-        builds || words.iter().any(|word| line.contains(word))
+        builds || words.iter().any(|word| line.contains(word)) || lower(line)
     };
     let mut found = std::collections::BTreeMap::new();
     for (file, text) in sources {
-        let (mut test, mut inside) = (false, false);
+        let (mut test, mut inside, mut import) = (false, false, false);
         let mut functions: Vec<(String, bool, bool)> = Vec::new();
         for line in text.lines() {
             // An inline test module ends at the first `}` that stands at its margin.
@@ -2859,6 +2871,14 @@ fn requests(sources: &[(String, String)]) -> std::collections::BTreeMap<String, 
             }
             let code = line.trim_start();
             if code.starts_with("//") {
+                continue;
+            }
+            import |= code.starts_with("use ") || code.starts_with("pub") && code.contains(" use ");
+            if import {
+                if lower(code) || code.contains("Events") || code.contains("EventStream") {
+                    found.insert(format!("{file} use"), false);
+                }
+                import = !code.contains(';');
                 continue;
             }
             let head = code.split_once("fn ").filter(|(before, _)| {
@@ -2913,6 +2933,15 @@ fn m4t04_pre_r200_r201_every_request_of_events_or_a_timeline_is_a_reader_that_ra
         // The project's newest event: only the watermark of that page is read.
         ("tui.rs reader", false),
         ("tui/feed.rs read_window", false),
+        ("tui/feed.rs bootstrap", false),
+        // The library's and the command line's streams: no shell, no note.
+        ("client.rs open", false),
+        ("client.rs open_scope", false),
+        ("lib.rs open", false),
+        ("follow.rs follow", false),
+        // Another function of that name: the segments of an artifact.
+        ("artifact.rs fetch_page", false),
+        ("artifact.rs start", false),
         // No request: the transport's deadline, the view's name, a debug record.
         ("client.rs request_until", false),
         ("tui.rs write_debug_draft_at", false),
@@ -2932,11 +2961,29 @@ fn m4t04_pre_r200_r201_every_request_of_events_or_a_timeline_is_a_reader_that_ra
         r#"    let page = crate::focus::fetch_path(host, &path)?;"#,
         r#"    let page = crate::focus::read_window(host, None, None, build)?;"#,
         r#"    let view = crate::focus::load_focus(host, &query)?;"#,
+        // Codex's Msource (T04PRE-R-301): however the name is written.
+        "    use crate::focus::fetch_page;\n    let page = fetch_page(host, &query, None, None)?;",
+        "    let page = page_reader(crate::focus::fetch_page);",
+        "    let mut events = client::Events::open(&host, &run, 0)?;",
+        "    let mut events = Events::open_scope(&host, None, 0)?;",
     ] {
         let text = format!("// saw(\nfn sneaks(host: &HostInfo) {{\n{sneaks}\n}}\n");
         sources.push(("tui/planted.rs".to_owned(), text));
         let found = requests(&sources);
         assert_eq!(found.get("tui/planted.rs sneaks"), Some(&false), "{sneaks}");
+        sources.pop();
+    }
+    // An import of one, grouped or by another name: it is found itself, whatever its calls are called.
+    for import in [
+        "use crate::focus::fetch_page;",
+        "use crate::focus::{FocusQuery, fetch_page as page};",
+        "use crate::focus::{\n    FocusQuery,\n    read_window as window,\n};",
+        "pub(super) use crate::client::Events as Stream;",
+    ] {
+        let text = format!("{import}\nfn sneaks() {{}}\n");
+        sources.push(("tui/planted.rs".to_owned(), text));
+        let found = requests(&sources);
+        assert_eq!(found.get("tui/planted.rs use"), Some(&false), "{import}");
         sources.pop();
     }
     for (file, text) in &mut sources {

@@ -280,7 +280,7 @@ pub fn fetch_page(
 }
 
 /// Shared read-only Timeline transport; Focus and the three-level Timeline use the same parser.
-pub(crate) fn fetch_path(host: &HostInfo, path: &str) -> Result<TimelinePage, FocusError> {
+fn fetch_path(host: &HostInfo, path: &str) -> Result<TimelinePage, FocusError> {
     let reply = call(host, "GET", path, None).map_err(|e| FocusError {
         status: None,
         code: "UNREACHABLE".to_owned(),
