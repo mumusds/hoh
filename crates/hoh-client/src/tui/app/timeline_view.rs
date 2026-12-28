@@ -5,6 +5,7 @@ use crate::timeline::detail::{self, DetailQuery, DetailSources, Facts};
 use crate::timeline::{TimelineFold, TimelineQuery};
 use hoh_core::kinds::Layer as Level;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 
 /// What the next frame with body room does with the list window and the anchor (DC-T08ANC-2 D1). Events only
 /// set it; [`App::reconcile_timeline`] acts on it.
@@ -683,12 +684,13 @@ impl App {
             _ => {}
         }
         // A replaced page cannot accumulate hidden BlockState bodies. Preserve
-        // the selected identity and offset even across a level/filter change.
-        self.reserve_descriptors(
-            fold.blocks()
-                .count()
-                .saturating_sub(self.timeline.fold.blocks().count()),
-        );
+        // the selected identity and offset even across a level/filter change: its room is what is there once it is in.
+        let blocks = self.timeline.blocks.get_mut();
+        let kept = blocks.anchor().map(|a| &a.block_id);
+        let mut there: BTreeSet<_> = fold.blocks().map(|b| &b.block_id).collect();
+        there.extend(kept.filter(|id| blocks.descriptor(id).is_some()));
+        let more = there.len().saturating_sub(blocks.descriptors().len());
+        self.reserve_descriptors(more);
         let blocks = self.timeline.blocks.get_mut();
         let obsolete = blocks
             .descriptors()
