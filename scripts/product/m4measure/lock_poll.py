@@ -1,9 +1,10 @@
 """M4-T10 S3-A R4: the poller of the product's write lock, a process of its own.
 
-    python3 -I lock_poll.py <host pid> <state.db-shm> <arm fifo> <edge fifo> <polls.jsonl> <facts.json> <ready.json> <starter pid>
+    python3 -I lock_poll.py <host pid> <state.db-shm> <arm fifo> <edge fifo> <polls.jsonl> <facts.json> <ready.json>
+                            <the product's CPUs: 0,1,2,3> <starter pid>
 
 The round starts it through its ledger, outside the measured slice, and ends it with SIGTERM; it ends with its starter as
-rss_poll.py does. It runs on the CPUs that are not the product's (PRODUCT_CPUS), or not at all.
+rss_poll.py does. It runs on the CPUs that are not the product's, or not at all.
 
 What it reads: /proc/locks, whole, every POLL_NS on an absolute schedule. state.db's write lock in WAL mode is an exclusive
 POSIX lock on byte 120 of the -shm file (lock_poll.WRITE_BYTE; wal.c WAL_WRITE_LOCK at WALINDEX_LOCK_OFFSET). The kernel
@@ -44,7 +45,6 @@ POLL_NS = 200_000                # the ruling's 1 ms with room for a late wake-u
 HOLD_NS = 3_000_000              # R4: armed when a hold has lasted 3 ms
 POLL_GAP_NS = 1_000_000          # R4: neighbouring polls of one hold
 WRITE_BYTE = 120
-PRODUCT_CPUS = frozenset(range(4))
 PR_SET_TIMERSLACK = 29           # linux/prctl.h: a sleep's own lateness, 50 us by default
 
 
@@ -146,7 +146,7 @@ def tell_on(fd):
 
 
 def main(argv):
-    host, shm, arm, edge, out, facts, ready, starter = argv
+    host, shm, arm, edge, out, facts, ready, product, starter = argv
     ended, errors, poller, clock = [], [], None, None
     signal.signal(signal.SIGTERM, lambda *_a: ended.append(True))
     try:
@@ -158,7 +158,7 @@ def main(argv):
     said = dict(pid=os.getpid(), start_time=int(open('/proc/self/stat').read().rsplit(')', 1)[1].split()[19]))
     try:
         clock = clock_identity()
-        cpus = os.sched_getaffinity(0) - PRODUCT_CPUS
+        cpus = os.sched_getaffinity(0) - {int(cpu) for cpu in product.split(',')}
         if not cpus:
             raise RuntimeError('no CPU beside the product\'s')
         os.sched_setaffinity(0, cpus)

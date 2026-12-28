@@ -502,6 +502,12 @@ def moved(d, kind, after):
     return renumber(rest[:k + 1] + [dict(line, mono_ns=rest[k]['mono_ns'])] + rest[k + 1:])
 
 
+# What the poller takes for the product's CPUs here: half of this machine's. The round's are 0-3, and a runner may have no other.
+CPUS_HERE = sorted(os.sched_getaffinity(0))
+PRODUCT_HERE = CPUS_HERE[:len(CPUS_HERE) // 2]
+PRODUCT_ARG = ','.join(map(str, PRODUCT_HERE))
+
+
 class T10S3ALockPoll(unittest.TestCase):
     """The poller on a script of /proc/locks, then as the process it is on a lock this test holds."""
 
@@ -623,7 +629,7 @@ class T10S3ALockPoll(unittest.TestCase):
                                    'sys.stdin.readline()', str(shm)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.addCleanup(lambda: (holder.stdin.close(), holder.stdout.close(), holder.wait()))
         poller = subprocess.Popen([sys.executable, '-I', '-B', str(PKG / 'lock_poll.py'), str(holder.pid), *map(str, (
-            shm, arm, edge, polls, facts, ready)), str(os.getpid())])
+            shm, arm, edge, polls, facts, ready)), PRODUCT_ARG, str(os.getpid())])
         self.addCleanup(lambda: poller.poll() is None and (poller.kill(), poller.wait()))
         self.until(ready.exists)
         os.write(ends[0], b'77\n')
@@ -640,10 +646,21 @@ class T10S3ALockPoll(unittest.TestCase):
         got, raw = json.loads(facts.read_bytes()), polls.read_bytes()
         self.assertEqual((got['errors'], got['ended_by'], got['host'], got['sha256'], got['bytes']),
                          ([], 'stop', holder.pid, hashlib.sha256(raw).hexdigest(), len(raw)))
-        self.assertFalse(set(got['cpus']) & {0, 1, 2, 3})
+        self.assertEqual(got['cpus'], CPUS_HERE[len(PRODUCT_HERE):])
         rows = [json.loads(line) for line in raw.splitlines()]
         self.assertEqual(sum(isinstance(r, list) for r in rows), got['polls'])
         self.assertIn(['77', 77, int(self.said[1])], [['77', r['edge'], r['poll']] for r in rows if isinstance(r, dict) and 'edge' in r])
+
+    def test_t10s3a_the_poller_does_not_run_on_the_products_cpus(self):
+        # With no CPU beside the product's it says so and polls nothing: never ready, so the round ends.
+        d = tmpdir(self)
+        (d / 'x-shm').write_bytes(b'\0' * 256)
+        done = subprocess.run([sys.executable, '-I', '-B', str(PKG / 'lock_poll.py'), str(os.getpid()), *(str(d / n) for n in (
+            'x-shm', 'arm', 'edge', 'polls.jsonl', 'facts.json', 'ready.json')), ','.join(map(str, CPUS_HERE)), str(os.getpid())],
+            timeout=30)
+        got = json.loads((d / 'facts.json').read_bytes())
+        self.assertEqual((done.returncode, got['polls'], got['errors']), (0, 0, ["RuntimeError: no CPU beside the product's"]))
+        self.assertFalse((d / 'ready.json').exists())
 
     def test_t10s3a_the_poller_ends_with_its_starter(self):
         d = tmpdir(self)
@@ -654,7 +671,7 @@ class T10S3ALockPoll(unittest.TestCase):
             'import os, subprocess, sys, time\n'
             'p = subprocess.Popen(sys.argv[1:] + [str(os.getpid())])\nprint(p.pid, flush=True)\ntime.sleep(60)'),
             sys.executable, '-I', '-B', str(PKG / 'lock_poll.py'), str(os.getpid()), *(str(d / n) for n in (
-                'x-shm', 'arm', 'edge', 'polls.jsonl', 'facts.json', 'ready.json'))], stdout=subprocess.PIPE, text=True)
+                'x-shm', 'arm', 'edge', 'polls.jsonl', 'facts.json', 'ready.json')), PRODUCT_ARG], stdout=subprocess.PIPE, text=True)
         self.addCleanup(starter.stdout.close)
         pid = int(starter.stdout.readline())
         start = start_time(pid)
@@ -715,7 +732,7 @@ class T10S3AOwedStops(unittest.TestCase):
         ledger = owned.Owned('round')
         locks = ledger.child('eight').child('locks')
         p = locks.popen([sys.executable, '-I', '-B', str(PKG / 'lock_poll.py'), str(os.getpid()), *(str(d / n) for n in (
-            'shm', 'arm', 'edge', 'polls', 'facts', 'ready')), str(os.getpid())], kind='lock-poller')
+            'shm', 'arm', 'edge', 'polls', 'facts', 'ready')), PRODUCT_ARG, str(os.getpid())], kind='lock-poller')
         self.addCleanup(lambda: p.poll() is None and (p.kill(), p.wait()))
         end = Deadline.after(10)
         self.assertTrue(end.wait((d / 'ready').exists, 0.005).ok)
