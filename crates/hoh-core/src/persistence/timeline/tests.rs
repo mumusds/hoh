@@ -1615,3 +1615,194 @@ fn m4t03s5_952_shared_h13_extractor_keeps_write_seek_columns_superset_of_read_re
     }
     Ok(())
 }
+
+/// The Run r1 has the iteration k1 and the Attempt A1.
+fn s4_iteration_and_attempt(conn: &Connection) -> R {
+    conn.execute_batch(
+        "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('s1','p',printf('%064d',1),1);
+         INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES('T1','r1','s1','LEASED','developer',1,1);
+         INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES('A1','T1','RUNNING',1,1,1);
+         INSERT INTO ui_iteration_ranges(generation,run_id,number,iteration_key,start_seq) VALUES(1,'r1',2,'k1',0);",
+    )?;
+    Ok(())
+}
+
+/// `n` events of the Run r0, then `n` of r1, each of these in its iteration k1 (closed) and of its Attempt A1.
+fn s4_probe_world(n: i64) -> R<(Connection, i64)> {
+    let conn = seeded_db()?;
+    conn.execute_batch(
+        "BEGIN;
+         INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r0','p',NULL,'RUNNING','BUILD','2026-11-26T00:00:00Z');",
+    )?;
+    s4_iteration_and_attempt(&conn)?;
+    for seq in 1..=2 * n {
+        let (run, iteration, attempt) = if seq > n {
+            ("r1", Some("k1"), Some("A1"))
+        } else {
+            ("r0", None, None)
+        };
+        conn.prepare_cached(
+            "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+             VALUES('p',?1,?2,'public.message',?3,'2026-11-26T00:00:00Z')",
+        )?
+        .execute(params![
+            format!("s4/{seq}"),
+            run,
+            json!({"block_id": format!("b{seq}"), "text": "a line"}).to_string()
+        ])?;
+        conn.prepare_cached(
+            "INSERT INTO ui_event_index(generation,seq,run_id,iteration_key,attempt_id,role,role_epoch,session_id) \
+             VALUES(1,?1,?2,?3,?4,'developer',1,NULL)",
+        )?
+        .execute(params![seq, run, iteration, attempt])?;
+    }
+    conn.execute(
+        "UPDATE ui_iteration_ranges SET start_seq=?1, close_seq=?2 WHERE iteration_key='k1'",
+        params![n, 2 * n],
+    )?;
+    conn.execute(
+        "UPDATE ui_index_generations SET indexed_through=?1, target_watermark=?1 WHERE generation=1",
+        params![2 * n],
+    )?;
+    conn.execute_batch("COMMIT")?;
+    Ok((conn, 2 * n))
+}
+
+/// T10S4A-R-100: the requests of the scale probe name no level, role, epoch or session. Their work is their page's, not
+/// their Run's history's: every registered statement of the request is counted, and one that read past its window
+/// (the review's variant: no LIMIT for these requests alone) does 16 times the work here.
+#[test]
+fn s4_the_scale_probes_requests_stay_within_the_16n_budget() -> R {
+    use super::super::query_sql::counted::Capture;
+    let named = |iteration: Option<&str>, attempt: Option<&str>| TimelineFilter {
+        run_id: Some("r1".into()),
+        iteration_id: iteration.map(str::to_owned),
+        attempt_id: attempt.map(str::to_owned),
+        ..Default::default()
+    };
+    let shapes = [
+        ("run_timeline", named(None, None)),
+        ("run_timeline", named(Some("k1"), None)),
+        ("run_timeline", named(None, Some("A1"))),
+        ("project_timeline", TimelineFilter::default()),
+    ];
+    let mut sizes = Vec::new();
+    for n in [1_000, 16_000] {
+        let (conn, mut h) = s4_probe_world(n)?;
+        let mut measured = Vec::new();
+        for ended in [false, true] {
+            if ended {
+                h = insert_indexed(
+                    &conn,
+                    "s4/ended",
+                    Some("r1"),
+                    "run.result",
+                    &json!({"state":"FAILED"}),
+                )?;
+            }
+            for (route, shape) in &shapes {
+                for (descending, limit) in [(false, 100), (false, 500), (true, 100), (true, 500)] {
+                    for later in [false, true] {
+                        let case = format!(
+                            "{route} iteration {:?} attempt {:?} ended {ended} descending {descending} limit {limit} later {later}",
+                            shape.iteration_id, shape.attempt_id
+                        );
+                        let mut filter = TimelineFilter {
+                            descending,
+                            limit,
+                            watermark: Some(h),
+                            ..shape.clone()
+                        };
+                        if later {
+                            let first = query(&conn, route, &filter).expect(&case);
+                            filter.cursor = Some(first.next_cursor.expect(&case));
+                        }
+                        conn.execute_batch("BEGIN")?;
+                        let all = Capture::start(&conn);
+                        let (page, stats) = query_in_tx(&conn, route, &filter).expect(&case);
+                        let ran = all.snapshot().stats;
+                        drop(all);
+                        conn.execute_batch("COMMIT")?;
+                        assert_eq!(
+                            (stats.statements, stats.vm_steps, stats.fullscan_steps),
+                            (ran.statements, ran.vm_steps, ran.fullscan_steps),
+                            "{case}: a statement whose work is not counted"
+                        );
+                        measured.push((case, page.items.len(), stats));
+                    }
+                }
+            }
+        }
+        sizes.push(measured);
+    }
+    for ((case, items, small), (_, same, big)) in sizes[0].iter().zip(&sizes[1]) {
+        assert!(
+            *items > 0 && items == same,
+            "{case}: {items} and {same} items"
+        );
+        assert_bounded_16n(case, *small, *big);
+    }
+    Ok(())
+}
+
+/// T10S4A-R-100: a window whose statement gives more rows than it may is an error of the store, for every branch and both
+/// orders, at the first such row: the work does not grow with the rows behind it.
+#[test]
+fn s4_a_window_that_gives_more_rows_than_its_bound_is_an_error() -> R {
+    let filter = |set: &dyn Fn(&mut TimelineFilter)| {
+        let mut filter = TimelineFilter::default();
+        set(&mut filter);
+        filter
+    };
+    let shapes = [
+        filter(&|_| {}),
+        filter(&|f| f.run_id = Some("r1".into())),
+        filter(&|f| f.iteration_id = Some("k1".into())),
+        filter(&|f| f.attempt_id = Some("A1".into())),
+        filter(&|f| f.session_id = Some("S1".into())),
+        filter(&|f| f.role = Some("developer".into())),
+        filter(&|f| f.role_epoch = Some(1)),
+        filter(&|f| {
+            f.run_id = Some("r1".into());
+            f.level = Some(Layer::Agent);
+        }),
+    ];
+    let mut work = Vec::new();
+    for n in [1, 1_000] {
+        let (conn, h) = s5_fix3_session_history(n)?;
+        s4_iteration_and_attempt(&conn)?;
+        conn.execute(
+            "UPDATE ui_event_index SET iteration_key='k1', attempt_id='A1'",
+            [],
+        )?;
+        let mut steps = Vec::new();
+        for shape in &shapes {
+            for descending in [false, true] {
+                let filter = TimelineFilter {
+                    descending,
+                    ..shape.clone()
+                };
+                let window = |limit: i64| {
+                    let mut stats = QueryStats::default();
+                    let got = fetch_window(&conn, 1, &filter, h, None, 0, h, limit, &mut stats);
+                    (got.map(|rows| rows.len()), stats.vm_steps)
+                };
+                // As many rows as it may give, and none left out.
+                assert_eq!(window(n as i64).0.expect("a full window"), n, "{filter:?}");
+                // SQLite reads a negative LIMIT as none: the statement has lost its bound.
+                let (got, vm_steps) = window(-1);
+                assert!(
+                    matches!(got, Err(PersistError::IntegrityViolation(_))),
+                    "{filter:?}: {got:?}"
+                );
+                steps.push(vm_steps);
+            }
+        }
+        work.push(steps);
+    }
+    assert_eq!(
+        work[0], work[1],
+        "rows past the first one too many were read"
+    );
+    Ok(())
+}

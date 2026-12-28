@@ -892,6 +892,9 @@ impl SeqWindow {
 /// `deliveries` adds the accepted texts by their delivery (S5B-F1) as one more such window; a text without a delivery
 /// that matches is an entry without a payload there, so an empty stretch still moves the frontier. Where it has a
 /// position, the page ends there once it has consumed the rows returned: the next input's turns are not all looked at.
+///
+/// The statement's LIMIT is the bound, and it is held here too: of each branch at most win_limit rows and one more are
+/// read, and that one is an error. A statement that lost its LIMIT fails; it never loads the history (T10S4A-R-100).
 #[allow(clippy::too_many_arguments)]
 fn fetch_window(
     conn: &Connection,
@@ -954,6 +957,7 @@ fn fetch_window(
     } else {
         &[(StmtId::TimelineProject, StmtId::TimelineProjectDesc)]
     };
+    let bound = usize::try_from(win_limit).unwrap_or(0);
     let mut rows = Vec::new();
     for &(asc, desc) in ids {
         let mut statement = stmt(conn, if filter.descending { desc } else { asc })?;
@@ -975,9 +979,15 @@ fn fetch_window(
                 })
             })
             .map_err(sqlite_error)?
+            .take(bound + 1)
             .collect::<Result<Vec<_>, _>>()
             .map_err(sqlite_error)?;
         stats.record_stmt(&statement);
+        if branch.len() > bound {
+            return Err(PersistError::IntegrityViolation(format!(
+                "a timeline window of {win_limit} rows was given more"
+            )));
+        }
         rows.extend(branch);
     }
     let (delivered, mut unfinished) =
@@ -999,8 +1009,8 @@ fn fetch_window(
         rows.reverse();
     }
     // A full window says nothing of what is after its last row: the other branches stop there too.
-    if rows.len() >= win_limit as usize {
-        rows.truncate(win_limit as usize);
+    if rows.len() >= bound {
+        rows.truncate(bound);
         unfinished = None;
     }
     for row in rows.iter_mut().filter(|r| r.delivered) {
