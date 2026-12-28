@@ -177,6 +177,32 @@ fn a_project_whose_host_socket_would_not_fit_is_refused_before_hoh_starts() -> R
 }
 
 #[test]
+fn flake87_two_frames_of_one_clock_tick_are_two_records() -> R {
+    // FLAKE-87: `hoh` renames a new file over the last record. Both made within one tick have one time; the second is
+    // still another frame, and a fence that does not see it waits for a frame that already came.
+    let dir = tempfile::tempdir()?;
+    let (record, next) = (
+        dir.path().join("draft.json"),
+        dir.path().join("draft.json.tmp"),
+    );
+    std::fs::write(&record, "{}")?;
+    let first = pty::published(&record);
+    assert!(first.is_some());
+    std::fs::write(&next, "{}")?;
+    let tick = std::fs::metadata(&record)?.modified()?;
+    std::fs::File::options()
+        .write(true)
+        .open(&next)?
+        .set_modified(tick)?;
+    std::fs::rename(&next, &record)?;
+    let second = pty::published(&record);
+    assert_eq!(second.map(|r| r.0), first.map(|r| r.0), "one tick");
+    assert_ne!(second, first, "the second frame was not seen");
+    assert_eq!(pty::published(&next), None);
+    Ok(())
+}
+
+#[test]
 fn the_workspace_opens_connected_and_writes_nothing_until_enter() -> R {
     let home = tempfile::tempdir()?;
     let project = Project::bare()?;

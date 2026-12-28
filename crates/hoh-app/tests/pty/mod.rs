@@ -1071,6 +1071,17 @@ pub fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 /// CSI sequence ratatui emits at the end of every drawn frame (cursor show).
 pub const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
 
+/// Which record of a frame is at `path`, `None` when there is none. `hoh` publishes each as a new file renamed over the
+/// last (`debug_hold::publish`), and two that are made within one tick of the kernel's clock have the same time: a fence
+/// that asked for another time alone waited for ever (FLAKE-87). The file is another one each time.
+pub fn published(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let held = std::fs::metadata(path).ok()?;
+    Some((
+        held.modified().ok()?,
+        std::os::unix::fs::MetadataExt::ino(&held),
+    ))
+}
+
 const MENU_WAIT: Duration = Duration::from_secs(15);
 
 /// Wait (at most `timeout`) until `pty`'s screen satisfies `want`, invoking `check` before every

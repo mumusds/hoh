@@ -595,15 +595,11 @@ impl Tui {
     /// A new frame after everything typed was read: SIGWINCH redraws and the record is written again after the draw.
     fn fence(&mut self) -> R {
         pty::in_poll(self.hoh()?, WAIT)?;
-        let before = std::fs::metadata(&self.record)
-            .and_then(|m| m.modified())
-            .ok();
+        let before = pty::published(&self.record);
         pty::signal(self.hoh()?, Signal::WINCH)?;
         let end = Instant::now() + WAIT;
         loop {
-            let after = std::fs::metadata(&self.record)
-                .and_then(|m| m.modified())
-                .ok();
+            let after = pty::published(&self.record);
             if after.is_some() && after != before {
                 break;
             }
@@ -613,7 +609,7 @@ impl Tui {
             std::thread::sleep(Duration::from_millis(2));
         }
         pty::in_poll(self.hoh()?, WAIT)?;
-        // Same gap as the keyboard fence: the record mtime moves before the reader drains
+        // Same gap as the keyboard fence: the record is published before the reader drains
         // the bytes after SHOW_CURSOR (FLAKE-70).
         self.pty.drained(WAIT)
     }
