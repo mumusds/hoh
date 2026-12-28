@@ -2140,6 +2140,13 @@ mod tests {
         let after = after.iter().filter(|c| c["of"] == last).count();
         assert_eq!(after, 4, "the burst's, the size's end's two, the idle's");
         assert!(dir.path().join(hold_file("180x40-1", "json")).exists());
+        // S4 R3.10: after the narrow settle a separate hold brackets the resize.
+        let request = dir.path().join(hold_file("80x24-1", "json"));
+        assert!(request.exists(), "no load requested across the resize");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(request).unwrap()).unwrap(),
+            json!({"id": "t10-resize"})
+        );
         let live: Vec<Value> = view.kind("sight").into_iter().cloned().collect();
         let of = |journal: &Value| -> Vec<Value> {
             let lines = journal.as_array().unwrap().iter();

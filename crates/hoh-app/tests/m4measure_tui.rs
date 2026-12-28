@@ -1304,6 +1304,15 @@ fn t10s2c_the_rounds_sizes_on_a_small_project_are_recorded() -> R {
     for size in ["80x24", "180x40"] {
         assert_eq!(judged["input"]["paced"][size]["inputs"], 1000, "{size}");
     }
+    for size in ["80x24", "180x40"] {
+        assert_eq!(judged["event"]["sizes"][size]["count"], 1300, "{size}");
+        assert_eq!(judged["event"]["measured"][size]["sent"], 1300, "{size}");
+    }
+    assert_eq!(judged["event"]["resize"]["messages"], 40);
+    assert_eq!(judged["event"]["resize"]["status"], "PASS");
+    assert!(int(&judged["anchors"]["scroll_ns"]) >= 60_000_000_000);
+    assert_eq!(judged["input"]["commands"], 0);
+    assert_eq!(out["facts"]["block"]["verified_bytes"], 100 << 20);
     Ok(())
 }
 
