@@ -1301,6 +1301,18 @@ impl Store {
         Self::open_inner(path, options, mountinfo, MIGRATIONS, &|| {})
     }
 
+    /// [`Store::open`] whose migration to `version` ends with the statement `fault`, inside its transaction (M4-T10 S4
+    /// R3.1). Tests only: absent from a release build.
+    #[cfg(debug_assertions)]
+    pub fn open_with_migration_fault(
+        path: &Path,
+        options: Options,
+        _version: i64,
+        _fault: &str,
+    ) -> Result<Store, PersistError> {
+        Self::open(path, options)
+    }
+
     /// `after_check` runs right after the location check (tests swap the path there).
     fn open_inner(
         path: &Path,
