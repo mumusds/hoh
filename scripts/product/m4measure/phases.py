@@ -130,8 +130,8 @@ def settle(cgroup: str, ident, end: float, poll_s: float = 0.05) -> tuple:
 
 
 def _publish_phase(out: Path, rec: dict, say, *, before_stop: bool = False) -> None:
-    """Publish the phase first, then backfill's clause (2), whose source it is. A PASS whose clause cannot be written is
-    published again as FAIL (S2D-R8)."""
+    """Publish the phase first, then backfill's clause (2), whose source it is. A PASS whose clause is published as anything
+    but PASS, or cannot be written, is published again as FAIL (S2D-R8, T10S4A-R-102)."""
     evidence = out.parent.parent
     name = rec['phase']
 
@@ -141,13 +141,15 @@ def _publish_phase(out: Path, rec: dict, say, *, before_stop: bool = False) -> N
     if name == 'backfill':
         try:
             import scale_probe
-            scale_probe.finish_backfill(evidence, before_stop=before_stop)
+            clause = scale_probe.finish_backfill(evidence, before_stop=before_stop)
+            bad = None if clause['status'] == 'PASS' else clause['reason']
         except Exception as exc:
             target = 'backfill-timeout-clause.json' if before_stop else 'backfill-clause.json'
-            say(f'warning: m4/scale/{target}: {type(exc).__name__}: {exc}')
-            if rec['status'] == 'PASS':
-                rec.update(status='FAIL', reason='RELEASE_CLAUSE', detail=f'backfill: {type(exc).__name__}: {exc}'[-2000:])
-                publish()
+            bad = f'{type(exc).__name__}: {exc}'
+            say(f'warning: m4/scale/{target}: {bad}')
+        if bad and rec['status'] == 'PASS':
+            rec.update(status='FAIL', reason='RELEASE_CLAUSE', detail=f'backfill: {bad}'[-2000:])
+            publish()
 
 
 def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limits: dict | None, say) -> int:

@@ -765,7 +765,7 @@ def finish(evidence, probe):
 
 
 def finish_backfill(evidence, *, before_stop=False):
-    """Record clause (2) after each phase publication. Never patch the in-phase scale record."""
+    """Record clause (2) after each phase publication, and return it. Never patch the in-phase scale record."""
     import collect
     evidence = Path(evidence)
     target = evidence / 'm4/scale' / ('backfill-timeout-clause.json' if before_stop else 'backfill-clause.json')
@@ -783,6 +783,7 @@ def finish_backfill(evidence, *, before_stop=False):
             snapshot.write(source.read_bytes())
     clause, sources = judge_backfill(evidence, phase_path=phase_path)
     collect.bound_json(evidence, target, {'clause': clause, 'sources': sources})
+    return clause
 
 
 def judge_backfill(evidence, phase=None, phase_path=BACKFILL_PHASE):
