@@ -129,27 +129,40 @@ def settle(cgroup: str, ident, end: float, poll_s: float = 0.05) -> tuple:
     return last['state'], got.at, got.ok
 
 
-def _publish_phase(out: Path, rec: dict, say, *, before_stop: bool = False) -> None:
-    """Publish the phase first, then backfill's clause (2), whose source it is. A PASS whose clause is published as anything
-    but PASS, or cannot be written, is published again as FAIL (S2D-R8, T10S4A-R-102)."""
+def _clause_failed(rec: dict, clause: dict) -> bool:
+    """The phase fails of clause (2) (S2D-R8), unless it failed of something else before: whether `rec` was changed."""
+    before = dict(rec)
+    if rec['status'] == 'PASS' or rec.get('reason') == 'RELEASE_CLAUSE' and str(rec.get('detail')).startswith('backfill: '):
+        rec.update(status='FAIL', reason='RELEASE_CLAUSE', detail=f'backfill: {clause["reason"]}'[:2000])
+    return rec != before
+
+
+def _publish_phase(out: Path, rec: dict, say, *, verdict: dict | None = None, before_stop: bool = False) -> None:
+    """Publish the phase first, then backfill's clause (2), whose source it is. A clause whose verdict is anything but PASS,
+    or that cannot be written, fails the phase; the failed phase is on the disk before that clause, which names its bytes
+    (T10S4A-R-102: scale_probe.finish_backfill). `verdict`: of the clause so far."""
     evidence = out.parent.parent
     name = rec['phase']
 
     def publish():
         collect.bound_json(evidence, out / f'{name}.json', rec)
     publish()
-    if name == 'backfill':
-        try:
-            import scale_probe
-            clause = scale_probe.finish_backfill(evidence, before_stop=before_stop)
-            bad = None if clause['status'] == 'PASS' else clause['reason']
-        except Exception as exc:
-            target = 'backfill-timeout-clause.json' if before_stop else 'backfill-clause.json'
-            bad = f'{type(exc).__name__}: {exc}'
-            say(f'warning: m4/scale/{target}: {bad}')
-        if bad and rec['status'] == 'PASS':
-            rec.update(status='FAIL', reason='RELEASE_CLAUSE', detail=f'backfill: {bad}'[-2000:])
-            publish()
+    if name != 'backfill':
+        return
+
+    def fail(clause):
+        if _clause_failed(rec, clause):
+            try:
+                publish()
+            except Exception as exc:   # the exit is a failure (rec), and the clause is still published as not PASS
+                say(f'warning: m4/phases/backfill.json not written again: {type(exc).__name__}: {exc}')
+    try:
+        import scale_probe
+        scale_probe.finish_backfill(evidence, verdict, fail, before_stop=before_stop)
+    except Exception as exc:
+        target = 'backfill-timeout-clause.json' if before_stop else 'backfill-clause.json'
+        say(f'warning: m4/scale/{target}: {type(exc).__name__}: {exc}')
+        fail({'reason': f'{type(exc).__name__}: {exc}'})
 
 
 def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limits: dict | None, say) -> int:
@@ -163,7 +176,7 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     return ex.rc
 
 
-def _terminal_phase(out: Path, rec: dict, say, stop: dict):
+def _terminal_phase(out: Path, rec: dict, say, stop: dict, publication: dict):
     """The phase record as the terminal record of the phase's Exit: its faults in their order; any fault fails it.
     DC-PK1-LIFE P9 (PK1-R-400): a cancel (SIGTERM, SIGHUP) that came before the record, whenever it came (the handlers
     are held until after it), is recorded as cancelled_by and fails the phase: rc at least 1, never a PASS.
@@ -189,7 +202,7 @@ def _terminal_phase(out: Path, rec: dict, say, stop: dict):
                 rc = 1
         if rec.get('status') is None:
             rec.update(status='FAIL', reason='PHASE_ERROR')
-        _publish_phase(out, rec, say)
+        _publish_phase(out, rec, say, **publication)
         return rc or int(rec['status'] == 'FAIL')
     return write
 
@@ -209,7 +222,9 @@ def _run_phase(ex, name: str, argv: list[str], environment: Path | None, dry_run
         say(f'FAIL: {exc}')
         return 1
     stop = {'signal': None}  # P9: the cancel the handlers below saw, read by the terminal record
-    ex.terminal(_terminal_phase(out, rec, say, stop))  # P4: registered first, written last
+    # The verdict of backfill's clause (2) so far (T10S4A-R-102); no other phase has one.
+    publication = {'verdict': {}} if name == 'backfill' else {}
+    ex.terminal(_terminal_phase(out, rec, say, stop, publication))  # P4: registered first, written last
     if 'HOH_M4_LOCKS' not in os.environ:
         rec.update(status='SKIPPED', reason='MEASUREMENT_NOISE', classes=['lock_coverage_unverifiable'],
                    detail='no measurement wrapper above this phase')
@@ -345,7 +360,7 @@ def _run_phase(ex, name: str, argv: list[str], environment: Path | None, dry_run
         timeout = {'reason': 'PHASE_TIMEOUT', 'phase': name, 'limit_seconds': limit, 'elapsed_seconds': round(elapsed, 3)}
         rec.update(status='FAIL', **timeout, **({'exit': rc} if rc is not None else {}))
         # P4 (PK1-R-303): each stage in its own boundary; a publish or a send that failed skips none of the later ones
-        ex.step('publish', lambda: _publish_phase(out, rec, say, before_stop=True))
+        ex.step('publish', lambda: _publish_phase(out, rec, say, before_stop=True, **publication))
         say(f'PHASE_TIMEOUT: phase {name} exceeded its {limit} s limit; stopping it')
         try:
             client.from_env({'op': 'phase_timeout', **timeout})
@@ -416,9 +431,10 @@ def _run_phase(ex, name: str, argv: list[str], environment: Path | None, dry_run
                 rc = rc or 1
             elif rec['status'] == 'PASS':   # S2D-R8: clause (2), judged from this record as it is published
                 import scale_probe
-                clause, _sources = scale_probe.judge_backfill(out.parent.parent, rec)
+                clause = scale_probe.worse(None, scale_probe.judge_backfill(out.parent.parent, rec)[0])
+                publication['verdict']['clause'] = clause
                 if clause['status'] != 'PASS':
-                    rec.update(status='FAIL', reason='RELEASE_CLAUSE', detail=f'backfill: {clause["reason"]}')
+                    _clause_failed(rec, clause)
                     rc = 1
         except (OSError, ValueError, KeyError, collect.CollectError) as exc:
             rec.update(status='FAIL', reason='BACKFILL_RECORD_MISSING', detail=str(exc))

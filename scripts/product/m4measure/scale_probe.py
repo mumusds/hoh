@@ -80,6 +80,9 @@ RAW = ('rebuild.json', 'control-readback.json', 'children.json', 'query-samples.
 # Clauses (1) and (2): their source files in the evidence directory (a missing one makes its clause NOT_RUN).
 FIXTURE_PHASE = 'm4/phases/fixture_verify.json'
 BACKFILL_PHASE = 'm4/phases/backfill.json'
+# What clause (2) is judged from beside the phase record and the run marker.
+BACKFILL_SOURCES = ('m4/scale/record.json', 'm4/fixture.json', 'm4/fixture/manifest.json',
+                    *(f'm4/backfill/{c}.json' for c in scale_judge.CLONES))
 
 
 def dig(value, *keys):
@@ -764,12 +767,42 @@ def finish(evidence, probe):
     return collect.subrecord(evidence, 'scale', record, paths)
 
 
-def finish_backfill(evidence, *, before_stop=False):
-    """Record clause (2) after each phase publication, and return it. Never patch the in-phase scale record."""
+def worse(first, second):
+    """The worse of two verdicts of one clause, the first of two that are as bad. Only the status PASS is none, whatever the
+    reason; a verdict that is not PASS has a reason to say (T10S4A-R-102)."""
+    def bad(clause):
+        return 0 if clause['status'] == 'PASS' else 1 if clause['status'] == 'NOT_RUN' else 2
+    clause = max((c for c in (first, second) if c is not None), key=bad)
+    if bad(clause) and not (isinstance(clause.get('reason'), str) and clause['reason'].strip()):
+        clause = dict(clause, reason='CLAUSE_NOT_PASS')
+    return clause
+
+
+def _digests(evidence, phase_path):
+    """{source of clause (2): sha256} of the files as they are now; one that cannot be read is not named."""
+    import collect
+    out = {}
+    for rel in ('.m4-run.json', phase_path, *BACKFILL_SOURCES):
+        try:
+            collect.relative(evidence, evidence / rel)
+            out[rel] = collect.sha256_file(evidence / rel)
+        except (OSError, collect.CollectError):
+            pass
+    return out
+
+
+def finish_backfill(evidence, held=None, fail=lambda clause: None, *, before_stop=False):
+    """Publish clause (2) beside the phase record that is on the disk: ONE verdict, ONE pair (T10S4A-R-102). `held['clause']`
+    is the verdict so far (None: none was taken); it is taken once more here, and the worse of the two is final. One that
+    is not PASS goes to `fail` first, which writes the phase as failed (and never raises), and then the clause is published
+    with the digests of the files as they are after it. A publication of the same phase again (`held['final']`: a cancel
+    came during it) takes no third verdict: it binds the same one to the new record. Never patch the in-phase scale record."""
     import collect
     evidence = Path(evidence)
+    held = {} if held is None else held
+    again = held.get('final', False)
     target = evidence / 'm4/scale' / ('backfill-timeout-clause.json' if before_stop else 'backfill-clause.json')
-    if target.exists() or target.is_symlink():
+    if not again and (target.exists() or target.is_symlink()):
         raise collect.CollectError('backfill clause already recorded')
     phase_path = BACKFILL_PHASE
     if before_stop:
@@ -781,17 +814,27 @@ def finish_backfill(evidence, *, before_stop=False):
         target.parent.mkdir(parents=True, exist_ok=True)
         with (evidence / phase_path).open('xb') as snapshot:
             snapshot.write(source.read_bytes())
-    clause, sources = judge_backfill(evidence, phase_path=phase_path)
-    collect.bound_json(evidence, target, {'clause': clause, 'sources': sources})
-    return clause
+    sources = None
+    if not again:
+        clause, sources = judge_backfill(evidence, phase_path=phase_path)
+        held.update(clause=worse(held.get('clause'), clause), final=not before_stop)
+    if held['clause']['status'] != 'PASS':
+        fail(held['clause'])
+        sources = None
+    try:
+        collect.bound_json(evidence, target, {'clause': held['clause'], 'sources': sources or _digests(evidence, phase_path)})
+    except Exception as exc:
+        # No PASS stays beside a phase that this fails, should the file have come to its place and the phase not.
+        held['clause'] = {'status': 'FAIL', 'reason': f'CLAUSE_WRITE: {type(exc).__name__}: {exc}'[:500]}
+        target.unlink(missing_ok=True)
+        raise
 
 
 def judge_backfill(evidence, phase=None, phase_path=BACKFILL_PHASE):
     """(clause (2), {source: sha256}) from the records there; `phase`: the phase record that is about to be published."""
     import collect
     evidence = Path(evidence)
-    run = collect.begin(evidence)
-    sources = {'.m4-run.json': collect.sha256_file(evidence / '.m4-run.json')}
+    sources = {}
 
     def read(rel, *, bound=True):
         # As in collect.read_bound, require a local file and this execution. Hash exactly the bytes we parse.
@@ -807,6 +850,8 @@ def judge_backfill(evidence, phase=None, phase_path=BACKFILL_PHASE):
         return value
 
     try:
+        run = collect.begin(evidence)
+        sources['.m4-run.json'] = collect.sha256_file(evidence / '.m4-run.json')
         phase = phase or read(phase_path)
         if phase['phase'] != 'backfill':
             raise ValueError('wrong phase')
@@ -825,7 +870,7 @@ def judge_backfill(evidence, phase=None, phase_path=BACKFILL_PHASE):
         clause = scale_judge.backfill_clause(phase, clones, readback, scale['control_runs'])
     except SourceMissing as exc:
         clause = scale_judge.result('NOT_RUN', 'SOURCE_MISSING', path=str(exc))
-    except (OSError, ValueError, KeyError, TypeError, collect.CollectError) as exc:
+    except Exception as exc:   # whatever it is, it is no verdict that passes (T10S4A-R-102)
         clause = scale_judge.result('FAIL', 'OBSERVATION_INVALID', error=f'{type(exc).__name__}: {exc}'[:500])
     return clause, sources
 

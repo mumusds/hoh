@@ -286,9 +286,9 @@ class T10S4Backfill(unittest.TestCase):
         """T10S4A-R-102: a clone's record that is gone when clause (2) is published: that clause fails the phase."""
         publish = scale_probe.finish_backfill
 
-        def gone_first(ev, **kwargs):
+        def gone_first(ev, *args, **kwargs):
             (self.ev / 'm4/backfill/backfill-normal.json').unlink()
-            return publish(ev, **kwargs)
+            return publish(ev, *args, **kwargs)
         with mock.patch.object(scale_probe, 'finish_backfill', gone_first):
             rc, phase = self.drive_phase(self.facts['phase']['elapsed_seconds'])
         clause = collect.read_bound(self.ev, self.ev / self.LATE)['clause']
