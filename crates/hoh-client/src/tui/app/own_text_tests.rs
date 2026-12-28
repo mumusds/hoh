@@ -3646,6 +3646,270 @@ fn s5b_r540_the_refused_block_is_read_when_the_reader_went_elsewhere() {
     assert_eq!(loaded, Some(2 * BIG));
 }
 
+/// The refused block of [`no_room_beside_the_screen`], opened with Enter and painted.
+fn refused_opening() -> (Model, String, String) {
+    let (mut model, reply, text) = no_room_beside_the_screen();
+    model.app.key(key(KeyCode::Enter));
+    model.open = true;
+    model.polls();
+    model.draw();
+    model.polls();
+    assert!(model.app.blocks.loaded_body(&reply).is_none(), "refused");
+    (model, reply, text)
+}
+
+/// The whole reply is read once the reader's step is over.
+fn is_read(model: &mut Model, reply: &str, what: &str) {
+    model.polls();
+    model.draw();
+    model.polls();
+    let loaded = model.app.blocks.loaded_body(reply).map(str::len);
+    assert_eq!(loaded, Some(2 * BIG), "{what}");
+}
+
+/// R-560: another block was selected and the reader is back: the opening is over, whether the terminal gave both keys in
+/// one read (no poll between) or in two.
+#[test]
+fn s5b_r560_up_and_down_in_one_read_or_in_two_end_the_opening() {
+    for polled in [false, true] {
+        let (mut model, reply, _) = refused_opening();
+        for code in [KeyCode::Up, KeyCode::Down] {
+            model.app.key(key(code));
+            if polled {
+                model.polls();
+                model.draw();
+            }
+        }
+        assert_eq!(model.app.blocks.anchored(), Some(reply.clone()));
+        is_read(&mut model, &reply, &format!("polled between: {polled}"));
+    }
+}
+
+/// R-560 with the mouse: a click on another block and one back.
+#[test]
+fn s5b_r560_a_click_on_another_block_and_back_ends_the_opening() {
+    for polled in [false, true] {
+        let (mut model, reply, _) = refused_opening();
+        let at = |model: &Model, own: bool| {
+            let frame = model.app.frame_body.borrow();
+            let hit = frame.hits.iter().find(|(_, id)| (*id == reply) == own);
+            hit.map(|(at, _)| (at.x, at.y)).expect("a row")
+        };
+        for (own, seconds) in [(false, 1), (true, 2)] {
+            let (column, row) = at(&model, own);
+            let press = ratatui::crossterm::event::MouseEvent {
+                kind: ratatui::crossterm::event::MouseEventKind::Down(
+                    ratatui::crossterm::event::MouseButton::Left,
+                ),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+            let when = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+            model.app.click(press, when);
+            assert_eq!(model.app.blocks.anchored() == Some(reply.clone()), own);
+            if polled {
+                model.polls();
+                model.draw();
+            }
+        }
+        is_read(&mut model, &reply, &format!("polled between: {polled}"));
+    }
+}
+
+/// R-561: Tab back to a place the reader had paged to, not the end of the pane, is a step away too.
+#[test]
+fn s5b_r561_tab_back_to_another_place_ends_the_opening() {
+    let mut model = Model::bytes(false);
+    assert!(model.step('b'));
+    let reply = model.reply();
+    for _ in 0..33 {
+        assert!(model.step('k'));
+    }
+    assert!(model.step('b'));
+    model.draw();
+    for _ in 0..2 {
+        model.app.key(key(KeyCode::PageUp));
+        model.draw();
+    }
+    let place = model.app.body_scroll;
+    assert!(place > 0);
+    select(&mut model, &reply);
+    assert_ne!(model.app.body_scroll, place);
+    model.app.key(key(KeyCode::Enter));
+    model.open = true;
+    model.polls();
+    model.draw();
+    model.polls();
+    assert!(model.app.blocks.loaded_body(&reply).is_none(), "refused");
+    model.leave();
+    assert_eq!(model.app.body_scroll, place);
+    is_read(&mut model, &reply, "the place before");
+}
+
+/// R-560, R-561: nothing but the reader's own move ends the opening of a refused block. No text leaves, nothing is read.
+#[test]
+fn s5b_r560_what_moves_nothing_keeps_the_opening() {
+    type Act = fn(&mut Model, &str);
+    let acts: [(&str, Act); 6] = [
+        ("Enter again", |m, _| {
+            m.app.key(key(KeyCode::Enter));
+        }),
+        ("selected again", |m, reply| m.app.select_block(reply)),
+        ("an unknown block", |m, _| {
+            m.app.select_block("no such block")
+        }),
+        ("a paint", |m, _| {
+            m.draw();
+        }),
+        ("a size", |m, _| {
+            m.size = (90, 40);
+            m.draw();
+        }),
+        ("an event", |m, _| {
+            let event = m.filler();
+            m.live(&event);
+        }),
+    ];
+    for (what, act) in acts {
+        let (mut model, reply, _) = refused_opening();
+        let before = kept(&model);
+        act(&mut model, &reply);
+        model.polls();
+        model.draw();
+        model.polls();
+        assert!(model.app.transcript.opening.is_some(), "{what}");
+        let after = kept(&model);
+        assert_eq!((after.1, after.2), (before.1, before.2), "{what}");
+    }
+}
+
+/// The page keys, the wheel and Tab end the opening when they move the pane, and only then.
+#[test]
+fn s5b_r560_a_step_ends_the_opening_only_when_the_pane_moves() {
+    let opening = |model: &Model| model.app.transcript.opening.is_some();
+    // At its end: down and Tab go nowhere, up does.
+    let at_the_end = || {
+        let mut model = Model::bytes(false);
+        for _ in 0..80 {
+            assert!(model.step('k'));
+        }
+        let event = model.message("A".repeat(3 * BIG));
+        let id = event["payload"]["block_id"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+        model.live(&event);
+        summary(&mut model, 1_200_000);
+        open(&mut model, &id);
+        model.polls();
+        model.draw();
+        assert!(model.app.blocks.loaded_body(&id).is_none(), "refused");
+        assert!(opening(&model));
+        assert_eq!(model.app.body_scroll, 0);
+        model
+    };
+    let mut model = at_the_end();
+    model.app.scroll_body(false);
+    assert!(opening(&model), "down at the end");
+    model.app.key(key(KeyCode::Tab));
+    assert!(opening(&model), "Tab at the end");
+    model.app.scroll_body(true);
+    assert!(model.app.body_scroll > 0 && !opening(&model), "up");
+    // At the top: up goes nowhere.
+    let (mut model, _, _) = refused_opening();
+    for _ in 0..20 {
+        model.app.scroll_body(true);
+        model.draw();
+    }
+    let top = model.app.body_scroll;
+    model.app.open_block();
+    assert!(opening(&model));
+    model.app.scroll_body(true);
+    assert_eq!(model.app.body_scroll, top);
+    assert!(opening(&model), "up at the top");
+    model.app.scroll_body(false);
+    assert!(!opening(&model), "down");
+}
+
+/// What else gives the pane another place ends the opening and the refusal kept for it. Where the pane does not move it
+/// goes on.
+#[test]
+fn s5b_r560_a_sent_text_and_the_other_views_end_the_opening_when_they_move_the_pane() {
+    type Act = fn(&mut Model);
+    let acts: [(&str, Act); 6] = [
+        ("a text for the host", |m| {
+            m.app.paste("ab");
+            m.app.key(key(KeyCode::Enter));
+        }),
+        ("a local command", |m| {
+            m.app.paste("/settings");
+            m.app.key(key(KeyCode::Enter));
+            m.app.settings = None;
+            m.app.pop_layer(Layer::Settings);
+        }),
+        ("the host's answer to a text", |m| {
+            // Sent at the end of the pane; the reader went up before the answer.
+            let id = m.app.submissions.last().expect("sent").exchange_id.clone();
+            answered(&mut m.app, &id, "C9");
+        }),
+        ("the Timeline's list", |m| m.app.place_list(0)),
+        ("the Timeline's level", |m| {
+            m.app.timeline_level(hoh_core::kinds::Layer::Project);
+            m.app.timeline_level(hoh_core::kinds::Layer::Iteration);
+        }),
+        ("a page of the Focus", |m| {
+            let page = hoh_core::persistence::TimelinePage {
+                items: Vec::new(),
+                watermark: 9,
+                next_cursor: Some("c".to_owned()),
+            };
+            let seek = crate::focus::Edges::from_page(&page, None).get(true);
+            let seek = seek.expect("a cursor");
+            let query = m.app.focus_query().expect("a target");
+            let refused = Err("refused".to_owned());
+            m.app.accept_focus_page(&query, Some(&seek), refused);
+        }),
+    ];
+    for (what, act) in acts {
+        for moves in [true, false] {
+            let (mut model, _, _) = no_room_beside_the_screen();
+            if what.starts_with("the host's") {
+                let place = (model.app.body_scroll, model.app.scroll_doc);
+                submit(&mut model.app, "ab", "C9");
+                (model.app.body_scroll, model.app.scroll_doc) = place;
+            }
+            model.app.focus_target = Some(FocusTarget {
+                role: "developer".to_owned(),
+                agent: "claude".to_owned(),
+                epoch: 1,
+                session: "S1".to_owned(),
+                removed: false,
+                attempt_id: Some("A".to_owned()),
+                session_filter: false,
+            });
+            // The keys are the editor's, the pane stays where it is, or at its end.
+            model.app.pop_layer(Layer::Body);
+            model.app.focus_bookmark = None;
+            assert!(model.app.body_scroll > 0);
+            if !moves {
+                model.app.body_scroll = 0;
+            }
+            model.app.open_block();
+            model.polls();
+            assert!(model.app.transcript.opening.is_some(), "{what}");
+            assert!(model.app.transcript.refused.is_some(), "{what}");
+            act(&mut model);
+            assert_eq!(model.app.body_scroll, 0, "{what}");
+            let kept = (
+                model.app.transcript.opening.is_some(),
+                model.app.transcript.refused.is_some(),
+            );
+            assert_eq!(kept, (!moves, !moves), "{what}, the pane moves: {moves}");
+        }
+    }
+}
+
 /// R-541: the judge of the opening model knows the screen before the key until the reader does something else, however
 /// often it looks: a block that says 'no room' for what stood there is right.
 #[test]

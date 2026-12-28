@@ -304,11 +304,17 @@ impl App {
             self.anchor_identity = saved.identity;
             self.anchor_pinned = saved.pinned;
             self.anchor_offset = saved.offset;
+            // The end of the pane is a place of its own; any other is the row at it, in the document it was recorded with.
+            let moves = if saved.scroll == 0 || self.body_scroll == 0 {
+                saved.scroll != self.body_scroll
+            } else {
+                saved.doc.wrapping_sub(saved.scroll)
+                    != self.scroll_doc.wrapping_sub(self.body_scroll)
+            };
+            if moves {
+                self.end_opening();
+            }
             if saved.scroll == 0 {
-                if self.body_scroll > 0 {
-                    // The reader leaves the screen the block was opened on.
-                    self.transcript.opening = None;
-                }
                 self.go_to_end();
             }
             self.body_scroll = saved.scroll;

@@ -142,7 +142,7 @@ pub(super) struct Transcript {
     /// The newest event when a read of the tail failed: it is asked again when a newer one came.
     tail_failed: Option<i64>,
     /// The reservation for the opened block found nothing that could leave: it is tried again when this changed.
-    refused: Option<Refused>,
+    pub(super) refused: Option<Refused>,
     /// Kept until the opened block has its body or the reader goes elsewhere. A refusal does not end it: the block is
     /// tried again when something changed, and painting it is such a change (T07S5B-R-540).
     pub(super) opening: Option<Opening>,
@@ -952,6 +952,23 @@ impl App {
         debug_assert!(made.is_some(), "no room for a sent text of {bytes} bytes");
     }
 
+    /// The reader went elsewhere: the screen the block was opened on counts no more, nor does the refusal given for it.
+    /// It ends in the action that moves, not at the next poll: one read of the terminal can hold the way there and back
+    /// (T07S5B-R-560). What the host sends, a paint or a new size never comes here (T07S5B-R-540).
+    pub(super) fn end_opening(&mut self) {
+        self.transcript.opening = None;
+        self.transcript.refused = None;
+    }
+
+    /// The reader selects the block `id`.
+    pub(super) fn select_block(&mut self, id: &str) {
+        let before = self.blocks.anchored();
+        self.blocks.select(id);
+        if self.blocks.anchored() != before {
+            self.end_opening();
+        }
+    }
+
     /// Enter on the selected block: what is on the screen now stays while its body is waited for. Enter again on the
     /// block that waits: its own lines pushed rows off already, so the first look counts (T07S5B-R-542).
     pub(super) fn open_block(&mut self) {
@@ -1571,6 +1588,14 @@ impl App {
         self.transcript.away = false;
         self.transcript.jumped = true;
         self.transcript.demand = None;
+    }
+
+    /// The reader's own way to the end of the pane.
+    pub(super) fn return_to_end(&mut self) {
+        if self.body_scroll > 0 {
+            self.end_opening();
+        }
+        self.go_to_end();
     }
 
     /// The newest event is not in the window.

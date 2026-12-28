@@ -117,7 +117,7 @@ impl App {
             // Q15): a click is its Select and keeps it folded, a double click then its Expand, exactly once (a block
             // already expanded stays so).
             (Target::Block(id), _) if self.block_actions_live() && self.blocks.knows(id) => {
-                self.blocks.select(id);
+                self.select_block(id);
                 if click == Click::Double {
                     self.open_block();
                 }
