@@ -188,7 +188,11 @@ pub(super) fn end(
         Seen::Ours(found) => {
             // Its descendants are pinned while its leader still ties them to it; then the group is stopped.
             outside.set_leader(row.pid, row.process_start_id.as_deref());
-            let _ = outside.scan();
+            // The group is looked at meanwhile: its leader may be reaped by now, and no gap between two looks may be as
+            // long as a scan can take (ADR-019 decision 8, FLAKE-14).
+            let _ = outside.scan_beside(&mut || {
+                let _ = found.look();
+            });
             let stop = found.stop(term, kill);
             // Lost track of during its stop (its leader reaped and its group not looked at within HELD_FOR, ADR-019
             // decision 8): from then on it is a group that cannot be told apart, and with a cgroup it ends as one
@@ -690,11 +694,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn an_attempt_recorded_in_another_world_is_never_ended() {
-        // M2T06R-900: whatever this host finds of it (here nothing: a record whose pid names no process), an attempt
-        // recorded by a host that saw other namespaces stays uncertain.
-        let row = UnfinishedRow {
+    /// A RUNNING attempt with no process recorded.
+    fn row() -> UnfinishedRow {
+        UnfinishedRow {
             draft_boundary: None,
             project_id: "p".to_owned(),
             run_id: "R".to_owned(),
@@ -720,10 +722,54 @@ mod tests {
             cancel_requested: false,
             workspace: None,
             held: None,
+        }
+    }
+
+    #[test]
+    fn a_group_stays_known_however_long_the_scan_before_its_stop_takes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // FLAKE-14: the leader is gone and reaped, a member that ignores SIGTERM is left, and the scan for the
+        // attempt's processes outside the group takes longer than the group stays known unlooked at (HELD_FOR): it was
+        // lost track of, its member left alive and its slot kept. It is looked at while the scan runs.
+        use crate::host::processes::leaderless;
+        use hoh_core::reconcile::SettleStep;
+        let root = leaderless::slow_tree()?;
+        let (found, _member) = leaderless::group()?;
+        let settings = ReconcileSettings {
+            term_grace: Duration::from_millis(100),
+            kill_grace: Duration::from_secs(3),
+            ..ReconcileSettings::default()
         };
         let (process, _) = end(
+            Seen::Ours(found),
+            &UnfinishedRow {
+                process_start_id: Some(leaderless::BORN.to_owned()),
+                ..row()
+            },
+            &Tracking::Proc("a test".to_owned()),
+            &settings,
+            None,
+            Some(root.path().to_owned()),
+        );
+        let Process::Stopped { steps, .. } = process else {
+            return Err(format!("{process:?}").into());
+        };
+        // What the tree's one unreadable process leaves unproven outside the group is not this test's matter.
+        assert_eq!(
+            steps.get(..3),
+            Some(&[SettleStep::Sigterm, SettleStep::Sigkill, SettleStep::Reaped][..]),
+            "{steps:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_attempt_recorded_in_another_world_is_never_ended() {
+        // M2T06R-900: whatever this host finds of it (here nothing: a record whose pid names no process), an attempt
+        // recorded by a host that saw other namespaces stays uncertain.
+        let (process, _) = end(
             Seen::Gone("no_process".to_owned()),
-            &row,
+            &row(),
             &Tracking::Foreign("elsewhere".to_owned()),
             &ReconcileSettings::default(),
             None,

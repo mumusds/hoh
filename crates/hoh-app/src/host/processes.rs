@@ -44,6 +44,29 @@ pub const ATTEMPT_ENV: &str = "HOH_ATTEMPT_ID";
 /// How often a look scans for them while the group lives.
 pub(super) const RESCAN: Duration = Duration::from_millis(100);
 
+/// How often what a scan's caller watches is looked at while the scan runs, well within `identity::HELD_FOR`.
+const BESIDE_EVERY: Duration = Duration::from_millis(20);
+
+/// What the caller of a scan watches meanwhile: its attempt's group, which must be looked at again within
+/// `identity::HELD_FOR` once its leader is reaped (docs/adr/ADR-019.md decision 8). A scan reads every process of the
+/// machine and may wait [`SETTLE_WITHIN`] for the ending ones, so between two looks it was too long a gap (FLAKE-14).
+struct Beside<'a> {
+    look: &'a mut dyn FnMut(),
+    at: Instant,
+    /// [`BESIDE_EVERY`] (a test counts every place that looks).
+    every: Duration,
+}
+
+impl Beside<'_> {
+    /// Look if the last look, or the scan's start, is `every` ago.
+    fn tick(&mut self) {
+        if self.at.elapsed() >= self.every {
+            (self.look)();
+            self.at = Instant::now();
+        }
+    }
+}
+
 /// How often a stop looks again.
 const LOOK_EVERY: Duration = Duration::from_millis(10);
 
@@ -110,12 +133,18 @@ fn parse_stat(pid: u32, bytes: &[u8]) -> Option<Proc> {
 /// Every process `root` (/proc) shows, and whether each was read (or had gone): a scan with one that could not be read
 /// proves nothing.
 fn processes(root: &Path) -> (Vec<Proc>, bool) {
+    processes_beside(root, &mut || {})
+}
+
+/// [`processes`], calling `beside` before each one.
+fn processes_beside(root: &Path, beside: &mut dyn FnMut()) -> (Vec<Proc>, bool) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return (Vec::new(), false);
     };
     let mut complete = true;
     let mut all = Vec::new();
     for entry in entries {
+        beside();
         let Ok(entry) = entry else {
             complete = false;
             continue;
@@ -250,7 +279,7 @@ fn tools_with(
         if leads && process.ppid == leader.0 {
             return Tools::Running;
         }
-        match marked_tri(root, process, &marker, me) {
+        match marked_tri(root, process, &marker, me, &mut || {}) {
             Some(true) => return Tools::Running,
             Some(false) => {}
             // Refused by a process of this user: an exiting one refuses too. Let it end if it is ending, as listed
@@ -262,10 +291,9 @@ fn tools_with(
                 Stat::Read(now) if now.zombie || now.exiting => ending.push(process),
                 // Running: unknown unless the rules show it is not the attempt's (DC-FLAKE35).
                 Stat::Read(_) => {
-                    if !look
-                        .as_mut()
-                        .is_some_and(|l| l.judge(root, process) == Verdict::NotTheAttempts)
-                    {
+                    if !look.as_mut().is_some_and(|l| {
+                        l.judge(root, process, &mut || {}) == Verdict::NotTheAttempts
+                    }) {
                         unknown = true;
                     }
                 }
@@ -335,7 +363,15 @@ fn gone(e: &std::io::Error) -> bool {
 
 /// Whether `process` has `marker` in its environment or a thread's: `None` when neither can be read and it cannot be
 /// shown to be another user's (`me` is the host's user).
-fn marked_tri(root: &Path, process: &Proc, marker: &[u8], me: u32) -> Option<bool> {
+///
+/// It calls `beside` before each thread's.
+fn marked_tri(
+    root: &Path,
+    process: &Proc,
+    marker: &[u8],
+    me: u32,
+    beside: &mut dyn FnMut(),
+) -> Option<bool> {
     let has = |env: &[u8]| env.split(|b| *b == 0).any(|entry| entry == marker);
     let dir = root.join(process.pid.to_string());
     match std::fs::read(dir.join("environ")) {
@@ -349,6 +385,7 @@ fn marked_tri(root: &Path, process: &Proc, marker: &[u8], me: u32) -> Option<boo
     let mut readable = false;
     if let Ok(tasks) = std::fs::read_dir(dir.join("task")) {
         for task in tasks.flatten() {
+            beside();
             if let Ok(env) = std::fs::read(task.path().join("environ")) {
                 if has(&env) {
                     return Some(true);
@@ -372,6 +409,24 @@ fn marked_tri(root: &Path, process: &Proc, marker: &[u8], me: u32) -> Option<boo
         Err(e) if gone(&e) => Some(false),
         Err(_) => None,
     }
+}
+
+/// The descendants of `parents` among `processes` (their places in it).
+fn descendants(
+    mut parents: Vec<u32>,
+    processes: &[Proc],
+    beside: &mut Beside<'_>,
+) -> BTreeSet<usize> {
+    let mut found = BTreeSet::new();
+    while let Some(parent) = parents.pop() {
+        beside.tick();
+        for (at, process) in processes.iter().enumerate() {
+            if process.ppid == parent && found.insert(at) {
+                parents.push(process.pid);
+            }
+        }
+    }
+    found
 }
 
 /// The value after `key` (`Uid:`, `NSpid:`) on a line of a `/proc/<pid>/status` read as bytes: its `Name:` line is the
@@ -891,12 +946,29 @@ impl Outside {
 
     /// Look for them now: pin the new ones (sending them the strongest signal so far) and say where the proof stands.
     pub(super) fn scan(&mut self) -> Proof {
-        self.scan_with(&mut std::thread::sleep)
+        self.scan_beside(&mut || {})
+    }
+
+    /// [`Outside::scan`] while the caller watches the attempt's group: `look` looks at it, often enough for it to stay
+    /// known however long the scan takes ([`Beside`]).
+    pub(super) fn scan_beside(&mut self, look: &mut dyn FnMut()) -> Proof {
+        self.scan_by(&mut std::thread::sleep, look)
     }
 
     /// [`Outside::scan`], `wait` its pause between looks at the processes it lets end (a test's seam).
+    #[cfg(test)]
     fn scan_with(&mut self, wait: &mut dyn FnMut(Duration)) -> Proof {
-        self.scanned = Some(Instant::now());
+        self.scan_by(wait, &mut || {})
+    }
+
+    fn scan_by(&mut self, wait: &mut dyn FnMut(Duration), look: &mut dyn FnMut()) -> Proof {
+        let started = Instant::now();
+        self.scanned = Some(started);
+        let mut beside = Beside {
+            look,
+            at: started,
+            every: BESIDE_EVERY,
+        };
         // A full pass (the listing and the allocations swept after it); when it met unreadable processes that are
         // ending, they are let end and the pass is thrown away for a full one from a new listing (DC-FLK07): what they
         // or anything else forked while the scan waited is in that listing, whatever the pid cursor did meanwhile
@@ -904,7 +976,7 @@ impl Outside {
         // spent, a pass that still meets one ending proves nothing.
         let mut budget = SETTLE_WITHIN;
         let (processes, by_marker, holders, mut complete) = loop {
-            let Some(pass) = self.pass() else {
+            let Some(pass) = self.pass(&mut beside) else {
                 self.quiet = 0;
                 self.holders = Holders::held(Vec::new());
                 return Proof::Incomplete;
@@ -914,32 +986,30 @@ impl Outside {
                 break (pass.processes, pass.by_marker, pass.holders, pass.complete);
             }
             let ending = pass.ending.iter().map(|at| &pass.processes[*at]).collect();
-            if !settled(&self.root, ending, wait, &mut budget) {
+            let mut wait = |step| {
+                wait(step);
+                beside.tick();
+            };
+            if !settled(&self.root, ending, &mut wait, &mut budget) {
                 break (pass.processes, pass.by_marker, pass.holders, false);
             }
         };
         // The processes found (their places in `processes`: a pid may name two of them, one after the other).
-        let mut found: BTreeSet<usize> = BTreeSet::new();
-        let mut parents: Vec<u32> = self
+        let parents = self
             .leader
             .iter()
             .chain(self.pins.iter())
             .filter(|p| p.alive())
             .map(|p| p.pid)
             .collect();
-        while let Some(parent) = parents.pop() {
-            for (at, process) in processes.iter().enumerate() {
-                if process.ppid == parent && found.insert(at) {
-                    parents.push(process.pid);
-                }
-            }
-        }
+        let mut found = descendants(parents, &processes, &mut beside);
         found.extend(by_marker);
         #[cfg(test)]
         if let Some(hook) = self.after_finding.as_mut() {
             hook();
         }
         for process in found.iter().map(|at| &processes[*at]) {
+            beside.tick();
             if self
                 .leader
                 .as_ref()
@@ -991,9 +1061,9 @@ impl Outside {
     /// the next look at the allocations, until none was allocated meanwhile (decision 8d v4, M2T06R-200): a marked
     /// process alive at its end was either looked at here or forked by a marked process looked at here, unless one
     /// it let pass as ending (in [`Pass::ending`]) forked it. `None` when the allocations cannot be read.
-    fn pass(&mut self) -> Option<Pass> {
+    fn pass(&mut self, beside: &mut Beside<'_>) -> Option<Pass> {
         let mut last = last_pid(&self.root)?;
-        let (mut processes, mut complete) = processes(&self.root);
+        let (mut processes, mut complete) = processes_beside(&self.root, &mut || beside.tick());
         #[cfg(test)]
         if let Some(hook) = self.after_listing.as_mut() {
             hook();
@@ -1012,8 +1082,9 @@ impl Outside {
         let mut look = self.lineage.as_ref().map(Lineage::look);
         for _ in 0..=SWEEPS {
             for at in batch.drain(..) {
+                beside.tick();
                 let process = &processes[at];
-                match marked_tri(&self.root, process, &self.marker, me) {
+                match marked_tri(&self.root, process, &self.marker, me, &mut || beside.tick()) {
                     Some(true) => {
                         by_marker.insert(at);
                     }
@@ -1044,7 +1115,7 @@ impl Outside {
                             let verdict = look
                                 .as_mut()
                                 .map_or(Verdict::Counts(Reason::NotExcluded), |l| {
-                                    l.judge(&self.root, process)
+                                    l.judge(&self.root, process, &mut || beside.tick())
                                 });
                             if let Verdict::Counts(reason) = verdict {
                                 complete = false;
@@ -1069,6 +1140,7 @@ impl Outside {
                 break;
             };
             for pid in pids {
+                beside.tick();
                 match stat_process(&self.root, pid) {
                     Stat::Read(process) if seen.get(&pid) == Some(&process.start) => {}
                     Stat::Read(process) => {
@@ -1091,10 +1163,10 @@ impl Outside {
         })
     }
 
-    /// Scan if the last scan is older than [`RESCAN`]; whether a pinned one lives.
-    pub(super) fn keep_up(&mut self) -> bool {
+    /// Scan ([`Outside::scan_beside`]) if the last scan is older than [`RESCAN`]; whether a pinned one lives.
+    pub(super) fn keep_up(&mut self, look: &mut dyn FnMut()) -> bool {
         if self.scanned.is_none_or(|at| at.elapsed() >= RESCAN) {
-            let _ = self.scan();
+            let _ = self.scan_beside(look);
         }
         self.pins.iter().any(Pinned::alive)
     }
@@ -1156,6 +1228,72 @@ impl Outside {
             steps.push(SettleStep::OutsideUnreadable);
         }
         (steps, proof)
+    }
+}
+
+/// A group whose leader is reaped, and a scan longer than such a group stays known unlooked at (FLAKE-14).
+#[cfg(test)]
+pub(super) mod leaderless {
+    use hoh_agents::identity::{self, Found, Presence};
+    use std::io::{BufRead as _, Error, Result};
+    use std::os::unix::process::CommandExt as _;
+
+    /// A member that ignores SIGTERM, alone in its group; killed at the end if it is still that process.
+    pub(crate) struct Member(u32, String);
+
+    impl Drop for Member {
+        fn drop(&mut self) {
+            let _ = identity::signal_if_same(self.0, &self.1, rustix::process::Signal::KILL);
+        }
+    }
+
+    /// The group as found by its leader, which is then killed and reaped, and what is left in it.
+    pub(crate) fn group() -> Result<(Found, Member)> {
+        let mut leader = std::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; sleep 60 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let mut line = String::new();
+        if let Some(out) = leader.stdout.take() {
+            std::io::BufReader::new(out).read_line(&mut line)?;
+        }
+        let started = |pid| identity::start_id(pid)?.ok_or_else(|| Error::other("no start time"));
+        let pid = line.trim().parse().map_err(Error::other)?;
+        let member = Member(pid, started(pid)?);
+        let (pid, start) = (leader.id(), started(leader.id())?);
+        let presence =
+            identity::presence(Some(pid.into()), Some(&identity::boot_id()?), Some(&start))?;
+        leader.kill()?;
+        leader.wait()?;
+        match presence {
+            Presence::Ours(found) => Ok((found, member)),
+            other => Err(Error::other(format!("not found: {other:?}"))),
+        }
+    }
+
+    /// A leader's start time before that of [`slow_tree`]'s process, which so may be the attempt's.
+    pub(crate) const BORN: &str = "500";
+
+    /// A /proc tree with one unreadable process that is ending and never ends: every scan of it for an attempt whose
+    /// leader started at [`BORN`] waits the whole of [`super::SETTLE_WITHIN`], which is no less than `HELD_FOR`.
+    pub(crate) fn slow_tree() -> Result<tempfile::TempDir> {
+        assert!(super::SETTLE_WITHIN >= identity::HELD_FOR);
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir_all(root.path().join("sys/kernel"))?;
+        std::fs::write(root.path().join("sys/kernel/ns_last_pid"), b"300\n")?;
+        let dir = root.path().join("250");
+        std::fs::create_dir_all(dir.join("environ"))?;
+        std::fs::write(
+            dir.join("stat"),
+            "250 (probe) Z 1 250 250 0 -1 4227084 0 0 0 0 0 0 0 0 20 0 2 0 750 0",
+        )?;
+        let me = rustix::process::getuid().as_raw();
+        std::fs::write(
+            dir.join("status"),
+            format!("Name:\tprobe\nTgid:\t250\nUid:\t{me}\t{me}\t{me}\t{me}\nThreads:\t2\n"),
+        )?;
+        Ok(root)
     }
 }
 
@@ -1747,8 +1885,14 @@ mod tests {
             b"500 (tool) S 1 500 500 0 -1 0 0 0 0 0 0 0 0 0 20 0 2 0 900 0",
         )
         .ok_or("no stat")?;
-        let found = marked_tri(root.path(), &process, &marker, me);
-        let other = marked_tri(root.path(), &process, b"HOH_ATTEMPT_ID=other/A9", me);
+        let found = marked_tri(root.path(), &process, &marker, me, &mut || {});
+        let other = marked_tri(
+            root.path(),
+            &process,
+            b"HOH_ATTEMPT_ID=other/A9",
+            me,
+            &mut || {},
+        );
         std::fs::set_permissions(dir.join("environ"), std::fs::Permissions::from_mode(0o600))?;
         assert_eq!(found, Some(true));
         assert_eq!(other, Some(false));
@@ -1781,7 +1925,7 @@ mod tests {
         };
         std::fs::write(dir.join("status"), status(me.wrapping_add(1)))?;
         assert_eq!(
-            marked_tri(root.path(), &process, &marker, me),
+            marked_tri(root.path(), &process, &marker, me, &mut || {}),
             Some(false),
             "another user's"
         );
@@ -1791,7 +1935,7 @@ mod tests {
         );
         std::fs::write(dir.join("status"), status(me))?;
         assert_eq!(
-            marked_tri(root.path(), &process, &marker, me),
+            marked_tri(root.path(), &process, &marker, me, &mut || {}),
             None,
             "the host user's stays unknown"
         );
@@ -2446,6 +2590,68 @@ ctypes.CDLL(None).syscall(ctypes.c_long({'x86_64': 60, 'aarch64': 93}[platform.m
                 (Proof::Incomplete, SETTLE_WITHIN),
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_pass_looks_beside_itself_at_every_process_it_lists_reads_or_sweeps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // FLAKE-14: on a machine with many processes any of the three can be the long one.
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir_all(root.path().join("sys/kernel"))?;
+        std::fs::write(root.path().join("sys/kernel/ns_last_pid"), b"300\n")?;
+        for pid in [201, 202, 203] {
+            put(root.path(), pid, 750, false, b"PATH=/bin\0")?;
+        }
+        let mut outside = Outside::new("p/A1").with_root(Some(root.path().to_owned()));
+        let tree = root.path().to_owned();
+        // Five pids are allocated after the listing; none is a process.
+        outside.after_listing = Some(Box::new(move || {
+            let _ = std::fs::write(tree.join("sys/kernel/ns_last_pid"), b"305\n");
+        }));
+        let mut looks = 0;
+        let pass = outside.pass(&mut Beside {
+            look: &mut || looks += 1,
+            at: Instant::now(),
+            every: Duration::ZERO,
+        });
+        assert!(pass.is_some_and(|p| p.complete && p.processes.len() == 3));
+        // Listed: the three and `sys`; read: the three; swept: the five.
+        assert_eq!(looks, 4 + 3 + 5);
+        // One process with many threads, and one with many descendants, can be long too (FL14-R-201).
+        put(root.path(), 201, 750, true, b"")?;
+        for task in 1..=6 {
+            std::fs::create_dir_all(root.path().join(format!("201/task/{task}")))?;
+        }
+        let (all, _) = processes(root.path());
+        let me = rustix::process::getuid().as_raw();
+        let mut looks = 0;
+        if let Some(process) = all.iter().find(|p| p.pid == 201) {
+            marked_tri(root.path(), process, b"X=1", me, &mut || looks += 1);
+        }
+        assert_eq!(looks, 6, "a thread each");
+        let mut looks = 0;
+        let mut beside = Beside {
+            look: &mut || looks += 1,
+            at: Instant::now(),
+            every: Duration::ZERO,
+        };
+        assert_eq!(descendants(vec![1], &all, &mut beside).len(), 3);
+        assert_eq!(looks, 4, "a parent each: 1 and its three");
+        // And what it finds is pinned one by one (FL14-R-300): the one it finds here took longer than that to find.
+        put(root.path(), 202, 750, false, b"HOH_ATTEMPT_ID=p/A1\0")?;
+        let late = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let set = late.clone();
+        outside.after_listing = None;
+        outside.after_finding = Some(Box::new(move || {
+            std::thread::sleep(2 * BESIDE_EVERY);
+            set.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let mut looks = 0;
+        outside.scan_by(&mut |_| {}, &mut || {
+            looks += u32::from(late.load(std::sync::atomic::Ordering::SeqCst));
+        });
+        assert_eq!(looks, 1, "before it is pinned");
         Ok(())
     }
 

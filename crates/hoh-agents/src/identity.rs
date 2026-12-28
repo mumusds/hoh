@@ -477,6 +477,8 @@ pub struct Found {
     pidfd: OwnedFd,
     /// When its group was last seen to be the attempt's ([`Group::Held`]).
     held: Cell<Instant>,
+    /// Its group was seen empty: it gave its number back, so whatever has it now is not the attempt's (FL14-R-200).
+    ended: Cell<bool>,
 }
 
 /// How long a sight of a group as the attempt's lasts once its leader is reaped (ADR-019 decision 8, design
@@ -617,6 +619,7 @@ fn find_with_open(
         },
         pidfd,
         held: Cell::new(seen),
+        ended: Cell::new(false),
     }))
 }
 
@@ -664,8 +667,12 @@ impl Found {
     }
 
     /// Look at its group once (ADR-019 decision 8, design corrections 4 and 5). Empty only when its leader is known
-    /// reaped and nothing is left in its group; the moment kept for the next look is taken before this one's reads.
+    /// reaped and nothing is left in its group, and from then on; the moment kept for the next look is taken before this
+    /// one's reads.
     pub fn look(&self) -> Group {
+        if self.ended.get() {
+            return Group::Empty;
+        }
         let at = Instant::now();
         match self.leader() {
             Leader::Unreaped => {
@@ -673,7 +680,10 @@ impl Found {
                 Group::Held
             }
             Leader::Unknown => Group::Lost,
-            Leader::Reaped if group_empty(self.identity.pid) => Group::Empty,
+            Leader::Reaped if group_empty(self.identity.pid) => {
+                self.ended.set(true);
+                Group::Empty
+            }
             Leader::Reaped => {
                 if Instant::now().saturating_duration_since(self.held.get()) <= HELD_FOR {
                     self.held.set(at);
@@ -1181,6 +1191,32 @@ mod tests {
     }
 
     #[test]
+    fn a_group_seen_empty_once_is_never_the_attempts_again() -> io::Result<()> {
+        // FL14-R-200: a group seen empty has given its number back. Another that comes to have it within HELD_FOR of the
+        // last sight of this one was taken for it, and got its signals.
+        use std::os::unix::process::CommandExt as _;
+        let group = || {
+            std::process::Command::new("sleep")
+                .arg("60")
+                .process_group(0)
+                .spawn()
+        };
+        let (mut ended, mut other) = (group()?, group()?);
+        let mut found = found(ended.id())?;
+        assert_eq!(found.look(), Group::Held);
+        ended.kill()?;
+        ended.wait()?;
+        let empty = found.look();
+        // The number given out again, as if to the other group: the pidfd still says that the leader is reaped.
+        found.identity.pid = other.id();
+        let (again, sent) = (found.look(), found.terminate());
+        other.kill()?;
+        other.wait()?;
+        assert_eq!((empty, again, sent), (Group::Empty, Group::Empty, false));
+        Ok(())
+    }
+
+    #[test]
     fn a_group_not_watched_since_its_leader_was_reaped_gets_no_signal() -> io::Result<()> {
         // ADR-019 decision 8, design correction 4: once the leader is reaped, a group not looked at within HELD_FOR
         // cannot be told from one that emptied and had its number handed out again; it gets nothing and its stop is
@@ -1408,6 +1444,7 @@ mod tests {
             },
             pidfd: OwnedFd::from(std::fs::File::open("/dev/null").expect("/dev/null")),
             held: Cell::new(Instant::now()),
+            ended: Cell::new(false),
         };
         assert!(group_empty(found.identity.pid));
         assert_eq!(found.look(), Group::Lost);

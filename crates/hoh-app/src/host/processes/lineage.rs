@@ -120,7 +120,7 @@ impl Me {
         };
         // Its chain is verified only in its own pid namespace, as an unreadable process's is.
         let ancestors = (ns_pids(&root.join("self/status")) == Some(vec![pid]))
-            .then(|| walk(root, &me, &Pidfds))
+            .then(|| walk(root, &me, &Pidfds, &mut || {}))
             .flatten()
             .map(|chain| chain.into_iter().skip(1).collect());
         Some(Me {
@@ -359,7 +359,13 @@ pub(in crate::host) struct Look<'a> {
 
 impl Look<'_> {
     /// Whose `process` is: an unreadable process of this user, running, not before the bound (as the caller found it).
-    pub(in crate::host) fn judge(&mut self, root: &Path, process: &Proc) -> Verdict {
+    /// `beside` is called at every link of its chain and before the store is read (FL14-R-400).
+    pub(in crate::host) fn judge(
+        &mut self,
+        root: &Path,
+        process: &Proc,
+        beside: &mut dyn FnMut(),
+    ) -> Verdict {
         let lineage = self.lineage;
         // No record, or one of another boot: no rule is usable, the process counts as before.
         let Some(launcher) = lineage
@@ -377,7 +383,7 @@ impl Look<'_> {
         {
             return Verdict::Counts(Reason::Unverified);
         }
-        let Some(chain) = walk(root, process, lineage.pinner.as_ref()) else {
+        let Some(chain) = walk(root, process, lineage.pinner.as_ref(), beside) else {
             return Verdict::Counts(Reason::Unverified);
         };
         let is_me = launcher.is(&lineage.me);
@@ -408,6 +414,7 @@ impl Look<'_> {
             start: launcher.start,
             boot_id: launcher.boot_id.clone(),
         };
+        beside();
         if let Some(leaders) = self.leaders()
             && before.iter().any(|(pid, start)| {
                 leaders.iter().any(|b| {
@@ -468,10 +475,15 @@ enum Walk {
 }
 
 /// `process`'s verified parent chain, from itself (link 0) to its root (a process whose parent is 0): `None` when it
-/// cannot be verified (fail closed). See [`walk_once`].
-fn walk(root: &Path, process: &Proc, pinner: &dyn Pinner) -> Option<Vec<Link>> {
+/// cannot be verified (fail closed). See [`walk_once`]; `beside` is called at every link.
+fn walk(
+    root: &Path,
+    process: &Proc,
+    pinner: &dyn Pinner,
+    beside: &mut dyn FnMut(),
+) -> Option<Vec<Link>> {
     for _ in 0..WALKS_AT_MOST {
-        match walk_once(root, process, pinner) {
+        match walk_once(root, process, pinner, beside) {
             Walk::Chain(chain) => return Some(chain),
             Walk::Again => {}
             Walk::Fail => return None,
@@ -487,7 +499,7 @@ fn walk(root: &Path, process: &Proc, pinner: &dyn Pinner) -> Option<Vec<Link>> {
 /// process, whose pid no other can take while it has not exited, so the identity across links does not rest on the
 /// 10 ms tick (E1.3: an unchanged parent has not finished exiting, so it is the parent read). At most two holds at
 /// once.
-fn walk_once(root: &Path, process: &Proc, pinner: &dyn Pinner) -> Walk {
+fn walk_once(root: &Path, process: &Proc, pinner: &dyn Pinner, beside: &mut dyn FnMut()) -> Walk {
     let held = match pinner.pin(process.pid) {
         Ok(pin) => pin,
         Err(Unpinned::Gone) => return Walk::Again,
@@ -496,6 +508,7 @@ fn walk_once(root: &Path, process: &Proc, pinner: &dyn Pinner) -> Walk {
     let mut c: (Link, Box<dyn Pin>) = ((process.pid, process.start), held);
     let mut chain = vec![c.0];
     loop {
+        beside();
         if chain.len() > LINKS_AT_MOST {
             return Walk::Fail;
         }
@@ -835,6 +848,55 @@ mod tests {
     const HELD: [Proof; 2] = [Proof::Incomplete, Proof::Incomplete];
     /// Counted by the first scan, which met the changes; excluded by the second, which did not.
     const COUNTED_ONCE: [Proof; 2] = [Proof::Incomplete, Proof::Pending];
+
+    #[test]
+    fn a_judgement_looks_beside_itself_at_every_link_and_before_it_reads_the_store() -> R {
+        // FL14-R-400: a chain may have LINKS_AT_MOST links and be walked WALKS_AT_MOST times, longer than what a scan's
+        // caller watches may stay unlooked at.
+        let processes = [
+            hidden(300, 250, 900),
+            p(250, 200, 800),
+            p(200, 1, 700),
+            p(1, 0, 650),
+        ];
+        let root = tree(&processes)?;
+        let pins = Table::on(root.path());
+        let (all, _) = super::super::processes(root.path());
+        let process = all.iter().find(|p| p.pid == 300).ok_or("not listed")?;
+        let lineage = lineage(&Roots::empty(), &pins, Some(launcher(ME, false, None)));
+        let mut looks = 0;
+        let verdict = lineage
+            .look()
+            .judge(root.path(), process, &mut || looks += 1);
+        assert_eq!(verdict, Verdict::Counts(Reason::NotExcluded));
+        assert_eq!(looks, 4 + 1);
+        // Walked again when a link changed: the second link's process went and came back at the first walk.
+        let generations = pins.generations.clone();
+        let mut first = true;
+        pins.hook(move |pid| {
+            if pid == 200
+                && std::mem::take(&mut first)
+                && let Ok(mut g) = generations.lock()
+            {
+                g.insert(250, 1);
+            }
+        });
+        let mut looks = 0;
+        let _ = lineage
+            .look()
+            .judge(root.path(), process, &mut || looks += 1);
+        assert_eq!(looks, 2 + 4 + 1);
+        // And a pass hands its own look on: 7 listed, 4 read, a thread of the hidden one, and the judgement's 5.
+        let mut looks = 0;
+        let pass = outside(root.path(), Some(lineage)).pass(&mut super::super::Beside {
+            look: &mut || looks += 1,
+            at: std::time::Instant::now(),
+            every: std::time::Duration::ZERO,
+        });
+        assert_eq!(pass.map(|p| p.holders.len()), Some(1));
+        assert_eq!(looks, 7 + 4 + 1 + 5);
+        Ok(())
+    }
 
     #[test]
     fn an_unreadable_process_whose_chain_reaches_a_root_without_the_subreaper_launcher_is_not_the_attempts()
