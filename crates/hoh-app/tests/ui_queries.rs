@@ -816,6 +816,8 @@ async fn test_064_01_inputs_generation_410() -> R {
             break;
         }
     }
+    let ids: Vec<_> = after_items.iter().map(|i| i["input_id"].clone()).collect();
+    assert_eq!(ids, ["g1", "g2", "g3"], "the pages go up to the last input");
     assert_eq!(after_items, before_items);
 
     assert!(host.shutdown().await);
