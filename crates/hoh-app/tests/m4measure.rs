@@ -196,24 +196,45 @@ static PREPARATIONS: RwLock<()> = RwLock::new(());
 /// One poll of a wait for a lock (`locks.POLL`).
 const POLL: f64 = 0.05;
 
-/// What the child's wrapper.json must say: refused by `pair`, the locks the parent holds, after the whole wait and
-/// within the 30 s of the machine's locks. That bounds the wait the wrapper records, not its process, so there is no
-/// grace: 28 refusals of a 3 s cap recorded 2.999 to 3.000 s, and up to 3.003 s with four times the CPUs' load.
+/// What the child's wrapper.json must say: refused by `pair`, the locks the parent holds, after the whole wait. The wait
+/// is the pair's own, from the locks' records: the registry's, which the wrapper's `waited_s` has in it, is none of it.
+/// Its end is the machine's 30 s, and for a component's cap half a second after it: 28 refusals of a 3 s cap recorded
+/// 2.999 to 3.000 s, and up to 3.003 s with four times the CPUs' load (T10S4A-R-106).
 fn busy_checks(record: &Value, pair: &Value, cap: f64) -> Value {
     let tried = record["admission"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
-    let ours = |lock: &Value| {
-        let held = &pair[lock["lock"].as_str().unwrap_or_default()];
-        held.is_object() && lock["dev"] == held["dev"] && lock["ino"] == held["ino"]
+    // Each record whole and in the order the locks are taken: all acquired but the last, which says that it was not.
+    let whole = |(n, lock): (usize, &Value)| {
+        let name = ["slot", "measure"].get(n).copied().unwrap_or_default();
+        let (held, refused) = (&pair[name], n + 1 == tried.len());
+        lock["lock"] == name
+            && held.is_object()
+            && lock["dev"] == held["dev"]
+            && lock["ino"] == held["ino"]
+            && lock["waited_s"].is_number()
+            && lock.get("acquired_mono").is_some_and(|at| {
+                if refused {
+                    at.is_null()
+                } else {
+                    at.is_number()
+                }
+            })
+    };
+    let own: f64 = tried.iter().filter_map(|l| l["waited_s"].as_f64()).sum();
+    let ends = |waited: f64| {
+        if cap < 30.0 {
+            waited < cap + 0.5
+        } else {
+            waited <= 30.0
+        }
     };
     json!({
         "reason_busy": record["reason"] == "MEASUREMENT_BUSY",
         "no_other_class": record.get("classes").is_none_or(Value::is_null),
-        "refused_by_the_held_pair": tried.iter().all(ours)
-            && tried.last().is_some_and(|l| l["acquired_mono"].is_null()),
+        "refused_by_the_held_pair": !tried.is_empty() && tried.iter().enumerate().all(whole),
         "load_started_0": record["load_started"] == 0,
-        "waited_the_cap": record["waited_s"].as_f64().is_some_and(|w| (cap - POLL..=30.0).contains(&w)),
+        "waited_the_cap": own >= cap - POLL && ends(own) && record["waited_s"].as_f64().is_some_and(ends),
     })
 }
 
@@ -231,14 +252,15 @@ fn m4_busy_counts_only_a_refusal_by_the_pair() -> R {
         }
         r
     };
-    let counts = |r: &Value| -> R<bool> {
-        let checks = busy_checks(r, &pair, 30.0);
+    let counts_of = |r: &Value, cap: f64| -> R<bool> {
+        let checks = busy_checks(r, &pair, cap);
         Ok(checks
             .as_object()
             .ok_or("checks")?
             .values()
             .all(|ok| ok == &json!(true)))
     };
+    let counts = |r: &Value| counts_of(r, 30.0);
     let with = |changes: Value| {
         let mut lock = slot.clone();
         for (key, value) in changes.as_object().into_iter().flatten() {
@@ -246,15 +268,37 @@ fn m4_busy_counts_only_a_refusal_by_the_pair() -> R {
         }
         record(json!({"admission": [lock]}))
     };
+    let without = |field: &str| {
+        let mut lock = slot.clone();
+        lock.as_object_mut().map(|l| l.remove(field));
+        record(json!({"admission": [lock]}))
+    };
+    // The same wait in the lock's record and in the wrapper's own word.
+    let waits = |lock_s: f64, all_s: f64| {
+        let mut r = with(json!({"waited_s": lock_s}));
+        r["waited_s"] = json!(all_s);
+        r
+    };
     assert!(counts(&record(json!({})))?);
-    assert!(counts(&record(json!({"waited_s": 29.95})))?);
+    assert!(counts(&waits(29.95, 29.95))?);
+    for waited in [2.999, 3.003] {
+        assert!(counts_of(&waits(waited, waited), 3.0)?, "{waited}");
+    }
     let mut taken = slot.clone();
     taken["acquired_mono"] = json!(5.0);
+    taken["waited_s"] = json!(0.0);
     let measure =
         json!({"lock": "measure", "dev": 29, "ino": 9, "acquired_mono": null, "waited_s": 30.0});
     assert!(counts(&record(
-        json!({"admission": [taken.clone(), measure]})
+        json!({"admission": [taken.clone(), measure.clone()]})
     ))?);
+    // T10S4A-R-106: a component's refusal after 4.5 s of a 3 s cap, in either record.
+    for (lock_s, all_s) in [(4.5, 4.5), (3.0, 4.5), (4.5, 3.0), (2.9, 3.0)] {
+        assert!(
+            !counts_of(&waits(lock_s, all_s), 3.0)?,
+            "{lock_s} of {all_s}"
+        );
+    }
     for (name, refused) in [
         // The joint round's wrapper.json (jointround1/kept, 2026-12-25).
         (
@@ -269,9 +313,22 @@ fn m4_busy_counts_only_a_refusal_by_the_pair() -> R {
         ("the registry", with(json!({"lock": "registry"}))),
         ("another inode", with(json!({"ino": 8}))),
         ("another device", with(json!({"dev": 29}))),
-        ("a lock it took", record(json!({"admission": [taken]}))),
-        ("too short a wait", record(json!({"waited_s": 29.949}))),
-        ("a wait over the cap", record(json!({"waited_s": 30.001}))),
+        (
+            "a lock it took",
+            record(json!({"admission": [taken.clone()]})),
+        ),
+        ("another order", record(json!({"admission": [measure]}))),
+        (
+            "a first lock not taken",
+            record(json!({"admission": [slot, slot]})),
+        ),
+        ("no word whether it was taken", without("acquired_mono")),
+        ("no wait of the lock", without("waited_s")),
+        ("no device", without("dev")),
+        ("too short a wait", waits(29.949, 29.949)),
+        // The registry was waited for, not the pair.
+        ("the registry's wait", waits(20.0, 30.0)),
+        ("a wait over the cap", waits(30.001, 30.001)),
         ("a start", record(json!({"load_started": 1}))),
     ] {
         assert!(!counts(&refused)?, "{name}: {refused}");
