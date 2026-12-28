@@ -107,6 +107,7 @@ class World:
     client and backfill's waits run as they are; the private manager's systemctl, the processes, the host's HTTP, the
     disk and the clone's one database write are stood in. Nothing is mounted, started or filled."""
     PID, START = 4242, '77'
+    log_failed = 'hoh host: diagnostic log failed: No space left on device (os error 28); stderr restored'
 
     def __init__(self, case, free=enospc.MIN_FREE * 4):
         import backfill
@@ -120,9 +121,11 @@ class World:
         self.reasons = {}                # input id: why it was rejected
         self.runs = {'run-1': ('FAILED', 36)}   # the prebuilt fixture
         self.initial = ('CREATED', 0)
-        self.starts, self.posts, self.replies, self.http, self.ranges = [], [], [], [], []
+        self.starts, self.posts, self.replies, self.http, self.ranges, self.unread = [], [], [], [], [], []
         self.race, self.conflicts = 'CancelRun', 0
         self.agent_events, self.agent_attempts = [], []
+        self.log_left = 100         # what the last block of the host's log still takes on the full disk
+        self.stderr = b''           # the host unit's stderr file (crates/hoh-core/src/unit.rs), once the host runs
         self.leak = None            # what a refused SendInput leaves in the store, or 'control': a lost PauseRun row
         self.stopped = lambda: None   # what happens once the host has stopped
         self.alive = False          # the round's host process
@@ -173,6 +176,7 @@ class World:
             def start(self):
                 world.calls.append(('start', self.exec_id))
                 self.runtime.mkdir(parents=True)
+                world.runtime = self.runtime
 
             def start_slice(self):
                 pass
@@ -321,6 +325,9 @@ class World:
         self.host_project, self.alive, self.unit_active = project, True, True
         hoh = project / '.hoh'
         (hoh / 'host.json').write_text(json.dumps({'pid': self.PID, 'port': 9, 'token': 't', 'project_id': 'p'}))
+        import private
+        self.stderr_file = self.runtime / private.host_unit(project).replace('.service', '.stderr')
+        self.stderr_file.write_bytes(self.stderr)
         self.rotate(hoh)
 
     @staticmethod
@@ -331,6 +338,19 @@ class World:
             os.replace(hoh / f'host.log.{n}', hoh / f'host.log.{n + 1}')
         os.replace(hoh / 'host.log', hoh / 'host.log.1')
         (hoh / 'host.log').write_bytes(b'started\n')
+
+    def unreadable(self, name):
+        """An object whose file cannot be read: the host says it on its log, and once a full disk has no block for the
+        log, that its log failed, on the unit's stderr (crates/hoh-app/src/host/{artifacts,log}.rs)."""
+        self.unread.append((name, self.disk.available() < 4096))
+        self.case.assertFalse(os.access(self.host_project / self.artifacts[name][1], os.R_OK))
+        line = b'hoh host: artifact read: Permission denied (os error 13)\n'
+        if self.disk.available() < 4096 and self.log_left is not None:
+            self.log_left -= len(line)
+            if self.log_left < 0:
+                with open(self.stderr_file, 'ab') as fh:
+                    fh.write(self.log_failed.encode() + b'\n' + line)
+        return {'status': 503, 'late': False, 'body': {'code': 'ARTIFACT_UNREADABLE', 'details': {'reason': 'permission'}}}
 
     def ranged(self, name, wanted):
         """The product's answer to one byte range of an artifact (crates/hoh-app/src/host/artifacts.rs)."""
@@ -352,6 +372,8 @@ class World:
         del host, bound
         if headers:
             return self.range_answer(self.ranged(path.removeprefix('/v1/artifacts/'), headers['Range']))
+        if path.startswith('/v1/artifacts/'):
+            return self.unreadable(path.removeprefix('/v1/artifacts/'))
         if method == 'GET':
             run = path.removeprefix('/v1/runs/')
             state, revision = self.runs[run]
@@ -1037,7 +1059,7 @@ class Complete(unittest.TestCase):
     # Facts that are typed and all there, and that fail for what they say.
     SAID = {'facts.objects[0].actual': 'OBJECT_MISSING', 'facts.send.body': 'LOW_SPACE_CODE',
             'facts.full.body': 'LOW_SPACE_CODE', 'facts.send.body.code': 'LOW_SPACE_CODE',
-            'facts.full.body.code': 'LOW_SPACE_CODE',
+            'facts.full.body.code': 'LOW_SPACE_CODE', 'facts.line': 'LOG_FAILURE_ABSENT',
             **{f'facts.{key}.{field}': f'RANGE_{key.upper()}' for key, fields in (
                 ('first', ('content_range', 'body', 'expected')), ('last', ('content_range', 'body', 'expected')),
                 ('beyond', ('content_range', 'code')), ('missing', ('code', 'reason')),
@@ -1268,6 +1290,46 @@ class Range(unittest.TestCase):
         world.artifacts['a2'][2] = 31
         rec = world.round()
         self.assertEqual((rec['reason'], rec.get('fills')), ('RANGE_OBJECTS', None))
+
+
+class LogFailure(unittest.TestCase):
+    """S4 R3.8: the host's own log write that fails on the full disk, from the line the product writes about it."""
+
+    def test_s4_the_log_failure_is_the_product_s_own_line_and_the_host_lives(self):
+        judge = enospc.judge_log_failure
+        self.assertEqual(judge({'line': World.log_failed, 'healthz': 200})['status'], 'PASS')
+        self.assertEqual(_codes(judge({'line': World.log_failed, 'healthz': 0})), ['HOST_DIED'])
+        for line in (None, World.log_failed.replace('No space left on device (os error 28)', 'Disk quota exceeded (os error 122)'),
+                     'hoh host: diagnostic log failed: No sp'):
+            with self.subTest(line=line):
+                self.assertEqual(_codes(judge({'line': line, 'healthz': 200})), ['LOG_FAILURE_ABSENT'])
+
+    def test_s4_the_host_s_log_fails_on_the_full_disk_and_the_file_is_readable_again(self):
+        world = World(self)
+        mode = (world.project / '.hoh/objects/aa/one').stat().st_mode
+        rec = world.round()
+        self.assertEqual((rec['status'], rec['log_failure']['status']), ('PASS', 'PASS'), rec['failures'])
+        self.assertEqual(world.unread, [('a1', True)] * 2)   # until the log's last block is full, and no more
+        self.assertEqual((world.host_project / '.hoh/objects/aa/one').stat().st_mode, mode)
+        self.assertLess(rec['steps'].index('full_disk'), rec['steps'].index('log_failure'))
+
+    def test_s4_a_log_that_never_failed_or_failed_before_the_fill_is_no_evidence(self):
+        import enospc_round
+        for stderr in (b'', World.log_failed.encode() + b'\n'):
+            with self.subTest(stderr=stderr), mock.patch.object(enospc_round, 'LOG_WAIT_S', 0.05):
+                world = World(self)
+                world.stderr, world.log_left = stderr, None
+                rec = world.round()
+                self.assertEqual((rec['status'], rec['reason']), ('FAIL', 'LOG_FAILURE_ABSENT'))
+                self.assertEqual(len(world.unread), enospc_round.LOG_REQUESTS)
+                self.assertEqual(rec['reference']['status'], 'PASS')
+
+    def test_s4_the_file_is_readable_again_when_an_answer_does_not_come(self):
+        world = World(self)
+        with mock.patch.object(world, 'unreadable', side_effect=RuntimeError('no answer')):
+            rec = world.round()
+        self.assertEqual((rec['reason'], 'log_failure' in rec['not_observed']), ('ENOSPC_STEP', True))
+        self.assertEqual((world.host_project / '.hoh/objects/aa/one').read_text(), 'one' * 16)
 
 
 class LowSpace(unittest.TestCase):
