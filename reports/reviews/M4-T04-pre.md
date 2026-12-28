@@ -36,4 +36,7 @@ All 18 mutants of the author are killed; the reds are red for the reason given, 
 
 The lead's fix of R-400 and R-401: both reds failed for the reason given, two mutants are killed; hoh-client's whole library 1083 passed, clippy for its targets, the glyph inventory 116 and the whole `tui_pty` 231 passed, the bundle on this commit. (A first run of the last two failed because the reviewed checkout was still partly read-only and the tests copied that mode; it is kept in `m4t04-pre6/readonly/`.)
 
+## On top of M4-T07 S5 part B, fixes 8 and 9
+The 26 commits were replayed on them. Two places had to be put together by hand, both in the client: where the Timeline's list and a page of the Focus are placed. T04PRE-R-102 (an answer for a page that is not on the screen changes that page's own data only) comes first; only when that view is on the screen does the pane move, and then the protection of T07S5B-R-560 ends with it. So T07S5B-R-580 (medium, deferred there) is closed by this rule: the S5b reviewer's own probe `late_timeline_refresh`, red on fix 9, is green here, and `s5b_r580_an_answer_for_another_view_leaves_the_opening_and_its_screen` keeps it (two mutants, one per place, killed). One S5b test called the two answers without their view on the screen; it opens the view first now, its assertions are as they were. T07S5B-R-581 is unchanged and stays deferred.
+
 Evidence: `.hoh-dev/m4t04/` (ruling `dc-t04-pre.md`, prompts, finals, probes), `.hoh-dev/self-tests/m4t04-pre*/`.

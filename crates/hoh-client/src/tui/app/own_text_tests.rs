@@ -3838,6 +3838,63 @@ fn s5b_r560_a_step_ends_the_opening_only_when_the_pane_moves() {
     assert!(!opening(&model), "down");
 }
 
+fn focus_target() -> FocusTarget {
+    FocusTarget {
+        role: "developer".to_owned(),
+        agent: "claude".to_owned(),
+        epoch: 1,
+        session: "S1".to_owned(),
+        removed: false,
+        attempt_id: Some("A".to_owned()),
+        session_filter: false,
+    }
+}
+
+/// The answer to a read of the Focus's older page.
+fn focus_page(model: &mut Model) {
+    let page = hoh_core::persistence::TimelinePage {
+        items: Vec::new(),
+        watermark: 9,
+        next_cursor: Some("c".to_owned()),
+    };
+    let seek = crate::focus::Edges::from_page(&page, None).get(true);
+    let seek = seek.expect("a cursor");
+    let query = model.app.focus_query().expect("a target");
+    let refused = Err("refused".to_owned());
+    model.app.accept_focus_page(&query, Some(&seek), refused);
+}
+
+/// R-580: an answer for a view that is not on the screen, a late refresh of the Timeline or a page of the Focus, gives the
+/// Workspace's pane no other place and takes nothing of what was on the screen before Enter (T04PRE-R-102).
+#[test]
+fn s5b_r580_an_answer_for_another_view_leaves_the_opening_and_its_screen() {
+    let acts: [(&str, fn(&mut Model)); 2] = [
+        ("the Timeline's list", |m| m.app.place_list(0)),
+        ("a page of the Focus", focus_page),
+    ];
+    for (what, act) in acts {
+        let (mut model, _, text) = no_room_beside_the_screen();
+        model.app.focus_target = Some(focus_target());
+        model.app.open_block();
+        model.polls();
+        let state = |m: &Model| {
+            let app = &m.app;
+            let guards = (
+                app.transcript.opening.is_some(),
+                app.transcript.refused.is_some(),
+            );
+            (app.body_scroll, app.scroll_doc, guards)
+        };
+        let before = state(&model);
+        assert!(before.0 > 0 && before.2 == (true, true), "{what}");
+        act(&mut model);
+        assert_eq!(state(&model), before, "{what}");
+        model.polls();
+        assert_eq!(state(&model).2, (true, true), "{what}");
+        assert!(model.app.block_view_ids().contains(&text), "{what}");
+    }
+}
+
 /// What else gives the pane another place ends the opening and the refusal kept for it. Where the pane does not move it
 /// goes on.
 #[test]
@@ -3859,22 +3916,17 @@ fn s5b_r560_a_sent_text_and_the_other_views_end_the_opening_when_they_move_the_p
             let id = m.app.submissions.last().expect("sent").exchange_id.clone();
             answered(&mut m.app, &id, "C9");
         }),
-        ("the Timeline's list", |m| m.app.place_list(0)),
+        ("the Timeline's list", |m| {
+            m.app.view = View::Timeline;
+            m.app.place_list(0);
+        }),
         ("the Timeline's level", |m| {
             m.app.timeline_level(hoh_core::kinds::Layer::Project);
             m.app.timeline_level(hoh_core::kinds::Layer::Iteration);
         }),
         ("a page of the Focus", |m| {
-            let page = hoh_core::persistence::TimelinePage {
-                items: Vec::new(),
-                watermark: 9,
-                next_cursor: Some("c".to_owned()),
-            };
-            let seek = crate::focus::Edges::from_page(&page, None).get(true);
-            let seek = seek.expect("a cursor");
-            let query = m.app.focus_query().expect("a target");
-            let refused = Err("refused".to_owned());
-            m.app.accept_focus_page(&query, Some(&seek), refused);
+            m.app.view = View::Focus;
+            focus_page(m);
         }),
     ];
     for (what, act) in acts {
@@ -3885,15 +3937,7 @@ fn s5b_r560_a_sent_text_and_the_other_views_end_the_opening_when_they_move_the_p
                 submit(&mut model.app, "ab", "C9");
                 (model.app.body_scroll, model.app.scroll_doc) = place;
             }
-            model.app.focus_target = Some(FocusTarget {
-                role: "developer".to_owned(),
-                agent: "claude".to_owned(),
-                epoch: 1,
-                session: "S1".to_owned(),
-                removed: false,
-                attempt_id: Some("A".to_owned()),
-                session_filter: false,
-            });
+            model.app.focus_target = Some(focus_target());
             // The keys are the editor's, the pane stays where it is, or at its end.
             model.app.pop_layer(Layer::Body);
             model.app.focus_bookmark = None;
