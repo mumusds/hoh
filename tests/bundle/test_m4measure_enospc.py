@@ -64,7 +64,7 @@ def _low(send=503, pause=202, cancel=202, full=503, code='STORAGE_LOW_SPACE', **
 
 def _range(**change):
     part = {'status': 206, 'late': False, 'error': None, 'content_range': 'bytes 0-15/48', 'code': None, 'reason': None,
-            'body': 'ab', 'expected': 'ab', 'size': 48}
+            'body': 'ab' * 16, 'expected': 'ab' * 16, 'size': 48}
     refused = {**part, 'body': None}
     facts = {'first': part, 'last': {**part, 'content_range': 'bytes 32-47/48'},
              'beyond': {**refused, 'status': 416, 'content_range': 'bytes */48', 'code': 'ARTIFACT_RANGE_INVALID', 'expected': None},
@@ -1251,6 +1251,11 @@ class Range(unittest.TestCase):
                 self.assertEqual(_codes(enospc.judge_range(_range(**{key: change}))), [f'RANGE_{key.upper()}'])
         for change in ({'late': True}, {'error': 'reset'}):
             self.assertEqual(_codes(enospc.judge_range(_range(last=change))), ['HTTP_FAILED'])
+        for key in ('first', 'last', 'restored'):   # T10S4A-R-112: both sides there, 16 bytes each
+            for same in (None, 'ab', 'ab' * 15, 'ab' * 17, 'zz' * 16):
+                with self.subTest(key=key, same=same):
+                    got = enospc.judge_range(_range(**{key: {'body': same, 'expected': same}}))
+                    self.assertEqual(_codes(got), [f'RANGE_{key.upper()}'])
 
     def test_s4_range_is_asked_of_the_running_host_before_the_fill_and_the_file_goes_back(self):
         world, seen = World(self), []
