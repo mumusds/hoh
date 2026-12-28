@@ -393,6 +393,31 @@ _ANSWER = {**_CONTROL, 'body': dict}
 ANSWERS = {'send': _ANSWER, 'full': _ANSWER, 'pause': _CONTROL, 'cancel': _CONTROL}
 
 
+RANGE_BYTES = 16
+_PART = {**_CONTROL, 'content_range': {str, None}, 'code': {str, None}, 'reason': {str, None}, 'body': {str, None},
+         'expected': {str, None}, 'size': int}
+
+
+@_judge({key: _PART for key in ('first', 'last', 'beyond', 'missing', 'restored')})
+def judge_range(facts) -> list:
+    """S4 R3.7, AC-064-01 "缺失artifact/Range": the first and the last 16 bytes of a registered object are 206 with those
+    bytes, a range beyond its end is 416, and an object whose file is gone is 404 with its reason until it is back."""
+    failures = []
+    for key, got in facts.items():
+        if not answered(got):
+            failures.append({'code': 'HTTP_FAILED', 'detail': key})
+            continue
+        size = got['size']
+        head = (206, f'bytes 0-{RANGE_BYTES - 1}/{size}', None, None)
+        want = {'first': head, 'last': (206, f'bytes {size - RANGE_BYTES}-{size - 1}/{size}', None, None),
+                'beyond': (416, f'bytes */{size}', 'ARTIFACT_RANGE_INVALID', None),
+                'missing': (404, None, 'ARTIFACT_NOT_FOUND', 'missing_file'), 'restored': head}[key]
+        said = tuple(got[field] for field in ('status', 'content_range', 'code', 'reason'))
+        if said != want or (want[0] == 206 and got['body'] != got['expected']):
+            failures.append({'code': f'RANGE_{key.upper()}', 'detail': list(said)})
+    return failures
+
+
 def answered(reply):
     return reply.get('late') is False and reply.get('error') is None
 

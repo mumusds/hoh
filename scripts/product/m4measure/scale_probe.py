@@ -90,19 +90,20 @@ def dig(value, *keys):
     return value
 
 
-def exchange(host, method, path, bound, body=None):
+def exchange(host, method, path, bound, body=None, *, headers=None):
     """One HTTP exchange with the host within `bound`: {status, body (JSON or None), bytes, start_ns, end_ns, late},
     the clock read right before the request is written and right after its body was read. Every socket wait is set to
     what is left of the bound (at most REQUEST_S) before it starts, so no read outlives it; the exchange is judged by
     the bound (deadline.call): one that completed after it is `late` (kept, and failing its part). A failed exchange
-    has status None and its error; nothing is raised."""
+    has status None and its error; nothing is raised. With `headers` (an artifact's Range) the answer has its raw bytes
+    and its Content-Range too, and need not be JSON."""
     port, token = host['port'], host['token']
     out = {'method': method, 'path': path, 'status': None, 'body': None, 'bytes': None, 'start_ns': None,
            'end_ns': None, 'late': False}
     if bound.expired():
         out['error'] = 'bound ended'
         return out
-    headers = {'Host': f'127.0.0.1:{port}', 'X-HoH-Token': token}
+    asked, headers = headers, {'Host': f'127.0.0.1:{port}', 'X-HoH-Token': token, **(headers or {})}
     data = None
     if body is not None:
         data = json.dumps(body).encode()
@@ -131,7 +132,10 @@ def exchange(host, method, path, bound, body=None):
             try:
                 out['body'] = json.loads(raw) if raw else None
             except ValueError:
-                out['error'] = 'body is not JSON'
+                if asked is None:
+                    out['error'] = 'body is not JSON'
+            if asked is not None:
+                out.update(raw=raw, content_range=r.getheader('Content-Range'))
         except (OSError, http.client.HTTPException) as exc:
             out['error'] = f'{type(exc).__name__}: {exc}'[:300]
         finally:
