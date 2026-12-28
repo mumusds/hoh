@@ -1385,6 +1385,9 @@ pub(crate) struct Blocks {
     asked_version: BTreeMap<String, u64>,
     /// The block, at its version, whose observation lines were read and found no room.
     unplaced_lines: Option<(String, u64)>,
+    /// The sha256 of each body [`Blocks::body_witness`] was asked for, by block and version: hashed once.
+    #[cfg(debug_assertions)]
+    hashed: std::cell::RefCell<BTreeMap<(String, u64), String>>,
 }
 
 /// Whose one read of a block is (DC-S5B12-LIFETIME L1): the block, the version and the view it was asked in, and what
@@ -1997,6 +2000,8 @@ impl Blocks {
             lacks: BTreeMap::new(),
             asked_version: BTreeMap::new(),
             unplaced_lines: None,
+            #[cfg(debug_assertions)]
+            hashed: std::cell::RefCell::default(),
         }
     }
 
@@ -2227,6 +2232,19 @@ impl Blocks {
                 _ => "idle",
             }
         }
+    }
+
+    /// The selected block's body as it is held whole: its version, its length and its sha256; None while none is held.
+    /// What was loaded is what the client has, not the length its event declares (T10S4A-R-109). Only
+    /// `HOH_DEBUG_TUI_DRAFT` asks for it.
+    #[cfg(debug_assertions)]
+    fn body_witness(&self) -> Option<(u64, usize, String)> {
+        let id = self.anchored()?;
+        let body = self.list.state().loaded_body(&id)?;
+        let seq = self.version(&id)?;
+        let mut hashed = self.hashed.borrow_mut();
+        let sha256 = hashed.entry((id, seq)).or_insert_with(|| sha256_hex(body));
+        Some((seq, body.len(), sha256.clone()))
     }
 
     fn waits(&self, block_id: &str) -> bool {
@@ -6129,6 +6147,43 @@ fn resolve_task(
         kind: ReaderErrorKind::UnexpectedResponse,
         detail: "tasks cursor did not end".to_owned(),
     })
+}
+
+#[cfg(debug_assertions)]
+impl super::App {
+    /// [`Blocks::body_witness`], for `HOH_DEBUG_TUI_DRAFT`.
+    pub(crate) fn block_body_debug(&self) -> Option<(u64, usize, String)> {
+        self.blocks.body_witness()
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+fn s4_the_witness_names_the_held_body_and_hashes_it_once() {
+    let mut blocks = Blocks::new(Arc::new(NoHost));
+    let version = |blocks: &mut Blocks, seq: i64, text: &str| {
+        let payload = serde_json::json!({"block_id": "m", "speaker": "assistant", "text": text,
+            "first_offset": 0, "complete": true});
+        blocks.observe("p", Some("R"), seq, "public.message", &payload);
+        blocks.select("m");
+    };
+    version(&mut blocks, 1, "正文 one");
+    assert_eq!(blocks.body_witness(), None, "nothing is held yet");
+    blocks.open();
+    blocks.poll();
+    let one = Some((1, "正文 one".len(), sha256_hex("正文 one")));
+    assert_eq!(blocks.body_witness(), one);
+    // What was kept is given again: the body is not hashed a second time.
+    let key = ("m".to_owned(), 1);
+    let kept = blocks.hashed.borrow_mut().insert(key, "kept".to_owned());
+    assert_eq!(kept.as_deref(), Some(sha256_hex("正文 one").as_str()));
+    let again = blocks.body_witness().expect("held");
+    assert_eq!(again.2, "kept");
+    // Another version is another body.
+    version(&mut blocks, 2, "two");
+    blocks.open();
+    blocks.poll();
+    assert_eq!(blocks.body_witness(), Some((2, 3, sha256_hex("two"))));
 }
 
 #[cfg(test)]
