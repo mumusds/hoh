@@ -21,7 +21,7 @@ client and the driver are its children, the service path's host one of its dutie
 row (`resources`); the next path starts only when every one reads back ended (M4T03R23-400: a client of the first path
 that was not proven stopped blocks the second as a driver or a host does).
 
-After the T05 round comes the TUI round on the million-event clone (tui_round.py: record only, m4/tui-block/record.json).
+After the T05 round comes the TUI round on the million-event clone (tui_round.py, m4/tui-block/record.json).
 """
 from __future__ import annotations
 import json, os, shutil
@@ -100,6 +100,7 @@ def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = No
     evidence = Path(evidence)
     before = priv = hoh = m4 = helper = exec_id = None
     failed = []
+    gate = (lock_context or {}).get('gate') is True and os.environ.get('HOH_M4_FEASIBILITY') != '1'
 
     def earlier():
         """The two paths and the T05 round; True once the TUI round may ask whether it can start."""
@@ -111,7 +112,6 @@ def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = No
         disk.on_disk(disk.DISK_PARENT)
         before = None if setup_only else real_state(exec_id)
         priv = private.Private(disk.DISK_PARENT, exec_id)
-        gated = (lock_context or {}).get('gate') is True and os.environ.get('HOH_M4_FEASIBILITY') != '1'
         try:
             priv.start()
             priv.start_slice()
@@ -175,7 +175,7 @@ def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = No
                 rec = t05_round.run(evidence, priv, hoh, m4, helper, ledger, say)
             # Keep the round's component identity unless the dispatcher has a verified
             # machine lock pair for a run that compares the reference (DC-S5B4-GATE).
-            if gated:
+            if gate:
                 rec.update(mode='gate', gate=True, measure_exec_id=exec_id)
             collect.t05_record(evidence, rec, ledger.rows())
             if rec['status'] != 'PASS':
@@ -185,7 +185,7 @@ def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = No
             # TEST-015-03's paste RSS (M4-T07 S5b): a round of its own, after T05's host was proven stopped.
             with Owned('measure-paste') as ledger:
                 rec = paste_round.run(evidence, priv, hoh, m4, helper, ledger, say)
-            if gated:
+            if gate:
                 rec.update(mode='gate', gate=True, measure_exec_id=exec_id)
             collect.paste_record(evidence, rec, ledger.rows())
             if rec['status'] != 'PASS':
@@ -207,6 +207,7 @@ def run(evidence: Path, say, setup_only: bool, *, lock_context: dict | None = No
     # The guard owns the signals from here to its release: one is raised inside the earlier work or the round's session, and
     # else waits for every record of this phase (deadline.Guard; DC-T10S2C Amendment 7).
     block = tui_round.Round(evidence, say)
+    block.gate = gate
     block.guard.own()
     try:
         whole, raised = block.guard.attempt(earlier, signals='each')

@@ -291,7 +291,7 @@ class Collector(unittest.TestCase):
 
     def derived(self, change=None, *, match='match'):
         """derive_files of an evidence directory whose other obligations hold."""
-        from test_m4measure import S0DeriveUnchanged, block_evaluation, compared_reference
+        from test_m4measure import S0DeriveUnchanged, block_evaluation, compared_reference, t10_evaluation
         ev = self.begun()
         if change is not None:
             place(ev, **change)
@@ -303,7 +303,7 @@ class Collector(unittest.TestCase):
         sse = [r for r in release if r['test_id'] == 'TEST-064-05']
         real = derive.derive
         with mock.patch.object(collect, 'release_data', return_value=(sse, [], {})), \
-                mock.patch.object(derive, 'derive', lambda *a, **kw: real(*a, **dict(kw, t05=block_evaluation()))), \
+                mock.patch.object(derive, 'derive', lambda *a, **kw: real(*a, **dict(kw, t05=block_evaluation(), t10=t10_evaluation()))), \
                 mock.patch.dict(os.environ, HOH_M4_LOCKS='component'):
             code = collect.derive_files(ev, lambda _t: None)
         rows = [json.loads(line) for line in (ev / 'test-results.jsonl').read_text().splitlines()]
@@ -362,6 +362,9 @@ class Dispatcher(unittest.TestCase):
                                     ended=lambda: True)
                     return dict(gate=False, mode='component', status=status, reason=None if status == 'PASS' else 'X')
                 return SimpleNamespace(run=run_round)
+            def whole(block, *_args):     # the round after it
+                block.started, block.detach = True, dict(status='PASS')
+                block.clauses = {k: dict(status='PASS') for k in block.clauses}
             chain = mock.Mock()
             chain.run_load.side_effect = chain.run_setup.side_effect = lambda: dict(status='PASS')
             chain.host_ended.return_value = True
@@ -372,7 +375,7 @@ class Dispatcher(unittest.TestCase):
                     mock.patch.object(measure.setup, 'Chain', return_value=chain), \
                     mock.patch.object(measure, 't05_round', ran('t05', t05)), \
                     mock.patch.object(measure, 'paste_round', ran('paste', paste)), \
-                    mock.patch.object(measure.tui_round.Round, 'run'), deadline.Handler(release.Interrupted):     # the round after it
+                    mock.patch.object(measure.tui_round.Round, 'run', whole), deadline.Handler(release.Interrupted):
                 code = measure.run(ev, lambda _: None, setup_only, lock_context=dict(gate=gate))
             path = ev / 'm4/paste-rss/record.json'
             return code, order, json.loads(path.read_text())['record'] if path.exists() else None

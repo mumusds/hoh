@@ -11,7 +11,8 @@ import test_m4measure_t10 as t10
 from test_m4measure_perturb import transition
 from test_m4measure_tui import MS, S, cache, page
 from test_m4measure_tui_round import fixture
-from test_m4measure import S0DeriveUnchanged, T10_A1, T10_A2, T10_C, T10_DEBUG, T10_RELEASE, block_evaluation, compared_reference, t10_names
+import test_m4measure
+from test_m4measure import T10_A1, T10_A2, T10_C, T10_DEBUG, T10_RELEASE, block_evaluation, compared_reference, t10_names
 import collect
 import derive
 import setup
@@ -149,7 +150,7 @@ class Rows(unittest.TestCase):
         self.ev = self.runlog.ev
         binding = self.runlog.bind('tui-block-1')
         self.assertTrue(binding['valid'])
-        self.debug, self.sse = S0DeriveUnchanged().inputs()
+        self.debug, self.sse = test_m4measure.S0DeriveUnchanged().inputs()
         self.debug = [r for r in self.debug if r['test_id'] not in T10_DEBUG] + [
             derive.row(t, name, 'PASS') for t, names in T10_DEBUG.items() for name in names]
         self.expected = dict.fromkeys(t10_names(), 'PASS')
@@ -179,15 +180,21 @@ class Rows(unittest.TestCase):
         enospc = {k: dict(status='PASS', reason=None, failures=[])
                   for k in ('range', 'low_space', 'rotation', 'log_failure', 'reference')}
         self.sub('enospc', dict(enospc, status='PASS', failures=[], not_observed=[]), ['enospc/inputs.json'])
-        for sub in ('tui-block-events', 'tui-windows', 't10-slow'):
-            self.sub(sub, {}, [sub + '/data'], gate=False)
+        self.link_enospc()
+        import slow_judge, tui_detach, tui_event, tui_keys, tui_windows
+        event_files = (tui_event.STREAM, tui_event.LOADS, tui_event.PROCS, *tui_keys.FILES, 't10-load-1.json', 't10-load-2.json')
+        support = {'tui-block-events': event_files, 'tui-windows': tui_windows.FILES,
+                   't10-slow': [f + '.gz' if f.endswith('.bin') else f for f in slow_judge.FILES]}
+        for sub, names in support.items():
+            self.sub(sub, {}, [sub + '/' + f for f in names], gate=False)
+        raw = ('rss-facts.json', 'rss-ticks.jsonl', tui_detach.LOCKS, tui_detach.POLLER, tui_detach.SAID)
         seen = dict(binding=binding, events_sha256=self.ref('tui-block-events/record.json')['sha256'],
                     windows=self.ref('tui-windows/record.json'))
         self.file('tui-block/session.json', seen)
         record = dict(clauses={c: dict(status='PASS') for c in tui_judge.TUI_CLAUSES}, detach=dict(status='PASS'),
                       failures=[], clocks=dict.fromkeys(tui_judge.ROUND_CLOCK_SOURCES),
                       identities=dict.fromkeys(tui_judge.RECORD_IDENTITIES), seconds={})
-        self.sub('tui-block', record, ['tui-block/session.json'])
+        self.sub('tui-block', record, ['tui-block/session.json', *('tui-block/' + n for n in raw)])
 
     def file(self, rel, value=None):
         path = self.ev / 'm4' / rel
@@ -210,6 +217,12 @@ class Rows(unittest.TestCase):
                                'backfill/backfill-normal.json', 'backfill/backfill-kill.json')
         sources['.m4-run.json'] = collect.sha256_file(self.ev / '.m4-run.json')
         self.bound('scale/backfill-clause.json', clause=dict(status='PASS'), sources=sources)
+
+    def link_enospc(self):
+        field = dict(name='enospc', status='PASS', record=self.ref('enospc/record.json'))
+        self.bound('backfill/phase.json', backfill_phase=dict(status='PASS', enospc_round=field))
+        self.bound('phases/backfill.json', phase='backfill', status='PASS', backfill_record=self.ref('backfill/phase.json'))
+        self.late()
 
     def sub(self, name, body, paths, gate=True):
         raw = [self.ev / 'm4' / self.file(p) for p in paths]
@@ -256,7 +269,7 @@ class Rows(unittest.TestCase):
                 for replace in ([], [row, row], [dict(row, name='alien::' + name)], [dict(row, status='SKIPPED')],
                                 [dict(row, status='FAIL')], [dict(row, status='UNKNOWN')]):
                     with self.subTest(name=name, variant=[r['status'] for r in replace]):
-                        rows, rc = derive.derive(left + replace, self.sse, **S0DeriveUnchanged.WRAPPED)
+                        rows, rc = derive.derive(left + replace, self.sse, **test_m4measure.S0DeriveUnchanged.WRAPPED)
                         self.assertEqual(rc, 1)
                         bad = [r for r in rows if r['status'] == 'FAIL']
                         self.assertEqual({r['test_id'] for r in bad}, {t})
@@ -286,8 +299,10 @@ class Rows(unittest.TestCase):
                         ('reference', 'reference')]:
             with self.subTest(clause=c):
                 self.change('enospc', lambda r: r['record'][c].update(status='FAIL', reason='BAD'))
+                self.link_enospc()
                 self.assertEqual(self.failures(), {(T10_A1, pair): 'BAD'})
                 self.change('enospc', lambda r: r['record'][c].update(status='PASS', reason=None))
+                self.link_enospc()
         self.change('fixture', lambda r: r['record']['clauses']['old_binary'].update(status='FAIL', reason='BAD'))
         self.assertEqual(self.failures()[T10_A1, 'old_binary'], 'BAD')
 
@@ -317,6 +332,28 @@ class Rows(unittest.TestCase):
                         self.assertIn(item, self.failures())
                     finally:
                         path.write_bytes(original)
+
+    def test_enospc_belongs_to_the_published_backfill_and_cannot_stand_alone(self):
+        self.change('enospc', lambda r: r['record'].update(gate=False, mode='component'))
+        self.assertIn((T10_A1, 'disk'), self.failures())  # stale inner digest
+        self.link_enospc()                             # as enospc_round._write publishes it
+        self.rows(code=0)
+        self.change('backfill/phase.json', lambda r: r.update(other=True))
+        self.assertIn((T10_A1, 'disk'), self.failures())  # stale outer digest
+        self.bound('phases/backfill.json', phase='backfill', status='PASS')
+        self.late()
+        self.assertIn((T10_A1, 'disk'), self.failures())
+
+    def test_a_nonempty_file_list_cannot_drop_an_input_of_the_round(self):
+        for sub in ('tui-block', 't10-slow'):
+            with self.subTest(sub=sub):
+                path = self.ev / 'm4' / sub / 'record.json'
+                original = path.read_bytes()
+                try:
+                    self.change(sub, lambda r: r['files'].pop())
+                    self.assertIn((T10_A1, 'slow'), self.failures())
+                finally:
+                    path.write_bytes(original)
 
     def test_a_source_changed_after_the_final_backfill_clause(self):
         self.file('fixture/manifest.json', {'changed': True})
@@ -354,7 +391,7 @@ class Rows(unittest.TestCase):
         self.assertIn((T10_C, 'event'), self.failures())
         marker.unlink()
         self.rows(code=0)
-        self.file('tui-block-events/data', dict(changed=True))
+        self.file('tui-block-events/event-stream.jsonl', dict(changed=True))
         self.assertIn((T10_C, 'event'), self.failures())
 
 

@@ -11,7 +11,7 @@ in the measure phase, from the evidence directory alone, with everything the bin
 from __future__ import annotations
 import hashlib, json, math, os
 from pathlib import Path, PurePosixPath
-import admission, collect, tui_chain
+import admission, collect, t10_rows, tui_chain
 
 PATHS = ('service', 'scope')
 SSE = ('sse_fast', 'sse_slow', 'sse_reconnect', 'sse_conflict')
@@ -54,9 +54,8 @@ REQUIRED = {
         'workspace_expands_the_accepted_text_of_a_file_delivery_for_each_adapter',
         'worst_case_escaping_under_256_kib_goes_to_a_file_and_quotes_stay_inline')],
         'release': [['paste_rss', 'direct']]},
-    'TEST-015-05': {'owner': 'M4-T10', 'debug': [], 'release': None},
-    'TEST-064-01': {'owner': 'M4-T10', 'debug': ['test_064_01_busy', 'test_064_01_noise', 'test_064_01_cleanup'], 'release': None},
-    'TEST-064-02': {'owner': 'M4-T10', 'debug': [], 'release': None},
+    **{tid: {'owner': 'M4-T10', 'debug': t10_rows.DEBUG[tid], 'release': [list(pair) for pair in pairs]}
+       for tid, pairs in t10_rows.ROWS.items()},
 }
 
 
@@ -418,7 +417,7 @@ def block_rows(evaluation, *, failure=None, skipped=False):
             yield row(T05, name, 'PASS')
 
 
-def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None, admission_record=None, t05=None):
+def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None, admission_record=None, t05=None, t10=None):
     out = [dict(r) for r in debug]
     # A second source claiming a required block row is a duplicate, even if
     # it presents a well-formed generic measured_row with the same name.
@@ -429,7 +428,11 @@ def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None,
         for name in req['debug']:
             # One record by its whole name: another module's test of the same last name is not it (T07S5B-R-112).
             found = [r for r in debug if r['test_id'] == tid and r['name'] == name]
-            if not found or all(r['status'] == 'SKIPPED' for r in found):
+            if tid in t10_rows.ROWS and len(found) > 1:
+                out.append(row(tid, 'm4_measure::required_debug::' + name, 'FAIL', 'DUPLICATE_ROW'))
+            elif tid in t10_rows.ROWS and found and found[0].get('status') not in ('PASS', 'FAIL', 'SKIPPED'):
+                out.append(row(tid, 'm4_measure::required_debug::' + name, 'FAIL', 'OBSERVATION_INVALID'))
+            elif not found or all(r['status'] == 'SKIPPED' for r in found):
                 out.append(row(tid, 'm4_measure::required_debug::' + name, 'FAIL', 'DEBUG_ROW_MISSING'))
             elif len(found) > 1:
                 out.append(row(tid, 'm4_measure::required_debug::' + name, 'FAIL', 'DUPLICATE_ROW'))
@@ -476,6 +479,8 @@ def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None,
             unproven.append('CLEANUP_UNPROVEN')
         if not admission_record or admission_record.get('ok') is not True or not admitted:
             unproven.append('ADMISSION_UNPROVEN')
+    # T10 needs build, fixture, backfill and measure. Cargo failures stay on their debug rows.
+    t10_blocker = next((p for p in failed if p.get('phase', p.get('name')) != 'debug_integration' or p.get('reason')), None)
     for tid, req in REQUIRED.items():
         if tid == T05:
             blocker = measure_blocker(phases, for_blocks=True)
@@ -494,7 +499,25 @@ def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None,
         for sub, path in req['release'] or []:
             name = 'm4_measure::' + tid.lower().replace('-', '_') + '_' + sub + '[' + path + ']'
             matches = [r for r in release if r.get('test_id') == tid and r.get('subscenario') == sub and r.get('path') == path]
-            if len(matches) > 1 and not skipped:
+            if tid in t10_rows.ROWS:
+                decision = (t10 or {}).get((tid, sub, path))
+                if unproven:
+                    reason = unproven[0]
+                elif wrapped and reference.get('exit') == 1:
+                    reason = 'REFERENCE_INCOMPLETE'
+                elif matches:
+                    reason = 'DUPLICATE_ROW'
+                elif decision is not None and decision.get('status') != 'PASS':
+                    reason = decision.get('reason') or 'OBSERVATION_INVALID'
+                elif t10_blocker:
+                    reason = 'PHASE_TIMEOUT' if t10_blocker.get('reason') == 'PHASE_TIMEOUT' else 'PHASE_FAILED'
+                elif decision is None and skipped:
+                    out.append(row(tid, name, 'SKIPPED'))
+                    continue
+                else:
+                    reason = 'SUBSCENARIO_MISSING' if decision is None else None
+                out.append(row(tid, name, 'FAIL' if reason else 'PASS', reason))
+            elif len(matches) > 1 and not skipped:
                 # Rule 4 applies only when admission holds. Under rule 3 the existing rows
                 # keep their status and admission.merge skips every non-FAIL.
                 out.extend(row(tid, name, 'FAIL', 'DUPLICATE_ROW') for _ in matches)

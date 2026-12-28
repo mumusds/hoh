@@ -2835,7 +2835,7 @@ class ReleaseDerivation(unittest.TestCase):
                      for s in ('sse_fast','sse_slow','sse_reconnect','sse_conflict') for p in ('service','scope')]
             # TEST-015-03 is delivered since M4-T07 S5b: complete release rows hold its row too.
             release.append(dict(PASTE_ROW))
-        opts={'wrapped':True,'reference':compared_reference(),'t05':block_evaluation(),'teardown':{'ok':True},'admission_record':{'ok':True,'verdict':{'status':'OK'}}}
+        opts={'wrapped':True,'reference':compared_reference(),'t05':block_evaluation(),'t10':t10_evaluation(),'teardown':{'ok':True},'admission_record':{'ok':True,'verdict':{'status':'OK'}}}
         opts.update(kw)
         return d.derive(debug,release,**opts)
 
@@ -2875,7 +2875,7 @@ class ReleaseDerivation(unittest.TestCase):
         rows,code=self.derive(release=[])
         self.assertEqual(code,1);self.assertIn('SUBSCENARIO_MISSING',self.reasons(rows))
         rows,code=self.derive()
-        self.assertEqual(code,0);self.assertIn('NOT_DELIVERED',self.reasons(rows))
+        self.assertEqual((code,self.reasons(rows),{r['status'] for r in rows}),(0,[],{'PASS'}))   # every obligation is delivered
 
     def test_missing_or_ignored_required_debug_is_failure(self):
         import importlib
@@ -6090,8 +6090,8 @@ def cmd_collect(a):
         summary=json.loads((ev/'m4-measurements.json').read_text())
         self.assertEqual(summary['phases'][0]['status'],'PASS')
         self.assertEqual(summary['phases'][0]['selector'],['--test','*'])
-        # Every debug name of derive.REQUIRED: 11, and 25 since TEST-015-03 is delivered (M4-T07 S5b).
-        self.assertEqual(summary['phases'][0]['tests']['count'],36)
+        # Every debug name of derive.REQUIRED: 20 with T10's (S4), and 25 since TEST-015-03 is delivered (M4-T07 S5b).
+        self.assertEqual(summary['phases'][0]['tests']['count'],45)
         results=map(json.loads,(ev/'test-results.jsonl').read_text().splitlines())
         blocks=[r for r in results if r['name'].startswith('m4_measure::test_012_01_blocks_')]
         self.assertEqual([(r['status'],json.loads(r['detail'])['reason']) for r in blocks],
@@ -6819,12 +6819,8 @@ def t10_names():
 
 
 class S0DeriveUnchanged(unittest.TestCase):
-    """M4-T10 S0 (2): S0 registers no release obligation and produces no release PASS. derive() gives the rows it gave
-    on main 908d812b before S0 (captured there: .hoh-dev/self-tests/m4t10/s0/baseline-derive-908d812b.txt). The
-    slice that delivers one of these obligations changes REQUIRED and this expectation in the same commit, on purpose.
-    M4-T07 S5b delivered TEST-015-03: its debug names and its paste RSS row stand here in place of its NOT_DELIVERED row;
-    every other row is still main's."""
-    NOT_DELIVERED=('TEST-015-05','TEST-064-01','TEST-064-02')
+    """Keep earlier rows byte-identical. S4 replaces only T10's debug inventory and three placeholders; M4-T07 S5b
+    delivered TEST-015-03: its debug names and its paste RSS row stand here in place of its placeholder."""
     DELIVERED_015_03=tuple('test_015_03_'+n for n in (
         'a_later_session_of_an_attempt_moves_no_delivered_text_at_its_h',
         'a_non_send_input_command_padded_with_json_whitespace_to_3_mib_is_400_before_any_write',
@@ -6851,7 +6847,7 @@ class S0DeriveUnchanged(unittest.TestCase):
         'unfinished_paste_then_signal_exits_without_sending',
         'workspace_expands_the_accepted_text_of_a_file_delivery_for_each_adapter',
         'worst_case_escaping_under_256_kib_goes_to_a_file_and_quotes_stay_inline'))
-    WRAPPED={'wrapped':True,'reference':compared_reference(),'t05':block_evaluation(),'teardown':{'ok':True},'admission_record':{'ok':True,'verdict':{'status':'OK'}}}
+    WRAPPED={'wrapped':True,'reference':compared_reference(),'t05':block_evaluation(),'t10':t10_evaluation(),'teardown':{'ok':True},'admission_record':{'ok':True,'verdict':{'status':'OK'}}}
     BASELINE=[('TEST-064-05','test_064_05_uncommitted_invisible','PASS',None),
               ('TEST-064-05','test_064_05_byte_bounded_batches','PASS',None),
               ('TEST-064-05','test_064_05_conflict_409','PASS',None),
@@ -6861,9 +6857,7 @@ class S0DeriveUnchanged(unittest.TestCase):
               ('TEST-012-01','t05::test_012_01_t05_driver_captures_replays_and_restores_socket','PASS',None),
               ('TEST-012-01','t05::test_012_01_seventh_role_and_eight_product_blocks','PASS',None),
               *(('TEST-015-03',n,'PASS',None) for n in DELIVERED_015_03),
-              ('TEST-064-01','test_064_01_busy','PASS',None),
-              ('TEST-064-01','test_064_01_noise','PASS',None),
-              ('TEST-064-01','test_064_01_cleanup','PASS',None),
+              *((t,n,'PASS',None) for t,names in T10_DEBUG.items() for n in names),
               ('TEST-064-05','m4_measure::test_064_05_sse_fast[service]','PASS',None),
               ('TEST-064-05','m4_measure::test_064_05_sse_fast[scope]','PASS',None),
               ('TEST-064-05','m4_measure::test_064_05_sse_slow[service]','PASS',None),
@@ -6874,9 +6868,7 @@ class S0DeriveUnchanged(unittest.TestCase):
               ('TEST-064-05','m4_measure::test_064_05_sse_conflict[scope]','PASS',None),
               *(('TEST-012-01',f'm4_measure::test_012_01_blocks_{k}[t05-blocks]','PASS',None) for k in BLOCKS),
               ('TEST-015-03','m4_measure::test_015_03_paste_rss[direct]','PASS',None),
-              ('TEST-015-05','m4_measure::not_delivered','SKIPPED','{"reason":"NOT_DELIVERED","owner":"M4-T10"}'),
-              ('TEST-064-01','m4_measure::not_delivered','SKIPPED','{"reason":"NOT_DELIVERED","owner":"M4-T10"}'),
-              ('TEST-064-02','m4_measure::not_delivered','SKIPPED','{"reason":"NOT_DELIVERED","owner":"M4-T10"}')]
+              *((t,n,'PASS',None) for t,n in t10_names())]
 
     def inputs(self):
         import derive
@@ -6886,14 +6878,13 @@ class S0DeriveUnchanged(unittest.TestCase):
 
     def test_s0_derive_rows_match_the_main_baseline(self):
         import derive
-        for t in self.NOT_DELIVERED:
-            self.assertIsNone(derive.REQUIRED[t]['release'],t)
+        self.assertNotIn(None,[q['release'] for q in derive.REQUIRED.values()])
         debug,release=self.inputs()
         rows,code=derive.derive(debug,release,**self.WRAPPED)
         self.assertEqual(code,0)
         self.assertEqual([(r['test_id'],r['name'],r['status'],r.get('detail')) for r in rows],self.BASELINE)
         noise=lambda was:json.dumps({'reason':'MEASUREMENT_NOISE','classes':['lock_coverage_unverifiable'],'was':was},separators=(',',':'))
-        rows,code=derive.derive(debug,release,wrapped=False,t05=block_evaluation())
+        rows,code=derive.derive(debug,release,wrapped=False,t05=block_evaluation(),t10=t10_evaluation())
         self.assertEqual(code,78)
         self.assertEqual([(r['test_id'],r['name'],r['status'],r.get('detail')) for r in rows],
                          [(t,n,'SKIPPED',noise(s)) for t,n,s,_ in self.BASELINE])
@@ -6908,15 +6899,14 @@ class S0DeriveUnchanged(unittest.TestCase):
             with self.subTest(wrapped=kw['wrapped']):
                 rows=derive.derive(debug,release+judged,**kw)
                 self.assertEqual(rows,derive.derive(debug,release,**kw))
-                self.assertEqual([r for r in rows[0] if r['test_id'] in self.NOT_DELIVERED
-                                  and r['name'].startswith('m4_measure::') and r['status']=='PASS'],[])
+                self.assertEqual([r for r in rows[0] if 's0_probe' in r['name']],[])
 
-    def test_owned_is_required_undelivered_without_064_05(self):
+    def test_owned_keeps_the_same_five_ids_without_064_05(self):
         """R-110/Q12: the S0 helper still accepts T05 ids. Only T05's dedicated evaluation pays its rows."""
         import derive,judge
         bound={t for t,q in derive.REQUIRED.items() if q['release'] is None}-{'TEST-064-05'}
-        # TEST-015-03 is delivered since M4-T07 S5b; measured_row makes its row (collect.paste_rows).
-        self.assertEqual(set(judge.OWNED),bound|{'TEST-012-01','TEST-015-03'})
+        self.assertEqual(bound,set())   # every obligation is delivered
+        self.assertEqual(set(judge.OWNED),{'TEST-012-01','TEST-015-03',*T10_DEBUG})
         self.assertNotIn('TEST-064-05',judge.OWNED)
 
 class FixtureVerification(unittest.TestCase):
@@ -11204,11 +11194,7 @@ class T10S1Probe(unittest.TestCase):
         self.assertEqual((rec['index_ready_s'],rec['index_ready_mono'],rec['t0_mono']),(130.0,230.0,100.0))
 
 class T10S1DeriveUnchanged(unittest.TestCase):
-    """M4-T10 S1 (lead rulings Q7, Q11): the scale subcase m4/scale/record.json is merged into m4-measurements.json
-    under subcases.scale and never reaches derive: REQUIRED keeps release None for the owned rows, and derive_files gives
-    the same test-results.jsonl with or without a scale record, PASS or FAIL clauses alike (S4 wires them)."""
-    # TEST-015-03 left this table when M4-T07 S5b delivered its release row; the paste record has tests of its own.
-    OWNED={'TEST-015-05':'M4-T10','TEST-064-01':'M4-T10','TEST-064-02':'M4-T10'}
+    """S4 requires the bound scale record. A component with four bare labels cannot supply it."""
     def evidence(self,scale=None):
         import collect
         ev=tmpdir(self);collect.begin(ev)
@@ -11228,29 +11214,33 @@ class T10S1DeriveUnchanged(unittest.TestCase):
         from unittest import mock
         keep={k:v for k,v in os.environ.items() if k not in ('HOH_M4_EXEC_ID','HOH_M4_LOCKS')}
         return mock.patch.dict(os.environ,dict(keep,**extra),clear=True)
-    def test_s1_required_release_stays_none_for_the_t10_rows(self):
+    def test_s4_required_release_and_debug_for_the_t10_rows(self):
         import derive
-        for t,owner in self.OWNED.items():
-            self.assertEqual((derive.REQUIRED[t]['owner'],derive.REQUIRED[t]['release']),(owner,None),t)
-        self.assertEqual(derive.REQUIRED['TEST-064-01'],{'owner':'M4-T10','debug':['test_064_01_busy','test_064_01_noise',
-                                                          'test_064_01_cleanup'],'release':None})
+        for t,debug in T10_DEBUG.items():
+            self.assertEqual(derive.REQUIRED[t],dict(owner='M4-T10',debug=debug,release=T10_RELEASE[t]))
         # S0's baseline inputs are REQUIRED's: the same debug names.
         debug,_=S0DeriveUnchanged.inputs(self)
         self.assertEqual(sorted((r['test_id'],r['name']) for r in debug),
                          sorted((t,n) for t,q in derive.REQUIRED.items() for n in q['debug']))
-    def test_s1_derive_files_rows_identical_with_and_without_a_scale_subcase(self):
+    def test_s4_derive_files_cannot_promote_partial_scale_records(self):
         for extra in ({},{'HOH_M4_LOCKS':'set'}):
             with self.subTest(wrapped=bool(extra)),self.env(**extra):
-                without=self.rows(self.evidence())
-                for status in ('PASS','FAIL'):
-                    self.assertEqual(self.rows(self.evidence(status)),without,status)
-    def test_s1_scale_subresults_never_become_test_rows(self):
+                for status in (None,'PASS','FAIL'):
+                    code,text=self.rows(self.evidence(status))
+                    rows=[json.loads(l) for l in text.splitlines() if 'test_064_01_scale[' in l]
+                    self.assertEqual(len(rows),5)
+                    self.assertFalse(any(r['status']=='PASS' for r in rows))
+                    if extra:
+                        self.assertEqual(code,1)
+                        self.assertEqual([r['status'] for r in rows],['FAIL']*5)
+    def test_s4_a_scale_component_is_sealed_but_not_promoted(self):
         import collect
         with self.env():
             ev=self.evidence('PASS')
             _code,text=self.rows(ev)
-            names=[json.loads(l)['name'] for l in text.splitlines()]
-            self.assertFalse([n for n in names if 'scale' in n],names)
+            scale=[json.loads(l) for l in text.splitlines() if 'test_064_01_scale[' in l]
+            self.assertEqual(len(scale),5)
+            self.assertNotIn('PASS',[r['status'] for r in scale])
             merged=collect.collect(ev)
         self.assertEqual(merged['subcases']['scale']['record']['clauses']['paging']['status'],'PASS')
         self.assertEqual(json.loads((ev/'m4-measurements.json').read_text())['subcases']['scale']['subcase'],'scale')
