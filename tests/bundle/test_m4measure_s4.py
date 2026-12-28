@@ -15,7 +15,7 @@ from helpers import ROOT
 
 PKG = ROOT / 'scripts/product/m4measure'
 sys.path.insert(0, str(PKG))
-import backfill, candidate_readback, collect, fixture_verify, scale_judge  # noqa: E402
+import backfill, candidate_readback, collect, enospc_round, fixture_verify, scale_judge, scale_probe  # noqa: E402
 import test_m4measure as components  # noqa: E402
 
 SAYS = 'hoh: database schema version 8 is newer than this binary supports (2)'
@@ -132,6 +132,63 @@ class BackfillInputs(unittest.TestCase):
             self.assertEqual(rec['invariants'], {'outbox_settled': []})
             self.assertEqual(rec['inputs']['path'], f'm4/backfill/{name}-inputs.json')
             self.assertEqual(json.loads(collect.checked_file(ev, rec['inputs']).read_text()), {'actual': name})
+
+
+class ReleaseClauses(unittest.TestCase):
+    """S2D-R8 for backfill: a scale clause or the ENOSPC round that is not PASS fails the phase, its records first. The
+    late clause (2), judged from the phase's own record, is in test_m4measure_scale.py."""
+    PASSED = {'status': 'PASS', 'reason': None}
+
+    def phase(self, clauses=None, field=None, clone=None, finish=None):
+        """(exit code, summary, evidence) of the real release_phase over two clones that passed."""
+        ev = components.BackfillRelease.evidence(self)
+
+        def sub(name, *_args, **_kw):
+            return {'clone': name, 'status': 'PASS', 'reason': None, 'failures': [], 'index': {'digest': 'd'},
+                    'resources_ended': True, **(clone or {})}
+
+        def ran(_evidence, _inputs, _bound, into, _say):
+            into.update(name='enospc', **(field or self.PASSED))
+        early = {'fixture': self.PASSED, 'backfill': {'status': 'NOT_RUN', 'reason': 'SOURCE_MISSING'}}
+        service = types.SimpleNamespace(Backfill=components.BackfillRelease.service())
+        with mock.patch.dict(sys.modules, {'private': service}), mock.patch.object(backfill, 'subcase', side_effect=sub), \
+                mock.patch.object(enospc_round, 'run', side_effect=ran), \
+                mock.patch.object(scale_probe, 'release_clauses', return_value=(early, {})), \
+                mock.patch.object(scale_probe, 'clauses', return_value={'paging': self.PASSED, **(clauses or {})}), \
+                mock.patch.object(scale_probe, 'finish', side_effect=finish or scale_probe.finish):
+            rc = backfill.release_phase(ev, 500, lambda _text: None)
+        return rc, collect.read_bound(ev, ev / 'm4/backfill/phase.json')['backfill_phase'], ev
+
+    def test_every_clause_passed(self):
+        rc, summary, _ev = self.phase()
+        self.assertEqual((rc, summary['status'], summary['reason'], summary['detail']), (0, 'PASS', None, None))
+
+    def test_a_clause_or_the_round_that_is_not_pass_fails_the_phase_after_the_records(self):
+        failed, not_run = {'status': 'FAIL', 'reason': 'PAGING_X'}, {'status': 'NOT_RUN', 'reason': 'SOURCE_MISSING'}
+        for clauses, field, detail in (
+                ({'paging': failed}, None, 'scale.paging: PAGING_X'),
+                ({'explain': not_run}, None, 'scale.explain: SOURCE_MISSING'),
+                (None, {'status': 'FAIL', 'reason': 'FACILITY_MISSING'}, 'enospc: FACILITY_MISSING'),
+                (None, {'status': 'NOT_EXECUTED', 'reason': 'ROUND_BUDGET'}, 'enospc: ROUND_BUDGET'),
+                ({'paging': failed}, {'status': 'INCOMPLETE', 'reason': 'NOT_OBSERVED'},
+                 'scale.paging: PAGING_X; enospc: NOT_OBSERVED')):
+            with self.subTest(detail=detail):
+                rc, summary, ev = self.phase(clauses, field)
+                self.assertEqual((rc, summary['status'], summary['reason'], summary['detail']),
+                                 (1, 'FAIL', 'RELEASE_CLAUSE', detail))
+                self.assertEqual([c['status'] for c in summary['clones']], ['PASS', 'PASS'])
+                self.assertIn('paging', collect.read_bound(ev, ev / 'm4/scale/record.json')['record']['clauses'])
+
+    def test_a_clone_s_own_failure_keeps_its_reason(self):
+        rc, summary, _ev = self.phase({'paging': {'status': 'FAIL', 'reason': 'PAGING_X'}},
+                                      clone={'status': 'FAIL', 'reason': 'BACKFILL_READY_BOUND'})
+        self.assertEqual((rc, summary['reason'], summary['detail']), (1, 'BACKFILL_READY_BOUND', None))
+
+    def test_a_scale_record_that_cannot_be_written_fails_the_phase(self):
+        rc, summary, ev = self.phase(finish=OSError('no space'))
+        self.assertEqual((rc, summary['status'], summary['reason'], summary['detail']),
+                         (1, 'FAIL', 'RELEASE_CLAUSE', 'scale.record: OSError: no space'))
+        self.assertIn('no space', (ev / 'm4/scale/failed.txt').read_text())
 
 
 if __name__ == '__main__':

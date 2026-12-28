@@ -2391,7 +2391,7 @@ class Phase(unittest.TestCase):
                 self.assertNotIn('enospc_round', summary)
                 self.assertFalse((world.ev / 'm4/enospc').exists())
 
-    def test_s2d_failed_record_and_warning_preserve_phase_exit_and_facts(self):
+    def test_s2d_failed_record_and_warning_fail_the_phase_and_keep_its_facts(self):
         """R-210. Fail the actual part file fsync, then the warning."""
         import collect
         import release
@@ -2410,18 +2410,20 @@ class Phase(unittest.TestCase):
         with mock.patch('os.fsync', fsync), mock.patch.object(release, 'run', lambda *a: self.phase(world)[0]):
             rc = release.entry('backfill', None, world.ev, say)
         summary = collect.read_bound(world.ev, world.ev / 'm4/backfill/phase.json')['backfill_phase']
-        self.assertEqual((rc, summary['status'], summary['reason']), (0, 'PASS', None))
+        self.assertEqual((rc, summary['status'], summary['reason'], summary['detail']),
+                         (1, 'FAIL', 'RELEASE_CLAUSE', 'enospc: RECORD_WRITE'))
         self.assertEqual(list((world.ev / 'm4/enospc').iterdir()), [])
         field = summary['enospc_round']
         self.assertEqual(field['reason'], 'RECORD_WRITE')
         self.assertEqual(len(field['seen']['answers']), 7)
         self.assertEqual(Round.ends(field['seen']), {'client': True, 'host': True, 'filler': True})
 
-    def test_s2d_the_round_never_changes_its_phase(self):
+    def test_s2d_a_round_that_did_not_pass_fails_its_phase(self):
         world = World(self)
         world.infra.unlink()
         rc, summary = self.phase(world)
-        self.assertEqual((rc, summary['status'], summary['reason']), (0, 'PASS', None))
+        self.assertEqual((rc, summary['status'], summary['reason'], summary['detail']),
+                         (1, 'FAIL', 'RELEASE_CLAUSE', 'enospc: FACILITY_MISSING'))
         self.assertEqual((summary['enospc_round']['status'], summary['enospc_round']['reason']),
                          ('FAIL', 'FACILITY_MISSING'))
         self.assertFalse(world.saved()['gate'])
