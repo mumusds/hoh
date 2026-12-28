@@ -4009,7 +4009,7 @@ impl App {
             (Some(i), false) => ids.get(i.saturating_sub(1)),
         };
         if let Some(id) = next.cloned() {
-            self.blocks.select(&id);
+            self.select_block(&id);
             self.reveal_block(&id);
         }
     }
@@ -4371,7 +4371,7 @@ impl App {
             (None, true) => Some("已接受".to_owned()),
             (Some(answer), true) => Some(format!("{answer} {} 已接受", self.look.icon(Icon::Dot))),
         };
-        self.go_to_end();
+        self.return_to_end();
         self.pin(Exchange::new(
             submission.exchange_id.clone(),
             aliases,
@@ -5135,7 +5135,6 @@ impl App {
     ///
     /// The page and the bound are the last frame's layout. Nothing here measures width.
     fn scroll_body(&mut self, older: bool) {
-        self.transcript.opening = None;
         let frame = self.frame_body.borrow();
         let page = frame.page.max(1);
         let leading = frame.reveal.before_dialogue;
@@ -5186,6 +5185,9 @@ impl App {
         } else {
             next
         };
+        if self.body_scroll != current {
+            self.end_opening();
+        }
         self.scroll_doc = doc;
         let near_edge = if older {
             max.saturating_sub(self.body_scroll).saturating_sub(leading) <= page * 2
@@ -5513,7 +5515,7 @@ impl App {
         self.slash = None;
         self.pop_layer(Layer::Slash);
         self.browsing = None;
-        self.go_to_end();
+        self.return_to_end();
         match self.history.append(&text) {
             Err(e) => self.note(format!("输入历史未能保存：{e}")),
             Ok(Some(diagnostic)) => self.note(format!("项目状态目录的权限未能收紧：{diagnostic}")),
@@ -5612,7 +5614,7 @@ impl App {
         self.slash = None;
         self.pop_layer(Layer::Slash);
         self.browsing = None;
-        self.go_to_end();
+        self.return_to_end();
         self.local_seq = self.local_seq.saturating_add(1);
         let id = format!("local-{}", self.local_seq);
         let command = raw.trim().to_owned();
@@ -6180,6 +6182,10 @@ impl App {
             if self.focus_room.get().is_some() {
                 self.focus_scroll = scroll;
             } else {
+                // The transcript's pane shares this place.
+                if self.body_scroll != scroll {
+                    self.end_opening();
+                }
                 self.body_scroll = scroll;
                 self.scroll_doc = usize::MAX;
             }

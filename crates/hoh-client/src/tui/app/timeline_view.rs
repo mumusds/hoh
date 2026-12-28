@@ -302,9 +302,13 @@ impl App {
     }
 
     /// The list window ends `from_end` rows above the tail (clamped to the document's top).
-    fn place_list(&mut self, from_end: usize) {
+    pub(super) fn place_list(&mut self, from_end: usize) {
         self.timeline.window = None;
         self.timeline.page_above.set(None);
+        // The transcript's pane shares this place.
+        if self.body_scroll != from_end {
+            self.end_opening();
+        }
         self.go_to_end();
         self.body_scroll = from_end;
     }
@@ -850,7 +854,7 @@ impl App {
         }
     }
 
-    fn timeline_level(&mut self, level: Level) {
+    pub(super) fn timeline_level(&mut self, level: Level) {
         if self.timeline.query.level == level {
             return;
         }
@@ -858,7 +862,7 @@ impl App {
         self.timeline.choose = true;
         self.timeline.pending = true;
         self.timeline.error = None;
-        self.go_to_end();
+        self.return_to_end();
     }
 
     pub(super) fn timeline_row(&self, seq: i64) -> Option<&hoh_core::persistence::BlockDescriptor> {
