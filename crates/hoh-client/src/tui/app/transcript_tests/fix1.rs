@@ -146,6 +146,7 @@ fn t10tx_bootstrap_caps_lifecycle_pages_without_guessing() -> R {
     let (_dir, mut app) = app()?;
     let peer = Peer::new()?;
     let conn = Conn {
+        note: Default::default(),
         connection: peer.conn.connection.clone(),
     };
     let run = json!({"run_id":"R","state":"RUNNING","watermark":3010,"projection":{"mode":"AUTO","active_roles":["developer"],

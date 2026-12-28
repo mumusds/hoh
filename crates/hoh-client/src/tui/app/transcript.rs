@@ -4,7 +4,6 @@
 use super::*;
 use crate::block_action::{Anchor, MAX_CACHED_BODY_BYTES, MAX_CACHED_DESCRIPTORS};
 use crate::tui::fold::{self, SeqView};
-use hoh_core::persistence::BlockDescriptor;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -401,28 +400,6 @@ fn slots(event: &Value) -> usize {
     ids.len().max(1)
 }
 
-/// The versions of blocks that `events` are, as [`App::received`] takes them.
-pub(super) fn versions(events: &[Value]) -> impl Iterator<Item = (String, i64)> + '_ {
-    events.iter().flat_map(|event| {
-        let text = |key: &str| event[key].as_str().unwrap_or_default();
-        let seq = event["seq"].as_i64().unwrap_or_default();
-        let (project, kind) = (text("project_id"), text("kind"));
-        let blocks = crate::block_kinds::blocks_of(project, seq, kind, &event["payload"]);
-        blocks.into_iter().map(move |(_, id)| (id, seq))
-    })
-}
-
-/// Those of `run` that a list names. An event that is no block may carry the id of one (`public.gap`): no version of it.
-pub(super) fn listed<'a>(
-    run: Option<&'a str>,
-    blocks: impl Iterator<Item = &'a BlockDescriptor> + 'a,
-) -> impl Iterator<Item = (String, i64)> + 'a {
-    blocks
-        .filter(move |block| block.run_id.as_deref() == run)
-        .filter(|block| crate::block_kinds::classify(&block.kind, &Value::Null).is_some())
-        .map(|block| (block.block_id.clone(), block.seq))
-}
-
 impl Bookmark {
     /// The one judge of that answer, before anything of it is taken in.
     fn found<'a>(&self, answer: &'a Result<Value, crate::client::Failure>) -> Found<'a> {
@@ -530,9 +507,23 @@ impl App {
         }
     }
 
-    /// The one door of what came in a valid answer or by the stream (T04PRE-R-150): all the `versions` of blocks in it
-    /// are looked at here once, before anything of it is admitted, refused or skipped. The bookmark waits for none
-    /// older than the newest, and the view of an older one that was read back leaves.
+    /// What the readers saw is taken: in each round before anything that came is judged or installed. The note holds the
+    /// bookmark's block, the selected one (the bookmark of a window that the link reads again by itself, before the App
+    /// knows of it, T04PRE-R-200), and the one whose text was read back.
+    pub(in crate::tui) fn take_note(&mut self, note: &crate::client::Note) {
+        let known = |id: &String| (id.clone(), self.blocks.version(id).unwrap_or(0) as i64);
+        let selected = self.blocks.anchor().map(|anchor| &anchor.block_id);
+        let read_back = self.transcript_preview.iter().flat_map(|row| &row.block);
+        let mark = self.transcript.bookmark.iter();
+        let mark = mark.map(|mark| (mark.anchor.block_id.clone(), mark.version as i64));
+        let held = read_back.chain(selected).map(known).chain(mark);
+        let seen = note.hold(self.attached_run_id().unwrap_or_default(), held);
+        self.received(seen.into_iter());
+    }
+
+    /// The `versions` of blocks that came by the stream, before anything of them is admitted or refused, or that the
+    /// readers saw (T04PRE-R-150). The bookmark waits for none older than the newest, and the view of an older one that
+    /// was read back leaves.
     pub(super) fn received(&mut self, versions: impl Iterator<Item = (String, i64)>) {
         if self.transcript.bookmark.is_none() && self.transcript_preview.is_none() {
             return;
@@ -588,11 +579,6 @@ impl App {
         answer: Result<Value, crate::client::Failure>,
     ) -> Option<crate::client::Failure> {
         let found = asked.found(&answer);
-        if let (Ok(page), Found::Block(_) | Found::NotThere) = (&answer, &found) {
-            self.received(versions(
-                page["items"].as_array().map_or(&[], Vec::as_slice),
-            ));
-        }
         // The block is back, another is selected, or a newer version was seen: that answer is about nothing any more.
         let waits = !self.anchor_back() && self.transcript.h > 0;
         if !waits || self.transcript.bookmark.as_ref() != Some(asked) {
@@ -1973,7 +1959,6 @@ impl App {
         let Some(events) = doc["items"].as_array_mut() else {
             return;
         };
-        self.received(versions(events));
         let tail = query.tail || !query.older && self.transcript.jumped;
         if tail && self.at_the_end() {
             for e in events.iter() {

@@ -637,10 +637,6 @@ impl App {
         query: &TimelineQuery,
         result: Result<TimelineFold, String>,
     ) {
-        if let Ok(fold) = &result {
-            let run = self.attached_run_id().map(str::to_owned);
-            self.received(transcript::listed(run.as_deref(), fold.blocks()));
-        }
         if self.timeline.reading.as_ref() != Some(query) {
             return;
         }
