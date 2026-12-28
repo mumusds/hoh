@@ -6,14 +6,17 @@ import hashlib
 import json
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from helpers import ROOT
 
 PKG = ROOT / 'scripts/product/m4measure'
 sys.path.insert(0, str(PKG))
-import collect, fixture_verify, scale_judge  # noqa: E402
+import backfill, candidate_readback, collect, fixture_verify, scale_judge  # noqa: E402
+import test_m4measure as components  # noqa: E402
 
 SAYS = 'hoh: database schema version 8 is newer than this binary supports (2)'
 
@@ -94,6 +97,41 @@ class OldBinary(unittest.TestCase):
             v.callback = lambda step, _where: seen.append((step, copy.deepcopy(v.record.get('clauses'))))
             v.clones_step()
             self.assertEqual(seen, [('before_clone', {'old_binary': {'status': 'NOT_RUN', 'reason': 'NO_UPGRADED_DATABASE'}})])
+
+
+class BackfillInputs(unittest.TestCase):
+    """R1: what a clone's invariants compared is kept beside its record, so that the decision can be computed again."""
+
+    def test_the_kept_maps_decide_again(self):
+        case = components.OutboxInvariants()
+        self.addCleanup(case.doCleanups)
+        helper, project, db, readback = case.store()
+        before, _bad = candidate_readback.outbox_before(helper, db, readback)
+        case.settle(db)
+        case.disagree(db)
+        bad, facts = case.check(helper, project, db, readback, before)
+        kept = json.loads(json.dumps(facts['compared']))
+        again = [(name, was, now) for name, was, now in candidate_readback.compare(
+            readback, kept['actual'], [key for key in readback if key in ('runs_by_state', 'events_by_kind')])]
+        changed, settled = candidate_readback.outbox_changes(kept['before'], kept['outbox'], kept['receipts'], kept['runs'])
+        self.assertEqual({b['field'] for b in bad}, {name for name, _was, _now in again} | {b['field'] for b in changed})
+        self.assertEqual((len(again) + len(changed), settled), (len(bad), facts['outbox_settled']))
+        self.assertGreaterEqual(len(changed), 2)
+
+    def test_the_release_phase_writes_them_as_a_file_each_record_names(self):
+        ev = components.BackfillRelease.evidence(self)
+
+        def clone(name, *_args, **_kw):
+            return {'clone': name, 'status': 'PASS', 'reason': None, 'failures': [], 'index': {'digest': 'd'},
+                    'resources_ended': True, 'invariants': {'compared': {'actual': name}, 'outbox_settled': []}}
+        service = types.SimpleNamespace(Backfill=components.BackfillRelease.service())
+        with mock.patch.dict(sys.modules, {'private': service}), mock.patch.object(backfill, 'subcase', side_effect=clone):
+            backfill.release_phase(ev, 500, lambda _text: None)
+        for name in ('backfill-normal', 'backfill-kill'):
+            rec = collect.read_bound(ev, ev / f'm4/backfill/{name}.json')['backfill']
+            self.assertEqual(rec['invariants'], {'outbox_settled': []})
+            self.assertEqual(rec['inputs']['path'], f'm4/backfill/{name}-inputs.json')
+            self.assertEqual(json.loads(collect.checked_file(ev, rec['inputs']).read_text()), {'actual': name})
 
 
 if __name__ == '__main__':
