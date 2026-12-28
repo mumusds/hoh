@@ -272,9 +272,11 @@ class T10S4Backfill(unittest.TestCase):
         self.assertEqual((self.ev / self.SCALE).read_bytes(), self.original)
         self.assertEqual(self.late()['sources'][self.SCALE], hashlib.sha256(self.original).hexdigest())
 
-    def test_an_impossibly_short_phase_fails_the_clause_only(self):
-        self.run_phase(elapsed=1)
-        got = self.late()['clause']
+    def test_an_impossibly_short_phase_fails_the_clause_and_its_phase(self):
+        rc, phase = self.drive_phase(1)
+        self.assertEqual((rc, phase['status'], phase.get('reason'), phase.get('detail')),
+                         (1, 'FAIL', 'RELEASE_CLAUSE', 'backfill: BACKFILL_SPANS'))
+        got = self.published_clause()
         self.assertEqual((got['status'], got['reason']), ('FAIL', 'BACKFILL_SPANS'))
 
     def test_missing_clone_does_not_pass(self):
@@ -304,11 +306,13 @@ class T10S4Backfill(unittest.TestCase):
         got = self.late()['clause']
         self.assertEqual((got['status'], got['reason']), ('FAIL', 'OBSERVATION_INVALID'))
 
-    def test_a_preexisting_clause_survives_and_does_not_change_the_phase(self):
+    def test_a_preexisting_clause_survives_and_fails_the_phase_that_cannot_write_its_own(self):
         path = self.ev / self.LATE
         collect.bound_json(self.ev, path, {'clause': self.MISSING})
         before = path.read_bytes()
-        self.run_phase()
+        rc, phase = self.drive_phase(self.facts['phase']['elapsed_seconds'])
+        self.assertEqual((rc, phase['status'], phase.get('reason')), (1, 'FAIL', 'RELEASE_CLAUSE'))
+        self.assertIn('already recorded', phase['detail'])
         self.assertEqual(path.read_bytes(), before)
         self.assertTrue(any('backfill-clause.json' in msg for msg in self.messages), self.messages)
 
