@@ -336,6 +336,24 @@ async fn test_064_01_inputs_pages_fixed_h() -> R {
 
     let h = store.reader()?.max_seq()?;
 
+    // The first page and its continuation, read before the transition (S4 R3.4).
+    let first_url = format!("/v1/runs/{run_id}/inputs?watermark={h}&limit=2");
+    let first_before = get(&host, &first_url).await?.json()?;
+    let next_url = format!(
+        "{first_url}&cursor={}",
+        url_encode(first_before["next_cursor"].as_str().ok_or("cursor")?)
+    );
+    let next_before = get(&host, &next_url).await?.json()?;
+    let written = |project: &Path| {
+        rows_of(
+            &project.join(".hoh/state.db"),
+            &["events", "input_queue", "commands", "attempts"],
+        )
+    };
+    let rows_before = written(dir.path())?;
+    assert_eq!(get(&host, &next_url).await?.json()?, next_before);
+    assert_eq!(written(dir.path())?, rows_before, "a read wrote");
+
     // Commit a transition AFTER H: inp-1 moves to DELIVERED; must NOT affect pages at H!
     store
         .move_input(InputMove {
@@ -346,6 +364,8 @@ async fn test_064_01_inputs_pages_fixed_h() -> R {
         })
         .await?;
     let h_after = store.reader()?.max_seq()?;
+    let rows_after = written(dir.path())?;
+    assert_ne!(rows_after, rows_before, "the transition wrote");
 
     // Pre-H snapshots capture exact reserve -> release transitions and identity fields.
     let at_reserved = get(
@@ -384,6 +404,10 @@ async fn test_064_01_inputs_pages_fixed_h() -> R {
     assert_eq!(p1_reply.status, 200, "p1: {:?}", p1_reply.json());
     let p1 = p1_reply.json()?;
     assert_eq!(p1["watermark"], json!(h));
+    assert_eq!(
+        p1, first_before,
+        "the first page at H, across the transition"
+    );
     let items1 = p1["items"].as_array().ok_or("items1 array")?;
     assert_eq!(items1.len(), 2);
     let c1 = p1["next_cursor"]
@@ -406,6 +430,10 @@ async fn test_064_01_inputs_pages_fixed_h() -> R {
     assert_eq!(p2_reply.status, 200, "p2: {:?}", p2_reply.json());
     let p2 = p2_reply.json()?;
     assert_eq!(p2["watermark"], json!(h));
+    assert_eq!(
+        p2, next_before,
+        "the continuation at H, across the transition"
+    );
     let items2 = p2["items"].as_array().ok_or("items2 array")?;
     assert_eq!(items2.len(), 2);
     assert!(
@@ -483,6 +511,9 @@ async fn test_064_01_inputs_pages_fixed_h() -> R {
         after["items"][0]["state_source"]["kind"],
         json!("input.moved")
     );
+
+    // The reads left the events, the queue, the commands and the attempts as they were (S4 R3.4).
+    assert_eq!(written(dir.path())?, rows_after, "a read wrote");
 
     assert!(host.shutdown().await);
     Ok(())
@@ -608,6 +639,45 @@ async fn test_064_01_inputs_cursor_binding() -> R {
     assert_eq!(diff_h.status, 404);
     assert_eq!(diff_h.json()?["code"], json!("BAD_REQUEST"));
 
+    // A cursor of another query -> 404 BAD_REQUEST (S4 R3.4): this one with an input_id, the timeline's here, this one there.
+    let timeline = get(
+        &host,
+        &format!("/v1/runs/{r1}/timeline?watermark={h}&limit=1"),
+    )
+    .await?;
+    assert_eq!(timeline.status, 200, "{:?}", timeline.json());
+    let timeline = timeline.json()?["next_cursor"]
+        .as_str()
+        .ok_or("a timeline of more than one item")?
+        .to_owned();
+    for (name, url) in [
+        (
+            "input_id",
+            format!(
+                "/v1/runs/{r1}/inputs?watermark={h}&limit=1&input_id=i2&cursor={}",
+                url_encode(&cursor)
+            ),
+        ),
+        (
+            "timeline",
+            format!(
+                "/v1/runs/{r1}/inputs?watermark={h}&limit=1&cursor={}",
+                url_encode(&timeline)
+            ),
+        ),
+        (
+            "inputs",
+            format!(
+                "/v1/runs/{r1}/timeline?watermark={h}&limit=1&cursor={}",
+                url_encode(&cursor)
+            ),
+        ),
+    ] {
+        let other = get(&host, &url).await?;
+        assert_eq!(other.status, 404, "{name}: {:?}", other.json());
+        assert_eq!(other.json()?["code"], json!("BAD_REQUEST"), "{name}");
+    }
+
     // Tampered cursor -> 404 BAD_REQUEST
     let mut bad = cursor.clone().into_bytes();
     bad[0] = if bad[0] == b'A' { b'B' } else { b'A' };
@@ -730,6 +800,16 @@ async fn test_064_01_inputs_generation_410() -> R {
         let r = get(&host, &url).await?;
         assert_eq!(r.status, 200);
         let j = r.json()?;
+        assert_eq!(
+            j["watermark"],
+            json!(h),
+            "every page after the rebuild is of the same snapshot"
+        );
+        assert_eq!(
+            j["items"].as_array().map(Vec::len),
+            Some(1),
+            "a page is within its limit"
+        );
         after_items.extend(j["items"].as_array().ok_or("items")?.clone());
         next = j["next_cursor"].as_str().map(str::to_owned);
         if next.is_none() {
@@ -1223,6 +1303,23 @@ async fn evidence_route_paginates_filters_and_reports_diagnostics() -> R {
     let _ = BTreeSet::<String>::new();
     assert!(host.shutdown().await);
     Ok(())
+}
+
+/// Every row of `tables`, as another process reads them.
+fn rows_of(db: &Path, tables: &[&str]) -> R<String> {
+    let out = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro', uri=True, timeout=10); \
+             [print(t, r) for t in sys.argv[2:] for r in c.execute(f'SELECT * FROM {t} ORDER BY 1')]",
+        ])
+        .arg(db)
+        .args(tables)
+        .output()?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into());
+    }
+    Ok(String::from_utf8(out.stdout)?)
 }
 
 fn seed_sql(db: &Path, sql: &str) -> R {
