@@ -507,9 +507,10 @@ impl App {
         }
     }
 
-    /// What the readers saw is taken: in each round before anything that came is judged or installed. The note holds the
-    /// bookmark's block, the selected one (the bookmark of a window that the link reads again by itself, before the App
-    /// knows of it, T04PRE-R-200), and the one whose text was read back.
+    /// What the readers saw is taken: in each round where the bookmark is judged ([`Self::bookmark_ends`]), and before
+    /// the reader of a renewed attachment starts. The note holds the bookmark's block, the selected one (the bookmark of
+    /// a window that the link reads again by itself, before the App knows of it, T04PRE-R-200), and the one whose text
+    /// was read back.
     pub(in crate::tui) fn take_note(&mut self, note: &crate::client::Note) {
         let known = |id: &String| (id.clone(), self.blocks.version(id).unwrap_or(0) as i64);
         let selected = self.blocks.anchor().map(|anchor| &anchor.block_id);
@@ -543,20 +544,31 @@ impl App {
         }
     }
 
-    /// The bookmark's block is known by the newest version seen: it is the same block, selected as it was (AC-012-04).
-    /// True when that was done now.
-    pub(in crate::tui) fn anchor_back(&mut self) -> bool {
+    /// The one place where the bookmark ends as back or gone (DC-T04-PRE Amendment 6): its block is known, or the answer
+    /// to the exact read of `judged` says what it is, and the note, asked here, knows no newer version. Else it waits.
+    /// What ended, and whether the block is known.
+    fn bookmark_ends(
+        &mut self,
+        note: &crate::client::Note,
+        judged: Option<&Bookmark>,
+    ) -> Option<(Bookmark, bool)> {
         // What the user selected meanwhile stands.
         if self.blocks.anchor().is_some() {
             self.transcript.bookmark = None;
         }
-        let blocks = &self.blocks;
-        let back =
-            |mark: &mut Bookmark| blocks.version(&mark.anchor.block_id) >= Some(mark.version);
-        if self.transcript.h == 0 {
-            return false;
-        }
-        let Some(mark) = self.transcript.bookmark.take_if(back) else {
+        self.take_note(note);
+        let (blocks, there) = (&self.blocks, self.transcript.h > 0);
+        let known = |mark: &Bookmark| blocks.version(&mark.anchor.block_id) >= Some(mark.version);
+        let ends = |mark: &mut Bookmark| there && (known(mark) || judged == Some(mark));
+        let mark = self.transcript.bookmark.take_if(ends)?;
+        let back = known(&mark);
+        Some((mark, back))
+    }
+
+    /// The bookmark's block is known by the newest version seen: it is the same block, selected as it was (AC-012-04).
+    /// True when that was done now.
+    pub(in crate::tui) fn anchor_back(&mut self, note: &crate::client::Note) -> bool {
+        let Some((mark, _)) = self.bookmark_ends(note, None) else {
             return false;
         };
         self.blocks.restore(&mark.anchor, mark.base, mark.expanded);
@@ -575,34 +587,35 @@ impl App {
     /// The host's answer to the read of the event of `asked`. What is to be said of it when it is no block.
     pub(in crate::tui) fn anchor_read(
         &mut self,
+        note: &crate::client::Note,
         asked: &Bookmark,
         answer: Result<Value, crate::client::Failure>,
     ) -> Option<crate::client::Failure> {
         let found = asked.found(&answer);
-        // The block is back, another is selected, or a newer version was seen: that answer is about nothing any more.
-        let waits = !self.anchor_back() && self.transcript.h > 0;
-        if !waits || self.transcript.bookmark.as_ref() != Some(asked) {
-            return None;
-        }
-        match found {
-            Found::Block(event) => {
-                self.read_back(asked, event);
+        let judged = (!matches!(found, Found::NoAnswer)).then_some(asked);
+        match (self.bookmark_ends(note, judged), found) {
+            (Some((mark, true)), _) => {
+                self.blocks.restore(&mark.anchor, mark.base, mark.expanded);
                 None
             }
-            Found::NotThere => {
-                self.transcript.bookmark = None;
+            (Some((mark, false)), Found::Block(event)) => {
+                self.read_back(&mark, event);
+                None
+            }
+            (Some((mark, false)), _) => {
                 if answer.is_ok() {
-                    let id = &asked.anchor.block_id;
-                    self.say(format!("锚点 {id} #{} 暂不可用", asked.version));
+                    let id = &mark.anchor.block_id;
+                    self.say(format!("锚点 {id} #{} 暂不可用", mark.version));
                 }
-                self.replace_anchor(asked);
+                self.replace_anchor(&mark);
                 answer.err()
             }
-            Found::NoAnswer => Some(
-                answer
-                    .err()
-                    .unwrap_or_else(|| crate::client::Failure::unreachable("invalid Event page")),
-            ),
+            // Another is selected, or a newer version was seen: that answer is about nothing any more.
+            (None, _) if self.transcript.bookmark.as_ref() != Some(asked) => None,
+            (None, _) => (self.transcript.h > 0).then(|| {
+                let bad = || crate::client::Failure::unreachable("invalid Event page");
+                answer.err().unwrap_or_else(bad)
+            }),
         }
     }
 
@@ -617,8 +630,9 @@ impl App {
         } else {
             self.blocks.observe_event(project, run, run, seq, kind, p);
         }
-        let back = self.anchor_back();
-        debug_assert!(back, "the block that was read back is known");
+        let known = self.blocks.version(&mark.anchor.block_id);
+        debug_assert!(known >= Some(mark.version), "what was read back is known");
+        self.blocks.restore(&mark.anchor, mark.base, mark.expanded);
         // The anchored block is a separate view. Its seq is not an
         // adjacent transcript range and cannot increase the loaded count.
         // It is drawn only while no row of the block is ([`App::preview`]).

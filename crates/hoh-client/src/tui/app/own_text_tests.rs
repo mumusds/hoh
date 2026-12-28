@@ -1144,7 +1144,7 @@ impl Model {
         for text in &mut self.texts {
             text.waits = false;
         }
-        app.anchor_back();
+        app.anchor_back(&Default::default());
         self.read = app.take_anchor();
         self.reading = self.read.is_some();
     }
@@ -1510,7 +1510,11 @@ impl Model {
                 let at = usize::try_from(read.version).expect("seq") - 1;
                 let event = self.log[at].clone();
                 let page = json!({"items":[event],"next_cursor":null});
-                assert!(self.app.anchor_read(&read, Ok(page)).is_none());
+                assert!(
+                    self.app
+                        .anchor_read(&Default::default(), &read, Ok(page))
+                        .is_none()
+                );
                 self.app.poll_blocks();
                 self.reading = false;
                 self.given(&[event]);
