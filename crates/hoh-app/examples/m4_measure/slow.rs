@@ -461,6 +461,13 @@ pub(super) fn run(args: &Args) -> R<i32> {
     Ok(i32::from(error.is_some()))
 }
 
+/// getRun's watermark, of an answer that names the Run that was asked for.
+fn watermark_of(status: u16, snapshot: &Value, run: &str) -> Option<i64> {
+    (status == 200 && snapshot["run_id"] == run)
+        .then(|| snapshot["watermark"].as_i64())
+        .flatten()
+}
+
 impl Pair {
     fn note(&mut self, key: &str, value: Value) {
         self.record.insert(key.to_owned(), value);
@@ -470,8 +477,8 @@ impl Pair {
     fn watermark(&mut self, key: &str) -> R<i64> {
         let asked = parts::mono_ns();
         let (status, snapshot) = api(&self.host, "GET", &format!("/v1/runs/{}", self.run), None)?;
-        let watermark = snapshot["watermark"].as_i64().filter(|_| status == 200);
-        let watermark = watermark.ok_or_else(|| format!("getRun for {key}: {status}"))?;
+        let watermark = watermark_of(status, &snapshot, &self.run)
+            .ok_or_else(|| format!("getRun for {key}: {status}"))?;
         self.note(
             key,
             json!({"watermark": watermark, "asked_mono_ns": asked, "mono_ns": parts::mono_ns()}),
@@ -608,6 +615,23 @@ fn healthy(streams: &[Stream], seconds: i64, done: impl Fn(&[Stream]) -> bool) -
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// The watermark is the project's: another Run's answer has the same number, and is no word on this one.
+    #[test]
+    fn t10s3a_slow_a_watermark_is_of_the_run_that_was_asked_for() {
+        let good = json!({"run_id": "r1", "watermark": 7});
+        assert_eq!(watermark_of(200, &good, "r1"), Some(7));
+        assert_eq!(watermark_of(503, &good, "r1"), None);
+        for bad in [
+            json!({"run_id": "r2", "watermark": 7}),
+            json!({"run_id": null, "watermark": 7}),
+            json!({"watermark": 7}),
+            json!({"run_id": "r1", "watermark": "7"}),
+            json!({"run_id": "r1"}),
+        ] {
+            assert_eq!(watermark_of(200, &bad, "r1"), None, "{bad}");
+        }
+    }
 
     const TABLE: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 11 1 0 100 0 0 10 0

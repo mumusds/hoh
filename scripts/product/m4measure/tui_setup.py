@@ -163,6 +163,18 @@ class CloneChain(setup.Chain):
             raise private.SetupError('SETUP_STEP_FAILED', {'GET': 'run', 'asked': run, 'answer': said.get('run_id')})
         return said
 
+    @staticmethod
+    def accepted(command, answer):
+        """The answer of a 202 is this command's, in its Run."""
+        return isinstance(answer, dict) and all(answer.get(k) == v for k, v in dict(
+            command_id=command['command_id'], run_id=command['run_id'], status='ACCEPTED').items())
+
+    def submit(self, run, kind, payload):
+        answer = super().submit(run, kind, payload)
+        if not self.accepted(self.http_log[-1]['request'], answer):
+            raise private.SetupError('SETUP_STEP_FAILED', {'POST': kind, 'asked': run, 'answer': answer})
+        return answer
+
     def p_client_number(self):
         return CLIENTS + self.clients
 
@@ -275,12 +287,12 @@ class CloneChain(setup.Chain):
         command = dict(schema_version='1.0', command_id=key, idempotency_key=key, run_id=self.run_id,
                        expected_revision=revision, kind='SendInput',
                        payload=dict(text=tag, target_role='commander', input_kind='STEER'))
-        status, _ = self.http('POST', '/v1/commands', command)
+        status, answer = self.http('POST', '/v1/commands', command)
         end = time.monotonic_ns()
         if 0 < n < SLOW:
             proc.append_jsonl(self.agent / 't10-control.jsonl', dict(start=start, end=end, command_id=key, run_id=self.run_id,
                                                                      revision=revision, tag=tag, status=status))
-        check('steer', status == 202, 'STEER was refused')
+        check('steer', status == 202 and self.accepted(command, answer), 'STEER was refused, or another command answered')
         return end - start
 
     def prepare(self, *, windows=False):
@@ -405,8 +417,11 @@ class CloneChain(setup.Chain):
         rows = super().matching(kind, run)
         if self.cut_at is None:
             return rows
+        check('events', run is not None, 'no page is of every Run')
         page = self.get(f'/v1/runs/{run}/events?kinds={kind}&after_seq={self.cut_at}&limit=500')
         check('events', page['next_cursor'] is None, 'more than one page')
+        check('events', all(e['run_id'] == run and e['kind'] == kind and e['seq'] > self.cut_at for e in page['items']),
+              'an event that was not asked for')
         return [e for e in rows if e['seq'] <= self.cut_at] + page['items']
 
     def close(self):
@@ -607,11 +622,12 @@ class CloneChain(setup.Chain):
         except ValueError as exc:
             check('agent', False, f'burst {n}: the record of the load\'s process: {exc}')
 
-    def agent_of(self, n, attempt=None, record=None):
+    def agent_of(self, n, attempt=None, record=None, task=None):
         """(who runs the `n`th burst by its own record, what /proc says of it, all from one directory of it): its identity, its
         clock, that it is the measured program and lives below the cgroup its Attempt is tracked by. Raises when the two
         differ in anything, or it is no process of this burst, Attempt, clock or program. `attempt` and `record`, which reads
-        its record: the appender's unless given."""
+        its record: the appender's unless given. With `task` the load is the slow client's: its record names that Task, and the same
+        one tracking event says that the Attempt is below the live host; that event is in what was seen."""
         attempt = attempt or self.appender
         record = self.wait('agent', 'the load\'s process', record or (lambda: self.record_of(n)), READY_S)
         pid = record['process']['pid']
@@ -623,17 +639,22 @@ class CloneChain(setup.Chain):
         except OSError as exc:
             check('agent', False, f'the load\'s process was not read: {type(exc).__name__}')
         at = time.monotonic_ns()
-        tracked = [e['payload'].get('cgroup') for e in self.matching('attempt.tracking', self.run_id)
-                   if e['payload'].get('attempt_id') == attempt]
+        rows = [e for e in self.matching('attempt.tracking', self.run_id) if e['payload'].get('attempt_id') == attempt]
+        tracked = [e['payload'].get('cgroup') for e in rows]
         measured, ident = Path(self.m4_measure).stat(), record['ident']
         under = len(tracked) == 1 and (str(own) == str(tracked[0]) or candidate_readback.under(str(own), str(tracked[0])))
         same = {'program': (program.st_dev, program.st_ino) == (measured.st_dev, measured.st_ino), 'cgroup': under,
                 'process': tui_chain.same(record['process'], dict(pid=pid, start_time=str(start))),
                 'clock': record['clock'] == clock and clock['time_ns'] == os.readlink('/proc/self/ns/time'),
-                'ident': tui_chain.same([ident.get(k) for k in ('burst', 'attempt_id', 'run_id')], [n, attempt, self.run_id])}
+                'ident': tui_chain.same([ident.get(k) for k in ('burst', 'attempt_id', 'run_id')], [n, attempt, self.run_id])
+                and task in (None, ident.get('task_id'))}
         check('agent', all(same.values()), 'the load\'s process is another one: ' + ', '.join(k for k, v in same.items() if not v))
-        return record['process'], dict(process=dict(pid=pid, start_time=start), clock=clock, mono_ns=at,
-                                       under_attempt=under, measured_program=same['program'])
+        seen = dict(process=dict(pid=pid, start_time=start), clock=clock, mono_ns=at, under_attempt=under,
+                    measured_program=same['program'])
+        if task is not None:
+            check('identity', self.under_host(rows[0]['payload']), "the slow load's Attempt is not below the host")
+            seen['tracking'] = dict(seq=rows[0]['seq'], cgroup=tracked[0])
+        return record['process'], seen
 
     def witness(self, evidence, name):
         """What the client's stream is held to, bound as m4/<name>/ (tui_event.bind): this chain's own read of the stream from
@@ -675,9 +696,7 @@ class CloneChain(setup.Chain):
 
         def record():
             return self.record_of(1, 't10-slow.jsonl')
-        process, seen = self.agent_of(SLOW, attempt, record)
-        [tracked] = [e['payload'] for e in self.matching('attempt.tracking', self.run_id) if e['payload'].get('attempt_id') == attempt]
-        check('identity', self.under_host(tracked), "the slow load's Attempt is not below the host")
+        process, seen = self.agent_of(SLOW, attempt, record, task=ready['task_id'])
         proc.write_json_new(self.agent / 't10-slow.release', dict(run=self.run_id, attempt=attempt, burst=SLOW, **process))
 
         def finish():

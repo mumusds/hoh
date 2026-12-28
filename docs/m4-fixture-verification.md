@@ -1714,8 +1714,8 @@ Run，和启动负载的 `start()`。`start()` 返回负载的 Attempt 编号与
 | `<流>.jsonl` | 首行为连接（两端地址、描述符、inode、接收缓冲）；其后 `["r", 开始, 返回, 字节数或负的 errno]` 为每次读取，失败与超时也在内；`["f", 序号, seq, 第几次读取, 戳]` 为每个完整帧，戳在解码之后、处理之前；`["p", 停, 续]` 为暂停；末行 `["e", 读取数, 帧数, 原始字节数, 原因]` 说明到此为止 |
 | `<流>.bin.gz` | 收到的原始字节，应答头在内；请求与令牌不在内。记录里的摘要与长度是压缩之前的 |
 | `pressure.jsonl` | 从暂停前 0.5 s 到之后 3 s，每 200 ms 一个样本：`/proc/net/tcp` 中这两条连接两端的原始行、客户端与 host 的描述符此刻指向的套接字、两者的网络命名空间、host 的 start_time，以及 FIONREAD（不取走字节）。过了自己的时刻 100 ms 还没结束的样本记 `late`，下一个在它结束之后整整 200 ms 才开始。末行 `{"samples": 个数}`，中途出错也写 |
-| `load.json` | 负载进程自己的记录、`/proc` 对它的说法和它的发送账 |
-| `driver.json` | 客户端的退出码，和它的 scope、unit 最后一次读回是否已结束 |
+| `load.json` | 负载进程自己的记录、`/proc` 对它的说法和它的发送账；由 STEER 要来的负载另有放行所依据的那一条 `attempt.tracking`（`seen.tracking`：`seq`、`cgroup`） |
+| `driver.json` | 客户端的退出码；放行之前管理器读回、并与它的 `ready.json` 相同的 pid 与启动时间（`client`）；它的 scope、unit 最后一次读回是否已结束 |
 | `result.json` | A、H、E 与最后的水位（各带请求时刻与返回时刻）、三次关闭、期间 host.log 的全部 `sse.stream_ended` 行 |
 
 **判定（`slow_judge.py`）。** 不取客户端的任何结论：从原始字节重新解码每个流，帧落在带来它最后一个字节的那次读取上，延迟是那次读取之后的戳减去负载账里的 emit。
@@ -1727,6 +1727,9 @@ Run，和启动负载的 `start()`。`start()` 返回负载的 Attempt 编号与
 - `said` 带 `steer` 时，`reference` 里 STEER 类输入的 `input.accepted` 与 `input.queued` 各恰好一个，都是这条命令的；`decision.applied` 恰好一个，由这次输入的唤醒引起，恰好建出
   `<Run>-slow` 一个任务；四者依次早于负载的第一行，且负载的每一行都属于这个任务。否则是 `OBSERVATION_INVALID`，`code` 为 `STEER`、`DECISION` 或 `FOREIGN`。
   负载的 Attempt 在 H 之前 `SETTLED`，本来就要求。验收事件只计数，不要求。
+- 身份在入口核对（DC-S3A-P5B 修正 4）：凡用作证据的事件，它顶层和载荷里带的每一个 Run、Attempt、Task 名字都必须是所问的那一个，应有而没有也拒绝（`FOREIGN`）。
+  `getRun` 的应答、命令的 202 应答、切流之后事件页的每一条、负载自己的记录、客户端的 pid 与启动时间（`result.json` 对 `driver.json`）同样如此。
+  带 `steer` 时，该 Attempt 的 `attempt.tracking` 在 `reference` 里恰好一条，就是放行所依据的那一条。
 - 每个负载标记的 `native_item_id` 是该次负载自己的第 k 条。三个连接都一样的、其他事件载荷的改动，这里看不出来：那由产品自己的 HTTP 与存储测试负责。
 - 三个流到 E 为止逐个相同（seq、整行数据的摘要、次序），重复、倒序、缺少、多出都是 `STREAM_DIFFERS`，不排序也不过滤。三个流里都没有的标记是 `SAMPLE_LOST`。
 - 暂停不少于 30 s，从第一个完整标记后 10 s 起（至多晚 1 s），整个落在负载的首末 emit 之内，其间没有一次读取，之后在同一连接上继续。
