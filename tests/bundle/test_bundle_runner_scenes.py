@@ -1023,7 +1023,9 @@ class Lifecycle(unittest.TestCase):
         self.wait_file("worker", proc)
         worker, worker_ticks = self.note_worker()
         proc.wait(timeout=10)
-        self.assertEqual(proc.returncode, 137)
+        # The status a shell sees: GNU timeout kills its own group and ends by the signal, uutils' exits with 137.
+        code = proc.returncode
+        self.assertEqual(code if code >= 0 else 128 - code, 137)
         deadline = time.monotonic() + 3
         while alive(worker, worker_ticks) and time.monotonic() < deadline:
             time.sleep(0.02)
