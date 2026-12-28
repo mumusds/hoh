@@ -1676,6 +1676,17 @@ def wait_for(cond,limit,what):
         if time.monotonic()>end:raise AssertionError(f'{what}: not within {limit} s')
         time.sleep(0.05)
 
+def wait_guardian(cond,limit,what,ended,said,*,death_is_failure):
+    """R-155: an unexpected end fails at once. A timeout does too. Both include what the guardian said.
+    ended() is the caller's choice: the wrapper, the guardian unit, or only the wrapper after the guardian is already dead."""
+    end=time.monotonic()+limit
+    while not cond():
+        if death_is_failure and ended():
+            raise AssertionError(f'{what}: the guardian died\n{said()}')
+        if time.monotonic()>end:
+            raise AssertionError(f'{what}: not within {limit} s\n{said()}')
+        time.sleep(0.05)
+
 class Cleanup(unittest.TestCase):
     """DC-M4T03A (3)/(4), DC-M4T03B: cleanup ends every registered process by pidfd (TERM, then KILL after a bounded
     grace) and every registered cgroup through cgroup.kill, never signals another identity, never uses killpg, and proves
@@ -5813,6 +5824,19 @@ class GroupProof(unittest.TestCase):
         sample={'mono':1,'lock_coverage':True,'tasks':[{'cgroup':'/owned/release.scope','runner_descendant':True}]}
         self.assertEqual(admission.evaluate([sample],0,2,g.tree())['status'],'OK')
 
+def seen_starting(active, _load):
+    """R-253: only a unit that is active, activating or deactivating has been seen to start."""
+    return active in ('active', 'activating', 'deactivating')
+
+class SeenStarting(unittest.TestCase):
+    def test_r253_only_active_activating_or_deactivating_count(self):
+        self.assertFalse(seen_starting('inactive', 'loaded'))
+        self.assertFalse(seen_starting('failed', 'loaded'))
+        self.assertTrue(seen_starting('active', 'not-found'))
+        self.assertTrue(seen_starting('activating', ''))
+        self.assertTrue(seen_starting('deactivating', 'not-found'))
+        self.assertFalse(seen_starting('', 'not-found'))
+
 class IntegrationDispatch(unittest.TestCase):
     """Real cargo entry point and M4 components, synthetic cargo stdout; no nested cargo."""
     def block_backed_root(self):
@@ -5932,17 +5956,35 @@ def cmd_collect(a):
         def workload():
             try:return json.loads((d/'wrapper/wrapper.json').read_text()).get('workload')
             except (OSError,ValueError):return None
-        wait_for(started,60,'release_build started')
-        wait_for(lambda:building.exists() and workload(),60,'the stub runs, the wrapper recorded its workload')
+        def wrapper_dead():
+            return p.poll() is not None
+        # A unit that has not been started is ActiveState=inactive, LoadState=not-found.
+        # That is not a death. Death is the wrapper ending, or a unit we have seen up then gone.
+        seen_up={'v':False}
+        def guardian_dead():
+            r=subprocess.run(['systemctl','--user','show',unit,'-p','ActiveState','-p','LoadState'],capture_output=True,text=True)
+            props=dict(l.split('=',1) for l in r.stdout.splitlines() if '=' in l)
+            active,load=props.get('ActiveState',''),props.get('LoadState','')
+            if seen_starting(active, load):
+                seen_up['v']=True
+            if not seen_up['v']:
+                return False
+            return active in ('inactive','failed','') or load=='not-found'
+        def early_ended():
+            return wrapper_dead() or guardian_dead()
+        def said():
+            return guardian_said(state)
+        wait_guardian(started,60,'release_build started',early_ended,said,death_is_failure=True)
+        wait_guardian(lambda:building.exists() and workload(),60,'the stub runs, the wrapper recorded its workload',early_ended,said,death_is_failure=True)
         work=workload();held=lifecycle.verify(lifecycle.Claim(work['pid'],work['start'],work['cgroup']),'the stub')
         bash=held if isinstance(held,lifecycle.Verified) else None  # Q-N1: send takes only what verify held
         self.assertIsNotNone(bash,work);self.addCleanup(os.close,bash)
         k=subprocess.run(['systemctl','--user','kill','-s','KILL',unit],capture_output=True,text=True,timeout=15)
         self.assertEqual(k.returncode,0,k.stderr)
-        wait_for(lambda:unit_state(unit) in ('inactive','failed',''),10,'the guardian died')
+        wait_guardian(lambda:unit_state(unit) in ('inactive','failed',''),10,'the guardian died',early_ended,said,death_is_failure=False)
         self.assertEqual(lifecycle.send(bash,signal.SIGTERM),'signalled')
-        if cut:wait_for(collecting.exists,60,'the EXIT trap reached its collect')
-        else:wait_for(lambda:lifecycle.ended(bash),60,'the EXIT trap ran to its end')
+        if cut:wait_guardian(collecting.exists,60,'the EXIT trap reached its collect',wrapper_dead,said,death_is_failure=True)
+        else:wait_guardian(lambda:lifecycle.ended(bash),60,'the EXIT trap ran to its end',wrapper_dead,said,death_is_failure=True)
         self.assertIsNone(p.poll(),'the wrapper waits at the barrier');barrier.touch()
         out,err=p.communicate(timeout=90)
         return d,ev,exec_id,subprocess.CompletedProcess(p.args,p.returncode,out,err)
@@ -13055,5 +13097,28 @@ class Flake52ProcNames(unittest.TestCase):
         lines=proc.status_lines(pid)
         self.assertEqual(lines[0],'Name:\tw\\xffr')
         self.assertTrue(any(x.startswith('Cpus_allowed_list:') for x in lines),lines[:4])
+
+class GuardianWait(unittest.TestCase):
+    """R-155: the wait fails at once and the text includes what the guardian said. No systemd."""
+
+    def test_r155_a_timeout_says_what_the_guardian_said(self):
+        said = "guardian-said-marker"
+        with self.assertRaises(AssertionError) as caught:
+            wait_guardian(lambda: False, -1, "release_build started", lambda: False, lambda: said, death_is_failure=True)
+        text = str(caught.exception)
+        self.assertIn("release_build started", text)
+        self.assertIn(said, text)
+
+    def test_r155_an_unexpected_death_says_what_the_guardian_said(self):
+        said = "guardian-said-marker"
+        with self.assertRaises(AssertionError) as caught:
+            wait_guardian(lambda: False, 0, "the stub runs", lambda: True, lambda: said, death_is_failure=True)
+        text = str(caught.exception)
+        self.assertIn("the guardian died", text)
+        self.assertIn(said, text)
+
+    def test_r155_expecting_the_guardian_to_die_does_not_fail_when_it_has(self):
+        wait_guardian(lambda: True, -1, "the guardian died", lambda: True, lambda: "marker", death_is_failure=False)
+
 
 if __name__=='__main__':unittest.main()

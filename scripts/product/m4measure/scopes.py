@@ -7,7 +7,9 @@ manager's slices (inotify IN_CREATE, and a rescan at each noise sample for anyth
 each new unit cgroup once, at its first sight: the cgroup's path and (device, inode), and each process in its cgroup
 subtree with its start time, its cgroup and its ancestry chain, read twice so that the second read confirms every link
 (pid and start time) of the first, and its cgroup read again after both (one snapshot, C5FIX-101). A member list that
-cannot be read, or a child cgroup the walk cannot enter, makes the look incomplete (C5FIX-100). admission.scope_proof
+cannot be read, a child cgroup the walk cannot enter, or any other error that is not a removed cgroup, makes the look
+incomplete (C5FIX-100). A slice the watch cannot list when it starts raises, so there is no baseline and no measurement;
+a later failure is recorded. admission.scope_proof
 judges that observation; the guardian registers a proven unit (role `descendant`), so that from then on its load is
 HoH's and the cleanup ends and proves it like every registered scope. A cgroup object not proven at its first sight is
 never looked at again: its runnable tasks stay unregistered load.
@@ -104,14 +106,28 @@ class Unreadable(Exception):
 GONE = lifecycle.PROCS_GONE  # the one removed-cgroup set: ENOENT and ENODEV, empty, no member is missed
 
 
+def _gone(exc: OSError) -> bool:
+    """A removed cgroup: the same set members() already treats as empty, not as unread."""
+    return isinstance(exc, (FileNotFoundError, NotADirectoryError)) or exc.errno in GONE
+
+
+def _incomplete(exc: OSError, ident: tuple[int, int] | None) -> dict:
+    out = {'state': 'incomplete', 'unreadable': str(exc)}
+    if ident is not None:
+        out['dev'], out['ino'] = ident
+    return out
+
+
 def members(path: str, ident: tuple[int, int]) -> list[int] | None:
     """Every pid in the cgroup subtree at `path`, listed beneath a descriptor whose inode is `ident`; None when that
-    cgroup is gone or replaced. A cgroup.procs that cannot be opened or read, or a child cgroup the walk cannot enter,
-    raises Unreadable (C5FIX-100): a cgroup removed during the walk was empty, so only that is skipped."""
+    cgroup is gone or replaced. Opening that directory, a cgroup.procs, or a child the walk cannot enter raises
+    Unreadable when the error is not a removed cgroup (C5FIX-100, FLAKE-127): only a removed cgroup was empty."""
     try:
         dfd = os.open(lifecycle.cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except (FileNotFoundError, NotADirectoryError):
-        return None
+    except OSError as exc:
+        if isinstance(exc, (FileNotFoundError, NotADirectoryError)) or exc.errno in GONE:
+            return None
+        raise Unreadable(f'{path}: {exc}') from exc
     try:
         if not lifecycle.same(dfd, ident):
             return None
@@ -146,11 +162,12 @@ def members(path: str, ident: tuple[int, int]) -> list[int] | None:
 def member(pid: int, runner_pid: int) -> dict | None:
     """One process of a scope: its start time, cgroup and ancestry chain, read through a pidfd held over two reads of
     the chain that must agree and a second read of its cgroup after them (one snapshot, C5FIX-101); None when it ended,
-    moved or changed in between (the look is then incomplete)."""
+    moved or changed in between (the look is then incomplete). Any OSError from pidfd_open raises Unreadable
+    ('this process could not be held'): a thread id or a permission error is not a removed cgroup."""
     try:
         fd = os.pidfd_open(pid)
-    except (ProcessLookupError, PermissionError):
-        return None
+    except OSError as exc:
+        raise Unreadable('this process could not be held') from exc
     try:
         start = start_time(pid)
         cgroup = cgroup_of(pid)
@@ -168,36 +185,53 @@ def member(pid: int, runner_pid: int) -> dict | None:
 def look(path: str, runner_pid: int, expect: tuple[int, int] | None = None) -> dict:
     """One look at the unit cgroup at `path`: state `gone` (no cgroup, or not the object `expect` the watch listed),
     `empty` (no process yet), `incomplete` (a process or a part of the member list could not be read, or the cgroup was
-    replaced during the look) or `observed` with the cgroup identity and every member."""
-    ident = lifecycle.cgroup_id(path)
-    if ident is None or (expect is not None and tuple(ident) != tuple(expect)):
-        return {'state': 'gone'}
+    replaced during the look, or an error that is not a removed cgroup) or `observed` with the cgroup identity and
+    every member. An OSError leaves through this edge only: gone, or incomplete."""
+    ident = None
     try:
-        pids = members(path, ident)
-    except Unreadable as exc:
-        return {'state': 'incomplete', 'dev': ident[0], 'ino': ident[1], 'unreadable': str(exc)}
-    if pids is None:
-        return {'state': 'gone'}
-    if not pids:
-        return {'state': 'empty', 'dev': ident[0], 'ino': ident[1]}
-    found = []
-    for pid in sorted(set(pids)):
-        m = member(pid, runner_pid)
-        if m is None:
-            return {'state': 'incomplete', 'dev': ident[0], 'ino': ident[1], 'unread': pid}
-        found.append(m)
-    if lifecycle.cgroup_id(path) != ident:
-        return {'state': 'incomplete', 'dev': ident[0], 'ino': ident[1], 'replaced': True}
-    return {'state': 'observed', 'dev': ident[0], 'ino': ident[1], 'members': found}
+        ident = lifecycle.cgroup_id(path)
+        if ident is None or (expect is not None and tuple(ident) != tuple(expect)):
+            return {'state': 'gone'}
+        try:
+            pids = members(path, ident)
+        except Unreadable as exc:
+            return {'state': 'incomplete', 'dev': ident[0], 'ino': ident[1], 'unreadable': str(exc)}
+        if pids is None:
+            return {'state': 'gone'}
+        if not pids:
+            return {'state': 'empty', 'dev': ident[0], 'ino': ident[1]}
+        found = []
+        for pid in sorted(set(pids)):
+            try:
+                m = member(pid, runner_pid)
+            except Unreadable as exc:
+                return {'state': 'incomplete', 'dev': ident[0], 'ino': ident[1], 'unreadable': str(exc)}
+            if m is None:
+                return {'state': 'incomplete', 'dev': ident[0], 'ino': ident[1], 'unread': pid}
+            found.append(m)
+        if lifecycle.cgroup_id(path) != ident:
+            return {'state': 'incomplete', 'dev': ident[0], 'ino': ident[1], 'replaced': True}
+        return {'state': 'observed', 'dev': ident[0], 'ino': ident[1], 'members': found}
+    except OSError as exc:
+        if _gone(exc):
+            return {'state': 'gone'}
+        return _incomplete(exc, ident)
 
 
 def look_unit(path: str, expect: tuple[int, int]) -> dict:
     """The first look at a service's cgroup (decision 4b): only its identity. The manager forked its processes, so they
-    prove nothing either way; its proof is the mark the manager answers for, read after this."""
-    ident = lifecycle.cgroup_id(path)
-    if ident is None or tuple(ident) != tuple(expect):
-        return {'state': 'gone'}
-    return {'state': 'observed', 'dev': ident[0], 'ino': ident[1]}
+    prove nothing either way; its proof is the mark the manager answers for, read after this. An OSError that is not a
+    removed cgroup is an incomplete look."""
+    ident = None
+    try:
+        ident = lifecycle.cgroup_id(path)
+        if ident is None or tuple(ident) != tuple(expect):
+            return {'state': 'gone'}
+        return {'state': 'observed', 'dev': ident[0], 'ino': ident[1]}
+    except OSError as exc:
+        if _gone(exc):
+            return {'state': 'gone'}
+        return _incomplete(exc, ident)
 
 
 class Watch:
@@ -212,6 +246,8 @@ class Watch:
         # (cgroup path, (device, inode)) -> monotonic time of its first listing
         self.pending: dict[tuple[str, tuple[int, int]], float] = {}
         self.overflows = 0
+        self.faults: list[str] = []
+        self.blocked: set[str] = set()
         try:
             self.inotify: Inotify | None = Inotify()
             self.mode = 'inotify'
@@ -219,8 +255,13 @@ class Watch:
             self.inotify = None
             self.mode = f'rescan only ({exc})'
         self._starting = True
-        self._slice(self.root)
-        self._starting = False
+        try:
+            self._slice(self.root)
+        except BaseException:
+            self.close()
+            raise
+        finally:
+            self._starting = False
 
     def fileno(self) -> int | None:
         return self.inotify.fd if self.inotify else None
@@ -240,8 +281,13 @@ class Watch:
         try:
             with os.scandir(lifecycle.cgroup_dir(path)) as it:
                 names = [e.name for e in it if e.is_dir(follow_symlinks=False)]
-        except (FileNotFoundError, NotADirectoryError):
-            self.watched.discard(path)
+        except OSError as exc:
+            if _gone(exc):
+                self.watched.discard(path)
+                return
+            if self._starting:
+                raise
+            self.faults.append(f'{path}: {exc}')
             return
         for name in names:
             self._entry(path, name)
@@ -253,14 +299,25 @@ class Watch:
             return
         if not name.endswith(('.scope', '.service')):
             return
-        ident = lifecycle.cgroup_id(path)
+        try:
+            ident = lifecycle.cgroup_id(path)
+        except OSError as exc:
+            if _gone(exc):
+                return
+            self.faults.append(f'{path}: {exc}')
+            if self._starting:
+                self.blocked.add(path)
+                if path not in self.baseline:
+                    self.baseline.append(path)
+            return
         if ident is None or (path, ident) in self.seen:
             return  # gone already (nothing ran there to see), or this object was listed before
         self.seen.add((path, ident))
-        if self._starting:
-            self.baseline.append(path)
-        else:
-            self.pending[(path, ident)] = time.monotonic()
+        if path in self.blocked or self._starting:
+            if path not in self.baseline:
+                self.baseline.append(path)
+            return  # unreadable at the start stays outside the proof, even once it can be stated
+        self.pending[(path, ident)] = time.monotonic()
 
     def drain(self) -> None:
         """Take the queued directory events; an overflowed queue is answered by a full rescan."""
