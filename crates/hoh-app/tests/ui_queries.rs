@@ -161,6 +161,23 @@ fn url_encode(s: &str) -> String {
     out
 }
 
+/// The cursor of a page's continuation: the field is there, null at the end and else a string (T10S4A-R-108).
+fn next_cursor(page: &Value) -> R<Option<String>> {
+    match page.get("next_cursor") {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(cursor)) => Ok(Some(cursor.clone())),
+        other => Err(format!("next_cursor: {other:?}").into()),
+    }
+}
+
+/// The rows that a read must leave as they were (S4 R3.4).
+fn written(project: &Path) -> R<String> {
+    rows_of(
+        &project.join(".hoh/state.db"),
+        &["events", "input_queue", "commands", "attempts"],
+    )
+}
+
 #[tokio::test]
 async fn test_064_01_inputs_pages_fixed_h() -> R {
     let dir = tempfile::tempdir()?;
@@ -336,21 +353,15 @@ async fn test_064_01_inputs_pages_fixed_h() -> R {
 
     let h = store.reader()?.max_seq()?;
 
-    // The first page and its continuation, read before the transition (S4 R3.4).
+    // The first page and its continuation, read before the transition (S4 R3.4). No GET came before this base.
+    let rows_before = written(dir.path())?;
     let first_url = format!("/v1/runs/{run_id}/inputs?watermark={h}&limit=2");
     let first_before = get(&host, &first_url).await?.json()?;
     let next_url = format!(
         "{first_url}&cursor={}",
-        url_encode(first_before["next_cursor"].as_str().ok_or("cursor")?)
+        url_encode(&next_cursor(&first_before)?.ok_or("cursor")?)
     );
     let next_before = get(&host, &next_url).await?.json()?;
-    let written = |project: &Path| {
-        rows_of(
-            &project.join(".hoh/state.db"),
-            &["events", "input_queue", "commands", "attempts"],
-        )
-    };
-    let rows_before = written(dir.path())?;
     assert_eq!(get(&host, &next_url).await?.json()?, next_before);
     assert_eq!(written(dir.path())?, rows_before, "a read wrote");
 
@@ -410,9 +421,7 @@ async fn test_064_01_inputs_pages_fixed_h() -> R {
     );
     let items1 = p1["items"].as_array().ok_or("items1 array")?;
     assert_eq!(items1.len(), 2);
-    let c1 = p1["next_cursor"]
-        .as_str()
-        .ok_or("expected next_cursor on page 1")?;
+    let c1 = next_cursor(&p1)?.ok_or("expected next_cursor on page 1")?;
 
     // Replaying cursor / page 1 yields byte-identical JSON items.
     let p1_again = get(
@@ -424,7 +433,7 @@ async fn test_064_01_inputs_pages_fixed_h() -> R {
 
     let p2_url = format!(
         "/v1/runs/{run_id}/inputs?watermark={h}&limit=2&cursor={}",
-        url_encode(c1)
+        url_encode(&c1)
     );
     let p2_reply = get(&host, &p2_url).await?;
     assert_eq!(p2_reply.status, 200, "p2: {:?}", p2_reply.json());
@@ -436,8 +445,9 @@ async fn test_064_01_inputs_pages_fixed_h() -> R {
     );
     let items2 = p2["items"].as_array().ok_or("items2 array")?;
     assert_eq!(items2.len(), 2);
-    assert!(
-        p2["next_cursor"].is_null(),
+    assert_eq!(
+        next_cursor(&p2)?,
+        None,
         "last page next_cursor must be null"
     );
 
@@ -664,10 +674,7 @@ async fn test_064_01_inputs_cursor_binding() -> R {
     )
     .await?;
     assert_eq!(p1.status, 200);
-    let cursor = p1.json()?["next_cursor"]
-        .as_str()
-        .ok_or("expected next_cursor")?
-        .to_owned();
+    let cursor = next_cursor(&p1.json()?)?.ok_or("expected next_cursor")?;
 
     // Cross-run cursor -> 404 BAD_REQUEST
     let cross_run = get(
@@ -802,6 +809,7 @@ async fn test_064_01_inputs_generation_410() -> R {
     let h = store.reader()?.max_seq()?;
 
     // Collect full list before rebuild.
+    let rows = written(dir.path())?;
     let mut before_items = Vec::new();
     let p1 = get(
         &host,
@@ -810,7 +818,7 @@ async fn test_064_01_inputs_generation_410() -> R {
     .await?;
     assert_eq!(p1.status, 200);
     let p1j = p1.json()?;
-    let old_cursor = p1j["next_cursor"].as_str().ok_or("cursor")?.to_owned();
+    let old_cursor = next_cursor(&p1j)?.ok_or("cursor")?;
     before_items.extend(p1j["items"].as_array().ok_or("items")?.clone());
     let mut cur = Some(old_cursor.clone());
     while let Some(c) = cur {
@@ -825,8 +833,9 @@ async fn test_064_01_inputs_generation_410() -> R {
         assert_eq!(r.status, 200);
         let j = r.json()?;
         before_items.extend(j["items"].as_array().ok_or("items")?.clone());
-        cur = j["next_cursor"].as_str().map(str::to_owned);
+        cur = next_cursor(&j)?;
     }
+    assert_eq!(written(dir.path())?, rows, "a read wrote");
 
     // Rebuild UI index at the same H via the production rebuild function (debug hook).
     let rebuilt = store.debug_rebuild_ui_index(true).await?;
@@ -834,6 +843,7 @@ async fn test_064_01_inputs_generation_410() -> R {
     assert!(rebuilt.generation > 1);
 
     // Old-generation cursor -> 410 CURSOR_EXPIRED with top-level snapshot_watermark.
+    let rows = written(dir.path())?;
     let expired = get(
         &host,
         &format!(
@@ -878,11 +888,12 @@ async fn test_064_01_inputs_generation_410() -> R {
             "a page is within its limit"
         );
         after_items.extend(j["items"].as_array().ok_or("items")?.clone());
-        next = j["next_cursor"].as_str().map(str::to_owned);
+        next = next_cursor(&j)?;
         if next.is_none() {
             break;
         }
     }
+    assert_eq!(written(dir.path())?, rows, "a read after the rebuild wrote");
     let ids: Vec<_> = after_items.iter().map(|i| i["input_id"].clone()).collect();
     assert_eq!(ids, ["g1", "g2", "g3"], "the pages go up to the last input");
     assert_eq!(after_items, before_items);
@@ -903,7 +914,7 @@ async fn test_064_01_inputs_empty_and_last_page() -> R {
     assert_eq!(reply.status, 200);
     let body = reply.json()?;
     assert_eq!(body["items"], json!([]));
-    assert!(body["next_cursor"].is_null());
+    assert_eq!(next_cursor(&body)?, None);
     assert_eq!(body["watermark"], json!(h));
     // Read-only query must not write any new events.
     assert_eq!(store.reader()?.max_seq()?, h);
@@ -927,7 +938,7 @@ async fn test_064_01_inputs_empty_and_last_page() -> R {
     assert_eq!(last.status, 200);
     let last_j = last.json()?;
     assert_eq!(last_j["items"].as_array().map(Vec::len), Some(1));
-    assert!(last_j["next_cursor"].is_null());
+    assert_eq!(next_cursor(&last_j)?, None);
     assert_eq!(last_j["watermark"], json!(h2));
     assert_eq!(store.reader()?.max_seq()?, h2);
 
