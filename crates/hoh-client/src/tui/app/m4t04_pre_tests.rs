@@ -2252,7 +2252,9 @@ fn window_read(peer: &Peer, place: usize, more: &Value, run: Value) -> R<feed::W
     });
     serves_a_window(peer, place, more)?;
     let end = reader.join().map_err(|_| "the reader")?;
-    assert_eq!(end, feed::Boot::At(200));
+    if end != feed::Boot::At(200) {
+        return Err(format!("{end:?}").into());
+    }
     match rx.try_recv()? {
         crate::tui::Got::Window(window) => Ok(*window),
         _ => Err("no window".into()),
@@ -2554,5 +2556,393 @@ fn m4t04_pre_r200_r201_what_a_reader_saw_was_seen_whatever_becomes_of_its_answer
         }
     }
     assert!(red.is_empty(), "T04PRE-R-200, R-201:\n{}", red.join("\n"));
+    Ok(())
+}
+
+/// The Run of the connection's note, and the blocks it holds, each with the newest version seen.
+fn noted(peer: &Peer) -> String {
+    let note = format!("{:?}", peer.conn.note);
+    let held = note.split_once("data: ").expect("what it holds").1;
+    held.split_once(", poisoned").expect("its end").0.to_owned()
+}
+
+/// Amendment 4: the note holds the bookmark's block while it waits, raised or not; at each of its four ends it holds
+/// what is selected then and nothing else. The same Run attached again keeps it.
+#[test]
+fn m4t04_pre_r200_the_note_is_held_while_the_bookmark_waits_and_no_longer() -> R {
+    let tail = || vec![block_event(30, "b30", "tail")];
+    let scene = || -> R<_> {
+        let (dir, mut app, peer) = waiting(1, tail(), 30)?;
+        let read = asked(&peer)?;
+        assert_eq!(noted(&peer), r#"("R", {"b10": 10})"#);
+        let query = focus(&mut app);
+        let rows = [91, 40].map(|seq| descriptor("b10", seq));
+        focus_read(&peer, &query, rows.to_vec())?;
+        assert_eq!(
+            noted(&peer),
+            r#"("R", {"b10": 91})"#,
+            "an older one after it"
+        );
+        Ok((dir, app, peer, read))
+    };
+    let mut red = Vec::new();
+    let mut told = |peer: &Peer, holds: &str, what: &str| {
+        let note = noted(peer);
+        if note != holds {
+            red.push(format!("{what}: {note}, not {holds}"));
+        }
+    };
+    // It is selected again: known by a live event, or read back.
+    let (_dir, mut app, peer, _read) = scene()?;
+    app.event(&block_event(92, "b10", "NEW-BODY"));
+    pages::poll(&mut app, &peer.conn);
+    assert_eq!(app.blocks.anchored().as_deref(), Some("b10"));
+    app.blocks.select("b30");
+    pages::poll(&mut app, &peer.conn);
+    told(&peer, r#"("R", {"b30": 30})"#, "selected again");
+    // It is gone: its neighbour is selected.
+    let (_dir, mut app, peer, read) = scene()?;
+    pages::poll(&mut app, &peer.conn);
+    answers(&mut app, &peer, read, Err(404))?;
+    let read = asked(&peer)?;
+    assert_eq!(read.1, 91);
+    answers(&mut app, &peer, read, Err(404))?;
+    pages::poll(&mut app, &peer.conn);
+    told(&peer, r#"("R", {"b30": 30})"#, "gone");
+    // The user selects another.
+    let (_dir, mut app, peer, _read) = scene()?;
+    app.blocks.select("b30");
+    pages::poll(&mut app, &peer.conn);
+    pages::poll(&mut app, &peer.conn);
+    told(&peer, r#"("R", {"b30": 30})"#, "another selected");
+    // The same Run attached again, then another: what a reader of the former saw is not for this one.
+    let (_dir, mut app, peer, _read) = scene()?;
+    app.attach("R", "RUNNING");
+    app.install_window(window(30, tail()));
+    pages::poll(&mut app, &peer.conn);
+    told(&peer, r#"("R", {"b10": 91})"#, "the same Run");
+    assert_eq!(asked(&peer)?.1, 91);
+    app.attach("S", "RUNNING");
+    pages::poll(&mut app, &peer.conn);
+    told(&peer, r#"("S", {})"#, "another Run");
+    let block = || [("b10".to_owned(), 5)].into_iter();
+    assert_eq!(peer.conn.note.hold("S", block())["b10"], 5);
+    let query = focus(&mut app);
+    focus_read(&peer, &query, vec![descriptor("b10", 91)])?;
+    assert_eq!(peer.conn.note.hold("S", block())["b10"], 5, "R's version");
+    assert_eq!(peer.conn.note.hold("R", block())["b10"], 5, "S's note");
+    assert!(
+        red.is_empty(),
+        "DC-T04-PRE A4:
+{}",
+        red.join(
+            "
+"
+        )
+    );
+    Ok(())
+}
+
+/// Amendment 4: an answer to a read of an earlier attachment of the same Run raises the note, though nobody waits for it.
+#[test]
+fn m4t04_pre_r201_an_answer_of_an_earlier_attachment_of_the_run_was_seen() -> R {
+    let (_dir, mut app, peer) = waiting(1, vec![block_event(30, "b30", "tail")], 30)?;
+    let read = asked(&peer)?;
+    answers(&mut app, &peer, read, Err(503))?;
+    let query = focus(&mut app);
+    app.pages.focus(&peer.conn.connection, query, None);
+    let (mut socket, _) = peer.accept()?;
+    app.attach("R", "RUNNING");
+    app.install_window(window(30, vec![block_event(30, "b30", "tail")]));
+    let page = page_of(vec![descriptor("b10", 91)], 200);
+    reply(&mut socket, 200, page)?;
+    let start = Instant::now();
+    while !noted(&peer).contains("91") {
+        assert!(start.elapsed() < Duration::from_secs(5), "not seen");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    pages::poll(&mut app, &peer.conn);
+    assert_eq!(asked(&peer)?.1, 91);
+    Ok(())
+}
+
+/// Amendment 4: the note is taken before the answers of its round are judged: the old version's answer is there, and a
+/// reader saw a newer one, when the App polls.
+#[cfg(debug_assertions)]
+#[test]
+fn m4t04_pre_r201_the_note_is_taken_before_the_answers_of_its_round_are_judged() -> R {
+    let (_dir, mut app, peer) = waiting_full()?;
+    let (mut socket, seq) = asked(&peer)?;
+    let query = focus(&mut app);
+    focus_read(&peer, &query, vec![descriptor("b10", 91)])?;
+    let old = vec![block_event(10, "b10", "STALE body")];
+    reply(&mut socket, 200, page_of(old, seq))?;
+    let start = Instant::now();
+    while peer.conn.connection.page_counts().0 != 0 {
+        assert!(start.elapsed() < Duration::from_secs(5), "the transport");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(pages::poll(&mut app, &peer.conn), "the scene: it is there");
+    assert!(app.blocks.anchor().is_none() && !shown(&app).contains("TALE body"));
+    assert_eq!(asked(&peer)?.1, 91);
+    Ok(())
+}
+
+/// Amendment 4: the note is set where the bookmark is made, before the reader of the renewed attachment is started: the
+/// block was selected in the same round, no poll came between.
+#[test]
+fn m4t04_pre_r200_a_renewal_sets_the_note_before_its_reader_starts() -> R {
+    for again in [false, true] {
+        let (_dir, mut app) = app()?;
+        let peer = Peer::found_again()?;
+        app.install_window(window(10, vec![block_event(10, "b10", "STALE body")]));
+        open_at(&mut app, 1);
+        let mut link = None;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (done, listener) = (&done, &peer.listener);
+        std::thread::scope(|scope| -> R {
+            // The host: healthy, and a snapshot of R; the reader's own pages wait.
+            scope.spawn(move || {
+                let mut held = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    let Ok((mut socket, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    };
+                    let _ = socket.set_nonblocking(false);
+                    let mut head = [0; 4096];
+                    let n = std::io::Read::read(&mut socket, &mut head).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&head[..n]).into_owned();
+                    if head.contains("/events") {
+                        held.push(socket);
+                    } else if head.starts_with("GET /v1/runs?") {
+                        let _ = reply(&mut socket, 200, json!({"items":[],"next_cursor":null}));
+                    } else {
+                        let _ = reply(&mut socket, 200, running());
+                    }
+                }
+            });
+            let renewed = if again {
+                crate::tui::attach_to(&mut app, &peer.conn, &mut link, "R")
+            } else {
+                crate::tui::reconnect(&mut app, &peer.conn, &mut link)
+            };
+            done.store(true, std::sync::atomic::Ordering::Release);
+            Ok(renewed?)
+        })?;
+        assert!(link.is_some() && app.transcript.bookmark.is_some());
+        assert_eq!(noted(&peer), r#"("R", {"b10": 10})"#, "again {again}");
+    }
+    Ok(())
+}
+
+/// Amendment 4: what was seen of a block in one Run says nothing of the block of that id in another.
+#[test]
+fn m4t04_pre_r200_a_version_seen_in_one_run_is_none_of_another() -> R {
+    let peer = Peer::new()?;
+    let held = |run: &str, seq| {
+        let blocks = [("b10".to_owned(), seq)];
+        peer.conn.note.hold(run, blocks.into_iter())["b10"]
+    };
+    assert_eq!(held("R", 10), 10);
+    events_read(&peer, 200, vec![block_event(91, "b10", "NEW-BODY")])?;
+    assert_eq!((held("R", 10), held("S", 20)), (91, 20));
+    Ok(())
+}
+
+/// Amendment 4: an answer that does not pass its reader's own checks was not seen.
+#[test]
+fn m4t04_pre_r200_an_answer_that_its_reader_refuses_was_not_seen() -> R {
+    let (_dir, mut app, peer) = waiting_full()?;
+    let _read = asked(&peer)?;
+    let version = || block_event(91, "b10", "NEW-BODY");
+    let two = vec![descriptor("b10", 91), descriptor("b11", 91)];
+    let query = focus(&mut app);
+    assert!(focus_read(&peer, &query, two.clone()).is_err());
+    let query = timeline_read(&mut app)?;
+    assert!(list_read(&peer, &query, two).is_err());
+    // Pinned at another event than the one that was asked for.
+    let wrong = || page_of(vec![version()], 92);
+    let read = |host: &_| feed::event_page(host, "R", 91, "limit=1").is_ok();
+    assert!(!over_the_wire(&peer, read, wrong())?);
+    let fetch = blocks::HostFetch::new(peer.conn.connection.clone());
+    use blocks::SegmentFetch;
+    let read = |_: &_| fetch.earlier(Some("R"), 91, "b10", 0, 4).is_ok();
+    assert!(!over_the_wire(&peer, read, wrong())?);
+    let read = |_: &_| fetch.replay(Some("R"), &[91], &mut |_| Ok(())).is_ok();
+    assert!(!over_the_wire(&peer, read, wrong())?);
+    assert_eq!(noted(&peer), r#"("R", {"b10": 10})"#);
+    // The Timeline of an active attempt lists another attempt's row.
+    let mut other = listed_of_a1(91, "public.message");
+    other["attempt_id"] = json!("A2");
+    assert!(window_read(&peer, 3, &other, running()).is_err());
+    assert_eq!(noted(&peer), r#"("R", {"b10": 10})"#);
+    Ok(())
+}
+
+/// Amendment 4: the old text that was read back leaves when a reader saw a newer version, though another block is
+/// selected by then, and only then.
+#[test]
+fn m4t04_pre_r201_the_text_read_back_leaves_when_a_reader_saw_a_newer_version() -> R {
+    let (_dir, mut app, peer) = waiting(0, vec![block_event(50, "b50", "tail")], 50)?;
+    let read = asked(&peer)?;
+    let old = vec![block_event(10, "b10", "STALE body")];
+    answers(&mut app, &peer, read, Ok(old))?;
+    app.blocks.select("b50");
+    pages::poll(&mut app, &peer.conn);
+    let row = |app: &App| app.transcript_preview.is_some();
+    assert!(row(&app), "nothing newer came");
+    let query = focus(&mut app);
+    focus_read(&peer, &query, vec![descriptor("b10", 91)])?;
+    pages::poll(&mut app, &peer.conn);
+    assert!(!row(&app), "a newer version was seen");
+    Ok(())
+}
+
+/// The sources of the client that are no tests: the path under `src`, and the text without comments and test modules.
+fn sources() -> R<Vec<(String, String)>> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let (mut dirs, mut found) = (vec![root.clone()], Vec::new());
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            let name = path.strip_prefix(&root)?.to_string_lossy().into_owned();
+            if name.contains("tests") {
+                continue;
+            }
+            if path.is_dir() {
+                dirs.push(path);
+            } else if name.ends_with(".rs") {
+                found.push((name, std::fs::read_to_string(&path)?));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Where `sources` ask for a Run's events or Timeline: each function that writes such a path, builds one, or calls the
+/// transport of Timeline pages; and whether it raises the note.
+fn requests(sources: &[(String, String)]) -> std::collections::BTreeMap<String, bool> {
+    let names = |line: &str| {
+        let builds = line
+            .split(".path(")
+            .skip(1)
+            .any(|rest| !rest.starts_with(')'));
+        let words = [
+            "/events",
+            "/timeline",
+            "\"events\"",
+            "\"timeline\"",
+            "fetch_path(",
+            "focus::read_window(",
+            "focus::fetch_page(",
+            "load_focus(",
+        ];
+        builds || words.iter().any(|word| line.contains(word))
+    };
+    let mut found = std::collections::BTreeMap::new();
+    for (file, text) in sources {
+        let (mut test, mut inside) = (false, false);
+        let mut functions: Vec<(String, bool, bool)> = Vec::new();
+        for line in text.lines() {
+            // An inline test module ends at the first `}` that stands at its margin.
+            inside |= test && line.contains("mod ") && line.ends_with('{');
+            test = line.starts_with("#[cfg(test)]") || line.starts_with("#[cfg(all(test");
+            if inside {
+                inside = line != "}";
+                continue;
+            }
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                continue;
+            }
+            let head = code.split_once("fn ").filter(|(before, _)| {
+                let words = [
+                    "pub",
+                    "pub(crate)",
+                    "pub(super)",
+                    "pub(in",
+                    "crate::tui)",
+                    "const",
+                ];
+                before.split_whitespace().all(|word| words.contains(&word))
+            });
+            if let Some((_, rest)) = head {
+                let name = rest.split(['(', '<']).next().unwrap_or_default();
+                functions.push((format!("{file} {name}"), false, false));
+            }
+            if let Some((_, asks, raises)) = functions.last_mut() {
+                *asks |= names(line);
+                *raises |= line.contains("saw(");
+            }
+        }
+        for (name, _, raises) in functions.into_iter().filter(|(_, asks, _)| *asks) {
+            *found.entry(name).or_insert(true) &= raises;
+        }
+    }
+    found
+}
+
+/// Amendment 4: the class is closed. Every request of a Run's events or Timeline is a listed reader's, and that one
+/// raises the note; a new one fails here.
+#[test]
+fn m4t04_pre_r200_r201_every_request_of_events_or_a_timeline_is_a_reader_that_raises_the_note() -> R
+{
+    let expected = [
+        ("client.rs exact_events", true),
+        ("focus.rs focus_page", true),
+        ("timeline.rs load_timeline", true),
+        ("tui/app/blocks.rs earlier_bytes", true),
+        ("tui/feed.rs active_attempts", true),
+        ("tui/feed.rs read_events", true),
+        // They hand the page to the readers above, unread.
+        ("focus.rs fetch_path", false),
+        ("focus.rs path", false),
+        ("focus.rs read_window", false),
+        ("timeline.rs path", false),
+        // The library's: nothing of the shell calls them (a call would stand here).
+        ("focus.rs fetch_page", false),
+        ("focus.rs load_focus", false),
+        // The stream: its events come to the App in order.
+        ("client.rs open_with", false),
+        // The project's newest event: only the watermark of that page is read.
+        ("tui.rs reader", false),
+        ("tui/feed.rs read_window", false),
+        // No request: the transport's deadline, the view's name, a debug record.
+        ("client.rs request_until", false),
+        ("tui.rs write_debug_draft_at", false),
+        ("tui/actions.rs spec", false),
+        ("tui/app.rs open", false),
+    ];
+    let expected = expected.map(|(name, raises)| (name.to_owned(), raises));
+    let mut sources = sources()?;
+    assert!(sources.len() > 40, "the scene: {}", sources.len());
+    assert_eq!(requests(&sources), expected.into());
+    // Planted: each way to ask without a reader is found, and a reader that no longer raises.
+    for sneaks in [
+        r#"    let page = call(host, "GET", &format!("/v1/runs/{run}/events?limit=1"), None)?;"#,
+        r#"    let page = call(host, "GET", &format!("{route}/timeline?limit=1"), None)?;"#,
+        r#"    let page = read("events", None)?;"#,
+        r#"    let page = call(host, "GET", &query.path(None, None), None)?;"#,
+        r#"    let page = crate::focus::fetch_path(host, &path)?;"#,
+        r#"    let page = crate::focus::read_window(host, None, None, build)?;"#,
+        r#"    let view = crate::focus::load_focus(host, &query)?;"#,
+    ] {
+        let text = format!("// saw(\nfn sneaks(host: &HostInfo) {{\n{sneaks}\n}}\n");
+        sources.push(("tui/planted.rs".to_owned(), text));
+        let found = requests(&sources);
+        assert_eq!(found.get("tui/planted.rs sneaks"), Some(&false), "{sneaks}");
+        sources.pop();
+    }
+    for (file, text) in &mut sources {
+        if file == "focus.rs" {
+            *text = text.replace("saw(host", "drop((host");
+        }
+    }
+    assert!(
+        !requests(&sources)["focus.rs focus_page"],
+        "it raises nothing"
+    );
     Ok(())
 }
