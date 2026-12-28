@@ -396,6 +396,7 @@ ANSWERS = {'send': _ANSWER, 'full': _ANSWER, 'pause': _CONTROL, 'cancel': _CONTR
 RANGE_BYTES = 16
 _PART = {**_CONTROL, 'content_range': {str, None}, 'code': {str, None}, 'reason': {str, None}, 'body': {str, None},
          'expected': {str, None}, 'size': int}
+_BYTES = re.compile('[0-9a-f]{%d}' % (2 * RANGE_BYTES))   # exactly so many, in hex
 
 
 @_judge({key: _PART for key in ('first', 'last', 'beyond', 'missing', 'restored')})
@@ -413,7 +414,7 @@ def judge_range(facts) -> list:
                 'beyond': (416, f'bytes */{size}', 'ARTIFACT_RANGE_INVALID', None),
                 'missing': (404, None, 'ARTIFACT_NOT_FOUND', 'missing_file'), 'restored': head}[key]
         said = tuple(got[field] for field in ('status', 'content_range', 'code', 'reason'))
-        if said != want or (want[0] == 206 and got['body'] != got['expected']):
+        if said != want or (want[0] == 206 and (got['body'] != got['expected'] or not _BYTES.fullmatch(got['body'] or ''))):
             failures.append({'code': f'RANGE_{key.upper()}', 'detail': list(said)})
     return failures
 
