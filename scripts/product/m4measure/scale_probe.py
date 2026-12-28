@@ -720,8 +720,7 @@ def release_clauses(evidence, probe):
 def finish(evidence, probe):
     """Write the probe's raw files under m4/scale/, read them back, judge clauses (3)-(5) from what was read and clauses
     (1) and (2) from the records already written (release_clauses), and bind everything into m4/scale/record.json
-    (gate/mode as fixture_verify sets them). The record lists; it changes no phase status (Q11: S4 wires the
-    clauses)."""
+    (gate/mode as fixture_verify sets them). The record lists; the phase that asked decides by it (S2D-R8)."""
     import collect
     import locks
     evidence = Path(evidence)
@@ -763,6 +762,14 @@ def finish_backfill(evidence, *, before_stop=False):
         target.parent.mkdir(parents=True, exist_ok=True)
         with (evidence / phase_path).open('xb') as snapshot:
             snapshot.write(source.read_bytes())
+    clause, sources = judge_backfill(evidence, phase_path=phase_path)
+    collect.bound_json(evidence, target, {'clause': clause, 'sources': sources})
+
+
+def judge_backfill(evidence, phase=None, phase_path=BACKFILL_PHASE):
+    """(clause (2), {source: sha256}) from the records there; `phase`: the phase record that is about to be published."""
+    import collect
+    evidence = Path(evidence)
     run = collect.begin(evidence)
     sources = {'.m4-run.json': collect.sha256_file(evidence / '.m4-run.json')}
 
@@ -780,7 +787,7 @@ def finish_backfill(evidence, *, before_stop=False):
         return value
 
     try:
-        phase = read(phase_path)
+        phase = phase or read(phase_path)
         if phase['phase'] != 'backfill':
             raise ValueError('wrong phase')
         scale = read('m4/scale/record.json')['record']
@@ -800,11 +807,11 @@ def finish_backfill(evidence, *, before_stop=False):
         clause = scale_judge.result('NOT_RUN', 'SOURCE_MISSING', path=str(exc))
     except (OSError, ValueError, KeyError, TypeError, collect.CollectError) as exc:
         clause = scale_judge.result('FAIL', 'OBSERVATION_INVALID', error=f'{type(exc).__name__}: {exc}'[:500])
-    collect.bound_json(evidence, target, {'clause': clause, 'sources': sources})
+    return clause, sources
 
 
 def failed(evidence, exc):
-    """A scale record that could not be written: the error kept beside it (the phase stays T03's, Q11)."""
+    """A scale record that could not be written: the error kept beside it (S2D-R8: its phase fails)."""
     out = Path(evidence) / 'm4/scale'
     out.mkdir(parents=True, exist_ok=True)
     (out / 'failed.txt').write_text(f'{type(exc).__name__}: {exc}'[-4000:] + '\n')

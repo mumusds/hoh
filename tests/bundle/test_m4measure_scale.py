@@ -125,7 +125,9 @@ class T10S4Backfill(unittest.TestCase):
             return self.facts['clones'][name]
 
         service = SimpleNamespace(Backfill=components.BackfillRelease.service())
-        with mock.patch.dict(sys.modules, {'private': service}), mock.patch.object(backfill, 'subcase', side_effect=clone):
+        # No probe ran and no ENOSPC round: their clauses are test_m4measure_s4.py's (S2D-R8); here clause (2) decides.
+        with mock.patch.dict(sys.modules, {'private': service}), mock.patch.object(backfill, 'subcase', side_effect=clone), \
+                mock.patch.object(scale_judge, 'unpassed', return_value=[]):
             rc = backfill.release_phase(self.ev, self.facts['phase']['limit_seconds'], self.messages.append)
         self.assertEqual(rc, 0)
         self.assertFalse((self.ev / self.PHASE).exists())
@@ -215,7 +217,7 @@ class T10S4Backfill(unittest.TestCase):
         rc, phase = self.drive_phase(elapsed, residue=True)
         self.assertEqual((rc, phase['status'], phase['reason'], phase['elapsed_seconds']),
                          (1, 'FAIL', 'PHASE_RESIDUE', elapsed))
-        # The S1 facts satisfy clause (2). This cannot undo the phase failure (Q11).
+        # The S1 facts satisfy clause (2). This cannot undo the phase failure.
         got = self.published_clause()
         self.assertEqual((got['status'], got['elapsed_s']), ('PASS', elapsed))
 

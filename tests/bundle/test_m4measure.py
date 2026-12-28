@@ -7594,7 +7594,9 @@ class BackfillRelease(unittest.TestCase):
         def sub(name,project,launch,**kw):
             calls.append((name,launch,kw['kill_it'],kw['deadline']))
             return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':'d'},'host_down':True,'resources_ended':True}
-        with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
+        # Clones of no probe and no facility: their release clauses are test_m4measure_s4.py's (S2D-R8).
+        with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub),\
+             mock.patch.object(backfill.scale_judge,'unpassed',return_value=[]):
             self.assertEqual(backfill.release_phase(ev,500,lambda t:None),0)
         self.assertEqual([(c[0],c[2]) for c in calls],[('backfill-normal',False),('backfill-kill',True)])
         self.assertEqual(calls[0][3],calls[1][3]);self.assertEqual(calls[0][1][3],'run-1')
@@ -8112,7 +8114,9 @@ class CloneProject(unittest.TestCase):
         def sub(name,project,launch,**kw):
             calls.append((name,kw['rebind'],kw['fixture_root'],kw['helper']))
             return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':'d'},'host_down':True,'resources_ended':True}
-        with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
+        # Clones of no probe and no facility: their release clauses are test_m4measure_s4.py's (S2D-R8).
+        with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub),\
+             mock.patch.object(backfill.scale_judge,'unpassed',return_value=[]):
             self.assertEqual(backfill.release_phase(ev,500,lambda t:None),0)
         self.assertEqual(calls,[(n,True,'/prepared/fixture-root',str(ev/'no-helper'))
                                 for n in ('backfill-normal','backfill-kill')])
@@ -10967,18 +10971,18 @@ class T10S1Probe(unittest.TestCase):
             return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':'d'},'host_down':True,
                     'resources_ended':True}
         with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
-            self.assertEqual(backfill.release_phase(ev,500,lambda t:None),0)
+            self.assertEqual(backfill.release_phase(ev,500,lambda t:None),1)
         self.assertIsInstance(seen['backfill-normal'],scale_probe.Probe)
         self.assertIsNone(seen['backfill-kill'])
         # The scale record lists the never-run probe's clauses as FAIL, and clauses (1) and (2) (R-108) as NOT_RUN
-        # naming the source file not there yet; the phase stays T03's (Q11).
+        # naming the source file not there yet; they fail the phase (S2D-R8, which ends Q11).
         scale=collect.read_bound(ev,ev/'m4/scale/record.json')['record']
         self.assertEqual({k:v['status'] for k,v in scale['clauses'].items()},
                          {'rebuild_control':'FAIL','query_p95':'FAIL','paging':'FAIL','explain':'FAIL',
                           'fixture':'NOT_RUN','backfill':'NOT_RUN'})
         self.assertEqual((scale['clauses']['fixture']['path'],scale['clauses']['backfill']['path']),
                          ('m4/fixture/listing-1.jsonl','m4/phases/backfill.json'))
-        self.assertEqual(collect.read_bound(ev,ev/'m4/backfill/phase.json')['backfill_phase']['status'],'PASS')
+        self.assertEqual(collect.read_bound(ev,ev/'m4/backfill/phase.json')['backfill_phase']['reason'],'RELEASE_CLAUSE')
     def test_s1_probe_records_and_never_raises_into_the_clone(self):
         import candidate_readback,scale_probe
         from deadline import now
@@ -11980,7 +11984,7 @@ class T10S1Lows(unittest.TestCase):
              mock.patch.object(scale_probe,'finish',side_effect=OSError('the scale record')),\
              mock.patch.object(scale_probe,'failed',side_effect=OSError('its note')):
             with self.assertRaises(OSError):backfill.release_phase(ev,500,lambda t:None)
-        self.assertEqual(collect.read_bound(ev,ev/'m4/backfill/phase.json')['backfill_phase']['status'],'PASS')
+        self.assertEqual(collect.read_bound(ev,ev/'m4/backfill/phase.json')['backfill_phase']['status'],'FAIL')
     NOTICE=OutboxInvariants.NOTICE;write=OutboxInvariants.write;settle=OutboxInvariants.settle
     store=T10S1ReadbackExclusion.store;control=T10S1ReadbackExclusion.control;run_all=T10S1ReadbackExclusion.run_all
     UI=T10S1ReadbackExclusion.UI

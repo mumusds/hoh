@@ -43,6 +43,7 @@ import enospc
 from deadline import Deadline, within
 from owned import Owned, all_ended
 from proc import write_json
+import scale_judge
 
 POLL_S = 0.05
 FIRST_READY_S = 30.0
@@ -717,18 +718,31 @@ def release_phase(evidence, limit_s, say):
         expected = ['backfill-normal', 'backfill-kill']
         if ([name for name, _ in clones] == expected == [r['clone'] for r in results]
                 and not failed and all(r.get('resources_ended') is True for r in results)):
-            # DC-S2D-ROUND D2: once, inside this phase's cgroup and time, before its summary is published. Record-only:
-            # only an interrupt comes out of it.
+            # DC-S2D-ROUND D2: once, inside this phase's cgroup and time, before its summary is published. Only an
+            # interrupt comes out of it; what it says is a clause of the phase (S2D-R8).
             import enospc_round
             field = summary['enospc_round'] = {}
             enospc_round.run(evidence, {'exec_id': collect.begin(evidence)['exec_id'], 'helper': helper, 'hoh': hoh,
                                         'run_id': run_id, 'fixture_root': fixture['root'], 'source': normal},
                              Deadline(end - ROUND_RESERVE_S), field, say)
-        summary.update(status='FAIL' if failed else 'PASS', reason=failed[0]['reason'] if failed else None)
+        # S2D-R8: the records first, then what they say: a clause that is not PASS fails the phase.
+        ended, probe = probe, None
+        try:
+            clauses = collect.read_bound(evidence, scale_probe.finish(evidence, ended))['record']['clauses']
+        except Exception as exc:
+            scale_probe.failed(evidence, exc)
+            clauses = {'record': scale_judge.result('FAIL', f'{type(exc).__name__}: {exc}'[:500])}
+        unpassed = scale_judge.unpassed(clauses, summary.get('enospc_round') or {})
+        if failed:
+            summary.update(status='FAIL', reason=failed[0]['reason'])
+        elif unpassed:
+            summary.update(status='FAIL', reason='RELEASE_CLAUSE', detail='; '.join(unpassed)[-2000:])
+        else:
+            summary.update(status='PASS', reason=None)
         say(json.dumps({'status': summary['status'],
                         'clones': {r['clone']: {'status': r['status'], 'reason': r['reason']} for r in results},
                         'not_started': summary.get('not_started', [])}))
-        return 1 if failed else 0
+        return 0 if summary['status'] == 'PASS' else 1
     except BaseException as exc:
         summary['reason'] = ('RELEASE_INTERRUPTED' if getattr(exc, 'sig', None) else
                              getattr(exc, 'reason', None) or getattr(exc, 'code', None) or 'BACKFILL_FACILITY')
@@ -751,7 +765,7 @@ def release_phase(evidence, limit_s, say):
             if probe is not None:
                 try:
                     scale_probe.finish(evidence, probe)
-                except Exception as exc:   # S1 records only (Q11): the scale record never changes the phase
+                except Exception as exc:   # the phase ended early and failed: this is its record only
                     scale_probe.failed(evidence, exc)
         finally:
             collect.bound_json(evidence, evidence / 'm4/backfill/phase.json', {'backfill_phase': summary})

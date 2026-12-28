@@ -130,10 +130,14 @@ def settle(cgroup: str, ident, end: float, poll_s: float = 0.05) -> tuple:
 
 
 def _publish_phase(out: Path, rec: dict, say, *, before_stop: bool = False) -> None:
-    """Publish the phase first. Only the subsequent Q11 diagnostic is warning-only."""
+    """Publish the phase first, then backfill's clause (2), whose source it is. A PASS whose clause cannot be written is
+    published again as FAIL (S2D-R8)."""
     evidence = out.parent.parent
     name = rec['phase']
-    collect.bound_json(evidence, out / f'{name}.json', rec)
+
+    def publish():
+        collect.bound_json(evidence, out / f'{name}.json', rec)
+    publish()
     if name == 'backfill':
         try:
             import scale_probe
@@ -141,6 +145,9 @@ def _publish_phase(out: Path, rec: dict, say, *, before_stop: bool = False) -> N
         except Exception as exc:
             target = 'backfill-timeout-clause.json' if before_stop else 'backfill-clause.json'
             say(f'warning: m4/scale/{target}: {type(exc).__name__}: {exc}')
+            if rec['status'] == 'PASS':
+                rec.update(status='FAIL', reason='RELEASE_CLAUSE', detail=f'backfill: {type(exc).__name__}: {exc}'[-2000:])
+                publish()
 
 
 def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limits: dict | None, say) -> int:
@@ -181,7 +188,7 @@ def _terminal_phase(out: Path, rec: dict, say, stop: dict):
         if rec.get('status') is None:
             rec.update(status='FAIL', reason='PHASE_ERROR')
         _publish_phase(out, rec, say)
-        return rc
+        return rc or int(rec['status'] == 'FAIL')
     return write
 
 
@@ -405,6 +412,12 @@ def _run_phase(ex, name: str, argv: list[str], environment: Path | None, dry_run
                 if summary.get('detail'):
                     rec['detail'] = summary['detail']
                 rc = rc or 1
+            elif rec['status'] == 'PASS':   # S2D-R8: clause (2), judged from this record as it is published
+                import scale_probe
+                clause, _sources = scale_probe.judge_backfill(out.parent.parent, rec)
+                if clause['status'] != 'PASS':
+                    rec.update(status='FAIL', reason='RELEASE_CLAUSE', detail=f'backfill: {clause["reason"]}')
+                    rc = 1
         except (OSError, ValueError, KeyError, collect.CollectError) as exc:
             rec.update(status='FAIL', reason='BACKFILL_RECORD_MISSING', detail=str(exc))
             rc = rc or 1
