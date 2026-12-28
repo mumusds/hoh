@@ -405,6 +405,7 @@ fn query_in_tx(
 
             stats.rows_read += 1;
             stats.payloads_decoded += 1;
+            stats.descriptors_decoded += 1;
             post_decode_checked += 1;
             let payload: Value = serde_json::from_str(raw_payload).unwrap_or(Value::Null);
 

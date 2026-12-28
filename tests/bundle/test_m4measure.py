@@ -10898,7 +10898,7 @@ for r in json.load(sys.stdin):
     with urllib.request.urlopen(f'http://127.0.0.1:%d/v1/runs/{run}/timeline?'+urllib.parse.urlencode(r),timeout=10) as got:
         page=json.load(got)
     out.append({'seqs':[i['seq'] for i in page['items']],'next_cursor':page['next_cursor'],'watermark':page['watermark'],
-                'payloads_decoded':len(page['items']),'fullscan_steps':0})
+                'descriptors_decoded':len(page['items']),'fullscan_steps':0})
 print(json.dumps(out))
 """%fake.host['port'])
     return [sys.executable,'-I',str(tool)]

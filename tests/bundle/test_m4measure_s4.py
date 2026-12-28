@@ -198,12 +198,13 @@ class DecodedPages(unittest.TestCase):
 
     def test_the_clause_holds_each_fact(self):
         page = {'status': 200, 'seqs': [1, 2], 'next_cursor': 'c', 'watermark': 9, 'bytes': 10}
-        got = {'seqs': [1, 2], 'next_cursor': 'c', 'watermark': 9, 'payloads_decoded': 500, 'fullscan_steps': 0}
-        chains, last = [{'pages': [page, dict(page, seqs=[3])]}, {'pages': [page]}], dict(got, seqs=[3], payloads_decoded=1)
+        got = {'seqs': [1, 2], 'next_cursor': 'c', 'watermark': 9, 'descriptors_decoded': 500, 'fullscan_steps': 0}
+        chains, last = [{'pages': [page, dict(page, seqs=[3])]}, {'pages': [page]}], dict(got, seqs=[3], descriptors_decoded=1)
         self.assertEqual(scale_judge.decoded_clause(chains, [got, last, got], False),
                          {'status': 'PASS', 'pages': 3, 'most': 500})
         cases = [('DECODED_OTHER_PAGE', {k: v}) for k, v in (('seqs', [1]), ('next_cursor', None), ('watermark', 8))]
-        cases += [('DECODED_OVER', {'payloads_decoded': 501}), ('DECODED_OVER', {'payloads_decoded': None}),
+        cases += [('DECODED_OVER', {'descriptors_decoded': 501}), ('DECODED_OVER', {'descriptors_decoded': None}),
+                  *(('DECODED_UNDER', {'descriptors_decoded': n}) for n in (-1, 0, 1)),
                   ('DECODED_FULL_SCAN', {'fullscan_steps': 1}), ('DECODED_FULL_SCAN', {'fullscan_steps': None})]
         for reason, change in cases:
             with self.subTest(change=change):
