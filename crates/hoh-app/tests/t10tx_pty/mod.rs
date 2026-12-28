@@ -638,3 +638,9 @@ fn t10tx_focus_active_attempt_known_when_its_creation_is_outside_the_window_pty(
 }
 
 mod diagnostic;
+mod retained;
+
+#[test]
+fn test_064_02_retained_descriptors_and_body_bytes() -> R {
+    retained::both_stores_filled()
+}
