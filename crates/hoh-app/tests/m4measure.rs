@@ -199,7 +199,8 @@ const POLL: f64 = 0.05;
 /// What the child's wrapper.json must say: refused by `pair`, the locks the parent holds, after the whole wait. The wait
 /// is the pair's own, from the locks' records: the registry's, which the wrapper's `waited_s` has in it, is none of it.
 /// Its end is the machine's 30 s, and for a component's cap half a second after it: 28 refusals of a 3 s cap recorded
-/// 2.999 to 3.000 s, and up to 3.003 s with four times the CPUs' load (T10S4A-R-106).
+/// 2.999 to 3.000 s, and up to 3.003 s with four times the CPUs' load (T10S4A-R-106). The whole wait is the wrapper's word:
+/// the pair's own is in it, so it is not the shorter one, but for the rounding to a millisecond (T10S4A-R-150).
 fn busy_checks(record: &Value, pair: &Value, cap: f64) -> Value {
     let tried = record["admission"]
         .as_array()
@@ -212,7 +213,7 @@ fn busy_checks(record: &Value, pair: &Value, cap: f64) -> Value {
             && held.is_object()
             && lock["dev"] == held["dev"]
             && lock["ino"] == held["ino"]
-            && lock["waited_s"].is_number()
+            && lock["waited_s"].as_f64().is_some_and(|s| s >= 0.0)
             && lock.get("acquired_mono").is_some_and(|at| {
                 if refused {
                     at.is_null()
@@ -229,12 +230,16 @@ fn busy_checks(record: &Value, pair: &Value, cap: f64) -> Value {
             waited <= 30.0
         }
     };
+    let all = record["waited_s"].as_f64();
     json!({
+        "result_skipped": record["result"] == "SKIPPED",
+        "recorded_exit_78": record["exit"] == 78,
         "reason_busy": record["reason"] == "MEASUREMENT_BUSY",
         "no_other_class": record.get("classes").is_none_or(Value::is_null),
         "refused_by_the_held_pair": !tried.is_empty() && tried.iter().enumerate().all(whole),
         "load_started_0": record["load_started"] == 0,
-        "waited_the_cap": own >= cap - POLL && ends(own) && record["waited_s"].as_f64().is_some_and(ends),
+        "waited_the_cap": own >= cap - POLL && ends(own),
+        "whole_wait": all.is_some_and(|s| s >= cap - POLL && s + 0.0005 >= own && ends(s)),
     })
 }
 
@@ -246,7 +251,8 @@ fn m4_busy_counts_only_a_refusal_by_the_pair() -> R {
     let slot =
         json!({"lock": "slot", "dev": 2050, "ino": 7, "acquired_mono": null, "waited_s": 30.0});
     let record = |changes: Value| {
-        let mut r = json!({"reason": "MEASUREMENT_BUSY", "load_started": 0, "waited_s": 30.0, "admission": [slot]});
+        let mut r = json!({"result": "SKIPPED", "exit": 78, "reason": "MEASUREMENT_BUSY", "load_started": 0,
+                           "waited_s": 30.0, "admission": [slot]});
         for (key, value) in changes.as_object().into_iter().flatten() {
             r[key] = value.clone();
         }
@@ -273,6 +279,11 @@ fn m4_busy_counts_only_a_refusal_by_the_pair() -> R {
         lock.as_object_mut().map(|l| l.remove(field));
         record(json!({"admission": [lock]}))
     };
+    let bare = |field: &str| {
+        let mut r = record(json!({}));
+        r.as_object_mut().map(|r| r.remove(field));
+        r
+    };
     // The same wait in the lock's record and in the wrapper's own word.
     let waits = |lock_s: f64, all_s: f64| {
         let mut r = with(json!({"waited_s": lock_s}));
@@ -292,8 +303,19 @@ fn m4_busy_counts_only_a_refusal_by_the_pair() -> R {
     assert!(counts(&record(
         json!({"admission": [taken.clone(), measure.clone()]})
     ))?);
-    // T10S4A-R-106: a component's refusal after 4.5 s of a 3 s cap, in either record.
-    for (lock_s, all_s) in [(4.5, 4.5), (3.0, 4.5), (4.5, 3.0), (2.9, 3.0)] {
+    // The registry's wait is in the wrapper's word too, so that may be the longer one.
+    assert!(counts_of(&waits(2.96, 3.0), 3.0)?);
+    // T10S4A-R-106: a component's refusal after 4.5 s of a 3 s cap, in either record. T10S4A-R-150: a whole wait that is
+    // shorter than the pair's own in it, or than the cap.
+    for (lock_s, all_s) in [
+        (4.5, 4.5),
+        (3.0, 4.5),
+        (4.5, 3.0),
+        (2.9, 3.0),
+        (3.0, 0.0),
+        (3.0, 2.94),
+        (3.0, 2.999),
+    ] {
         assert!(
             !counts_of(&waits(lock_s, all_s), 3.0)?,
             "{lock_s} of {all_s}"
@@ -317,7 +339,10 @@ fn m4_busy_counts_only_a_refusal_by_the_pair() -> R {
             "a lock it took",
             record(json!({"admission": [taken.clone()]})),
         ),
-        ("another order", record(json!({"admission": [measure]}))),
+        (
+            "another order",
+            record(json!({"admission": [measure.clone()]})),
+        ),
         (
             "a first lock not taken",
             record(json!({"admission": [slot, slot]})),
@@ -330,6 +355,29 @@ fn m4_busy_counts_only_a_refusal_by_the_pair() -> R {
         ("the registry's wait", waits(20.0, 30.0)),
         ("a wait over the cap", waits(30.001, 30.001)),
         ("a start", record(json!({"load_started": 1}))),
+        // T10S4A-R-106: a refused measurement is SKIPPED with 78; one that says anything else did not refuse.
+        ("a result PASS", record(json!({"result": "PASS"}))),
+        ("a result FAIL", record(json!({"result": "FAIL"}))),
+        (
+            "a result in other words",
+            record(json!({"result": "skipped"})),
+        ),
+        ("a result that is null", record(json!({"result": null}))),
+        ("no result", bare("result")),
+        ("another exit", record(json!({"exit": 0}))),
+        ("no exit", bare("exit")),
+        (
+            "another reason",
+            record(json!({"reason": "MEASUREMENT_NOISE"})),
+        ),
+        ("no whole wait", bare("waited_s")),
+        ("a wait before it began", {
+            let mut first = taken.clone();
+            first["waited_s"] = json!(-5.0);
+            let mut second = measure.clone();
+            second["waited_s"] = json!(35.0);
+            record(json!({"admission": [first, second]}))
+        }),
     ] {
         assert!(!counts(&refused)?, "{name}: {refused}");
     }
@@ -380,13 +428,18 @@ fn test_064_01_busy() -> R {
     let elapsed = t0.elapsed();
     let mut raw = place.keep("wrapper", &out)?;
     let record = read_json(&out_dir.join("wrapper.json"))?;
+    let busy = read_json(&out_dir.join("busy.json"))?;
     raw.push(out_dir.join("wrapper.json"));
     raw.push(out_dir.join("busy.json"));
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let mut checks = busy_checks(&record, &pair, cap);
+    let same = ["reason", "admission", "waited_s", "load_started"]
+        .iter()
+        .all(|key| busy[key] == record[key]);
     let more = json!({
         "exit_78": out.status.code() == Some(78),
         "stderr_says_busy": stderr.contains("MEASUREMENT_BUSY"),
+        "busy_json_says_the_same": same,
         "no_start_marker": !marker.exists(),
         "elapsed_within_cap": elapsed <= Duration::from_secs_f64(cap + 10.0),
         "gate_flag": record["gate"] == gate,
