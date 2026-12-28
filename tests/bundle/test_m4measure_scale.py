@@ -282,6 +282,20 @@ class T10S4Backfill(unittest.TestCase):
         got = self.published_clause()
         self.assertEqual((got['status'], got['reason']), ('FAIL', 'BACKFILL_SPANS'))
 
+    def test_the_published_clause_decides_its_phase(self):
+        """T10S4A-R-102: a clone's record that is gone when clause (2) is published: that clause fails the phase."""
+        publish = scale_probe.finish_backfill
+
+        def gone_first(ev, **kwargs):
+            (self.ev / 'm4/backfill/backfill-normal.json').unlink()
+            return publish(ev, **kwargs)
+        with mock.patch.object(scale_probe, 'finish_backfill', gone_first):
+            rc, phase = self.drive_phase(self.facts['phase']['elapsed_seconds'])
+        clause = collect.read_bound(self.ev, self.ev / self.LATE)['clause']
+        self.assertEqual((clause['status'], clause['reason']), ('NOT_RUN', 'SOURCE_MISSING'))
+        self.assertEqual((rc, phase['status'], phase.get('reason'), phase.get('detail')),
+                         (1, 'FAIL', 'RELEASE_CLAUSE', 'backfill: SOURCE_MISSING'))
+
     def test_missing_clone_does_not_pass(self):
         self.finish()
         missing = 'm4/backfill/backfill-kill.json'
