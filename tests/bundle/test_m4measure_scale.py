@@ -115,7 +115,8 @@ class T10S4Backfill(unittest.TestCase):
                            {'fixture': {'root': str(fixture), 'record': record, 'manifest': manifest,
                                         'digest': manifest['sha256']}})
         collect.bound_json(self.ev, self.ev / 'm4/builds.json',
-                           {'builds': {'helper': {'binary': 'unused'}, 'candidate': {'binaries': {'hoh': {'path': 'unused'}}}}})
+                           {'builds': {'helper': {'binary': 'unused'}, 'candidate': {'binaries': {
+                               'hoh': {'path': 'unused'}, 'm4_measure': {'path': 'unused'}}}}})
         self.messages = []
 
     def finish(self):

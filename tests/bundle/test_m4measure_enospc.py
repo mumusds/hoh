@@ -259,7 +259,8 @@ class World:
         collect.bound_json(self.ev, self.ev / 'm4/fixture.json', {'fixture': {
             'record': record, 'manifest': manifest, 'root': '/prepared/fixture-root'}})
         collect.bound_json(self.ev, self.ev / 'm4/builds.json', {'builds': {
-            'helper': {'binary': '/x/helper'}, 'candidate': {'binaries': {'hoh': {'path': '/x/hoh'}}}}})
+            'helper': {'binary': '/x/helper'}, 'candidate': {'binaries': {
+                'hoh': {'path': '/x/hoh'}, 'm4_measure': {'path': '/x/m4_measure'}}}}})
         (self.ev / 'm4/fixture/ranges.txt').write_text('0 2\n')
 
     # -- the stood-in facts ----------------------------------------------------------------------------------------

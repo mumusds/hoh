@@ -16,6 +16,7 @@ from helpers import ROOT
 PKG = ROOT / 'scripts/product/m4measure'
 sys.path.insert(0, str(PKG))
 import backfill, candidate_readback, collect, enospc_round, fixture_verify, scale_judge, scale_probe  # noqa: E402
+from deadline import now as deadline_now  # noqa: E402
 import test_m4measure as components  # noqa: E402
 
 SAYS = 'hoh: database schema version 8 is newer than this binary supports (2)'
@@ -189,6 +190,72 @@ class ReleaseClauses(unittest.TestCase):
         self.assertEqual((rc, summary['status'], summary['reason'], summary['detail']),
                          (1, 'FAIL', 'RELEASE_CLAUSE', 'scale.record: OSError: no space'))
         self.assertIn('no space', (ev / 'm4/scale/failed.txt').read_text())
+
+
+class DecodedPages(unittest.TestCase):
+    """R3.9: the product's own query function answers the recorded requests again over the stopped clone and says what it
+    decoded and scanned."""
+
+    def test_the_clause_holds_each_fact(self):
+        page = {'status': 200, 'seqs': [1, 2], 'next_cursor': 'c', 'watermark': 9, 'bytes': 10}
+        got = {'seqs': [1, 2], 'next_cursor': 'c', 'watermark': 9, 'payloads_decoded': 500, 'fullscan_steps': 0}
+        chains, last = [{'pages': [page, dict(page, seqs=[3])]}, {'pages': [page]}], dict(got, seqs=[3], payloads_decoded=1)
+        self.assertEqual(scale_judge.decoded_clause(chains, [got, last, got], False),
+                         {'status': 'PASS', 'pages': 3, 'most': 500})
+        cases = [('DECODED_OTHER_PAGE', {k: v}) for k, v in (('seqs', [1]), ('next_cursor', None), ('watermark', 8))]
+        cases += [('DECODED_OVER', {'payloads_decoded': 501}), ('DECODED_OVER', {'payloads_decoded': None}),
+                  ('DECODED_FULL_SCAN', {'fullscan_steps': 1}), ('DECODED_FULL_SCAN', {'fullscan_steps': None})]
+        for reason, change in cases:
+            with self.subTest(change=change):
+                judged = scale_judge.decoded_clause(chains, [got, last, dict(got, **change)], False)
+                self.assertEqual((judged['status'], judged['reason'], judged['page']), ('FAIL', reason, 2))
+        for decoded in (None, [], [got, last], [got, last, got, got]):
+            self.assertEqual(scale_judge.decoded_clause(chains, decoded, False)['reason'], 'DECODED_MISSING')
+        self.assertEqual(scale_judge.decoded_clause([], [], False)['reason'], 'DECODED_MISSING')
+        self.assertEqual(scale_judge.decoded_clause(chains, [got, last, got], True)['reason'], 'PROBE_TRUNCATED')
+
+    def probe(self, answer):
+        """The stopped part of a probe that recorded two pages, with `answer` (shell) as the tool: (probe, its directory)."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        directory = Path(temporary.name)
+        (directory / 'tool').write_text(f'#!/bin/sh\necho "$@" > {directory}/argv\ncat > {directory}/input\n{answer}\n')
+        (directory / 'tool').chmod(0o755)
+        (directory / 'golden.json').write_text('{}')
+        probe = scale_probe.Probe(deadline_now() + 1000, {}, golden=directory / 'golden.json',
+                                  stats=[str(directory / 'tool'), 'stats', '--hoh', 'H'])
+        first = '/v1/runs/run%2F1/timeline?limit=100&watermark=9&iteration_id=run%2F1%2Fiteration%2F2'
+        page = {'status': 200, 'seqs': [1], 'watermark': 9, 'next_cursor': None}
+        probe.chains = [{'filter': 'run', 'target': 'run/1', 'run': 'run/1', 'number': None,
+                         'pages': [dict(page, path=first), dict(page, path=first + '&cursor=a%2Bb%3D')]}]
+        with mock.patch.object(candidate_readback, 'select', return_value=[]):
+            probe.stopped('no-helper', directory / 'project/.hoh/state.db')
+        return probe, directory
+
+    def test_the_tool_is_asked_every_recorded_request_over_the_stopped_clone(self):
+        probe, directory = self.probe("echo '[1, 2]'")
+        self.assertEqual((probe.failures, probe.done['stopped']), ([], True))
+        self.assertEqual((directory / 'argv').read_text(), f'stats --hoh H --project {directory}/project\n')
+        first = {'run_id': 'run/1', 'limit': 100, 'watermark': 9, 'iteration_id': 'run/1/iteration/2'}
+        self.assertEqual(json.loads((directory / 'input').read_text()), [first, dict(first, cursor='a+b=')])
+        self.assertEqual(probe.raw()['decoded.json'], [1, 2])
+
+    def test_a_tool_that_fails_cuts_the_stopped_part_short(self):
+        probe, _directory = self.probe("echo '[1, 2]'; echo refused >&2; exit 1")
+        self.assertIsNone(probe.raw()['decoded.json'])
+        self.assertIs(probe.done['stopped'], False)
+        self.assertIn('refused', probe.failures[0]['error'])
+
+    def test_the_release_phase_gives_the_measured_tool_and_host(self):
+        ev, seen = components.BackfillRelease.evidence(self), {}
+
+        def sub(name, *_args, **kw):
+            seen[name] = kw['probe']
+            return {'clone': name, 'status': 'FAIL', 'reason': 'X', 'failures': [], 'resources_ended': True}
+        service = types.SimpleNamespace(Backfill=components.BackfillRelease.service())
+        with mock.patch.dict(sys.modules, {'private': service}), mock.patch.object(backfill, 'subcase', side_effect=sub):
+            backfill.release_phase(ev, 500, lambda _text: None)
+        self.assertEqual(seen['backfill-normal'].stats, [str(ev / 'no-m4'), 'stats', '--hoh', str(ev / 'no-hoh')])
 
 
 if __name__ == '__main__':

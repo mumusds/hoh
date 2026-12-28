@@ -7529,7 +7529,7 @@ class BackfillRelease(unittest.TestCase):
         collect.bound_json(ev,ev/'m4/fixture.json',{'fixture':{'record':record,'manifest':manifest,
                                                              'root':'/prepared/fixture-root'}})
         collect.bound_json(ev,ev/'m4/builds.json',{'builds':{'helper':{'binary':str(ev/'no-helper')},
-            'candidate':{'binaries':{'hoh':{'path':str(ev/'no-hoh')}}}}})
+            'candidate':{'binaries':{'hoh':{'path':str(ev/'no-hoh')},'m4_measure':{'path':str(ev/'no-m4')}}}}})
         (ev/'m4/fixture/ranges.txt').write_text('0 2\n')
         return ev
     @staticmethod
@@ -10887,6 +10887,22 @@ class S1FakeHost:
         c.commit();c.close()
         return db
 
+def s1_stats_tool(case,fake):
+    """A stand-in for `m4_measure stats` (S4 R3.9): each request read from its input asked of the fake host again, which
+    answers the page; one payload decoded for an item, no full scan."""
+    tool=tmpdir(case)/'stats.py'
+    tool.write_text("""import json,sys,urllib.parse,urllib.request
+out=[]
+for r in json.load(sys.stdin):
+    run=urllib.parse.quote(r.pop('run_id'),safe='')
+    with urllib.request.urlopen(f'http://127.0.0.1:%d/v1/runs/{run}/timeline?'+urllib.parse.urlencode(r),timeout=10) as got:
+        page=json.load(got)
+    out.append({'seqs':[i['seq'] for i in page['items']],'next_cursor':page['next_cursor'],'watermark':page['watermark'],
+                'payloads_decoded':len(page['items']),'fullscan_steps':0})
+print(json.dumps(out))
+"""%fake.host['port'])
+    return [sys.executable,'-I',str(tool)]
+
 class T10S1Probe(unittest.TestCase):
     """scale_probe.py, the release driver of clauses (3)-(5), against S1FakeHost (synthetic; no product host, no
     helper): only the release entry's normal clone gets a probe, its failures are recorded and never raised, queries
@@ -10935,7 +10951,7 @@ class T10S1Probe(unittest.TestCase):
         from deadline import now
         p=scale_probe.Probe(end if end is not None else now()+1000,fake.readback(),golden=self.golden())
         work=tmpdir(self);trace=work/'hoh-m4-git-trace2.jsonl';trace.write_bytes(b'')
-        p.observe(work/'scale',trace)
+        p.observe(work/'scale',trace);p.stats=s1_stats_tool(self,fake)
         return p
     def record_gits(self,p):
         """M4-T10 S1 fix round 2 (T10S1-R-302): clause (3) passes only for a control Run that ended CANCELLED with its
@@ -10978,7 +10994,7 @@ class T10S1Probe(unittest.TestCase):
         # naming the source file not there yet; they fail the phase (S2D-R8, which ends Q11).
         scale=collect.read_bound(ev,ev/'m4/scale/record.json')['record']
         self.assertEqual({k:v['status'] for k,v in scale['clauses'].items()},
-                         {'rebuild_control':'FAIL','query_p95':'FAIL','paging':'FAIL','explain':'FAIL',
+                         {'rebuild_control':'FAIL','query_p95':'FAIL','paging':'FAIL','decoded':'FAIL','explain':'FAIL',
                           'fixture':'NOT_RUN','backfill':'NOT_RUN'})
         self.assertEqual((scale['clauses']['fixture']['path'],scale['clauses']['backfill']['path']),
                          ('m4/fixture/listing-1.jsonl','m4/phases/backfill.json'))
@@ -11063,7 +11079,7 @@ class T10S1Probe(unittest.TestCase):
         self.assertEqual(sorted(Path(f['path']).name for f in rec['files']),sorted(scale_probe.RAW))
         self.assertEqual((rec['record']['gate'],rec['record']['mode']),(False,'component'))
         self.assertEqual({k:(v['status'],v.get('reason')) for k,v in rec['record']['clauses'].items()},
-                         dict({k:('PASS',None) for k in ('rebuild_control','query_p95','paging','explain')},
+                         dict({k:('PASS',None) for k in ('rebuild_control','query_p95','paging','decoded','explain')},
                               fixture=('NOT_RUN','SOURCE_MISSING'),backfill=('NOT_RUN','SOURCE_MISSING')),rec['record']['clauses'])
         self.assertEqual(rec['record']['control_runs'],['ctl-1'])
         # The reference is the events table's (Q9), never the pages: iteration 2 of run-1 is the events after its first close.
@@ -12254,7 +12270,7 @@ class T10S1Fix2(unittest.TestCase):
         raw=json.loads(json.dumps(p.raw()))
         with mock.patch.object(scale_judge,'QUERY_MIN_SAMPLES',5):
             self.assertEqual({k:v['status'] for k,v in scale_probe.clauses(raw).items()},
-                             {'rebuild_control':'PASS','query_p95':'PASS','paging':'PASS','explain':'PASS'})
+                             {'rebuild_control':'PASS','query_p95':'PASS','paging':'PASS','decoded':'PASS','explain':'PASS'})
             raw['probe.json']['done']['stopped']=False
             got=scale_probe.clauses(raw)
         self.assertEqual([(got[k]['status'],got[k]['reason']) for k in ('paging','query_p95')],

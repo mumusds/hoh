@@ -11,8 +11,8 @@ use hoh_core::lifecycle::InputState;
 use hoh_core::persistence::DebugUnknownEvent;
 use hoh_core::persistence::selftest::{PROBE_ARG, ProbeCommand};
 use hoh_core::persistence::{
-    Commit, Cursor, FaultHooks, InputMove, Intent, NewEvent, NewInput, PersistError, query_digest,
-    sse_event_bytes,
+    Commit, Cursor, FaultHooks, InputMove, Intent, NewEvent, NewInput, PersistError,
+    TimelineFilter, query_digest, sse_event_bytes,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -566,6 +566,73 @@ async fn test_011_02_get_run_lists_the_attempts_that_run_under_the_present_bindi
             of("qa", 1, "Q")
         ])
     );
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+/// S4 R3.9: the page `Reader::timeline_page_work` answers is the one the route gives, over the same store, and beside it
+/// what its statements did: the payloads decoded, never more than 500, and no full-scan step.
+#[tokio::test]
+async fn test_064_01_a_page_with_its_work_is_the_page_the_route_gives() -> R {
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+    let run = start_run_cmd(&host, "page-work", "goal").await?;
+    for n in 0..5 {
+        host.store()
+            .enqueue_input(NewInput {
+                input_id: format!("w{n}"),
+                run_id: run.clone(),
+                kind: "STEER".to_owned(),
+                target_role: Some("developer".to_owned()),
+                payload: json!({"text": n}),
+            })
+            .await?;
+    }
+    let reader = host.store().reader()?;
+    let h = reader.max_seq()?;
+    for (limit, iteration) in [
+        (2, None),
+        (500, None),
+        (500, Some(format!("{run}/iteration/1"))),
+    ] {
+        let mut filter = TimelineFilter {
+            run_id: Some(run.clone()),
+            iteration_id: iteration,
+            watermark: Some(h),
+            limit,
+            ..Default::default()
+        };
+        let mut pages = 0;
+        loop {
+            let mut path = format!("/v1/runs/{run}/timeline?watermark={h}&limit={limit}");
+            for (name, value) in [
+                ("iteration_id", &filter.iteration_id),
+                ("cursor", &filter.cursor),
+            ] {
+                if let Some(value) = value {
+                    path += &format!("&{name}={}", url_encode(value));
+                }
+            }
+            let route = get(&host, &path).await?;
+            assert_eq!(route.status, 200, "{path}");
+            let (page, decoded, fullscan_steps) = reader
+                .timeline_page_work("run_timeline", &filter)
+                .map_err(|e| format!("{path}: {e:?}"))?;
+            assert_eq!(serde_json::to_value(&page)?, route.json()?, "{path}");
+            assert!(!page.items.is_empty(), "{path}");
+            assert!(
+                (page.items.len()..=500).contains(&decoded),
+                "{path}: {decoded}"
+            );
+            assert_eq!(fullscan_steps, 0, "{path}");
+            pages += 1;
+            filter.cursor = page.next_cursor;
+            if filter.cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(pages > 1, limit == 2, "{pages} pages of {limit}");
+    }
     assert!(host.shutdown().await);
     Ok(())
 }
