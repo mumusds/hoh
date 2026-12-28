@@ -62,6 +62,18 @@ def _low(send=503, pause=202, cancel=202, full=503, code='STORAGE_LOW_SPACE', **
     return facts
 
 
+def _range(**change):
+    part = {'status': 206, 'late': False, 'error': None, 'content_range': 'bytes 0-15/48', 'code': None, 'reason': None,
+            'body': 'ab', 'expected': 'ab', 'size': 48}
+    refused = {**part, 'body': None}
+    facts = {'first': part, 'last': {**part, 'content_range': 'bytes 32-47/48'},
+             'beyond': {**refused, 'status': 416, 'content_range': 'bytes */48', 'code': 'ARTIFACT_RANGE_INVALID', 'expected': None},
+             'missing': {**refused, 'status': 404, 'content_range': None, 'code': 'ARTIFACT_NOT_FOUND', 'reason': 'missing_file',
+                         'expected': None},
+             'restored': part}
+    return {key: {**value, **change.get(key, {})} for key, value in facts.items()}
+
+
 def _codes(got):
     return [failure['code'] for failure in got['failures']]
 
@@ -108,7 +120,7 @@ class World:
         self.reasons = {}                # input id: why it was rejected
         self.runs = {'run-1': ('FAILED', 36)}   # the prebuilt fixture
         self.initial = ('CREATED', 0)
-        self.starts, self.posts, self.replies, self.http = [], [], [], []
+        self.starts, self.posts, self.replies, self.http, self.ranges = [], [], [], [], []
         self.race, self.conflicts = 'CancelRun', 0
         self.agent_events, self.agent_attempts = [], []
         self.leak = None            # what a refused SendInput leaves in the store, or 'control': a lost PauseRun row
@@ -133,12 +145,12 @@ class World:
         self.mountinfo = f'9 1 {self.device} / {self.mount} rw,nosuid,nodev - ext4 /dev/loop9 rw\n'
         self.backing = str(self.image)
         self.project = self.dir / 'clones/backfill-normal/project'
-        for rel, text in (('objects/aa/one', 'one'), ('objects/bb/two', 'two'), ('attempts/a1/stderr', 'err'),
+        for rel, text in (('objects/aa/one', 'one' * 16), ('objects/bb/two', 'two' * 16), ('attempts/a1/stderr', 'err'),
                           ('state.db', 'db')):
             path = self.project / '.hoh' / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
-        self.artifacts = {f'a{n}': [enospc._sha256(self.project / '.hoh/objects' / rel), f'.hoh/objects/{rel}', 3,
+        self.artifacts = {f'a{n}': [enospc._sha256(self.project / '.hoh/objects' / rel), f'.hoh/objects/{rel}', 48,
                                     'text/plain'] for n, rel in ((1, 'aa/one'), (2, 'bb/two'))}
         env = {k: v for k, v in os.environ.items() if k != 'HOH_M4_EXEC_ID'}
         self.patch(mock.patch.dict(os.environ, env, clear=True))
@@ -320,9 +332,26 @@ class World:
         os.replace(hoh / 'host.log', hoh / 'host.log.1')
         (hoh / 'host.log').write_bytes(b'started\n')
 
-    def exchange(self, host, method, path, bound, body=None):
+    def ranged(self, name, wanted):
+        """The product's answer to one byte range of an artifact (crates/hoh-app/src/host/artifacts.rs)."""
+        self.ranges.append((name, wanted, self.disk.available() < enospc.MIN_FREE))
+        file = self.host_project / self.artifacts[name][1]
+        got = {'late': False, 'body': None, 'raw': b'', 'content_range': None}
+        if not file.exists():
+            return {**got, 'status': 404, 'body': {'code': 'ARTIFACT_NOT_FOUND', 'details': {'reason': 'missing_file'}}}
+        body = file.read_bytes()
+        first, last = wanted.removeprefix('bytes=').split('-')
+        start = int(first) if first else len(body) - int(last)
+        stop = int(last) + 1 if first and last else len(body)
+        if start >= len(body):
+            return {**got, 'status': 416, 'content_range': f'bytes */{len(body)}', 'body': {'code': 'ARTIFACT_RANGE_INVALID'}}
+        return {**got, 'status': 206, 'raw': body[start:stop], 'content_range': f'bytes {start}-{stop - 1}/{len(body)}'}
+
+    def exchange(self, host, method, path, bound, body=None, *, headers=None):
         """Like the release host: ended input, then revision, then space. A pause may settle between GET and POST."""
         del host, bound
+        if headers:
+            return self.range_answer(self.ranged(path.removeprefix('/v1/artifacts/'), headers['Range']))
         if method == 'GET':
             run = path.removeprefix('/v1/runs/')
             state, revision = self.runs[run]
@@ -389,7 +418,7 @@ class World:
         return {'status': 202, 'late': False, 'body': {
             'command_id': cid, 'revision': revision, 'run_id': run, 'status': 'ACCEPTED'}}
 
-    read = start_reply = staticmethod(lambda got: got)
+    read = start_reply = range_answer = staticmethod(lambda got: got)
 
     answer = staticmethod(lambda got, body: got)
 
@@ -1002,13 +1031,17 @@ class Infra(unittest.TestCase):
 class Complete(unittest.TestCase):
     """S2D1-R-150, R-151: a judge never passes, and never raises, on facts that are not all there and typed."""
     GOOD = ((enospc.judge_log_rotation, _pass_rotation()), (enospc.judge_reference, _reference()),
-            (enospc.judge_low_space, _low()),
+            (enospc.judge_low_space, _low()), (enospc.judge_range, _range()),
             (enospc.judge_step_times, {'steps_s': {name: 1.0 for name in enospc.PHASE_STEPS}}))
 
     # Facts that are typed and all there, and that fail for what they say.
     SAID = {'facts.objects[0].actual': 'OBJECT_MISSING', 'facts.send.body': 'LOW_SPACE_CODE',
             'facts.full.body': 'LOW_SPACE_CODE', 'facts.send.body.code': 'LOW_SPACE_CODE',
-            'facts.full.body.code': 'LOW_SPACE_CODE'}
+            'facts.full.body.code': 'LOW_SPACE_CODE',
+            **{f'facts.{key}.{field}': f'RANGE_{key.upper()}' for key, fields in (
+                ('first', ('content_range', 'body', 'expected')), ('last', ('content_range', 'body', 'expected')),
+                ('beyond', ('content_range', 'code')), ('missing', ('code', 'reason')),
+                ('restored', ('content_range', 'body', 'expected'))) for field in fields}}
 
     def broken(self, value, name='facts'):
         """(field, the facts with that one field missing or of another kind)"""
@@ -1178,6 +1211,63 @@ class Reference(unittest.TestCase):
                              ({'registered': ['.hoh/objects/aa/bb', '.hoh/objects/cc/dd']}, 'OBJECT_SET')):
             with self.subTest(want=want):
                 self.assertEqual(_codes(enospc.judge_reference({**_reference(), **change})), [want])
+
+
+class Range(unittest.TestCase):
+    """S4 R3.7: byte ranges of registered objects on the clone's running host, before the disk is filled."""
+
+    def test_s4_range_holds_each_answer(self):
+        self.assertEqual(enospc.judge_range(_range())['status'], 'PASS')
+        for key, change in (('first', {'status': 200}), ('first', {'body': 'ac'}), ('first', {'content_range': 'bytes 0-16/48'}),
+                            ('last', {'body': 'ac'}), ('last', {'content_range': 'bytes 0-15/48'}), ('last', {'size': 49}),
+                            ('beyond', {'status': 206}), ('beyond', {'code': 'BAD_REQUEST'}), ('beyond', {'content_range': None}),
+                            ('missing', {'status': 206}), ('missing', {'code': 'RUN_NOT_FOUND'}),
+                            ('missing', {'reason': 'collected'}), ('restored', {'status': 404}), ('restored', {'body': 'ac'})):
+            with self.subTest(key=key, change=change):
+                self.assertEqual(_codes(enospc.judge_range(_range(**{key: change}))), [f'RANGE_{key.upper()}'])
+        for change in ({'late': True}, {'error': 'reset'}):
+            self.assertEqual(_codes(enospc.judge_range(_range(last=change))), ['HTTP_FAILED'])
+
+    def test_s4_range_is_asked_of_the_running_host_before_the_fill_and_the_file_goes_back(self):
+        world, seen = World(self), []
+
+        def answer(got):
+            seen.append((got['status'], (world.host_project / '.hoh/objects/bb/two').exists()))
+            return got
+        world.range_answer = answer
+        rec = world.round()
+        self.assertEqual((rec['status'], rec['range']['status']), ('PASS', 'PASS'), rec['failures'])
+        self.assertEqual(seen, [(206, True), (206, True), (416, True), (404, False), (206, True)])
+        self.assertEqual(world.ranges,
+                         [('a1', 'bytes=0-15', False), ('a1', 'bytes=-16', False), ('a1', 'bytes=48-', False),
+                          ('a2', 'bytes=0-15', False), ('a2', 'bytes=0-15', False)])
+        self.assertGreaterEqual(rec['range_s'], 0)
+
+    def test_s4_a_wrong_range_answer_fails_the_round_which_goes_on(self):
+        world = World(self)
+        world.range_answer = lambda got: {**got, 'status': 200} if got['status'] == 206 else got
+        rec = world.round()
+        self.assertEqual((rec['status'], rec['reason']), ('FAIL', 'RANGE_FIRST'))
+        self.assertEqual((rec['low_space']['status'], rec['reference']['status']), ('PASS', 'PASS'))
+
+    def test_s4_the_file_goes_back_when_its_answer_does_not_come(self):
+        world = World(self)
+
+        def answer(got):
+            if got['status'] == 404:
+                raise RuntimeError('no answer')
+            return got
+        world.range_answer = answer
+        rec = world.round()
+        self.assertEqual(rec['reason'], 'ENOSPC_STEP')
+        self.assertEqual((world.host_project / '.hoh/objects/bb/two').read_text(), 'two' * 16)
+        self.assertIn('range', rec['not_observed'])
+
+    def test_s4_without_two_objects_nothing_is_filled(self):
+        world = World(self)
+        world.artifacts['a2'][2] = 31
+        rec = world.round()
+        self.assertEqual((rec['reason'], rec.get('fills')), ('RANGE_OBJECTS', None))
 
 
 class LowSpace(unittest.TestCase):
