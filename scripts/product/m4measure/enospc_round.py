@@ -26,7 +26,7 @@ CLEANUP_S = 40.0     # the cleanup's own part of the bound: the client's and the
 WORK_MIN_S = 60.0    # less could not even reach the bound of the host's first ready: nothing is started
 REQUEST_S = 30.0
 INTERRUPTS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
-JUDGED = ('low_space', 'rotation', 'reference')   # one that was not reached is `not_observed`
+JUDGED = ('range', 'low_space', 'rotation', 'reference')   # one that was not reached is `not_observed`
 
 
 class Late(deadline.Late):
@@ -81,7 +81,7 @@ class Round:
         self.service = self.handle = self.host = self.host_duty = self.client_duty = None
         self.identity = None     # (pid, start time, boot id) of the round's host
         self.steps = (self.clean, held.create, self.copy, self.rebind, self.seed, self.start, self.start_runs,
-                      self.low_space, self.full_disk, self.recover, self.stop, self.rows, self.readback)
+                      self.range, self.low_space, self.full_disk, self.recover, self.stop, self.rows, self.readback)
 
     def _host_ended(self):
         """Fresh: the unit is inactive and the recorded process is gone. Not launched: only the client starts a host."""
@@ -226,6 +226,39 @@ class Round:
             if reply['status'] != 409 or scale_probe.dig(reply['body'], 'code') != 'STALE_REVISION':
                 break
         return reply
+
+    def range(self):
+        """Artifact ranges on the running host, before the disk is filled (S4 R3.7). One object's file is moved aside on
+        this disposable copy and is back before the step ends."""
+        import scale_probe
+        began = now()
+        objects = {path: name for name, (_sha, path, size, _mime) in sorted(self.registered.items())
+                   if size >= 2 * enospc.RANGE_BYTES}
+        if len(objects) < 2:
+            raise enospc.FacilityError('RANGE_OBJECTS', f'{len(objects)} registered objects to read ranges of')
+        read, gone = list(objects)[:2]
+        file, aside = self.project / gone, self.held.path / 'object-aside'
+
+        def ask(path, wanted, part, file=None):
+            name, body = objects[path], (file or self.project / path).read_bytes()
+            got = scale_probe.exchange(self.host, 'GET', f'/v1/artifacts/{quote(name, safe="")}',
+                                       self.work.earliest(Deadline.after(REQUEST_S)), headers={'Range': f'bytes={wanted}'})
+            return {**{key: got.get(key) for key in ('status', 'late', 'error', 'content_range')},
+                    'code': scale_probe.dig(got['body'], 'code'), 'reason': scale_probe.dig(got['body'], 'details', 'reason'),
+                    'body': got['raw'].hex() if got['status'] == 206 else None,
+                    'expected': body[part].hex() or None, 'size': len(body)}
+        n = enospc.RANGE_BYTES
+        head = f'0-{n - 1}'
+        facts = {'first': ask(read, head, slice(n)), 'last': ask(read, f'-{n}', slice(-n, None)),
+                 'beyond': ask(read, f'{(self.project / read).stat().st_size}-', slice(0))}
+        os.rename(file, aside)
+        try:
+            facts['missing'] = ask(gone, head, slice(0), aside)
+        finally:
+            os.rename(aside, file)
+        facts['restored'] = ask(gone, head, slice(n))
+        self.rec['range_s'] = round(now() - began, 3)
+        self._judge('range', enospc.judge_range, facts)
 
     def _fill(self, name, leave=None):
         if 'fills' not in self.rec:
