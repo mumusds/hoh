@@ -6,7 +6,7 @@ The gate is bash scripts/check.sh --bundle. Known misses INTSPD3-R-500, R-501 an
 """
 from __future__ import annotations
 
-import ast, ctypes, hashlib, json, os, re, signal, sys, tempfile, time
+import ast, ctypes, hashlib, json, os, re, signal, sys, tempfile, time, traceback
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -33,15 +33,16 @@ NOTICE = (
     "it is no evidence; the gate is `bash scripts/check.sh --bundle`\n"
 )
 REFUSAL = (
-    "bundle_runner: refused in CI or a check; it is no evidence; "
+    "bundle_runner: refused in CI, a check or a delegated session; it is no evidence; "
     "the gate is `bash scripts/check.sh --bundle`\n"
 )
 _CLOSED = False
 
 
 def _blocked() -> bool:
-    # Non-empty, same rule as CI: an empty value is not a check.
-    if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+    # Non-empty, same rule as CI: an empty value is not a check. An agent that a check starts has none of the check's
+    # variables (tools/agent_task.py takes them away), only the mark of a delegated session.
+    if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS") or os.environ.get("HOH_DELEGATED_TASK"):
         return True
     return any(os.environ.get(name) for name in CHECK_VARIABLES)
 
@@ -365,10 +366,6 @@ def _drop_log(log_dir: Path) -> None:
 def finish(done: list[Mod], began: float, log_dir: Path, planned: dict[str, str], start: Path, list_ids: list[str] | None) -> int:
     if _SIGNAL is not None:
         die(_SIGNAL)
-    for sig in HANDLED:
-        signal.signal(sig, signal.SIG_DFL)
-    if _SIGNAL is not None:
-        die(_SIGNAL)
     now, _texts, refusal = collect(start)
     code, reasons = judge(planned, None if refusal is not None else now, done, list_ids)
     if refusal is not None:
@@ -382,7 +379,7 @@ def finish(done: list[Mod], began: float, log_dir: Path, planned: dict[str, str]
         emit("FAILED (" + ", ".join(reasons) + ")")
     _drop_log(log_dir)
     if code < 0:
-        die(-code)
+        die(-code if _SIGNAL is None else _SIGNAL)
     return code
 def cancel(running: dict[str, Mod], done: list[Mod], sig: int) -> None:
     if sig != signal.SIGINT or sig in _IGN:
@@ -441,8 +438,6 @@ def run(start_arg: str, jobs: int) -> int:
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     log_dir = Path(tempfile.mkdtemp(prefix="hoh-bundle-runner-"))
     emit(f"bundle_runner: logs in {log_dir}")
-    for sig in HANDLED:
-        signal.signal(sig, _on_signal)
     pid = _fork(_argv("list", start_arg, "", log_dir), log_dir / "list.log")
     if pid is None:
         cancel({}, [], _SIGNAL or signal.SIGINT)
@@ -489,10 +484,18 @@ def main(argv: list[str]) -> int:
         jobs = job_count()
     except SystemExit as exc:
         return int(exc.code)
+    # From here to the last notice a signal is only noted: whatever ends the run, the notice is the last thing said.
+    for sig in HANDLED:
+        signal.signal(sig, _on_signal)
     _open_notice()
     try:
-        return run(start_arg, jobs)
-    finally:
-        _close_notice()
+        code = run(start_arg, jobs)
+    except Exception:
+        traceback.print_exc()
+        code = 1
+    _close_notice()
+    if _SIGNAL is not None:
+        die(_SIGNAL)
+    return code
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))

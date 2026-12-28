@@ -28,6 +28,7 @@ JOBS_MESSAGE = "bundle_runner: HOH_BUNDLE_JOBS is not a positive integer\n"
 _NOT_A_RUN = (
     "CI",
     "GITHUB_ACTIONS",
+    "HOH_DELEGATED_TASK",
     "HOH_EVIDENCE_DIR",
     "HOH_CHECK_ID",
     "HOH_CANDIDATE_ID",

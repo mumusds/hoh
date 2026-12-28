@@ -21,6 +21,7 @@ RUNNER = ROOT / "tools" / "bundle_runner.py"
 _NOT_A_RUN = (
     "CI",
     "GITHUB_ACTIONS",
+    "HOH_DELEGATED_TASK",
     "HOH_EVIDENCE_DIR",
     "HOH_CHECK_ID",
     "HOH_CANDIDATE_ID",

@@ -3857,12 +3857,12 @@ fn low21_r_100_world_processes_match_the_root_by_path_component_and_an_unresolva
     let mut children = Children(Vec::new());
     for (name, arg0, cwd, theirs) in cases {
         let child = std::process::Command::new("/bin/sleep")
-            .arg0(arg0)
+            .arg0(&arg0)
             .arg("30")
             .current_dir(cwd)
             .stdin(std::process::Stdio::null())
             .spawn()?;
-        shows_its_command_line(&child)?;
+        let child = shown(child, &[OsStr::new(&arg0), OsStr::new("30")])?;
         children.0.push((name, theirs, child));
     }
     std::fs::remove_dir(&removed)?;
@@ -3948,7 +3948,7 @@ fn low21_r_200_a_host_is_the_worlds_by_the_bytes_of_its_canonical_path() -> R {
         "the two render alike"
     );
     let host_like = |project: &Path| {
-        std::process::Command::new("/usr/bin/yes")
+        let child = std::process::Command::new("/usr/bin/yes")
             .arg0(world::HOH)
             .arg("__host")
             .arg(project)
@@ -3956,15 +3956,20 @@ fn low21_r_200_a_host_is_the_worlds_by_the_bytes_of_its_canonical_path() -> R {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .spawn()
+            .spawn()?;
+        shown(
+            child,
+            &[
+                OsStr::new(world::HOH),
+                OsStr::new("__host"),
+                project.as_os_str(),
+            ],
+        )
     };
     // Dropped before the world (declared after it): never left for the world's stop.
     let mut children = OwnChildren(Vec::new());
     children.0.push(host_like(&lossy)?);
     children.0.push(host_like(&canonical)?);
-    for child in &children.0 {
-        shows_its_command_line(child)?;
-    }
     let (twin, exact) = (children.0[0].id(), children.0[1].id());
     let mut wrong = Vec::new();
     let hosts = world.hosts()?;
@@ -4019,17 +4024,62 @@ fn ended_within(
     }
 }
 
-/// Waits until `/proc` shows the command line of `child`, just started: `spawn` returns while the kernel is still
-/// setting the new program up, and `/proc/<pid>/cmdline` is empty until it has (seen up to 53 ms with the CPUs taken).
-/// A listing by command line made meanwhile misses the process (FLAKE-139).
-fn shows_its_command_line(child: &std::process::Child) -> R {
-    let end = Instant::now() + Duration::from_secs(10);
-    while std::fs::read(format!("/proc/{}/cmdline", child.id()))?.is_empty() {
-        if Instant::now() >= end {
-            return Err(format!("process {} shows no command line", child.id()).into());
-        }
-        std::thread::sleep(Duration::from_millis(1));
+/// `child`, just started with the command line `argv`, once `/proc` shows exactly that. `spawn` returns while the kernel
+/// is still setting the new program up: until it has, `/proc/<pid>/cmdline` is empty (seen up to 53 ms with the CPUs
+/// taken) or still the parent's, and a listing by command line misses the process (FLAKE-139, M4CIF-R-102). A child
+/// that never shows it is killed and waited for (M4CIF-R-103).
+fn shown(child: std::process::Child, argv: &[&OsStr]) -> R<std::process::Child> {
+    shown_within(child, argv, Duration::from_secs(10))
+}
+
+/// [`shown`], waiting at most `bound`.
+fn shown_within(
+    mut child: std::process::Child,
+    argv: &[&OsStr],
+    bound: Duration,
+) -> R<std::process::Child> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut wanted = Vec::new();
+    for arg in argv {
+        wanted.extend_from_slice(arg.as_bytes());
+        wanted.push(0);
     }
+    let end = Instant::now() + bound;
+    let wrong = loop {
+        match std::fs::read(format!("/proc/{}/cmdline", child.id())) {
+            Ok(line) if line == wanted => return Ok(child),
+            Ok(line) if Instant::now() >= end => {
+                break format!("its command line is {:?}", String::from_utf8_lossy(&line));
+            }
+            Ok(_) => std::thread::sleep(Duration::from_millis(1)),
+            Err(e) => break e.to_string(),
+        }
+    };
+    let _ = child.kill();
+    child.wait()?;
+    Err(format!("process {}, just started: {wrong}", child.id()).into())
+}
+
+/// M4CIF-R-102, -103: a process that shows another command line than its own is not taken as ready, and is ended.
+#[test]
+fn m4cif_r103_a_child_that_never_shows_its_command_line_is_ended() -> R {
+    let child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .stdin(std::process::Stdio::null())
+        .spawn()?;
+    let pid = child.id();
+    let argv = [OsStr::new("/bin/sleep"), OsStr::new("31")];
+    let got = shown_within(child, &argv, Duration::from_millis(100));
+    let said = got
+        .err()
+        .ok_or("another command line was taken")?
+        .to_string();
+    assert!(said.contains("sleep\\030"), "{said}");
+    assert_eq!(
+        hoh_agents::identity::start_id(pid)?,
+        None,
+        "the child was not ended"
+    );
     Ok(())
 }
 
@@ -4100,8 +4150,7 @@ fn yes_with(argv: &[&OsStr], cwd: &std::path::Path) -> R<std::process::Child> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()?;
-    shows_its_command_line(&child)?;
-    Ok(child)
+    shown(child, argv)
 }
 
 /// A Python program of this test with the command line `hoh __host <project>`: Python runs `cwd/__host`, which is
