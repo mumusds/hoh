@@ -7594,7 +7594,7 @@ class BackfillRelease(unittest.TestCase):
         def sub(name,project,launch,**kw):
             calls.append((name,launch,kw['kill_it'],kw['deadline']))
             return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':'d'},'host_down':True,'resources_ended':True}
-        # Clones of no probe and no facility: their release clauses are test_m4measure_s4.py's (S2D-R8).
+        # Clones of no probe and no facility: their release clauses are test_m4measure_s4_facts.py's (S2D-R8).
         with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub),\
              mock.patch.object(backfill.scale_judge,'unpassed',return_value=[]):
             self.assertEqual(backfill.release_phase(ev,500,lambda t:None),0)
@@ -8114,7 +8114,7 @@ class CloneProject(unittest.TestCase):
         def sub(name,project,launch,**kw):
             calls.append((name,kw['rebind'],kw['fixture_root'],kw['helper']))
             return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':'d'},'host_down':True,'resources_ended':True}
-        # Clones of no probe and no facility: their release clauses are test_m4measure_s4.py's (S2D-R8).
+        # Clones of no probe and no facility: their release clauses are test_m4measure_s4_facts.py's (S2D-R8).
         with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub),\
              mock.patch.object(backfill.scale_judge,'unpassed',return_value=[]):
             self.assertEqual(backfill.release_phase(ev,500,lambda t:None),0)
@@ -8161,7 +8161,7 @@ class OutboxInvariants(unittest.TestCase):
         # What the candidate's runner does with a run.started notice it takes (RunnerJob::Ack).
         self.write(db,f"UPDATE outbox SET state='ACKED',next_retry_at=NULL WHERE message_id='{self.NOTICE}'")
     def disagree(self,db):
-        """A run, the receipts and an outbox payload that are no longer the fixture's (test_m4measure_s4.py)."""
+        """A run, the receipts and an outbox payload that are no longer the fixture's (test_m4measure_s4_facts.py)."""
         self.write(db,"UPDATE runs SET state='BLOCKED', blocked_reason='x'","DELETE FROM receipts",
                    "UPDATE outbox SET payload_json='{}' WHERE message_id='R/m2'")
     def check(self,helper,project,db,readback,before):
