@@ -1307,10 +1307,17 @@ impl Store {
     pub fn open_with_migration_fault(
         path: &Path,
         options: Options,
-        _version: i64,
-        _fault: &str,
+        version: i64,
+        fault: &str,
     ) -> Result<Store, PersistError> {
-        Self::open(path, options)
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|e| PersistError::Storage(e.to_string()))?;
+        let scripts: Vec<_> = MIGRATIONS
+            .iter()
+            .map(|&(v, sql)| (v, format!("{sql}{}", if v == version { fault } else { "" })))
+            .collect();
+        let migrations: Vec<_> = scripts.iter().map(|(v, sql)| (*v, sql.as_str())).collect();
+        Self::open_inner(path, options, &mountinfo, &migrations, &|| {})
     }
 
     /// `after_check` runs right after the location check (tests swap the path there).
