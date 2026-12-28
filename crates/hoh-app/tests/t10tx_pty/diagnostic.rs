@@ -5,7 +5,7 @@ use super::*;
 use hoh_core::public_output::PublicKind;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-const MIB: usize = 1024 * 1024;
+pub(super) const MIB: usize = 1024 * 1024;
 const N: usize = 9600;
 
 fn start_tick(pid: u32) -> R<u64> {
@@ -36,7 +36,7 @@ fn rss(pid: u32, tick: u64) -> R<usize> {
     Ok(kib * 1024)
 }
 
-fn resident(trace: &[String]) -> R<Vec<usize>> {
+pub(super) fn resident(trace: &[String]) -> R<Vec<usize>> {
     let mut last = None;
     for s in trace {
         if let Some(rest) = s.strip_prefix("queue ") {
@@ -292,7 +292,7 @@ fn other_views(case: &Case<'_>, s: &mut Session, checkpoints: &mut Vec<usize>) -
 
 /// Incremental terminal replay keeps the observation cost per key
 /// independent of the bytes sent while reaching the preceding pages.
-fn page_until(s: &mut Session, needle: &str, key: &[u8]) -> R<String> {
+pub(super) fn page_until(s: &mut Session, needle: &str, key: &[u8]) -> R<String> {
     let mut parser = vt100::Parser::new(
         std::num::NonZeroU16::new(30).ok_or("rows")?,
         std::num::NonZeroU16::new(100).ok_or("cols")?,
