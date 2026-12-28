@@ -1224,6 +1224,16 @@ fn busy_a_host_started_under_another_processs_write_lock_refuses_within_its_busy
 #[test]
 fn migration_a_database_of_a_newer_binary_is_refused_with_78_naming_both_versions_and_left_as_it_was()
 -> R {
+    newer_database_refused()
+}
+
+/// The release row of the same refusal (M4-T10 S4 R3.2, AC-064-01).
+#[test]
+fn test_064_01_newer_database_refused_78_unchanged() -> R {
+    newer_database_refused()
+}
+
+fn newer_database_refused() -> R {
     let (project, _) = made()?;
     python(
         "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('PRAGMA user_version = 9'); c.commit()",
