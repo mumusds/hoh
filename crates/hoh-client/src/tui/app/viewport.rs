@@ -383,7 +383,7 @@ impl App {
             blocks: self.blocks.layout_version(),
             last: self.run.as_ref().map_or(0, |r| r.last),
             older: self.transcript.older,
-            preview: self.transcript_preview.as_ref().map(|r| r.id),
+            preview: self.transcript_preview.as_ref().map(|(_, row)| row.id),
             own: self.own_texts(),
             icons: self.look.icons,
         };
@@ -683,7 +683,7 @@ impl Index {
             Item::Preview => plain(
                 app.transcript_preview
                     .as_ref()
-                    .map_or(unavailable, |row| row.text.as_str()),
+                    .map_or(unavailable, |(_, row)| row.text.as_str()),
                 0,
             ),
             Item::Notice => {

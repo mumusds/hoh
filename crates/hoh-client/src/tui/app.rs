@@ -2198,7 +2198,8 @@ pub struct App {
     formatted: std::cell::Cell<[usize; 2]>,
     #[cfg(debug_assertions)]
     owner_peaks: std::cell::RefCell<Vec<usize>>,
-    transcript_preview: Option<Row>,
+    /// The text read back of the anchored block, and the version it is (T04PRE-R-400).
+    transcript_preview: Option<(u64, Row)>,
     run: Option<Attached>,
     /// The project's runs, those not ended first and newest first (list_runs, every page).
     runs: Vec<Listed>,
@@ -3960,7 +3961,7 @@ impl App {
 
     /// The anchored block's own view, while nothing else of the transcript draws that block.
     fn preview<'a>(&'a self, own: &'a OwnTexts) -> Option<&'a Row> {
-        let row = self.transcript_preview.as_ref()?;
+        let (_, row) = self.transcript_preview.as_ref()?;
         let id = row.block.as_deref()?;
         let anchored = self.blocks.anchored().as_deref() == Some(id);
         let mut rows = self.messages.iter();
