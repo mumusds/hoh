@@ -678,13 +678,12 @@ def _sampled(files, host, tui):
 
 
 def search_facts(cache) -> dict:
-    """Report searches separately and together with pages, with the cache judge's tie rule."""
+    """Report searches separately and together with every page request, with the cache judge's tie rule."""
     if cache['invalid']:
         return dict(requests=None, in_flight_peak=None, with_pages_in_flight_peak=None, invalid=cache['invalid'])
     search = tui_judge.searches(cache['requests'])
-    pages = [r for r in cache['requests'] if r['kind'] in tui_judge.PAGE_KINDS]
     return dict(requests=len(search), in_flight_peak=tui_judge.in_flight(search)[0],
-                with_pages_in_flight_peak=tui_judge.in_flight(search + pages)[0], invalid=[])
+                with_pages_in_flight_peak=tui_judge.in_flight(tui_judge.paged(cache['requests']))[0], invalid=[])
 
 
 def judged(model, seen, sampled, nonce, witness, inputs=INPUTS) -> dict:
