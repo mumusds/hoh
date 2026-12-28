@@ -278,12 +278,33 @@ class T10S2BR6CPerturb(unittest.TestCase):
         self.assertLess(got['ended_mono_ns']['driver'], got['ended_mono_ns']['proxy'])
 
 
+def transition(loads, times, before, logged=lambda at: at):
+    """One session's logs and independent witness. Only the timed cohorts get ledgers."""
+    import test_m4measure_event as events
+    import test_m4measure_t10 as t10
+    import tui_event
+    narrow = loads['80x24']
+    proxy, driver = t10.paced_run({**loads, '80x24': narrow + times}, before=before, logged=logged, after=events.drawn_on(loads))
+    lines = [r for r in proxy if r['kind'] == 'event']
+    extra = lines[len(narrow):len(narrow) + len(times)]
+    for r in extra:
+        r['kind'] = 'transition'
+    witness = events.marked(proxy, driver)
+    for i, r in enumerate(extra, 1):
+        r.update(kind='event', native=f'00000001-0000-4000-8000-{i:012}', data_sha256=f'{r["event_seq"]:064x}')
+    rows = [dict(seq=r['event_seq'], bytes=r['data_bytes'], **{k: r[k] for k in tui_event.ROW[1:]}) for r in lines]
+    timed = {r['seq']: r for r in witness['rows']}
+    joined = events.stream_of(rows, head=5)['rows']
+    witness['rows'] = [dict(timed.get(r['seq'], r), n=r['n']) for r in joined]
+    return proxy, driver, witness, extra
+
+
 class T10S2CPerturb(unittest.TestCase):
     """The loaded A/B (S2-C): one session and one unpaced pair read from their live journals. The logs
     are test_m4measure_t10.py's: 40 inputs a size, 30 ms apart, each seen after 2 ms, under an event every 25 ms."""
 
     def arm(self, capture='on', unpaced=None, session=None, inputs=40, logged=lambda at: at, second=None,
-            wrong_order=False, design='judge', events=120):
+            wrong_order=False, design='judge', events=120, resize=40):
         import test_m4measure_event as t10e
         import test_m4measure_t10 as t10
 
@@ -295,10 +316,12 @@ class T10S2CPerturb(unittest.TestCase):
         # The second size's first unpaced input is its resize, 190 ms before the others.
         early = {size: [t - 250 * MS for t in load] for size, load in loads.items()}
         whole = session or loads
-        runs = {'session': t10.paced_run(whole, before=before, logged=logged, after=t10e.drawn_on(whole)),
+        times = [(7900 + 25 * i) * MS for i in range(resize)]
+        p, d, witness, _ = transition(whole, times, before, logged)
+        runs = {'session': (p, d),
                 'unpaced-1': t10.paced_run(unpaced or early, logged=logged),
                 'unpaced-2': t10.paced_run(second or early, logged=logged)}
-        self.witness = witness = t10e.marked(*runs['session'])
+        self.witness = witness
         with tempfile.TemporaryDirectory(prefix='m4t10c2-') as parent:
             dirs, watches = {}, {}
             for name, (p, d) in runs.items():
@@ -366,6 +389,12 @@ class T10S2CPerturb(unittest.TestCase):
     def test_wrong_path_order(self):
         with self.assertRaisesRegex(tui_perturb.Unusable, 'out-of-order attach'):
             self.arm(wrong_order=True)
+
+    def test_s4_both_arms_require_the_resize_messages(self):
+        for capture in ('on', 'off'):
+            self.arm(capture)
+            with self.subTest(capture=capture), self.assertRaisesRegex(tui_perturb.Unusable, 'RESIZE_MESSAGES'):
+                self.arm(capture, resize=39)
 
     def test_s2c_perturbation_facts_of_the_loaded_scenario(self):
         import test_m4measure_t10 as t10
