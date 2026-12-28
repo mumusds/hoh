@@ -1462,6 +1462,28 @@ class Round(unittest.TestCase):
                 self.assertEqual((rec['status'], rec['reason'], world.field['status']), ('FAIL', 'CLAUSE_NOT_PASS', 'FAIL'))
                 self.assertEqual(rec['failures'], [{'code': 'CLAUSE_NOT_PASS', 'detail': name}])
 
+    def test_s4_a_judged_field_without_a_status_is_a_failure_and_the_round_is_written(self):
+        """T10S4A-R-151: for each judged field; everything else that was seen is in the record."""
+        import collect
+        judges = dict(zip(enospc_round.JUDGED, ('judge_range', 'judge_low_space', 'judge_log_rotation', 'judge_log_failure',
+                                                'judge_reference')))
+        for name, judge in judges.items():
+            for got in ({'failures': []}, {'status': None, 'failures': []}, {'status': '', 'failures': []},
+                        {'status': ['PASS'], 'failures': []}, {}, None, 'PASS'):
+                with self.subTest(name, got=got):
+                    world = World(self)
+                    with mock.patch.object(enospc, judge, return_value=got):
+                        rec = world.round()
+                    self.assertEqual((rec['status'], world.field['status']), ('FAIL', 'FAIL'))
+                    self.assertIn({'code': 'CLAUSE_STATUS_INVALID', 'detail': name}, rec['failures'])
+                    self.assertEqual(rec[name], got)
+                    self.assertTrue(world.field['record'])
+                    if isinstance(got, dict) and 'failures' in got:   # the round went on: its other four judgements are there
+                        self.assertEqual((rec['reason'], rec['not_observed']), ('CLAUSE_STATUS_INVALID', []))
+                        self.assertEqual({rec[n]['status'] for n in judges if n != name}, {'PASS'})
+                    sub = collect._read_subcase(world.ev, world.ev / 'm4/enospc/record.json')
+                    self.assertEqual([f['path'] for f in sub['files']], ['m4/enospc/inputs.json'])
+
     def test_s4_a_round_that_judged_nothing_keeps_no_inputs(self):
         world = World(self)
         world.infra.unlink()
