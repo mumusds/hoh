@@ -706,7 +706,7 @@ def paging_clause(chains, reference, errors, inputs, truncated, runs):
 def decoded_clause(chains, decoded, truncated):
     """Clause (4), "解码descriptor≤500、无全库加载" (S4 R3.9). `decoded`: for each page of `chains`, in order, what the product's
     query function gave for the same request over the stopped clone (`m4_measure stats`): {seqs, next_cursor, watermark,
-    payloads_decoded, fullscan_steps}. A chain's replay is its last page's request again."""
+    descriptors_decoded, fullscan_steps}. A chain's replay is its last page's request again."""
     if truncated is not False:
         return result('FAIL', 'PROBE_TRUNCATED')
     pages = [page for chain in chains for page in chain['pages']]
@@ -715,11 +715,13 @@ def decoded_clause(chains, decoded, truncated):
     for n, (page, got) in enumerate(zip(pages, decoded)):
         if any(got[k] != page[k] for k in ('seqs', 'next_cursor', 'watermark')):
             return result('FAIL', 'DECODED_OTHER_PAGE', page=n)
-        if not _int(got['payloads_decoded']) or got['payloads_decoded'] > DECODED_MAX:
-            return result('FAIL', 'DECODED_OVER', page=n, decoded=got['payloads_decoded'])
+        if not _int(got['descriptors_decoded']) or got['descriptors_decoded'] > DECODED_MAX:
+            return result('FAIL', 'DECODED_OVER', page=n, decoded=got['descriptors_decoded'])
+        if got['descriptors_decoded'] < len(page['seqs']):
+            return result('FAIL', 'DECODED_UNDER', page=n, decoded=got['descriptors_decoded'], items=len(page['seqs']))
         if not _int(got['fullscan_steps']) or got['fullscan_steps'] != 0:
             return result('FAIL', 'DECODED_FULL_SCAN', page=n, steps=got['fullscan_steps'])
-    return result('PASS', pages=len(pages), most=max(got['payloads_decoded'] for got in decoded))
+    return result('PASS', pages=len(pages), most=max(got['descriptors_decoded'] for got in decoded))
 
 
 @_guard

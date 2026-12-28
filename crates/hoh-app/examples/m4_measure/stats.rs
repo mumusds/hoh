@@ -1,7 +1,7 @@
 //! `m4_measure stats --project P --hoh H`: what the product's own query function does for the requests the scale probe
 //! recorded, over the stopped clone P (M4-T10 S4 R3.9). Standard input is a JSON array of them; standard output one array of
 //! an answer for each, in order: the page as the route gives it (`seqs`, `next_cursor`, `watermark`) and the work of its
-//! statements (`payloads_decoded`, `fullscan_steps`). H is the measured `hoh`, the second process of the store's WAL
+//! statements (`descriptors_decoded`, `fullscan_steps`). H is the measured `hoh`, the second process of the store's WAL
 //! self-test. It decides nothing: scripts/product/m4measure/scale_judge.py does.
 
 use super::{Args, R};
@@ -33,13 +33,13 @@ fn answer(reader: &Reader, request: Request) -> R<Value> {
         cursor: request.cursor,
         ..Default::default()
     };
-    let (page, payloads_decoded, fullscan_steps) = reader
+    let (page, descriptors_decoded, fullscan_steps) = reader
         .timeline_page_work("run_timeline", &filter)
         .map_err(|e| format!("{filter:?}: {e:?}"))?;
     let seqs: Vec<i64> = page.items.iter().map(|item| item.seq).collect();
     Ok(
         json!({"seqs": seqs, "next_cursor": page.next_cursor, "watermark": page.watermark,
-              "payloads_decoded": payloads_decoded, "fullscan_steps": fullscan_steps}),
+              "descriptors_decoded": descriptors_decoded, "fullscan_steps": fullscan_steps}),
     )
 }
 

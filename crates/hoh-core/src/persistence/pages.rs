@@ -13,6 +13,8 @@ use sha2::{Digest, Sha256};
 pub(super) struct QueryStats {
     pub(super) rows_read: usize,
     pub(super) payloads_decoded: usize,
+    /// Of these, the ones decoded for a Timeline descriptor; a Run's lifecycle payloads are not (M4-T10 S4 R3.9).
+    pub(super) descriptors_decoded: usize,
     pub(super) vm_steps: u64,
     pub(super) fullscan_steps: u64,
     pub(super) statements: u64,

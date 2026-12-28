@@ -894,6 +894,40 @@ fn s5_fix3_601_limit500_decodes_at_most500_descriptors() -> R {
     Ok(())
 }
 
+/// T10S4A-R-101: a full page of an ended Run decodes its 500 descriptors. The lifecycle payload that says the Run ended
+/// is a payload decoded too, and no descriptor.
+#[test]
+fn s4_a_full_page_of_an_ended_run_decodes_500_descriptors() -> R {
+    let (conn, h) = s5_fix3_session_history(600)?;
+    let ended = json!({"state":"FAILED"});
+    let h = h.max(insert_indexed(
+        &conn,
+        "s4/ended",
+        Some("r1"),
+        "run.result",
+        &ended,
+    )?);
+    let filter = TimelineFilter {
+        run_id: Some("r1".into()),
+        watermark: Some(h),
+        limit: 500,
+        ..Default::default()
+    };
+    let (_, stats) = query_with_stats(&conn, "run_timeline", &filter).expect("page");
+    assert_eq!(stats.payloads_decoded, 501);
+    let reader = crate::persistence::Reader {
+        conn,
+        resource_version: "fixture".into(),
+        #[cfg(debug_assertions)]
+        trace: Default::default(),
+    };
+    let (page, decoded, _) = reader
+        .timeline_page_work("run_timeline", &filter)
+        .expect("page");
+    assert_eq!((page.items.len(), decoded), (500, 500));
+    Ok(())
+}
+
 #[test]
 fn s5_fix3_501_session_window_preserves_the_exact_union() -> R {
     let (conn, mut h) = s5_fix3_session_history(1600)?;

@@ -3512,15 +3512,15 @@ impl Reader {
         timeline::query(&self.conn, route, filter)
     }
 
-    /// [`Reader::timeline_page`] by the same function, and beside it what the statements of that one read did: the
-    /// payloads decoded and the full-scan steps (M4-T10 S4 R3.9).
+    /// [`Reader::timeline_page`] by the same function, and beside it what that one read did: the descriptors
+    /// decoded and its statements' full-scan steps (M4-T10 S4 R3.9).
     pub fn timeline_page_work(
         &self,
         route: &str,
         filter: &TimelineFilter,
     ) -> Result<(TimelinePage, usize, u64), QueryError> {
         let (page, stats) = timeline::query_with_stats(&self.conn, route, filter)?;
-        Ok((page, stats.payloads_decoded, stats.fullscan_steps))
+        Ok((page, stats.descriptors_decoded, stats.fullscan_steps))
     }
 
     /// Read-only paginated evidence query (`/v1/runs/{run_id}/evidence`, CR-028 §2).
