@@ -200,6 +200,9 @@ def _events(both, run, witness, load) -> dict:
                                              run['driver'], run['tui'], run['proxy'], run['boot']), witness, load)
     if 'broken' in got:
         raise Unusable(f'the events: {got["broken"]}')
+    resize = tui_path.resize_load(events, run['samples'], witness)
+    if resize['status'] != 'PASS':
+        raise Unusable(f'the resize: {resize["reason"]}')
     return got
 
 

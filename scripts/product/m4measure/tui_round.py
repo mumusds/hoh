@@ -415,9 +415,11 @@ def pair(this, chain, ledger):
 
 def drive(chain, d, plan, ledger, seen, files, idle_s=IDLE_S, **kw):
     """The scenario t10-block on one attach: its bursts, then its idle window, served as the driver asks for them."""
+    chain.verify_block()
     done = d / 'driver.exit'
     todo = [(f'burst-{size}.json', lambda n=n, size=size: burst(chain, d, size, n, done, seen))
             for n, size in enumerate(judge.TERMINAL_SIZES, 1)]
+    todo.insert(1, ('hold-80x24-1.json', lambda: resize(chain, d, done)))
     todo.append((f'hold-{judge.TERMINAL_SIZES[-1]}-1.json', lambda: idle(chain, d, done, seen, idle_s)))
     attach(chain, d, todo, ledger, seen, files, scenario='t10-block', expectations=plan, **kw)
 
@@ -530,6 +532,22 @@ def burst(chain, d, size, n, done, seen):
             tui_setup.check('burst', done.exists(), 'the burst did not come whole')
             return      # the driver ended first: its own exit says why
         proc.write_json(d / f'burst-{size}.{answer}', {'size': size})
+
+
+def resize(chain, d, done):
+    """After the narrow settle, before any wide search. The proxy alone proves coverage."""
+    answer = {'id': 't10-resize'}
+    before = chain.loaded()
+    limit = Deadline.after(30).earliest(chain.end)
+    for n, count in enumerate((ON_EVENT, 40), 1):
+        hold = d / f'hold-80x24-{n}.json'
+        tui_setup.check('resize', limit.wait(hold.exists, 0.005, until=done.exists).ok
+                        and json.loads(hold.read_bytes()) == answer, 'wrong or missing resize hold')
+        if n == 1:
+            proc.write_json_new(chain.agent / 't10-resize', answer)
+        tui_setup.check('resize', limit.wait(lambda goal=count: chain.loaded() - before >= goal, 0.005, until=done.exists).ok,
+                        'the transition messages did not come whole')
+        proc.write_json(hold.with_suffix('.on'), answer)
 
 
 def idle(chain, d, done, seen, seconds):
@@ -658,22 +676,13 @@ def _sampled(files, host, tui):
 
 
 def search_facts(cache) -> dict:
-    """The host's search requests in tui_path.cache_facts' answer, which no bound of the cache clause counts (Q12: "在途页≤2"
-    is of descriptor and body pages): how many, and the most of them and of the pages in flight at one instant. Reported,
-    never judged."""
+    """Report searches separately and together with pages, with the cache judge's tie rule."""
     if cache['invalid']:
         return dict(requests=None, in_flight_peak=None, with_pages_in_flight_peak=None, invalid=cache['invalid'])
-
-    def peak(rows):
-        # At one instant a start counts before an end, as in the cache clause.
-        level = most = 0
-        for _, _, step in sorted([(r['start_mono_ns'], 0, 1) for r in rows] + [(r['end_mono_ns'], 1, -1) for r in rows]):
-            level += step
-            most = max(most, level)
-        return most
-    search = [r for r in cache['requests'] if r['kind'] == 'other' and r['path'].partition('?')[0].endswith('/search')]
+    search = tui_judge.searches(cache['requests'])
     pages = [r for r in cache['requests'] if r['kind'] in tui_judge.PAGE_KINDS]
-    return dict(requests=len(search), in_flight_peak=peak(search), with_pages_in_flight_peak=peak(search + pages), invalid=[])
+    return dict(requests=len(search), in_flight_peak=tui_judge.in_flight(search)[0],
+                with_pages_in_flight_peak=tui_judge.in_flight(search + pages)[0], invalid=[])
 
 
 def judged(model, seen, sampled, nonce, witness, inputs=INPUTS) -> dict:
@@ -690,6 +699,22 @@ def judged(model, seen, sampled, nonce, witness, inputs=INPUTS) -> dict:
         markers=tui_judge.marker_clause(dict(tui_path.marker_facts(model), nonce=nonce)),
         anchors=tui_judge.anchor_clause(tui_path.anchor_facts(model)),
         cache=dict(tui_path.cache_verdict(model), search=search_facts(tui_path.cache_facts(model))))
+    if not model.invalid:
+        commands = tui_path.command_facts(model)['attempts']
+        out['input']['commands'] = len(commands)
+        if commands and out['input']['status'] == 'PASS':
+            out['input'].update(status='FAIL', reason='TUI_COMMAND')
+        if 'measured' in out['event']:
+            transition = tui_path.resize_load(model.events, model.samples, witness)
+            out['event']['resize'] = transition
+            if transition['status'] != 'PASS' and out['event']['status'] == 'PASS':
+                out['event'].update(status='FAIL', reason=transition['reason'])
+        if inputs == INPUTS:
+            scroll = [s.start for _, group in model.samples for s in group if s.input == 'paced_page']
+            span = scroll[-1] - scroll[0] if scroll else 0
+            out['anchors']['scroll_ns'] = span
+            if span < 60_000_000_000 and out['anchors']['status'] == 'PASS':
+                out['anchors'].update(status='FAIL', reason='SCROLL_SPAN')
     if seen.get('driver_exit') != 0:
         out = {c: dict(v, status='FAIL', reason='DRIVER_EXIT') if v['status'] == 'PASS' else v for c, v in out.items()}
     return out
