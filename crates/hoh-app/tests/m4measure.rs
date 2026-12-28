@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -188,12 +189,31 @@ fn lock_id(path: &Value) -> R<Value> {
     Ok(json!({"dev": file.dev(), "ino": file.ino()}))
 }
 
-/// What the child's wrapper.json must say.
-fn busy_checks(record: &Value, _pair: &Value, cap: f64) -> Value {
+/// A loaded preparation scope refuses every measurement before it tries a lock (`prepare_residue`): the tests that load
+/// one share this, and the busy subcase has it alone.
+static PREPARATIONS: RwLock<()> = RwLock::new(());
+
+/// One poll of a wait for a lock (`locks.POLL`).
+const POLL: f64 = 0.05;
+
+/// What the child's wrapper.json must say: refused by `pair`, the locks the parent holds, after the whole wait and
+/// within the 30 s of the machine's locks. That bounds the wait the wrapper records, not its process, so there is no
+/// grace: 28 refusals of a 3 s cap recorded 2.999 to 3.000 s, and up to 3.003 s with four times the CPUs' load.
+fn busy_checks(record: &Value, pair: &Value, cap: f64) -> Value {
+    let tried = record["admission"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let ours = |lock: &Value| {
+        let held = &pair[lock["lock"].as_str().unwrap_or_default()];
+        held.is_object() && lock["dev"] == held["dev"] && lock["ino"] == held["ino"]
+    };
     json!({
         "reason_busy": record["reason"] == "MEASUREMENT_BUSY",
+        "no_other_class": record.get("classes").is_none_or(Value::is_null),
+        "refused_by_the_held_pair": tried.iter().all(ours)
+            && tried.last().is_some_and(|l| l["acquired_mono"].is_null()),
         "load_started_0": record["load_started"] == 0,
-        "waited_within_cap": record["waited_s"].as_f64().is_some_and(|w| w <= cap + 0.5),
+        "waited_the_cap": record["waited_s"].as_f64().is_some_and(|w| (cap - POLL..=30.0).contains(&w)),
     })
 }
 
@@ -261,6 +281,7 @@ fn m4_busy_counts_only_a_refusal_by_the_pair() -> R {
 
 #[test]
 fn test_064_01_busy() -> R {
+    let _alone = PREPARATIONS.write().unwrap_or_else(PoisonError::into_inner);
     let context = inherited()?;
     let gate = context.as_ref().is_some_and(|c| c["gate"] == true);
     let place = place("busy")?;
@@ -313,6 +334,7 @@ fn test_064_01_busy() -> R {
         "elapsed_within_cap": elapsed <= Duration::from_secs_f64(cap + 10.0),
         "gate_flag": record["gate"] == gate,
         "inherited_context_still_verifies": !gate || inherited()?.is_some(),
+        "no_preparation_beside_it": PREPARATIONS.try_read().is_err(),
     });
     for (name, ok) in more.as_object().ok_or("more")? {
         checks[name] = ok.clone();
@@ -1146,22 +1168,33 @@ struct Prep {
     t: tempfile::TempDir,
     child: std::process::Child,
     done: bool,
+    /// Dropped after its scope has gone (`Drop`).
+    _shared: RwLockReadGuard<'static, ()>,
 }
 
 impl Prep {
     fn start(name: &str, mode: &str, kill_grace: &str) -> R<Prep> {
-        Prep::launch(Prep::dir(name)?, mode, kill_grace)
+        let (t, shared) = Prep::dir(name)?;
+        Prep::launch(t, shared, mode, kill_grace)
     }
 
     /// `<T>` for a test that prepares `<T>/locks` or starts something else before the preparation.
-    fn dir(name: &str) -> R<tempfile::TempDir> {
+    /// It has its share of [`PREPARATIONS`] before anything is timed.
+    fn dir(name: &str) -> R<(tempfile::TempDir, RwLockReadGuard<'static, ()>)> {
+        let shared = PREPARATIONS.read().unwrap_or_else(PoisonError::into_inner);
         let disk = std::fs::canonicalize(repository())?;
-        Ok(tempfile::Builder::new()
+        let t = tempfile::Builder::new()
             .prefix(&format!("m4t03-f1-{name}-"))
-            .tempdir_in(disk.parent().ok_or("the repository has no parent")?)?)
+            .tempdir_in(disk.parent().ok_or("the repository has no parent")?)?;
+        Ok((t, shared))
     }
 
-    fn launch(t: tempfile::TempDir, mode: &str, kill_grace: &str) -> R<Prep> {
+    fn launch(
+        t: tempfile::TempDir,
+        shared: RwLockReadGuard<'static, ()>,
+        mode: &str,
+        kill_grace: &str,
+    ) -> R<Prep> {
         let (w, locks, stub, root) = (
             t.path().join("w"),
             t.path().join("locks"),
@@ -1202,6 +1235,7 @@ impl Prep {
             t,
             child,
             done: false,
+            _shared: shared,
         })
     }
 
@@ -1418,6 +1452,10 @@ fn reap_order(steps: &Value) -> bool {
 #[test]
 fn m4_fixture_prepare_lock_not_inherited() -> R {
     let mut prep = Prep::start("lock", "plain", "5")?;
+    assert!(
+        PREPARATIONS.try_write().is_err(),
+        "a live preparation keeps the busy subcase out"
+    );
     prep.wait_up(&["command", "grandchild"], false)?;
     let rec = prep.record()?;
     let lock = PathBuf::from(rec["lock"]["path"].as_str().ok_or("lock path")?);
@@ -1746,7 +1784,7 @@ fn has_open(pid: u32, path: &Path) -> bool {
 /// prepare_residue, its real wait; no guardian, no load.
 #[test]
 fn m4_fixture_prepare_residue_during_the_lock_wait_busy() -> R {
-    let t = Prep::dir("lockwait")?;
+    let (t, shared) = Prep::dir("lockwait")?;
     let locks = t.path().join("locks");
     let init = Command::new("python3")
         .args([
@@ -1787,7 +1825,7 @@ fn m4_fixture_prepare_residue_during_the_lock_wait_busy() -> R {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    let mut prep = Prep::launch(t, "plain", "5")?;
+    let mut prep = Prep::launch(t, shared, "plain", "5")?;
     prep.wait_up(&["command", "grandchild"], false)?;
     let unit = prep.unit()?;
     let rec = prep.record()?;
