@@ -160,7 +160,10 @@ def main(root, hoh, normal, kill, out, fixture_run=None):
                                         indent=1, default=str) + '\n')
     print(json.dumps({'checks': checks, 'first_ready_s': {n: r.get('first_ready_s') for n, r in records.items()},
                       'kill_ready_s': records.get('backfill-kill', {}).get('kill_ready_s'),
-                      'failures': {n: r['failures'] for n, r in records.items()}, 'closed': closed}, default=str))
+                      'failures': {n: r['failures'] for n, r in records.items()}, 'closed': closed,
+                      # FLAKE-137: how large the gap was that scale.children_gap refused.
+                      'children_largest_gap_ns': None if probe is None else (
+                          probe.children.get('poll') or {}).get('largest_gap_ns')}, default=str))
     assert closed['ok'], closed
     assert checks and all(checks.values()), checks
 
