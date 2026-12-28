@@ -3862,6 +3862,7 @@ fn low21_r_100_world_processes_match_the_root_by_path_component_and_an_unresolva
             .current_dir(cwd)
             .stdin(std::process::Stdio::null())
             .spawn()?;
+        shows_its_command_line(&child)?;
         children.0.push((name, theirs, child));
     }
     std::fs::remove_dir(&removed)?;
@@ -3961,6 +3962,9 @@ fn low21_r_200_a_host_is_the_worlds_by_the_bytes_of_its_canonical_path() -> R {
     let mut children = OwnChildren(Vec::new());
     children.0.push(host_like(&lossy)?);
     children.0.push(host_like(&canonical)?);
+    for child in &children.0 {
+        shows_its_command_line(child)?;
+    }
     let (twin, exact) = (children.0[0].id(), children.0[1].id());
     let mut wrong = Vec::new();
     let hosts = world.hosts()?;
@@ -4013,6 +4017,20 @@ fn ended_within(
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Waits until `/proc` shows the command line of `child`, just started: `spawn` returns while the kernel is still
+/// setting the new program up, and `/proc/<pid>/cmdline` is empty until it has (seen up to 53 ms with the CPUs taken).
+/// A listing by command line made meanwhile misses the process (FLAKE-139).
+fn shows_its_command_line(child: &std::process::Child) -> R {
+    let end = Instant::now() + Duration::from_secs(10);
+    while std::fs::read(format!("/proc/{}/cmdline", child.id()))?.is_empty() {
+        if Instant::now() >= end {
+            return Err(format!("process {} shows no command line", child.id()).into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
 }
 
 /// A world reached through a UTF-8 symlink to a directory whose name holds a byte that is not UTF-8 (as in
@@ -4074,14 +4092,16 @@ fn yes_host(project: &std::path::Path, cwd: &std::path::Path) -> R<std::process:
 fn yes_with(argv: &[&OsStr], cwd: &std::path::Path) -> R<std::process::Child> {
     use std::os::unix::process::CommandExt as _;
     let (arg0, args) = argv.split_first().ok_or("a command line")?;
-    Ok(std::process::Command::new("/usr/bin/yes")
+    let child = std::process::Command::new("/usr/bin/yes")
         .arg0(arg0)
         .args(args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .spawn()?)
+        .spawn()?;
+    shows_its_command_line(&child)?;
+    Ok(child)
 }
 
 /// A Python program of this test with the command line `hoh __host <project>`: Python runs `cwd/__host`, which is
