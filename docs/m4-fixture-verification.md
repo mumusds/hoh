@@ -393,7 +393,7 @@ TUI 内部保留的描述数（≤1000）与正文字节（≤4 MiB）从外面�
 
 **Q6：「初始不回放百万正文」（lead 裁定 S2A-R-104 的说法）。** 附着预算是从附着到第一次稳定屏幕这段时间
 （`attach.start_mono_ns` 到 `attach.stable_mono_ns`，两端都含，按请求开始时刻归入）内的**累计读取**：至多一次 getRun；
-descriptors 页每页 ≤500 项，合计读取 ≤1000 个描述；body 页每页 ≤256 KiB，合计读取 ≤4 MiB 正文字节；任何时刻翻页与搜索合计至多 2 个请求在途。
+descriptors 页每页 ≤500 项，合计读取 ≤1000 个描述；body 页每页 ≤256 KiB，合计读取 ≤4 MiB 正文字节；任何时刻翻页、搜索与读取 Run 输入页（`/inputs`）合计至多 2 个请求在途。
 这段时间里逐出之后再读的页同样计入（第一屏不需要逐出）。超出为 `ATTACH_READS`（写明 run、descriptors 或 body_bytes）。TUI
 实际**保留**的描述数与正文字节（逐出后的峰值）不是这条规则，而是 debug 半边（Q5 (ii)）。事件流上 seq ≤ 附着时 getRun 的水位
 `head_seq` 且带正文（`body_bytes > 0`）的帧是在回放旧正文，一帧即 `INITIAL_REPLAY`；水位之后的实时事件可以带正文，水位之前
@@ -1415,7 +1415,7 @@ start_time、时钟、可执行文件与 cgroup 之后才写这个文件，所�
 **会话。** 场景 `t10-block`，每个尺寸 1000 个定时输入、1300 个计时事件。
 窄屏负载结束后，appender 另发 40 条每秒 40 条的公开消息。它们有单独的编号，不带计时标记。
 收到第三条才允许改变尺寸，收齐后才继续。两条流都要包含这 40 条，代理的转发区间须覆盖尺寸变化从发起到可见的全过程，最长间隙不超过 250 ms。
-两个尺寸的定速翻页从第一次到最后一次至少跨 60 s。搜索与翻页合计的在途峰值不得超过 2。受测 TUI 不发送命令，R5 的 STEER 由另一客户端提交。
+两个尺寸的定速翻页从第一次到最后一次至少跨 60 s。翻页、搜索与读取 Run 输入页合计的在途峰值不得超过 2。受测 TUI 不发送命令，R5 的 STEER 由另一客户端提交。
 最后一个负载之后让 appender 结束，等它的 Attempt `SETTLED`，读一次索引状态，静置
 10.5 s，再读一次。驱动退出后 `tui_bind.bind_run` 绑定并重放（`tui-block-1`），判定只读封存的模型。RSS 采样进程从 TUI 登记起到驱动退出为止。
 
@@ -1463,7 +1463,7 @@ host 的结束有三个答案，只由 `CloneChain.process_ended` 给出：从�
 | `event` | `tui_event.clause`（下文「事件子句」）：每个尺寸的 p95 不超过 500 ms，附 `measured`（发出数、agent 迟到的最大值、结束了事件的帧数、以读取时刻为终点的诊断 p95） |
 | `rss` | `rss_windows` 的两个窗口（下段），再经 `rss_phase_ticks` 与 `judge.rss_bounds`；另记 `events_in_idle`：转发时刻一定在 idle 窗口内（`surely`）与可能在其内（`possibly`）的事件数，按 E7 的 (`since`, `by`] 计，只报告 |
 | `markers`、`anchors` | S2-A 的两个判定函数，nonce 由本轮给出 |
-| `cache` | `cache_verdict` 加 `search`：搜索请求数、搜索的在途峰值、搜索与页合计的在途峰值，合计峰值大于 2 判为 `CACHE_IN_FLIGHT` |
+| `cache` | `cache_verdict` 加 `search`：搜索请求数、搜索的在途峰值、全部分页请求（页、搜索、`/inputs`）合计的在途峰值，合计峰值大于 2 判为 `CACHE_IN_FLIGHT` |
 | `keys` | `tui_keys.clause` 逐尺寸核对 Tool、决策与验收，另记实际 join 次数 |
 | `windows` | 由 W2 独立读取 host 诊断、负载发送与已提交消息 |
 | `detach` | 八次脱离的判定（下文「锁忙时的脱离」） |

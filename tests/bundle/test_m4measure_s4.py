@@ -128,6 +128,15 @@ class Tui(unittest.TestCase):
         search['start_mono_ns'] -= 1
         self.assertEqual(tui_judge.cache_clause(facts)['status'], 'FAIL')
 
+    def test_an_inputs_page_beside_two_pages_counts(self):
+        # T10S4B-R-100: a page of the Run's inputs is a page request too.
+        facts = cache()
+        other = page('other', 40 * MS, 55 * MS, path='/v1/runs/r/inputs?limit=100')
+        facts['requests'].append(other)
+        self.assertEqual(tui_judge.cache_clause(facts)['status'], 'FAIL')
+        other['path'] = '/v1/runs/r/inputs-of-another-kind'
+        self.assertEqual(tui_judge.cache_clause(facts)['status'], 'PASS')
+
     def test_a_measured_tui_command_attempt_fails_even_if_refused(self):
         def submit(p, d):
             events.head_read(p, d)

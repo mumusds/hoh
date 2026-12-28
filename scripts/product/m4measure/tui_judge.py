@@ -427,6 +427,13 @@ def searches(requests):
     return [r for r in requests if r['kind'] == 'other' and r.get('path', '').partition('?')[0].endswith('/search')]
 
 
+def paged(requests):
+    """Every page request of the client (CR-028 §2: 2 page requests in flight): descriptors, bodies, a search, and the
+    Run's inputs (T10S4B-R-100)."""
+    inputs = [r for r in requests if r['kind'] == 'other' and r.get('path', '').partition('?')[0].endswith('/inputs')]
+    return [r for r in requests if r['kind'] in PAGE_KINDS] + searches(requests) + inputs
+
+
 def in_flight(pages):
     # In flight from request start to body end: at equal times a start counts before an end (a page that starts the
     # moment another ends overlaps it), an unended page never leaves.
@@ -471,7 +478,7 @@ def _cache_clause(facts):
             pages.append(r)
     if not any(p['kind'] == 'body' for p in pages):
         return result('FAIL', 'CACHE_UNOBSERVED', what='no body page')
-    peak, at = in_flight(pages + searches(requests))
+    peak, at = in_flight(paged(requests))
     if peak > MAX_IN_FLIGHT_PAGES:
         return result('FAIL', 'CACHE_IN_FLIGHT', in_flight=peak, at_mono_ns=at, limit=MAX_IN_FLIGHT_PAGES)
     window = [r for r in requests if attach['start_mono_ns'] <= r['start_mono_ns'] <= attach['stable_mono_ns']]
