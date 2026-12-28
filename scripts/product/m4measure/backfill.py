@@ -42,6 +42,7 @@ import deadline
 import enospc
 from deadline import Deadline, within
 from owned import Owned, all_ended
+from proc import write_json
 
 POLL_S = 0.05
 FIRST_READY_S = 30.0
@@ -685,6 +686,11 @@ def release_phase(evidence, limit_s, say):
                               out=None, helper=helper, fixture_readback=manifest['readback'], ranges=ranges,
                               deadline=end, rebind=True, fixture_root=fixture['root'],
                               probe=probe if name == 'backfill-normal' else None)
+                compared = rec.get('invariants', {}).pop('compared', None)
+                if compared is not None:   # what its invariants decided from (S4 R1): a file its record names
+                    path = evidence / 'm4/backfill' / f'{name}-inputs.json'
+                    write_json(path, compared)
+                    rec['inputs'] = {'path': collect.relative(evidence, path), 'sha256': collect.sha256_file(path)}
                 collect.bound_json(evidence, evidence / 'm4/backfill' / f'{name}.json', {'backfill': rec})
                 results.append(rec)
                 if rec.get('resources_ended') is not True:

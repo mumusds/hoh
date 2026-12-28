@@ -487,7 +487,7 @@ def invariants(helper, db, objects, manifest_readback, ranges, mode='--immutable
     their new outbox rows and the receipts of those rows listed instead of compared; their events after H listed by
     kind (the total stays in events_after_upgrade_by_kind); the objects their own new events name (`control_objects`)
     left out of the artifacts readback and listed (facts['control']['objects']), their files still compared with
-    their rows. Attempts are never left out."""
+    their rows. Attempts are never left out. facts['compared']: what was held against `manifest_readback`, whole."""
     m = manifest_readback['max_seq']
     named, named_bad = control_objects(helper, db, m, control_runs, mode, objects) if control_runs else ([], [])
     now = fixture_fields(helper, db, objects, m, ranges, mode, control_runs=control_runs,
@@ -524,7 +524,9 @@ def invariants(helper, db, objects, manifest_readback, ranges, mode='--immutable
     facts = {'max_seq_before': m, 'events_after_upgrade_by_kind': added,
              'outbox_rows_before': len(before['outbox']), 'outbox_settled': settled,
              'object_files_after': now['objects']['files'], 'object_files_before': objects_before['files'],
-             'unregistered_after': now['objects']['unregistered']}
+             'unregistered_after': now['objects']['unregistered'],
+             'compared': {'actual': now, 'added': added, 'runs': runs, 'before': before, 'outbox': outbox,
+                          'receipts': receipts}}
     if apart is not None:
         facts['control'] = dict(apart, objects=named)
     return bad, facts
