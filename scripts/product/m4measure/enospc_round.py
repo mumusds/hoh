@@ -75,8 +75,9 @@ def _tree_shas(root: Path) -> dict:
 class Round:
     """The steps in their order, each a method; every resource is a duty of `ledger` before it can exist."""
 
-    def __init__(self, inputs, held, ledger, work, rec):
+    def __init__(self, inputs, held, ledger, work, rec, kept):
         self.inputs, self.held, self.ledger, self.work, self.rec = inputs, held, ledger, work, rec
+        self.kept = kept   # what the judges decide from, for the file beside the record (S4 R1)
         self.project = held.path / 'project'
         self.service = self.handle = self.host = self.host_duty = self.client_duty = None
         self.identity = None     # (pid, start time, boot id) of the round's host
@@ -121,13 +122,14 @@ class Round:
         self.seeded = enospc.seed_logs(self.project / '.hoh', segment=enospc.SEGMENT_BYTES)['files']
         self.trees = self._trees()
         self.registered = self._artifacts()
+        self.kept.update(facts={}, trees={'seeded': self.trees}, registered={'before': self.registered})
         self.watermark = self._select('SELECT coalesce(max(seq), 0) FROM events')[0][0]
 
     def _trees(self):
         return {name: _tree_shas(self.project / '.hoh' / name) for name in ('attempts', 'objects')}
 
     def _compare(self, step):
-        trees = self._trees()
+        trees = self.kept['trees'][step] = self._trees()
         self.rec.setdefault('added', {})[step] = {
             name: sorted(trees[name].keys() - before.keys()) for name, before in self.trees.items()}
         same = {name: before.items() <= trees[name].items() for name, before in self.trees.items()}
@@ -354,6 +356,7 @@ class Round:
         one of the recovered host too, has its file with its bytes."""
         before, after = self.registered, self._artifacts()
         rows = {**after, **before}
+        self.kept['registered']['after'] = after
         trees, same = self._compare('stopped')
         files = trees['objects']
         objects = [{'path': path, 'expected': sha, 'actual': files.get(path.removeprefix('.hoh/objects/'))}
@@ -370,6 +373,7 @@ class Round:
                 _fail(self.rec, f'{name.upper()}_CHANGED', 'stopped')
 
     def _judge(self, name, judge, facts):
+        self.kept['facts'][name] = facts
         self.rec[name] = got = judge(facts)
         self.rec['failures'] += got['failures']
 
@@ -394,6 +398,7 @@ def run(evidence, inputs, bound, field, say) -> None:
 
     rec = {'gate': False, 'mode': 'component', 'status': 'FAIL', 'reason': None, 'host_started': False,
            'failures': [], 'steps': [], 'starts': [], 'reads': [], 'answers': [], 'ready': False}
+    kept = {}
     ledger, stack = Owned('enospc-round'), contextlib.ExitStack()
     work = Deadline(bound.end - CLEANUP_S)
     stopping = False
@@ -403,7 +408,7 @@ def run(evidence, inputs, bound, field, say) -> None:
         else:
             with _on_time(work):
                 held = stack.enter_context(enospc.hold(INFRA, f'round-{inputs["exec_id"]}'))
-                task = Round(inputs, held, ledger, work, rec)
+                task = Round(inputs, held, ledger, work, rec, kept)
             for step in task.steps:
                 if step == task.stop:
                     block_interrupts()
@@ -447,7 +452,7 @@ def run(evidence, inputs, bound, field, say) -> None:
                     rec.update(status='INCOMPLETE', reason='NOT_OBSERVED')
                 else:
                     rec['status'] = 'PASS'
-            _write(Path(evidence), rec, field, say, cleanup)
+            _write(Path(evidence), rec, kept, field, say, cleanup)
         finally:
             try:
                 signal.pthread_sigmask(signal.SIG_SETMASK, mask)
@@ -456,21 +461,26 @@ def run(evidence, inputs, bound, field, say) -> None:
                     raise interrupted
 
 
-def _write(evidence, rec, field, say, bound) -> None:
+def _write(evidence, rec, kept, field, say, bound) -> None:
     """The one writer (D6). A record that cannot be written is said and named in the field, with what was seen."""
-    path = evidence / 'm4/enospc/record.json'
+    path, files = evidence / 'm4/enospc/record.json', []
+    inputs = path.with_name('inputs.json')
     field.update(name='enospc', status=rec['status'], reason=rec['reason'], record=None)
     try:
         with _on_time(bound):
-            collect.bound_json(evidence, path, {'subcase': 'enospc', 'record': rec, 'files': []})
+            if kept:
+                proc.write_json(inputs, kept)   # bound to this run by its digest in the record
+                files.append({'path': collect.relative(evidence, inputs), 'sha256': collect.sha256_file(inputs)})
+            collect.bound_json(evidence, path, {'subcase': 'enospc', 'record': rec, 'files': files})
             field['record'] = {'path': collect.relative(evidence, path), 'sha256': collect.sha256_file(path)}
     except Exception as exc:
         field.update(status='FAIL', reason='RECORD_WRITE', record=None, error=f'{type(exc).__name__}: {exc}', seen=rec)
         # Only this thread's part (proc.write_json); no directory scan and no fallback record.
-        try:
-            path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}.part').unlink(missing_ok=True)
-        except OSError as error:
-            field['part_error'] = str(error)
+        for name in (path.name, inputs.name):
+            try:
+                path.with_name(f'.{name}.{os.getpid()}.{threading.get_ident()}.part').unlink(missing_ok=True)
+            except OSError as error:
+                field['part_error'] = str(error)
         try:
             with _on_time(bound):
                 say(f'warning: m4/enospc/record.json: {type(exc).__name__}: {exc}')
