@@ -486,7 +486,11 @@ def run(evidence, inputs, bound, field, say) -> None:
                 _fail(rec, 'ROUND_STOP', [r['kind'] for r in rec['resources'] if r.get('ended') is not True])
             rec['not_observed'] = [name for name in JUDGED if name not in rec]
             for name in JUDGED:   # T10S4A-R-104: PASS is every clause's own status, not an empty list of failures
-                if name in rec and rec[name]['status'] != 'PASS' and not rec[name]['failures']:
+                got = rec.get(name) if isinstance(rec.get(name), dict) else {}
+                status = got.get('status')
+                if name in rec and not (isinstance(status, str) and status):   # T10S4A-R-151: it judged nothing
+                    _fail(rec, 'CLAUSE_STATUS_INVALID', name)
+                elif name in rec and status != 'PASS' and not got.get('failures'):
                     _fail(rec, 'CLAUSE_NOT_PASS', name)
             if rec.get('private', {}).get('clones', {}).get('enospc', {}).get('registered'):
                 rec['host_started'] = True
