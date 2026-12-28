@@ -1184,6 +1184,33 @@ fn m4t04_pre_r101_a_version_that_never_was_in_the_window_was_seen() -> R {
     Ok(())
 }
 
+/// R-101: an older page brings the block by the version it was left at, though a newer one was seen: it is not the block
+/// that is selected again, the newest version is.
+#[test]
+fn m4t04_pre_r101_an_older_version_that_a_page_brings_selects_nothing() -> R {
+    let rows = (11..=30).map(|n| block_event(n, &format!("b{n}"), &format!("row {n}")));
+    let (_dir, mut app, peer) = waiting(1, vec![], 30)?;
+    let _old = asked(&peer)?;
+    app.reset_blocks();
+    let mut came_back = window(30, rows.collect());
+    came_back.older = true;
+    app.install_window(came_back);
+    palette(&mut app, Action::Timeline);
+    let query = app.take_pending_timeline_read().ok_or("no read")?;
+    app.apply_timeline_read(&query, Ok(timeline("b10", 91..=91)?));
+    app.key(key(KeyCode::Esc));
+    let _ = screen(&app, 120, 30);
+    app.key(key(KeyCode::PageUp));
+    let query = app.history_query().ok_or("the scene: an older page")?;
+    let items = vec![block_event(10, "b10", "STALE body")];
+    app.install_history(json!({"items":items,"next_cursor":null}), &query);
+    assert_eq!(app.blocks.version("b10"), Some(10), "the scene");
+    assert!(!app.anchor_back() && app.blocks.anchor().is_none());
+    let mark = app.transcript.bookmark.as_ref();
+    assert_eq!(mark.map(|mark| mark.version), Some(91));
+    Ok(())
+}
+
 /// The view of the block that was read back leaves when a newer version of it comes: its old text is not drawn again
 /// once that version's row left the window.
 #[test]
@@ -1198,6 +1225,20 @@ fn m4t04_pre_r101_the_text_read_back_is_not_drawn_after_a_newer_version_came() -
     assert!(!app.transcript.has(51), "the scene: #51 left");
     assert_eq!(app.blocks.version("b10"), Some(51));
     assert!(!shown(&app).contains("STALE"), "{}", shown(&app));
+    Ok(())
+}
+
+/// R-101: the bookmark is of one Run. When another is attached nothing is selected in it and nothing is read for it.
+#[test]
+fn m4t04_pre_r101_another_run_ends_the_bookmark() -> R {
+    let (_dir, mut app, peer) = waiting(1, vec![block_event(7, "b7", "seven")], 20)?;
+    let _held = asked(&peer)?;
+    app.attach("S", "S");
+    let mut other = block_event(5, "s5", "of S");
+    other["run_id"] = json!("S");
+    app.install_window(window(9, vec![other]));
+    asks_nothing(&mut app, &peer, 50);
+    assert!(app.transcript.bookmark.is_none() && app.blocks.anchor().is_none());
     Ok(())
 }
 
@@ -1277,6 +1318,21 @@ fn m4t04_pre_r103_a_bad_page_is_no_answer_and_a_valid_one_without_the_block_is()
         }
     }
     assert!(red.is_empty(), "T04PRE-R-103:\n{}", red.join("\n"));
+    Ok(())
+}
+
+/// R-103: the judge does not lean on what the read refuses before it: an event of another Run is no answer.
+#[test]
+fn m4t04_pre_r103_the_judge_knows_the_run_by_itself() -> R {
+    let (_dir, mut app, peer) = waiting(1, vec![block_event(7, "b7", "seven")], 20)?;
+    let _held = asked(&peer)?;
+    let mark = app.transcript.bookmark.clone().ok_or("no bookmark")?;
+    let mut event = block_event(10, "b10", "of S");
+    event["run_id"] = json!("S");
+    let page = json!({"items":[event],"watermark":10,"next_cursor":null});
+    assert!(app.anchor_read(&mark, Ok(page)).is_some(), "it is said");
+    assert!(app.blocks.anchor().is_none());
+    assert_eq!(app.transcript.bookmark.as_ref(), Some(&mark));
     Ok(())
 }
 
@@ -1488,20 +1544,33 @@ fn m4t04_pre_r102_a_timeline_answer_after_the_page_was_left_moves_nothing_of_the
         (true, Some(false)),
     ] {
         let what = format!("covered {covered}, seek {seek:?}");
-        let (_dir, mut app) = app()?;
-        let rows = (101..=200).map(|n| block_event(n, &format!("b{n}"), &format!("row {n}")));
-        app.install_window(window(200, rows.collect()));
-        let _ = screen(&app, 120, 30);
-        palette(&mut app, Action::Timeline);
-        let mut query = app.take_pending_timeline_read().ok_or("no read")?;
-        if let Some(older) = seek {
-            // The page key at the edge of a first page asks for the one on that side.
-            app.apply_timeline_read(&query, Ok(timeline("", 150..=150)?));
-            super::timeline_view::tests::anchor::queue_seek(&mut app, older);
-            query = app.take_pending_timeline_read().ok_or("no page read")?;
-            assert!(query.seek.is_some(), "the scene: a page read");
-        }
-        let _ = screen(&app, 120, 30);
+        let on_page = || -> R<_> {
+            let (dir, mut app) = app()?;
+            let rows = (101..=200).map(|n| block_event(n, &format!("b{n}"), &format!("row {n}")));
+            app.install_window(window(200, rows.collect()));
+            let _ = screen(&app, 120, 30);
+            palette(&mut app, Action::Timeline);
+            let mut query = app.take_pending_timeline_read().ok_or("no read")?;
+            if let Some(older) = seek {
+                // The page key at the edge of a first page asks for the one on that side.
+                app.apply_timeline_read(&query, Ok(timeline("", 150..=150)?));
+                super::timeline_view::tests::anchor::queue_seek(&mut app, older);
+                query = app.take_pending_timeline_read().ok_or("no page read")?;
+                assert!(query.seek.is_some(), "the scene: a page read");
+            }
+            let _ = screen(&app, 120, 30);
+            Ok((dir, app, query))
+        };
+        // The same answer when the page was not left.
+        let (_dir, mut stayed, query) = on_page()?;
+        stayed.apply_timeline_read(&query, Ok(timeline("", 101..=200)?));
+        let list = |app: &App| -> Vec<String> {
+            let rows = screen(app, 120, 30).into_iter();
+            rows.filter(|row| row.contains("listed ")).collect()
+        };
+        let listed = list(&stayed);
+        assert!(listed.len() > 5, "the scene: {listed:?}");
+        let (_dir, mut app, query) = on_page()?;
         app.key(key(KeyCode::Esc));
         assert!(!app.timeline_active());
         let _ = screen(&app, 120, 30);
@@ -1524,7 +1593,7 @@ fn m4t04_pre_r102_a_timeline_answer_after_the_page_was_left_moves_nothing_of_the
         }
         let scroll = (app.body_scroll, app.scroll_doc);
         assert!(scroll.0 > 0, "the scene: older rows are read");
-        app.apply_timeline_read(&query, Ok(timeline("", 190..=200)?));
+        app.apply_timeline_read(&query, Ok(timeline("", 101..=200)?));
         assert_eq!((app.body_scroll, app.scroll_doc), scroll, "{what}");
         assert_eq!(app.reading_bounds(), place, "{what}");
         if covered {
@@ -1536,11 +1605,7 @@ fn m4t04_pre_r102_a_timeline_answer_after_the_page_was_left_moves_nothing_of_the
             "{what}"
         );
         palette(&mut app, Action::Timeline);
-        assert!(
-            shown(&app).contains("listed 200"),
-            "{what}\n{}",
-            shown(&app)
-        );
+        assert_eq!(list(&app), listed, "{what}");
     }
     Ok(())
 }
@@ -1548,19 +1613,30 @@ fn m4t04_pre_r102_a_timeline_answer_after_the_page_was_left_moves_nothing_of_the
 /// R-102: the descriptors of an answer nobody looks at make their room far from the rows that are read.
 #[test]
 fn m4t04_pre_r102_the_room_for_a_page_that_is_not_shown_is_not_the_rows_that_are_read() -> R {
-    let (_dir, mut app, _) = reader(0, "b190")?;
-    palette(&mut app, Action::Timeline);
-    let query = app.take_pending_timeline_read().ok_or("no read")?;
-    app.key(key(KeyCode::Esc));
-    for _ in 0..5 {
-        let _ = screen(&app, 120, 30);
-        app.key(key(KeyCode::PageUp));
+    for covered in [false, true] {
+        let (_dir, mut app, _) = reader(0, "b190")?;
+        palette(&mut app, Action::Timeline);
+        let query = app.take_pending_timeline_read().ok_or("no read")?;
+        app.key(key(KeyCode::Esc));
+        for _ in 0..5 {
+            let _ = screen(&app, 120, 30);
+            app.key(key(KeyCode::PageUp));
+        }
+        let read = body_rows(&screen(&app, 120, 30));
+        assert!(read.iter().any(|row| row.ends_with("row 101")), "{read:?}");
+        if covered {
+            app.key(key(KeyCode::Tab));
+            app.key(key(KeyCode::Char('f')));
+            assert!(app.blocks.fullscreen().is_some(), "the scene");
+            let _ = screen(&app, 120, 30);
+        }
+        app.apply_timeline_read(&query, Ok(timeline("", 181..=200)?));
+        assert!(app.transcript_high_water().0 <= 100, "the bound");
+        if covered {
+            app.key(key(KeyCode::Esc));
+        }
+        assert_eq!(body_rows(&screen(&app, 120, 30)), read, "{covered}");
     }
-    let read = body_rows(&screen(&app, 120, 30));
-    assert!(read.iter().any(|row| row.ends_with("row 101")), "{read:?}");
-    app.apply_timeline_read(&query, Ok(timeline("", 181..=200)?));
-    assert_eq!(body_rows(&screen(&app, 120, 30)), read);
-    assert!(app.transcript_high_water().0 <= 100, "the bound");
     Ok(())
 }
 
