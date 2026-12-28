@@ -2873,6 +2873,7 @@ impl App {
     /// Bind the shell to run `run_id`, shown as `label`.
     pub fn attach(&mut self, run_id: &str, label: &str) {
         self.pages = Default::default();
+        let again = self.attached_run_id() == Some(run_id);
         self.run = Some(Attached {
             snapshot: Value::Null,
             mode: self.mode.clone(),
@@ -2916,9 +2917,12 @@ impl App {
         self.pop_layer(Layer::RunPicker);
         self.go_to_end();
         self.transcript.echoes.clear();
-        // Another Run: none of the former's blocks, layers, search or jobs (DC-T05S5A-FIX1 rule 2).
+        // Another Run: none of the former's blocks, layers, search or jobs (DC-T05S5A-FIX1 rule 2). The same one again
+        // is a renewed attachment: the bookmark waits on, and may be read once more (T04PRE-R-155).
         self.reset_blocks();
+        let mark = self.transcript.bookmark.take().filter(|_| again);
         self.transcript = Default::default();
+        self.transcript.bookmark = mark;
         self.account();
     }
 
