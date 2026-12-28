@@ -2346,9 +2346,12 @@ class Phase(unittest.TestCase):
         self.assertFalse((world.ev / 'm4/enospc').exists())
 
     def phase(self, world, **bad):
-        """The real release_phase, its two clones' subcases stood in. (its code, its summary)"""
+        """The real release_phase, its two clones' subcases stood in; no probe ran, so of its release clauses only the
+        round's counts here. (its code, its summary)"""
         import backfill
         import collect
+        import scale_judge
+        unpassed = scale_judge.unpassed
 
         def sub(name, project, launch, **kw):
             del project, launch, kw
@@ -2356,7 +2359,8 @@ class Phase(unittest.TestCase):
             return {'clone': name, 'status': 'PASS', 'reason': None, 'failures': [], 'index': {'digest': 'd'},
                     'host_down': True, 'resources_ended': True, **(bad if name == 'backfill-kill' else {})}
         try:
-            with mock.patch.object(backfill, 'subcase', side_effect=sub):
+            with mock.patch.object(backfill, 'subcase', side_effect=sub), \
+                    mock.patch.object(scale_judge, 'unpassed', lambda _clauses, field: unpassed({}, field)):
                 rc = backfill.release_phase(world.ev, 500, world.said.append)
         finally:
             summary = collect.read_bound(world.ev, world.ev / 'm4/backfill/phase.json')['backfill_phase']
@@ -2556,9 +2560,11 @@ class StepTimes(unittest.TestCase):
         self.assertAlmostEqual(sum(steps.spans.values()), steps.last - steps.started, delta=0.001)
 
     def phase(self, **kill):
-        """The phase's summary over two stood-in clones with all their steps, the kill clone's changed by `kill`."""
+        """The phase's summary over two stood-in clones with all their steps, the kill clone's changed by `kill`. Its
+        release clauses, of no probe and no facility, are left out."""
         import backfill
         import collect
+        import scale_judge
         world = World(self)
         world.infra.unlink()
 
@@ -2569,7 +2575,8 @@ class StepTimes(unittest.TestCase):
             steps.update({'other': 0.0, 'integrity': 1.5, 'readback': 2.25, **(kill if name == 'backfill-kill' else {})})
             return {'clone': name, 'status': 'PASS', 'reason': None, 'failures': [], 'index': {'digest': 'd'},
                     'host_down': True, 'resources_ended': True, 'steps_s': steps}
-        with mock.patch.object(backfill, 'subcase', side_effect=sub):
+        with mock.patch.object(backfill, 'subcase', side_effect=sub), \
+                mock.patch.object(scale_judge, 'unpassed', return_value=[]):
             self.assertEqual(backfill.release_phase(world.ev, 500, lambda text: None), 0)
         return collect.read_bound(world.ev, world.ev / 'm4/backfill/phase.json')['backfill_phase']
 

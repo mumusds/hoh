@@ -238,6 +238,16 @@ def fixture_counts(rb):
 
 
 @_guard
+def unpassed(clauses, enospc_round):
+    """S2D-R8: [what of the backfill phase's release clauses is not PASS], from the scale record's clauses and the ENOSPC
+    round's field. The early `backfill` clause is not one: it is judged from the phase's own record (phases.py)."""
+    bad = [f'scale.{name}: {clause.get("reason")}' for name, clause in sorted(clauses.items())
+           if name != 'backfill' and clause.get('status') != 'PASS']
+    if enospc_round.get('status') != 'PASS':
+        bad.append(f'enospc: {enospc_round.get("reason") or "NOT_RUN"}')
+    return bad
+
+
 def backfill_clause(phase, clones, fixture_readback, control):
     """Clause (2). `phase`: m4/phases/backfill.json (elapsed_seconds, limit_seconds); `clones`: {clone name: the
     `backfill` record of m4/backfill/<clone>.json}; `fixture_readback`: the manifest's readback (max_seq = H,
