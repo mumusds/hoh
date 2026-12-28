@@ -28,13 +28,18 @@ class T10S4Explain(unittest.TestCase):
     def setUp(self):
         real = json.loads((FIXTURES / 'explain.json').read_bytes())
         self.register = json.loads((PKG / 'timeline-register.json').read_bytes())
-        encoded = json.dumps(self.register, sort_keys=True, separators=(',', ':')).encode()
+        # The real run: its 13 statements are registered as they were, each with the plan it had.
+        ran = {name: self.register[name] for name in real['plans']}
+        encoded = json.dumps(ran, sort_keys=True, separators=(',', ':')).encode()
         self.assertEqual(hashlib.sha256(encoded).hexdigest(), real['register_sha256'])
+        # The delivered texts' statements came with M4-T07 S5b, after that run: SQLite's plans of them on the shipped schema
+        # (contracts/sql), where the 13 have the real run's plans too.
+        self.assertEqual(sorted(self.register), sorted([*real['plans'], *real['schema_plans']]))
         self.plans = {}
-        for name, lines in real['plans'].items():
+        for name, lines in {**real['plans'], **real['schema_plans']}.items():
             searches = self.register[name]['searches']
             self.plans[name] = [searches[line] if isinstance(line, int) else line for line in lines]
-        original = json.dumps({'plans': self.plans, 'register': self.register}, sort_keys=True) + '\n'
+        original = json.dumps({'plans': {name: self.plans[name] for name in ran}, 'register': ran}, sort_keys=True) + '\n'
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(), real['explain_sha256'])
         self.run_exists = self.plans['RunExists']
 

@@ -45,8 +45,8 @@ it read. Each evaluator returns derive.result(): PASS only when the facts prove 
 missing or malformed fact is FAIL (OBSERVATION_INVALID, SAMPLE_INVALID or the clause's own reason), never a PASS on
 fewer facts; a NaN or an infinity anywhere in an evaluator's input is OBSERVATION_INVALID (S2A-R-109).
 The numbers the spec states are module constants, not parameters. Nothing here registers an obligation:
-derive.REQUIRED keeps TEST-015-05 and TEST-064-02 release None (NOT_DELIVERED), and the detach result is a done_when
-fact that never becomes a test row; every result stays inside m4/tui-block/record.json until S4 wires the clauses.
+t10_rows.py says which clauses of m4/tui-block/record.json pay which release row, and the detach result is a done_when
+fact that never becomes a test row.
 """
 from __future__ import annotations
 import bisect

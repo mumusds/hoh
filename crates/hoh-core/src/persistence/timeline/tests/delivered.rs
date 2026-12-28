@@ -883,3 +883,75 @@ fn s5b_r103_a_cursor_inside_one_ask_neither_skips_nor_repeats() -> R {
     }
     Ok(())
 }
+
+/// T10S4A-R-100 for the branch of the delivered texts: a statement that gives more inputs than the window and the two at
+/// its edges is an error of the store, at the first such row: the work does not grow with the inputs behind it.
+#[test]
+fn s4_a_window_of_delivered_texts_that_gives_more_rows_than_its_bound_is_an_error() -> R {
+    let mut work = Vec::new();
+    for n in [40, 400] {
+        let conn = world()?;
+        let mut h = 0;
+        for i in 0..n {
+            accepted(&conn, &format!("i{i}"), "developer", 7, "a text")?;
+            h = delivered(&conn, &format!("i{i}"), "A1")?;
+        }
+        let mut steps = Vec::new();
+        for (run, attempt, session) in [
+            (Some("r1"), Some("A1"), None),
+            (Some("r1"), None, Some("s")),
+            (None, None, Some("s")),
+        ] {
+            for descending in [false, true] {
+                let filter = TimelineFilter {
+                    attempt_id: attempt.map(str::to_owned),
+                    session_id: session.map(str::to_owned),
+                    descending,
+                    ..Default::default()
+                };
+                let window = |limit: i64| {
+                    let mut stats = QueryStats::default();
+                    let run = run.map(str::to_owned);
+                    let mut texts = Deliveries::new(&filter, run.clone(), 1, h, None);
+                    let args: Vec<SqlValue> = vec![
+                        1.into(),
+                        0.into(),
+                        h.into(),
+                        1.into(),
+                        run.into(),
+                        filter.attempt_id.clone().into(),
+                        SqlValue::Null,
+                        SqlValue::Null,
+                        SqlValue::Null,
+                        filter.session_id.clone().into(),
+                        SqlValue::Null,
+                        SqlValue::Null,
+                        h.into(),
+                        limit.into(),
+                    ];
+                    let got = delivered_window(&conn, &mut texts, &args, limit, 1..=h, &mut stats);
+                    (got.map(|(rows, _)| rows.len()), stats.vm_steps)
+                };
+                // The two at the edges are more than the window: exactly as many as it may give are taken.
+                assert_eq!(
+                    window(n - 2).0.expect("a full window"),
+                    n as usize,
+                    "{filter:?}"
+                );
+                // SQLite reads a negative LIMIT as none: the statement has lost its bound.
+                let (got, vm_steps) = window(-3);
+                assert!(
+                    matches!(got, Err(PersistError::IntegrityViolation(_))),
+                    "{filter:?}: {got:?}"
+                );
+                steps.push(vm_steps);
+            }
+        }
+        work.push(steps);
+    }
+    assert_eq!(
+        work[0], work[1],
+        "rows past the first one too many were read"
+    );
+    Ok(())
+}

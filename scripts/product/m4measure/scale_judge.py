@@ -102,9 +102,10 @@ PAGE_BODY_BYTES = 256 * 1024
 DECODED_MAX = 500
 # AC-064-01 Then "EXPLAIN用指定索引，无全库加载": every registered statement one timeline request runs (crates/hoh-core/src/
 # persistence/timeline.rs query_in_tx, validate_cross_run, fetch_window; ui.rs status_counted, tail_hidden_counted).
-EXPLAIN_REQUIRED = ('AttemptRun', 'IterationRange', 'IterationRun', 'LegacyIterationRun', 'RunExists', 'ServingGeneration',
-                    'TailKind', 'TailReconcile', 'TailResumed', 'TimelineAttempt', 'TimelineIteration', 'TimelineRun',
-                    'Watermark')
+EXPLAIN_REQUIRED = ('AttemptRun', 'AttemptSessionAfter', 'AttemptSessionBefore', 'AttemptSessionBound', 'AttemptTurn',
+                    'DeliveredInputs', 'DeliveredPayload', 'IterationRange', 'IterationRun', 'LegacyIterationRun', 'RunExists',
+                    'ServingGeneration', 'TailKind', 'TailReconcile', 'TailResumed', 'TimelineAttempt', 'TimelineIteration',
+                    'TimelineRun', 'Watermark')
 # AC-064-01 Then: the error answers of both routes and the missing Run.
 ERRORS = {('project', 'limit0'): (400, 'QUERY_INVALID'), ('project', 'limit501'): (400, 'QUERY_INVALID'),
           ('run', 'limit0'): (404, 'BAD_REQUEST'), ('run', 'limit501'): (404, 'BAD_REQUEST'),

@@ -10,6 +10,85 @@
     ],
     "sql": "SELECT t.run_id FROM attempts a JOIN tasks t USING(task_id) WHERE a.attempt_id=?1 LIMIT 1"
   },
+  "AttemptSessionAfter": {
+    "indexes": [
+      "ui4_events_attempt_seq"
+    ],
+    "searches": [
+      "SEARCH n USING INDEX ui4_events_attempt_seq (generation=? AND attempt_id=? AND seq>? AND seq<?)"
+    ],
+    "sql": "SELECT n.seq,n.session_id FROM ui_event_index n INDEXED BY ui4_events_attempt_seq WHERE n.generation=?1 AND n.attempt_id=?2 AND n.seq>?3 AND n.seq<=?4 AND n.session_id IS NOT NULL ORDER BY n.seq LIMIT 1"
+  },
+  "AttemptSessionBefore": {
+    "indexes": [
+      "ui4_events_attempt_seq"
+    ],
+    "searches": [
+      "SEARCH n USING INDEX ui4_events_attempt_seq (generation=? AND attempt_id=? AND seq<?)"
+    ],
+    "sql": "SELECT n.seq,n.session_id FROM ui_event_index n INDEXED BY ui4_events_attempt_seq WHERE n.generation=?1 AND n.attempt_id=?2 AND n.seq<=?3 AND n.session_id IS NOT NULL ORDER BY n.seq DESC LIMIT 1"
+  },
+  "AttemptSessionBound": {
+    "indexes": [
+      "sqlite_autoindex_attempts_1",
+      "sqlite_autoindex_tasks_1",
+      "events_run_kind",
+      "sqlite_autoindex_ui_event_index_1"
+    ],
+    "searches": [
+      "SEARCH x USING INDEX sqlite_autoindex_attempts_1 (attempt_id=?)",
+      "SEARCH t USING INDEX sqlite_autoindex_tasks_1 (task_id=?)",
+      "SEARCH o USING COVERING INDEX events_run_kind (run_id=? AND kind=? AND seq<?)",
+      "SEARCH b USING INDEX sqlite_autoindex_ui_event_index_1 (generation=? AND seq=?)"
+    ],
+    "sql": "SELECT b.session_id FROM attempts x CROSS JOIN tasks t ON t.task_id=x.task_id CROSS JOIN events o INDEXED BY events_run_kind ON o.run_id=t.run_id AND o.kind='team.session_bound' AND o.seq<=?3 CROSS JOIN ui_event_index b INDEXED BY sqlite_autoindex_ui_event_index_1 ON b.generation=?1 AND b.seq=o.seq WHERE x.attempt_id=?2 AND b.role=t.role AND b.role_epoch=x.role_epoch AND b.session_id IS NOT NULL ORDER BY o.seq LIMIT 1"
+  },
+  "AttemptTurn": {
+    "indexes": [
+      "sqlite_autoindex_attempts_1",
+      "ui_events_task_kind_h",
+      "ui4_events_attempt_seq",
+      "INTEGER PRIMARY KEY"
+    ],
+    "searches": [
+      "SEARCH x USING INDEX sqlite_autoindex_attempts_1 (attempt_id=?)",
+      "SEARCH d USING INDEX ui_events_task_kind_h (generation=? AND task_id=? AND kind=? AND seq<?)",
+      "SEARCH s USING COVERING INDEX ui4_events_attempt_seq (generation=? AND attempt_id=? AND seq>? AND seq<?)",
+      "SEARCH v USING INTEGER PRIMARY KEY (rowid=?)"
+    ],
+    "sql": "SELECT d.input_id,(SELECT s.seq FROM ui_event_index s INDEXED BY ui4_events_attempt_seq JOIN events v ON v.seq=s.seq WHERE s.generation=?1 AND s.attempt_id=d.attempt_id AND s.seq>d.seq AND s.seq<=?3 AND v.kind='attempt.moved' AND json_extract(v.payload_json,'$.to')='RUNNING' ORDER BY s.seq LIMIT 1) FROM attempts x CROSS JOIN ui_event_index d INDEXED BY ui_events_task_kind_h ON d.generation=?1 AND d.task_id=x.task_id AND d.kind='supervisor.allocated' AND d.seq<=?3 WHERE x.attempt_id=?2 AND d.attempt_id=?2 AND d.input_id IS NOT NULL ORDER BY d.seq LIMIT 1"
+  },
+  "DeliveredInputs": {
+    "indexes": [
+      "events_run_kind",
+      "sqlite_autoindex_ui_event_index_1",
+      "ui_events_input_kind_h",
+      "ui4_events_attempt_seq",
+      "sqlite_autoindex_ui_iteration_ranges_2"
+    ],
+    "searches": [
+      "SEARCH o USING INDEX events_run_kind (run_id=? AND kind=? AND seq>? AND seq<?)",
+      "SEARCH l USING COVERING INDEX ui4_events_attempt_seq (generation=? AND attempt_id=? AND seq<?)",
+      "SEARCH b USING COVERING INDEX events_run_kind (run_id=? AND kind=? AND seq<?)",
+      "SEARCH q USING INDEX sqlite_autoindex_ui_event_index_1 (generation=? AND seq=?)",
+      "SEARCH i USING INDEX sqlite_autoindex_ui_event_index_1 (generation=? AND seq=?) LEFT-JOIN",
+      "SEARCH m USING COVERING INDEX ui_events_input_kind_h (generation=? AND input_id=? AND kind=? AND seq<?)",
+      "SEARCH d USING INDEX sqlite_autoindex_ui_event_index_1 (generation=? AND seq=?) LEFT-JOIN",
+      "SEARCH c USING INDEX ui_events_input_kind_h (generation=? AND input_id=? AND kind=? AND seq<?)",
+      "SEARCH s USING COVERING INDEX ui_events_input_kind_h (generation=? AND input_id=? AND kind=? AND seq<?)",
+      "SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN"
+    ],
+    "sql": "SELECT coalesce(i.seq,o.seq),i.run_id,i.iteration_key,r.close_seq,d.attempt_id,i.role,i.role_epoch,o.project_id,coalesce(i.kind,''),q.input_id,d.seq,EXISTS(SELECT 1 FROM ui_event_index s INDEXED BY ui_events_input_kind_h WHERE s.generation=?1 AND s.input_id=q.input_id AND s.kind='supervisor.allocated' AND s.seq<=?13) FROM events o INDEXED BY events_run_kind CROSS JOIN ui_event_index q INDEXED BY sqlite_autoindex_ui_event_index_1 ON q.generation=?1 AND q.seq=o.seq LEFT JOIN ui_event_index i INDEXED BY sqlite_autoindex_ui_event_index_1 ON i.generation=?1 AND i.seq=(SELECT m.seq FROM ui_event_index m INDEXED BY ui_events_input_kind_h WHERE m.generation=?1 AND m.input_id=q.input_id AND m.kind='public.message' AND m.seq<=?13 ORDER BY m.seq LIMIT 1) LEFT JOIN ui_event_index d INDEXED BY sqlite_autoindex_ui_event_index_1 ON d.generation=?1 AND d.seq=(SELECT c.seq FROM ui_event_index c INDEXED BY ui_events_input_kind_h WHERE c.generation=?1 AND c.input_id=q.input_id AND c.kind='input.delivered' AND c.seq<=?13 AND c.attempt_id IS NOT NULL ORDER BY c.seq LIMIT 1) LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key WHERE o.run_id=?15 AND o.kind='input.queued' AND o.seq>=coalesce((SELECT max(b.seq) FROM events b INDEXED BY events_run_kind WHERE b.run_id=?15 AND b.kind='input.queued' AND b.seq<=?2),0) AND o.seq<=CASE WHEN ?6 IS NULL THEN ?3 ELSE min(?3,coalesce((SELECT max(l.seq) FROM ui_event_index l INDEXED BY ui4_events_attempt_seq WHERE l.generation=?1 AND l.attempt_id=?6 AND l.seq<=?13),0)) END ORDER BY o.seq LIMIT ?14+2"
+  },
+  "DeliveredPayload": {
+    "indexes": [
+      "INTEGER PRIMARY KEY"
+    ],
+    "searches": [
+      "SEARCH events USING INTEGER PRIMARY KEY (rowid=?)"
+    ],
+    "sql": "SELECT payload_json FROM events WHERE seq=?1"
+  },
   "IterationRange": {
     "indexes": [
       "sqlite_autoindex_ui_iteration_ranges_2"

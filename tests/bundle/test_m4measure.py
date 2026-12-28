@@ -10627,7 +10627,8 @@ S1_REGISTER={'TimelineRun':{'sql':'SELECT ...','indexes':['ui4_events_run_seq','
              'searches':['SEARCH i USING INDEX ui4_events_run_seq (generation=? AND run_id=? AND seq>? AND seq<?)',
                          'SEARCH e USING INTEGER PRIMARY KEY (rowid=?)']}}
 # T10S1-R-205: every statement one timeline request runs (scale_judge.EXPLAIN_REQUIRED), each with its own index.
-S1_STATEMENTS=('AttemptRun','IterationRange','IterationRun','LegacyIterationRun','RunExists','ServingGeneration','TailKind',
+S1_STATEMENTS=('AttemptRun','AttemptSessionAfter','AttemptSessionBefore','AttemptSessionBound','AttemptTurn','DeliveredInputs',
+               'DeliveredPayload','IterationRange','IterationRun','LegacyIterationRun','RunExists','ServingGeneration','TailKind',
                'TailReconcile','TailResumed','TimelineAttempt','TimelineIteration','TimelineRun','Watermark')
 S1_REGISTER.update({s:{'sql':f'SELECT {s}','indexes':[f'ix_{s}'],'searches':[f'SEARCH t USING INDEX ix_{s} (k=?)']}
                     for s in S1_STATEMENTS if s!='TimelineRun'})
@@ -10932,8 +10933,7 @@ class T10S1Probe(unittest.TestCase):
     REGISTER=dict({'TimelineRun':{'sql':'SELECT run','indexes':['ui4_events_run_seq'],
                                   'searches':['SEARCH i USING INDEX ui4_events_run_seq (generation=? AND run_id=? AND seq>? AND seq<?)']}},
                   **{s:{'sql':f'SELECT {s}','indexes':[f'ix_{s}'],'searches':[f'SEARCH t USING INDEX ix_{s} (k=?)']}
-                     for s in ('AttemptRun','IterationRange','IterationRun','LegacyIterationRun','RunExists','ServingGeneration',
-                               'TailKind','TailReconcile','TailResumed','TimelineAttempt','TimelineIteration','Watermark')})
+                     for s in S1_STATEMENTS if s!='TimelineRun'})
     def golden(self):
         p=tmpdir(self)/'timeline-register.json';p.write_text(json.dumps(self.REGISTER));return p
     def standin(self,script='exec sleep 60'):
