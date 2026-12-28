@@ -139,6 +139,7 @@ class ReleaseClauses(unittest.TestCase):
     """S2D-R8 for backfill: a scale clause or the ENOSPC round that is not PASS fails the phase, its records first. The
     late clause (2), judged from the phase's own record, is in test_m4measure_scale.py."""
     PASSED = {'status': 'PASS', 'reason': None}
+    CLAUSES = ('decoded', 'explain', 'fixture', 'paging', 'query_p95', 'rebuild_control')
 
     def phase(self, clauses=None, field=None, clone=None, finish=None):
         """(exit code, summary, evidence) of the real release_phase over two clones that passed."""
@@ -151,11 +152,13 @@ class ReleaseClauses(unittest.TestCase):
         def ran(_evidence, _inputs, _bound, into, _say):
             into.update(name='enospc', **(field or self.PASSED))
         early = {'fixture': self.PASSED, 'backfill': {'status': 'NOT_RUN', 'reason': 'SOURCE_MISSING'}}
+        late = {name: clause for name, clause in {**dict.fromkeys(self.CLAUSES, self.PASSED), **(clauses or {})}.items()
+                if clause is not None and name != 'fixture'}
         service = types.SimpleNamespace(Backfill=components.BackfillRelease.service())
         with mock.patch.dict(sys.modules, {'private': service}), mock.patch.object(backfill, 'subcase', side_effect=sub), \
                 mock.patch.object(enospc_round, 'run', side_effect=ran), \
                 mock.patch.object(scale_probe, 'release_clauses', return_value=(early, {})), \
-                mock.patch.object(scale_probe, 'clauses', return_value={'paging': self.PASSED, **(clauses or {})}), \
+                mock.patch.object(scale_probe, 'clauses', return_value=late), \
                 mock.patch.object(scale_probe, 'finish', side_effect=finish or scale_probe.finish):
             rc = backfill.release_phase(ev, 500, lambda _text: None)
         return rc, collect.read_bound(ev, ev / 'm4/backfill/phase.json')['backfill_phase'], ev
@@ -169,6 +172,7 @@ class ReleaseClauses(unittest.TestCase):
         for clauses, field, detail in (
                 ({'paging': failed}, None, 'scale.paging: PAGING_X'),
                 ({'explain': not_run}, None, 'scale.explain: SOURCE_MISSING'),
+                ({'decoded': None}, None, 'scale.decoded: MISSING'),
                 (None, {'status': 'FAIL', 'reason': 'FACILITY_MISSING'}, 'enospc: FACILITY_MISSING'),
                 (None, {'status': 'NOT_EXECUTED', 'reason': 'ROUND_BUDGET'}, 'enospc: ROUND_BUDGET'),
                 ({'paging': failed}, {'status': 'INCOMPLETE', 'reason': 'NOT_OBSERVED'},
@@ -180,6 +184,21 @@ class ReleaseClauses(unittest.TestCase):
                 self.assertEqual([c['status'] for c in summary['clones']], ['PASS', 'PASS'])
                 self.assertIn('paging', collect.read_bound(ev, ev / 'm4/scale/record.json')['record']['clauses'])
 
+    def test_what_is_not_a_clause_that_passed_is_said_and_the_answer_is_a_list(self):
+        """T10S4A-R-104, R-113: each expected clause must be there and PASS, whatever stands in its place."""
+        passed = dict.fromkeys(self.CLAUSES, self.PASSED)
+        early = dict(passed, backfill={'status': 'NOT_RUN', 'reason': 'SOURCE_MISSING'})
+        self.assertEqual(scale_judge.unpassed(early, self.PASSED), [])
+        for name in self.CLAUSES:
+            with self.subTest(missing=name):
+                rest = {k: v for k, v in passed.items() if k != name}
+                self.assertEqual(scale_judge.unpassed(rest, self.PASSED), [f'scale.{name}: MISSING'])
+        for bad in (None, [], 'PASS', {}):
+            with self.subTest(bad=bad):
+                self.assertEqual(len(scale_judge.unpassed(dict(passed, paging=bad), self.PASSED)), 1)
+                self.assertEqual(len(scale_judge.unpassed(passed, bad)), 1)
+                self.assertEqual(len(scale_judge.unpassed(bad, self.PASSED)), len(self.CLAUSES))
+
     def test_a_clone_s_own_failure_keeps_its_reason(self):
         rc, summary, _ev = self.phase({'paging': {'status': 'FAIL', 'reason': 'PAGING_X'}},
                                       clone={'status': 'FAIL', 'reason': 'BACKFILL_READY_BOUND'})
@@ -188,7 +207,8 @@ class ReleaseClauses(unittest.TestCase):
     def test_a_scale_record_that_cannot_be_written_fails_the_phase(self):
         rc, summary, ev = self.phase(finish=OSError('no space'))
         self.assertEqual((rc, summary['status'], summary['reason'], summary['detail']),
-                         (1, 'FAIL', 'RELEASE_CLAUSE', 'scale.record: OSError: no space'))
+                         (1, 'FAIL', 'RELEASE_CLAUSE',
+                          '; '.join([*(f'scale.{name}: MISSING' for name in self.CLAUSES), 'scale.record: OSError: no space'])))
         self.assertIn('no space', (ev / 'm4/scale/failed.txt').read_text())
 
 

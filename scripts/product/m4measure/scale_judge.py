@@ -44,6 +44,8 @@ FIXTURE_OBJECTS = 10_000
 FIXTURE_OBJECT_BYTES = 16 * 1024
 TERMINAL = ('CANCELLED', 'COMPLETED', 'FAILED', 'INCOMPLETE')
 CLONES = ('backfill-normal', 'backfill-kill')
+# The clauses of the scale record that decide the backfill phase (S2D-R8): all but the early `backfill`.
+SCALE_CLAUSES = ('decoded', 'explain', 'fixture', 'paging', 'query_p95', 'rebuild_control')
 SIDECARS = ('-wal', '-shm', '-journal')
 # CR042-402: recorded, never judged.
 READBACK_NOT_JUDGED = ('journal_mode_immutable',)
@@ -238,17 +240,22 @@ def fixture_counts(rb):
     return counts, sorted(k for k, ok in need.items() if not ok)
 
 
-@_guard
 def unpassed(clauses, enospc_round):
     """S2D-R8: [what of the backfill phase's release clauses is not PASS], from the scale record's clauses and the ENOSPC
-    round's field. The early `backfill` clause is not one: it is judged from the phase's own record (phases.py)."""
-    bad = [f'scale.{name}: {clause.get("reason")}' for name, clause in sorted(clauses.items())
-           if name != 'backfill' and clause.get('status') != 'PASS']
-    if enospc_round.get('status') != 'PASS':
-        bad.append(f'enospc: {enospc_round.get("reason") or "NOT_RUN"}')
+    round's field: a list whatever they are. Each of SCALE_CLAUSES must be there. The early `backfill` clause is not one: it
+    is judged from the phase's own record (phases.py)."""
+    given = clauses if isinstance(clauses, dict) else {}
+    named = {f'scale.{name}': given.get(name, {'reason': 'MISSING'}) for name in sorted({*SCALE_CLAUSES, *given} - {'backfill'})}
+    named['enospc'] = enospc_round
+    bad = []
+    for name, clause in named.items():
+        clause = clause if isinstance(clause, dict) else {'reason': 'OBSERVATION_INVALID'}
+        if clause.get('status') != 'PASS':
+            bad.append(f'{name}: {clause.get("reason") or "NOT_RUN"}')
     return bad
 
 
+@_guard
 def backfill_clause(phase, clones, fixture_readback, control):
     """Clause (2). `phase`: m4/phases/backfill.json (elapsed_seconds, limit_seconds); `clones`: {clone name: the
     `backfill` record of m4/backfill/<clone>.json}; `fixture_readback`: the manifest's readback (max_seq = H,
