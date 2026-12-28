@@ -393,6 +393,7 @@ pub fn load_timeline(
             snapshot_watermark: None,
         }
     })?;
+    crate::client::saw(host, crate::client::listed(&page.items));
     fold.edges = crate::focus::Edges::from_page(&page, query.seek.as_ref());
     Ok(fold)
 }

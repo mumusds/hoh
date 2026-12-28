@@ -1,8 +1,8 @@
 //! Occupancy of the link's decoded event queue, including public payloads.
 use super::Got;
 use super::{Connection, Failure, HostInfo, Look, Read, inputs_page_limit, look_again, said};
-use crate::client::{Reply, call, encode, transport};
-use hoh_core::persistence::InputsPage;
+use crate::client::{Reply, call, encode, listed, saw, transport, versions};
+use hoh_core::persistence::{BlockDescriptor, InputsPage};
 use serde_json::Value;
 use std::sync::{
     Arc, Condvar, Mutex,
@@ -138,19 +138,17 @@ pub(super) fn event_page(
     h: i64,
     query: &str,
 ) -> Result<Value, Failure> {
-    read_events(
-        &|path| call(host, "GET", path, None).map_err(|e| Failure::unreachable(e.to_string())),
-        run,
-        h,
-        query,
-    )
+    let get =
+        |path: &str| call(host, "GET", path, None).map_err(|e| Failure::unreachable(e.to_string()));
+    read_events((host, &get), run, h, query)
 }
 
-type Get<'a> = dyn Fn(&str) -> Result<crate::client::Reply, Failure> + 'a;
+/// A host, and how its pages are asked for.
+type Get<'a> = (&'a HostInfo, &'a dyn Fn(&str) -> Result<Reply, Failure>);
 
-fn read_events(get: &Get<'_>, run: &str, h: i64, query: &str) -> Result<Value, Failure> {
+fn read_events(get: Get<'_>, run: &str, h: i64, query: &str) -> Result<Value, Failure> {
     let path = format!("/v1/runs/{}/events?watermark={h}&{query}", encode(run));
-    let reply = get(&path)?;
+    let reply = get.1(&path)?;
     let doc = reply.json();
     if reply.status != 200 {
         return Err(Failure {
@@ -175,6 +173,7 @@ fn read_events(get: &Get<'_>, run: &str, h: i64, query: &str) -> Result<Value, F
     {
         return Err(bad());
     }
+    saw(get.0, versions(items));
     Ok(doc)
 }
 
@@ -224,7 +223,7 @@ pub(super) struct Binding {
 }
 
 fn active_attempts(
-    get: &Get<'_>,
+    get: Get<'_>,
     run: &str,
     snapshot: &Value,
     h: i64,
@@ -289,7 +288,7 @@ fn active_attempts(
                 encode(run),
                 encode(id)
             );
-            let response = get(&path)?;
+            let response = get.1(&path)?;
             let doc = response.json();
             if response.status != 200 || doc["watermark"] != h {
                 return Err(Failure {
@@ -306,6 +305,9 @@ fn active_attempts(
             if row["attempt_id"] != id || row["run_id"] != run {
                 return Err(Failure::unreachable("attempt binding mismatch"));
             }
+            // What names the binding may be a version of a block; only the binding is handed on (T04PRE-R-200).
+            let block = serde_json::from_value::<BlockDescriptor>(row.clone()).ok();
+            saw(get.0, listed(&block));
             let (Some(role), Some(epoch)) = (row["role"].as_str(), row["role_epoch"].as_i64())
             else {
                 continue;
@@ -353,7 +355,7 @@ fn active_attempts(
     Ok(bindings)
 }
 
-fn tail(get: &Get<'_>, run: &str, snapshot: &Value, h: i64) -> Result<Window, Failure> {
+fn tail(get: Get<'_>, run: &str, snapshot: &Value, h: i64) -> Result<Window, Failure> {
     let mut events = Vec::new();
     let mut next: Option<String> = None;
     let mut bytes = 0;
@@ -401,7 +403,7 @@ fn tail(get: &Get<'_>, run: &str, snapshot: &Value, h: i64) -> Result<Window, Fa
             return Err(Failure::unreachable("inconsistent input page reference"));
         }
         let limit = inputs_page_limit(reference["limit"].as_u64().unwrap_or(100) as usize);
-        let page = crate::client::read_inputs(get, run, Some(h), limit, None, None)?;
+        let page = crate::client::read_inputs(get.1, run, Some(h), limit, None, None)?;
         if page.watermark != h {
             return Err(Failure::unreachable("inconsistent inputs watermark"));
         }
@@ -584,7 +586,7 @@ fn read_window(
                 .ok()?;
             return Some(Boot::Ended);
         }
-        match tail(&get, run, value, h) {
+        match tail((&connection.host(), &get), run, value, h) {
             // The reader ends under the read (stopped, changed, closed or refused): nothing is said.
             Err(e) if e.code == ENDED => return Some(Boot::Ended),
             // A 403 itself advances the generation. Report this refusal on

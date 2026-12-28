@@ -124,6 +124,7 @@ impl Reads {
 }
 
 pub(super) fn poll(app: &mut App, conn: &Conn) -> bool {
+    app.take_note(&conn.note);
     let mut dirty = poll_workspace(app, conn);
     if app.pages.detail.is_none()
         && let Some((id, run, edge)) = app.detail_next()

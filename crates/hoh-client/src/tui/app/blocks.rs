@@ -295,7 +295,7 @@ fn earlier_bytes(
     start: u64,
     end: u64,
 ) -> Result<Vec<u8>, ReaderError> {
-    use crate::client::{call, encode};
+    use crate::client::{call, encode, saw, versions};
     let route = run.map_or_else(
         || "/v1/project/events".to_owned(),
         |run| format!("/v1/runs/{}/events", encode(run)),
@@ -317,7 +317,13 @@ fn earlier_bytes(
                     crate::artifact::failure_status(reply.status, &reply.body, false).reader(),
                 );
             }
-            Ok(reply.json())
+            let page = reply.json();
+            if page["watermark"] == version
+                && let Some(items) = page["items"].as_array()
+            {
+                saw(host, versions(items));
+            }
+            Ok(page)
         },
         &mut |object, sha, a, b| get_range(host, object, sha, a, b).map_err(|e| e.reader()),
         run,

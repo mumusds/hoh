@@ -289,6 +289,7 @@ fn t10tx_focus_active_attempt_known_when_its_creation_is_outside_the_window() ->
     let (_dir, mut app) = app()?;
     let peer = Peer::new()?;
     let conn = Conn {
+        note: Default::default(),
         connection: peer.conn.connection.clone(),
     };
     let run = json!({"run_id":"R","state":"RUNNING","watermark":3010,"projection":{"mode":"AUTO","active_roles":["developer"],

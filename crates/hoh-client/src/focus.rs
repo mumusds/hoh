@@ -434,6 +434,7 @@ pub(crate) fn focus_page(
 ) -> Result<FocusView, FocusError> {
     let page = read_window(host, query.watermark, seek, |h| query.path(h, None))?;
     let mut view = fold_focus_pages(std::slice::from_ref(&page), query.attempt_id.as_deref())?;
+    crate::client::saw(host, crate::client::listed(&page.items));
     view.edges = Edges::from_page(&page, seek);
     Ok(view)
 }

@@ -2,11 +2,14 @@
 //! decisions 9-12): find the project's host or start one in its own session and wait for it, then talk HTTP/1.1 to it
 //! over its Unix socket.
 
+use hoh_core::persistence::BlockDescriptor;
 use rustix::{io::Errno, net};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 /// How long a client waits for a host to answer, or for one it starts to be ready (REQ-005 decision 1: 10 s).
@@ -47,6 +50,84 @@ impl std::fmt::Debug for HostInfo {
             .field("token", &"<redacted>")
             .finish()
     }
+}
+
+/// The blocks the shell may have to bring back, of one Run, each with the newest version that the readers saw
+/// (DC-T04-PRE Amendment 4). Every reader of a Run's events or Timeline raises it ([`saw`]) before it hands its answer
+/// on: what becomes of that answer does not matter. The socket is the project's, the same for each of its hosts.
+#[derive(Debug, Default)]
+pub(crate) struct Note {
+    socket: PathBuf,
+    held: Mutex<(String, BTreeMap<String, i64>)>,
+}
+
+/// The notes of this process, looked at by every reader.
+static NOTES: Mutex<Vec<Weak<Note>>> = Mutex::new(Vec::new());
+
+impl Note {
+    pub(crate) fn open(host: &HostInfo) -> Arc<Note> {
+        let (socket, held) = (host.socket.clone(), Mutex::default());
+        let note = Arc::new(Note { socket, held });
+        let mut notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
+        notes.push(Arc::downgrade(&note));
+        note
+    }
+
+    /// It holds these `blocks` of `run` from now on, no others: each at the version given, or the newer one seen.
+    pub(crate) fn hold(
+        &self,
+        run: &str,
+        blocks: impl Iterator<Item = (String, i64)>,
+    ) -> BTreeMap<String, i64> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = std::mem::replace(&mut *held, (run.to_owned(), blocks.collect()));
+        for (id, seq) in held.1.iter_mut().filter(|_| before.0 == run) {
+            *seq = before.1.get(id).map_or(*seq, |seen| *seen.max(seq));
+        }
+        held.1.clone()
+    }
+}
+
+/// A version of a block: its Run, the block's id, the seq.
+type Version<'a> = (Option<&'a str>, String, i64);
+
+/// An answer of `host` that passed its reader's checks names these `versions`.
+pub(crate) fn saw<'a>(host: &HostInfo, versions: impl Iterator<Item = Version<'a>>) {
+    let notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut open = notes.iter().filter_map(Weak::upgrade);
+    let Some(note) = open.find(|note| note.socket == host.socket) else {
+        return;
+    };
+    let mut held = note.held.lock().unwrap_or_else(PoisonError::into_inner);
+    let (of, newest) = &mut *held;
+    for (run, id, seq) in versions {
+        if let Some(seen) = newest.get_mut(&id).filter(|_| run == Some(of)) {
+            *seen = seq.max(*seen);
+        }
+    }
+}
+
+/// The versions of blocks that `events` are.
+pub(crate) fn versions<'a>(
+    events: impl IntoIterator<Item = &'a Value>,
+) -> impl Iterator<Item = Version<'a>> {
+    events.into_iter().flat_map(|event| {
+        let text = |key: &str| event[key].as_str().unwrap_or_default();
+        let seq = event["seq"].as_i64().unwrap_or_default();
+        let (project, kind) = (text("project_id"), text("kind"));
+        let blocks = crate::block_kinds::blocks_of(project, seq, kind, &event["payload"]);
+        let run = event["run_id"].as_str();
+        blocks.into_iter().map(move |(_, id)| (run, id, seq))
+    })
+}
+
+/// Those that a list names. An event that is no block may carry the id of one (`public.gap`): no version of it.
+pub(crate) fn listed<'a>(
+    rows: impl IntoIterator<Item = &'a BlockDescriptor>,
+) -> impl Iterator<Item = Version<'a>> {
+    rows.into_iter()
+        .filter(|row| crate::block_kinds::classify(&row.kind, &Value::Null).is_some())
+        .map(|row| (row.run_id.as_deref(), row.block_id.clone(), row.seq))
 }
 
 /// Why a client could not do what it was asked, with the exit code it ends with: a refused command's code, message and
@@ -1736,6 +1817,7 @@ pub(crate) fn exact_events(
         if Instant::now() >= deadline {
             return Err(fail(ReaderErrorKind::Timeout));
         }
+        saw(host, versions(items));
         take(event)?;
     }
     Ok(())

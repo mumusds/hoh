@@ -448,6 +448,7 @@ fn t10tx_403_410_and_old_generation_reads_share_one_gate() -> R {
         app.attach("R", "RUNNING");
         tests::typed(&mut app, "草稿");
         let conn = Conn {
+            note: Default::default(),
             connection: peer.conn.connection.clone(),
         };
         let run = json!({"run_id":"R","watermark":93,"projection":{"mode":"AUTO"}});

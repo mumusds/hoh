@@ -90,11 +90,13 @@ fn waited<T>(answer: Result<Result<T, String>, u8>) -> Result<T, String> {
 /// `connection.reconnect` (M4-T05 S5a-2, lead ruling Q2; [`crate::connection`]).
 pub struct Conn {
     connection: Arc<Connection>,
+    note: Arc<crate::client::Note>,
 }
 
 impl Conn {
     fn new(project: &Path, host: HostInfo) -> Conn {
         Conn {
+            note: crate::client::Note::open(&host),
             connection: Connection::open(project, host),
         }
     }
@@ -1482,6 +1484,7 @@ fn attach_to(
         .unwrap_or_default()
         .to_owned();
     drop(link.take());
+    app.take_note(&conn.note);
     *link = Some(conn.bootstrap(&run, app.timeline_active()));
     app.attach(run_id, &label);
     app.projection(&run);
@@ -2470,6 +2473,7 @@ fn reconnect(app: &mut App, conn: &Conn, link: &mut Option<Link>) -> Result<(), 
     drop(link.take());
     app.pages = pages::Reads::default();
     app.reset_blocks();
+    app.take_note(&conn.note);
     app.read_focus_again();
     app.set_connection(None);
     let project_events = app.timeline_active();
