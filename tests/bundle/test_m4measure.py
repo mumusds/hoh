@@ -6787,6 +6787,37 @@ class MeasuredRowShape(unittest.TestCase):
                 judge.measured_row('TEST-015-05','input_p95','80x24',decision,[self.REF])
 
 
+# DC-T10-S4 R2. Independent inventory for the integration fixtures, in result-file order.
+T10_C, T10_A1, T10_A2 = 'TEST-015-05', 'TEST-064-01', 'TEST-064-02'
+T10_DEBUG = {
+    T10_C: [],
+    T10_A1: [
+        'test_064_01_busy', 'test_064_01_noise', 'test_064_01_cleanup',
+        'test_064_01_inputs_pages_fixed_h', 'test_064_01_inputs_cursor_binding', 'test_064_01_inputs_generation_410',
+        'test_064_01_inputs_empty_and_last_page',
+        'ui_queries::cr044_fanout::test_064_01_cr044_host_sigkill_at_each_fanout_sub_batch_103_302',
+        'test_064_01_migration_003_rolls_back_and_reopens', 'test_064_01_newer_database_refused_78_unchanged'],
+    T10_A2: ['test_064_02_rss_a_host_gives_back_what_large_answers_took',
+             't10tx_pty::test_064_02_retained_descriptors_and_body_bytes'],
+}
+T10_RELEASE = {
+    T10_C: [['tui-block', k] for k in ('input', 'event', 'keys', 'windows', 'start_identity')],
+    T10_A1: [['fixture', 'fixture'], ['fixture', 'old_binary'],
+             ['scale', 'backfill'], ['scale', 'rebuild_control'], ['scale', 'query_p95'], ['scale', 'paging'],
+             ['scale', 'explain'], ['enospc', 'range'], ['enospc', 'disk'], ['enospc', 'rotation'],
+             ['enospc', 'reference'], ['tui-block', 'virtual'], ['tui-block', 'slow']],
+    T10_A2: [['tui-block', k] for k in ('input', 'rss', 'markers', 'anchors', 'cache')],
+}
+
+
+def t10_evaluation():
+    return {(t, sub, path): {'status': 'PASS'} for t, pairs in T10_RELEASE.items() for sub, path in pairs}
+
+
+def t10_names():
+    return [(t, f'm4_measure::{t.lower().replace("-", "_")}_{s}[{p}]') for t, s, p in t10_evaluation()]
+
+
 class S0DeriveUnchanged(unittest.TestCase):
     """M4-T10 S0 (2): S0 registers no release obligation and produces no release PASS. derive() gives the rows it gave
     on main 908d812b before S0 (captured there: .hoh-dev/self-tests/m4t10/s0/baseline-derive-908d812b.txt). The

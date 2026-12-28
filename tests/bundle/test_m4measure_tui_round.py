@@ -1830,7 +1830,7 @@ class T10S2CRound(unittest.TestCase):
         self.refer(ev)
 
     def measured(self, ev, session=None, *, unended=(), path=None, t05='PASS', paste='PASS', broken=False,
-                 unrun=None):
+                 unrun=None, complete=False, detach=None, gate=False):
         """measure.run with the round's session replaced by `session(round, ledger)`: (its exit, the round's record)."""
         test = self
 
@@ -1862,6 +1862,9 @@ class T10S2CRound(unittest.TestCase):
         def tui_session(this, chain, ledger):
             test.order.append('tui-block')
             test.chain, test.given_end = chain, chain.end.end
+            if complete:
+                this.clauses = {k: dict(status='PASS') for k in JUDGED}
+                this.detach = dict(status='PASS')
             if session is not None:
                 session(this, ledger)
         priv = mock.Mock(records=dict(slice=dict(ControlGroup='/s.slice')), root=self.root / 'priv', exec_id='x' * 16)
@@ -1873,19 +1876,19 @@ class T10S2CRound(unittest.TestCase):
                 mock.patch.object(m.setup, 'Chain', Chain), mock.patch.object(m.t05_round, 'run', t05_run), \
                 mock.patch.object(m.paste_round, 'run', paste_run), \
                 mock.patch.object(self.round, '_session', tui_session), hearing():
-            code = m.run(ev, self.said.append, False)
-        return code, self.record(ev, unrun)
+            code = m.run(ev, self.said.append, False, lock_context=dict(gate=gate))
+        return code, self.record(ev, unrun, dict(status='PASS') if complete else detach, gate=gate)
 
     def sub(self, ev):
         """The round's subcase, its files' digests checked (the stand-in T05 record is no whole one)."""
         return self.collect._read_subcase(ev, ev / 'm4/tui-block/record.json')
 
-    def record(self, ev, unrun=None, detach=None):
+    def record(self, ev, unrun=None, detach=None, *, gate=False):
         """The round's record; its `detach` is not run, for `unrun` or the round's first failure if it has one, unless one is given."""
         import tui_judge
         record = self.sub(ev)['record']
         self.assertEqual(tui_judge.record_problems(record), [])
-        self.assertEqual((record['gate'], record['mode']), (False, 'component'))
+        self.assertEqual((record['gate'], record['mode']), (gate, 'gate' if gate else 'component'))
         why = unrun or [*record['failures'], 'NOT_REACHED'][0].partition(':')[0]
         self.assertEqual(record['detach'], detach or dict(status='NOT_RUN', reason=why))
         return record
@@ -2864,11 +2867,37 @@ class T10S2CRound(unittest.TestCase):
         self.assertIn('RECORD_NOT_WRITTEN', self.said[-1])
         self.assertEqual((ev / 'm4/tui-block/record.json').read_bytes(), before)
 
-    def test_s2c_record_leaves_both_rows_not_delivered(self):
+    def test_s4_record_supplies_only_the_required_tui_rows(self):
         import derive
-        for test in ('TEST-015-05', 'TEST-064-02'):
-            self.assertIsNone(derive.REQUIRED[test]['release'], test)
-        self.assertNotIn('tui-block', (PKG / 'derive.py').read_text())
+        from test_m4measure import T10_RELEASE
+        for test in T10_RELEASE:
+            self.assertEqual(derive.REQUIRED[test]['release'], T10_RELEASE[test])
+        self.assertNotIn('detach', str(T10_RELEASE))
+
+    def test_s4_measure_publishes_then_fails_on_each_clause_or_detach(self):
+        def session(this, ledger):
+            ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True)
+            this.clauses = {k: dict(status='PASS') for k in JUDGED}
+            this.detach = dict(status='PASS')
+            if name == 'detach':
+                this.detach = decision
+            elif name is not None:
+                this.clauses[name] = decision
+        for name in (None, *JUDGED, 'detach'):
+            for status in ('FAIL', 'NOT_RUN'):
+                with self.subTest(name=name, status=status):
+                    decision = dict(status=status, reason='CUT')
+                    code, record = self.measured(self.evidence(), session, detach=decision if name == 'detach' else dict(status='PASS'))
+                    self.assertEqual(record['failures'], [])
+                    if name and name != 'detach':
+                        self.assertEqual(record['clauses'][name], decision)
+                    self.assertEqual(code, int(name is not None))
+
+    def test_s4_only_a_verified_formal_measure_stamps_the_gate(self):
+        def whole(this, ledger):
+            ledger.register('host', 'h', stop=lambda: dict(ok=True), ended=lambda: True)
+        with mock.patch.dict(os.environ, HOH_M4_FEASIBILITY='0'):
+            self.assertEqual(self.measured(self.evidence(), whole, complete=True, gate=True)[0], 0)
 
     def test_s2c_only_measure_run_starts_the_round_and_a_published_record_starts_nothing(self):
         callers = {}
