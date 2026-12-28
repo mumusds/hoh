@@ -485,6 +485,19 @@ class Guardian:
         longer hold, a failure to read them included (fail closed)."""
         return admission.reread(self.hello.get('declared_bindings') or {})
 
+    def note_faults(self) -> None:
+        """Each path the watch could not read, once, in the journal (R-350)."""
+        noted = getattr(self, "_noted_faults", None)
+        if noted is None:
+            noted = set()
+            self._noted_faults = noted
+        for fault in self.watch.faults:
+            path = fault.split(": ", 1)[0]
+            if path in noted:
+                continue
+            noted.add(path)
+            self.log("watch_fault", path=path, error=fault)
+
     def first_sights(self, rescan: bool = False, final: bool = False) -> None:
         """Look once at each new transient unit cgroup of the real manager (decisions 4a and 4b): register it when its
         first sight proves it the measurement's (admission.scope_proof), record every decision. A cgroup of a unit the
@@ -501,6 +514,7 @@ class Guardian:
         self.watch.drain()
         if rescan:
             self.watch.rescan()
+        self.note_faults()
         if not self.watch.pending:
             return
         runner = self.hello['runner']
@@ -538,7 +552,11 @@ class Guardian:
                 if seen['kind'] == 'service':  # the mark only, never the environment itself, goes into the records
                     seen['unit']['marked'] = marked(lifecycle.Answer.printed(unit, 'environment'),
                                                     self.hello.get('exec_id'))
-                if lifecycle.cgroup_id(seen['cgroup']) != (seen['dev'], seen['ino']):
+                try:
+                    current = lifecycle.cgroup_id(seen['cgroup'])
+                except OSError:
+                    current = None
+                if current != (seen['dev'], seen['ino']):
                     seen.update(state='incomplete', replaced_after_answer=True)
             if admission.scope_proof({**seen, 'registered': True}, runner)['proven']:
                 # A service is stopped by the cleanup through its manager, guarded by this sight's InvocationID, or
@@ -751,6 +769,7 @@ class Guardian:
         except Exception as exc:  # noqa: BLE001 -- the cleanup runs whatever the listing met
             self.record(lambda: self.log('watch_failed_after_trigger', error=f'{type(exc).__name__}: {exc}'))
             return
+        self.note_faults()
         for (path, ident), first in list(self.watch.pending.items()):
             del self.watch.pending[(path, ident)]
             self.record(lambda path=path, ident=ident, first=first: self.log(
