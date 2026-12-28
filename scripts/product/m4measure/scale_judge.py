@@ -97,6 +97,7 @@ LIMITS = (100, 500)
 OUTER_HTTP = 'outer_http'   # Q13: the orchestrator's CLOCK_MONOTONIC around one HTTP request (judge.OUTER_CLOCK is the TUI's)
 # AC-064-01 Then "每页描述反序列化≤500/正文≤256KiB"; contracts/openapi.json TimelinePage.
 PAGE_BODY_BYTES = 256 * 1024
+DECODED_MAX = 500
 # AC-064-01 Then "EXPLAIN用指定索引，无全库加载": every registered statement one timeline request runs (crates/hoh-core/src/
 # persistence/timeline.rs query_in_tx, validate_cross_run, fetch_window; ui.rs status_counted, tail_hidden_counted).
 EXPLAIN_REQUIRED = ('AttemptRun', 'IterationRange', 'IterationRun', 'LegacyIterationRun', 'RunExists', 'ServingGeneration',
@@ -699,6 +700,26 @@ def paging_clause(chains, reference, errors, inputs, truncated, runs):
             return result('FAIL', 'PAGING_INPUTS', run_id=str(page.get('run_id'))[:80], http_status=page['status'],
                           items=len(page['items']) if isinstance(page['items'], list) else None)
     return result('PASS', chains=len(chains), pages=sum(len(c['pages']) for c in chains), inputs=len(inputs))
+
+
+@_guard
+def decoded_clause(chains, decoded, truncated):
+    """Clause (4), "解码descriptor≤500、无全库加载" (S4 R3.9). `decoded`: for each page of `chains`, in order, what the product's
+    query function gave for the same request over the stopped clone (`m4_measure stats`): {seqs, next_cursor, watermark,
+    payloads_decoded, fullscan_steps}. A chain's replay is its last page's request again."""
+    if truncated is not False:
+        return result('FAIL', 'PROBE_TRUNCATED')
+    pages = [page for chain in chains for page in chain['pages']]
+    if not pages or not isinstance(decoded, list) or len(decoded) != len(pages):
+        return result('FAIL', 'DECODED_MISSING', pages=len(pages))
+    for n, (page, got) in enumerate(zip(pages, decoded)):
+        if any(got[k] != page[k] for k in ('seqs', 'next_cursor', 'watermark')):
+            return result('FAIL', 'DECODED_OTHER_PAGE', page=n)
+        if not _int(got['payloads_decoded']) or got['payloads_decoded'] > DECODED_MAX:
+            return result('FAIL', 'DECODED_OVER', page=n, decoded=got['payloads_decoded'])
+        if not _int(got['fullscan_steps']) or got['fullscan_steps'] != 0:
+            return result('FAIL', 'DECODED_FULL_SCAN', page=n, steps=got['fullscan_steps'])
+    return result('PASS', pages=len(pages), most=max(got['payloads_decoded'] for got in decoded))
 
 
 @_guard

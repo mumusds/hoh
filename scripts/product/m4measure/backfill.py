@@ -661,14 +661,16 @@ def release_phase(evidence, limit_s, say):
             raise ValueError('fixture_verify did not pass: no clone may be used')
         manifest = json.loads(collect.checked_file(evidence, fixture['manifest']).read_text())
         builds = collect.read_bound(evidence, evidence / 'm4/builds.json')['builds']
-        helper, hoh = builds['helper']['binary'], builds['candidate']['binaries']['hoh']['path']
+        helper, built = builds['helper']['binary'], builds['candidate']['binaries']
+        hoh = built['hoh']['path']
         ranges = candidate_readback.ranges_of(evidence / 'm4/fixture/ranges.txt')
         import private
         from fixture import disk
         run_id = manifest['readback']['iterations'][0][0]
         clones = [(c['name'], Path(c['root']) / 'project') for c in record['clones']]
         import scale_probe
-        probe = scale_probe.Probe(end, manifest['readback'])
+        probe = scale_probe.Probe(end, manifest['readback'],
+                                  stats=[built['m4_measure']['path'], 'stats', '--hoh', hoh])
         # DC-T10S1-CHILDREN rule 1a: git's trace2 target for the normal clone's instance only (a declared observation
         # aid in the group's private runtime directory); the poller's files beside it.
         normal = dict(clones).get('backfill-normal')

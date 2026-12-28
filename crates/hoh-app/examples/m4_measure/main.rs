@@ -32,6 +32,8 @@
 //!   the TUI's host socket ([`proxy`]), started by the TUI driver; it records its relays' calls ([`proxy_env`]).
 //! - `m4_measure replay --dir D [--log L] [--out F] [--seed N]`: re-runs the proxy's relays and the driver's section
 //!   over their recorded calls and writes `D/replay.json` ([`proxy_replay`], [`tui_replay`]; DC-T10S2B-OBS r6 A1.1).
+//! - `m4_measure stats --project P --hoh H`: what the product's query function does for the recorded timeline requests
+//!   over the stopped clone ([`stats`], M4-T10 S4 R3.9).
 //! - `m4_measure schema`: prints the one closed table of what both producers seal ([`schema`], Amendment 6 C9.1).
 #![forbid(unsafe_code)]
 #![forbid(clippy::disallowed_methods)]
@@ -45,6 +47,7 @@ mod proxy_replay;
 mod schema;
 mod screen;
 mod slow;
+mod stats;
 mod tui;
 mod tui_env;
 mod tui_replay;
@@ -1373,6 +1376,7 @@ fn main() -> std::process::ExitCode {
         Some("agent") => Args::parse(&args[1..]).and_then(|a| agent(&a)).map(|()| 0),
         Some("drive") => Args::parse(&args[1..]).and_then(|a| drive(&a)),
         Some("slow") => Args::parse(&args[1..]).and_then(|a| slow::run(&a)),
+        Some("stats") => Args::parse(&args[1..]).and_then(|a| stats::run(&a)),
         Some("tui") => tui::run(&args[1..]),
         Some("detach") => tui::eight::run(&args[1..]),
         Some("paste") => paste::run(&args[1..]),
@@ -1383,7 +1387,7 @@ fn main() -> std::process::ExitCode {
             Ok(0)
         }
         _ => Err(
-            "usage: m4_measure spec-index | agent ... | drive ... | slow ... | tui ... | detach ... | paste ... | proxy ... | replay ... | schema".into(),
+            "usage: m4_measure spec-index | agent ... | drive ... | slow ... | stats ... | tui ... | detach ... | paste ... | proxy ... | replay ... | schema".into(),
         ),
     };
     match done {
