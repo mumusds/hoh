@@ -235,7 +235,8 @@ class Eight:
     def _poll(self, fifos, end):
         self.scripts = [self.d / name for name in ('lock-polls.jsonl', 'lock-facts.json', 'lock-ready.json')]
         argv = [sys.executable, '-I', '-B', setup.PKG / 'lock_poll.py', self.chain.host['pid'],
-                self.chain.project / '.hoh/state.db-shm', *fifos, *self.scripts, os.getpid()]
+                self.chain.project / '.hoh/state.db-shm', *fifos, *self.scripts,
+                ','.join(map(str, sorted(private.CPU_SET))), os.getpid()]
         quiet = dict.fromkeys(('stdin', 'stdout', 'stderr'), subprocess.DEVNULL)
         self.poller = self.ledger.child(f'{ROUND}-locks')
         self.watch = deadline.held(lambda: self.poller.popen([*map(str, argv)], kind='lock-poller', **quiet))
