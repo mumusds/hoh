@@ -1329,6 +1329,33 @@ class Round(unittest.TestCase):
         self.assertEqual((world.calls, world.left()), ([], ['lost+found']))
         self.assertEqual((world.field['status'], world.field['reason']), ('FAIL', 'FACILITY_MISSING'))
 
+    def test_s4_what_each_judge_decided_from_is_kept_beside_the_record(self):
+        """S4 R1: the record names one more file with its digest: the facts of every judge, the file maps they compare and
+        the registered rows of before and after."""
+        import collect
+        for name, leak in (('PASS', None), ('FAIL', 'command')):
+            with self.subTest(name):
+                world = World(self)
+                world.leak = leak
+                rec = world.round()
+                self.assertEqual(rec['status'], name, rec['failures'])
+                sub = collect._read_subcase(world.ev, world.ev / 'm4/enospc/record.json')
+                self.assertEqual([f['path'] for f in sub['files']], ['m4/enospc/inputs.json'])
+                kept = json.loads(collect.checked_file(world.ev, sub['files'][0]).read_text())
+                judges = {'range': enospc.judge_range, 'rotation': enospc.judge_log_rotation,
+                          'low_space': enospc.judge_low_space, 'reference': enospc.judge_reference}
+                self.assertEqual({key: judge(kept['facts'][key]) for key, judge in judges.items()},
+                                 {key: rec[key] for key in judges})
+                self.assertEqual(sorted(kept['trees']), ['full', 'seeded', 'stopped'])
+                self.assertEqual(sorted(kept['trees']['seeded']['objects']), ['aa/one', 'bb/two'])
+                self.assertEqual(kept['registered'], {when: world.artifacts for when in ('before', 'after')})
+
+    def test_s4_a_round_that_judged_nothing_keeps_no_inputs(self):
+        world = World(self)
+        world.infra.unlink()
+        world.round()
+        self.assertFalse((world.ev / 'm4/enospc/inputs.json').exists())
+
     def test_s2d_no_test_reads_this_checkout_s_record(self):
         """S2D1-R-115: the test above in a checkout that has the facility recorded."""
         from fixture import disk
