@@ -4179,11 +4179,12 @@ impl hoh_app::host::HostHooks for SlowWritesWhileSettling {
 /// ignores SIGTERM stays. Its group is looked at from the inspection to the end of the stop with no write in between,
 /// however slow the writes are, so it stays known as A1's: the member gets SIGTERM and SIGKILL, the group is seen
 /// empty, and A1 lets its slot go (UNKNOWN_EFFECT: its work cannot be confirmed). In the /proc mode, whatever cgroup the
-/// test runs in. Not a defect (FLAKE-14): a machine that does not run the stop's thread for longer than HELD_FOR right
+/// test runs in. Not a defect: a machine that does not run the stop's thread for longer than HELD_FOR right
 /// after the leader's reap makes the group lost track of, as ADR-019 decision 8 means it to be (unreaped, the slot
 /// kept); stopping this process 300 ms at the native cancel does so every time (docs/adr/ADR-021.md decision 8d, F2).
 /// Such a try is made again, three in all: what this test is there for, a write between two looks, takes 200 ms every
-/// time and loses track in every one.
+/// time and loses track in every one. What lost it on busy machines for long was no such pause but the scan of /proc
+/// before the stop, in which nothing looked at the group (FLAKE-14; its own tests are in host/reconcile.rs and control.rs).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_group_is_watched_through_its_settle_however_slow_the_writes() -> R {
     for tried in 1..=3 {

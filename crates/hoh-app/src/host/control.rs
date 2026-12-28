@@ -668,9 +668,9 @@ impl Processes for HostProcesses {
 /// A look at an attempt with its group seen `group` (Held or Empty): while the group lives the processes outside it are
 /// kept up with (every [`super::processes::RESCAN`]) and no scan counts for the proof; once it is empty every look
 /// scans, and only the termination proof makes it Empty (decision 8d, M2T06R-252, -253).
-fn look_at(group: Look, outside: &mut Outside) -> Look {
+fn look_at(group: Look, outside: &mut Outside, look: &mut dyn FnMut()) -> Look {
     if group == Look::Held {
-        let _ = outside.keep_up();
+        let _ = outside.keep_up(look);
         outside.group_alive();
         return Look::Held;
     }
@@ -767,7 +767,12 @@ impl ProcessControl for AttemptControl {
             Some(_) => Look::Held,
             None => group,
         };
-        let look = look_at(group, &mut outside);
+        // The group is looked at while the scan runs, which may take longer than it stays known unlooked at (FLAKE-14).
+        let look = look_at(group, &mut outside, &mut || {
+            if let Watch::Found(found) = &self.group {
+                let _ = found.look();
+            }
+        });
         if look == Look::Empty
             && let Some(cgroup) = &self.cgroup
         {
@@ -1649,10 +1654,10 @@ mod tests {
         // look at the empty group is one scan of the two the proof needs.
         let root = tree(&[(100, "PATH=/bin")])?;
         let mut outside = Outside::new("p/A1").with_root(Some(root.path().to_owned()));
-        assert_eq!(look_at(Look::Held, &mut outside), Look::Held);
-        assert_eq!(look_at(Look::Held, &mut outside), Look::Held);
-        assert_eq!(look_at(Look::Empty, &mut outside), Look::Held);
-        assert_eq!(look_at(Look::Empty, &mut outside), Look::Empty);
+        assert_eq!(look_at(Look::Held, &mut outside, &mut || {}), Look::Held);
+        assert_eq!(look_at(Look::Held, &mut outside, &mut || {}), Look::Held);
+        assert_eq!(look_at(Look::Empty, &mut outside, &mut || {}), Look::Held);
+        assert_eq!(look_at(Look::Empty, &mut outside, &mut || {}), Look::Empty);
         Ok(())
     }
 
@@ -1726,8 +1731,8 @@ mod tests {
         // empty group after it is the first scan of the two.
         let root = tree(&[(100, "PATH=/bin")])?;
         let mut outside = Outside::new("p/A1").with_root(Some(root.path().to_owned()));
-        assert_eq!(look_at(Look::Held, &mut outside), Look::Held);
-        assert_eq!(look_at(Look::Empty, &mut outside), Look::Held);
+        assert_eq!(look_at(Look::Held, &mut outside, &mut || {}), Look::Held);
+        assert_eq!(look_at(Look::Empty, &mut outside, &mut || {}), Look::Held);
         Ok(())
     }
 
@@ -1737,14 +1742,14 @@ mod tests {
         // 100 ms wait) and holds (it cannot be pinned in this tree, so the scan is incomplete).
         let root = tree(&[(100, "PATH=/bin")])?;
         let mut outside = Outside::new("p/A1").with_root(Some(root.path().to_owned()));
-        assert_eq!(look_at(Look::Empty, &mut outside), Look::Held);
+        assert_eq!(look_at(Look::Empty, &mut outside, &mut || {}), Look::Held);
         add(
             root.path(),
             101,
             &format!("{}=p/A1", super::super::processes::ATTEMPT_ENV),
         )?;
-        assert_eq!(look_at(Look::Empty, &mut outside), Look::Held);
-        assert_eq!(look_at(Look::Empty, &mut outside), Look::Held);
+        assert_eq!(look_at(Look::Empty, &mut outside, &mut || {}), Look::Held);
+        assert_eq!(look_at(Look::Empty, &mut outside, &mut || {}), Look::Held);
         Ok(())
     }
 
@@ -2018,6 +2023,35 @@ mod tests {
         child.wait()?;
         assert_eq!(lost, Some(Look::Lost));
         assert_eq!(held, vec![Look::Held; 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_group_stays_known_however_long_the_scans_beside_it_take() -> R {
+        // FLAKE-14: in the /proc mode each look at a living group also scans for the attempt's processes outside it.
+        // Such a scan can take longer than a group stays known after its leader's reap (here every one does): the
+        // group is looked at while it runs, so it still gets the ladder's signals.
+        use crate::host::processes::leaderless;
+        let root = leaderless::slow_tree()?;
+        let (found, _member) = leaderless::group()?;
+        let mut control = AttemptControl {
+            group: Watch::Found(found),
+            native: None,
+            outside: Arc::new(Mutex::new(
+                Outside::new("p/A1")
+                    .born(Some(leaderless::BORN))
+                    .with_root(Some(root.path().to_owned())),
+            )),
+            cgroup: None,
+            term_incomplete: false,
+            counted: false,
+            run_id: "R".to_owned(),
+            attempt_id: "A1".to_owned(),
+            book: Arc::default(),
+        };
+        let living: Vec<Look> = (0..3).map(|_| control.look()).collect();
+        assert_eq!(living, vec![Look::Held; 3]);
+        assert!(control.send(Signal::Kill), "its member gets the signal");
         Ok(())
     }
 

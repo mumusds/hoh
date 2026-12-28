@@ -1364,6 +1364,18 @@ class Flake68ProbeSignalWindows(Base):
         self.assertFalse(alive(pid),f'the probe group survived timeout (terminate_group={tg}; pid={pid} {proc_diag(pid)})')
         self.assertEqual(self.staging_children(),[])
 
+def popen_until(ready: Callable[[],bool], real=subprocess.Popen):
+    """subprocess.Popen that gives back a probe (a session of its own) only once `ready()` or its end was seen, at most 30 s:
+    a bound far shorter than a loaded machine's start of an interpreter then ends beside a probe that did what the test is
+    about (FLAKE-134, FLAKE-135). The bound itself is the tool's and counts as it does."""
+    def popen(cmd,*a,**k):
+        p=real(cmd,*a,**k);end=time.monotonic()+30
+        while k.get('start_new_session') and not ready() and time.monotonic()<end:
+            if os.waitid(os.P_PID,p.pid,os.WEXITED|os.WNOHANG|os.WNOWAIT) is not None:break  # not reaped: the tool's to do
+            time.sleep(0.01)
+        return p
+    return popen
+
 def proc_identity(pid: int) -> tuple[int,int,str]|None:
     """(start_time, pgid, state) from /proc/<pid>/stat (bytes, FLAKE-52), or None if gone."""
     try:
@@ -1722,7 +1734,7 @@ class Flake68Fix1(Base):
             s=StandIn(self.base/'install-make');root=self.base/'snaps-make';moved=self.base/'moved-make'
             code=f'a=sys.argv[1:]\nimport time\nif a==["--version"]:\n os.rename(os.getcwd(),{str(moved)!r});time.sleep(30)\n'
             s.claude_bin.write_text(s.claude_bin.read_text().replace('a=sys.argv[1:]\n',code,1))
-            with patch.object(snap,'PROBE_TIMEOUT',0.4):
+            with patch.object(snap,'PROBE_TIMEOUT',0.4),patch.object(snap.subprocess,'Popen',side_effect=popen_until(moved.exists)):
                 with self.assertRaises(snap.MakeFailed) as cm:snap.make(root,s.environ,task='fl68f1')
             msg=str(cm.exception)
             self.assertIn('did not exit within 0.4 s',msg)
@@ -1734,7 +1746,7 @@ class Flake68Fix1(Base):
             s.claude_bin.write_text(s.claude_bin.read_text().replace('a=sys.argv[1:]\n',code,1))
             c=Path(snap.make(root,s.environ,task='fl68f1')['path'])
             env={**s.environ,'PATH':'/usr/bin:/bin'}
-            with patch.object(snap,'PROBE_TIMEOUT',0.4):
+            with patch.object(snap,'PROBE_TIMEOUT',0.4),patch.object(snap.subprocess,'Popen',side_effect=popen_until(moved.exists)):
                 with self.assertRaises(snap.MakeFailed) as cm:snap.probe_copy(c,'claude',['fl68-r101'],env,task='fl68f1')
             msg=str(cm.exception)
             self.assertIn('did not exit within 0.4 s',msg)
@@ -1755,7 +1767,7 @@ class Flake68Fix1(Base):
                 return real_popen(cmd,*a,**k)
             with patch.object(snap,'OBSERVE_TIMEOUT',0.4),\
                  patch.object(snap,'_child_subreaper',return_value=False),\
-                 patch.object(snap.subprocess,'Popen',side_effect=popen),\
+                 patch.object(snap.subprocess,'Popen',side_effect=popen_until(moved.exists,popen)),\
                  patch.object(snap._Trace,'begin',lambda tr,argv:None),\
                  patch.object(snap._Trace,'poll',lambda tr,reaping=False:False),\
                  patch.object(snap._Trace,'scan',lambda tr:set()),\
@@ -3351,7 +3363,7 @@ class Flake68Fix3(Base):
                 'def h(*_):\n os.kill(p,signal.SIGTERM);time.sleep(0.2);os._exit(0)\n'
                 f'signal.signal(signal.SIGTERM,h);open({str(ready)!r},"w").close()\ntime.sleep(60)')
             c=Path(snap.make(self.root,stand.environ,task='fl68f3')['path'])
-            with patch.object(snap,'PROBE_TIMEOUT',0.4):
+            with patch.object(snap,'PROBE_TIMEOUT',0.4),patch.object(snap.subprocess,'Popen',side_effect=popen_until(ready.exists)):
                 with self.assertRaises(snap.MakeFailed) as cm:
                     snap.probe_copy(c,'claude',['fl68f3'],{**stand.environ,'PATH':'/usr/bin:/bin'},task='fl68f3')
             self.assertTrue(ready.exists())
@@ -3403,8 +3415,11 @@ class Flake68Fix3(Base):
             def spawn_no_ptrace(cmd,*a,**k):
                 if k.get('start_new_session'):
                     k=dict(k);k.pop('preexec_fn',None)
-                    p=real_popen([PY,'-c','pass'],*a,**k)
-                    held.append(os.open(f'/proc/{p.pid}/fd/1',os.O_WRONLY|os.O_CLOEXEC))
+                    r,w=os.pipe()  # it ends once its stdout is held here: a zombie's fd directory is root's (FLAKE-130)
+                    try:
+                        p=real_popen([PY,'-c','import os;os.read(0,1)'],*a,**dict(k,stdin=r))
+                        held.append(os.open(f'/proc/{p.pid}/fd/1',os.O_WRONLY|os.O_CLOEXEC))
+                    finally:os.close(r);os.close(w)
                     return p
                 return real_popen(cmd,*a,**k)
             with patch.object(snap,'READER_GRACE',0.3),\
