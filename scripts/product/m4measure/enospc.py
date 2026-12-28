@@ -418,6 +418,21 @@ def judge_range(facts) -> list:
     return failures
 
 
+# What the host says on its first stderr when its own log cannot be written (crates/hoh-app/src/host/log.rs).
+LOG_FAILED = f'hoh host: diagnostic log failed: {os.strerror(errno.ENOSPC)} (os error {errno.ENOSPC}); stderr restored'
+
+
+@_judge({'line': {str, None}, 'healthz': int})
+def judge_log_failure(facts) -> list:
+    """S4 R3.8: a write of the host's own log failed on the full disk, in the product's own words; the host lives."""
+    failures = []
+    if facts['line'] != LOG_FAILED:
+        failures.append({'code': 'LOG_FAILURE_ABSENT', 'detail': facts['line']})
+    if facts['healthz'] != 200:
+        failures.append({'code': 'HOST_DIED', 'detail': f'healthz {facts["healthz"]}'})
+    return failures
+
+
 def answered(reply):
     return reply.get('late') is False and reply.get('error') is None
 

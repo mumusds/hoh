@@ -1054,6 +1054,7 @@ class Complete(unittest.TestCase):
     """S2D1-R-150, R-151: a judge never passes, and never raises, on facts that are not all there and typed."""
     GOOD = ((enospc.judge_log_rotation, _pass_rotation()), (enospc.judge_reference, _reference()),
             (enospc.judge_low_space, _low()), (enospc.judge_range, _range()),
+            (enospc.judge_log_failure, {'line': World.log_failed, 'healthz': 200}),
             (enospc.judge_step_times, {'steps_s': {name: 1.0 for name in enospc.PHASE_STEPS}}))
 
     # Facts that are typed and all there, and that fail for what they say.
