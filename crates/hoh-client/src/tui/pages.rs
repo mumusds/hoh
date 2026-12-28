@@ -124,7 +124,6 @@ impl Reads {
 }
 
 pub(super) fn poll(app: &mut App, conn: &Conn) -> bool {
-    app.take_note(&conn.note);
     #[cfg(test)]
     seam::at("the round began");
     let mut dirty = poll_workspace(app, conn);
@@ -311,11 +310,11 @@ fn poll_workspace(app: &mut App, conn: &Conn) -> bool {
         dirty = true;
         #[cfg(test)]
         seam::at("the answer was taken");
-        if let Some(e) = app.anchor_read(&asked, result) {
+        if let Some(e) = app.anchor_read(&conn.note, &asked, result) {
             failed(app, conn, &asked.run, e);
         }
     }
-    dirty |= app.anchor_back();
+    dirty |= app.anchor_back(&conn.note);
     if app.pages.anchor.is_none()
         && let Some(bookmark) = app.take_anchor()
     {

@@ -1211,7 +1211,7 @@ fn m4t04_pre_r101_an_older_version_that_a_page_brings_selects_nothing() -> R {
     let items = vec![block_event(10, "b10", "STALE body")];
     app.install_history(json!({"items":items,"next_cursor":null}), &query);
     assert_eq!(app.blocks.version("b10"), Some(10), "the scene");
-    assert!(!app.anchor_back() && app.blocks.anchor().is_none());
+    assert!(!app.anchor_back(&Default::default()) && app.blocks.anchor().is_none());
     let mark = app.transcript.bookmark.as_ref();
     assert_eq!(mark.map(|mark| mark.version), Some(91));
     Ok(())
@@ -1381,7 +1381,11 @@ fn m4t04_pre_r103_the_judge_knows_the_run_by_itself() -> R {
     let mut event = block_event(10, "b10", "of S");
     event["run_id"] = json!("S");
     let page = json!({"items":[event],"watermark":10,"next_cursor":null});
-    assert!(app.anchor_read(&mark, Ok(page)).is_some(), "it is said");
+    assert!(
+        app.anchor_read(&Default::default(), &mark, Ok(page))
+            .is_some(),
+        "it is said"
+    );
     assert!(app.blocks.anchor().is_none());
     assert_eq!(app.transcript.bookmark.as_ref(), Some(&mark));
     Ok(())
@@ -1885,7 +1889,7 @@ fn m4t04_pre_r150_a_version_that_came_was_seen_whatever_became_of_it() -> R {
                 event["payload"]["evidence_id"] = json!("E1");
                 let mut page = events_read(peer, 91, vec![event])?;
                 page["next_cursor"] = Value::Null;
-                assert!(app.anchor_read(&left, Ok(page)).is_none());
+                assert!(app.anchor_read(&peer.conn.note, &left, Ok(page)).is_none());
                 Ok(91)
             },
         ),
@@ -2463,7 +2467,7 @@ fn m4t04_pre_r200_r201_what_a_reader_saw_was_seen_whatever_becomes_of_its_answer
             let mut page = events_read(peer, 91, vec![block_event(91, "b10", "NEW-BODY")])?;
             page["next_cursor"] = Value::Null;
             if then != Then::Dropped {
-                assert!(app.anchor_read(&left, Ok(page)).is_none());
+                assert!(app.anchor_read(&peer.conn.note, &left, Ok(page)).is_none());
             }
             Ok(false)
         }),
@@ -3142,5 +3146,42 @@ fn m4t04_pre_r300_a_focus_page_that_comes_while_the_round_is_busy() -> R {
         "{frame}"
     );
     asks_nothing(&mut app, &peer, 50);
+    Ok(())
+}
+
+/// Amendment 6: where the bookmark's life ends, the rule ends. A version noted after the block was selected again is as
+/// inside one attachment: the block stays selected as it is, nothing is read, only the text read back leaves.
+#[test]
+fn m4t04_pre_r300_a_version_noted_after_the_block_is_back_moves_nothing() -> R {
+    let (_dir, mut app, peer) = waiting_full()?;
+    let read = asked(&peer)?;
+    let old = vec![block_event(10, "b10", "STALE body")];
+    answers(&mut app, &peer, read, Ok(old))?;
+    assert!(app.transcript.bookmark.is_none() && app.transcript_preview.is_some());
+    a_late_reader(&mut app, &peer)?();
+    asks_nothing(&mut app, &peer, 50);
+    let m = met(&mut app, "b10");
+    assert_eq!(
+        (m.selected.as_deref(), m.expanded, m.offset),
+        (Some("b10"), true, 1),
+        "{}",
+        m.met("noted later")
+    );
+    assert_eq!(app.blocks.version("b10"), Some(10));
+    assert!(app.transcript.bookmark.is_none() && app.transcript_preview.is_none());
+    Ok(())
+}
+
+/// Amendment 6: nothing is judged before the window of the attachment is there: a Focus page that names the block
+/// between the Run attached again and its window leaves the bookmark waiting.
+#[test]
+fn m4t04_pre_r300_nothing_is_judged_before_the_window_is_there() -> R {
+    let (_dir, mut app, peer) = waiting_full()?;
+    let _read = asked(&peer)?;
+    app.attach("R", "RUNNING");
+    known_to_the_focus(&mut app, "b10", 91);
+    assert_eq!(app.blocks.version("b10"), Some(91), "the scene");
+    pages::poll(&mut app, &peer.conn);
+    assert!(app.transcript.bookmark.is_some() && app.blocks.anchor().is_none());
     Ok(())
 }
