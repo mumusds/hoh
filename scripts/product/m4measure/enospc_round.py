@@ -7,6 +7,7 @@ import errno
 import os
 import shutil
 import signal
+import stat
 import threading
 from pathlib import Path
 from urllib.parse import quote
@@ -25,8 +26,10 @@ INFRA = Path(__file__).resolve().parents[3] / '.hoh-dev/test-infra.json'
 CLEANUP_S = 40.0     # the cleanup's own part of the bound: the client's and the host's stops, the fillers and the record
 WORK_MIN_S = 60.0    # less could not even reach the bound of the host's first ready: nothing is started
 REQUEST_S = 30.0
+LOG_REQUESTS = 82      # each has the host log at least 50 bytes: more than one 4 KiB block of its log
+LOG_WAIT_S = 5.0
 INTERRUPTS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
-JUDGED = ('range', 'low_space', 'rotation', 'reference')   # one that was not reached is `not_observed`
+JUDGED = ('range', 'low_space', 'rotation', 'log_failure', 'reference')   # one that was not reached is `not_observed`
 
 
 class Late(deadline.Late):
@@ -82,7 +85,8 @@ class Round:
         self.service = self.handle = self.host = self.host_duty = self.client_duty = None
         self.identity = None     # (pid, start time, boot id) of the round's host
         self.steps = (self.clean, held.create, self.copy, self.rebind, self.seed, self.start, self.start_runs,
-                      self.range, self.low_space, self.full_disk, self.recover, self.stop, self.rows, self.readback)
+                      self.range, self.low_space, self.full_disk, self.log_failure, self.recover, self.stop, self.rows,
+                      self.readback)
 
     def _host_ended(self):
         """Fresh: the unit is inactive and the recorded process is gone. Not launched: only the client starts a host."""
@@ -276,11 +280,10 @@ class Round:
 
     def full_disk(self):
         import private
+        self.stderr = self.service.p.runtime / private.host_unit(self.project).replace('.service', '.stderr')
+        self.said = self.stderr.stat().st_size
         filled = self._fill('full')
         self.sent['full'] = self._send('SendInput', 'full_disk', self.survivor)
-        # The same host, not one its unit restarted.
-        alive = private.alive_as(*self.identity[:2]) and \
-            backfill.healthz(self.host['port'], self.work.earliest(Deadline.after(backfill.HEALTHZ_S)))
         after = {path.name: {'sha256': enospc._sha256(path), 'bytes': path.stat().st_size}
                  for path in (self.project / '.hoh').glob('host.log*')}
         if 'host.log.1' in after:
@@ -290,7 +293,39 @@ class Round:
         self._judge('rotation', enospc.judge_log_rotation, {
             'seeded': self.seeded, 'after': after, 'attempts_same': same['attempts'],
             'objects_same': same['objects'],
-            'disk_full': filled['errno'] == errno.ENOSPC, 'healthz': 200 if alive else 0})
+            'disk_full': filled['errno'] == errno.ENOSPC, 'healthz': self._healthz()})
+
+    def _healthz(self):
+        """Of the same host, not one its unit restarted."""
+        import private
+        alive = private.alive_as(*self.identity[:2]) and \
+            backfill.healthz(self.host['port'], self.work.earliest(Deadline.after(backfill.HEALTHZ_S)))
+        return 200 if alive else 0
+
+    def _log_failed(self):
+        """The host's word, since the fill began, that its log failed: its unit's stderr is outside the full disk."""
+        said = self.stderr.read_bytes()[self.said:].decode(errors='replace').splitlines()
+        return next((line for line in said if line.startswith('hoh host: diagnostic log failed')), None)
+
+    def log_failure(self):
+        """The host's own log write that fails on the full disk (S4 R3.8). Each read of an object whose file is not
+        readable on this disposable copy is a line of the host's log, until the log needs a block the disk has not."""
+        import scale_probe
+        name, (_sha, path, _bytes, _mime) = min(self.registered.items())
+        file = self.project / path
+        mode = stat.S_IMODE(file.stat().st_mode)
+        os.chmod(file, 0)
+        try:
+            for _ in range(LOG_REQUESTS):
+                scale_probe.exchange(self.host, 'GET', f'/v1/artifacts/{quote(name, safe="")}',
+                                     self.work.earliest(Deadline.after(REQUEST_S)))
+                if self._log_failed():
+                    break
+        finally:
+            os.chmod(file, mode)
+        within = Deadline.after(LOG_WAIT_S).earliest(self.work)
+        within.wait(lambda: self._log_failed() == enospc.LOG_FAILED, 0.05)
+        self._judge('log_failure', enospc.judge_log_failure, {'line': self._log_failed(), 'healthz': self._healthz()})
 
     def recover(self):
         self._discard()
