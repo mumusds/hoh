@@ -195,6 +195,8 @@ def die(signum: int) -> None:
     _close_notice()
     for sig in HANDLED:
         signal.signal(sig, signal.SIG_DFL)
+    # The runner's own signal comes before the one that ended a child, to the last write; from here on it ends the runner itself.
+    signum = signum if _SIGNAL is None else _SIGNAL
     if signum not in (signal.SIGKILL, signal.SIGSTOP):
         signal.signal(signum, signal.SIG_DFL)
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signum})
@@ -379,7 +381,7 @@ def finish(done: list[Mod], began: float, log_dir: Path, planned: dict[str, str]
         emit("FAILED (" + ", ".join(reasons) + ")")
     _drop_log(log_dir)
     if code < 0:
-        die(-code if _SIGNAL is None else _SIGNAL)
+        die(-code)
     return code
 def cancel(running: dict[str, Mod], done: list[Mod], sig: int) -> None:
     if sig != signal.SIGINT or sig in _IGN:

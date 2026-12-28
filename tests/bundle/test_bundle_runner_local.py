@@ -121,9 +121,9 @@ class LocalQuickSelfTest(unittest.TestCase):
         self.assertIn("SyntaxError", got.stderr)
         self.assert_bookends(got.stderr)
 
-    def interrupted_in(self, name: str) -> subprocess.CompletedProcess[str]:
-        """A green run of the runner that gets a SIGINT as its function `name` begins."""
-        home = self.write(PASS_BODY, self.home / name)
+    def interrupted_in(self, name: str, body: str = PASS_BODY) -> subprocess.CompletedProcess[str]:
+        """A run of the runner over `body` that gets a SIGINT as its function `name` begins."""
+        home = self.write(body, Path(tempfile.mkdtemp(dir=self.home)))
         driver = (
             "import os, signal, sys\n"
             f"sys.path.insert(0, {str(RUNNER.parent)!r})\n"
@@ -153,6 +153,23 @@ class LocalQuickSelfTest(unittest.TestCase):
         self.assertEqual(got.returncode, -signal.SIGINT, got.stderr)
         self.assert_bookends(got.stderr)
         self.assertEqual(got.stderr.splitlines()[-2], "OK")
+
+    def test_m4cif_r130_ctrl_c_counts_before_the_signal_that_ended_a_child(self) -> None:
+        # The child that runs a module, or the one that lists the tests, is killed: the runner's own signal still decides,
+        # in the summary and as the last notice is written.
+        killed = "os.kill(os.getpid(), signal.SIGKILL)\n"
+        head = "import os, signal, unittest\n"
+        test = "class T(unittest.TestCase):\n    def test_a(self):\n        "
+        for child, body in (("module", head + test + killed), ("list", head + killed + test + "pass\n")):
+            with self.subTest(child=child, at="alone"):
+                got = self.run_runner(self.write(body, self.home / child))
+                self.assertEqual(got.returncode, -signal.SIGKILL, got.stderr)
+                self.assert_bookends(got.stderr)
+            for at in ("_drop_log", "_close_notice"):
+                with self.subTest(child=child, at=at):
+                    got = self.interrupted_in(at, body)
+                    self.assertEqual(got.returncode, -signal.SIGINT, got.stderr)
+                    self.assert_bookends(got.stderr)
 
     def test_m4cif_r101_ctrl_c_in_the_first_scan_ends_with_the_notice(self) -> None:
         got = self.interrupted_in("collect")
