@@ -5,8 +5,20 @@ use super::diagnostic::{MIB, page_until, resident};
 use super::*;
 use hoh_core::public_output::PublicKind;
 
-/// Each body fits the cache by itself; the five of them do not. No two have a byte range in common.
+/// Each body fits the cache by itself; the five of them do not.
 const BODIES: usize = 5;
+
+/// The body `i`, 1 MiB: numbered eight-digit cells, so that no two places of it, nor two bodies, have the same bytes and
+/// a page that is missing, repeated or in another place gives another digest.
+fn content(i: usize) -> String {
+    (0..MIB / 8).map(|cell| format!("{i}{cell:07}")).collect()
+}
+
+fn sha256(text: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(text.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// The client's debug record of its block list (`HOH_DEBUG_TUI_DRAFT`), once `ready` holds.
 fn record(path: &Path, ready: impl Fn(&serde_json::Value) -> bool) -> R<serde_json::Value> {
@@ -37,12 +49,8 @@ pub(super) fn both_stores_filled() -> R {
         case.append("R", "early", 1200, ProducedEventKind::PublicMessage)?;
         let mut blocks = Vec::new();
         for i in 0..BODIES {
-            let part = f13::public_part(
-                &format!("body-{i}"),
-                PublicKind::Message,
-                None,
-                &i.to_string().repeat(MIB),
-            );
+            let part =
+                f13::public_part(&format!("body-{i}"), PublicKind::Message, None, &content(i));
             case.runtime
                 .block_on(case.host.store().record_public("A1", 1, part))?
                 .ok_or("no public event")?;
@@ -78,9 +86,10 @@ pub(super) fn both_stores_filled() -> R {
         case.wait(|t| t.iter().any(|l| l == "stable"))?;
         // The block list has the keys: Up to each body, newest first; Enter reads it whole, Esc closes its rows.
         s.pty.send(b"\t")?;
-        // The bytes of each segment the client said it had read whole, once each by content (T10S4A-R-109).
+        // The bodies the client held whole, once each by block and version (T10S4A-R-109): what it says of the body it
+        // assembled is what this test wrote; the lengths the events declare are no evidence of it.
         let mut loaded = std::collections::BTreeMap::new();
-        for block in blocks.iter().rev() {
+        for (i, block) in blocks.iter().enumerate().rev() {
             let start = Instant::now();
             loop {
                 let at = record(&draft, |r| r["block"].is_string())?["block"].take();
@@ -95,20 +104,20 @@ pub(super) fn both_stores_filled() -> R {
                 record(&draft, |r| r["block"] != at)?;
             }
             s.pty.send(b"\r")?;
-            record(&draft, |r| {
+            let held = record(&draft, |r| {
                 r["block"] == json!(block) && r["block_load"] == "loaded"
-            })?;
-            let segments = scalar(
-                case.project,
-                &format!(
-                    "SELECT json_group_object(json_extract(r.value,'$.sha256'), json_extract(r.value,'$.bytes'))
-                     FROM events e, json_each(e.payload_json,'$.refs') r
-                     WHERE json_extract(e.payload_json,'$.block_id')='{block}'"
-                ),
-            )?;
-            loaded.extend(serde_json::from_str::<
-                std::collections::BTreeMap<String, u64>,
-            >(&segments)?);
+            })?["block_body"]
+                .take();
+            let whole = content(i);
+            assert_eq!(
+                (&held["bytes"], &held["sha256"]),
+                (&json!(whole.len()), &json!(sha256(&whole))),
+                "the body {i} as the client holds it"
+            );
+            loaded.insert(
+                (block, held["seq"].as_u64().ok_or("no version")?),
+                held["bytes"].as_u64().ok_or("no length")?,
+            );
             s.pty.send(b"\x1b")?;
             record(&draft, |r| {
                 r["block_layers"].as_array().is_some_and(Vec::is_empty)

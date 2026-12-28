@@ -2966,6 +2966,10 @@ fn write_debug_draft_at(app: &App, path: &Path) {
     let (block, offset) = app.block_anchor_debug();
     let (load, settled) = app.block_load_debug();
     let (pending, timeline_settled) = app.timeline_load_debug();
+    let held = match app.block_body_debug() {
+        Some((seq, bytes, sha256)) => json!({"seq": seq, "bytes": bytes, "sha256": sha256}),
+        None => serde_json::Value::Null,
+    };
     let body = json!({
         "draft": app.draft_debug(),
         "target": app.target_debug(),
@@ -2974,6 +2978,7 @@ fn write_debug_draft_at(app: &App, path: &Path) {
         "block_offset": offset,
         "block_layers": app.block_layers_debug(),
         "block_load": load,
+        "block_body": held,
         "block_settled": settled,
         "timeline": { "pending": pending, "settled": timeline_settled },
         "legacy_anchor": app.legacy_anchor_debug(),
@@ -3322,6 +3327,7 @@ mod debug_draft_publish {
             "block_offset": 0,
             "block_layers": serde_json::json!([]),
             "block_load": "",
+            "block_body": serde_json::Value::Null,
             "block_settled": 0,
             "timeline": { "pending": false, "settled": 0 },
             "legacy_anchor": app.legacy_anchor_debug(),
