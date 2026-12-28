@@ -579,9 +579,7 @@ impl Client {
     fn fence(&mut self) -> R {
         self.wait_for_input()
             .map_err(|e| format!("fence before: {e}"))?;
-        let before = std::fs::metadata(&self.draft)
-            .and_then(|m| m.modified())
-            .ok();
+        let before = pty::published(&self.draft);
         self.barriers += 1;
         let draft = self.draft_file();
         let output = self
@@ -601,9 +599,7 @@ impl Client {
         }
         let end = Instant::now() + WAIT;
         loop {
-            let after = std::fs::metadata(&self.draft)
-                .and_then(|m| m.modified())
-                .ok();
+            let after = pty::published(&self.draft);
             if after.is_some() && after != before {
                 break;
             }
@@ -614,7 +610,7 @@ impl Client {
         }
         self.wait_for_input()
             .map_err(|e| format!("fence after: {e}"))?;
-        // paint_cycle updates the draft mtime before the reader has taken the cursor-move
+        // paint_cycle publishes the draft before the reader has taken the cursor-move
         // bytes that follow SHOW_CURSOR (FLAKE-70, FLAKE-72).
         self.pty.drained(WAIT)?;
         Ok(())
