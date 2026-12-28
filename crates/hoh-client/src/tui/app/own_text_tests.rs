@@ -717,6 +717,8 @@ struct Model {
     /// that is not there, and what every text held then.
     screen: Vec<String>,
     held: Vec<(String, usize)>,
+    /// The block Enter opened, until the reader does something else: `screen` has what was there before that key.
+    entered: Option<String>,
     /// The last reply of 2 MiB.
     reply: Option<String>,
     /// What a step itself found wrong.
@@ -801,6 +803,7 @@ impl Model {
             open: false,
             seen: None,
             screen: Vec::new(),
+            entered: None,
             held: Vec::new(),
             reply: None,
             fault: None,
@@ -1049,13 +1052,37 @@ impl Model {
         }
     }
 
-    /// What is on the screen and what the texts hold, before a key changes it (T07S5B-R-521).
+    /// What is on the screen and what the texts hold, before a key changes it (T07S5B-R-521). While the block opened by
+    /// that key waits and the reader stays, what was there then counts beside what is there now (T07S5B-R-541).
     fn look(&mut self) {
         let seen = self.seen();
-        self.screen = blocks_in(&seen);
+        if self.entered.is_none() || self.entered != self.app.blocks.anchored() {
+            self.entered = None;
+            self.screen.clear();
+        }
+        self.screen.extend(blocks_in(&seen));
         let held = self.app.exchanges.iter();
         self.held = held.map(|e| (e.id.clone(), e.held())).collect();
         self.seen = Some(seen);
+    }
+
+    /// Enter on the selected block.
+    fn enter(&mut self) {
+        self.entered = None;
+        self.look();
+        self.app.key(key(KeyCode::Enter));
+        self.entered = self.app.blocks.anchored();
+        self.open = true;
+        self.away = self.app.body_scroll > 0;
+    }
+
+    /// A key that may move the pane: when it did, what was on the screen at Enter counts no more.
+    fn moves(&mut self, code: KeyCode) {
+        let place = self.app.body_scroll;
+        self.app.key(key(code));
+        if self.app.body_scroll != place {
+            self.entered = None;
+        }
     }
 
     /// The event loop goes round until nothing changes any more.
@@ -1087,7 +1114,7 @@ impl Model {
     /// The keys go back to the editor: at the end of the pane when they left it there.
     fn leave(&mut self) {
         if self.app.stack.last() == Some(&Layer::Body) {
-            self.app.key(key(KeyCode::Tab));
+            self.moves(KeyCode::Tab);
             self.away = self.app.body_scroll > 0;
         }
     }
@@ -1108,6 +1135,7 @@ impl Model {
         let app = &mut self.app;
         app.set_connection(Some("host answered 403"));
         app.reset_blocks();
+        self.entered = None;
         app.set_connection(None);
         let h = i64::try_from(self.log.len()).expect("seq");
         let mut window = window(h, events);
@@ -1279,7 +1307,7 @@ impl Model {
                 let mut query = None;
                 for _ in 0..4 {
                     self.draw();
-                    self.app.key(key(KeyCode::PageUp));
+                    self.moves(KeyCode::PageUp);
                     self.away = true;
                     query = self.app.history_query();
                     if query.is_some() {
@@ -1298,7 +1326,7 @@ impl Model {
                 }
                 self.away = true;
                 for _ in 0..4 * self.cap {
-                    self.app.key(key(KeyCode::PageUp));
+                    self.moves(KeyCode::PageUp);
                     self.draw();
                     if self.app.body_scroll >= self.app.frame_body.borrow().scroll_max {
                         break;
@@ -1359,16 +1387,14 @@ impl Model {
                 for _ in 0..up {
                     self.app.key(key(KeyCode::Up));
                 }
-                self.look();
-                self.app.key(key(KeyCode::Enter));
-                self.open = true;
-                self.away = self.app.body_scroll > 0;
+                self.enter();
             }
             'z' => {
                 if !self.open {
                     return false;
                 }
                 self.body();
+                self.entered = None;
                 self.look();
                 self.app.key(key(KeyCode::Char(' ')));
                 self.leave();
@@ -1395,10 +1421,7 @@ impl Model {
                     return false;
                 }
                 select(self, &id);
-                self.look();
-                self.app.key(key(KeyCode::Enter));
-                self.open = true;
-                self.away = self.app.body_scroll > 0;
+                self.enter();
             }
             'k' => {
                 let event = self.filler();
@@ -1406,7 +1429,7 @@ impl Model {
             }
             'P' => {
                 self.draw();
-                self.app.key(key(KeyCode::PageUp));
+                self.moves(KeyCode::PageUp);
                 self.away = true;
             }
             'b' | 'B' | 't' | 'n' => {
@@ -1851,7 +1874,7 @@ impl Model {
             } else if (self.away || self.app.body_scroll > 0)
                 && !(paged && self.app.body_scroll == 0)
             {
-                self.app.key(key(KeyCode::PageDown));
+                self.moves(KeyCode::PageDown);
                 paged = true;
                 self.draw();
             } else {
@@ -3471,7 +3494,7 @@ fn s5b_r520_a_row_that_the_opened_block_pushes_off_the_bottom_stands() {
 
 /// R-520: what the screen showed at Enter is kept for that one opening, no longer.
 #[test]
-fn s5b_r520_the_screen_at_enter_is_kept_until_the_body_the_refusal_or_the_readers_step() {
+fn s5b_r520_the_screen_at_enter_is_kept_until_the_body_or_the_readers_step() {
     let kept = |model: &Model| model.app.transcript.opening.is_some();
     let mut model = Model::bytes(false);
     assert!(model.step('i') && model.step('l'));
@@ -3501,7 +3524,141 @@ fn s5b_r520_the_screen_at_enter_is_kept_until_the_body_the_refusal_or_the_reader
     assert!(kept(&model));
     model.polls();
     assert!(model.app.blocks.loaded_body(&id).is_none());
-    assert!(!kept(&model), "refused");
+    // Refused, it is tried again whenever something changed: the opening is not over (T07S5B-R-540).
+    assert!(kept(&model), "refused");
+    // Tab goes back to the end of the pane, away from the screen the block was opened on.
+    let (mut model, _, _) = no_room_beside_the_screen();
+    model.app.key(key(KeyCode::Enter));
+    model.polls();
+    assert!(kept(&model) && model.app.body_scroll > 0, "refused");
+    model.leave();
+    assert!(!kept(&model) && model.app.body_scroll == 0, "left");
+}
+
+/// A text of 1 MiB with one row at the bottom of the screen, below a reply of 2 MiB the keys select, and one more text of
+/// 1 MiB at the end: the reply and both texts do not fit in the 4 MiB. The reply and the text's block.
+fn no_room_beside_the_screen() -> (Model, String, String) {
+    let mut model = Model::bytes(false);
+    assert!(model.step('b'));
+    let reply = model.reply();
+    for _ in 0..33 {
+        assert!(model.step('k'));
+    }
+    assert!(model.step('b'));
+    let text = block("C1");
+    select(&mut model, &reply);
+    let shown = model.draw();
+    assert!(!owned(&model.app, &shown, &text).is_empty());
+    (model, reply, text)
+}
+
+/// The window, what every text holds, and the segments that were read.
+fn kept(model: &Model) -> ((i64, i64, usize), Vec<usize>, usize) {
+    let reads = model.host.reads.load(std::sync::atomic::Ordering::Relaxed);
+    let held = model.app.exchanges.iter().map(Exchange::held);
+    (window_of(model), held.collect(), reads)
+}
+
+/// R-540, in the order of the event loop: the key, the poll that refuses the room, the paint of the opened block, whose
+/// lines push the text off, and the idle polls. Nobody did anything since: a paint, a new size or an event of the host
+/// reads nothing and takes nothing, and the folded block leaves the screen as it was, to the letter.
+#[test]
+fn s5b_r540_a_refused_opening_takes_nothing_when_it_is_painted() {
+    let (mut model, reply, text) = no_room_beside_the_screen();
+    let screen = model.draw();
+    let before = kept(&model);
+    model.app.key(key(KeyCode::Enter));
+    model.open = true;
+    model.app.poll_blocks();
+    assert_eq!(kept(&model), before, "refused");
+    for idle in 0..8 {
+        let shown = model.draw();
+        assert!(owned(&model.app, &shown, &text).is_empty(), "pushed off");
+        let told = shown.join("\n");
+        assert!(told.contains("没有空间读取正文"), "{idle}:\n{told}");
+        model.polls();
+        assert_eq!(kept(&model), before, "idle {idle}");
+    }
+    assert!(model.app.blocks.loaded_body(&reply).is_none());
+    model.app.key(key(KeyCode::Char(' ')));
+    model.open = false;
+    model.polls();
+    assert_eq!(model.draw(), screen, "folded");
+    assert_eq!(kept(&model), before);
+    // Opened again, in another size, and when an event comes: the row that was there at Enter stays.
+    model.app.key(key(KeyCode::Enter));
+    model.open = true;
+    model.polls();
+    for size in [(100, 30), (90, 40), (100, 40)] {
+        model.size = size;
+        model.draw();
+        model.polls();
+        assert_eq!(kept(&model), before, "{size:?}");
+    }
+    let event = model.filler();
+    model.live(&event);
+    model.draw();
+    model.polls();
+    let ((_, _, events), held, reads) = kept(&model);
+    assert_eq!((events, held, reads), (before.0.2 + 1, before.1, before.2));
+}
+
+/// R-542: Enter on the block that was refused looks at a screen its own lines already pushed a row off. That row was
+/// there when the block was opened: it stays, whatever changes afterwards.
+#[test]
+fn s5b_r542_enter_on_a_refused_block_does_not_forget_the_screen_it_was_opened_on() {
+    let (mut model, reply, text) = no_room_beside_the_screen();
+    let before = kept(&model);
+    for _ in 0..3 {
+        model.app.key(key(KeyCode::Enter));
+        model.open = true;
+        model.app.poll_blocks();
+        let shown = model.draw();
+        assert!(owned(&model.app, &shown, &text).is_empty(), "pushed off");
+        model.polls();
+        assert_eq!(kept(&model), before);
+    }
+    let event = model.filler();
+    model.live(&event);
+    model.draw();
+    model.polls();
+    assert_eq!(kept(&model).1, before.1, "an event came");
+    assert!(model.app.blocks.loaded_body(&reply).is_none());
+}
+
+/// R-540: the reader who goes elsewhere ends it: what is off the screen there pays, and the refused block is read.
+#[test]
+fn s5b_r540_the_refused_block_is_read_when_the_reader_went_elsewhere() {
+    let (mut model, reply, _) = no_room_beside_the_screen();
+    model.app.key(key(KeyCode::Enter));
+    model.open = true;
+    model.app.poll_blocks();
+    model.draw();
+    model.polls();
+    assert!(model.app.blocks.loaded_body(&reply).is_none(), "refused");
+    // The wheel beside the block: a page key belongs to the open block itself.
+    let place = model.app.body_scroll;
+    model.app.scroll_body(true);
+    assert_ne!(model.app.body_scroll, place);
+    model.draw();
+    model.polls();
+    let loaded = model.app.blocks.loaded_body(&reply).map(str::len);
+    assert_eq!(loaded, Some(2 * BIG));
+}
+
+/// R-541: the judge of the opening model knows the screen before the key until the reader does something else, however
+/// often it looks: a block that says 'no room' for what stood there is right.
+#[test]
+fn s5b_r541_the_judge_keeps_the_screen_before_the_key() {
+    let (mut model, _, text) = no_room_beside_the_screen();
+    assert!(model.step('H'));
+    for _ in 0..3 {
+        model
+            .opens()
+            .expect("no room beside what was on the screen");
+        assert!(model.screen.contains(&text));
+    }
+    model.sees().expect("the end of the pane");
 }
 
 /// An event whose summary has `len` bytes: the window holds them.

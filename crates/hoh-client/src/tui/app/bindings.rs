@@ -305,6 +305,10 @@ impl App {
             self.anchor_pinned = saved.pinned;
             self.anchor_offset = saved.offset;
             if saved.scroll == 0 {
+                if self.body_scroll > 0 {
+                    // The reader leaves the screen the block was opened on.
+                    self.transcript.opening = None;
+                }
                 self.go_to_end();
             }
             self.body_scroll = saved.scroll;

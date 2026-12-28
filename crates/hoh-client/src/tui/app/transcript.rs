@@ -143,7 +143,8 @@ pub(super) struct Transcript {
     tail_failed: Option<i64>,
     /// The reservation for the opened block found nothing that could leave: it is tried again when this changed.
     refused: Option<Refused>,
-    /// Kept until the opened block has its body or its reservation was refused, or the reader goes elsewhere.
+    /// Kept until the opened block has its body or the reader goes elsewhere. A refusal does not end it: the block is
+    /// tried again when something changed, and painting it is such a change (T07S5B-R-540).
     pub(super) opening: Option<Opening>,
     // Descriptor count, body and metadata capacity, resident part references.
     high: [usize; 4],
@@ -951,8 +952,16 @@ impl App {
         debug_assert!(made.is_some(), "no room for a sent text of {bytes} bytes");
     }
 
-    /// Enter on the selected block: what is on the screen now stays while its body is waited for.
+    /// Enter on the selected block: what is on the screen now stays while its body is waited for. Enter again on the
+    /// block that waits: its own lines pushed rows off already, so the first look counts (T07S5B-R-542).
     pub(super) fn open_block(&mut self) {
+        let again = self.transcript.opening.as_ref().is_some_and(|o| {
+            self.blocks.is_expanded(&o.id) && self.blocks.anchored().as_ref() == Some(&o.id)
+        });
+        if again {
+            self.blocks.open();
+            return;
+        }
         let pane = self.history_layout();
         let events = pane.as_ref().and_then(|pane| {
             let window = self.reading_in(Some(pane), false)?;
@@ -998,8 +1007,6 @@ impl App {
         let made = self.give_way(&asked.0, missing);
         if made {
             self.blocks.read_now(&asked.0);
-        } else {
-            self.transcript.opening = None;
         }
         self.transcript.refused = (!made).then_some(asked);
         made
