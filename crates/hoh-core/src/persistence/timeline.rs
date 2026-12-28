@@ -798,6 +798,7 @@ fn delivered_window(
     conn: &Connection,
     page: &mut Deliveries<'_>,
     args: &[SqlValue],
+    win_limit: i64,
     window: std::ops::RangeInclusive<i64>,
     stats: &mut QueryStats,
 ) -> Result<(Vec<RawIndexRow>, Option<Position>), PersistError> {
@@ -806,6 +807,8 @@ fn delivered_window(
     };
     let mut args = args.to_vec();
     args.extend(page.run.clone().map(SqlValue::from));
+    // The window and the inputs at its two edges.
+    let bound = usize::try_from(win_limit + 2).unwrap_or(0);
     let mut statement = stmt(conn, id)?;
     let inputs = statement
         .query_map(params_from_iter(args.iter()), |row| {
@@ -834,9 +837,13 @@ fn delivered_window(
             ))
         })
         .map_err(sqlite_error)?
+        .take(bound + 1)
         .collect::<Result<Vec<_>, _>>()
         .map_err(sqlite_error)?;
     stats.record_stmt(&statement);
+    if inputs.len() > bound {
+        return Err(window_unbounded(win_limit));
+    }
     let mut rows = Vec::new();
     for (mut entry, input, direct, allocated) in inputs {
         // The window reads one input past each of its edges: its message can be on the other side.
@@ -884,6 +891,13 @@ impl SeqWindow {
     }
 }
 
+/// A registered window statement gave more rows than its LIMIT (T10S4A-R-100).
+fn window_unbounded(win_limit: i64) -> PersistError {
+    PersistError::IntegrityViolation(format!(
+        "a timeline window of {win_limit} rows was given more"
+    ))
+}
+
 /// Seek only the named identity's history (DC-S5d). H13 branches are exact-key windows,
 /// each limited to win_limit. After a sorted union, only the first win_limit distinct seqs
 /// are consumed. The common seq cursor is every branch's consumed frontier; prefetched
@@ -893,7 +907,7 @@ impl SeqWindow {
 /// that matches is an entry without a payload there, so an empty stretch still moves the frontier. Where it has a
 /// position, the page ends there once it has consumed the rows returned: the next input's turns are not all looked at.
 ///
-/// The statement's LIMIT is the bound, and it is held here too: of each branch at most win_limit rows and one more are
+/// Each statement's LIMIT is its bound, and it is held here too: of each branch at most that many rows and one more are
 /// read, and that one is an error. A statement that lost its LIMIT fails; it never loads the history (T10S4A-R-100).
 #[allow(clippy::too_many_arguments)]
 fn fetch_window(
@@ -984,14 +998,18 @@ fn fetch_window(
             .map_err(sqlite_error)?;
         stats.record_stmt(&statement);
         if branch.len() > bound {
-            return Err(PersistError::IntegrityViolation(format!(
-                "a timeline window of {win_limit} rows was given more"
-            )));
+            return Err(window_unbounded(win_limit));
         }
         rows.extend(branch);
     }
-    let (delivered, mut unfinished) =
-        delivered_window(conn, deliveries, &args, after_seq + 1..=max_seq, stats)?;
+    let (delivered, mut unfinished) = delivered_window(
+        conn,
+        deliveries,
+        &args,
+        win_limit,
+        after_seq + 1..=max_seq,
+        stats,
+    )?;
     rows.extend(delivered);
     if let Some(end) = &unfinished {
         rows.retain(|r| {

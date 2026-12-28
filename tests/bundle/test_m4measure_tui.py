@@ -1593,7 +1593,7 @@ class T10S2TuiJudge(unittest.TestCase):
         self.assertEqual(code, 1)
         bad = [(r['test_id'], r['name'], json.loads(r['detail'])['reason']) for r in rows if r['status'] == 'FAIL']
         self.assertEqual(bad, [(t, n, 'SUBSCENARIO_MISSING') for t, n in t10_names()])
-        self.assertEqual([r['test_id'] for r in rows if r['status'] == 'SKIPPED'], ['TEST-015-03'])
+        self.assertEqual([r['name'] for r in rows if r['status'] == 'SKIPPED'], [])   # every obligation is delivered
         for gate in (True, False):
             for status in ('PASS', 'FAIL', 'NOT_RUN'):
                 with self.subTest(gate=gate, status=status):
@@ -1601,7 +1601,7 @@ class T10S2TuiJudge(unittest.TestCase):
 
     def test_s2_derive_rows_identical_with_and_without_a_tui_subcase(self):
         # The measured subcase is tui-block. An unrelated tui record cannot pay any row.
-        from test_m4measure import T10_RELEASE
+        from test_m4measure import T10_RELEASE, t10_names
         for t in ('TEST-015-05', 'TEST-064-02'):
             self.assertEqual((derive.REQUIRED[t]['owner'], derive.REQUIRED[t]['release']), ('M4-T10', T10_RELEASE[t]), t)
         debug = [{'schema_version': '1.0', 'test_id': t, 'name': n, 'status': 'PASS'} for t, q in derive.REQUIRED.items()
@@ -1625,7 +1625,8 @@ class T10S2TuiJudge(unittest.TestCase):
             with self.subTest(wrapped=bool(extra)), mock.patch.dict(os.environ, dict(keep, **extra), clear=True):
                 without = rows(None)
                 names = [json.loads(line)['name'] for line in without[1].splitlines()]
-                self.assertIn('m4_measure::not_delivered', names)
+                self.assertLessEqual({name for _t, name in t10_names()}, set(names))
+                self.assertNotIn('m4_measure::not_delivered', names)
                 for status in ('PASS', 'FAIL'):
                     self.assertEqual(rows(status), without, status)
 

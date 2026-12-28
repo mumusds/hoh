@@ -1784,8 +1784,12 @@ fn s4_a_window_that_gives_more_rows_than_its_bound_is_an_error() -> R {
                 };
                 let window = |limit: i64| {
                     let mut stats = QueryStats::default();
-                    let got = fetch_window(&conn, 1, &filter, h, None, 0, h, limit, &mut stats);
-                    (got.map(|rows| rows.len()), stats.vm_steps)
+                    let run = filter.attempt_id.is_some().then(|| "r1".to_owned());
+                    let mut texts = Deliveries::new(&filter, run, 1, h, None);
+                    let got = fetch_window(
+                        &conn, 1, &filter, h, None, &mut texts, 0, h, limit, &mut stats,
+                    );
+                    (got.map(|(rows, _)| rows.len()), stats.vm_steps)
                 };
                 // As many rows as it may give, and none left out.
                 assert_eq!(window(n as i64).0.expect("a full window"), n, "{filter:?}");

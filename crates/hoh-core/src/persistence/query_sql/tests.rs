@@ -2334,8 +2334,9 @@ fn cr053_s3_transaction_shape_negatives_each_have_their_own_reason() {
 /// expected SEARCH lines. The statements: the page itself (fetch_window: TimelineRun, TimelineIteration,
 /// TimelineAttempt) and the helpers of the same request (timeline.rs query_in_tx: Watermark, RunExists,
 /// ServingGeneration; validate_cross_run: IterationRun, LegacyIterationRun, AttemptRun; fetch_window's iteration
-/// interval: IterationRange; ui.rs tail_hidden_counted: TailKind, TailResumed, TailReconcile), the same list as
-/// scale_judge.EXPLAIN_REQUIRED. A changed statement fails here until the golden file is regenerated on purpose from
+/// interval: IterationRange; ui.rs tail_hidden_counted: TailKind, TailResumed, TailReconcile; for a request of an Attempt
+/// also delivered_window, delivered_by and delivered_session: DeliveredInputs, DeliveredPayload, AttemptTurn,
+/// AttemptSessionBefore, AttemptSessionAfter, AttemptSessionBound), the same list as scale_judge.EXPLAIN_REQUIRED. A changed statement fails here until the golden file is regenerated on purpose from
 /// REGISTER (the JSON this test prints). The path is relative to the package root, cargo test's working directory.
 #[test]
 fn t10s1_timeline_register_matches_the_golden_file() -> R {
@@ -2355,6 +2356,12 @@ fn t10s1_timeline_register_matches_the_golden_file() -> R {
         StmtId::TailKind,
         StmtId::TailResumed,
         StmtId::TailReconcile,
+        StmtId::DeliveredInputs,
+        StmtId::DeliveredPayload,
+        StmtId::AttemptTurn,
+        StmtId::AttemptSessionBefore,
+        StmtId::AttemptSessionAfter,
+        StmtId::AttemptSessionBound,
     ] {
         let path = REGISTER
             .iter()
