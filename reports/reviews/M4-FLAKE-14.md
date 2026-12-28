@@ -1,4 +1,4 @@
-# M4 FLAKE-14: a stopped attempt's group was lost track of while /proc was scanned; FLAKE-130, 134, 135 (tests)
+# M4 FLAKE-14: a stopped attempt's group was lost track of while /proc was scanned; FLAKE-125, 130, 134, 135 (tests)
 
 Scope: REQ-041, AC-041-02; ADR-019 decision 8 (a group whose leader is reaped stays the attempt's only while two looks at it are at most `HELD_FOR`, 100 ms, apart), ADR-021 decision 8d. The /proc tracking mode, which a host without a delegated cgroup uses. No threshold changes.
 
@@ -21,6 +21,7 @@ Author: the lead (Claude). Reviewers: Grok, Codex, agy.
 | 2, safety | Codex | No report: its content filter ended the session. Its evidence stands: R-200 (critical), R-201 (medium) |
 | 2, coverage and tests | Grok | PASS, 1 low (R-300) |
 | 3, safety, with the fixes of R-200 and R-201 | agy | PASS, 1 medium (R-400). It went through every loop and wait between two looks and gave each its longest time; this one was left |
+| 4, the test of FLAKE-125 | Grok | PASS, 2 low (R-500, R-501) |
 
 | Id (FL14-) | Severity | Disposition |
 |---|---|---|
@@ -30,11 +31,14 @@ Author: the lead (Claude). Reviewers: Grok, Codex, agy.
 | R-201 | medium | Fixed: one process with very many threads and one with very many descendants were loops without a look |
 | R-300 | low | Fixed: a test holds the look in the loop that pins |
 | R-400 | medium | Fixed red-first, checked by the lead: a judgement of an unreadable process walks its parent chain (up to 4096 links, three times) without a look; now it looks at every link and before it reads the live attempts. What stays: one read of that small list that alone takes over 80 ms. The group is then lost track of as before: no signal, the slot kept, never a wrong signal |
+| R-500 | low | Fixed: the test looks at the group also while it waits for the leader to be reaped |
+| R-501 | low | Backlog, older than this change: the SIGTERM walk over a delegated cgroup may take up to 1 s without a look. The group is then watched by its number and ended by the cgroup |
 
 Codex's four probes against the final code: all pass; the longest time between two looks fell from 203 ms to 21 ms.
 
 ## The tests' own races (test only)
 
+- FLAKE-125: `a_group_that_churns_is_never_seen_empty_until_it_is` had been given ten tries, as if the machine had not run its thread. Measured: in each of 55 lost tries the test's own scan of /proc (163 to 264 ms) stood between two looks, and the thread's wait of 1 ms took at most 4.4 ms. The scans now run in a thread beside the looks and the retries are gone: every look must find the group held. Under one fork load the old test failed in 5 of 6 runs, all ten tries lost, and the new one passed 160 of 160. A product that calls a group empty by a scan fails it at the first look.
 - FLAKE-130: the stand-in child ended before the test held its stdout (a zombie's fd directory is root's). It waits until the test has it.
 - FLAKE-134, FLAKE-135: the tool's bound was set to 0.4 s, and on a busy machine the stand-in had not yet done what the test is about. One helper, `popen_until`, gives the probe back once it has. Every assertion and bound stays. With stand-ins 0.6 s late the old tests fail and the new ones pass.
 
