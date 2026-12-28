@@ -23,6 +23,7 @@ from derive import fixture_detail
 from fixture import build, disk, pin
 import locks
 import reference
+import scale_judge
 
 REPO = Path(__file__).resolve().parents[3]
 EXPECT_FULL = {'runs': 100, 'iterations': 10, 'events': 1_000_000, 'objects': 10_000, 'object_bytes': 16384,
@@ -490,7 +491,42 @@ class Verifier:
                                   'max_bytes': max((r[3] for r in recomputed), default=0), 'calls': len(calls),
                                   'pragmas': pragmas}, self.manifest['batches'])
 
+    def old_binary(self):
+        """S4 R3.3: the pinned old release, as the fixture has it, opens a copy of the small database the debug subcase
+        `migration` upgraded: before the candidate opens a clone. Without that subcase nothing runs (NOT_RUN)."""
+        kept, facts = self.evidence / 'm4/migration/record.json', None
+        if kept.exists():
+            root = self.work / 'old-binary'
+            binary, project, home = root / 'hoh', root / 'project', root / 'home'
+            db = project / '.hoh/state.db'
+            db.parent.mkdir(parents=True)
+            (home / 'run').mkdir(parents=True)
+            subcase = collect.read_bound(self.evidence, kept)
+            upgraded, = subcase['files']
+            shutil.copyfile(collect.checked_file(self.evidence, upgraded), db)
+            listed = self.manifest['binaries']['hoh']
+            with self.source.file(listed['path']) as src, binary.open('xb') as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
+            binary.chmod(0o500)
+            env = {'PATH': '/usr/bin:/bin', 'HOME': str(home), 'XDG_RUNTIME_DIR': str(home / 'run'), 'LANG': 'C.UTF-8'}
+            self.command('old-binary-git', ['git', 'init', '-q', project], env=env)
+            state = lambda: {p.name: build.sha256_file(p) for p in sorted(db.parent.glob('state.db*'))}
+            before = state()
+            ran = self.children.run([binary, '-p', 'refused', '--detach', '--output', 'json'], cwd=project, env=env,
+                                    stdout=self.out / 'old-binary.stdout', stderr=self.out / 'old-binary.stderr')
+            facts = {'argv': ran['argv'], 'exit': ran['exit'], 'stderr': Path(ran['stderr']).read_text(),
+                     'binary': {'path': listed['path'], 'sha256': build.sha256_file(binary), 'pinned': listed['sha256']},
+                     'database': {**upgraded, 'version': subcase['record']['versions']['after_upgrade'],
+                                  'before': before, 'after': state()}}
+            shutil.rmtree(root)
+        clause = scale_judge.old_binary_clause(facts)
+        self.record.update(old_binary=facts, clauses={'old_binary': clause})
+        if facts is not None:
+            self.need(clause['status'] == 'PASS', 'FIXTURE_OLD_BINARY', 'old_binary',
+                      'exit 78 naming both versions, the database as it was', clause)
+
     def clones_step(self):
+        self.old_binary()
         self.callback_at('before_clone')
         for name in ('backfill-normal', 'backfill-kill'):
             root = self.work / name

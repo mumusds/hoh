@@ -106,6 +106,8 @@ EXPLAIN_REQUIRED = ('AttemptRun', 'IterationRange', 'IterationRun', 'LegacyItera
 ERRORS = {('project', 'limit0'): (400, 'QUERY_INVALID'), ('project', 'limit501'): (400, 'QUERY_INVALID'),
           ('run', 'limit0'): (404, 'BAD_REQUEST'), ('run', 'limit501'): (404, 'BAD_REQUEST'),
           ('run', 'unknown_run'): (404, 'RUN_NOT_FOUND'), ('inputs', 'unknown_run'): (404, 'RUN_NOT_FOUND')}
+# AC-064-01 Then "旧二进制遇新user_version返回78且DB不变" (S4 R3.3): the line both the old release and this one say.
+VERSION_REFUSAL = re.compile(r'database schema version (\d+) is newer than this binary supports \((\d+)\)')
 _INVALID = (KeyError, TypeError, ValueError, AttributeError, IndexError)
 
 
@@ -183,6 +185,26 @@ def fixture_clause(phase, record, facts):
         if integrity.get(clone) != [['ok']]:
             return result('FAIL', 'FIXTURE_INTEGRITY', clone=clone, rows=str(integrity.get(clone))[:200])
     return result('PASS', elapsed_s=elapsed, bound_s=bound, counts=counts)
+
+
+@_guard
+def old_binary_clause(facts):
+    """S4 R3.3: the pinned old release refuses an upgraded database (fixture_verify.Verifier.old_binary's facts; None: the
+    debug subcase that upgrades one did not run)."""
+    if facts is None:
+        return result('NOT_RUN', 'NO_UPGRADED_DATABASE')
+    binary, database = facts['binary'], facts['database']
+    if not judge.SHA256.fullmatch(binary['pinned']) or binary['sha256'] != binary['pinned']:
+        return result('FAIL', 'OLD_BINARY_DIGEST', binary=binary)
+    says = VERSION_REFUSAL.search(facts['stderr'])
+    if facts['exit'] != 78 or says is None:
+        return result('FAIL', 'OLD_BINARY_NOT_REFUSED', exit=facts['exit'], stderr=facts['stderr'][-500:])
+    found, supported = map(int, says.groups())
+    if found != database['version'] or supported >= found:
+        return result('FAIL', 'OLD_BINARY_VERSIONS', found=found, supported=supported, upgraded=database['version'])
+    if database['before'] != {'state.db': database['sha256']} or database['after'] != database['before']:
+        return result('FAIL', 'OLD_BINARY_DATABASE_CHANGED', before=database['before'], after=database['after'])
+    return result('PASS', found=found, supported=supported)
 
 
 def fixture_counts(rb):
