@@ -8156,6 +8156,10 @@ class OutboxInvariants(unittest.TestCase):
     def settle(self,db):
         # What the candidate's runner does with a run.started notice it takes (RunnerJob::Ack).
         self.write(db,f"UPDATE outbox SET state='ACKED',next_retry_at=NULL WHERE message_id='{self.NOTICE}'")
+    def disagree(self,db):
+        """A run, the receipts and an outbox payload that are no longer the fixture's (test_m4measure_s4.py)."""
+        self.write(db,"UPDATE runs SET state='BLOCKED', blocked_reason='x'","DELETE FROM receipts",
+                   "UPDATE outbox SET payload_json='{}' WHERE message_id='R/m2'")
     def check(self,helper,project,db,readback,before):
         import candidate_readback
         return candidate_readback.invariants(helper,db,project/'.hoh/objects',readback,None,mode='--readonly',
