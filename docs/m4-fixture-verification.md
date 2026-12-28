@@ -173,14 +173,17 @@ old_binary 取自 fixture 记录。disk 取低空间判定，rotation 还要求�
 所以保留 `clauses.backfill` 当时的 `NOT_RUN / SOURCE_MISSING`，不回写这份记录。
 
 `phases.run_phase` 与 `phases.not_executed` 统一经 `_publish_phase` 写阶段记录。每次写完 `m4/phases/backfill.json`
-立即调用 `scale_probe.finish_backfill`，包括跳过、拒绝、未登记、超时、残留和未执行。它按已发布的事实判定子句 (2)，
-单独写入 `m4/scale/backfill-clause.json`。超时时先发布超时记录，再补入停止信息。首次发布的原始字节和判定分别保存在
+立即调用 `scale_probe.finish_backfill`，包括跳过、拒绝、未登记、超时、残留和未执行。子句 (2) 只有一个裁决：发布前按将写的
+阶段记录判一次，落盘后按盘上的字节再判一次，取两次中较差的。裁决不是 PASS 时，先把阶段记录改写为 FAIL（`RELEASE_CLAUSE`），
+再把子句单独写入 `m4/scale/backfill-clause.json`，其摘要指名改写后的阶段记录（ADR-042，2026-12-28 修订）。超时时先发布超时记录，再补入停止信息。首次发布的原始字节和判定分别保存在
 `m4/scale/backfill-timeout-phase.json` 和 `m4/scale/backfill-timeout-clause.json`，后者绑定前者的摘要。
-第二次判定的 `backfill-clause.json` 绑定包含停止信息的最终阶段记录，两份判定均拒绝覆盖。
+第二次判定的 `backfill-clause.json` 绑定包含停止信息的最终阶段记录，两份判定均拒绝覆盖；
+只有发布期间到来的取消使阶段记录再写一次时，同一裁决改为指名新的记录。
 其中 `run` 绑定本次执行，`clause` 是判定结果，`sources` 按相对路径列出所读文件的 SHA-256。
 来源齐全时包含 `.m4-run.json`、阶段记录、阶段内的 scale 记录（控制 Run）、`m4/fixture.json`、其指向的
 `m4/fixture/manifest.json`（readback）和两份克隆记录。判定来源缺失仍为 `NOT_RUN / SOURCE_MISSING` 并列出路径，
-运行身份或已有摘要不符为 `FAIL / OBSERVATION_INVALID`。写入失败或目标已存在时报告警告，保留先前记录。
+运行身份或已有摘要不符为 `FAIL / OBSERVATION_INVALID`。写入失败或目标已存在时报告警告并使阶段失败，
+目标已存在的保留先前记录。
 
 | 子句 | 判定函数 | 判定 | 规格来源 |
 | --- | --- | --- | --- |
