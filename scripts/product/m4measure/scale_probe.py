@@ -20,9 +20,10 @@ of T03 pass no probe); release_phase names its work directory and git's trace2 t
   its facts and git's trace2 stream of the host's gits read (rules 1-5);
 - `stopped(helper, db)`: after T03's invariants and index digest, on the stopped clone through the helper: the control
   Run's persisted rows (state, commands, its cancel workspace records, and its tasks, attempts, sessions and leases),
-  the runs count, EXPLAIN QUERY PLAN of the golden statements (Q8) and the authoritative seq lists of every chain at
+  the runs count, EXPLAIN QUERY PLAN of the golden statements (Q8), the authoritative seq lists of every chain at
   its H (Q9: the events table, never ui_event_index; an iteration's key is the index's own `<run>/iteration/<n>`, n
-  from the Run's iteration.completed events).
+  from the Run's iteration.completed events) and, by the measuring example, each recorded page's request answered again
+  by the product's own query function with the work it did (S4 R3.9).
 
 Facts only: nothing here judges a fact; `finish` hands them to scale_judge. Every part has its own bound: PROBE_S, and
 never past the phase end minus the reserves of what still follows it (Q15): the kill clone (KILL_CLONE_RESERVE_S) and,
@@ -47,7 +48,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 import backfill
 import candidate_readback
@@ -75,7 +76,7 @@ UNKNOWN_RUN = 'm4-scale-no-such-run'
 GOLDEN = Path(__file__).with_name('timeline-register.json')
 PARTS = ('rebuild', 'ready', 'stopped')
 RAW = ('rebuild.json', 'control-readback.json', 'children.json', 'query-samples.json', 'pages.json', 'errors.json',
-       'inputs.json', 'explain.json', 'reference-seqs.json', 'probe.json')
+       'inputs.json', 'explain.json', 'reference-seqs.json', 'decoded.json', 'probe.json')
 # Clauses (1) and (2): their source files in the evidence directory (a missing one makes its clause NOT_RUN).
 FIXTURE_PHASE = 'm4/phases/fixture_verify.json'
 BACKFILL_PHASE = 'm4/phases/backfill.json'
@@ -200,21 +201,23 @@ def read_trace2(path):
 class Probe:
     """The facts of one normal clone's probe (see the module text). `end` is the backfill phase's CLOCK_MONOTONIC end;
     `readback` the fixture manifest's readback (its Runs, iterations and attempts name the targets); `work` the
-    directory of the children poller's files and `trace2` git's trace2 target of the host's unit (`observe`)."""
+    directory of the children poller's files and `trace2` git's trace2 target of the host's unit (`observe`); `stats` the
+    command of `m4_measure stats` without its project."""
 
-    def __init__(self, end, readback, golden=GOLDEN, work=None, trace2=None):
+    def __init__(self, end, readback, golden=GOLDEN, work=None, trace2=None, stats=None):
         self.end = float(end)
         self.readback = readback
         self.golden = Path(golden)
         self.work = None if work is None else Path(work)
         self.trace2_path = trace2
+        self.stats = stats
         self.timer = timer_identity()
         self.host = None
         self.cgroup = None
         self.sequence, self.control = [], []
         self.ready_getrun = None
         self.samples, self.chains, self.errors, self.inputs = [], [], [], []
-        self.persisted, self.plans, self.register, self.reference = None, {}, None, {}
+        self.persisted, self.plans, self.register, self.reference, self.decoded = None, {}, None, {}, None
         self.truncated = {p: False for p in PARTS}
         self.ran = {p: False for p in PARTS}
         self.done = {p: False for p in PARTS}
@@ -557,7 +560,22 @@ class Probe:
             for stmt, entry in sorted(self.register.items()):
                 self.plans[stmt] = [row[-1] for row in q('EXPLAIN QUERY PLAN ' + entry['sql'])]
             self.reference = self._reference(q)
+            if self.stats:
+                self.decoded = self._decoded(Path(db).parent.parent)
         return True
+
+    def _decoded(self, project):
+        """`m4_measure stats` over the stopped clone for the request of each recorded page, in pages.json's order."""
+        requests = []
+        for path in (page['path'] for chain in self.chains for page in chain['pages']):
+            url = urlsplit(path)
+            query = dict(parse_qsl(url.query))
+            requests.append(dict(query, run_id=unquote(url.path.split('/')[3]), limit=int(query['limit']),
+                                 watermark=int(query['watermark'])))
+        got = candidate_readback.run_helper([*self.stats, '--project', project], stdin=json.dumps(requests))
+        if got.returncode != 0:
+            raise candidate_readback.ReadbackError(f'm4_measure stats failed ({got.returncode}): {got.stderr[-500:]}')
+        return json.loads(got.stdout)
 
     def _reference(self, q):
         """{'<filter>:<target>:<watermark>': [seq, ...]} from the events table at each chain's H (Q9): a Run's events;
@@ -615,7 +633,7 @@ class Probe:
                                        'host': self.host},
                 'pages.json': self.chains, 'errors.json': self.errors, 'inputs.json': self.inputs,
                 'explain.json': {'plans': self.plans, 'register': self.register},
-                'reference-seqs.json': self.reference,
+                'reference-seqs.json': self.reference, 'decoded.json': self.decoded,
                 'probe.json': {'truncated': self.truncated, 'ran': self.ran, 'done': self.done,
                                'seconds': self.seconds, 'failures': self.failures, 'control_runs': self.control,
                                'watermark': self.watermark, 'fixture_runs': self._runs_or_none(),
@@ -650,6 +668,7 @@ def clauses(raw):
                                                             for p in c['pages']]) for c in raw['pages.json']],
                                             raw['reference-seqs.json'], raw['errors.json'], raw['inputs.json'],
                                             truncated, probe['fixture_runs']),
+        'decoded': scale_judge.decoded_clause(raw['pages.json'], raw['decoded.json'], truncated),
         'explain': scale_judge.explain_clause(raw['explain.json']['plans'], raw['explain.json']['register']),
     }
 

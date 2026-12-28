@@ -124,15 +124,15 @@ def budget_end():
     return None if _BUDGET[0] is None else _BUDGET[0].end
 
 
-def run_helper(argv, timeout=HELPER_S):
-    """One helper call (owned.run, text output) within `timeout` s and the current budget (the tighter). DC-R23b item
-    1 (M4T03R23-303): its answer counts only if it completed by that bound, checked after the call returned."""
+def run_helper(argv, timeout=HELPER_S, stdin=None):
+    """One helper call (owned.run, text output, `stdin` its input) within `timeout` s and the current budget (the tighter).
+    DC-R23b item 1 (M4T03R23-303): its answer counts only if it completed by that bound, checked after the call returned."""
     bound = Deadline.after(timeout).earliest(_BUDGET[0])
     if bound.expired():
         raise ReadbackError(f'the budget ended before {argv[1:2]}')
     try:
-        got = bound.call(lambda: owned.run([str(a) for a in argv], capture_output=True, text=True,
-                                           timeout=bound.remaining()), success=lambda _result: True)
+        got = bound.call(lambda: owned.run([str(a) for a in argv], input=stdin, capture_output=True,
+                                           text=True, timeout=bound.remaining()), success=lambda _result: True)
     except subprocess.TimeoutExpired:
         raise ReadbackError(f'{argv[1:2]} did not answer within its bound') from None
     if not got.ok:
