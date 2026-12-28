@@ -2946,3 +2946,201 @@ fn m4t04_pre_r200_r201_every_request_of_events_or_a_timeline_is_a_reader_that_ra
     );
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// DC-T04-PRE Amendment 6 (Codex's review round 4, T04PRE-R-300): the note decides when the bookmark ends.
+// ---------------------------------------------------------------------------
+
+/// A Focus read is on the way: the host lists #91 of `b10` when this is called, and its reader notes it before it is
+/// over. Nobody polls it.
+fn a_late_reader(app: &mut App, peer: &Peer) -> R<Box<dyn FnOnce()>> {
+    let (query, host) = (focus(app), peer.conn.host());
+    let reader = std::thread::spawn(move || crate::focus::focus_page(&host, &query, None).is_ok());
+    let (mut socket, path) = peer.accept()?;
+    assert!(path.contains("/timeline?"), "{path}");
+    Ok(Box::new(move || {
+        let page = page_of(vec![descriptor("b10", 91)], 200);
+        reply(&mut socket, 200, page).expect("the host's answer");
+        assert!(reader.join().expect("the reader"), "the scene: a page");
+    }))
+}
+
+/// When the note is raised: before the round, after its start and before the answer is taken, after that and before the
+/// answer is judged.
+const MOMENTS: [&str; 3] = [
+    "before the round",
+    "the round began",
+    "the answer was taken",
+];
+
+/// One round, in which the note is raised at `moment`; then the rounds up to the read of #91, and its answer. What is
+/// wrong: the old block is selected, shown or told of, or another read is made than one of #91. (A row of the window
+/// itself is drawn as inside one attachment, R-106: `old` is no text of one.)
+fn raised_at(app: &mut App, peer: &Peer, moment: &'static str) -> R<Vec<String>> {
+    let old = "TALE body";
+    let raise = a_late_reader(app, peer)?;
+    let told = met(app, "b10").told;
+    if moment == MOMENTS[0] {
+        raise();
+    } else {
+        pages::seam::put(moment, raise);
+    }
+    let mut red = Vec::new();
+    pages::poll(app, &peer.conn);
+    assert!(noted(peer).contains(": 91"), "the scene: {}", noted(peer));
+    for round in 1..=3 {
+        let m = met(app, "b10");
+        if m.selected.is_some() || m.told != told {
+            red.push(format!("round {round}: {}", m.met("not #91")));
+        }
+        if shown(app).contains(old) {
+            red.push(format!("round {round}: the old text is shown"));
+        }
+        pages::poll(app, &peer.conn);
+    }
+    let Ok(read) = asked(peer) else {
+        red.push("#91 is not read".to_owned());
+        return Ok(red);
+    };
+    assert_eq!(read.1, 91);
+    let new = vec![block_event(91, "b10", "NEW-BODY")];
+    answers(app, peer, read, Ok(new))?;
+    let m = met(app, "b10");
+    let back = (m.selected.as_deref(), m.expanded, m.offset) == (Some("b10"), true, 1);
+    let frame = shown(app);
+    if !back || frame.contains(old) || !frame.contains("EW-BODY") {
+        red.push(m.met("after #91"));
+    }
+    asks_nothing(app, peer, 50);
+    Ok(red)
+}
+
+/// R-300: a reader notes #91 at any moment of the round that takes the answer to the read of #10. Whatever that answer
+/// is, the note decides: the bookmark waits for #91, which is read once, and nothing of #10 is shown or said.
+#[test]
+fn m4t04_pre_r300_the_note_decides_at_the_place_where_the_answer_is_judged() -> R {
+    type Answer = Result<Vec<Value>, u16>;
+    let answers: [(&str, Answer); 5] = [
+        ("this block", Ok(vec![block_event(10, "b10", "STALE body")])),
+        ("not there: 404", Err(404)),
+        ("not there: an empty page", Ok(vec![])),
+        (
+            "not there: another block",
+            Ok(vec![block_event(10, "b11", "other")]),
+        ),
+        ("no answer: 503", Err(503)),
+    ];
+    let mut red = Vec::new();
+    for (what, answer) in answers {
+        for moment in MOMENTS {
+            let (_dir, mut app, peer) = waiting_full()?;
+            let (mut socket, seq) = asked(&peer)?;
+            assert_eq!(seq, 10);
+            match &answer {
+                Ok(items) => reply(&mut socket, 200, page_of(items.clone(), seq))?,
+                Err(status) => {
+                    let why = json!({"code":"ERROR","message":"no event","retryable":false});
+                    reply(&mut socket, *status, why)?;
+                }
+            }
+            pages::answered(&mut app);
+            for wrong in raised_at(&mut app, &peer, moment)? {
+                red.push(format!("{what}, {moment}: {wrong}"));
+            }
+        }
+    }
+    assert!(red.is_empty(), "T04PRE-R-300:\n{}", red.join("\n"));
+    Ok(())
+}
+
+/// R-300: the same where the block is back by itself, by the window or by a live event of #50: the note knows #91.
+#[test]
+fn m4t04_pre_r300_the_note_decides_whether_the_block_is_back() -> R {
+    let mut red = Vec::new();
+    for live in [false, true] {
+        for moment in &MOMENTS[..2] {
+            let (_dir, mut app) = app()?;
+            let peer = Peer::new()?;
+            app.install_window(window(10, vec![block_event(10, "b10", "STALE body")]));
+            open_at(&mut app, 1);
+            app.reset_blocks();
+            let back = block_event(50, "b10", "OLDER-BODY");
+            if live {
+                app.install_window(window(40, vec![block_event(40, "b40", "tail")]));
+                pages::poll(&mut app, &peer.conn);
+                let read = asked(&peer)?;
+                answers(&mut app, &peer, read, Err(503))?;
+                app.event(&back);
+            } else {
+                app.take_note(&peer.conn.note);
+                app.install_window(window(50, vec![back]));
+            }
+            for wrong in raised_at(&mut app, &peer, moment)? {
+                red.push(format!("live {live}, {moment}: {wrong}"));
+            }
+        }
+    }
+    assert!(red.is_empty(), "T04PRE-R-300:\n{}", red.join("\n"));
+    Ok(())
+}
+
+/// R-300, as Codex found it by the keys: the exact read waits, Ctrl+P to the Focus, Enter, Ctrl+P back to the Workspace.
+/// The old answer is there when the round begins, the Focus page comes while the round is busy.
+#[test]
+fn m4t04_pre_r300_a_focus_page_that_comes_while_the_round_is_busy() -> R {
+    let (_dir, mut app) = app()?;
+    let peer = Peer::new()?;
+    app.install_window(window(10, vec![block_event(10, "b10", "STALE body")]));
+    open_at(&mut app, 1);
+    app.reset_blocks();
+    app.take_note(&peer.conn.note);
+    let mut tail = window(200, vec![block_event(200, "b200", "tail")]);
+    tail.snapshot = running();
+    app.install_window(tail);
+    pages::poll(&mut app, &peer.conn);
+    let (mut exact, seq) = asked(&peer)?;
+    palette(&mut app, Action::Focus);
+    let _ = screen(&app, 120, 30);
+    app.key(key(KeyCode::Enter));
+    let query = app.take_pending_focus_read().ok_or("no Focus read")?;
+    app.pages.focus(&peer.conn.connection, query, None);
+    let _ = screen(&app, 120, 30);
+    palette(&mut app, Action::Workspace);
+    let (mut focus, path) = peer.accept()?;
+    assert!(path.contains("/timeline?"), "{path}");
+    let old = vec![block_event(10, "b10", "STALE body")];
+    reply(&mut exact, 200, page_of(old, seq))?;
+    pages::answered(&mut app);
+    let note = peer.conn.note.clone();
+    let listed = page_of(vec![descriptor("b10", 91), descriptor("b10", 10)], 200);
+    let raise = move || {
+        reply(&mut focus, 200, listed).expect("the host's answer");
+        let start = Instant::now();
+        while !format!("{note:?}").contains(": 91") {
+            assert!(start.elapsed() < Duration::from_secs(10), "not noted");
+            std::thread::yield_now();
+        }
+    };
+    pages::seam::put(MOMENTS[1], Box::new(raise));
+    pages::poll(&mut app, &peer.conn);
+    app.poll_blocks();
+    let frame = shown(&app);
+    assert!(
+        app.blocks.version("b10") != Some(10) && !frame.contains("TALE body"),
+        "T04PRE-R-300: {frame}"
+    );
+    let read = asked(&peer)?;
+    assert_eq!(read.1, 91);
+    let new = vec![block_event(91, "b10", "NEW-BODY")];
+    answers(&mut app, &peer, read, Ok(new))?;
+    app.key(key(KeyCode::Tab));
+    app.key(key(KeyCode::Char('f')));
+    app.poll_blocks();
+    let frame = shown(&app);
+    assert!(
+        frame.contains("EW-BODY") && !frame.contains("TALE body"),
+        "{frame}"
+    );
+    asks_nothing(&mut app, &peer, 50);
+    Ok(())
+}
