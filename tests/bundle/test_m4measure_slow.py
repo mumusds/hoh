@@ -36,36 +36,44 @@ def line(k):
     return kind, slow_judge.text_of(k, emit_of(k), DESIGN['bytes'])
 
 
-def event(seq, kind, payload, attempt=ATTEMPT):
-    return dict(schema_version='1.0', seq=seq, kind=kind, run_id=RUN, task_id=TASK, attempt_id=attempt, payload=payload)
+def event(seq, kind, payload):
+    """As the host serves it (commands.rs sse_event_json): the Run at the top, the Attempt there only as the payload has it."""
+    return dict(schema_version='1.0', project_id='P', seq=seq, event_id=f'e{seq}', run_id=RUN, attempt_id=payload.get('attempt_id'),
+                at='2026-12-27T00:00:00Z', kind=kind, payload=payload)
+
+
+def of_the_load(**payload):
+    return dict(attempt_id=ATTEMPT, task_id=TASK, **payload)
+
+
+TRACKED = dict(tracking='cgroup', cgroup='/sys/fs/cgroup/s/h/a')
 
 
 def events():
     """What the host committed after A: two events before the load, one inside it, the settled Attempt (H), one more (E)."""
-    out = [event(A + 1, 'attempt.tracking', dict(attempt_id=ATTEMPT)), event(A + 2, 'decision.applied', {}, None)]
+    out = [event(A + 1, 'attempt.tracking', of_the_load(**TRACKED)), event(A + 2, 'decision.applied', {})]
     for k in range(1, COUNT + 1):
         if k == 5000:
-            out.append(event(out[-1]['seq'] + 1, 'wal.checkpointed', dict(n=1), None))
+            out.append(event(out[-1]['seq'] + 1, 'wal.checkpointed', dict(n=1)))
         kind, text = line(k)
-        out.append(event(out[-1]['seq'] + 1, kind, dict(native_item_id=f'00000000-0001-4000-8000-{k:012}', text=text)))
-    out.append(event(out[-1]['seq'] + 1, 'attempt.moved', dict(attempt_id=ATTEMPT, to='SETTLED')))
-    return [*out, event(out[-1]['seq'] + 1, 'task.moved', {}, None)]
+        out.append(event(out[-1]['seq'] + 1, kind, of_the_load(
+            run_id=RUN, native_item_id=f'00000000-0001-4000-8000-{k:012}', text=text)))
+    out.append(event(out[-1]['seq'] + 1, 'attempt.moved', of_the_load(to='SETTLED')))
+    return [*out, event(out[-1]['seq'] + 1, 'task.moved', {})]
 
 
 def steered(edit=None):
     """events(), the load's Task made by a STEER of the round's: its two input events, the decision that answers it, the lines of
     that Task. `edit` changes the four and gives them back."""
-    first = [event(0, 'input.accepted', dict(command_id=STEER, input_id=f'{STEER}/input', kind='STEER'), None),
-             event(0, 'input.queued', dict(input_id=f'{STEER}/input', target_role='commander', kind='STEER'), None),
+    first = [event(0, 'input.accepted', dict(command_id=STEER, input_id=f'{STEER}/input', kind='STEER')),
+             event(0, 'input.queued', dict(input_id=f'{STEER}/input', target_role='commander', kind='STEER')),
              event(0, 'decision.applied', dict(
                  decision_id='d', causation_id=f'{RUN}/trigger/{A + 2}', kind='create_tasks',
-                 payload=dict(plan=dict(tasks=[dict(task_id=TASK, role='researcher')]))), None),
-             event(0, 'attempt.tracking', dict(attempt_id=ATTEMPT))]
+                 payload=dict(plan=dict(tasks=[dict(task_id=TASK, role='researcher')])))),
+             event(0, 'attempt.tracking', of_the_load(**TRACKED))]
     out = [*((edit or list)(first)), *events()[2:]]
     for seq, e in enumerate(out, A + 1):
         e['seq'] = seq
-        if e['kind'].startswith('public.') and 'task_id' not in e['payload']:
-            e['payload']['task_id'] = TASK
     return out
 
 
@@ -196,12 +204,13 @@ class Made:
             closes=[dict(stream=n, closed_mono_ns=at, baseline=i, line=text, line_mono_ns=at + 5 * MS)
                     for i, (n, at, text) in enumerate(zip(('reference', 'fast', 'slow'), closed, said))],
             stream_ended=[[text, at + 5 * MS] for at, text in zip(closed, said)])
-        self.driver = dict(exit=0, resources=[dict(kind=k, identity=f'x1-{k}', ended=True) for k in ('scope', 'unit')])
+        self.driver = dict(exit=0, client=dict(CLIENT), resources=[dict(kind=k, identity=f'x1-{k}', ended=True) for k in ('scope', 'unit')])
         self.load = dict(
             run=RUN, attempt=ATTEMPT, asked_mono_ns=START - 2 * S, asked=dict(events=COUNT, rate=100, bytes=DESIGN['bytes']),
             seen=dict(process=dict(pid=400, start_time=40), clock=dict(CLOCK), mono_ns=START - MS, under_attempt=True,
-                      measured_program=True),
-            record=dict(ident=dict(burst=1, run_id=RUN, attempt_id=ATTEMPT), process=dict(AGENT), descendant=None,
+                      measured_program=True, tracking=dict(seq=next((e['seq'] for e in whole if e['kind'] == 'attempt.tracking'), 0),
+                                                           cgroup=TRACKED['cgroup'])),
+            record=dict(ident=dict(burst=1, run_id=RUN, attempt_id=ATTEMPT, task_id=TASK), process=dict(AGENT), descendant=None,
                         clock=dict(CLOCK), started_mono_ns=START - 2 * MS),
             ledger=[[k, START + k * 10 * MS, emit_of(k), emit_of(k) + 10_000] for k in range(1, COUNT + 1)])
 
@@ -326,7 +335,7 @@ class SlowJudge(unittest.TestCase):
     def test_the_last_event_is_missing_when_all_three_lack_it(self):
         # T10S3P5-R-150: E was committed and all three went on to E + 1, which came between the request for E and its answer.
         whole = events()
-        later = event(whole[-1]['seq'] + 1, 'task.moved', {}, None)
+        later = event(whole[-1]['seq'] + 1, 'task.moved', {})
         gone = [*whole[:-1], later]
         made = Made(lists=dict.fromkeys(('fast', 'slow', 'reference'), gone))
         reference = made.streams['reference']
@@ -350,7 +359,7 @@ class SlowJudge(unittest.TestCase):
             made.result['e'].update(watermark=made.h)
             self.refused(made, 'STALE', source='fast', field='e', seq=made.e)
         last = whole[-1]
-        more = [*whole[:-1], event(last['seq'], 'wal.checkpointed', dict(n=2), None), dict(last, seq=last['seq'] + 1)]
+        more = [*whole[:-1], event(last['seq'], 'wal.checkpointed', dict(n=2)), dict(last, seq=last['seq'] + 1)]
         made = Made(whole=more)
         self.assertEqual(clause(made)['status'], 'PASS')
         made.result['h'].update(watermark=made.h - 1)
@@ -361,7 +370,7 @@ class SlowJudge(unittest.TestCase):
         for replayed in (0, 1, len(whole) - 1):
             with self.subTest(replayed):
                 self.refused(Made(replayed=replayed), 'MALFORMED', source='reference', field='upto')
-        later = [*whole, event(whole[-1]['seq'] + 1, 'wal.checkpointed', dict(n=2), None)]
+        later = [*whole, event(whole[-1]['seq'] + 1, 'wal.checkpointed', dict(n=2))]
         made = Made(lists=dict(reference=later), replayed=len(whole))
         made.result['end'].update(watermark=made.e + 1)
         made.gauge('reference', events_sent=len(later))
@@ -371,7 +380,7 @@ class SlowJudge(unittest.TestCase):
     def test_the_replays_mark_is_a_block_of_its_own(self):
         # T10S3P5-R-152: inside the frame after it, the mark would be placed as if it stood before that frame.
         whole = events()
-        later = [*whole, event(whole[-1]['seq'] + 1, 'wal.checkpointed', dict(n=2), None)]
+        later = [*whole, event(whole[-1]['seq'] + 1, 'wal.checkpointed', dict(n=2))]
         made = Made(lists=dict(reference=later), replayed=len(whole))
         made.result['end'].update(watermark=made.e + 1)
         made.gauge('reference', events_sent=len(later))
@@ -410,7 +419,7 @@ class SlowJudge(unittest.TestCase):
             forged = [*whole[:i], dict(whole[i], payload=payload), *whole[i + 1:]]
             self.refused(Made(lists=dict.fromkeys(('fast', 'slow', 'reference'), forged)), 'CONTENT_MISMATCH', k=900)
         foreign = [*whole[:i], dict(whole[i], attempt_id='a-other'), *whole[i + 1:]]
-        self.refused(Made(lists=dict.fromkeys(('fast', 'slow', 'reference'), foreign)), 'CONTENT_MISMATCH', k=900)
+        self.refused(Made(lists=dict.fromkeys(('fast', 'slow', 'reference'), foreign)), 'FOREIGN', source='load', field='attempt_id')
 
     # -- the raw records themselves -------------------------------------------------------------------------------------------
     def test_a_missing_or_broken_file_is_no_observation(self):
@@ -746,7 +755,7 @@ class SlowSteer(unittest.TestCase):
                 first[i]['payload'].update(what)
                 return first
             return go
-        other = event(0, 'input.accepted', dict(command_id='p4-P4STEER0004', input_id='p4-P4STEER0004/input', kind='STEER'), None)
+        other = event(0, 'input.accepted', dict(command_id='p4-P4STEER0004', input_id='p4-P4STEER0004/input', kind='STEER'))
         for name, edit, code in (
                 ('no accepted', lambda e: e[1:], 'STEER'), ('no queued', lambda e: [e[0], *e[2:]], 'STEER'),
                 ('accepted twice', lambda e: [copy.deepcopy(e[0]), *e], 'STEER'), ('another STEER too', lambda e: [other, *e], 'STEER'),
@@ -790,13 +799,70 @@ class SlowSteer(unittest.TestCase):
         got = self.judged(whole=whole)
         self.assertEqual((got['status'], got.get('code'), got.get('source'), got.get('field')), ('FAIL', 'FOREIGN', 'load', 'run_id'))
 
+    def test_every_name_that_a_proof_carries_is_this_loads(self):
+        # DC-S3A-P5B Amendment 4: not the cases that were found, but each name in each event that is used as a proof, another's or
+        # gone, the three streams alike. An event that comes to carry one more name is held to it by this test too. Only the Run
+        # that a payload repeats may be missing there: the event itself has it at its top.
+        whole, tried = steered(), []
+        proofs = {e['kind']: i for i, e in enumerate(whole) if e['kind'].partition('.')[0] in ('input', 'decision', 'attempt', 'public')}
+        self.assertEqual({*proofs}, {'input.accepted', 'input.queued', 'decision.applied', 'attempt.tracking', 'attempt.moved',
+                                     'public.message', 'public.tool_started', 'public.tool_completed'})
+        files = Made(whole=whole).files()
+        streams = {name: slow_judge._stream(files, name) for name in slow_judge.STREAMS}
+
+        def judged(i, event):            # each stream as it was read, but for this one event in it: three times the same
+            def read(_files, name):
+                return streams[name]._replace(frames=[
+                    f._replace(event=event) if f.seq == whole[i]['seq'] else f for f in streams[name].frames])
+            with mock.patch.object(slow_judge, '_stream', read):
+                return slow_judge.clause(files, dict(SAID, steer=STEER), DESIGN)
+        self.assertEqual(judged(0, whole[0])['status'], 'PASS')
+        for kind, i in proofs.items():
+            for place in ('top', 'payload'):
+                named = whole[i] if place == 'top' else whole[i]['payload']
+                for field in ('run_id', 'attempt_id', 'task_id'):
+                    for other in ('another', None, 'gone') if named.get(field) else ():
+                        if other == 'gone' and (place, field) == ('payload', 'run_id'):
+                            continue
+                        with self.subTest(kind, place=place, field=field, other=other):
+                            tried.append((kind, place, field))
+                            made = copy.deepcopy(whole[i])
+                            held = made if place == 'top' else made['payload']
+                            held[field] = other
+                            if other == 'gone':
+                                del held[field]
+                            got = judged(i, made)
+                            self.assertEqual((got['status'], got.get('reason')), ('FAIL', 'OBSERVATION_INVALID'), str(got)[:300])
+        self.assertEqual(len({*tried}), 26)
+
+    def test_the_tracking_that_the_release_was_given_on_is_the_replays(self):
+        self.assertEqual(self.judged()['status'], 'PASS')
+        for name, change in (('another event', dict(seq=A + 5)), ('another place', dict(cgroup='/sys/fs/cgroup/s/h/b'))):
+            with self.subTest(name):
+                made = Made(whole=steered())
+                made.load['seen']['tracking'].update(change)
+                got = clause(made, dict(SAID, steer=STEER))
+                self.assertEqual((got['status'], got.get('code'), got.get('field')), ('FAIL', 'FOREIGN', 'tracking'), str(got)[:300])
+        for name, edit in (('none', lambda e: e[:3]), ('two', lambda e: [*e, copy.deepcopy(e[3])]),
+                           ('no cgroup', lambda e: [*e[:3], event(0, 'attempt.tracking', of_the_load(**dict(TRACKED, tracking='proc')))])):
+            with self.subTest(name):
+                got = self.judged(edit)
+                self.assertEqual((got['status'], got.get('code')), ('FAIL', 'FOREIGN'), str(got)[:300])
+
+    def test_the_loads_own_record_names_its_task(self):
+        for other in ('r1-append', None):
+            made = Made(whole=steered())
+            made.load['record']['ident']['task_id'] = other
+            got = clause(made, dict(SAID, steer=STEER))
+            self.assertEqual((got['status'], got.get('code')), ('FAIL', 'FOREIGN'), str(got)[:300])
+
     def test_the_lines_are_of_the_task_that_the_decision_made(self):
         whole = steered()
         for e in whole:
             if e['payload'].get('native_item_id', '').endswith(f'{7000:012}'):
                 e['payload']['task_id'] = 'r1-append'
         got = self.judged(whole=whole)
-        self.assertEqual((got['status'], got.get('code'), got.get('source')), ('FAIL', 'FOREIGN', 'steer'), str(got)[:300])
+        self.assertEqual((got['status'], got.get('code'), got.get('source')), ('FAIL', 'FOREIGN', 'load'), str(got)[:300])
 
 
 class SlowRecord(unittest.TestCase):
@@ -890,6 +956,7 @@ class FakePrivate:
 
     def driver_readback(self, _launch, pid):
         self.said.append(f'client {pid} read back')
+        return dict(driver=dict(pid=pid, start_time=CLIENT['start_time']))
 
 
 LOADING = 'the load started'
@@ -909,7 +976,7 @@ class SlowRound(unittest.TestCase):
         """The whole life of a client; without its `loaded.json` it ends in the load."""
         own = {k: v for k, v in WHOLE.files().items() if k not in ('load.json', 'driver.json')}
         last = {**own, 'driver.exit': status}
-        begun = [(None, {'ready.json': b'{"pid": 300}'}), ('release', {'streams.json': b'{}'})]
+        begun = [(None, {'ready.json': json.dumps(CLIENT).encode()}), ('release', {'streams.json': b'{}'})]
         return [*begun, (LOADING, {'loaded.json': b'{}'}), ('settled', last)] if loaded else [*begun, (LOADING, last)]
 
     def measured(self, stages, start=None, finish=None, ended=True, **more):
@@ -951,7 +1018,8 @@ class SlowRound(unittest.TestCase):
         self.assertEqual(load['asked_mono_ns'], WHOLE.load['asked_mono_ns'], 'the moment just before the load was asked for')
         self.assertEqual((load['attempt'], load['run'], load['ledger']), (ATTEMPT, RUN, WHOLE.load['ledger']))
         self.assertEqual(self.p.argv[self.p.argv.index('--count') + 1], '10000')
-        self.assertEqual(self.bound('driver.json'), dict(exit=0, resources=[dict(kind='unit', identity='t10-slow', ended=True)]))
+        self.assertEqual(self.bound('driver.json'), dict(
+            exit=0, client=CLIENT, resources=[dict(kind='unit', identity='t10-slow', ended=True)]))
         self.assertEqual(slow_judge.read(self.root / 'ev', SAID), got)
 
     def test_the_callers_look_is_taken_in_every_wait_and_its_steer_is_in_the_record(self):
@@ -982,9 +1050,25 @@ class SlowRound(unittest.TestCase):
                 self.assertEqual((got['status'], got['reason'], got['code']), ('FAIL', 'OBSERVATION_INVALID', code))
                 self.assertEqual(self.record()['clause'], got)
 
+    def test_the_client_that_was_let_go_is_the_one_that_was_read_back(self):
+        # T10S3P5-R-175: its number alone may be another process's by now.
+        import private
+        stages = self.client()
+        stages[0] = (None, {'ready.json': json.dumps(dict(CLIENT, start_time='31')).encode()})
+        with self.assertRaises(private.SetupError) as refused:
+            self.measured(stages)
+        self.assertEqual(refused.exception.reason, 'DRIVER_IDENTITY_UNREAD')
+        self.assertFalse((self.root / slow_judge.ROUND / 'release').exists())
+        for change in (dict(pid=301), dict(start_time='31')):
+            with self.subTest(change):
+                made = Made()
+                made.driver['client'].update(change)
+                got = clause(made)
+                self.assertEqual((got['status'], got.get('code'), got.get('field')), ('FAIL', 'FOREIGN', 'client'))
+
     def test_a_client_that_ends_early_starts_no_load(self):
         import setup
-        stages = [(None, {'ready.json': b'{"pid": 300}'}),
+        stages = [(None, {'ready.json': json.dumps(CLIENT).encode()}),
                   ('release', {'result.json': b'{"error": "slow: refused"}', 'driver.exit': b'1\n'})]
         with self.assertRaisesRegex(setup.StepFailed, 'slow: refused'):
             self.measured(stages)

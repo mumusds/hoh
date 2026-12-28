@@ -125,11 +125,12 @@ class FakeHost:
             self.stale -= 1
             return 409, dict(code='STALE_REVISION')
         self.commands.append(body)
+        answer = dict(command_id=body['command_id'], run_id=body['run_id'], revision=4, status='ACCEPTED')
         if body['kind'] == 'SendInput':
-            return self.steers, dict(status='ACCEPTED')
+            return self.steers, answer
         if body['kind'] == 'CancelRun':
             self.states[body['run_id']] = 'CANCELLED'
-        return 202, dict(status='ACCEPTED')
+        return 202, answer
 
     def add(self, kind, payload, attempt=None):
         with self.lock:
@@ -994,6 +995,67 @@ class T10S3Slow(unittest.TestCase):
         self.assertEqual(refused.exception.step, 'identity')
         self.assertFalse((chain.agent / 't10-slow.release').exists(), 'it was let go')
 
+    def test_s3a_an_event_of_a_page_names_the_run_kind_and_time_that_were_asked_for(self):
+        # DC-S3A-P5B Amendment 4: what the host's page gives is held to what each event says of itself.
+        chain = self.chain
+        chain.cut_events()
+        self.running()
+        kept = dict(self.host.events[-1])
+        self.assertIn(kept, chain.matching('attempt.tracking', RUN))
+        for name, change in (('another Run', dict(run_id=FIXTURE_RUN)), ('no Run', dict(run_id=None)),
+                             ('another kind', dict(kind='attempt.moved')), ('before the cut', dict(seq=chain.cut_at))):
+            page = dict(next_cursor=None, items=[dict(kept, **change)])
+            with self.subTest(name), mock.patch.object(chain, 'get', return_value=page):
+                with self.assertRaises(setup.StepFailed) as refused:
+                    chain.matching('attempt.tracking', RUN)
+                self.assertEqual(refused.exception.step, 'events')
+        with self.assertRaises(setup.StepFailed) as refused:
+            chain.matching('attempt.tracking')                   # of every Run: no page is
+        self.assertEqual(refused.exception.step, 'events')
+
+    def test_s3a_the_attempts_tracking_is_read_once_and_is_in_what_was_seen(self):
+        # T10S3P5-R-172: the process's place and the place below the host come from one row, and the judge finds it again.
+        chain, original, asked = self.chain, self.chain.matching, []
+        chain.cut_events()
+        self.running()
+        self.ready()
+
+        def matching(kind, run=None):
+            asked.append(kind)
+            return original(kind, run)
+        with mock.patch.object(chain, 'matching', matching):
+            _attempt, finish = chain.slow_load(self.design)
+        self.assertEqual(asked.count('attempt.tracking'), 1)
+        tracked = self.host.events[-1]
+        (chain.agent / 't10-slow.json').write_text('[]')
+        self.host.add('attempt.moved', dict(attempt_id=SLOW_ATTEMPT, to='SETTLED'), SLOW_ATTEMPT)
+        self.assertEqual(finish()['seen']['tracking'], dict(seq=tracked['seq'], cgroup=tracked['payload']['cgroup']))
+
+    def test_s3a_the_load_of_another_task_is_not_let_go(self):
+        self.chain.cut_events()
+        row = self.running()
+        row['ident']['task_id'] = RUN + '-append'
+        (self.chain.agent / 't10-slow.jsonl').write_text(json.dumps(row) + '\n')
+        self.ready()
+        with self.assertRaises(setup.StepFailed) as refused:
+            self.chain.slow_load(self.design)
+        self.assertEqual(refused.exception.step, 'agent')
+        self.assertFalse((self.chain.agent / 't10-slow.release').exists(), 'it was let go')
+
+    def test_s3a_a_commands_answer_names_the_command_and_the_run(self):
+        original = self.host.command
+        for change in (dict(command_id='another'), dict(run_id=FIXTURE_RUN), dict(run_id=None), dict(status='REFUSED')):
+            def command(body, change=change):
+                status, answer = original(body)
+                return status, dict(answer, **change)
+            with self.subTest(change), mock.patch.object(self.host, 'command', command):
+                with self.assertRaises(setup.StepFailed) as refused:
+                    self.chain.steer(3)
+                self.assertEqual(refused.exception.step, 'steer')
+                with self.assertRaises(private.SetupError) as unsaid:
+                    self.chain.submit(RUN, 'CancelRun', dict(reason='x'))
+                self.assertEqual(unsaid.exception.reason, 'SETUP_STEP_FAILED')
+
     def test_s3a_the_pairs_load_beside_the_live_host_is_not_let_go(self):
         self.not_below(moved='/elsewhere.slice/host.service')
 
@@ -1056,8 +1118,8 @@ class T10S3Slow(unittest.TestCase):
         def late():
             seen.append(original())
             if len(seen) == 2:                                   # the first look after the stream's end
-                while not (found := original()):
-                    time.sleep(0.01)
+                found = Deadline.after(10).wait(original, 0.01).value
+                self.assertTrue(found, 'the host wrote no line')
                 time.sleep(0.4)
                 return found
             return seen[-1]
