@@ -125,6 +125,8 @@ impl Reads {
 
 pub(super) fn poll(app: &mut App, conn: &Conn) -> bool {
     app.take_note(&conn.note);
+    #[cfg(test)]
+    seam::at("the round began");
     let mut dirty = poll_workspace(app, conn);
     if app.pages.detail.is_none()
         && let Some((id, run, edge)) = app.detail_next()
@@ -307,6 +309,8 @@ fn poll_workspace(app: &mut App, conn: &Conn) -> bool {
         && app.attached_run_id() == Some(&asked.run)
     {
         dirty = true;
+        #[cfg(test)]
+        seam::at("the answer was taken");
         if let Some(e) = app.anchor_read(&asked, result) {
             failed(app, conn, &asked.run, e);
         }
@@ -341,6 +345,17 @@ fn failed(app: &mut App, conn: &Conn, id: &str, e: Failure) {
     }
 }
 
+/// The answer to the exact read is in its channel: the next round takes it.
+#[cfg(test)]
+pub(super) fn answered(app: &mut App) {
+    let pending = app.pages.anchor.as_mut().expect("an exact read");
+    let wait = std::time::Duration::from_secs(10);
+    let answer = pending.done.recv_timeout(wait).expect("its answer");
+    let (tx, done) = mpsc::sync_channel(1);
+    tx.send(answer).expect("room for one");
+    pending.done = done;
+}
+
 #[cfg(test)]
 pub(super) fn drain(app: &mut App, conn: &Conn) {
     let start = std::time::Instant::now();
@@ -348,5 +363,22 @@ pub(super) fn drain(app: &mut App, conn: &Conn) {
         poll(app, conn);
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
         std::thread::yield_now();
+    }
+}
+
+/// What comes at a point of a round, on the round's own thread: a test puts it there, once.
+#[cfg(test)]
+pub(super) mod seam {
+    type Due = (&'static str, Box<dyn FnOnce()>);
+    thread_local!(static DUE: std::cell::RefCell<Option<Due>> = const { std::cell::RefCell::new(None) });
+
+    pub(in crate::tui) fn put(point: &'static str, then: Box<dyn FnOnce()>) {
+        DUE.set(Some((point, then)));
+    }
+
+    pub(super) fn at(point: &str) {
+        if let Some((_, then)) = DUE.with_borrow_mut(|due| due.take_if(|due| due.0 == point)) {
+            then();
+        }
     }
 }
