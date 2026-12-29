@@ -16,10 +16,11 @@ import tui_path
 import t05_judge as judge
 
 KINDS = ('message', 'task', 'tool', 'diff', 'test', 'evidence', 'decision', 'handoff')
-DEBUG = ('test_012_01_parametric_block_producer_markers_and_frame_bounds',
-         'test_012_01_eight_kinds_product_pty_retained_bounds_and_draft',
-         'test_012_01_t05_driver_captures_replays_and_restores_socket',
-         'test_012_01_seventh_role_and_eight_product_blocks')
+DEBUG = ('t05::test_012_01_parametric_block_producer_markers_and_frame_bounds',
+         't05::test_012_01_eight_kinds_product_pty_retained_bounds_and_draft',
+         't05::test_012_01_t05_driver_captures_replays_and_restores_socket',
+         't05::test_012_01_seventh_role_and_eight_product_blocks',
+         'test_012_01_env_mismatch_skipped_78')
 NAMES = [f'm4_measure::test_012_01_blocks_{k}[t05-blocks]' for k in KINDS]
 
 
@@ -147,7 +148,7 @@ def proxy(*, post=None, span=262144, length=262144, tie=False, unfinished=False,
 
 
 def debug():
-    return [dict(test_id='TEST-012-01', name='t05::' + n, status='PASS') for n in DEBUG]
+    return [dict(test_id='TEST-012-01', name=n, status='PASS') for n in DEBUG]
 
 
 def owners():

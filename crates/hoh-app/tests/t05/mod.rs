@@ -369,6 +369,78 @@ finally:
         if matches!(kind, "message" | "test" | "tool") {
             assert_eq!(hits, [0, body.len() - marker.len()]);
         }
+        // Where the two X stand in the payload that carries the kind's text, by the kind's own format (R5): the first and
+        // the last thing of it. JSON and a patch have an envelope around them, so no X is at byte 0 there.
+        match kind {
+            "diff" => {
+                let added: Vec<&str> = text
+                    .lines()
+                    .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
+                    .map(|line| &line[1..])
+                    .collect();
+                assert!(added.len() > 2, "{text}");
+                assert_eq!(
+                    (added.first(), added.last()),
+                    (Some(&x.as_str()), Some(&x.as_str())),
+                    "diff: the first and the last added line"
+                );
+            }
+            "evidence" => {
+                let execution: Value = serde_json::from_str(text)?;
+                let command: Vec<&str> = execution["command"]
+                    .as_array()
+                    .ok_or("command")?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                assert_eq!(command[..2], ["python3", "tests/work.py"]);
+                let arguments = &command[2..];
+                assert!(arguments.len() > 2, "{command:?}");
+                assert_eq!(
+                    (arguments.first(), arguments.last()),
+                    (Some(&x.as_str()), Some(&x.as_str())),
+                    "evidence: the first and the last argument of the check"
+                );
+            }
+            "decision" => {
+                let decision: Value = serde_json::from_str(text)?;
+                let tasks = decision["payload"]["plan"]["tasks"]
+                    .as_array()
+                    .ok_or("plan tasks")?;
+                assert!(tasks.len() > 1, "{decision}");
+                let first = format!("{}-{x}", facts["run_id"].as_str().ok_or("run id")?);
+                assert_eq!(
+                    tasks[0]["task_id"], first,
+                    "decision: the plan's first Task"
+                );
+                assert_eq!(
+                    tasks[tasks.len() - 1]["depends_on"][0],
+                    first,
+                    "decision: the plan's last Task"
+                );
+            }
+            "handoff" => {
+                let handoff: Value = serde_json::from_str(text)?;
+                assert_eq!(
+                    (&handoff["from"]["model"], &handoff["to"]["model"]),
+                    (
+                        &Value::from(format!("{x}-before")),
+                        &Value::from(format!("after-{x}"))
+                    ),
+                    "handoff: X begins the model it is from and ends the model it is to"
+                );
+            }
+            // A Task row has no free text: its keys are sorted and the ids it depends on are the only place for X, under
+            // the two names the row gives them, first of each.
+            "task" => {
+                let task: Value = serde_json::from_str(text)?;
+                let on = format!("{}-{x}", facts["run_id"].as_str().ok_or("run id")?);
+                for key in ["dependencies", "depends_on"] {
+                    assert_eq!(task[key][0], on, "task: {key}");
+                }
+            }
+            _ => assert!(matches!(kind, "message" | "test" | "tool"), "{kind}"),
+        }
         if kind == "tool" {
             assert_eq!(body.len(), 20_971_520);
             assert_eq!(record["sha256"], tool_digest(&x), "Tool digest from seed");

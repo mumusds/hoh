@@ -130,6 +130,18 @@ impl FaultHooks for SpaceFault {
     }
 }
 
+/// Told when a scheduled object collection of the host finished.
+#[cfg(debug_assertions)]
+#[derive(Debug, Default)]
+struct Collected(tokio::sync::Notify);
+
+#[cfg(debug_assertions)]
+impl hoh_app::host::HostHooks for Collected {
+    fn object_gc_finished(&self) {
+        self.0.notify_one();
+    }
+}
+
 fn init_git(project: &Path) -> R {
     std::fs::create_dir_all(project)?;
     let status = Command::new("git")
@@ -712,7 +724,91 @@ async fn test_064_04_db_full_is_not_low_space() -> R {
         )?,
         "0"
     );
+
+    // 登记故障: a 32 KiB text's object is published first, then the state transaction that would name it is refused.
+    // The object is whole on disk and nothing in the database names it: no registration, segment, event or input.
+    let text = large_input_text(32 << 10);
+    let sha = hoh_core::specindex::digest(text.as_bytes());
+    let mut large = body.clone();
+    large["command_id"] = json!("cmd-dbfull-2");
+    large["idempotency_key"] = json!("key-dbfull-2");
+    large["payload"]["text"] = json!(text);
+    let (status, reply) = world::exchange(&host, "POST", "/v1/commands", Some(&large)).await?;
+    assert_eq!(
+        (status, &reply["code"]),
+        (503, &json!("DB_FULL")),
+        "{reply}"
+    );
+    assert_eq!(objects::get(&project, &sha)?, text.as_bytes(), "published");
+    for (what, sql) in [
+        (
+            "artifacts",
+            format!("SELECT count(*) FROM artifacts WHERE sha256 = '{sha}'"),
+        ),
+        (
+            "public_segments",
+            format!("SELECT count(*) FROM public_segments WHERE sha256 = '{sha}'"),
+        ),
+        (
+            "events",
+            format!("SELECT count(*) FROM events WHERE instr(payload_json, '{sha}') > 0"),
+        ),
+        ("input_queue", "SELECT count(*) FROM input_queue".to_owned()),
+        (
+            "commands",
+            "SELECT count(*) FROM commands WHERE command_id = 'cmd-dbfull-2'".to_owned(),
+        ),
+    ] {
+        assert_eq!(query(&db(&project), &sql)?, "0", "{what} after the refusal");
+    }
     fault.set_db_full(false);
+
+    // 孤立48h策略不变: two registered objects nothing refers to, one written 47 h ago and one 49 h ago. The host's own
+    // collection, with the grace of its configuration, runs under low space: it takes the older one alone, and the
+    // object of the refused text, minutes old, stays too. (Registering one by hand is a debug build's.)
+    #[cfg(debug_assertions)]
+    let host = {
+        let mut orphans = Vec::new();
+        for (bytes, hours) in [(b"orphan of 47 hours", 47u64), (b"orphan of 49 hours", 49)] {
+            let sha = objects::put_checked(&project, bytes, 0, None)?;
+            let path = objects::object_path(&project, &sha.to_string())?;
+            std::fs::File::options()
+                .write(true)
+                .open(&path)?
+                .set_times(
+                    std::fs::FileTimes::new()
+                        .set_modified(SystemTime::now() - Duration::from_secs(hours * 3600)),
+                )?;
+            host.store()
+                .debug_register_artifacts(vec![hoh_core::persistence::ArtifactRow {
+                    text_kind: sha.text_classification().map(Into::into),
+                    path: objects::relative_path(&sha),
+                    sha256: sha,
+                    bytes: bytes.len() as u64,
+                    mime: "application/octet-stream".into(),
+                    kind: "fixture".into(),
+                    name: "orphan".into(),
+                }])
+                .await?;
+            orphans.push(path);
+        }
+        host.shutdown().await;
+        fault.set_available(Some(4 << 20));
+        let collected = Arc::new(Collected::default());
+        let mut cfg: HostConfig = config(&project);
+        cfg.store.faults = Arc::clone(&fault) as Arc<dyn FaultHooks>;
+        cfg.hooks = Arc::clone(&collected) as Arc<dyn hoh_app::host::HostHooks>;
+        assert_eq!(cfg.config.observability.orphan_grace_seconds, 48 * 3600);
+        let host = Host::start(cfg).await?;
+        tokio::time::timeout(Duration::from_secs(30), collected.0.notified()).await?;
+        assert_eq!(
+            orphans.iter().map(|path| path.exists()).collect::<Vec<_>>(),
+            [true, false],
+            "under low space the 47 h orphan stays and the 49 h one goes"
+        );
+        assert_eq!(objects::get(&project, &sha)?, text.as_bytes());
+        host
+    };
     host.shutdown().await;
     Ok(())
 }
