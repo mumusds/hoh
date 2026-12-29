@@ -5263,7 +5263,7 @@ impl Blocks {
             let drawn = Drawn {
                 start,
                 width,
-                rows: shown.len(),
+                rows: room.rows.max(1),
                 next,
             };
             self.drawn.set(Some((fact.seq, drawn)));

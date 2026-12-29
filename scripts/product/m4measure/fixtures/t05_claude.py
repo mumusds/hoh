@@ -28,9 +28,9 @@ def decisions(prompt, wake):
         for target in order[order.index(state) + 1:]:
             if target == 'READY':
                 # The waiting task has a stable identity, no lease, and both public dependency lists.
-                # Pin the same dependency in the first and last entries of the applied decision.
+                # It depends on X alone: X is the first and the last entry of both.
                 tasks = [task(X, 'researcher', ['work']), task('work', 'developer'),
-                         task('tool', 't05reader', ['work']), task('target', 'researcher', [X, 'work'])]
+                         task('tool', 't05reader', ['work']), task('target', 'researcher', [X])]
                 payloads.append(dict(kind='create_tasks', plan=dict(tasks=tasks)))
             payloads.append(dict(kind='transition_run', to_state=target))
     digest = re.search(r'spec_sha256：([0-9a-f]{64})', prompt)

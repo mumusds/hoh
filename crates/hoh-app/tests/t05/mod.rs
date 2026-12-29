@@ -408,16 +408,15 @@ finally:
                     .as_array()
                     .ok_or("plan tasks")?;
                 assert!(tasks.len() > 1, "{decision}");
-                let run = facts["run_id"].as_str().ok_or("run id")?;
-                let first = format!("{run}-{x}");
+                let first = format!("{}-{x}", facts["run_id"].as_str().ok_or("run id")?);
                 assert_eq!(
                     tasks[0]["task_id"], first,
                     "decision: the plan's first Task"
                 );
                 assert_eq!(
                     tasks[tasks.len() - 1]["depends_on"],
-                    serde_json::json!([first, format!("{run}-work")]),
-                    "decision: the whole list of the plan's last Task, X first"
+                    serde_json::json!([first]),
+                    "decision: the plan's last Task, and nothing after X in it"
                 );
             }
             "handoff" => {
@@ -432,14 +431,12 @@ finally:
                 );
             }
             // A Task row has no free text: its keys are sorted and the ids it depends on are the only place for X, under
-            // the two names the row gives them. Both lists are compared whole, X first in each, and where each X stands.
+            // the two names the row gives them. X is the only entry of both, so the first and the last of each.
             "task" => {
                 let task: Value = serde_json::from_str(text)?;
-                let run = facts["run_id"].as_str().ok_or("run id")?;
-                let on = format!("{run}-{x}");
-                let both = serde_json::json!([on, format!("{run}-work")]);
+                let on = format!("{}-{x}", facts["run_id"].as_str().ok_or("run id")?);
                 for (key, hit) in ["dependencies", "depends_on"].into_iter().zip(&hits) {
-                    assert_eq!(task[key], both, "task: {key}");
+                    assert_eq!(task[key], serde_json::json!([on]), "task: {key}");
                     let at = text
                         .find(&format!("\"{key}\": ["))
                         .ok_or_else(|| format!("no {key}: {text}"))?;
