@@ -86,8 +86,9 @@ pub(crate) fn append_line(file: &std::path::Path, line: &str) {
 /// Debug builds only: `HOH_DEBUG_TUI_TIMES=<path>` gets one JSON line for each thing AC-010-03 gives a time to, in
 /// microseconds of the machine's monotonic clock (another process can set its own times beside them): the window of a
 /// submission (`window`, its two ends), each POST of a command (`post`, the command id its bytes carry, with `out`, when
-/// they began and had gone out) and each frame that was drawn (`drawn`, when it began). Lines are appended in one write
-/// each. Release builds have neither the record nor what is read for it.
+/// they began and had gone out) and each frame that was drawn (`drawn`, when it began). For AC-010-02 each page of inputs
+/// that was taken in has its line too ([`inputs`]); what a frame shows of a page was taken in on a line before its own.
+/// Lines are appended in one write each. Release builds have neither the record nor what is read for it.
 #[cfg(debug_assertions)]
 pub(crate) fn timed(line: impl FnOnce(&dyn Fn(std::time::Instant) -> u64) -> serde_json::Value) {
     if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_TIMES") {
@@ -112,6 +113,20 @@ pub(crate) fn timed(line: impl FnOnce(&dyn Fn(std::time::Instant) -> u64) -> ser
             let _ = file.write_all(format!("{}\n", line(&us)).as_bytes());
         }
     }
+}
+
+/// A page of inputs was taken in ([`timed`]'s record): the watermark it was asked for (`asked`) and is of (`answered`),
+/// and the id and state of each input on it.
+#[cfg(debug_assertions)]
+pub(crate) fn inputs(asked: i64, page: &hoh_core::persistence::InputsPage) {
+    timed(|_| {
+        let items: Vec<_> = page
+            .items
+            .iter()
+            .map(|item| serde_json::json!([item.input_id, item.state]))
+            .collect();
+        serde_json::json!({"inputs": items, "asked": asked, "answered": page.watermark})
+    });
 }
 
 #[cfg(all(test, debug_assertions))]

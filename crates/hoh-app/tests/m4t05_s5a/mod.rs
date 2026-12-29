@@ -453,6 +453,7 @@ impl Fixture {
             pty,
             baseline,
             record,
+            fences: Vec::new(),
         };
         tui.screen_until("the Workspace connected", |s| s.contains("host 已连接"))?;
         let end = Instant::now() + WAIT;
@@ -552,6 +553,8 @@ struct Tui {
     pty: Pty,
     baseline: String,
     record: PathBuf,
+    /// How much had been written to the terminal at the end of each [`Tui::fence`].
+    fences: Vec<usize>,
 }
 
 impl Tui {
@@ -618,7 +621,9 @@ impl Tui {
         pty::in_poll(self.hoh()?, WAIT)?;
         // Same gap as the keyboard fence: the record is published before the reader drains
         // the bytes after SHOW_CURSOR (FLAKE-70).
-        self.pty.drained(WAIT)
+        self.pty.drained(WAIT)?;
+        self.fences.push(self.pty.output().len());
+        Ok(())
     }
 
     /// Type `bytes`, wait until `hoh` read them, then the next frame.
@@ -1182,6 +1187,7 @@ fn unreadable_check(
     tui.select(&block)?;
     let kept = tui.kept()?;
     let since = tui.settled()?;
+    let from = tui.pty.output().len();
     tui.key(b"\r")?;
     tui.settle(since, Some("failed"))?;
     tui.same(&kept, "after the test's 404")?;
@@ -1211,7 +1217,21 @@ fn unreadable_check(
         lines.extend(wrong.iter().cloned());
         these_lines(&block_rows(&shown, title), &lines);
     }
+    // And so is it on every frame until the body is asked for again, not on these two alone.
+    let mut judged = [0, 0];
     tui.esc(1)?;
+    for (_, frame) in pty::frames_at(&tui.pty.output(), from, ROWS, COLS)? {
+        for (title, judged) in [&expanded, &full].into_iter().zip(&mut judged) {
+            let shown = block_rows(&frame, title);
+            if shown.iter().any(|row| row.contains("status error")) {
+                *judged += 1;
+                let mut lines = vec![title.clone()];
+                lines.extend(wrong.iter().cloned());
+                these_lines(&shown, &lines);
+            }
+        }
+    }
+    assert!(judged[0] > 1 && judged[1] > 0, "{judged:?} error views");
     output.put(&output.bytes)?;
     let since = tui.settled()?;
     tui.key(b"\r")?;
@@ -1819,6 +1839,9 @@ enum Seen {
     Answer {
         conn: usize,
         status: u16,
+        /// How much the watched terminal ([`Proxy::watch`]) had been written before the first byte of this answer was
+        /// passed on: a frame that ended before that cannot hold it.
+        drawn: Option<usize>,
     },
 }
 
@@ -1837,7 +1860,8 @@ enum Seen {
 /// The looks it holds are counted ([`Proxy::looked`]): the old stream's end is what makes the reader look.
 ///
 /// The run's snapshot (getRun) a reconnect asks for with the new token is written down and then held until
-/// [`Proxy::snapshot`] says whether it is passed on or its connection closed without an answer.
+/// [`Proxy::snapshot`] says whether it is passed on or its connection closed without an answer; once passed on, its
+/// answer can be held too, at the proxy and not yet at the client ([`Proxy::answers`]).
 ///
 /// FLAKE-61: the first page of the window the reconnect opens with is written down and then held until
 /// [`Proxy::pass_window`], so that the test sees what the reconnect says before that window replaces it.
@@ -1849,6 +1873,8 @@ struct Proxy {
     window: Arc<std::sync::atomic::AtomicBool>,
     looks: Arc<std::sync::atomic::AtomicUsize>,
     snapshot: Arc<std::sync::atomic::AtomicU8>,
+    answers: Arc<std::sync::atomic::AtomicUsize>,
+    watched: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicUsize>>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1856,6 +1882,8 @@ struct Proxy {
 const SNAPSHOT_HELD: u8 = 0;
 const SNAPSHOT_CLOSED: u8 = 1;
 const SNAPSHOT_PASSED: u8 = 2;
+/// Passed on, and what the host answers held.
+const SNAPSHOT_ANSWER_HELD: u8 = 3;
 
 impl Proxy {
     fn start(root: &Path, old: &str) -> R<Proxy> {
@@ -1895,6 +1923,9 @@ impl Proxy {
             SNAPSHOT_PASSED
         }));
         let (looks_in, snapshot_in) = (looks.clone(), snapshot.clone());
+        let answers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let watched = Arc::new(std::sync::Mutex::new(None));
+        let (answers_in, watched_in) = (Arc::clone(&answers), Arc::clone(&watched));
         let thread = std::thread::spawn(move || {
             let mut conn = 0usize;
             while !stop_in.load(Ordering::SeqCst) {
@@ -1913,6 +1944,8 @@ impl Proxy {
                             window: window_in.clone(),
                             looks: looks_in.clone(),
                             snapshot: snapshot_in.clone(),
+                            answers: answers_in.clone(),
+                            watched: watched_in.clone(),
                         };
                         std::thread::spawn(move || {
                             let _ = relay(conn, client, &shared);
@@ -1933,6 +1966,8 @@ impl Proxy {
             window,
             looks,
             snapshot,
+            answers,
+            watched,
             thread: Some(thread),
         })
     }
@@ -1964,6 +1999,26 @@ impl Proxy {
     fn snapshot(&self, answer: u8) {
         self.snapshot
             .store(answer, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Waits until the host's answer to a getRun is held: the proxy has its status, and the client no byte of it.
+    fn holds_an_answer(&self) -> R {
+        let end = Instant::now() + LOAD;
+        while self.answers.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            if Instant::now() > end {
+                return Err(format!("no getRun was answered: {:?}", self.log()).into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    /// The terminal (its [`Pty::len_probe`]) whose output [`Seen::Answer`] counts from now on.
+    fn watch(&self, output: Arc<std::sync::atomic::AtomicUsize>) {
+        *self
+            .watched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(output);
     }
 
     fn log(&self) -> Vec<Seen> {
@@ -2016,6 +2071,8 @@ struct Shared {
     window: Arc<std::sync::atomic::AtomicBool>,
     looks: Arc<std::sync::atomic::AtomicUsize>,
     snapshot: Arc<std::sync::atomic::AtomicU8>,
+    answers: Arc<std::sync::atomic::AtomicUsize>,
+    watched: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicUsize>>>>,
 }
 
 /// One connection through the proxy: the request head (and a body by Content-Length) read and written down, sent to
@@ -2124,10 +2181,27 @@ fn relay(
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    if get_run && s.snapshot.load(seq) == SNAPSHOT_ANSWER_HELD {
+        s.answers.fetch_add(1, seq);
+        while s.snapshot.load(seq) == SNAPSHOT_ANSWER_HELD && !s.stop.load(seq) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    // Written down before `hoh` can act on it.
+    let drawn = s
+        .watched
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|output| output.load(seq));
     s.log
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(Seen::Answer { conn, status });
+        .push(Seen::Answer {
+            conn,
+            status,
+            drawn,
+        });
     if status == 403 {
         s.refused.store(true, seq);
     }
@@ -2246,6 +2320,170 @@ fn event_number(screen: &str) -> Option<i64> {
         .ok()
 }
 
+/// AC-012-03's 403 on every one of `frames` (each with the byte it ended before) from the byte `from`, before the refusal,
+/// on. Until the answer of the reconnect's getRun was passed on (at the byte `answered`) every place that says the mode,
+/// the event number, the snapshot's H or the connection is the old `state` whole, and from the first refusal on both
+/// places of the connection say it. Such a frame is judged whole too: it is one of the screens the scene stood still on
+/// (`fences`, [`Tui::fence`]) but for the elapsed time, or on the way from one to the next: rows of such screens, or of a read
+/// waited for, with every row that both have. From the refusal on no row says a success. Once a frame holds the answer both places say the connection is there, and
+/// none goes back: not to the refusal, not to an older H or event number.
+fn refusal_on_frames(
+    frames: &[(usize, String)],
+    from: usize,
+    fences: &[usize],
+    answered: usize,
+    state: &[String],
+) -> R {
+    const WAITING: [&str; 3] = ["读取中 0/66560 字节", "解析中（只读查询）", "读取中…"];
+    const SUCCESS: [&str; 4] = ["PASS", "通过", "已连接", "（正文为空）"];
+    let still = |frame: &str| -> Vec<String> {
+        let clock = |field: &&str| !field.trim().starts_with("elapsed ");
+        frame
+            .lines()
+            .map(|row| {
+                row.split(" │ ")
+                    .filter(clock)
+                    .collect::<Vec<_>>()
+                    .join(" │ ")
+            })
+            .collect()
+    };
+    // Each fence with the last frame before it.
+    let stood: Vec<(usize, Vec<String>)> = fences
+        .iter()
+        .filter_map(|&fence| {
+            let (_, frame) = frames.iter().rfind(|(drawn, _)| *drawn <= fence)?;
+            Some((fence, still(frame)))
+        })
+        .collect();
+    if stood.is_empty() {
+        return Err("no screen the scene stood still on".into());
+    }
+    let frames = &frames[frames.partition_point(|(drawn, _)| *drawn < from)..];
+    let h_old = frames
+        .first()
+        .and_then(|(_, frame)| snapshot_watermark(frame));
+    let (mut stale, mut held, mut last) = (0, 0, (h_old, None));
+    for (at, (drawn, frame)) in frames.iter().enumerate() {
+        let so_far = (stale, held);
+        let wrong = |what: &str| -> R {
+            let of = frames.len();
+            Err(format!("frame {at} of {of} {so_far:?} refused and after: {what}:\n{frame}").into())
+        };
+        let places = refused_places(frame)?;
+        let says = run_state(frame)?;
+        if held == 0 && (*drawn <= answered || places[0]) {
+            if says != state {
+                return wrong("not the old snapshot");
+            }
+            if places != [stale > 0; 2] && places != [true; 2] {
+                return wrong(&format!("refused at {places:?}"));
+            }
+            let mut rows = frame
+                .lines()
+                .filter(|row| !test_row(row.trim_start_matches("> ")));
+            if places[0] && rows.any(|row| SUCCESS.iter().any(|word| row.contains(word))) {
+                return wrong("a success while refused");
+            }
+            // Before the refusal the stream alone is lost for a moment.
+            let now = still(&match places[0] {
+                false => frame.replace(" · stale [~]", ""),
+                true => frame.clone(),
+            });
+            let next = stood.partition_point(|(fence, _)| fence < drawn);
+            let seen = &stood[..stood.len().min(next + 1)];
+            if !seen.iter().any(|(_, screen)| *screen == now) {
+                // On its way: rows the scene stood still with, or a read waited for. What both sides have stays, but for
+                // the block's own lines (indented) while it is read; with no screen after it (hoh waits for the
+                // reconnect) what the one before has around an open palette or drawer stays.
+                let waits = |row: &String| WAITING.contains(&row.trim_matches([' ', '│']));
+                let reads = now.iter().any(waits);
+                let odd = now
+                    .iter()
+                    .find(|row| !waits(row) && !seen.iter().any(|(_, s)| s.contains(row)));
+                let one = &stood[next.saturating_sub(1)].1;
+                let gone = one.iter().find(|row| {
+                    let both = match stood.get(next) {
+                        Some((_, two)) => two.contains(row),
+                        None => !row.starts_with(['┌', '│', '└']),
+                    };
+                    both && !(reads && row.starts_with("  ")) && !now.contains(row)
+                });
+                if odd.is_some() || gone.is_some() {
+                    return wrong(&format!(
+                        "a row of no such screen {odd:?}, or one missing {gone:?}"
+                    ));
+                }
+            }
+            stale += usize::from(places[0]);
+        } else {
+            held += 1;
+            if places != [false; 2] {
+                return wrong("refused still");
+            }
+            let now = (snapshot_watermark(frame), event_number(frame));
+            // The window with the new snapshot comes after the connection: until then the old one is there whole.
+            if now.0 <= h_old && says != state {
+                return wrong("not the old snapshot, and no newer one");
+            }
+            if now.0 < last.0 || now.1 < last.1 {
+                return wrong(&format!("{now:?} after {last:?}"));
+            }
+            last = now;
+            if says.iter().filter(|f| f.ends_with("BUILD")).count() != 3 {
+                return wrong("the mode");
+            }
+        }
+    }
+    if stale <= 10 || held == 0 {
+        return Err(format!("{stale} refused, {held} after").into());
+    }
+    super::never_back(frames.iter().map(|(_, frame)| frame.as_str()))
+}
+
+/// [`refusal_on_frames`]: the refusal lasts to the answer, and no frame of it says a success or is another screen (T04GA-R-202).
+#[test]
+fn the_refusal_lasts_until_the_answer_and_every_frame_of_it_is_whole() -> R {
+    const STALE: &str = "HoH │ 模式 BUILD │ host 认证失效 [~]\n  one\n  测试 E1 · unit · PASS\n\
+         BUILD │ H43 │ RUNNING │ elapsed 1s\n> draft\nBUILD │ 事件 43 · #43 · 认证失效 stale [~]";
+    let connected = STALE
+        .replace("认证失效 [~]\n", "已连接\n")
+        .replace(" · 认证失效 stale [~]", "");
+    let new = connected.replace("43", "44");
+    let state = run_state(STALE)?;
+    // Twelve refused frames, fences at the 2nd and the 12th; the answer is passed on after `answered`.
+    let judged = |answered: usize, seventh: &str| {
+        let mut frames: Vec<(usize, String)> = (1..=12).map(|at| (at, STALE.to_owned())).collect();
+        frames[6].1 = seventh.to_owned();
+        frames.extend([(13, connected.clone()), (14, new.clone())]);
+        refusal_on_frames(&frames, 0, &[2, 12], answered, &state)
+    };
+    judged(12, STALE)?;
+    judged(12, &STALE.replace("elapsed 1s", "elapsed 2s"))?;
+    judged(
+        12,
+        &STALE.replace("  one\n", "  one\n  解析中（只读查询）\n"),
+    )?;
+    assert!(
+        judged(13, STALE).is_err(),
+        "connected before the answer passed"
+    );
+    for wrong in [
+        STALE.replace("  one", "  status PASS"),
+        STALE.replace("  one", "  one 通过"),
+        STALE.replace("  one", "  two"),
+        STALE.replace("  one", ""),
+        STALE.replace("  one\n", "  one\n  解析中（只读查询）\n  two\n"),
+        STALE.replace(" · 认证失效 stale [~]", ""),
+        STALE.replace("认证失效 [~]\n", "已连接\n"),
+        STALE.replace("#43", "#42"),
+        connected.clone(),
+    ] {
+        assert!(judged(12, &wrong).is_err(), "passed:\n{wrong}");
+    }
+    Ok(())
+}
+
 /// Waits, at most 5 s, until every thread of `pid` is stopped: each task listed in /proc/<pid>/task has state `T` in
 /// its /proc/<tid>/stat (S5AF2-R-203).
 fn stopped(pid: u32) -> R {
@@ -2328,6 +2566,7 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
         .and_then(|()| Proxy::start(&fixture.root(), &old));
     pty::signal(tui.hoh()?, Signal::CONT)?;
     let proxy = proxy?;
+    proxy.watch(tui.pty.len_probe());
     // The old stream is gone: its reader looks for the host again.
     proxy.looked()?;
     // The trigger: the reader's look is held by the proxy, the connection's host is still the one read before the
@@ -2487,9 +2726,10 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
         }),
         "a reconnect without its snapshot opens nothing else: {tried:?}"
     );
-    // Again, and now the getRun is answered: held first too, so that what was drawn before its answer is known.
+    // Again, and now the getRun is answered. Its answer is held at the proxy until all that was drawn by then is read:
+    // nothing can say what the host answered before the proxy passes it on.
     let mark = tried.len();
-    proxy.snapshot(SNAPSHOT_HELD);
+    proxy.snapshot(SNAPSHOT_ANSWER_HELD);
     palette_at_before_last(&mut tui)?;
     tui.pty.send(b"\r")?;
     proxy.until("the second reconnect's getRun", |log| {
@@ -2497,8 +2737,8 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
             .iter()
             .any(|seen| matches!(seen, Seen::Request { line, .. } if *line == get_run))
     })?;
+    proxy.holds_an_answer()?;
     tui.pty.drained(WAIT)?;
-    let passed_at = tui.pty.output().len();
     proxy.snapshot(SNAPSHOT_PASSED);
     // The window the reconnect opens with replaces every message but the notice (FLKE-R-102). Until the notice is seen,
     // the proxy keeps that window's first page (FLAKE-61); the refusal's own message is still there with it.
@@ -2517,54 +2757,27 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
             && snapshot_watermark(s) >= Some(unseen)
             && row_of(s, unseen, "public.message").is_some()
     })?;
-    // Every frame, from before the restart to now, and on each every place that says the mode, the event number, the
-    // snapshot's H and the connection. Until the answer of that getRun was let through each is the old snapshot whole,
-    // and from the first refusal on both places say it. Once a frame holds the answer, both say the connection is
-    // there, and none goes back: not to the refusal, not to an older H or event number.
-    let frames = pty::frames_at(&tui.pty.output(), state_from, ROWS, COLS)?;
-    let (mut stale, mut held, mut last) = (0, 0, (Some(h_old), None));
-    for (at, (drawn, frame)) in frames.iter().enumerate() {
-        let what = format!(
-            "frame {at} of {} ({stale} refused, {held} after)",
-            frames.len()
-        );
-        let places = refused_places(frame).map_err(|e| format!("{what}: {e}:\n{frame}"))?;
-        if held == 0 && (*drawn <= passed_at || places[0]) {
-            assert_eq!(
-                run_state(frame)?,
-                state,
-                "{what}: the old snapshot:\n{frame}"
-            );
-            assert!(
-                places == [stale > 0; 2] || places == [true; 2],
-                "{what}: refused at {places:?}:\n{frame}"
-            );
-            stale += usize::from(places[0]);
-        } else {
-            held += 1;
-            assert_eq!(places, [false; 2], "{what}: refused still:\n{frame}");
-            let now = (snapshot_watermark(frame), event_number(frame));
-            // The window with the new snapshot comes after the connection: until then the old one is there whole.
-            assert!(
-                now.0 > Some(h_old) || run_state(frame)? == state,
-                "{what}: not the old snapshot, and no newer one:\n{frame}"
-            );
-            assert!(
-                now.0 >= last.0 && now.1 >= last.1,
-                "{what}: {now:?} after {last:?}:\n{frame}"
-            );
-            last = now;
-            assert_eq!(
-                run_state(frame)?
-                    .iter()
-                    .filter(|f| f.ends_with("BUILD"))
-                    .count(),
-                3,
-                "{what}: the mode:\n{frame}"
-            );
-        }
-    }
-    assert!(stale > 10 && held > 0, "{stale} refused, {held} after");
+    // Every frame, from before the restart to now ([`refusal_on_frames`]).
+    let answered = proxy.log()[mark..]
+        .iter()
+        .filter_map(|seen| match seen {
+            Seen::Request { conn, line, .. } if *line == get_run => Some(*conn),
+            _ => None,
+        })
+        .next()
+        .and_then(|asked| {
+            proxy.log().iter().find_map(|seen| match seen {
+                Seen::Answer {
+                    conn,
+                    status: 200,
+                    drawn,
+                } if *conn == asked => *drawn,
+                _ => None,
+            })
+        })
+        .ok_or("the second reconnect's getRun was not answered 200")?;
+    let frames = pty::frames_at(&tui.pty.output(), 0, ROWS, COLS)?;
+    refusal_on_frames(&frames, state_from, &tui.fences, answered, &state)?;
     proxy.until("the stream opened again", |log| {
         log[mark..].iter().any(
             |seen| matches!(seen, Seen::Request { line, .. } if line.starts_with("GET /v1/events")),
