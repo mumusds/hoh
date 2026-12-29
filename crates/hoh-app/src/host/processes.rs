@@ -226,6 +226,40 @@ pub(super) enum Tools {
     Unknown,
 }
 
+/// What the scan of one [`tools`] call met, before any answer is made of it: for a test to work out from it what the
+/// answer may be (AC-011-05); nothing of the product reads it.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolScan {
+    /// Every process was listed and its `stat` read (or it had gone).
+    pub complete: bool,
+    /// How many that may be the attempt's stayed unreadable.
+    pub unreadable: usize,
+    /// How many were found to be the attempt's (the scan ends at the first).
+    pub found: usize,
+}
+
+#[cfg(debug_assertions)]
+std::thread_local! {
+    static SCANNED: std::cell::Cell<Option<ToolScan>> = const { std::cell::Cell::new(None) };
+}
+
+/// What the last [`tools`] call of this thread met, once.
+#[cfg(debug_assertions)]
+pub(super) fn scanned() -> Option<ToolScan> {
+    SCANNED.take()
+}
+
+/// Add to what the running [`tools`] call of this thread met.
+#[cfg(debug_assertions)]
+fn met(unreadable: usize, found: usize) {
+    SCANNED.set(SCANNED.get().map(|s| ToolScan {
+        complete: s.complete,
+        unreadable: s.unreadable + unreadable,
+        found: s.found + found,
+    }));
+}
+
 /// Whether a process of the attempt marked `marker` other than its leader (`leader`, pid and start time) runs, as `root`
 /// (/proc) shows them now: a child of the leader, or a process with the marker in its environment or in a thread's. A
 /// process runs while any of its threads does: one whose main thread ended (a zombie in its `stat`) may run on in
@@ -263,6 +297,11 @@ fn tools_with(
     wait: &mut dyn FnMut(Duration),
 ) -> Tools {
     let (all, complete) = processes(root);
+    #[cfg(debug_assertions)]
+    SCANNED.set(Some(ToolScan {
+        complete,
+        ..ToolScan::default()
+    }));
     let mut unknown = !complete;
     let is_leader = |p: &Proc| p.pid == leader.0 && leader.1.is_none_or(|start| start == p.start);
     let leads = all.iter().any(is_leader);
@@ -277,10 +316,16 @@ fn tools_with(
             continue;
         }
         if leads && process.ppid == leader.0 {
+            #[cfg(debug_assertions)]
+            met(0, 1);
             return Tools::Running;
         }
         match marked_tri(root, process, &marker, me, &mut || {}) {
-            Some(true) => return Tools::Running,
+            Some(true) => {
+                #[cfg(debug_assertions)]
+                met(0, 1);
+                return Tools::Running;
+            }
             Some(false) => {}
             // Refused by a process of this user: an exiting one refuses too. Let it end if it is ending, as listed
             // or read again now; one that runs stays unknown.
@@ -294,16 +339,26 @@ fn tools_with(
                     if !look.as_mut().is_some_and(|l| {
                         l.judge(root, process, &mut || {}) == Verdict::NotTheAttempts
                     }) {
+                        #[cfg(debug_assertions)]
+                        met(1, 0);
                         unknown = true;
                     }
                 }
-                Stat::Unreadable => unknown = true,
+                Stat::Unreadable => {
+                    #[cfg(debug_assertions)]
+                    met(1, 0);
+                    unknown = true;
+                }
             },
         }
     }
     // One look, one budget.
     let mut budget = SETTLE_WITHIN;
+    #[cfg(debug_assertions)]
+    let waited = ending.len();
     if !unknown && !ending.is_empty() && !settled(root, ending, wait, &mut budget) {
+        #[cfg(debug_assertions)]
+        met(waited, 0);
         unknown = true;
     }
     if unknown {

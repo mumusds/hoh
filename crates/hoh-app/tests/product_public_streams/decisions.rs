@@ -452,22 +452,70 @@ fn body(project: &Path, parts: &[&Value]) -> R<String> {
     Ok(out)
 }
 
+/// `text` as the timeline shows it (CR-065): in one line, each line break and tab a blank, and past 512
+/// bytes cut with a mark inside them.
+fn in_one_line(text: &str) -> String {
+    let line = text.replace(['\n', '\r', '\t'], " ");
+    if line.len() <= 512 {
+        return line;
+    }
+    let mut end = 512 - "…".len();
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &line[..end])
+}
+
+/// The texts of message `id`'s blocks on the timeline, in order.
+fn shown_of<'a>(blocks: &'a [Value], id: &str) -> Vec<&'a str> {
+    let block = format!("/message/{id}");
+    blocks
+        .iter()
+        .filter(|b| {
+            b["kind"] == "public.message"
+                && b["block_id"].as_str().is_some_and(|b| b.ends_with(&block))
+        })
+        .filter_map(|b| b["summary"].as_str())
+        .collect()
+}
+
+/// The timeline has each event of `rows` once, on its own block, and the whole text of each that has one.
+fn whole_on_the_timeline(rows: &[Value], blocks: &[Value], when: &str) {
+    for row in rows {
+        let of_it: Vec<&Value> = blocks.iter().filter(|b| b["seq"] == row["seq"]).collect();
+        assert_eq!(of_it.len(), 1, "{when}: {row}");
+        assert_eq!(
+            (&of_it[0]["kind"], &of_it[0]["block_id"]),
+            (&row["kind"], &row["payload"]["block_id"]),
+            "{when}: {row}"
+        );
+        if let Some(text) = row["payload"]["text"].as_str().filter(|t| !t.is_empty()) {
+            assert_eq!(of_it[0]["summary"], in_one_line(text), "{when}: {row}");
+        }
+    }
+}
+
 /// The three public surfaces of `attempt`: its events, then the text of them, their objects and the run's timeline; the
-/// timeline alone too.
+/// blocks of the timeline too.
 async fn surfaces(
     host: &Host,
     project: &Path,
     run: &str,
     attempt: &str,
-) -> R<(Vec<Value>, String, String)> {
+) -> R<(Vec<Value>, String, Vec<Value>)> {
     let rows = public_rows(project, attempt)?;
     let timeline = hold::timeline(host, run, Some(attempt)).await?;
     let all = format!(
-        "{}\n{}\n{timeline}",
+        "{}\n{}\n{}",
         serde_json::to_string(&rows)?,
-        object_bytes(project, &rows)?
+        object_bytes(project, &rows)?,
+        json!(timeline)
     );
-    Ok((rows, all, timeline))
+    let blocks = timeline
+        .iter()
+        .flat_map(|page| page["items"].as_array().cloned().unwrap_or_default())
+        .collect();
+    Ok((rows, all, blocks))
 }
 
 /// The diagnostics of streamed messages whose completion restricted them: the count and the text of each, in order.
@@ -489,7 +537,8 @@ fn restrictions(rows: &[Value]) -> Vec<(u64, &str)> {
 /// What `steps` have shown by now is what the public surfaces of the stepped attempt hold: no more, no less.
 async fn shown(host: &Host, project: &Path, run: &str, steps: &[Step], by: usize) -> R {
     let attempt = format!("{STEPPED}/attempt-1");
-    let (rows, all, timeline) = surfaces(host, project, run, &attempt).await?;
+    let (rows, all, blocks) = surfaces(host, project, run, &attempt).await?;
+    whole_on_the_timeline(&rows, &blocks, &format!("step {by}"));
     for n in HELD.chain(GONE) {
         assert!(
             !all.contains(mark(n)),
@@ -507,6 +556,11 @@ async fn shown(host: &Host, project: &Path, run: &str, steps: &[Step], by: usize
                         &parts[0]["payload"]["complete"]
                     ),
                     (&json!(whole), &json!(true)),
+                    "step {by}: {id}"
+                );
+                assert_eq!(
+                    shown_of(&blocks, id),
+                    [in_one_line(whole)],
                     "step {by}: {id}"
                 );
                 assert!(
@@ -532,16 +586,22 @@ async fn shown(host: &Host, project: &Path, run: &str, steps: &[Step], by: usize
                     "step {by}: {id}: {parts:?}"
                 );
             }
-            Shows::Tool(kind, id) => assert!(
-                rows.iter().any(|r| r["kind"] == *kind
-                    && r["payload"]["block_id"]
-                        .as_str()
-                        .is_some_and(|b| b.ends_with(id.as_str()))),
+            Shows::Tool(kind, id) => assert_eq!(
+                rows.iter()
+                    .filter(|r| r["kind"] == *kind
+                        && r["payload"]["block_id"]
+                            .as_str()
+                            .is_some_and(|b| b.ends_with(&format!("/{id}"))))
+                    .count(),
+                1,
                 "step {by}: {kind} of {id}: {all}"
             ),
-            Shows::Usage(tokens) => assert!(
-                rows.iter().any(|r| r["payload"]["activity"] == "usage"
-                    && r["payload"]["usage"]["input_tokens"] == *tokens),
+            Shows::Usage(tokens) => assert_eq!(
+                rows.iter()
+                    .filter(|r| r["payload"]["activity"] == "usage"
+                        && r["payload"]["usage"]["input_tokens"] == *tokens)
+                    .count(),
+                1,
                 "step {by}: {all}"
             ),
             Shows::Restricted(id, kept) => {
@@ -561,15 +621,21 @@ async fn shown(host: &Host, project: &Path, run: &str, steps: &[Step], by: usize
             }
         }
     }
-    let said: String = (0..=by).map(witness).collect();
+    let mut said: String = (0..=by).map(witness).collect();
+    let parts = on(&rows, "witness", "public.message");
     assert_eq!(
-        body(project, &on(&rows, "witness", "public.message"))?,
+        body(project, &parts)?,
         said,
         "step {by}: the commentary streams line by line"
     );
-    assert!(
-        timeline.contains(witness(by).trim_end()),
-        "step {by}: the read model has what the events have: {timeline}"
+    // Its completion, once the turn is over, adds a part without a text, which is shown by its kind.
+    if parts.iter().any(|p| p["payload"]["complete"] == true) {
+        said.push_str("public.message");
+    }
+    assert_eq!(
+        shown_of(&blocks, "witness").concat(),
+        in_one_line(&said),
+        "step {by}: the read model has what the events have"
     );
     Ok(())
 }
@@ -647,7 +713,8 @@ pub(super) async fn decided(world: &World, host: &Host, run: &str) -> R {
         Duration::from_secs(60),
     )
     .await?;
-    let (rows, all, timeline) = surfaces(host, &project, run, &attempt).await?;
+    let (rows, all, blocks) = surfaces(host, &project, run, &attempt).await?;
+    whole_on_the_timeline(&rows, &blocks, DECIDED);
     assert!(
         !all.contains(mark(PRIVATE_REASON)),
         "a piece of the reason is public: {all}"
@@ -715,10 +782,12 @@ pub(super) async fn decided(world: &World, host: &Host, run: &str) -> R {
                     !large,
                     "{label}"
                 );
-                assert!(
-                    large || timeline.contains(whole.lines().next().unwrap_or(&whole)),
-                    "{label}: {timeline}"
-                );
+                let shown = shown_of(&blocks, &id);
+                if large {
+                    assert_eq!(shown, vec!["public.message"; parts.len()], "{label}");
+                } else {
+                    assert_eq!(shown, [in_one_line(&whole)], "{label}");
+                }
                 continue;
             }
             Public::Replaced(category) => (
@@ -745,6 +814,7 @@ pub(super) async fn decided(world: &World, host: &Host, run: &str) -> R {
         // The one part is the whole notice, and no surface holds a piece of the answer.
         assert_eq!(text, notice, "{label}");
         assert_eq!(parts.len(), 1, "{label}: one notice: {parts:?}");
+        assert_eq!(shown_of(&blocks, &id), [in_one_line(&notice)], "{label}");
         assert_eq!(
             (
                 &parts[0]["payload"]["activity"],

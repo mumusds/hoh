@@ -21,7 +21,8 @@ pub fn register(project: &Path, agent: Agent, path: &OsStr) -> Result<SuiteResul
 }
 
 /// [`register`], this one run of the suite with `change` made to the schema facts its probe found
-/// ([`suite::run_with_schema_facts`]). A release build has none.
+/// ([`suite::run_with_schema_facts`]). `change` runs under the project's lock: it must not register in the same project
+/// again. A release build has none.
 #[cfg(debug_assertions)]
 pub fn register_with_schema_facts(
     project: &Path,

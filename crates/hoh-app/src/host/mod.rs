@@ -50,6 +50,8 @@ mod watchdog;
 pub use http::{SseMetrics, command_event_payload, start_run_details};
 pub use input_transport::prompt_line as input_prompt_line;
 pub use processes::ATTEMPT_ENV;
+#[cfg(debug_assertions)]
+pub use processes::ToolScan;
 pub use query::cursor_expired_body;
 pub use reconcile::ReconcileSettings;
 pub use runner::{Executor, Gate, Outcome, Refusal, RunnerConfig, RunnerPoint, Started, Work};
@@ -257,6 +259,8 @@ pub struct WatchdogLook {
     pub blocked: (std::time::Duration, bool),
     /// Whether a tool process was found (`None` inside: cannot tell); `None` when the look did not ask.
     pub tool: Option<Option<bool>>,
+    /// What the scan of the processes behind that answer met.
+    pub scan: Option<ToolScan>,
 }
 
 /// The host's fault injection points (REQ-036, CR-006, approved by the project owner): the product's
