@@ -261,11 +261,22 @@ fn seen(project: &Path, attempt: &str) -> String {
     format!("attempt {state}; public: {}", parts.join(" | "))
 }
 
-/// The run's public timeline as the API serves it.
-async fn timeline(host: &Host, run: &str) -> R<String> {
-    let (status, body) = exchange(host, "GET", &format!("/v1/runs/{run}/timeline"), None).await?;
-    assert_eq!(status, 200, "{body}");
-    Ok(body.to_string())
+/// The run's public timeline as the API serves it: every page of it, `attempt`'s blocks alone when it is given.
+pub(super) async fn timeline(host: &Host, run: &str, attempt: Option<&str>) -> R<String> {
+    let mut route = format!("/v1/runs/{run}/timeline?limit=500");
+    if let Some(attempt) = attempt {
+        route.push_str(&format!("&attempt_id={}", attempt.replace('/', "%2F")));
+    }
+    let (mut pages, mut next) = (String::new(), route.clone());
+    loop {
+        let (status, body) = exchange(host, "GET", &next, None).await?;
+        assert_eq!(status, 200, "{body}");
+        pages.push_str(&body.to_string());
+        let Some(cursor) = body["next_cursor"].as_str() else {
+            return Ok(pages);
+        };
+        next = format!("{route}&watermark={}&cursor={cursor}", body["watermark"]);
+    }
 }
 
 /// Every public surface of `attempt` holds no piece of the held answer: its public events, their objects, the run's
@@ -290,7 +301,7 @@ async fn nothing_leaks(
         None,
         "{attempt} {when}: public objects"
     );
-    let timeline = timeline(host, run).await?;
+    let timeline = timeline(host, run, None).await?;
     assert_eq!(
         leak(attempt, &timeline),
         None,
@@ -402,8 +413,14 @@ fn withheld(rows: &[Value], attempt: &str) -> R {
 #[tokio::test]
 async fn test_011_05_s2bp_a_held_final_answer_reaches_public_storage_only_whole_through_product_runner()
 -> R {
-    let tasks: Vec<&str> = variants().iter().map(|v| v.task).collect();
+    // With them one answer for each display decision, and a turn read after each of its frames (`decisions`).
+    let tasks: Vec<&str> = variants()
+        .iter()
+        .map(|v| v.task)
+        .chain([decisions::DECIDED, decisions::STEPPED])
+        .collect();
     let world = world_174(&tasks)?;
+    decisions::install(&world)?;
     for v in variants() {
         write_turn(&world, v.task, v.end, &v.moderation)?;
     }
@@ -444,6 +461,8 @@ async fn test_011_05_s2bp_a_held_final_answer_reaches_public_storage_only_whole_
         registered(&before, show)?;
         streamed_as_before(&before, show);
         std::fs::write(d.join("release-S2BP-SHOW"), "")?;
+        decisions::stepped(&world, &host, &run).await?;
+        decisions::decided(&world, &host, &run).await?;
         for v in variants() {
             let attempt = format!("{}/attempt-1", v.task);
             until(
@@ -561,6 +580,7 @@ async fn test_011_05_s2bp_a_held_final_answer_reaches_public_storage_only_whole_
     for v in variants() {
         let _ = std::fs::write(d.join(format!("release-{}", v.task)), "");
     }
+    let _ = decisions::release(&world);
     host.shutdown().await;
     world.stop_fakes()?;
     outcome
@@ -811,7 +831,7 @@ async fn no_client_surface_leaks(host: &Host, run: &str, tasks: &[&str], when: &
     assert_eq!(status, 200, "{got}");
     let (status, inputs) = exchange(host, "GET", &format!("/v1/runs/{run}/inputs"), None).await?;
     assert_eq!(status, 200, "{inputs}");
-    let timeline = timeline(host, run).await?;
+    let timeline = timeline(host, run, None).await?;
     for task in tasks {
         for (surface, text) in [
             ("SSE", sse.clone()),
@@ -945,7 +965,7 @@ async fn test_011_05_s2bp_fix1_a_no_client_readable_surface_carries_a_held_answe
         assert_eq!(answer.len(), 1, "{show}: {}", serde_json::to_string(&rows)?);
         registered_on(&rows, answer[0], &show)?;
         let whole_text = object_bytes(&project, &rows)?;
-        assert!(whole_text.matches(&chain_text(tasks[0])).count() >= 400, "published whole");
+        assert_eq!(whole_text.matches(&chain_text(tasks[0])).count(), 400, "published whole, once");
         let huge = format!("{}/attempt-1", tasks[1]);
         withheld(&public_rows(&project, &huge)?, &huge)?;
         R::Ok(())
@@ -1664,6 +1684,25 @@ async fn test_011_05_s2bp_fix2_r302_an_exec_fallback_turn_on_0_174_0_answers_wit
             "the exec turn's final text is the diagnosed notice: {}",
             seen(&project, &second)
         );
+        // Section 4: the agent ran to its end, and its exec public channel is unsupported: no block of it is public,
+        // and the diagnostic says for which version and transport and why.
+        assert_eq!(
+            query(&project, &ended(&second))?,
+            "SETTLED/",
+            "{}",
+            seen(&project, &second)
+        );
+        admission::unsupported(
+            &project,
+            &second,
+            &[
+                "codex codex-cli 0.174.0 / exec",
+                "核心判定 Verified",
+                "公开组 FAIL",
+                "FAIL: display_decision_absent",
+                "exec drops the final-answer display decision",
+            ],
+        )?;
         R::Ok(())
     }
     .await;

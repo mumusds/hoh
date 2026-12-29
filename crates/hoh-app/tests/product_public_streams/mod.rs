@@ -1,6 +1,8 @@
 //! Included by product integration; protocol fakes drive the actual runner and writer, never live agents.
 use super::*;
+mod admission;
 mod chain;
+mod decisions;
 mod end_facts;
 mod handover;
 mod hold;
