@@ -213,7 +213,7 @@ iteration 过滤器的目标用索引的键 `<run>/iteration/<n>`（n 为该 Run
 
 **上限（Q15）。** 每部分 `PROBE_S` = 30 s，且不超过阶段截止时刻减去其后还要运行的部分的预留：`KILL_CLONE_RESERVE_S` = 110 s
 （第 4 轮组件测量的整个 kill 克隆，含完整性检查与读回，93.5 s，加余量），停机之前的两部分另减 `NORMAL_READBACK_RESERVE_S` = 20 s
-（同一轮 normal 克隆的读回 8.2 s，加余量）；HTTP 交换的每一次读（连接、写出、每段正文）的超时是 `REQUEST_S` = 10 s 与该部分剩余时间中较小者，部分截止时刻一过即停止读正文；暂停落定 `SETTLE_S` = 10 s，轮询 `POLL_S` = 0.05 s，轮询器的第一次轮询至多等 `POLLER_READY_S` = 5 s，都受该部分截止时刻约束；轮询器在 SIGTERM 后至多 `POLLER_STOP_S` = 5 s 内结束，否则由克隆的 ledger 杀掉（记为观察无效）。到达上限记 `truncated`，
+（同一轮 normal 克隆的读回 8.2 s，加余量；其后的满盘轮次另有自己的起始条件，不计入这两项）；HTTP 交换的每一次读（连接、写出、每段正文）的超时是 `REQUEST_S` = 10 s 与该部分剩余时间中较小者，部分截止时刻一过即停止读正文；暂停落定 `SETTLE_S` = 10 s，轮询 `POLL_S` = 0.05 s，轮询器的第一次轮询至多等 `POLLER_READY_S` = 5 s，都受该部分截止时刻约束；轮询器在 SIGTERM 后至多 `POLLER_STOP_S` = 5 s 内结束，否则由克隆的 ledger 杀掉（记为观察无效）。到达上限记 `truncated`，
 子句 (4)(5) 因此为 FAIL（`PROBE_TRUNCATED`），不以更少的样本 PASS；从未运行的部分同样算截断。
 
 **子进程（裁定 G1，DC-T10S1-CHILDREN）。** 规则只有一份，release 的 `scale_judge.children_clause` 与 debug 门禁
