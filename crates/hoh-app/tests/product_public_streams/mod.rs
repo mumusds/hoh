@@ -153,17 +153,23 @@ fn resent_fixture(mode: &str) -> R<String> {
 }
 #[tokio::test]
 async fn test_011_05_native_recordings_reach_public_storage_through_product_runner() -> R {
-    // Where this scene's frames come from: hand-written ones of the compat suite, never a recording of a live turn.
-    let labelled = |family: &str| -> R<&'static str> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../hoh-agents/src/compat/fixtures/public/{family}.json"
-        ));
-        let fixture: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        Ok(if fixture["synthetic"] == true {
-            "synthetic"
-        } else {
-            "unlabelled"
-        })
+    // Where this scene's frames come from: the very file `public_fixture` reads, as the family table declares it (path,
+    // sha256 and source), and what this test changes in it.
+    let labelled = |mode: &str, family: &str| -> R<(String, Value)> {
+        let input = format!("crates/hoh-agents/src/compat/fixtures/{mode}/tool.jsonl");
+        let text = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../{input}")),
+        )?;
+        let declared = hoh_agents::compat::public::table()?
+            .family(family)
+            .and_then(|f| f.fixtures.iter().find(|x| x.path == input))
+            .ok_or_else(|| format!("{family} declares no {input}"))?;
+        assert_eq!(declared.sha256, sha256_of(&text), "{input}");
+        Ok((
+            declared.source.clone(),
+            json!({"path": input, "sha256": declared.sha256,
+                "changed_by": ["public_fixture", "resent_fixture"]}),
+        ))
     };
     let mut kept = serde_json::Map::new();
     let mut mode_summaries: Vec<(&str, Value)> = Vec::new();
@@ -436,7 +442,8 @@ async fn test_011_05_native_recordings_reach_public_storage_through_product_runn
                 .map(|c| &c["status"])
                 .collect();
             assert_eq!(live, [&json!("NOT_RUN")], "{mode}: {}", manifest["agents"][agent]);
-            kept.insert(mode.to_owned(), json!({"mode": "product", "source": labelled(family)?, "live": live[0],
+            let (source, input) = labelled(mode, family)?;
+            kept.insert(mode.to_owned(), json!({"mode": "product", "source": source, "input": input, "live": live[0],
                 "family": family, "events": rows.len()}));
             let summary = json!({
                 "ordered": [
@@ -483,18 +490,71 @@ async fn test_011_05_native_recordings_reach_public_storage_through_product_runn
     keep("test-011-05-native-recordings", &Value::Object(kept))
 }
 
-/// The queue accounts of the public channels of `PUBLIC-BUSY`, as their drains start (R8 of the gap rulings).
+/// What the host shows of `PUBLIC-BUSY` in a debug build: its public channel's queue account, as its drain starts, and
+/// each look of its inactivity watchdog with when the test heard of it (R8 and R14 of the gap rulings).
+#[cfg(debug_assertions)]
 #[derive(Debug, Default)]
-struct QueueSeen(std::sync::Mutex<Option<hoh_agents::public_stream::Loss>>);
-impl hoh_app::host::HostHooks for QueueSeen {
-    #[cfg(debug_assertions)]
+struct BusySeen {
+    queue: std::sync::Mutex<Option<hoh_agents::public_stream::Loss>>,
+    looks: std::sync::Mutex<Vec<(hoh_app::host::WatchdogLook, Instant)>>,
+}
+#[cfg(debug_assertions)]
+impl hoh_app::host::HostHooks for BusySeen {
     fn public_queue(&self, attempt: &str, loss: &hoh_agents::public_stream::Loss) {
         if attempt == "PUBLIC-BUSY/attempt-1"
-            && let Ok(mut seen) = self.0.lock()
+            && let Ok(mut seen) = self.queue.lock()
         {
             *seen = Some(loss.clone());
         }
     }
+    fn watchdog_look(&self, attempt: &str, look: &hoh_app::host::WatchdogLook) {
+        if attempt == "PUBLIC-BUSY/attempt-1"
+            && let Ok(mut looks) = self.looks.lock()
+        {
+            looks.push((*look, Instant::now()));
+        }
+    }
+}
+
+/// What the rule makes of the watchdog's `looks` since the last one that saw new output (CR-028 section 5.1,
+/// docs/adr/ADR-022.md decision 19): the silence runs from there and stands still while storage blocks; the quiet time
+/// counts again from a look that found a tool or could not tell; the first look outside a block with `quiet` gone finds
+/// the attempt inactive. The place of the look that saw the output, of that first one, and the silence between them.
+#[cfg(debug_assertions)]
+fn first_inactive(
+    looks: &[(hoh_app::host::WatchdogLook, Instant)],
+    quiet: Duration,
+) -> Option<(usize, usize, Duration)> {
+    let open = || {
+        looks
+            .iter()
+            .map(|(look, _)| look)
+            .enumerate()
+            .filter(|(_, look)| !look.blocked.1)
+    };
+    let mut bytes = Some(0);
+    let mut output = None;
+    for (i, look) in open() {
+        if look.bytes.is_some() && look.bytes != bytes {
+            bytes = look.bytes;
+            output = Some(i);
+        }
+    }
+    let output = output?;
+    let silent = |from: usize, to: usize| {
+        let (from, to) = (&looks[from].0, &looks[to].0);
+        (to.at - from.at).saturating_sub(to.blocked.0 - from.blocked.0)
+    };
+    let mut active = output;
+    for (i, look) in open().filter(|(i, _)| *i > output) {
+        if look.bytes.is_none() || look.no_tool == Some(false) {
+            active = i;
+        }
+        if silent(active, i) >= quiet {
+            return Some((output, i, silent(output, i)));
+        }
+    }
+    None
 }
 
 #[derive(Debug, Default)]
@@ -505,9 +565,12 @@ struct PublicBusy {
     seen: std::sync::atomic::AtomicUsize,
     /// Busy answers given to a grouped job (C5SSE-R-354: the group path ran).
     group_refusals: std::sync::atomic::AtomicUsize,
-    /// How long the next refusal is held back, in milliseconds, and when the first since then was given.
+    /// How long the next refusal is held back, in milliseconds, and when each since then was given.
     late: std::sync::atomic::AtomicU64,
-    refused: std::sync::Mutex<Option<Instant>>,
+    refused: std::sync::Mutex<Vec<Instant>>,
+    /// The host's looks and an output size: the refusal held back waits for the look that saw more than it first.
+    #[cfg(debug_assertions)]
+    grown: std::sync::Mutex<Option<(std::sync::Arc<BusySeen>, Option<u64>)>>,
 }
 impl hoh_core::persistence::FaultHooks for PublicBusy {
     fn before_job(&self, job: &'static str) {
@@ -527,11 +590,23 @@ impl hoh_core::persistence::FaultHooks for PublicBusy {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(debug_assertions)]
+            if let Some((seen, was)) = self.grown.lock().ok().and_then(|mut g| g.take()) {
+                let limit = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < limit
+                    && seen
+                        .looks
+                        .lock()
+                        .is_ok_and(|l| l.last().is_none_or(|(look, _)| look.bytes <= was))
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
             std::thread::sleep(Duration::from_millis(
                 self.late.swap(0, std::sync::atomic::Ordering::SeqCst),
             ));
             if let Ok(mut refused) = self.refused.lock() {
-                refused.get_or_insert_with(Instant::now);
+                refused.push(Instant::now());
             }
             Err(hoh_core::persistence::PersistError::Busy(
                 "public stream fault injection".into(),
@@ -555,10 +630,10 @@ async fn test_011_05_db_busy_pauses_inactivity_and_cancel_still_reaches_process(
         let more = world.bin().join("claude.d/public-more");
         // One turn fills the queue by its count of parts (all of them are less than the byte bound), the other by their
         // bytes; both begin with small ones, so the first read holds several.
-        let (parts, big, each) = if cancel_while_busy {
-            (60, 100 << 10, "x\n".repeat(50 << 10))
+        let (parts, each) = if cancel_while_busy {
+            (60, "x\n".repeat(50 << 10))
         } else {
-            (400, 4096, "x".repeat(2048))
+            (400, "x".repeat(2048))
         };
         std::fs::write(world.bin().join("claude.d/public-body"), &each)?;
         std::fs::write(
@@ -596,41 +671,59 @@ signal.pause()
         config.watchdog.quiet = Duration::from_millis(1000);
         config.watchdog.every = Duration::from_millis(50);
         config.store.faults = faults.clone();
-        let queue = Arc::new(QueueSeen::default());
-        config.hooks = queue.clone();
+        #[cfg(debug_assertions)]
+        let seen = Arc::new(BusySeen::default());
+        #[cfg(debug_assertions)]
+        {
+            config.hooks = seen.clone();
+        }
         let host = start_when_free(config).await?;
         let outcome=async {
             let project=world.project();let run=started(&host,&project,"busy").await?;
             ready(&project,&run,&[("PUBLIC-BUSY","developer")])?;
             let until=Instant::now()+Duration::from_secs(10);
             while faults.seen.load(Ordering::SeqCst)==0 {if Instant::now()>until{return Err("no real public persistence attempt".into());}tokio::time::sleep(Duration::from_millis(10)).await;}
-            let account=queue.0.lock().map_err(|e|e.to_string())?.clone().ok_or("no queue account")?;
+            #[cfg(debug_assertions)]
+            let account=seen.queue.lock().map_err(|e|e.to_string())?.clone().ok_or("no queue account")?;
+            #[cfg(debug_assertions)]
             let (mut most,mut bytes)=(0u64,0u64);
             let longer_than_quiet=Instant::now()+Duration::from_millis(1500);
             while Instant::now()<longer_than_quiet {
-                let held=account.summary();most=most.max(held.unrecorded);bytes=bytes.max(held.bytes);
+                #[cfg(debug_assertions)]
+                {let held=account.summary();most=most.max(held.unrecorded);bytes=bytes.max(held.bytes);}
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             assert_eq!(query(&project,&watchdog_events("PUBLIC-BUSY/attempt-1","attempt.inactive"))?,"0","local storage blocking is not agent silence");
             // CR-028 section 5.1: at most 256 parts and 1 MiB wait. The account also holds the one part its sender waits
             // with. The pressure is real: the turn sent more than either bound, and what waits is near the one it meets.
-            assert!(most.saturating_sub(1)<=256&&bytes.saturating_sub(u64::try_from(big)?)<=1<<20,"parts {most}, bytes {bytes}");
-            if cancel_while_busy {assert!(bytes>=(1<<20)-u64::try_from(big)?,"the byte bound was met: {bytes}")} else {assert!(most>=64,"the queue filled: {most}")}
+            #[cfg(debug_assertions)]
+            {
+                let big:u64=if cancel_while_busy {100<<10} else {4096};
+                assert!(most.saturating_sub(1)<=256&&bytes.saturating_sub(big)<=1<<20,"parts {most}, bytes {bytes}");
+                if cancel_while_busy {assert!(bytes>=(1<<20)-big,"the byte bound was met: {bytes}")} else {assert!(most>=64,"the queue filled: {most}")}
+            }
             let grouped=faults.group_refusals.load(Ordering::SeqCst);
             assert!(grouped>=1,"the Busy fault met the group path (a PublicGroup job), group_refusals={grouped}");
             if !cancel_while_busy {
                 faults.busy.store(false,Ordering::SeqCst);until_file(&emitted,Duration::from_secs(10)).await?;
                 super::until(&project,&watchdog_events("PUBLIC-BUSY/attempt-1","attempt.inactive"),"1",Duration::from_secs(10)).await?;
-                assert_ne!(query(&project,"SELECT count(*) FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.reason')='public_storage_backpressure'")?,"0","local blocking has a persisted diagnostic");
+                let backpressure="FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.reason')='public_storage_backpressure'";
+                assert_ne!(query(&project,&format!("SELECT count(*) {backpressure}"))?,"0","local blocking has a persisted diagnostic");
                 // One more frame, refused only after the agent has been quiet for a while; storage then refuses for
                 // longer than the quiet time, and only what was left of it runs once storage accepts again.
                 let quiet=Duration::from_millis(1000);
-                *faults.refused.lock().map_err(|e|e.to_string())?=None;
+                let diagnosed=query(&project,&format!("SELECT coalesce(max(seq),0) {backpressure}"))?;
+                #[cfg(debug_assertions)]
+                {
+                    let was=seen.looks.lock().map_err(|e|e.to_string())?.iter().rev().find_map(|(look,_)|look.bytes);
+                    *faults.grown.lock().map_err(|e|e.to_string())?=Some((seen.clone(),was));
+                }
+                faults.refused.lock().map_err(|e|e.to_string())?.clear();
                 faults.late.store(300,Ordering::SeqCst);faults.busy.store(true,Ordering::SeqCst);
                 let sent=Instant::now();std::fs::write(&more,"")?;
                 let limit=sent+Duration::from_secs(10);
                 let refused=loop {
-                    if let Some(at)=*faults.refused.lock().map_err(|e|e.to_string())? {break at;}
+                    if let Some(at)=faults.refused.lock().map_err(|e|e.to_string())?.first() {break *at;}
                     if Instant::now()>limit {return Err("the second frame met no Busy".into());}
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 };
@@ -641,6 +734,31 @@ signal.pause()
                 let after=released.elapsed();
                 let left=quiet.saturating_sub(refused-sent);
                 assert!(after+Duration::from_millis(100)>=left,"inactive {after:?} after the release, {left:?} of the quiet time were left");
+                // The committed event's own numbers: never before the quiet time, whatever the clock of this test says.
+                let events=attempt_events(&project,"PUBLIC-BUSY/attempt-1","attempt.inactive")?;
+                let [_,event]=&events[..] else {return Err(format!("not two episodes: {events:?}").into());};
+                assert_eq!((&event["episode"],&event["quiet_ms"]),(&json!(2),&json!(1000)),"{event}");
+                assert!(event["since_ms"].as_u64()>=Some(1000),"{event}");
+                // The block as it was committed, between what the test's own refusals bound: the drain was blocked from
+                // before the second of them, and not before the first.
+                let of_the_block=format!("{backpressure} AND seq>{diagnosed}");
+                super::until(&project,&format!("SELECT count(*) {of_the_block}"),"1",Duration::from_secs(10)).await?;
+                let committed=query(&project,&format!("SELECT json_extract(payload_json,'$.blocked_ms') {of_the_block}"))?.parse::<u64>()?;
+                let refusals=faults.refused.lock().map_err(|e|e.to_string())?.clone();
+                let [first,second,..,last]=&refusals[..] else {return Err(format!("{} refusals",refusals.len()).into());};
+                let at_least=*last-*second;
+                assert!(at_least>=quiet&&u128::from(committed)>=at_least.as_millis()&&u128::from(committed)<=first.elapsed().as_millis(),"blocked {committed} ms, refused for {at_least:?}");
+                // And the first look that could find it: later is a quiet time counted again, earlier one cut short.
+                #[cfg(debug_assertions)]
+                {
+                    let looks=seen.looks.lock().map_err(|e|e.to_string())?.clone();
+                    let (output,fired,silence)=first_inactive(&looks,quiet).ok_or_else(||format!("no look could find it: {looks:?}"))?;
+                    let (from,(to,heard))=(looks[output].0,looks[fired]);
+                    assert_eq!(event["since_ms"].as_u64().map(u128::from),Some(silence.as_millis()),"{event}, the looks from its output on: {:?}",&looks[output..]);
+                    let blocked=to.blocked.0-from.blocked.0;
+                    assert!(blocked>=at_least&&blocked<=heard-*first,"the looks took {blocked:?} for the block, refused for {at_least:?}");
+                    assert!(*first-from.at>=Duration::from_millis(300),"part of the quiet time had run before the block");
+                }
             }
             let revision=query(&project,&format!("SELECT revision FROM runs WHERE run_id='{run}'"))?.parse::<i64>()?;
             let(status,answer)=common::fresh(json!(revision),|revision|{let body=json!({"schema_version":"1.0","command_id":"cancel-public","idempotency_key":"cancel-public","expected_revision":revision,"kind":"CancelRun","run_id":run,"payload":{"reason":"stop fixture"}});let host=&host;async move{exchange(host,"POST","/v1/commands",Some(&body)).await}}).await?;

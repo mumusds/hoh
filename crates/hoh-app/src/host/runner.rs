@@ -1312,13 +1312,30 @@ async fn inactivity(
         .hooks
         .proc_root()
         .unwrap_or_else(|| std::path::PathBuf::from("/proc"));
+    #[cfg(debug_assertions)]
+    let hooks = common.shared.hooks.clone();
     let (mut watch, change, at) = super::begun::spawn_blocking(move || {
+        #[cfg(debug_assertions)]
+        let no_tool = std::cell::Cell::new(None);
         let at = Instant::now();
         let bytes = executor.output_bytes(&held);
         let delay = pressure.map_or_else(|| executor.local_backpressure(&held), |p| p.snapshot());
         let change = watch.look_with_backpressure(at, bytes, delay, || {
-            super::processes::tools(&root, leader, &held.marker(), lineage.as_ref())
+            let tools = super::processes::tools(&root, leader, &held.marker(), lineage.as_ref());
+            #[cfg(debug_assertions)]
+            no_tool.set(Some(tools == super::processes::Tools::Absent));
+            tools
         });
+        #[cfg(debug_assertions)]
+        hooks.watchdog_look(
+            &held.attempt_id,
+            &super::WatchdogLook {
+                at,
+                bytes,
+                blocked: delay,
+                no_tool: no_tool.get(),
+            },
+        );
         (watch, change, at)
     })
     .await

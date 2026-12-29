@@ -7,8 +7,20 @@ use super::*;
 
 pub(super) const DECIDED: &str = "S2BP-DECIDED";
 pub(super) const STEPPED: &str = "S2BP-STEPPED";
-/// A block reason's member that is never public.
-const PRIVATE_REASON: &str = "S2BP_PRIVATE_REASON_77aa";
+
+/// `text` with the `n`th mark after each of its characters. No two texts of the scene share a mark and nothing else
+/// holds one, so a surface without the mark holds no two characters of the text in a row: not its first ten, no piece.
+fn marked(text: &str, n: u32) -> String {
+    text.chars().flat_map(|c| [c, mark(n)]).collect()
+}
+
+/// The `n`th mark: a Hangul syllable, which no notice, diagnostic, id or hash holds.
+fn mark(n: u32) -> char {
+    char::from_u32(0xAC00 + 28 * n).unwrap_or(char::MAX)
+}
+
+/// The mark of a block reason's member that is never public.
+const PRIVATE_REASON: u32 = 150;
 
 /// The recorded frames the synthetic ones are shaped as.
 struct Shapes {
@@ -111,8 +123,8 @@ enum Public {
     Replaced(&'static str),
     /// A notice that the answer was blocked, naming this category.
     Blocked(&'static str),
-    /// The block notice without a category, and a diagnostic.
-    Unreadable,
+    /// The block notice without a category, and a diagnostic for this reason.
+    Unreadable(&'static str),
 }
 
 /// Section 3.4's rows: the moderation of the completion and what is public of the answer.
@@ -154,7 +166,7 @@ fn decisions() -> Vec<(&'static str, Option<Value>, Public)> {
         (
             "block for protection",
             display(json!({"mode": "block", "version": 1,
-                "reason": {"kind": "protection", "protectionType": PRIVATE_REASON}})),
+                "reason": {"kind": "protection", "protectionType": marked("S2BP_PRIVATE_REASON", PRIVATE_REASON)}})),
             Public::Blocked("protection"),
         ),
         (
@@ -167,53 +179,65 @@ fn decisions() -> Vec<(&'static str, Option<Value>, Public)> {
         (
             "moderated, no display",
             Some(json!({"moderated": true})),
-            Public::Unreadable,
+            Public::Unreadable("moderation: moderated without a display instruction"),
         ),
         (
             "an unknown mode",
             display(json!({"mode": "blur", "version": 1})),
-            Public::Unreadable,
+            Public::Unreadable("moderation/display/mode: an unreviewed mode"),
         ),
         (
             "an unknown version",
             display(json!({"mode": "show", "version": 2, "trustedContacts": "skip"})),
-            Public::Unreadable,
+            Public::Unreadable("moderation/display/version: an unreviewed version"),
         ),
         (
             "an unknown replacement",
             display(json!({"mode": "hide", "version": 1, "replacement": {"kind": "summary"}})),
-            Public::Unreadable,
+            Public::Unreadable(
+                "moderation/display/replacement: missing or an unreviewed replacement",
+            ),
         ),
         (
             "an unknown reason",
             display(json!({"mode": "block", "version": 1, "reason": {"kind": "legal"}})),
-            Public::Unreadable,
+            Public::Unreadable("moderation/display/reason: an unreviewed reason"),
         ),
         (
             "moderation unreadable",
             Some(json!("hidden")),
-            Public::Unreadable,
+            Public::Unreadable("moderation: a string, not an object or null"),
         ),
         (
             "display unreadable",
             display(json!(["hide"])),
-            Public::Unreadable,
+            Public::Unreadable("moderation/display: a list, not an object or null"),
         ),
     ]
 }
 
-/// The pieces of row `row`'s answer: its seed, its delta and its completed text, each its own; the last body is larger
-/// than one public event holds, so it is a public object.
-fn answer(row: usize, last: usize) -> [String; 3] {
-    let body = format!("S2BP_WHOLE_{row:02}_A\nS2BP_WHOLE_{row:02}_B");
+/// The pieces of row `row`'s answer: its seed, its delta and its completed text, each with a mark of its own; the first
+/// and the last body are larger than one public event holds, so each is a public object.
+fn answer(row: usize, last: usize) -> [(String, char); 3] {
+    let n = u32::try_from(3 * row).unwrap_or(u32::MAX);
+    let body = marked(
+        &format!("S2BP_WHOLE_{row:02}_A\nS2BP_WHOLE_{row:02}_B"),
+        n + 2,
+    );
     [
-        format!("S2BP_SEED_{row:02}\n"),
-        format!("S2BP_DELTA_{row:02}\n"),
-        if row == 0 || row == last {
-            format!("{}\n", body).repeat(1000)
-        } else {
-            body
-        },
+        (marked(&format!("S2BP_SEED_{row:02}\n"), n), mark(n)),
+        (
+            marked(&format!("S2BP_DELTA_{row:02}\n"), n + 1),
+            mark(n + 1),
+        ),
+        (
+            if row == 0 || row == last {
+                format!("{body}\n").repeat(1000)
+            } else {
+                body
+            },
+            mark(n + 2),
+        ),
     ]
 }
 
@@ -231,8 +255,8 @@ fn phases() -> [(&'static str, Option<Value>); 4] {
 enum Shows {
     /// Nothing (a held answer's frame).
     Nothing,
-    /// The held answer of this id, whole: this text.
-    Whole(String, String),
+    /// The held answer of this id, whole: this text, with this mark.
+    Whole(String, String, char),
     /// The streamed message of this id reads this text so far; whether it is complete.
     Streams(String, String, bool),
     /// An event of this kind for the item of this id.
@@ -248,27 +272,31 @@ struct Step {
     shows: Shows,
 }
 
-/// Text no public surface may ever hold (each held seed and delta, and what a restricted completion adds).
-fn never() -> Vec<String> {
-    let mut never: Vec<String> = phases()
-        .iter()
-        .flat_map(|(id, _)| ["SEED", "ONE", "TWO"].map(|piece| format!("S2BP_HELD_{piece}_{id}")))
-        .collect();
-    never.extend(["hide", "block"].map(|mode| format!("S2BP_GONE_{mode}")));
-    never
-}
+/// The marks of the stepped turn's texts: each held seed and delta (three of each phase) and what a restricted completion
+/// adds, which no public surface may ever hold; each held answer's completed text, which none may hold before it.
+const HELD: std::ops::Range<u32> = 100..112;
+const GONE: std::ops::Range<u32> = 112..114;
+const READABLE: u32 = 120;
 
 fn steps(shapes: &Shapes) -> Vec<Step> {
     let mut steps = Vec::new();
     let step = |frame: Value, shows: Shows| Step { frame, shows };
-    for (id, phase) in phases() {
-        let piece = |piece: &str| format!("S2BP_HELD_{piece}_{id}\n");
-        let whole = format!("S2BP_READABLE_{id}_A\nS2BP_READABLE_{id}_B");
+    for (at, (id, phase)) in (0..).zip(phases()) {
+        let piece = |piece: &str, n: u32| {
+            marked(
+                &format!("S2BP_HELD_{piece}_{id}\n"),
+                HELD.start + 3 * at + n,
+            )
+        };
+        let whole = marked(
+            &format!("S2BP_READABLE_{id}_A\nS2BP_READABLE_{id}_B"),
+            READABLE + at,
+        );
         steps.push(step(
-            shapes.start(id, &phase, &piece("SEED")),
+            shapes.start(id, &phase, &piece("SEED", 0)),
             Shows::Nothing,
         ));
-        steps.push(step(shapes.delta(id, &piece("ONE")), Shows::Nothing));
+        steps.push(step(shapes.delta(id, &piece("ONE", 1)), Shows::Nothing));
         if id == "final" {
             // Everything else streams while the answer is held (section 3.8).
             let partial = Some(json!("partial_answer"));
@@ -305,13 +333,14 @@ fn steps(shapes: &Shapes) -> Vec<Step> {
             steps.push(step(usage, Shows::Usage(17_123)));
             // A streamed message whose completion restricts it (section 3.7).
             let commentary = Some(json!("commentary"));
-            for (mode, member, kind) in [
+            for (n, mode, member, kind) in [
                 (
+                    GONE.start,
                     "hide",
                     "replacement",
                     json!({"kind": "wellbeingPromptHelpline"}),
                 ),
-                ("block", "reason", json!({"kind": "cyber"})),
+                (GONE.start + 1, "block", "reason", json!({"kind": "cyber"})),
             ] {
                 let kept = format!("S2BP_KEPT_{mode}\n");
                 let moderation = json!({"moderated": true, "display": {"mode": mode, "version": 1, member: kind}});
@@ -325,17 +354,17 @@ fn steps(shapes: &Shapes) -> Vec<Step> {
                     shapes.complete(
                         &id,
                         &commentary,
-                        &format!("{kept}S2BP_GONE_{mode}\n"),
+                        &format!("{kept}{}", marked(&format!("S2BP_GONE_{mode}\n"), n)),
                         Some(moderation),
                     ),
                     Shows::Restricted(id.clone(), kept),
                 ));
             }
         }
-        steps.push(step(shapes.delta(id, &piece("TWO")), Shows::Nothing));
+        steps.push(step(shapes.delta(id, &piece("TWO", 2)), Shows::Nothing));
         steps.push(step(
             shapes.complete(id, &phase, &whole, Some(Value::Null)),
-            Shows::Whole(id.to_owned(), whole),
+            Shows::Whole(id.to_owned(), whole, mark(READABLE + at)),
         ));
     }
     steps
@@ -360,7 +389,7 @@ pub(super) fn install(world: &World) -> R {
     let last = rows.len() - 1;
     for (row, (_, moderation, _)) in rows.into_iter().enumerate() {
         let id = format!("decided-{row:02}");
-        let [seed, delta, whole] = answer(row, last);
+        let [(seed, _), (delta, _), (whole, _)] = answer(row, last);
         frames.push(shapes.start(&id, &final_answer, &seed));
         frames.push(shapes.delta(&id, &delta));
         frames.push(shapes.complete(&id, &final_answer, &whole, moderation));
@@ -441,16 +470,35 @@ async fn surfaces(
     Ok((rows, all, timeline))
 }
 
+/// The diagnostics of streamed messages whose completion restricted them: the count and the text of each, in order.
+fn restrictions(rows: &[Value]) -> Vec<(u64, &str)> {
+    rows.iter()
+        .filter(|r| {
+            r["kind"] == "public.diagnostic"
+                && r["payload"]["activity"] == "streamed_answer_display_restricted"
+        })
+        .map(|r| {
+            (
+                r["payload"]["count"].as_u64().unwrap_or(0),
+                r["payload"]["text"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
 /// What `steps` have shown by now is what the public surfaces of the stepped attempt hold: no more, no less.
 async fn shown(host: &Host, project: &Path, run: &str, steps: &[Step], by: usize) -> R {
     let attempt = format!("{STEPPED}/attempt-1");
     let (rows, all, timeline) = surfaces(host, project, run, &attempt).await?;
-    for text in never() {
-        assert!(!all.contains(&text), "step {by}: {text} is public: {all}");
+    for n in HELD.chain(GONE) {
+        assert!(
+            !all.contains(mark(n)),
+            "step {by}: a piece of text {n} is public: {all}"
+        );
     }
     for (at, step) in steps.iter().enumerate() {
         match &step.shows {
-            Shows::Whole(id, whole) if at <= by => {
+            Shows::Whole(id, whole, _) if at <= by => {
                 let parts = on(&rows, id, "public.message");
                 assert_eq!(parts.len(), 1, "step {by}: {id}: {all}");
                 assert_eq!(
@@ -466,11 +514,8 @@ async fn shown(host: &Host, project: &Path, run: &str, steps: &[Step], by: usize
                     "step {by}: {id}: {all}"
                 );
             }
-            Shows::Whole(id, _) => {
-                assert!(
-                    !all.contains(&format!("S2BP_READABLE_{id}")),
-                    "step {by}: {id}: {all}"
-                );
+            Shows::Whole(id, _, mark) => {
+                assert!(!all.contains(*mark), "step {by}: {id}: {all}");
                 assert!(
                     on(&rows, id, "public.message").is_empty(),
                     "step {by}: {id}: {all}"
@@ -512,11 +557,7 @@ async fn shown(host: &Host, project: &Path, run: &str, steps: &[Step], by: usize
                     gaps[0]["payload"]["reason"],
                     "streamed_answer_display_restricted"
                 );
-                assert!(
-                    rows.iter().any(|r| r["kind"] == "public.diagnostic"
-                        && r["payload"]["activity"] == "streamed_answer_display_restricted"),
-                    "step {by}: {id}: {all}"
-                );
+                assert!(!restrictions(&rows).is_empty(), "step {by}: {id}: {all}");
             }
         }
     }
@@ -578,7 +619,21 @@ pub(super) async fn stepped(world: &World, host: &Host, run: &str) -> R {
         Duration::from_secs(30),
     )
     .await?;
-    shown(host, &project, run, &steps, steps.len() - 1).await
+    shown(host, &project, run, &steps, steps.len() - 1).await?;
+    // The turn restricted two streamed messages, one by hide and one by block. Their diagnostics are one per kind of
+    // frame: the first at once, then the count at the stream's end, which is both or one of them went undiagnosed.
+    assert_eq!(
+        restrictions(&public_rows(&project, &attempt)?),
+        [
+            (
+                1,
+                "流式消息在 item/completed 时被 Codex 的展示判定限制：已发布部分保留，不再完成，其余不公开（CR-054）"
+            ),
+            (2, "")
+        ],
+        "the hide and the block are both diagnosed"
+    );
+    Ok(())
 }
 
 /// The decided turn, settled: each answer's block holds what its row says and nothing else of it is public.
@@ -593,18 +648,24 @@ pub(super) async fn decided(world: &World, host: &Host, run: &str) -> R {
     )
     .await?;
     let (rows, all, timeline) = surfaces(host, &project, run, &attempt).await?;
-    for private in [PRIVATE_REASON, "protectionType", "trustedAccess"] {
+    assert!(
+        !all.contains(mark(PRIVATE_REASON)),
+        "a piece of the reason is public: {all}"
+    );
+    for private in ["protectionType", "trustedAccess"] {
         assert!(!all.contains(private), "{private} is public: {all}");
     }
+    let revision =
+        hoh_agents::compat::public::reviewed_keys("codex-app-server-v2")?.mapping_revision;
     let table = decisions();
     let last = table.len() - 1;
     for (row, (label, _, public)) in table.into_iter().enumerate() {
         let id = format!("decided-{row:02}");
-        let [seed, delta, whole] = answer(row, last);
-        for piece in [&seed, &delta] {
+        let [(_, seed), (_, delta), (whole, whole_mark)] = answer(row, last);
+        for (piece, mark) in [("seed", seed), ("delta", delta)] {
             assert!(
-                !all.contains(piece.trim_end()),
-                "{label}: {piece} is public"
+                !all.contains(mark),
+                "{label}: a piece of the {piece} is public: {all}"
             );
         }
         let parts = on(&rows, &id, "public.message");
@@ -616,49 +677,72 @@ pub(super) async fn decided(world: &World, host: &Host, run: &str) -> R {
         );
         assert!(on(&rows, &id, "public.gap").is_empty(), "{label}");
         let text = body(&project, &parts)?;
-        let diagnosed = rows
+        let diagnosed: Vec<&Value> = rows
             .iter()
             .filter(|r| {
                 r["kind"] == "public.diagnostic"
                     && r["payload"]["activity"] == "final_answer_display_unrecognised"
-                    && r["payload"]["text"]
+                    && r["payload"]["native_item_id"]
                         .as_str()
-                        .is_some_and(|t| t.contains(&id))
+                        .is_some_and(|t| t.ends_with(&format!("/{id}")))
             })
-            .count();
-        assert_eq!(
-            diagnosed,
-            usize::from(matches!(public, Public::Unreadable)),
-            "{label}: {all}"
-        );
-        let (says, category) = match public {
+            .map(|r| &r["payload"]["text"])
+            .collect();
+        let want: Vec<Value> = match &public {
+            Public::Unreadable(why) => vec![json!(format!(
+                "公开流 final_answer_display_unrecognised：族 codex-app-server-v2 rev {revision}；消息 {id}；原因：{why}；\
+                 按 block 处理，原文不公开（CR-054）"
+            ))],
+            _ => Vec::new(),
+        };
+        assert_eq!(diagnosed, want.iter().collect::<Vec<_>>(), "{label}: {all}");
+        let (notice, activity, category) = match public {
             Public::Whole => {
                 assert_eq!(text, whole, "{label}");
                 // The read model names the text of an event that holds it (a larger body is its object's).
                 assert!(
                     parts[0]["payload"]["text"] != json!(whole)
-                        || timeline.contains(&format!("S2BP_WHOLE_{row:02}_A")),
+                        || timeline.contains(whole.lines().next().unwrap_or(&whole)),
                     "{label}: {timeline}"
                 );
                 continue;
             }
-            Public::Replaced(category) => ("回答已被替换", Some(category)),
-            Public::Blocked(category) => ("回答已被拦截", Some(category)),
-            Public::Unreadable => ("回答已被拦截", None),
+            Public::Replaced(category) => (
+                format!(
+                    "回答已被替换：Codex 的展示判定为 hide，替换类别 {category}；原文不公开（CR-054）"
+                ),
+                "final_answer_replaced",
+                json!(category),
+            ),
+            Public::Blocked(category) => (
+                format!(
+                    "回答已被拦截：Codex 的展示判定为 block，原因类别 {category}；原文不公开（CR-054）"
+                ),
+                "final_answer_blocked",
+                json!(category),
+            ),
+            Public::Unreadable(_) => (
+                "回答已被拦截：Codex 的展示判定无法识别，按 block 处理；原文不公开（CR-054）"
+                    .to_owned(),
+                "final_answer_blocked",
+                Value::Null,
+            ),
         };
-        assert!(
-            !all.contains(&format!("S2BP_WHOLE_{row:02}")),
-            "{label}: the answer is public"
-        );
+        // The one part is the whole notice, and no surface holds a piece of the answer.
+        assert_eq!(text, notice, "{label}");
         assert_eq!(parts.len(), 1, "{label}: one notice: {parts:?}");
-        assert!(text.contains(says), "{label}: {text}");
-        for named in ["wellbeingPromptHelpline", "protection", "cyber"] {
-            assert_eq!(
-                text.contains(named),
-                category == Some(named),
-                "{label}: {named} in {text}"
-            );
-        }
+        assert_eq!(
+            (
+                &parts[0]["payload"]["activity"],
+                &parts[0]["payload"]["name"]
+            ),
+            (&json!(activity), &category),
+            "{label}"
+        );
+        assert!(
+            !all.contains(whole_mark),
+            "{label}: a piece of the answer is public: {all}"
+        );
     }
     Ok(())
 }
