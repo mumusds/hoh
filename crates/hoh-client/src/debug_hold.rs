@@ -83,30 +83,35 @@ pub(crate) fn append_line(file: &std::path::Path, line: &str) {
     publish(file, &body);
 }
 
-/// Debug builds only: `HOH_DEBUG_TUI_TIMES=<path>` gets one JSON line for each thing AC-010-03 gives a time to, on the one
-/// clock of this process (microseconds since its first line; no other process's clock can be compared with it): the
-/// window of a submission (`window`, its two ends), each POST as it starts (`post`, the command id) and each frame that
-/// was drawn (`drawn`, when it began). Lines are appended in one write each. Release builds write nothing.
+/// Debug builds only: `HOH_DEBUG_TUI_TIMES=<path>` gets one JSON line for each thing AC-010-03 gives a time to, in
+/// microseconds of the machine's monotonic clock (another process can set its own times beside them): the window of a
+/// submission (`window`, its two ends), each POST of a command (`post`, the command id its bytes carry, with `out`, when
+/// they began and had gone out) and each frame that was drawn (`drawn`, when it began). Lines are appended in one write
+/// each. Release builds have neither the record nor what is read for it.
+#[cfg(debug_assertions)]
 pub(crate) fn timed(line: impl FnOnce(&dyn Fn(std::time::Instant) -> u64) -> serde_json::Value) {
-    #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_TIMES") {
         use std::io::Write as _;
-        static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        let now = std::time::Instant::now();
-        let began = *BEGAN.get_or_init(|| now);
-        let us = |at: std::time::Instant| at.saturating_duration_since(began).as_micros() as u64;
-        let mut entry = line(&us);
-        entry["at"] = us(now).into();
+        // One pair for the whole process. The clock is read before the instant, so no time is ever given too late.
+        static PAIR: std::sync::OnceLock<(std::time::Duration, std::time::Instant)> =
+            std::sync::OnceLock::new();
+        let (clock, instant) = *PAIR.get_or_init(|| {
+            let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+            let clock = std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32);
+            (clock, std::time::Instant::now())
+        });
+        let us = |at: std::time::Instant| match at.checked_duration_since(instant) {
+            Some(since) => (clock + since).as_micros() as u64,
+            None => (clock - instant.duration_since(at)).as_micros() as u64,
+        };
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
         {
-            let _ = file.write_all(format!("{entry}\n").as_bytes());
+            let _ = file.write_all(format!("{}\n", line(&us)).as_bytes());
         }
     }
-    #[cfg(not(debug_assertions))]
-    let _ = line;
 }
 
 #[cfg(all(test, debug_assertions))]

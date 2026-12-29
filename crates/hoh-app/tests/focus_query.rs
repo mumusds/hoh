@@ -51,53 +51,101 @@ fn raw_pages(info: &HostInfo, query: &FocusQuery) -> R<Vec<TimelinePage>> {
     Ok(pages)
 }
 
-/// Each key and each string of `value` at any depth: none is an internal field or holds the secret; the objects are
-/// counted into `objects`.
-fn holds_no_internal_field(value: &Value, at: &str, objects: &mut usize) -> R {
-    match value {
-        Value::Object(fields) => {
-            *objects += 1;
-            for (key, value) in fields {
-                let named = key.to_ascii_lowercase();
-                if ["thinking", "system_prompt", "authorization", "env"].contains(&named.as_str()) {
-                    return Err(format!("internal field {at}/{key}").into());
-                }
-                holds_no_internal_field(value, &format!("{at}/{key}"), objects)?;
-            }
+/// AC-011-03 「内部字段不在响应」 on an answer as the host sent it, `head` and `body` as bytes: the secret is nowhere in
+/// them, and no key and no string at any depth of the JSON is an internal field or holds the secret, however it is
+/// escaped; a string that is itself JSON is looked into too. The JSON objects are counted into `objects`.
+fn holds_no_internal_field(head: &[u8], body: &[u8], objects: &mut usize) -> R<Value> {
+    for (what, bytes) in [("head", head), ("body", body)] {
+        if pty::find(bytes, SECRET.as_bytes(), 0).is_some() {
+            return Err(format!("the internal secret in the answer's {what}").into());
         }
-        Value::Array(items) => {
-            for (i, value) in items.iter().enumerate() {
-                holds_no_internal_field(value, &format!("{at}/{i}"), objects)?;
-            }
-        }
-        Value::String(text) if text.contains(SECRET) => {
+    }
+    fn text(text: &str, at: &str) -> R {
+        if text.contains(SECRET) {
             return Err(format!("the internal secret at {at}").into());
         }
-        _ => {}
+        Ok(())
     }
-    Ok(())
+    fn look(value: &Value, at: &str, objects: &mut usize) -> R {
+        match value {
+            Value::Object(fields) => {
+                *objects += 1;
+                for (key, value) in fields {
+                    let named = key.to_ascii_lowercase();
+                    if ["thinking", "system_prompt", "authorization", "env"]
+                        .contains(&named.as_str())
+                    {
+                        return Err(format!("internal field {at}/{key}").into());
+                    }
+                    text(key, &format!("the key {at}/{key}"))?;
+                    look(value, &format!("{at}/{key}"), objects)?;
+                }
+            }
+            Value::Array(items) => {
+                for (i, value) in items.iter().enumerate() {
+                    look(value, &format!("{at}/{i}"), objects)?;
+                }
+            }
+            Value::String(said) => {
+                text(said, at)?;
+                if let Ok(inner @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str(said)
+                {
+                    look(&inner, &format!("{at} (JSON in it)"), &mut 0)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    let answer: Value = serde_json::from_slice(body)?;
+    look(&answer, "", objects)?;
+    Ok(answer)
 }
 
-/// AC-011-03 「内部字段不在响应」 on what the host sent: every page of `query` as raw JSON, no field dropped by a type.
-/// Each key and each string at any depth; how many objects were looked at.
-fn raw_pages_hold_no_internal_field(
-    get: &dyn Fn(&str) -> R<(u16, Value)>,
-    query: &FocusQuery,
-) -> R<usize> {
+/// An answer's status, head and body.
+type Raw = (u16, Vec<u8>, Vec<u8>);
+
+/// Every page of `query`, each as the host sent it ([`holds_no_internal_field`]); how many objects were looked at.
+fn raw_pages_hold_no_internal_field(get: &dyn Fn(&str) -> R<Raw>, query: &FocusQuery) -> R<usize> {
     let mut objects = 0;
     let (mut watermark, mut cursor) = (None, None::<String>);
     let mut cursors = std::collections::BTreeSet::new();
     loop {
         let path = query.path(watermark, cursor.as_deref());
-        let (status, page) = get(&path)?;
-        assert_eq!(status, 200, "{path}: {page}");
-        holds_no_internal_field(&page, "", &mut objects).map_err(|e| format!("{path}: {e}"))?;
+        let (status, head, body) = get(&path)?;
+        assert_eq!(status, 200, "{path}");
+        let page = holds_no_internal_field(&head, &body, &mut objects)
+            .map_err(|e| format!("{path}: {e}"))?;
         watermark = page["watermark"].as_i64();
         match page["next_cursor"].as_str() {
             Some(next) if cursors.insert(next.to_owned()) => cursor = Some(next.to_owned()),
             _ => return Ok(objects),
         }
     }
+}
+
+/// The reader of [`holds_no_internal_field`]: each place an answer can carry an internal field in is refused.
+#[test]
+fn the_internal_field_reader_looks_everywhere() -> R {
+    let ok =
+        |head: &str, body: &str| holds_no_internal_field(head.as_bytes(), body.as_bytes(), &mut 0);
+    ok(
+        "HTTP/1.1 200 OK",
+        r#"{"items":[{"text":"environment, thinking"}]}"#,
+    )?;
+    let escaped = format!("\\u0053{}", &SECRET[1..]);
+    for (head, body) in [
+        (format!("X-Debug: {SECRET}"), "{}".to_owned()),
+        (String::new(), format!(r#"{{"a":["{SECRET}"]}}"#)),
+        (String::new(), format!(r#"{{"a":[{{"{SECRET}":true}}]}}"#)),
+        (String::new(), format!(r#"{{"a":"{escaped}"}}"#)),
+        (String::new(), format!(r#"{{"{escaped}":1}}"#)),
+        (String::new(), r#"{"a":[{"Thinking":null}]}"#.to_owned()),
+        (String::new(), r#"{"a":"{\"env\":{}}"}"#.to_owned()),
+    ] {
+        assert!(ok(&head, &body).is_err(), "{head} {body} passed");
+    }
+    Ok(())
 }
 
 #[test]
@@ -762,9 +810,7 @@ fn test_011_03_focus_query_fold_h13_and_missing_segment() -> R {
         }
 
         // And on the bytes the host sent for each of them, before a type drops the fields it does not know.
-        let get = |path: &str| -> R<(u16, Value)> {
-            runtime.block_on(world::exchange(&host, "GET", path, None))
-        };
+        let get = |path: &str| runtime.block_on(world::exchange_raw(&host, path));
         for query in [
             FocusQuery::for_attempt(&run, "developer", 1, &a1, Some(s1.clone())),
             FocusQuery::for_attempt(&run, "developer", 1, &a1, None),
@@ -787,11 +833,10 @@ fn test_011_03_focus_query_fold_h13_and_missing_segment() -> R {
                 continue;
             }
             assert_eq!(page.status(), Some(200), "{}", page.path);
-            let answer = page.says();
             let mut objects = 0;
-            holds_no_internal_field(&answer, "", &mut objects)
+            holds_no_internal_field(&page.head, &page.answer, &mut objects)
                 .map_err(|e| format!("{}: {e}", page.path))?;
-            assert!(objects > 0, "{} answered no JSON: {answer}", page.path);
+            assert!(objects > 0, "{} answered no JSON object", page.path);
             newest_first += usize::from(page.path.contains("order=desc"));
         }
         let loaded: usize = [

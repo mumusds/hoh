@@ -391,15 +391,7 @@ fn s5a_a_block_whose_body_cannot_be_read_says_no_outcome_whatever_its_kind() {
         open(&mut app, id);
         app.key(key(KeyCode::Char(' ')));
     }
-    let observed = vec![
-        json!({"test_id": "TEST-901-01", "status": "PASS"}),
-        json!({"test_id": "TEST-901-02", "status": "FAIL"}),
-    ];
-    let files = json!([
-        file("exec-1", "execution", "execution.json", 41),
-        file("gone-out", "stdout", "stdout.log", 9)
-    ]);
-    check(&mut app, 15, "E9", observed, files);
+    check_with_blanks_in_its_ids(&mut app, 15);
     // The host's answers: the evidence with the outcome it was recorded with, its file gone; no task row.
     let answer = |app: &mut App| {
         for job in app.blocks.take_jobs() {
@@ -420,7 +412,7 @@ fn s5a_a_block_whose_body_cannot_be_read_says_no_outcome_whatever_its_kind() {
                         vec![
                             "candidate C1".to_owned(),
                             "evidence E1  state current (current)".to_owned(),
-                            "kind check，check unit，PASS".to_owned(),
+                            "kind check，check unit，two b\u{1f}PASS".to_owned(),
                         ],
                     )),
                 },
@@ -434,27 +426,31 @@ fn s5a_a_block_whose_body_cannot_be_read_says_no_outcome_whatever_its_kind() {
         }
         read(app);
     };
-    let outcomes = |shown: &[String]| -> Vec<String> {
-        shown
-            .iter()
-            .filter(|row| {
-                ["PASS", "FAIL", "SKIPPED", "（正文为空）"]
-                    .iter()
-                    .any(|word| row.contains(word))
-            })
-            .cloned()
-            .collect()
-    };
-    for (kind, id, own) in [
-        (BlockKind::Message, "gone-msg", &[][..]),
-        (BlockKind::Tool, "gone-tool", &[]),
-        (BlockKind::Handoff, "event:p1:7:0", &[]),
-        (BlockKind::Decision, "event:p1:8:0", &[]),
-        (BlockKind::Task, "entity:task:T1", &[]),
+    // The whole block, title and error included: each row is a literal of the test, so no outcome stands anywhere in it.
+    const GONE: [&str; 2] = [
+        "404 ARTIFACT_NOT_FOUND",
+        "HTTP 404 ARTIFACT_NOT_FOUND (unknown_id)",
+    ];
+    const EVICTED: [&str; 2] = ["TRANSPORT_ERROR", "no events route to read the part again"];
+    let mut wrong = Vec::new();
+    for (kind, id, own, candidate, [error, detail]) in [
+        (BlockKind::Message, "gone-msg", &[][..], false, GONE),
+        (BlockKind::Tool, "gone-tool", &[], false, GONE),
+        (BlockKind::Handoff, "event:p1:7:0", &[], false, EVICTED),
+        (BlockKind::Decision, "event:p1:8:0", &[], false, EVICTED),
+        (
+            BlockKind::Task,
+            "entity:task:T1",
+            &[],
+            false,
+            ["404 ARTIFACT_NOT_FOUND", "no such task"],
+        ),
         (
             BlockKind::Diff,
             "entity:diff:C1",
             &["  candidate C1", "  差异 基线 b0，文件 1，+2 -3"],
+            true,
+            GONE,
         ),
         (
             BlockKind::Evidence,
@@ -462,76 +458,131 @@ fn s5a_a_block_whose_body_cannot_be_read_says_no_outcome_whatever_its_kind() {
             &[
                 "  candidate C1",
                 "  evidence E1  state current (current)",
-                "  kind check，check unit",
+                "  kind check，check unit，two b",
             ],
+            true,
+            GONE,
         ),
         (
             BlockKind::Test,
             "entity:test:E9",
             &[
                 "  正文 stdout.log（9 字节）",
-                "  evidence E9，candidate C1，check iora",
+                "  evidence E9，candidate C1，check iora，two b",
                 "  引用 execution.json execution 41 字节 sha256 sha-exec-1",
                 "  引用 stdout.log stdout 9 字节 sha256 sha-gone-out",
-                "  观测 TEST-901-02",
-                "  观测 TEST-901-01",
+                "  观测 TEST-901-02 second，part",
+                "  观测 TEST-901-01 条目",
+                "  观测 TEST-901-03",
             ],
+            false,
+            GONE,
         ),
     ] {
         assert_eq!(app.blocks.kind(id), Some(kind), "{id}");
         open(&mut app, id);
         answer(&mut app);
-        let room = blocks::Room {
-            width: usize::from(WIDE),
-            rows: blocks::EXPANDED_LINES,
-        };
-        let expanded = app.blocks.rows(id, room);
-        let (_, full) = {
-            app.key(key(KeyCode::Char('f')));
-            answer(&mut app);
-            app.blocks
-                .fullscreen_rows(
-                    blocks::Room {
-                        width: usize::from(WIDE),
-                        rows: 40,
-                    },
-                    crate::tui::icons::IconSet::Auto,
-                )
-                .unwrap_or_else(|| panic!("{id} fullscreen"))
-        };
-        for (view, shown) in [("expanded", &expanded), ("fullscreen", &full)] {
-            let text = shown.join("\n");
-            assert!(
-                text.contains("  status error") && text.contains("  actions retry return"),
-                "{id} {view}: not an error view:\n{text}"
-            );
-            assert_eq!(
-                outcomes(shown),
-                Vec::<String>::new(),
-                "{kind:?} {view}: an outcome of a block that was not read:\n{text}"
-            );
-            // Its own lines, whole and in their order, between its header and the error.
-            let error = shown.iter().position(|row| row.starts_with("  block "));
-            assert_eq!(
-                shown[1..error.expect("the error's first row")],
-                *own,
-                "{kind:?} {view}"
-            );
+        let (expanded, full) = both_views(&mut app, id, answer);
+        let named = kind.as_str();
+        for (view, title, shown) in [
+            (
+                "expanded",
+                format!("  展开 {named} {id} · Space 折叠 · Esc 返回"),
+                &expanded,
+            ),
+            ("fullscreen", format!("全屏 {named} {id} · Esc 返回"), &full),
+        ] {
+            let mut want = vec![title];
+            want.extend(own.iter().map(|row| (*row).to_owned()));
+            want.push(format!("  block {id}"));
+            want.extend(candidate.then(|| "  candidate C1".to_owned()));
+            want.push("  status error".to_owned());
+            want.push(format!("  error {error}"));
+            want.push(format!("  detail {detail}"));
+            want.push("  actions retry return".to_owned());
+            if *shown != want {
+                wrong.push(format!("{kind:?} {view}: {shown:#?}\nnot {want:#?}"));
+            }
         }
         app.key(key(KeyCode::Esc));
         app.key(key(KeyCode::Char(' ')));
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     // The list's own rows are history: the check's folded row says what was recorded.
     let folded = rows(&app, 60).join("\n");
     assert!(
-        folded.contains("测试 E9 · iora · ") && folded.contains("FAIL 1 PASS 1"),
+        folded.contains("测试 E9 · iora，two b · ") && folded.contains("FAIL 1 PASS 2"),
         "{folded}"
     );
-    // Read, the same lines say it again.
+}
+
+/// An INVALID check: its ids are recorded as it was given them, with blanks, with 条 and with the lines' own comma.
+fn check_with_blanks_in_its_ids(app: &mut App, seq: i64) {
+    event(
+        app,
+        seq,
+        "evidence.recorded",
+        json!({"evidence_id": "E9", "record_id": "E9", "attempt_id": "A-rev", "check_id": "iora，two b",
+            "candidate_id": "C1", "kind": "check", "outcome": "INVALID",
+            "observations": [
+                {"test_id": "TEST-901-01 条目", "status": "PASS"},
+                {"test_id": "TEST-901-02 second，part", "status": "FAIL"},
+                {"test_id": "TEST-901-03", "status": "PASS"}],
+            "artifacts": [
+                file("exec-1", "execution", "execution.json", 41),
+                file("gone-out", "stdout", "stdout.log", 9)]}),
+    );
+}
+
+/// The same check read: the whole block says what was recorded, byte for byte as before its error view had a rule of its
+/// own (this test passes on the product before AC-012-03's fix too).
+#[test]
+fn s5a_a_check_block_that_was_read_says_every_outcome_it_recorded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, fake) = workspace(dir.path());
+    check_with_blanks_in_its_ids(&mut app, 5);
     fake.put("gone-out", Ok(b"iora out\n".to_vec()));
     open(&mut app, "entity:test:E9");
-    let shown = rows(&app, 60);
-    one_row(&shown, "  evidence E9，candidate C1，check iora，FAIL");
-    one_row(&shown, "  观测 TEST-901-02 FAIL");
-    one_row(&shown, "  观测 TEST-901-01 PASS");
+    let (expanded, full) = both_views(&mut app, "entity:test:E9", read);
+    let own = [
+        "  正文 stdout.log（9 字节）",
+        "  evidence E9，candidate C1，check iora，two b，INVALID",
+        "  引用 execution.json execution 41 字节 sha256 sha-exec-1",
+        "  引用 stdout.log stdout 9 字节 sha256 sha-gone-out",
+        "  观测 TEST-901-02 second，part FAIL",
+        "  观测 TEST-901-01 条目 PASS",
+        "  观测 TEST-901-03 PASS",
+        "  iora out",
+        // After the body's last newline.
+        "  ",
+    ];
+    assert_eq!(
+        expanded[0],
+        "  展开 test entity:test:E9 · Space 折叠 · Esc 返回"
+    );
+    assert_eq!(expanded[1..], own);
+    assert_eq!(full[0], "全屏 test entity:test:E9 · Esc 返回");
+    assert_eq!(full[1..], own);
+}
+
+/// The rows of the open block `id`, expanded and then in full screen; `answer` answers what the second asks.
+fn both_views(app: &mut App, id: &str, answer: impl Fn(&mut App)) -> (Vec<String>, Vec<String>) {
+    let expanded = app.blocks.rows(
+        id,
+        blocks::Room {
+            width: usize::from(WIDE),
+            rows: blocks::EXPANDED_LINES,
+        },
+    );
+    app.key(key(KeyCode::Char('f')));
+    answer(app);
+    let room = blocks::Room {
+        width: usize::from(WIDE),
+        rows: 40,
+    };
+    let (_, full) = app
+        .blocks
+        .fullscreen_rows(room, crate::tui::icons::IconSet::Auto)
+        .unwrap_or_else(|| panic!("{id} fullscreen"));
+    (expanded, full)
 }

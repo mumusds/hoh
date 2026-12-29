@@ -2455,8 +2455,11 @@ fn reconnect(app: &mut App, conn: &Conn, link: &mut Option<Link>) -> Result<(), 
         connection.reconnect(|found| match &path {
             Some(path) => {
                 // No frame is drawn while this read is awaited: what the connection is meanwhile, for the PTY test.
-                let refused = connection.refused().unwrap_or_default();
-                crate::debug_hold::mark("reconnect-getrun", &refused);
+                #[cfg(debug_assertions)]
+                crate::debug_hold::mark(
+                    "reconnect-getrun",
+                    &connection.refused().unwrap_or_default(),
+                );
                 match crate::client::call(found, "GET", path, None) {
                     Ok(reply) if reply.status == 200 => Ok(Snapshot::Run(reply.json())),
                     Ok(reply) => Err(format!("getRun 答 {}", reply.status)),
@@ -2942,8 +2945,10 @@ fn paint_cycle<E>(
         return Ok(());
     }
     let now = statusline::now_epoch_secs();
+    #[cfg(debug_assertions)]
     let began = std::time::Instant::now();
     let drawn = draw(&mut |frame| app.draw_at(frame, now))?;
+    #[cfg(debug_assertions)]
     crate::debug_hold::timed(|us| json!({"drawn": us(began)}));
     write_debug_draft(app);
     write_debug_frame(app, drawn, debug_frame, now);

@@ -540,7 +540,20 @@ fn request_until(
         transport(&format!("GET {path}"));
     }
     let bytes = request(host, method, path, body, None, &[]);
-    write_by(&mut stream, &bytes, deadline)?;
+    #[cfg(debug_assertions)]
+    let began = Instant::now();
+    let written = write_by(&mut stream, &bytes, deadline);
+    // When a command's bytes went out, taken here where they do (AC-010-03).
+    #[cfg(debug_assertions)]
+    if method == "POST" && path == "/v1/commands" {
+        let out = Instant::now();
+        crate::debug_hold::timed(|us| {
+            let command: Value =
+                serde_json::from_slice(body.unwrap_or_default()).unwrap_or_default();
+            json!({"post": command["command_id"], "out": [us(began), us(out)]})
+        });
+    }
+    written?;
     let mut reader = BufReader::new(stream);
     let mut bounded = ByDeadline {
         reader: &mut reader,
@@ -1399,12 +1412,12 @@ fn submit_with(
     let start = Instant::now();
     let end = start + WAIT;
     let left = || end.saturating_duration_since(Instant::now());
+    #[cfg(debug_assertions)]
     crate::debug_hold::timed(|us| json!({"window": [us(start), us(end)]}));
     let mut host = host.clone();
     // What the host answered last, for a last attempt without an answer.
     let mut answered: Option<Failure> = None;
     loop {
-        crate::debug_hold::timed(|_| json!({"post": id}));
         let refused = match call(&host, "POST", "/v1/commands", Some(&body)) {
             Ok(reply) if reply.status == 202 => {
                 debug_log_command(&command, &body, Some(202), None, None);
