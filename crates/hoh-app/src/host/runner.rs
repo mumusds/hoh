@@ -1316,7 +1316,7 @@ async fn inactivity(
     let hooks = common.shared.hooks.clone();
     let (mut watch, change, at) = super::begun::spawn_blocking(move || {
         #[cfg(debug_assertions)]
-        let tool = std::cell::Cell::new(None);
+        let (tool, scan) = (std::cell::Cell::new(None), std::cell::Cell::new(None));
         let at = Instant::now();
         let bytes = executor.output_bytes(&held);
         let delay = pressure.map_or_else(|| executor.local_backpressure(&held), |p| p.snapshot());
@@ -1328,6 +1328,8 @@ async fn inactivity(
                 super::processes::Tools::Absent => Some(false),
                 super::processes::Tools::Unknown => None,
             }));
+            #[cfg(debug_assertions)]
+            scan.set(super::processes::scanned());
             tools
         });
         #[cfg(debug_assertions)]
@@ -1338,6 +1340,7 @@ async fn inactivity(
                 bytes,
                 blocked: delay,
                 tool: tool.get(),
+                scan: scan.get(),
             },
         );
         (watch, change, at)

@@ -2415,6 +2415,8 @@ struct Delay {
     holders: usize,
     #[cfg(debug_assertions)]
     blocks: Vec<BlockSeen>,
+    #[cfg(debug_assertions)]
+    diagnoses: Vec<DiagnosisSeen>,
 }
 /// The clock around one [`Blocked`] guard: read just before and just after it was taken, and given back. Raw instants
 /// for a test to work out from them what a block may have cost (AC-011-05); nothing of the product reads them.
@@ -2424,12 +2426,36 @@ pub struct BlockSeen {
     pub taken: (Instant, Instant),
     pub given_back: Option<(Instant, Instant)>,
 }
+/// The clock around the two readings that the `blocked_ms` of one diagnostic is made of: read just before and just after
+/// the one it counts from, and the one it ends at. Raw instants for a test, as [`BlockSeen`]'s are.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy)]
+pub struct DiagnosisSeen {
+    pub start: (Instant, Instant),
+    pub end: (Instant, Instant),
+}
 impl Backpressure {
     /// Every guard taken so far, in order.
     #[cfg(debug_assertions)]
     pub fn blocks(&self) -> Vec<BlockSeen> {
         let d = self.0.lock().unwrap_or_else(|e| e.into_inner());
         d.blocks.clone()
+    }
+    /// What each blocking diagnostic was read from so far, in the order they are recorded.
+    #[cfg(debug_assertions)]
+    pub fn diagnoses(&self) -> Vec<DiagnosisSeen> {
+        let d = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        d.diagnoses.clone()
+    }
+    /// A blocking diagnostic was read: it counts from `start` (`None`: nothing was blocked) to now, `before` the clock
+    /// just before its end was read.
+    #[cfg(debug_assertions)]
+    pub fn diagnosed(&self, start: Option<(Instant, Instant)>, before: Instant) {
+        let end = (before, Instant::now());
+        if let Some(start) = start {
+            let mut d = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            d.diagnoses.push(DiagnosisSeen { start, end });
+        }
     }
     pub fn snapshot(&self) -> (Duration, bool) {
         let d = self.0.lock().unwrap_or_else(|e| e.into_inner());

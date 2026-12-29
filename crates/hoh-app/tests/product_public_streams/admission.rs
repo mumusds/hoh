@@ -219,6 +219,43 @@ fn tree_of(dir: &Path) -> R<String> {
     Ok(sha256_of(&lines.concat()))
 }
 
+/// The suite set of this build by the rule of docs/adr/ADR-030.md decision 10, worked out here from the bytes of its
+/// members: the sha256 of the sorted lines `<name> <sha256>` of every fixture, every request and `definition`, the last
+/// with the digest of the definition's files by the same rule. Given the name of a request, the set with one byte of that
+/// one changed: what a build that asks otherwise has.
+pub(super) fn suite_set(changed: Option<&str>) -> String {
+    use hoh_agents::compat;
+    let tree = |members: Vec<(String, String)>| {
+        let mut lines: Vec<String> = members
+            .iter()
+            .map(|(name, sha256)| format!("{name} {sha256}\n"))
+            .collect();
+        lines.sort();
+        sha256_of(&lines.concat())
+    };
+    let definition = compat::definition_files()
+        .into_iter()
+        .map(|(name, bytes)| (name, sha256_of_bytes(bytes)))
+        .collect();
+    let mut hit = 0;
+    let mut members: Vec<(String, String)> = compat::fixture_members()
+        .into_iter()
+        .chain(compat::request_members())
+        .map(|(name, mut bytes)| {
+            if Some(name.as_str()) == changed {
+                let last = bytes.len() - 1;
+                bytes[last] ^= 1;
+                hit += 1;
+            }
+            let sha256 = sha256_of_bytes(&bytes);
+            (name, sha256)
+        })
+        .collect();
+    assert_eq!(hit, usize::from(changed.is_some()), "{changed:?}");
+    members.push(("definition".to_owned(), tree(definition)));
+    tree(members)
+}
+
 /// The attempts of `task`, in order, each `[id, state]`.
 fn attempts_of(project: &Path, task: &str) -> R<Vec<[String; 2]>> {
     Ok(serde_json::from_str(&query(
@@ -250,7 +287,7 @@ fn refused(world: &World, agent: &str, attempt: &str, want: &str) -> R<Value> {
 }
 
 /// The whole diagnostic of an unsupported channel on a Verified core: `who` is the agent, its version and the transport,
-/// `families` the candidates, `file` the agent's as the test installed it, `set` the suite set the registration wrote,
+/// `families` the candidates, `file` the agent's as the test installed it, `set` the suite set ([`suite_set`]),
 /// `group` the public group with its cases (or nothing).
 pub(super) fn diagnosis(
     who: &str,
@@ -857,13 +894,17 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
 
         // G7: the core verdict. Each row's manifest is in the registry as that attempt's prepare reads it (staffing had
         // seen the agent verified); the reason is the row's own.
-        // What the probe finds is known here apart from it: the hashes of the file and of the recordings the fakes answer with. The suite
-        // set of this build alone is taken from the file the registration wrote.
+        // What the probe finds is known here apart from it: the hashes of the file and of the recordings the fakes answer
+        // with; and so is the suite set, which every registration recorded and every reason names.
         let pi_help = sha256_of(&std::fs::read_to_string(format!("{PROTOCOL}/pi/1.5.0/help.txt"))?);
         let codex_schema = tree_of(Path::new(&format!("{PROTOCOL}/codex/0.166.0/app-server-schema")))?;
         let pi_identity = identity_of(&world.bin().join("pi"))?;
-        let set = base["agents"]["pi"]["suite"]["fixture_set_sha256"].as_str().ok_or("no suite set")?;
-        assert_ne!(set, ZEROS);
+        let set = &*suite_set(None);
+        for agent in ["claude", "codex", "pi"] {
+            assert_eq!(base["agents"][agent]["suite"]["fixture_set_sha256"], set, "{agent}");
+        }
+        let old_set = suite_set(Some("requests/pi/success/new-model"));
+        assert_ne!(old_set, set);
         let not_run = |entry: &mut Value| {
             let set = entry["suite"]["fixture_set_sha256"].clone();
             entry["suite"] = json!({"status": "NOT_RUN", "fixture_set_sha256": set});
@@ -940,6 +981,17 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
                 "pending",
                 format!(
                     "the manifest's suite ran under suite set \"{ZEROS}\", not this build's \"{set}\""
+                ),
+            ),
+            (
+                // The digest a build has whose suite asks with one byte of one request changed: a real one, not this one.
+                "OLD-REQUEST",
+                "qa",
+                "pi",
+                Some(varied(&base, "pi", |e| e["suite"]["fixture_set_sha256"] = json!(old_set))),
+                "pending",
+                format!(
+                    "the manifest's suite ran under suite set \"{old_set}\", not this build's \"{set}\""
                 ),
             ),
             (

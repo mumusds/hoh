@@ -262,20 +262,22 @@ fn seen(project: &Path, attempt: &str) -> String {
 }
 
 /// The run's public timeline as the API serves it: every page of it, `attempt`'s blocks alone when it is given.
-pub(super) async fn timeline(host: &Host, run: &str, attempt: Option<&str>) -> R<String> {
+pub(super) async fn timeline(host: &Host, run: &str, attempt: Option<&str>) -> R<Vec<Value>> {
     let mut route = format!("/v1/runs/{run}/timeline?limit=500");
     if let Some(attempt) = attempt {
         route.push_str(&format!("&attempt_id={}", attempt.replace('/', "%2F")));
     }
-    let (mut pages, mut next) = (String::new(), route.clone());
+    let (mut pages, mut next) = (Vec::new(), route.clone());
     loop {
         let (status, body) = exchange(host, "GET", &next, None).await?;
         assert_eq!(status, 200, "{body}");
-        pages.push_str(&body.to_string());
-        let Some(cursor) = body["next_cursor"].as_str() else {
+        let cursor = body["next_cursor"].as_str().map(str::to_owned);
+        let watermark = body["watermark"].clone();
+        pages.push(body);
+        let Some(cursor) = cursor else {
             return Ok(pages);
         };
-        next = format!("{route}&watermark={}&cursor={cursor}", body["watermark"]);
+        next = format!("{route}&watermark={watermark}&cursor={cursor}");
     }
 }
 
@@ -301,7 +303,7 @@ async fn nothing_leaks(
         None,
         "{attempt} {when}: public objects"
     );
-    let timeline = timeline(host, run, None).await?;
+    let timeline = json!(timeline(host, run, None).await?).to_string();
     assert_eq!(
         leak(attempt, &timeline),
         None,
@@ -831,7 +833,7 @@ async fn no_client_surface_leaks(host: &Host, run: &str, tasks: &[&str], when: &
     assert_eq!(status, 200, "{got}");
     let (status, inputs) = exchange(host, "GET", &format!("/v1/runs/{run}/inputs"), None).await?;
     assert_eq!(status, 200, "{inputs}");
-    let timeline = timeline(host, run, None).await?;
+    let timeline = json!(timeline(host, run, None).await?).to_string();
     for task in tasks {
         for (surface, text) in [
             ("SSE", sse.clone()),
@@ -964,8 +966,13 @@ async fn test_011_05_s2bp_fix1_a_no_client_readable_surface_carries_a_held_answe
             .collect();
         assert_eq!(answer.len(), 1, "{show}: {}", serde_json::to_string(&rows)?);
         registered_on(&rows, answer[0], &show)?;
-        let whole_text = object_bytes(&project, &rows)?;
-        assert_eq!(whole_text.matches(&chain_text(tasks[0])).count(), 400, "published whole, once");
+        let of_it: Vec<Value> = rows
+            .iter()
+            .filter(|r| r["kind"] == "public.message" && r["payload"]["block_id"] == answer[0]["payload"]["block_id"])
+            .cloned()
+            .collect();
+        let published = object_bytes(&project, &of_it)?;
+        assert!(published == chain_text(tasks[0]).repeat(400), "published whole, once: {} bytes", published.len());
         let huge = format!("{}/attempt-1", tasks[1]);
         withheld(&public_rows(&project, &huge)?, &huge)?;
         R::Ok(())
@@ -1692,13 +1699,10 @@ async fn test_011_05_s2bp_fix2_r302_an_exec_fallback_turn_on_0_174_0_answers_wit
             "{}",
             seen(&project, &second)
         );
-        let manifest: Value =
-            serde_json::from_slice(&std::fs::read(project.join(".hoh/compat-manifest.json"))?)?;
-        let set = &manifest["agents"]["codex"]["suite"]["fixture_set_sha256"];
         let want = admission::diagnosis(
             "codex codex-cli 0.174.0 / exec",
             "codex-exec-v1",
-            (&world.bin().join("codex"), set.as_str().ok_or("no suite set")?),
+            (&world.bin().join("codex"), &admission::suite_set(None)),
             "公开组 FAIL；FAIL: display_decision_absent；",
             "exec drops the final-answer display decision (show, hide with a replacement, block) this implementation \
              makes, so a hidden or blocked answer's text would be published (docs/adr/ADR-043.md decision 4; \

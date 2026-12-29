@@ -307,6 +307,8 @@ async fn store_group(
 ) {
     let mut blocked = None;
     let mut since: Option<std::time::Instant> = None;
+    #[cfg(debug_assertions)]
+    let mut started = None;
     loop {
         for item in &mut pending {
             item.prepare(&receiver.loss);
@@ -324,16 +326,12 @@ async fn store_group(
                 drop(pending);
                 if let Some(since) = since {
                     for part in &parts {
-                        record_backpressure(
-                            store,
-                            attempt,
-                            epoch,
-                            project,
-                            run,
-                            part,
-                            since.elapsed(),
-                        )
-                        .await;
+                        #[cfg(debug_assertions)]
+                        let before = std::time::Instant::now();
+                        let delay = since.elapsed();
+                        #[cfg(debug_assertions)]
+                        receiver.backpressure.diagnosed(started, before);
+                        record_backpressure(store, attempt, epoch, project, run, part, delay).await;
                     }
                 }
                 return;
@@ -341,7 +339,13 @@ async fn store_group(
             Err(PersistError::Busy(_)) => {
                 if blocked.is_none() {
                     blocked = Some(receiver.backpressure.blocked());
+                    #[cfg(debug_assertions)]
+                    let before = std::time::Instant::now();
                     since = Some(std::time::Instant::now());
+                    #[cfg(debug_assertions)]
+                    {
+                        started = Some((before, std::time::Instant::now()));
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -425,18 +429,31 @@ async fn store_pending(
 ) -> Option<Duration> {
     let mut blocked = None;
     let mut since: Option<std::time::Instant> = None;
+    #[cfg(debug_assertions)]
+    let mut started = None;
     loop {
         pending.prepare(&receiver.loss);
         let part = &pending.part;
         match store.record_public(attempt, epoch, part).await {
             Ok(hit) => {
                 receiver.loss.committed(attempt, &hit);
-                return since.map(|start| start.elapsed());
+                #[cfg(debug_assertions)]
+                let before = std::time::Instant::now();
+                let delay = since.map(|start| start.elapsed());
+                #[cfg(debug_assertions)]
+                receiver.backpressure.diagnosed(started, before);
+                return delay;
             }
             Err(PersistError::Busy(_)) => {
                 if blocked.is_none() {
                     blocked = Some(receiver.backpressure.blocked());
+                    #[cfg(debug_assertions)]
+                    let before = std::time::Instant::now();
                     since = Some(std::time::Instant::now());
+                    #[cfg(debug_assertions)]
+                    {
+                        started = Some((before, std::time::Instant::now()));
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
