@@ -84,10 +84,7 @@ fn public_fixture(mode: &str) -> R<String> {
 }
 /// The body of the frame [`public_fixture`] gives a key outside its family's reviewed set (T11S1E-103).
 const REJECTED: &str = "S1E_REJECTED_BODY";
-fn install_public_fixtures(world: &World) -> R {
-    install_fixtures_with(world, &public_fixture)
-}
-/// [`install_public_fixtures`] with each mode's turn from `frames` (called with a mode as [`public_fixture`] is).
+/// The world's fakes with each mode's turn from `frames` (called with a mode as [`public_fixture`] is).
 fn install_fixtures_with(world: &World, frames: &dyn Fn(&str) -> R<String>) -> R {
     let claude = frames("claude")?;
     let file = world.bin().join("claude.d/public.jsonl");
@@ -120,8 +117,55 @@ fn install_fixtures_with(world: &World, frames: &dyn Fn(&str) -> R<String>) -> R
     )?;
     Ok(())
 }
+/// [`public_fixture`] with each completed frame of a message or a tool sent twice in a row: the same native identity at
+/// another receive offset, as a transport that resends does. The frame outside the reviewed keys stays single.
+fn resent_fixture(mode: &str) -> R<String> {
+    let mut out = String::new();
+    let mut resent = 0;
+    for (n, line) in public_fixture(mode)?.lines().enumerate() {
+        let mut frame: Value = serde_json::from_str(line)?;
+        let completed = match mode {
+            "claude" => frame["type"] == "assistant" || frame["type"] == "user",
+            "codex" => {
+                frame["method"] == "item/completed"
+                    && frame["params"]["item"]["type"] != "userMessage"
+            }
+            "codex-exec" => frame["type"] == "item.completed",
+            _ => {
+                frame["type"] == "tool_execution_end"
+                    || (frame["type"] == "message_end" && frame["message"]["role"] == "assistant")
+            }
+        } && !line.contains("s1e-unreviewed");
+        if completed && mode == "pi" && frame["type"] == "message_end" {
+            // pi names a message by its provider's response id; the recorded turn has none.
+            frame["message"]["responseId"] = json!(format!("resp-{n}"));
+        }
+        for _ in 0..if completed { 2 } else { 1 } {
+            out.push_str(&format!("{frame}\n"));
+        }
+        resent += usize::from(completed);
+    }
+    assert!(
+        resent >= 2,
+        "{mode}: a message and a tool end are sent twice"
+    );
+    Ok(out)
+}
 #[tokio::test]
 async fn test_011_05_native_recordings_reach_public_storage_through_product_runner() -> R {
+    // Where this scene's frames come from: hand-written ones of the compat suite, never a recording of a live turn.
+    let labelled = |family: &str| -> R<&'static str> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../hoh-agents/src/compat/fixtures/public/{family}.json"
+        ));
+        let fixture: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        Ok(if fixture["synthetic"] == true {
+            "synthetic"
+        } else {
+            "unlabelled"
+        })
+    };
+    let mut kept = serde_json::Map::new();
     let mut mode_summaries: Vec<(&str, Value)> = Vec::new();
     for mode in ["claude", "codex", "codex-exec", "pi"] {
         eprintln!("public native mode: {mode}");
@@ -129,7 +173,7 @@ async fn test_011_05_native_recordings_reach_public_storage_through_product_runn
         world.claude(None)?;
         world.codex("gpt-6-astra")?;
         world.pi()?;
-        install_public_fixtures(&world)?;
+        install_fixtures_with(&world, &resent_fixture)?;
         world.bind_installed()?;
         let registry = world.registry();
         if mode == "codex-exec" {
@@ -232,10 +276,12 @@ async fn test_011_05_native_recordings_reach_public_storage_through_product_runn
                 messages.iter().any(|p| p["text"] == "HOH_SUITE_OK"),
                 "{mode}: original assistant text"
             );
+            let session = attempt_row(&project, "PUBLIC/attempt-1")?["session_id"].clone();
+            assert!(session.as_str().is_some_and(|s| !s.is_empty()), "{mode}: {session}");
             for p in &messages {
                 assert_eq!(p["role"], role);
                 assert_eq!(p["role_epoch"], 1);
-                assert!(p["session_id"].is_string());
+                assert_eq!(p["session_id"], session, "{mode}: the attempt's own session");
                 assert_eq!(p["config_revision"], config_revision);
                 assert_eq!(p["attempt_id"], "PUBLIC/attempt-1");
                 assert!(p["block_id"].is_string());
@@ -264,6 +310,37 @@ async fn test_011_05_native_recordings_reach_public_storage_through_product_runn
             assert!(
                 end_row["seq"].as_i64() < msg_row["seq"].as_i64(),
                 "{mode}: tool_completed must precede final answer"
+            );
+            // The usage of the answer follows it, one fact per native message that names one.
+            let used: Vec<i64> = rows
+                .iter()
+                .filter(|r| r["payload"]["activity"] == "usage")
+                .filter_map(|r| r["seq"].as_i64())
+                .collect();
+            assert_eq!(used.len(), if mode == "pi" { 2 } else { 1 }, "{mode}: {raw}");
+            assert!(used.last() > msg_row["seq"].as_i64().as_ref(), "{mode}: usage after the answer: {raw}");
+            // Nothing the recording does not hold is made up: no wait, retry or compaction activity.
+            let activities: std::collections::BTreeSet<&str> = rows
+                .iter()
+                .filter(|r| r["kind"] == "public.activity")
+                .filter_map(|r| r["payload"]["activity"].as_str())
+                .collect();
+            assert_eq!(activities, ["usage"].into(), "{mode}: {raw}");
+            // Each frame sent twice left one block: one event per (kind, block, stream, first offset).
+            let content: Vec<[&Value; 4]> = rows
+                .iter()
+                .filter(|r| r["kind"] == "public.message" || r["kind"].as_str().is_some_and(|k| k.starts_with("public.tool_")))
+                .map(|r| [&r["kind"], &r["payload"]["block_id"], &r["payload"]["stream"], &r["payload"]["first_offset"]])
+                .collect();
+            for (i, one) in content.iter().enumerate() {
+                assert!(!content[..i].contains(one), "{mode}: a resent frame made another {one:?}: {raw}");
+            }
+            let of = |kind: &str| rows.iter().filter(|r| r["kind"] == kind).count();
+            assert_eq!(
+                (of("public.tool_started"), of("public.tool_completed"),
+                    rows.iter().filter(|r| r["payload"]["text"] == "HOH_SUITE_OK").count()),
+                (1, 1, 1),
+                "{mode}: {raw}"
             );
             let start = &start_row["payload"];
             let end = &end_row["payload"];
@@ -342,6 +419,25 @@ async fn test_011_05_native_recordings_reach_public_storage_through_product_runn
                         .is_some_and(|t| t.contains("/\"x_s1e_unreviewed\": key outside the reviewed set"))),
                 "{mode}: the unreviewed_native_shape diagnostic: {raw}"
             );
+            // The record of this scene is a product run over synthetic frames; no live turn is claimed anywhere.
+            let (family, agent) = match mode {
+                "claude" => ("claude-stream-json-v1", "claude"),
+                "codex" => ("codex-app-server-v1", "codex"),
+                "codex-exec" => ("codex-exec-v1", "codex"),
+                _ => ("pi-rpc-v1", "pi"),
+            };
+            let manifest: Value =
+                serde_json::from_slice(&std::fs::read(project.join(".hoh/compat-manifest.json"))?)?;
+            let live: Vec<&Value> = manifest["agents"][agent]["suite"]["cases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|c| c["case"] == "live")
+                .map(|c| &c["status"])
+                .collect();
+            assert_eq!(live, [&json!("NOT_RUN")], "{mode}: {}", manifest["agents"][agent]);
+            kept.insert(mode.to_owned(), json!({"mode": "product", "source": labelled(family)?, "live": live[0],
+                "family": family, "events": rows.len()}));
             let summary = json!({
                 "ordered": [
                     start_row["kind"],
@@ -376,7 +472,29 @@ async fn test_011_05_native_recordings_reach_public_storage_through_product_runn
             mode_summaries[0].0
         );
     }
-    Ok(())
+    for (mode, label) in &kept {
+        assert_eq!(
+            (&label["mode"], &label["source"], &label["live"]),
+            (&json!("product"), &json!("synthetic"), &json!("NOT_RUN")),
+            "{mode}: the record's own label"
+        );
+    }
+    assert_eq!(kept.len(), 4);
+    keep("test-011-05-native-recordings", &Value::Object(kept))
+}
+
+/// The queue accounts of the public channels of `PUBLIC-BUSY`, as their drains start (R8 of the gap rulings).
+#[derive(Debug, Default)]
+struct QueueSeen(std::sync::Mutex<Option<hoh_agents::public_stream::Loss>>);
+impl hoh_app::host::HostHooks for QueueSeen {
+    #[cfg(debug_assertions)]
+    fn public_queue(&self, attempt: &str, loss: &hoh_agents::public_stream::Loss) {
+        if attempt == "PUBLIC-BUSY/attempt-1"
+            && let Ok(mut seen) = self.0.lock()
+        {
+            *seen = Some(loss.clone());
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -387,6 +505,9 @@ struct PublicBusy {
     seen: std::sync::atomic::AtomicUsize,
     /// Busy answers given to a grouped job (C5SSE-R-354: the group path ran).
     group_refusals: std::sync::atomic::AtomicUsize,
+    /// How long the next refusal is held back, in milliseconds, and when the first since then was given.
+    late: std::sync::atomic::AtomicU64,
+    refused: std::sync::Mutex<Option<Instant>>,
 }
 impl hoh_core::persistence::FaultHooks for PublicBusy {
     fn before_job(&self, job: &'static str) {
@@ -406,6 +527,12 @@ impl hoh_core::persistence::FaultHooks for PublicBusy {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(
+                self.late.swap(0, std::sync::atomic::Ordering::SeqCst),
+            ));
+            if let Ok(mut refused) = self.refused.lock() {
+                refused.get_or_insert_with(Instant::now);
+            }
             Err(hoh_core::persistence::PersistError::Busy(
                 "public stream fault injection".into(),
             ))
@@ -425,24 +552,39 @@ async fn test_011_05_db_busy_pauses_inactivity_and_cancel_still_reaches_process(
         // single path for as long as Busy lasts).
         let script = world.bin().join("claude.d/public-busy.py");
         let emitted = world.bin().join("claude.d/public-emitted");
+        let more = world.bin().join("claude.d/public-more");
+        // One turn fills the queue by its count of parts, the other by their bytes; both begin with small ones, so the
+        // first read holds several.
+        let (parts, big, each) = if cancel_while_busy {
+            (60, 100 << 10, "x\n".repeat(50 << 10))
+        } else {
+            (300, 4096, "x".repeat(4096))
+        };
+        std::fs::write(world.bin().join("claude.d/public-body"), &each)?;
         std::fs::write(
             &script,
-            r#"import json,signal,sys
+            r#"import json,os,signal,sys,time
 signal.signal(signal.SIGINT,lambda *_:sys.exit(0))
 signal.signal(signal.SIGTERM,lambda *_:sys.exit(0))
 frames=[json.dumps({'type':'system','subtype':'init','session_id':'public-busy','model':'fixture'})]
-frames+=[json.dumps({'type':'assistant','uuid':str(n),'message':{'id':str(n),'content':[{'type':'text','text':'x'*4096}]}}) for n in range(300)]
+body=open(sys.argv[4]).read()
+def text(n,body): return json.dumps({'type':'assistant','uuid':str(n),'message':{'id':str(n),'content':[{'type':'text','text':body}]}})
+frames+=[text(n,'x'*4096 if n<20 else body) for n in range(int(sys.argv[3]))]
 sys.stdout.write(''.join(f+'\n' for f in frames));sys.stdout.flush()
 open(sys.argv[1],'w').close()
+while not os.path.exists(sys.argv[2]): time.sleep(.005)
+sys.stdout.write(text('more','one more')+'\n');sys.stdout.flush()
 signal.pause()
 "#,
         )?;
         let body = body.replace(
             "case \"$HOH_ATTEMPT_ID\" in",
             &format!(
-                "case \"$HOH_ATTEMPT_ID\" in\n *PUBLIC-BUSY*) exec python3 '{}' '{}' ;;",
+                "case \"$HOH_ATTEMPT_ID\" in\n *PUBLIC-BUSY*) exec python3 '{}' '{}' '{}' {parts} '{}' ;;",
                 script.display(),
-                emitted.display()
+                emitted.display(),
+                more.display(),
+                world.bin().join("claude.d/public-body").display()
             ),
         );
         world.script("claude", &body)?;
@@ -454,20 +596,51 @@ signal.pause()
         config.watchdog.quiet = Duration::from_millis(1000);
         config.watchdog.every = Duration::from_millis(50);
         config.store.faults = faults.clone();
+        let queue = Arc::new(QueueSeen::default());
+        config.hooks = queue.clone();
         let host = start_when_free(config).await?;
         let outcome=async {
             let project=world.project();let run=started(&host,&project,"busy").await?;
             ready(&project,&run,&[("PUBLIC-BUSY","developer")])?;
             let until=Instant::now()+Duration::from_secs(10);
             while faults.seen.load(Ordering::SeqCst)==0 {if Instant::now()>until{return Err("no real public persistence attempt".into());}tokio::time::sleep(Duration::from_millis(10)).await;}
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let account=queue.0.lock().map_err(|e|e.to_string())?.clone().ok_or("no queue account")?;
+            let (mut most,mut bytes)=(0u64,0u64);
+            let longer_than_quiet=Instant::now()+Duration::from_millis(1500);
+            while Instant::now()<longer_than_quiet {
+                let held=account.summary();most=most.max(held.unrecorded);bytes=bytes.max(held.bytes);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             assert_eq!(query(&project,&watchdog_events("PUBLIC-BUSY/attempt-1","attempt.inactive"))?,"0","local storage blocking is not agent silence");
+            // CR-028 section 5.1: at most 256 parts and 1 MiB wait. The account also holds the one part its sender waits
+            // with. The pressure is real: the turn sent more than either bound, and what waits is near the one it meets.
+            assert!(most.saturating_sub(1)<=256&&bytes.saturating_sub(u64::try_from(big)?)<=1<<20,"parts {most}, bytes {bytes}");
+            if cancel_while_busy {assert!(bytes>=(1<<20)-u64::try_from(big)?,"the byte bound was met: {bytes}")} else {assert!(most>=64,"the queue filled: {most}")}
             let grouped=faults.group_refusals.load(Ordering::SeqCst);
             assert!(grouped>=1,"the Busy fault met the group path (a PublicGroup job), group_refusals={grouped}");
             if !cancel_while_busy {
                 faults.busy.store(false,Ordering::SeqCst);until_file(&emitted,Duration::from_secs(10)).await?;
                 super::until(&project,&watchdog_events("PUBLIC-BUSY/attempt-1","attempt.inactive"),"1",Duration::from_secs(10)).await?;
                 assert_ne!(query(&project,"SELECT count(*) FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.reason')='public_storage_backpressure'")?,"0","local blocking has a persisted diagnostic");
+                // One more frame, refused only after the agent has been quiet for a while; storage then refuses for
+                // longer than the quiet time, and only what was left of it runs once storage accepts again.
+                let quiet=Duration::from_millis(1000);
+                *faults.refused.lock().map_err(|e|e.to_string())?=None;
+                faults.late.store(300,Ordering::SeqCst);faults.busy.store(true,Ordering::SeqCst);
+                let sent=Instant::now();std::fs::write(&more,"")?;
+                let limit=sent+Duration::from_secs(10);
+                let refused=loop {
+                    if let Some(at)=*faults.refused.lock().map_err(|e|e.to_string())? {break at;}
+                    if Instant::now()>limit {return Err("the second frame met no Busy".into());}
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                };
+                tokio::time::sleep_until((refused+quiet+Duration::from_millis(200)).into()).await;
+                assert_eq!(query(&project,&watchdog_events("PUBLIC-BUSY/attempt-1","attempt.inactive"))?,"1","the block is longer than quiet and is not silence");
+                let released=Instant::now();faults.busy.store(false,Ordering::SeqCst);
+                super::until(&project,&watchdog_events("PUBLIC-BUSY/attempt-1","attempt.inactive"),"2",Duration::from_secs(10)).await?;
+                let after=released.elapsed();
+                let left=quiet.saturating_sub(refused-sent);
+                assert!(after+Duration::from_millis(100)>=left,"inactive {after:?} after the release, {left:?} of the quiet time were left");
             }
             let revision=query(&project,&format!("SELECT revision FROM runs WHERE run_id='{run}'"))?.parse::<i64>()?;
             let(status,answer)=common::fresh(json!(revision),|revision|{let body=json!({"schema_version":"1.0","command_id":"cancel-public","idempotency_key":"cancel-public","expected_revision":revision,"kind":"CancelRun","run_id":run,"payload":{"reason":"stop fixture"}});let host=&host;async move{exchange(host,"POST","/v1/commands",Some(&body)).await}}).await?;
@@ -493,6 +666,17 @@ impl hoh_core::persistence::FaultHooks for PublicCapacity {
 #[tokio::test]
 async fn test_011_05_http_input_original_objects_idempotency_and_single_low_space_error() -> R {
     let world = World::new()?;
+    // The turn of ECHO, in the second host below: its agent's transport sends the accepted inputs back.
+    let echo = world.bin().join("claude.d/echo.jsonl");
+    let body = world.claude_body(None)?.replace(
+        "case \"$HOH_ATTEMPT_ID\" in",
+        &format!(
+            "case \"$HOH_ATTEMPT_ID\" in\n *ECHO/*) cat '{}'; exit 0 ;;",
+            echo.display()
+        ),
+    );
+    world.script("claude", &body)?;
+    world.bind_installed()?;
     let capacity = std::sync::Arc::new(PublicCapacity(std::sync::atomic::AtomicU64::new(u64::MAX)));
     let mut config = world.config();
     config.runner = None;
@@ -525,11 +709,106 @@ async fn test_011_05_http_input_original_objects_idempotency_and_single_low_spac
         assert_eq!(std::fs::read(project.join(path))?,normalized.as_bytes());
         let public:Value=serde_json::from_str(&query(&project,"SELECT payload_json FROM events WHERE kind='public.message' ORDER BY seq LIMIT 1")?)?;
         assert!(public.get("text").is_none());assert_eq!(public["speaker"],"user");assert!(public["attempt_id"].is_null());
-        R::Ok(())
+        assert_eq!(public["sha256"],json!(sha256_of(&normalized)));
+        // An ordinary body stays in the event: the same rule, its text and its hash.
+        let mut third=second.clone();third["command_id"]=json!("public-input-three");third["idempotency_key"]=json!("public-input-three");
+        third["expected_revision"]=json!(query(&project,&format!("SELECT revision FROM runs WHERE run_id='{run}'"))?.parse::<i64>()?);
+        third["payload"]["text"]=json!("one\r\ntwo 行\rthree\n");
+        let(status,answer)=exchange(&host,"POST","/v1/commands",Some(&third)).await?;assert_eq!(status,202,"{answer}");
+        let public:Value=serde_json::from_str(&query(&project,"SELECT payload_json FROM events WHERE kind='public.message' ORDER BY seq DESC LIMIT 1")?)?;
+        assert_eq!((&public["text"],&public["sha256"]),(&json!("one\ntwo 行\nthree\n"),&json!(sha256_of("one\ntwo 行\nthree\n"))));
+        assert_eq!((&public["speaker"],&public["complete"]),(&json!("user"),&json!(true)));
+        let blocks=input_identities(&project)?;
+        assert_eq!(blocks["blocks"].as_array().map(Vec::len),Some(3),"{blocks}");
+        let commands=[body,second,third];
+        for command in &commands {let(status,answer)=exchange(&host,"POST","/v1/commands",Some(command)).await?;assert_eq!(status,202,"{answer}");}
+        assert_eq!(input_identities(&project)?,blocks,"replayed commands");
+        R::Ok((run,normalized,blocks,commands))
     }.await;
+    host.shutdown().await;
+    let (run, large, blocks, commands) = result?;
+    // The project opened again by a host that runs agents: ECHO's turn names the input ids of an ordinary and of a large
+    // body, so the echo is the accepted input and no block of its own (CR-028 section 2.2).
+    let project = world.project();
+    let id = |n: usize| blocks["blocks"][n]["input_id"].clone();
+    let user = |uuid: &str, input: Value, text: &str| json!({"type":"user","uuid":uuid,"session_id":"echo","input_id":input,"message":{"role":"user","content":[{"type":"text","text":text}]}});
+    let frames = [
+        json!({"type":"system","subtype":"init","session_id":"echo","model":"fixture"}),
+        user("e1", id(2), "one\ntwo 行\nthree\n"),
+        user("e2", id(0), &large),
+        user("e3", id(2), "one\ntwo 行\nthree\n"),
+        json!({"type":"assistant","uuid":"e4","session_id":"echo","message":{"id":"m4","content":[{"type":"text","text":"ECHO_ANSWER"}]}}),
+        json!({"type":"result","uuid":"e5","subtype":"success","is_error":false,"result":"ECHO_ANSWER","session_id":"echo","usage":{"input_tokens":1,"output_tokens":1}}),
+    ];
+    std::fs::write(&echo, frames.map(|f| format!("{f}\n")).concat())?;
+    let host = start_when_free(world.config_with(
+        hoh_core::config::Config::default(),
+        world.registry(),
+        None,
+        None,
+    ))
+    .await?;
+    let result = async {
+        assert_eq!(input_identities(&project)?, blocks, "after the reopen");
+        ready(&project, &run, &[("ECHO", "developer")])?;
+        until(
+            &project,
+            "SELECT state FROM attempts WHERE attempt_id='ECHO/attempt-1'",
+            "SETTLED",
+            Duration::from_secs(30),
+        )
+        .await?;
+        let linked = |n: usize| {
+            query(
+                &project,
+                &format!(
+                    "SELECT count(*) FROM public_native_parts WHERE attempt_id='ECHO/attempt-1' AND block_id='{}'",
+                    blocks["blocks"][n]["block_id"].as_str().unwrap_or_default()
+                ),
+            )
+        };
+        let rows = chain::public_rows(&project, "ECHO/attempt-1")?;
+        assert_eq!((linked(0)?, linked(2)?), ("1".to_owned(), "2".to_owned()), "{rows:?}");
+        let said: Vec<&Value> = rows
+            .iter()
+            .filter(|r| r["kind"] == "public.message")
+            .map(|r| &r["payload"]["text"])
+            .collect();
+        assert_eq!(said, [&json!("ECHO_ANSWER")], "{rows:?}");
+        for command in &commands {
+            let (status, answer) = exchange(&host, "POST", "/v1/commands", Some(command)).await?;
+            assert_eq!(status, 202, "{answer}");
+        }
+        assert_eq!(input_identities(&project)?, blocks, "after the echo and the replay");
+        R::Ok(())
+    }
+    .await;
     host.shutdown().await;
     world.stop_fakes()?;
     result
+}
+
+/// The lowercase hex SHA-256 of `text`.
+fn sha256_of(text: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Every identity of the accepted inputs: their blocks, their segments and their public events, in order.
+fn input_identities(project: &Path) -> R<Value> {
+    Ok(serde_json::from_str(&query(
+        project,
+        "SELECT json_object(\
+         'blocks', (SELECT json_group_array(json_object('input_id',input_id,'block_id',block_id,'seq',created_seq)) FROM \
+          (SELECT * FROM public_input_blocks ORDER BY created_seq)),\
+         'segments', (SELECT json_group_array(json_object('block_id',block_id,'stream',stream,'first_offset',first_offset,\
+          'artifact_id',artifact_id)) FROM (SELECT * FROM public_segments ORDER BY block_id,stream,first_offset)),\
+         'events', (SELECT json_group_array(json(payload_json)) FROM (SELECT payload_json FROM events WHERE \
+          kind='public.message' AND json_extract(payload_json,'$.input_id') IS NOT NULL ORDER BY seq)))",
+    )?)?)
 }
 
 #[derive(Debug, Default)]

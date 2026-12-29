@@ -28,14 +28,18 @@ mod recovery {
     use super::*;
     mod drafting;
     mod low_space;
+    mod public_cut;
     mod spec_change;
     mod spec_review;
 }
 mod world;
 
 const CHILD_PROJECT: &str = "HOH_TEST_RECOVERY_PROJECT";
-/// `<job>:<point>`: the child kills itself when its writer reaches that point of such a request.
+/// `<job>:<point>`: the child kills itself when its writer reaches that point of such a request; the point
+/// `BeforeCommit` is just before the request's commit, its rows written.
 const CHILD_KILL: &str = "HOH_TEST_RECOVERY_KILL";
+/// With [`CHILD_KILL`]: a file; the point kills only once it exists.
+const CHILD_KILL_ARMED: &str = "HOH_TEST_RECOVERY_KILL_ARMED";
 /// A decision Message (JSON) the child submits once its host has started.
 const CHILD_DECIDE: &str = "HOH_TEST_RECOVERY_DECIDE";
 /// The reconcile's stop graces in milliseconds (SIGTERM to SIGKILL, SIGKILL to gone).
@@ -100,12 +104,19 @@ fn config(project: &Path) -> HostConfig {
 #[derive(Debug)]
 struct KillAt {
     job: String,
-    point: WritePoint,
+    /// None: just before the request's commit.
+    point: Option<WritePoint>,
+    armed: Option<PathBuf>,
+    /// The request the writer is at.
+    now: std::sync::Mutex<&'static str>,
 }
 
-impl FaultHooks for KillAt {
-    fn at(&self, job: &'static str, point: WritePoint) {
-        if job == self.job && point == self.point {
+impl KillAt {
+    fn reached(&self, job: &str, point: Option<WritePoint>) {
+        if job == self.job
+            && point == self.point
+            && self.armed.as_ref().is_none_or(|file| file.exists())
+        {
             let _ = rustix::process::kill_process(
                 rustix::process::getpid(),
                 rustix::process::Signal::KILL,
@@ -115,6 +126,22 @@ impl FaultHooks for KillAt {
                 std::thread::park();
             }
         }
+    }
+}
+
+impl FaultHooks for KillAt {
+    fn at(&self, job: &'static str, point: WritePoint) {
+        self.reached(job, Some(point));
+    }
+    fn before_job(&self, job: &'static str) {
+        if let Ok(mut now) = self.now.lock() {
+            *now = job;
+        }
+    }
+    fn before_commit(&self) -> Result<(), hoh_core::persistence::PersistError> {
+        let now = self.now.lock().map_or("", |now| *now);
+        self.reached(now, None);
+        Ok(())
     }
 }
 
@@ -670,7 +697,9 @@ fn recovery_host() {
         let (job, point) = kill.split_once(':').expect("<job>:<point>");
         config.store.faults = Arc::new(KillAt {
             job: job.to_owned(),
-            point: point_named(point).expect("a write point"),
+            point: (point != "BeforeCommit").then(|| point_named(point).expect("a write point")),
+            armed: std::env::var_os(CHILD_KILL_ARMED).map(PathBuf::from),
+            now: std::sync::Mutex::default(),
         });
     }
     if let Some(ms) = std::env::var(CHILD_GRACE_MS)

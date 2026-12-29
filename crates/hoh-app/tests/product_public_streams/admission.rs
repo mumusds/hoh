@@ -119,6 +119,39 @@ async fn over(project: &Path, attempt: &str, want: &str) -> R {
         })
 }
 
+/// The attempt of `task` that ran to its end, after its agent was replaced. The host may have started the task before
+/// its staffing bound the role again: such a try is refused for exactly that and the host tries again by itself.
+async fn settled(project: &Path, task: &str) -> R<String> {
+    let of = format!("FROM attempts WHERE task_id='{task}'");
+    until(
+        project,
+        &format!("SELECT count(*) {of} AND state='SETTLED'"),
+        "1",
+        Duration::from_secs(60),
+    )
+    .await?;
+    let early: Vec<String> = serde_json::from_str(&query(
+        project,
+        &format!("SELECT json_group_array(attempt_id) {of} AND state!='SETTLED'"),
+    )?)?;
+    for attempt in early {
+        let events = attempt_events(project, &attempt, "attempt.start_refused")?;
+        let detail = events
+            .first()
+            .and_then(|e| e["detail"].as_str())
+            .unwrap_or_default();
+        assert!(
+            detail.contains("it waits for its rebind")
+                || detail.contains("files changed since the last look"),
+            "{attempt}: {events:?}"
+        );
+    }
+    query(
+        project,
+        &format!("SELECT attempt_id {of} AND state='SETTLED'"),
+    )
+}
+
 /// `attempt` was refused by its prepare: FAILED COMPAT_UNVERIFIED, one `attempt.start_refused` that says each of
 /// `says`, the agent never run for it and no public event of it.
 fn refused(world: &World, agent: &str, attempt: &str, says: &[&str]) -> R<Value> {
@@ -210,8 +243,7 @@ async fn exec_row(
     let project = world.project();
     hold_manifest(&project, registry, Some(manifest))?;
     ready(&project, run, &[(task, role)])?;
-    let attempt = format!("{task}/attempt-1");
-    over(&project, &attempt, "SETTLED/").await?;
+    let attempt = settled(&project, task).await?;
     assert_eq!(ran_on(world, &attempt), ["exec"], "{attempt}");
     match says {
         None => published(&project, &attempt),
@@ -222,6 +254,61 @@ async fn exec_row(
 const ZEROS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const APP_SERVER_GROUP: &str = "public_stream/app-server/";
 const EXEC_GROUP: &str = "public_stream/exec/";
+/// What GET /v1/runs/{run} shows of `role`'s activity now.
+async fn activity(host: &Host, run: &str, role: &str) -> R<Value> {
+    let (status, body) = exchange(host, "GET", &format!("/v1/runs/{run}"), None).await?;
+    assert_eq!(status, 200, "{body}");
+    body["projection"]["activity"]["bindings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|b| b["role"] == role)
+        .cloned()
+        .ok_or_else(|| format!("no activity of {role}: {}", body["projection"]["activity"]).into())
+}
+
+/// A tool start, a message and a compaction that an ended attempt's stream still had: each would move a current activity.
+fn late_parts() -> Vec<hoh_core::public_output::PublicPart> {
+    use hoh_core::public_output::{PublicKind, PublicPart};
+    let part = |id: &str, stream: &str, kind, text: &str| PublicPart {
+        native_stream: "pi".into(),
+        native_item_id: id.into(),
+        part: 0,
+        received_offset: 1 << 20,
+        block_key: id.into(),
+        stream: stream.into(),
+        first_offset: 0,
+        kind,
+        speaker: (kind == PublicKind::Message).then(|| "assistant".to_owned()),
+        name: (kind == PublicKind::ToolStart).then(|| "bash".to_owned()),
+        text: text.into(),
+        activity: (kind == PublicKind::Activity).then(|| "compaction_start".to_owned()),
+        model: None,
+        usage: None,
+        redacted: false,
+        complete: kind == PublicKind::Message,
+        frame_kind: None,
+        count: None,
+        withheld_bytes: None,
+        input_id: None,
+    };
+    vec![
+        part(
+            "late-message",
+            "text",
+            PublicKind::Message,
+            "LATE_OLD_EPOCH",
+        ),
+        part("late-compaction", "text", PublicKind::Activity, ""),
+        part(
+            "late-tool",
+            "input",
+            PublicKind::ToolStart,
+            "command: echo late",
+        ),
+    ]
+}
+
 const CLAUDE_GROUP: &str = "public_stream/stream-json/claude-stream-json-v1/";
 const REQUESTS: &str = "supplemental/exec/request_conformance";
 
@@ -673,11 +760,11 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
         registry.look(Agent::Codex)?;
         hold_manifest(&project, &registry, Some(&member))?;
         ready(&project, &run, &[("NEW-MEMBER", "cx_member")])?;
-        over(&project, "NEW-MEMBER/attempt-1", "SETTLED/").await?;
-        assert_eq!(ran_on(&world, "NEW-MEMBER/attempt-1"), ["app-server"]);
+        let member_ran = settled(&project, "NEW-MEMBER").await?;
+        assert_eq!(ran_on(&world, &member_ran), ["app-server"]);
         record.push(unsupported(
             &project,
-            "NEW-MEMBER/attempt-1",
+            &member_ran,
             &[on_app_server, "核心判定 Verified", "公开组 NOT_RUN", "NOT_RUN: schema_closed"],
         )?);
 
@@ -727,9 +814,43 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
         manifest["agents"]["pi"] = pi_b;
         registry.look(Agent::Pi)?;
         hold_manifest(&project, &registry, Some(&manifest))?;
-        over(&project, "SWAPPED/attempt-2", "SETTLED/").await?;
-        assert_eq!(attempt_row(&project, "SWAPPED/attempt-2")?["role_epoch"], json!(epoch + 1));
-        record.push(published(&project, "SWAPPED/attempt-2")?);
+        let swapped = settled(&project, "SWAPPED").await?;
+        assert_eq!(attempt_row(&project, &swapped)?["role_epoch"], json!(epoch + 1));
+        record.push(published(&project, &swapped)?);
+
+        // G6: activity of the old epoch comes late, after that rebind and while an attempt of the new epoch runs: it is
+        // history with its own epoch, and nothing that is current moves.
+        std::fs::remove_file(world.bin().join("pi.d/release"))?;
+        let now = "HOLD-ANSWER-NEXT/attempt-1";
+        ready(&project, &run, &[("HOLD-ANSWER-NEXT", "qa")])?;
+        until(
+            &project,
+            &format!(
+                "SELECT count(*) FROM events WHERE kind='public.message' AND \
+                 json_extract(payload_json,'$.attempt_id')='{now}' AND json_extract(payload_json,'$.complete')=1"
+            ),
+            "1",
+            Duration::from_secs(30),
+        )
+        .await?;
+        let row = attempt_row(&project, now)?;
+        assert_eq!((&row["role_epoch"], &row["state"]), (&json!(epoch + 1), &json!("RUNNING")));
+        let current = chain::public_rows(&project, now)?;
+        assert!(current.iter().all(|r| r["payload"]["current"] == true), "{current:?}");
+        let shown = activity(&host, &run, "qa").await?;
+        assert_eq!(shown["role_epoch"], json!(epoch + 1), "{shown}");
+        for (n, part) in late_parts().into_iter().enumerate() {
+            let old = "OWN-PI/attempt-1";
+            host.store().record_public(old, epoch, part).await?;
+            let rows = chain::public_rows(&project, old)?;
+            assert_eq!(rows.len(), committed.len() + n + 1, "{rows:?}");
+            let late = &rows[rows.len() - 1]["payload"];
+            assert_eq!((&late["current"], &late["role_epoch"]), (&json!(false), &json!(epoch)), "{late}");
+        }
+        assert_eq!(activity(&host, &run, "qa").await?, shown, "the current activity, field by field");
+        assert_eq!(chain::public_rows(&project, now)?, current);
+        std::fs::write(world.bin().join("pi.d/release"), "")?;
+        over(&project, now, "SETTLED/").await?;
 
         // G10: every change of claude's public group left the developer's session, its capabilities, its binding and
         // its epoch as they were granted.

@@ -256,6 +256,11 @@ pub trait HostHooks: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// The queue account of an attempt's public channel, before its drain receives anything (AC-011-05: a test's
+    /// implementation reads the queue's peaks from it).
+    #[cfg(debug_assertions)]
+    fn public_queue(&self, _attempt_id: &str, _loss: &hoh_agents::public_stream::Loss) {}
+
     /// After a command committed, before its response is sent (AC-041-04: a test's implementation drops the
     /// connection here).
     fn after_commit(&self) {}
