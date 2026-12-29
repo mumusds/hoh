@@ -297,7 +297,8 @@ class Scenes(unittest.TestCase):
         self.assertEqual(old.returncode, 0, old.stderr)
         self.assertEqual(new.returncode, 1, new.stderr)
         self.assertIn("extras.test_a.X.test_target", new.stderr)
-        self.assertNotIn("ok", new.stderr)
+        # A word of its own: the runner names its temporary directories, and their random part may hold "ok" (FLAKE-141).
+        self.assertNotRegex(new.stderr, r"(?i)(?<![\w/-])ok(?![\w/-])")
 
     def test_an_import_conflict_across_modules_is_not_a_green_run(self) -> None:
         # Replaces the first half of test_separate_interpreters_drop_import_state_the_ruling_accepts.
