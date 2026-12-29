@@ -2413,8 +2413,24 @@ struct Delay {
     total: Duration,
     since: Option<Instant>,
     holders: usize,
+    #[cfg(debug_assertions)]
+    blocks: Vec<BlockSeen>,
+}
+/// The clock around one [`Blocked`] guard: read just before and just after it was taken, and given back. Raw instants
+/// for a test to work out from them what a block may have cost (AC-011-05); nothing of the product reads them.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy)]
+pub struct BlockSeen {
+    pub taken: (Instant, Instant),
+    pub given_back: Option<(Instant, Instant)>,
 }
 impl Backpressure {
+    /// Every guard taken so far, in order.
+    #[cfg(debug_assertions)]
+    pub fn blocks(&self) -> Vec<BlockSeen> {
+        let d = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        d.blocks.clone()
+    }
     pub fn snapshot(&self) -> (Duration, bool) {
         let d = self.0.lock().unwrap_or_else(|e| e.into_inner());
         (
@@ -2423,24 +2439,45 @@ impl Backpressure {
         )
     }
     pub fn blocked(&self) -> Blocked {
+        #[cfg(debug_assertions)]
+        let before = Instant::now();
         let mut d = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if d.holders == 0 {
             d.since = Some(Instant::now());
         }
         d.holders += 1;
-        Blocked(self.clone())
+        #[cfg(debug_assertions)]
+        d.blocks.push(BlockSeen {
+            taken: (before, Instant::now()),
+            given_back: None,
+        });
+        Blocked {
+            pressure: self.clone(),
+            #[cfg(debug_assertions)]
+            seen: d.blocks.len() - 1,
+        }
     }
 }
 #[derive(Debug)]
-pub struct Blocked(Backpressure);
+pub struct Blocked {
+    pressure: Backpressure,
+    #[cfg(debug_assertions)]
+    seen: usize,
+}
 impl Drop for Blocked {
     fn drop(&mut self) {
-        let mut d = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(debug_assertions)]
+        let before = Instant::now();
+        let mut d = self.pressure.0.lock().unwrap_or_else(|e| e.into_inner());
         d.holders -= 1;
         if d.holders == 0
             && let Some(t) = d.since.take()
         {
             d.total += t.elapsed();
+        }
+        #[cfg(debug_assertions)]
+        if let Some(seen) = d.blocks.get_mut(self.seen) {
+            seen.given_back = Some((before, Instant::now()));
         }
     }
 }

@@ -39,12 +39,23 @@ fn hold_manifest(
             if let Err(errors) = hoh_core::schema::compat_manifest().validate(manifest) {
                 return Err(format!("the row's manifest is not schema-valid: {errors:?}").into());
             }
-            let staged = path.with_extension("json.row");
-            std::fs::write(&staged, serde_json::to_vec(manifest)?)?;
-            std::fs::rename(&staged, &path)?;
+            return hold_bytes(project, registry, &serde_json::to_vec(manifest)?);
         }
         None => std::fs::remove_file(&path)?,
     }
+    read_by(project, registry)
+}
+
+/// Make `bytes`, the very file a registration wrote, the project's compat manifest and have `registry` read it.
+fn hold_bytes(project: &Path, registry: &hoh_app::host::agents::Registry, bytes: &[u8]) -> R {
+    let path = project.join(".hoh/compat-manifest.json");
+    let staged = path.with_extension("json.row");
+    std::fs::write(&staged, bytes)?;
+    std::fs::rename(&staged, &path)?;
+    read_by(project, registry)
+}
+
+fn read_by(project: &Path, registry: &hoh_app::host::agents::Registry) -> R {
     match registry.open_manifest(project) {
         None => Ok(()),
         Some(said) => Err(format!("the row's manifest was not read: {said:?}").into()),
@@ -82,15 +93,36 @@ fn same(status: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether the entry of `agent` records every case of the public group `prefix` PASS (and has one).
-fn group_passes(manifest: &Value, agent: &str, prefix: &str) -> bool {
-    let group: Vec<&Value> = manifest["agents"][agent]["suite"]["cases"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|c| c["case"].as_str().is_some_and(|c| c.starts_with(prefix)))
+/// The cases every family's public group has.
+const COMMON: [&str; 13] = [
+    "family_selection",
+    "message",
+    "tool_start",
+    "tool_end",
+    "error",
+    "usage",
+    "compaction",
+    "retry",
+    "malformed",
+    "unknown",
+    "interrupted",
+    "wait_absent",
+    "reviewed_keys",
+];
+/// What claude's, App Server v1's and exec's have beside them.
+const OF_CLAUDE: [&str; 1] = ["delta_absent"];
+const OF_APP_SERVER: [&str; 2] = ["delta", "schema_closed"];
+const OF_EXEC: [&str; 2] = ["delta_absent", "display_decision_absent"];
+
+/// The entry of `agent` records the whole public group `prefix`: [`COMMON`] and `own`, each once and PASS, no other.
+fn group_passes(manifest: &Value, agent: &str, prefix: &str, own: &[&str]) {
+    let mut whole: Vec<(String, String)> = COMMON
+        .iter()
+        .chain(own)
+        .map(|case| (format!("{prefix}{case}"), "PASS".to_owned()))
         .collect();
-    !group.is_empty() && group.iter().all(|c| c["status"] == "PASS")
+    whole.sort();
+    assert_eq!(recorded(manifest, agent, prefix), whole);
 }
 
 /// The runs of the fake `agent` for `attempt` (a line of its `calls`), the names only.
@@ -106,69 +138,96 @@ fn runs_of(world: &World, agent: &str, attempt: &str) -> usize {
         .count()
 }
 
+/// Wait until `attempt` ended, for at most 30 s: its end is `want` (`state/reason`).
 async fn over(project: &Path, attempt: &str, want: &str) -> R {
-    until(project, &ended(attempt), want, Duration::from_secs(30))
-        .await
-        .map_err(|e| {
-            let task = attempt.split('/').next().unwrap_or_default();
+    let task = attempt.split('/').next().unwrap_or_default();
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let got = query(
+            project,
+            &format!("SELECT coalesce(({}), '')", ended(attempt)),
+        )?;
+        if got == want {
+            return Ok(());
+        }
+        if !got.is_empty() || Instant::now() > end {
             let said = query(
                 project,
                 &format!(
                     "SELECT json_object('task', (SELECT state||'/'||coalesce(blocked_reason,'') FROM tasks WHERE \
-                     task_id='{task}'), 'attempt', (SELECT state||'/'||coalesce(failure_reason,'') FROM attempts \
-                     WHERE attempt_id='{attempt}'), 'role', (SELECT b.state||'/'||coalesce(b.blocked_reason,'') FROM \
+                     task_id='{task}'), 'role', (SELECT b.state||'/'||coalesce(b.blocked_reason,'') FROM \
                      role_bindings b JOIN tasks t ON t.role=b.role AND t.run_id=b.run_id WHERE t.task_id='{task}'), \
                      'refused', (SELECT group_concat(payload_json) FROM events WHERE kind='attempt.start_refused' \
                      AND event_id LIKE '{attempt}/%'))"
                 ),
             )
             .unwrap_or_else(|q| q.to_string());
-            format!("{attempt}: {e}: {said}").into()
-        })
+            return Err(format!("{attempt} ended {got:?}, not {want:?}: {said}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
-/// The attempt of `task` that ran to its end, after its `agent` was replaced. The host may have started the task before
-/// its staffing bound the role again: such a try is refused for exactly that and the host tries again by itself.
-async fn settled(world: &World, task: &str, agent: &str) -> R<String> {
-    let project = &world.project();
-    let of = format!("FROM attempts WHERE task_id='{task}'");
-    until(
-        project,
-        &format!("SELECT count(*) {of} AND state='SETTLED'"),
-        "1",
-        Duration::from_secs(60),
-    )
-    .await?;
-    let early: Vec<String> = serde_json::from_str(&query(
-        project,
-        &format!("SELECT json_group_array(attempt_id) {of} AND state!='SETTLED'"),
-    )?)?;
-    for attempt in early {
-        let events = attempt_events(project, &attempt, "attempt.start_refused")?;
-        assert_eq!(events.len(), 1, "{attempt}: {events:?}");
-        assert_eq!(events[0]["reason"], "COMPAT_UNVERIFIED", "{attempt}");
-        let detail = events[0]["detail"].as_str().ok_or("no detail")?;
-        // Exactly those two refusals: its role's session, granted for the agent before; or the file met before a look.
-        let session = &attempt_row(project, &attempt)?["session_id"];
-        let old = format!(
-            "session {} was granted for {{",
-            session.as_str().ok_or("no session")?
-        );
-        let file = world.bin().join(agent);
-        let file = file.display();
-        let new = format!("{agent}: files changed since the last look: {file} and {file} were {{");
-        assert!(
-            (detail.starts_with(&old)
-                && detail.contains("}, the agent is now {")
-                && detail.ends_with("}; it waits for its rebind"))
-                || (detail.starts_with(&new) && detail.contains("}, are {")),
-            "{attempt}: {detail}"
-        );
+/// The identity of the agent whose `file` the test wrote, its own launcher and implementation: its path and the hash of
+/// its bytes, both read here.
+pub(super) fn identity_of(file: &Path) -> R<Value> {
+    let (path, sha256) = (
+        file.display().to_string(),
+        sha256_of(&std::fs::read_to_string(file)?),
+    );
+    Ok(json!({
+        "launcher_path": path,
+        "launcher_sha256": sha256,
+        "implementation_path": path,
+        "implementation_sha256": sha256,
+    }))
+}
+
+/// Wait until `role`'s binding holds a session granted for the very `file` the test installed, at `version`. Committed,
+/// it says that the host's own look found that file, that the manifest it holds verifies it and that staffing bound the
+/// role again: a task made ready from here on has nothing left to be refused for.
+async fn bound_to(project: &Path, run: &str, role: &str, version: &str, file: &Path) -> R {
+    let mut sql = format!(
+        "SELECT count(*) FROM role_bindings b JOIN sessions s ON s.session_id=b.session_id JOIN events e ON \
+         e.kind='team.session_bound' AND json_extract(e.payload_json,'$.session_id')=b.session_id WHERE \
+         b.run_id='{run}' AND b.role='{role}' AND b.state='ACTIVE' AND s.agent_version='{version}'"
+    );
+    for (key, value) in identity_of(file)?.as_object().into_iter().flatten() {
+        let value = value.as_str().unwrap_or_default();
+        sql.push_str(&format!(
+            " AND json_extract(e.payload_json,'$.identity.{key}')='{value}'"
+        ));
     }
-    query(
+    until(project, &sql, "1", Duration::from_secs(30)).await
+}
+
+/// The digest of the files under `dir`: the sha256 of the sorted lines `<path in it> <sha256>`.
+fn tree_of(dir: &Path) -> R<String> {
+    let (mut lines, mut open) = (Vec::new(), vec![dir.to_path_buf()]);
+    while let Some(next) = open.pop() {
+        for entry in std::fs::read_dir(next)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                open.push(path);
+            } else {
+                let sha256 = sha256_of(&std::fs::read_to_string(&path)?);
+                lines.push(format!("{} {sha256}\n", path.strip_prefix(dir)?.display()));
+            }
+        }
+    }
+    lines.sort();
+    Ok(sha256_of(&lines.concat()))
+}
+
+/// The attempts of `task`, in order, each `[id, state]`.
+fn attempts_of(project: &Path, task: &str) -> R<Vec<[String; 2]>> {
+    Ok(serde_json::from_str(&query(
         project,
-        &format!("SELECT attempt_id {of} AND state='SETTLED'"),
-    )
+        &format!(
+            "SELECT json_group_array(json_array(attempt_id, state)) FROM (SELECT attempt_id, state FROM attempts WHERE \
+             task_id='{task}' ORDER BY rowid)"
+        ),
+    )?)?)
 }
 
 /// `attempt` was refused by its prepare: FAILED COMPAT_UNVERIFIED, one `attempt.start_refused` whose detail is `want`,
@@ -191,30 +250,39 @@ fn refused(world: &World, agent: &str, attempt: &str, want: &str) -> R<Value> {
 }
 
 /// The whole diagnostic of an unsupported channel on a Verified core: `who` is the agent, its version and the transport,
-/// `families` the candidates, `entry` the manifest's of the agent, `group` the public group with its cases (or nothing).
+/// `families` the candidates, `file` the agent's as the test installed it, `set` the suite set the registration wrote,
+/// `group` the public group with its cases (or nothing).
 pub(super) fn diagnosis(
     who: &str,
     families: &str,
-    entry: &Value,
+    (file, set): (&Path, &str),
     group: &str,
     why: &str,
-) -> String {
-    let of = |value: &Value| value.as_str().unwrap_or("(none)").to_owned();
-    format!(
-        "公开流 unsupported：{who}；族候选 {families}；实现 sha256 {}；套件摘要 {}；核心判定 Verified；{group}原因：{why}",
-        of(&entry["implementation_sha256"]),
-        of(&entry["suite"]["fixture_set_sha256"]),
-    )
+) -> R<String> {
+    let sha256 = sha256_of(&std::fs::read_to_string(file)?);
+    Ok(format!(
+        "公开流 unsupported：{who}；族候选 {families}；实现 sha256 {sha256}；套件摘要 {set}；核心判定 Verified；\
+         {group}原因：{why}"
+    ))
 }
 
 /// `attempt` ran to its end with its public channel unsupported: nothing public but diagnostics (and the all-zero gap
-/// of a drain cut at the process end), and no text in them but `want`, whole.
-pub(super) fn unsupported(project: &Path, attempt: &str, want: &str) -> R<Value> {
+/// of a drain cut at the process end), for each kind of frame of `frames` (what the fake's turn sends of it, counted by
+/// the test) its whole text `want` once, then without a text how many there were.
+pub(super) fn unsupported(
+    project: &Path,
+    attempt: &str,
+    want: &str,
+    frames: &[(&str, u64)],
+) -> R<Value> {
     let rows = chain::public_rows(project, attempt)?;
+    let mut said: BTreeMap<String, Vec<(Value, Value, Value)>> = BTreeMap::new();
+    let mut end_gaps = 0;
     for row in &rows {
         let p = &row["payload"];
         let end_gap = row["kind"] == "public.gap"
             && p["reason"] == "public_storage_interrupted_at_process_end"
+            && p["block_id"] == format!("{attempt}/public/end")
             && ["dropped_bytes", "dropped_parts", "unrecorded_parts"]
                 .iter()
                 .all(|k| p[*k] == 0);
@@ -222,26 +290,39 @@ pub(super) fn unsupported(project: &Path, attempt: &str, want: &str) -> R<Value>
             row["kind"] == "public.diagnostic" || end_gap,
             "{attempt}: a public block of an unsupported channel: {row}"
         );
+        if end_gap {
+            end_gaps += 1;
+        } else {
+            let kind = p["frame_kind"].as_str().unwrap_or("(none)").to_owned();
+            said.entry(kind).or_default().push((
+                p["activity"].clone(),
+                p["text"].clone(),
+                p["count"].clone(),
+            ));
+        }
     }
-    // One for each kind of frame it met: said once with its text, then counted without one.
-    let said: Vec<&Value> = rows
+    assert!(end_gaps <= 1, "{attempt}: {rows:?}");
+    let diagnosed = |text: &str, count: u64| {
+        (
+            json!("public_stream_unsupported"),
+            json!(text),
+            json!(count),
+        )
+    };
+    let expected: BTreeMap<String, Vec<_>> = frames
         .iter()
-        .map(|r| &r["payload"])
-        .filter(|p| p["text"].as_str().is_some_and(|text| !text.is_empty()))
+        .map(|(kind, count)| {
+            let mut of_it = vec![diagnosed(want, 1)];
+            if *count > 1 {
+                of_it.push(diagnosed("", *count));
+            }
+            ((*kind).to_owned(), of_it)
+        })
         .collect();
-    let kinds: std::collections::BTreeSet<String> =
-        said.iter().map(|p| p["frame_kind"].to_string()).collect();
-    assert!(
-        !said.is_empty() && kinds.len() == said.len(),
-        "{attempt}: a diagnostic for each kind of frame: {rows:?}"
+    assert_eq!(
+        said, expected,
+        "{attempt}: the only public text is the whole unsupported diagnostic, once for each kind of frame"
     );
-    for part in said {
-        assert_eq!(
-            (&part["activity"], part["text"].as_str()),
-            (&json!("public_stream_unsupported"), Some(want)),
-            "{attempt}: the only public text is the whole unsupported diagnostic"
-        );
-    }
     Ok(json!({"attempt": attempt, "started": true, "public": "unsupported", "detail": want}))
 }
 
@@ -275,33 +356,50 @@ fn install(world: &World, agent: &str, script: &str) -> R {
     Ok(())
 }
 
+/// `task`, made ready only once its `role` is bound to codex as it is installed now: its one attempt runs to its end on
+/// `transport`. Nothing is left to refuse it for, so no refusal is accepted ([`over`] fails on one).
+async fn codex_turn(
+    world: &World,
+    run: &str,
+    task: &str,
+    role: &str,
+    transport: &str,
+) -> R<String> {
+    let project = world.project();
+    let codex = world.bin().join("codex");
+    bound_to(&project, run, role, "codex-cli 0.166.0", &codex).await?;
+    ready(&project, run, &[(task, role)])?;
+    let attempt = format!("{task}/attempt-1");
+    over(&project, &attempt, "SETTLED/").await?;
+    assert_eq!(ran_on(world, &attempt), [transport], "{attempt}");
+    Ok(attempt)
+}
+
 /// One turn of `task` on exec with `manifest` in the registry: it runs to its end on exec and publishes its answer, or,
 /// given `short` (its public group with its cases, and why), its channel is unsupported for that.
 async fn exec_row(
     world: &World,
     registry: &hoh_app::host::agents::Registry,
     run: &str,
-    manifest: &Value,
+    (manifest, set): (&Value, &str),
     (task, role): (&str, &str),
     short: Option<(&str, &str)>,
 ) -> R<Value> {
     let project = world.project();
     hold_manifest(&project, registry, Some(manifest))?;
-    ready(&project, run, &[(task, role)])?;
-    let attempt = settled(world, task, "codex").await?;
-    assert_eq!(ran_on(world, &attempt), ["exec"], "{attempt}");
-    let entry = &manifest["agents"]["codex"];
+    let attempt = codex_turn(world, run, task, role, "exec").await?;
     match short {
         None => published(&project, &attempt, SAMPLE),
         Some((group, why)) => {
             let who = "codex codex-cli 0.166.0 / exec";
-            let want = diagnosis(who, "codex-exec-v1", entry, group, why);
-            unsupported(&project, &attempt, &want)
+            let codex = world.bin().join("codex");
+            let want = diagnosis(who, "codex-exec-v1", (&codex, set), group, why)?;
+            unsupported(&project, &attempt, &want, &EXEC_FRAMES)
         }
     }
 }
 
-/// The identity of `entry` as a refusal prints it.
+/// An identity (a manifest entry's, or [`identity_of`] a file) as a refusal prints it.
 fn printed(entry: &Value) -> String {
     format!(
         "AgentIdentity {{ launcher_path: {}, launcher_sha256: {}, implementation_path: {}, implementation_sha256: {} }}",
@@ -352,6 +450,37 @@ impl Judged {
 
 /// The recorded answer of the fakes' turns.
 const SAMPLE: &str = "HOH_SAMPLE_OK";
+
+/// The frames of the fakes' recorded turns, by kind.
+const CLAUDE_FRAMES: [(&str, u64); 4] = [
+    ("system/init", 1),
+    ("assistant/text", 1),
+    ("rate_limit_event", 1),
+    ("result", 1),
+];
+const APP_SERVER_FRAMES: [(&str, u64); 15] = [
+    ("jsonrpc_response", 3),
+    ("remoteControl/status/changed", 1),
+    ("thread/started", 1),
+    ("mcpServer/startupStatus/updated", 2),
+    ("account/updated", 1),
+    ("turn/started", 1),
+    ("thread/status/changed", 2),
+    ("item/started/userMessage", 1),
+    ("item/completed/userMessage", 1),
+    ("item/started/agentMessage", 1),
+    ("item/agentMessage/delta", 4),
+    ("item/completed/agentMessage", 1),
+    ("thread/tokenUsage/updated", 1),
+    ("account/rateLimits/updated", 1),
+    ("turn/completed", 1),
+];
+const EXEC_FRAMES: [(&str, u64); 4] = [
+    ("item.completed/agent_message", 1),
+    ("thread.started", 1),
+    ("turn.completed", 1),
+    ("turn.started", 1),
+];
 
 const ZEROS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const APP_SERVER_GROUP: &str = "public_stream/app-server/";
@@ -438,7 +567,8 @@ fn recorded(manifest: &Value, agent: &str, prefix: &str) -> Vec<(String, String)
 }
 
 /// The codex roles of the matrix, one per row: the fake answers no resumed thread.
-const CODEX_ROLES: [&str; 15] = [
+const CODEX_ROLES: [&str; 16] = [
+    "cx_own",
     "cx_main_own",
     "cx_two",
     "cx_hits",
@@ -558,11 +688,11 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
     world.bind_installed()?;
     let path: std::ffi::OsString = world.path().into();
     let manifest_path = project.join(".hoh/compat-manifest.json");
-    let register = |agent| -> R<Value> {
+    use hoh_agents::compat::Agent;
+    let register = |agent: Agent| -> R<Value> {
         hoh_app::compat::register(&project, agent, &path)?;
         Ok(serde_json::from_slice(&std::fs::read(&manifest_path)?)?)
     };
-    use hoh_agents::compat::Agent;
     register(Agent::Claude)?;
     let pi = std::fs::read_to_string(world.bin().join("pi"))?;
     // While `look` is there a look at this pi, its `--version` first, waits: the host cannot find the replacement before
@@ -586,10 +716,45 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
     let exec_only = register(Agent::Codex)?;
     install(&world, "codex", &new_member)?;
     let member = register(Agent::Codex)?;
+    let member_file = std::fs::read(&manifest_path)?;
     install(&world, "codex", &no_family)?;
     let unselected = register(Agent::Codex)?;
+    let unselected_file = std::fs::read(&manifest_path)?;
     install(&world, "codex", &script)?;
+    // Two families hit at once: no schema does that to this build's two predicates (they are complements), so what the
+    // probe of this one registration found is changed to it before its suite chooses; the record is what the suite made
+    // of it and the registration wrote.
+    #[cfg(debug_assertions)]
+    let two_hits_file = {
+        hoh_app::compat::register_with_schema_facts(&project, Agent::Codex, &path, |facts| {
+            let families = ["codex-app-server-v1", "codex-app-server-v2"];
+            facts.hits = families.map(str::to_owned).to_vec();
+            for family in families {
+                let closed = (hoh_agents::probe::Truth::Yes, String::new());
+                facts.closed.insert(family.to_owned(), closed);
+            }
+        })?;
+        std::fs::read(&manifest_path)?
+    };
     let base = register(Agent::Codex)?;
+    // With none or several hit the suite records of the App Server's public group this one case and nothing else.
+    let unselected_group = [(
+        "public_stream/app-server/_unselected/family_selection".to_owned(),
+        "NOT_RUN".to_owned(),
+    )];
+    assert_eq!(
+        recorded(&unselected, "codex", APP_SERVER_GROUP),
+        unselected_group
+    );
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        recorded(
+            &serde_json::from_slice(&two_hits_file)?,
+            "codex",
+            APP_SERVER_GROUP
+        ),
+        unselected_group
+    );
     for (manifest, transport) in [
         (&exec_only, "exec"),
         (&member, "app-server"),
@@ -664,10 +829,18 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
         runner.executor = Arc::new(executor);
     }
     // A suite the host runs meanwhile (a row's Pending) never publishes over a row's manifest.
-    config.hooks = Arc::new(Points {
+    let points = Arc::new(Points {
         hold: Some(suites.path().to_path_buf()),
         ..Points::default()
     });
+    // How many ticks have staffed: each judges by a snapshot it took after the one before it had ended.
+    let ticks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counted = ticks.clone();
+    points.arm(hoh_app::host::RunnerPoint::AfterStaffing, move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        false
+    });
+    config.hooks = points;
     let host = start_when_free(config).await?;
     let outcome = async {
         let mut record: Vec<Value> = Vec::new();
@@ -684,7 +857,13 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
 
         // G7: the core verdict. Each row's manifest is in the registry as that attempt's prepare reads it (staffing had
         // seen the agent verified); the reason is the row's own.
-        let own = base["agents"]["pi"].clone();
+        // What the probe finds is known here apart from it: the hashes of the file and of the recordings the fakes answer with. The suite
+        // set of this build alone is taken from the file the registration wrote.
+        let pi_help = sha256_of(&std::fs::read_to_string(format!("{PROTOCOL}/pi/1.5.0/help.txt"))?);
+        let codex_schema = tree_of(Path::new(&format!("{PROTOCOL}/codex/0.166.0/app-server-schema")))?;
+        let pi_identity = identity_of(&world.bin().join("pi"))?;
+        let set = base["agents"]["pi"]["suite"]["fixture_set_sha256"].as_str().ok_or("no suite set")?;
+        assert_ne!(set, ZEROS);
         let not_run = |entry: &mut Value| {
             let set = entry["suite"]["fixture_set_sha256"].clone();
             entry["suite"] = json!({"status": "NOT_RUN", "fixture_set_sha256": set});
@@ -693,6 +872,7 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
             let mut first = true;
             varied(&base, "pi", |entry| {
                 entry["suite"]["status"] = json!(status);
+                entry["suite"]["run_at"] = json!("2026-12-29T01:02:03Z");
                 for case in entry["suite"]["cases"].as_array_mut().into_iter().flatten() {
                     let public = case["case"].as_str().is_some_and(|c| {
                         c.starts_with("public_stream/") || c.starts_with("supplemental/")
@@ -711,21 +891,19 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
             }
             e["launcher_path"] = json!("/elsewhere/pi");
             e["implementation_path"] = json!("/elsewhere/pi");
-            assert_eq!(e["cli_version"], own["cli_version"]);
+            assert_eq!(e["cli_version"], "1.5.0");
         });
         let other_hash = varied(&base, "pi", |e| e["implementation_sha256"] = json!(ZEROS));
         let identity = |on: &Value| {
             format!(
                 "the manifest's identity is {}, the probe found {}",
                 printed(&on["agents"]["pi"]),
-                printed(&own)
+                printed(&pi_identity)
             )
         };
         let (bare_says, hash_says) = (identity(&bare), identity(&other_hash));
-        let undecided = format!(
-            "the compat suite ran at {} and could not decide (cases: the_rows_core_case, live)",
-            own["suite"]["run_at"].as_str().ok_or("no run_at")?
-        );
+        let undecided = "the compat suite ran at 2026-12-29T01:02:03Z and could not decide (cases: \
+                         the_rows_core_case, live)";
         let rows: Vec<CoreRow> = vec![
             ("NO-MANIFEST", "qa", "pi", None, "pending", "there is no compat manifest".to_owned()),
             (
@@ -744,7 +922,7 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
                 "pi",
                 Some(varied(&base, "pi", |e| e["help_sha256"] = json!(ZEROS))),
                 "pending",
-                format!("the manifest's help_sha256 is \"{ZEROS}\", the probe found {}", own["help_sha256"]),
+                format!("the manifest's help_sha256 is \"{ZEROS}\", the probe found \"{pi_help}\""),
             ),
             (
                 "OTHER-VERSION",
@@ -761,8 +939,7 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
                 Some(varied(&base, "pi", |e| e["suite"]["fixture_set_sha256"] = json!(ZEROS))),
                 "pending",
                 format!(
-                    "the manifest's suite ran under suite set \"{ZEROS}\", not this build's {}",
-                    own["suite"]["fixture_set_sha256"]
+                    "the manifest's suite ran under suite set \"{ZEROS}\", not this build's \"{set}\""
                 ),
             ),
             (
@@ -775,10 +952,7 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
                     e["schema_sha256"] = Value::Null;
                 })),
                 "pending",
-                format!(
-                    "the manifest's schema_sha256 is None, the probe found Some({})",
-                    base["agents"]["codex"]["schema_sha256"]
-                ),
+                format!("the manifest's schema_sha256 is None, the probe found Some(\"{codex_schema}\")"),
             ),
             (
                 "CORE-FAILED",
@@ -788,7 +962,7 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
                 "failed",
                 "the compat suite failed (cases: the_rows_core_case)".to_owned(),
             ),
-            ("CORE-UNDECIDED", "qa", "pi", Some(core("NOT_RUN")), "undecided", undecided),
+            ("CORE-UNDECIDED", "qa", "pi", Some(core("NOT_RUN")), "undecided", undecided.to_owned()),
         ];
         for (task, role, agent, manifest, verdict, why) in rows {
             let attempt = format!("{task}/attempt-1");
@@ -816,48 +990,20 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
             })
         };
         let v1 = format!("{APP_SERVER_GROUP}codex-app-server-v1/");
-        assert!(group_passes(&base, "codex", &v1) && group_passes(&base, "claude", CLAUDE_GROUP));
+        group_passes(&base, "codex", &v1, &OF_APP_SERVER);
+        group_passes(&base, "claude", CLAUDE_GROUP, &OF_CLAUDE);
         let two = varied(&base, "codex", |e| {
             if let Some(cases) = e["suite"]["cases"].as_array_mut() {
                 cases.push(json!({"case": format!("{APP_SERVER_GROUP}codex-app-server-v2/message"), "status": "PASS"}));
             }
         });
-        // Two families hit: no schema does that to this build's two predicates (they are complements), so the probe's
-        // answer is the test's, both families hit and closed, and the suite's own choice makes the entry's cases of it.
-        let app_server = |on: &Value, group: Vec<Value>| {
-            varied(on, "codex", |e| {
-                if let Some(cases) = e["suite"]["cases"].as_array_mut() {
-                    cases.retain(|c| !c["case"].as_str().is_some_and(|c| c.starts_with(APP_SERVER_GROUP)));
-                    cases.extend(group);
-                }
-            })
-        };
-        let both = ["codex-app-server-v1", "codex-app-server-v2"];
-        let answered = hoh_agents::compat::public::SchemaFacts {
-            hits: both.map(str::to_owned).to_vec(),
-            closed: both
-                .map(|f| (f.to_owned(), (hoh_agents::probe::Truth::Yes, String::new())))
-                .into(),
-            ..Default::default()
-        };
-        let codex_entry = base["agents"]["codex"].clone();
-        let of = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-        let chosen = hoh_agents::compat::public::group(
-            hoh_agents::compat::Transport::AppServer,
-            Some(&answered),
-            &of(&codex_entry["implementation_sha256"]),
-            &of(&codex_entry["suite"]["fixture_set_sha256"]),
-        );
-        let hits = app_server(
-            &base,
-            chosen.iter().map(|c| json!({"case": c.case, "status": c.status})).collect(),
-        );
         let other = varied(&base, "codex", |e| e["transport"] = json!("exec"));
         let on_claude = "claude 2.1.318 (Claude Code) / stream-json";
         let on_app_server = "codex codex-cli 0.166.0 / app-server";
         let not_pass = "the public group of stream-json is not PASS";
         let nobody = "（无）";
-        for (manifest, claude, claude_group, codex, role, (families, group, why)) in [
+        let codex_file = world.bin().join("codex");
+        for (manifest, claude, claude_group, codex, role, short) in [
             (
                 // A record that itself names two families, which no choice makes.
                 message(Some("FAIL"), &two),
@@ -865,19 +1011,20 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
                 "公开组 FAIL；FAIL: message；",
                 "TWO-FAMILIES",
                 "cx_two",
-                (
+                Some((
                     "codex-app-server-v1, codex-app-server-v2",
                     "公开组 NOT_RUN；",
                     "the record names several families: {\"codex-app-server-v1\", \"codex-app-server-v2\"}",
-                ),
+                )),
             ),
             (
-                message(Some("NOT_RUN"), &hits),
+                // codex's own record whole beside it: the App Server's turn publishes.
+                message(Some("NOT_RUN"), &base),
                 "PUBLIC-NOT-RUN",
                 "公开组 NOT_RUN；NOT_RUN: message；",
-                "TWO-HITS",
-                "cx_hits",
-                (nobody, "公开组 NOT_RUN；", "no unique family was selected"),
+                "OWN-CODEX",
+                "cx_own",
+                None,
             ),
             (
                 message(None, &other),
@@ -885,11 +1032,11 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
                 "公开组 NOT_RUN；缺项: message；",
                 "OTHER-PROOF",
                 "cx_other",
-                (
+                Some((
                     nobody,
                     "",
                     "the manifest's entry was recorded for transport exec, this look probed app-server",
-                ),
+                )),
             ),
         ] {
             hold_manifest(&project, &registry, Some(&manifest))?;
@@ -897,12 +1044,26 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
             let (claude, codex) = (format!("{claude}/attempt-1"), format!("{codex}/attempt-1"));
             over(&project, &claude, "SETTLED/").await?;
             over(&project, &codex, "SETTLED/").await?;
-            let entry = &base["agents"]["claude"];
-            let want = diagnosis(on_claude, "claude-stream-json-v1", entry, claude_group, not_pass);
-            record.push(unsupported(&project, &claude, &want)?);
-            let want = diagnosis(on_app_server, families, &codex_entry, group, why);
-            record.push(unsupported(&project, &codex, &want)?);
+            let file = (&*world.bin().join("claude"), set);
+            let want = diagnosis(on_claude, "claude-stream-json-v1", file, claude_group, not_pass)?;
+            record.push(unsupported(&project, &claude, &want, &CLAUDE_FRAMES)?);
+            record.push(match short {
+                None => published(&project, &codex, SAMPLE)?,
+                Some((families, group, why)) => {
+                    let want = diagnosis(on_app_server, families, (&codex_file, set), group, why)?;
+                    unsupported(&project, &codex, &want, &APP_SERVER_FRAMES)?
+                }
+            });
             assert_eq!(ran_on(&world, &codex), ["app-server"], "{codex}");
+        }
+        // The suite's own record of two families hit, the file as its registration wrote it.
+        #[cfg(debug_assertions)]
+        {
+            hold_bytes(&project, &registry, &two_hits_file)?;
+            let ran = codex_turn(&world, &run, "TWO-HITS", "cx_hits", "app-server").await?;
+            let why = "no unique family was selected";
+            let want = diagnosis(on_app_server, nobody, (&codex_file, set), "公开组 NOT_RUN；", why)?;
+            record.push(unsupported(&project, &ran, &want, &APP_SERVER_FRAMES)?);
         }
 
         // G9, the supplementary branch: the same implementation's turns run on exec beside an App Server entry whose own
@@ -944,13 +1105,14 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
                 Some(("公开组 NOT_RUN；", "no public case is recorded")),
             ),
         ] {
-            assert!(group_passes(&manifest, "codex", &v1), "{task}");
-            record.push(exec_row(&world, &registry, &run, &manifest, (task, role), short).await?);
+            group_passes(&manifest, "codex", &v1, &OF_APP_SERVER);
+            record.push(exec_row(&world, &registry, &run, (&manifest, set), (task, role), short).await?);
         }
 
         // G9, the main branch: a codex without an App Server, its entry's own transport exec.
+        // Installed, it is the host's to find ([`codex_turn`] waits for that): a look of the test's own beside the
+        // host's could be recorded before one the host began earlier.
         install(&world, "codex", &no_app_server)?;
-        registry.look(Agent::Codex)?;
         // Its suite cannot prove that no display decision is dropped (there is no schema to read, CR-054 section 4); the
         // whole PASS of its own group is SYNTHETIC in that one case.
         let own_group = format!("{EXEC_GROUP}codex-exec-v1/");
@@ -959,7 +1121,7 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
             assert!(!case.starts_with(&own_group) || (case == display) == (was == "NOT_RUN"));
             if case == display { Some("PASS") } else { same(was) }
         });
-        assert!(group_passes(&main, "codex", &own_group));
+        group_passes(&main, "codex", &own_group, &OF_EXEC);
         let borrowed = varied(&without(&main, &own_case), "codex", |e| {
             let app_server = base["agents"]["codex"]["suite"]["cases"].as_array().into_iter().flatten();
             let app_server = app_server.filter(|c| c["case"].as_str().is_some_and(|c| c.starts_with(&v1)));
@@ -977,8 +1139,10 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
             (main.clone(), "MAIN-ALL", "cx_main", None),
             (borrowed, "MAIN-NO-CASE", "cx_main_case", Some((no_case, exec_short))),
         ] {
-            assert!(task != "MAIN-NO-CASE" || group_passes(&manifest, "codex", &v1));
-            let mut row = exec_row(&world, &registry, &run, &manifest, (task, role), short).await?;
+            if task == "MAIN-NO-CASE" {
+                group_passes(&manifest, "codex", &v1, &OF_APP_SERVER);
+            }
+            let mut row = exec_row(&world, &registry, &run, (&manifest, set), (task, role), short).await?;
             if task == "MAIN-ALL" {
                 row["synthetic_pass"] = json!(display);
             }
@@ -990,14 +1154,14 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
         for (installed, manifest, task, role, (families, group, why)) in [
             (
                 &no_family,
-                &unselected,
+                &unselected_file,
                 "NO-FAMILY",
                 "cx_none",
                 (nobody, "公开组 NOT_RUN；", "no unique family was selected"),
             ),
             (
                 &new_member,
-                &member,
+                &member_file,
                 "NEW-MEMBER",
                 "cx_member",
                 (
@@ -1008,13 +1172,10 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
             ),
         ] {
             install(&world, "codex", installed)?;
-            registry.look(Agent::Codex)?;
-            hold_manifest(&project, &registry, Some(manifest))?;
-            ready(&project, &run, &[(task, role)])?;
-            let ran = settled(&world, task, "codex").await?;
-            assert_eq!(ran_on(&world, &ran), ["app-server"]);
-            let want = diagnosis(on_app_server, families, &manifest["agents"]["codex"], group, why);
-            record.push(unsupported(&project, &ran, &want)?);
+            hold_bytes(&project, &registry, manifest)?;
+            let ran = codex_turn(&world, &run, task, role, "app-server").await?;
+            let want = diagnosis(on_app_server, families, (&codex_file, set), group, why)?;
+            record.push(unsupported(&project, &ran, &want, &APP_SERVER_FRAMES)?);
         }
 
         // G10: an attempt runs with its answer committed when its agent's file is replaced, so the next one is refused by
@@ -1045,12 +1206,30 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
         }
         ready(&project, &run, &[("SWAPPED", "qa")])?;
         over(&project, "SWAPPED/attempt-1", "FAILED/COMPAT_UNVERIFIED").await?;
+        // This task is there before the replacement, so a tick whose snapshot is older than the new file may try it once
+        // more. Once two more ticks have staffed, that one is over and every later snapshot has met the file: no try
+        // comes any more until a look finds it, which waits for the test. Each one there was is refused for the file.
+        let by = ticks.load(std::sync::atomic::Ordering::SeqCst) + 2;
+        let limit = Instant::now() + Duration::from_secs(30);
+        while ticks.load(std::sync::atomic::Ordering::SeqCst) < by
+            || attempts_of(&project, "SWAPPED")?.iter().any(|[_, state]| state != "FAILED")
+        {
+            if Instant::now() > limit {
+                return Err(format!("SWAPPED is still tried: {:?}", attempts_of(&project, "SWAPPED")?).into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let file_shown = file.display();
         let why = format!(
             "files changed since the last look: {file_shown} and {file_shown} were {was}, are {}",
             stamped(&file)?
         );
-        record.push(refused(&world, "pi", "SWAPPED/attempt-1", &format!("pi: {why}"))?);
+        let tried = attempts_of(&project, "SWAPPED")?;
+        for (n, [attempt, _]) in (1..).zip(&tried) {
+            assert_eq!(attempt, &format!("SWAPPED/attempt-{n}"));
+            over(&project, attempt, "FAILED/COMPAT_UNVERIFIED").await?;
+            record.push(refused(&world, "pi", attempt, &format!("pi: {why}"))?);
+        }
         // Apart from that refusal: what the very prepare read was Pending for it, F's own judgement and the public
         // admission's too, which grants no channel. The running attempt's prepare had read it Verified.
         #[cfg(debug_assertions)]
@@ -1087,13 +1266,24 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
         record.push(published(&project, held, "HOH_SAMPLE_OKHOH_AFTER_SWAP")?);
         assert_eq!(chain::public_rows(&project, "OWN-PI/attempt-1")?, committed);
         // The replacement verified on its own is a core change: the role is bound again, at the next epoch.
-        let epoch = attempt_row(&project, "OWN-PI/attempt-1")?["role_epoch"].as_i64().ok_or("epoch")?;
+        let epoch = 1;
+        assert_eq!(attempt_row(&project, "OWN-PI/attempt-1")?["role_epoch"], json!(epoch));
         let mut manifest = member.clone();
         manifest["agents"]["pi"] = pi_b;
         // Its manifest is held before any look can find it: no try meets the new file with the old record.
         hold_manifest(&project, &registry, Some(&manifest))?;
         std::fs::remove_file(&look)?;
-        let swapped = settled(&world, "SWAPPED", "pi").await?;
+        // From here the file is no reason any more: the role is bound to it, and the one try there is runs to its end.
+        bound_to(&project, &run, "qa", "1.5.0", &file).await?;
+        let swapped = format!("SWAPPED/attempt-{}", tried.len() + 1);
+        until(
+            &project,
+            &format!("SELECT count(*) FROM attempts WHERE attempt_id='{swapped}'"),
+            "1",
+            Duration::from_secs(30),
+        )
+        .await?;
+        over(&project, &swapped, "SETTLED/").await?;
         assert_eq!(attempt_row(&project, &swapped)?["role_epoch"], json!(epoch + 1));
         record.push(published(&project, &swapped, SAMPLE)?);
 
@@ -1157,6 +1347,15 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
             );
         }
         assert_eq!(*failed.lock().map_err(|e| e.to_string())?, Vec::<String>::new());
+        // Every row that started ran in the one attempt its task ever had; SWAPPED in the one after its refusals.
+        for row in record.iter().filter(|r| r["started"] == true) {
+            let attempt = row["attempt"].as_str().ok_or("no attempt")?;
+            let task = attempt.split('/').next().unwrap_or_default();
+            let ends = attempts_of(&project, task)?;
+            let refusals = if task == "SWAPPED" { tried.len() } else { 0 };
+            assert_eq!(ends.len(), refusals + 1, "{ends:?}");
+            assert_eq!(ends[refusals], [attempt.to_owned(), "SETTLED".to_owned()]);
+        }
         keep(
             "test-011-05-admission",
             &json!({"mode": "product", "source": "synthetic", "rows": record, "binding": binding}),

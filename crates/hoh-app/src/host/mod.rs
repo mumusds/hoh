@@ -255,8 +255,8 @@ pub struct WatchdogLook {
     pub bytes: Option<u64>,
     /// How long local storage has blocked its public channel in all, and whether it does now.
     pub blocked: (std::time::Duration, bool),
-    /// Whether no tool process was found; `None` when the look did not ask.
-    pub no_tool: Option<bool>,
+    /// Whether a tool process was found (`None` inside: cannot tell); `None` when the look did not ask.
+    pub tool: Option<Option<bool>>,
 }
 
 /// The host's fault injection points (REQ-036, CR-006, approved by the project owner): the product's
@@ -269,10 +269,16 @@ pub trait HostHooks: Send + Sync + std::fmt::Debug {
         None
     }
 
-    /// The queue account of an attempt's public channel, before its drain receives anything (AC-011-05: a test's
-    /// implementation reads the queue's peaks from it).
+    /// The queue account of an attempt's public channel and the record of its blocks, before its drain receives
+    /// anything (AC-011-05: a test's implementation reads the queue's peaks and each block's instants from them).
     #[cfg(debug_assertions)]
-    fn public_queue(&self, _attempt_id: &str, _loss: &hoh_agents::public_stream::Loss) {}
+    fn public_queue(
+        &self,
+        _attempt_id: &str,
+        _loss: &hoh_agents::public_stream::Loss,
+        _pressure: &hoh_agents::public_stream::Backpressure,
+    ) {
+    }
 
     /// A look of an attempt's inactivity watchdog, after it judged and before what it found is recorded (AC-011-05: a
     /// test's implementation works out from the looks which one could first find the quiet time over).

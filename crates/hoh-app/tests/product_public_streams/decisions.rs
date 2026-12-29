@@ -655,8 +655,17 @@ pub(super) async fn decided(world: &World, host: &Host, run: &str) -> R {
     for private in ["protectionType", "trustedAccess"] {
         assert!(!all.contains(private), "{private} is public: {all}");
     }
-    let revision =
-        hoh_agents::compat::public::reviewed_keys("codex-app-server-v2")?.mapping_revision;
+    // The revision of its family as the reviewed table's own bytes name it.
+    let table: Value = serde_json::from_str(&std::fs::read_to_string(format!(
+        "{PROTOCOL}/families.json"
+    ))?)?;
+    let revision = table["families"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|f| f["id"] == "codex-app-server-v2")
+        .and_then(|f| f["mapping_revision"].as_u64())
+        .ok_or("no revision of codex-app-server-v2")?;
     let table = decisions();
     let last = table.len() - 1;
     for (row, (label, _, public)) in table.into_iter().enumerate() {
@@ -699,10 +708,15 @@ pub(super) async fn decided(world: &World, host: &Host, run: &str) -> R {
         let (notice, activity, category) = match public {
             Public::Whole => {
                 assert_eq!(text, whole, "{label}");
-                // The read model names the text of an event that holds it (a larger body is its object's).
+                // The read model names the text of an event that holds it; the two large bodies are their objects'.
+                let large = row == 0 || row == last;
+                assert_eq!(
+                    parts[0]["payload"]["text"] == json!(whole),
+                    !large,
+                    "{label}"
+                );
                 assert!(
-                    parts[0]["payload"]["text"] != json!(whole)
-                        || timeline.contains(whole.lines().next().unwrap_or(&whole)),
+                    large || timeline.contains(whole.lines().next().unwrap_or(&whole)),
                     "{label}: {timeline}"
                 );
                 continue;

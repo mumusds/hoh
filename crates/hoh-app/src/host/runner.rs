@@ -1316,14 +1316,18 @@ async fn inactivity(
     let hooks = common.shared.hooks.clone();
     let (mut watch, change, at) = super::begun::spawn_blocking(move || {
         #[cfg(debug_assertions)]
-        let no_tool = std::cell::Cell::new(None);
+        let tool = std::cell::Cell::new(None);
         let at = Instant::now();
         let bytes = executor.output_bytes(&held);
         let delay = pressure.map_or_else(|| executor.local_backpressure(&held), |p| p.snapshot());
         let change = watch.look_with_backpressure(at, bytes, delay, || {
             let tools = super::processes::tools(&root, leader, &held.marker(), lineage.as_ref());
             #[cfg(debug_assertions)]
-            no_tool.set(Some(tools == super::processes::Tools::Absent));
+            tool.set(Some(match tools {
+                super::processes::Tools::Running => Some(true),
+                super::processes::Tools::Absent => Some(false),
+                super::processes::Tools::Unknown => None,
+            }));
             tools
         });
         #[cfg(debug_assertions)]
@@ -1333,7 +1337,7 @@ async fn inactivity(
                 at,
                 bytes,
                 blocked: delay,
-                no_tool: no_tool.get(),
+                tool: tool.get(),
             },
         );
         (watch, change, at)

@@ -6,8 +6,8 @@
 //! being the manifest's writer (K6).
 
 use crate::host::agents::{self, PROBE_TIMEOUT};
-use hoh_agents::compat::suite::{self, SuiteResult};
-use hoh_agents::compat::{Agent, CompatManifest};
+use hoh_agents::compat::suite::{self, Discarded, SuiteResult};
+use hoh_agents::compat::{Agent, AgentEntry, CompatManifest};
 use hoh_agents::probe::{ProbeEnv, ProbeStop};
 use hoh_core::compat_manifest::{self, Files};
 use std::ffi::OsStr;
@@ -17,6 +17,29 @@ use std::path::Path;
 /// suite's result, whatever its status; an error, and nothing written, when the run earned nothing (its files changed
 /// meanwhile, its probe failed) or a host holds the project.
 pub fn register(project: &Path, agent: Agent, path: &OsStr) -> Result<SuiteResult, String> {
+    register_by(project, agent, path, suite::run)
+}
+
+/// [`register`], this one run of the suite with `change` made to the schema facts its probe found
+/// ([`suite::run_with_schema_facts`]). A release build has none.
+#[cfg(debug_assertions)]
+pub fn register_with_schema_facts(
+    project: &Path,
+    agent: Agent,
+    path: &OsStr,
+    change: impl FnOnce(&mut hoh_agents::compat::public::SchemaFacts),
+) -> Result<SuiteResult, String> {
+    register_by(project, agent, path, |agent, entry, env, stop| {
+        suite::run_with_schema_facts(agent, entry, env, stop, change)
+    })
+}
+
+fn register_by(
+    project: &Path,
+    agent: Agent,
+    path: &OsStr,
+    run: impl FnOnce(Agent, &AgentEntry, &ProbeEnv, &ProbeStop) -> Result<SuiteResult, Discarded>,
+) -> Result<SuiteResult, String> {
     let state = project.join(".hoh");
     hoh_core::state_dir::ensure(&state)
         .map_err(|e| format!("cannot make {}: {e}", state.display()))?;
@@ -36,7 +59,7 @@ pub fn register(project: &Path, agent: Agent, path: &OsStr) -> Result<SuiteResul
         spawner: hoh_core::spawn::Direct::shared(),
     };
     let (entry, stamp) = agents::probed_entry(agent, &env)?;
-    let result = suite::run(agent, &entry, &env, &stop).map_err(|e| e.to_string())?;
+    let result = run(agent, &entry, &env, &stop).map_err(|e| e.to_string())?;
     let now = agents::stamp_now(
         Path::new(&entry.launcher_path),
         Path::new(&entry.implementation_path),
