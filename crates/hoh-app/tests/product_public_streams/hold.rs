@@ -1694,16 +1694,26 @@ async fn test_011_05_s2bp_fix2_r302_an_exec_fallback_turn_on_0_174_0_answers_wit
         );
         let manifest: Value =
             serde_json::from_slice(&std::fs::read(project.join(".hoh/compat-manifest.json"))?)?;
+        let set = &manifest["agents"]["codex"]["suite"]["fixture_set_sha256"];
         let want = admission::diagnosis(
             "codex codex-cli 0.174.0 / exec",
             "codex-exec-v1",
-            &manifest["agents"]["codex"],
+            (&world.bin().join("codex"), set.as_str().ok_or("no suite set")?),
             "公开组 FAIL；FAIL: display_decision_absent；",
             "exec drops the final-answer display decision (show, hide with a replacement, block) this implementation \
              makes, so a hidden or blocked answer's text would be published (docs/adr/ADR-043.md decision 4; \
              display_decision_absent FAIL)",
-        );
-        admission::unsupported(&project, &second, &want)?;
+        )?;
+        let frames = [
+            ("thread.started", 1),
+            ("turn.started", 1),
+            ("item.completed/error", 2),
+            ("item.started/command_execution", 1),
+            ("item.completed/command_execution", 1),
+            ("item.completed/agent_message", 2),
+            ("turn.completed", 1),
+        ];
+        admission::unsupported(&project, &second, &want, &frames)?;
         R::Ok(())
     }
     .await;

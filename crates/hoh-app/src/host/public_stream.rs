@@ -56,7 +56,9 @@ impl Drain {
             loss = receiver.loss.clone();
             let attempt = work.attempt_id.clone();
             #[cfg(debug_assertions)]
-            shared.hooks.public_queue(&attempt, &loss);
+            shared
+                .hooks
+                .public_queue(&attempt, &loss, &receiver.backpressure);
             let epoch = work.assignment.role_epoch;
             let project = work.project_id.clone();
             let run = work.run_id.clone();

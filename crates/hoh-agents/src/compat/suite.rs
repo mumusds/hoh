@@ -209,23 +209,59 @@ pub fn run(
     env: &ProbeEnv,
     stop: &ProbeStop,
 ) -> Result<SuiteResult, Discarded> {
+    let (entry, conformance) = conformed(agent, expected, env, stop)?;
+    Ok(judged(entry, conformance))
+}
+
+/// [`run`], with `change` made to the schema facts its probe found before anything of the suite reads them: what a
+/// schema that no installed agent has would have answered (AC-011-05: two families hit at once). It belongs to the one
+/// call it is given to; a release build has none.
+#[cfg(debug_assertions)]
+pub fn run_with_schema_facts(
+    agent: Agent,
+    expected: &AgentEntry,
+    env: &ProbeEnv,
+    stop: &ProbeStop,
+    change: impl FnOnce(&mut public::SchemaFacts),
+) -> Result<SuiteResult, Discarded> {
+    let (entry, mut conformance) = conformed(agent, expected, env, stop)?;
+    let facts = conformance
+        .public
+        .as_mut()
+        .ok_or_else(|| Discarded("the probe read no schema".to_owned()))?;
+    change(facts);
+    Ok(judged(entry, conformance))
+}
+
+/// The probe at a run's start: the entry it found, `expected`'s, and what it checked.
+fn conformed(
+    agent: Agent,
+    expected: &AgentEntry,
+    env: &ProbeEnv,
+    stop: &ProbeStop,
+) -> Result<(AgentEntry, probe::Conformance), Discarded> {
     let env = ProbeEnv {
         cancel: Some(stop.clone()),
         ..env.clone()
     };
-    let suite = suite_of(expected.transport);
-    let plan = plan(suite);
+    let plan = plan(suite_of(expected.transport));
     let probed = probe::conform(agent, &env, &plan);
     if stop.is_stopped() {
         return Err(Discarded("whoever runs it stopped".to_owned()));
     }
-    let (mut entry, conformance) =
+    let (entry, conformance) =
         probed.map_err(|e| Discarded(format!("the probe at its start failed: {e}")))?;
     if let Some(why) = differs(expected, &entry) {
         return Err(Discarded(format!(
             "the probe at its start found another {why} than the registry's look"
         )));
     }
+    Ok((entry, conformance))
+}
+
+/// What a run earns from what its probe found: every case judged, the entry with its suite.
+fn judged(mut entry: AgentEntry, conformance: probe::Conformance) -> SuiteResult {
+    let suite = suite_of(entry.transport);
     let run_at = hoh_core::time::now_rfc3339();
     let expected_replays = fixtures::expected(suite);
     let mut cases = vec![CaseResult {
@@ -347,7 +383,7 @@ pub fn run(
                 .collect(),
         ),
     };
-    Ok(SuiteResult { entry, cases })
+    SuiteResult { entry, cases }
 }
 
 /// The replay finding of `suite`'s embedded fixture `case` as the tested `version`: the fixture is replayed by the

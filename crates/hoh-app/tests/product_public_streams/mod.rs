@@ -443,8 +443,11 @@ async fn test_011_05_native_recordings_reach_public_storage_through_product_runn
                 .collect();
             assert_eq!(live, [&json!("NOT_RUN")], "{mode}: {}", manifest["agents"][agent]);
             let (source, input) = labelled(mode, family)?;
-            kept.insert(mode.to_owned(), json!({"mode": "product", "source": source, "input": input, "live": live[0],
-                "family": family, "events": rows.len()}));
+            // The agent the host ran is this world's own script (its committed identity): no installed CLI took a turn.
+            let ran = &manifest["agents"][agent]["implementation_path"];
+            let scripted = *ran == json!(world.bin().join(agent).display().to_string());
+            kept.insert(mode.to_owned(), json!({"mode": if scripted { "product" } else { "live" }, "source": source,
+                "input": input, "live": live[0], "family": family, "events": rows.len()}));
             let summary = json!({
                 "ordered": [
                     start_row["kind"],
@@ -490,71 +493,255 @@ async fn test_011_05_native_recordings_reach_public_storage_through_product_runn
     keep("test-011-05-native-recordings", &Value::Object(kept))
 }
 
-/// What the host shows of `PUBLIC-BUSY` in a debug build: its public channel's queue account, as its drain starts, and
-/// each look of its inactivity watchdog with when the test heard of it (R8 and R14 of the gap rulings).
+/// A look of the inactivity watchdog: what it read, when the test heard of it, and the size of the raw copies of the
+/// agent's output as the test itself found it then.
 #[cfg(debug_assertions)]
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy)]
+struct Looked {
+    read: hoh_app::host::WatchdogLook,
+    heard: Instant,
+    output: Option<u64>,
+}
+
+/// What the host shows of `PUBLIC-BUSY` in a debug build: its public channel's queue account and the raw instants of its
+/// blocks, given as its drain starts, and each look of its inactivity watchdog (R8, R14 and R20 of the gap rulings).
+#[cfg(debug_assertions)]
+#[derive(Debug)]
 struct BusySeen {
-    queue: std::sync::Mutex<Option<hoh_agents::public_stream::Loss>>,
-    looks: std::sync::Mutex<Vec<(hoh_app::host::WatchdogLook, Instant)>>,
+    logs: PathBuf,
+    channel: std::sync::Mutex<
+        Option<(
+            hoh_agents::public_stream::Loss,
+            hoh_agents::public_stream::Backpressure,
+        )>,
+    >,
+    looks: std::sync::Mutex<Vec<Looked>>,
+}
+#[cfg(debug_assertions)]
+impl BusySeen {
+    /// The size of the attempt's raw stdout and stderr copies.
+    fn output(&self) -> Option<u64> {
+        let mut sizes = std::fs::read_dir(&self.logs)
+            .ok()?
+            .flatten()
+            .filter(|file| {
+                let name = file.file_name();
+                let name = name.to_string_lossy();
+                name.ends_with("stdout.jsonl") || name.ends_with("stderr.log")
+            })
+            .filter_map(|file| Some(file.metadata().ok()?.len()))
+            .peekable();
+        sizes.peek().is_some().then(|| sizes.sum())
+    }
 }
 #[cfg(debug_assertions)]
 impl hoh_app::host::HostHooks for BusySeen {
-    fn public_queue(&self, attempt: &str, loss: &hoh_agents::public_stream::Loss) {
+    fn public_queue(
+        &self,
+        attempt: &str,
+        loss: &hoh_agents::public_stream::Loss,
+        pressure: &hoh_agents::public_stream::Backpressure,
+    ) {
         if attempt == "PUBLIC-BUSY/attempt-1"
-            && let Ok(mut seen) = self.queue.lock()
+            && let Ok(mut channel) = self.channel.lock()
         {
-            *seen = Some(loss.clone());
+            *channel = Some((loss.clone(), pressure.clone()));
         }
     }
     fn watchdog_look(&self, attempt: &str, look: &hoh_app::host::WatchdogLook) {
         if attempt == "PUBLIC-BUSY/attempt-1"
             && let Ok(mut looks) = self.looks.lock()
         {
-            looks.push((*look, Instant::now()));
+            looks.push(Looked {
+                read: *look,
+                heard: Instant::now(),
+                output: self.output(),
+            });
         }
     }
 }
 
-/// What the rule makes of the watchdog's `looks` since the last one that saw new output (CR-028 section 5.1,
-/// docs/adr/ADR-022.md decision 19): the silence runs from there and stands still while storage blocks; the quiet time
-/// counts again from a look that found a tool or could not tell; the first look outside a block with `quiet` gone finds
-/// the attempt inactive. The place of the look that saw the output, of that first one, and the silence between them.
+/// From the shortest to the longest a duration can have been.
 #[cfg(debug_assertions)]
-fn first_inactive(
-    looks: &[(hoh_app::host::WatchdogLook, Instant)],
-    quiet: Duration,
-) -> Option<(usize, usize, Duration)> {
-    let open = || {
-        looks
-            .iter()
-            .map(|(look, _)| look)
-            .enumerate()
-            .filter(|(_, look)| !look.blocked.1)
-    };
-    let mut bytes = Some(0);
-    let mut output = None;
-    for (i, look) in open() {
-        if look.bytes.is_some() && look.bytes != bytes {
-            bytes = look.bytes;
-            output = Some(i);
+type Bounds = (Duration, Duration);
+
+/// How long storage blocked the channel between two instants, each known as a pair it lies in. `blocks` are the raw
+/// instants around taking and giving back each guard (the drain's, and a sender's that waits for room; together they are
+/// one block): the least is what the inner pairs cover, the most what the outer ones do.
+#[cfg(debug_assertions)]
+fn blocked_between(
+    blocks: &[hoh_agents::public_stream::BlockSeen],
+    from: (Instant, Instant),
+    to: (Instant, Instant),
+) -> Bounds {
+    let covered = |from: Instant, to: Instant, mut held: Vec<(Instant, Option<Instant>)>| {
+        held.sort();
+        let (mut sum, mut reached) = (Duration::ZERO, from);
+        for (taken, given_back) in held {
+            let (start, end) = (taken.max(reached), given_back.map_or(to, |at| at.min(to)));
+            if end > start {
+                sum += end - start;
+                reached = end;
+            }
         }
-    }
-    let output = output?;
-    let silent = |from: usize, to: usize| {
-        let (from, to) = (&looks[from].0, &looks[to].0);
-        (to.at - from.at).saturating_sub(to.blocked.0 - from.blocked.0)
+        sum
     };
-    let mut active = output;
-    for (i, look) in open().filter(|(i, _)| *i > output) {
-        if look.bytes.is_none() || look.no_tool == Some(false) {
+    let inner = blocks
+        .iter()
+        .map(|b| (b.taken.1, b.given_back.map(|g| g.0)));
+    let outer = blocks
+        .iter()
+        .map(|b| (b.taken.0, b.given_back.map(|g| g.1)));
+    (
+        covered(from.1, to.0, inner.collect()),
+        covered(from.0, to.1, outer.collect()),
+    )
+}
+
+/// Whether a block held during the whole of `look` (`Some(true)`), none touched it (`Some(false)`), or one began or
+/// ended in it.
+#[cfg(debug_assertions)]
+fn blocked_at(blocks: &[hoh_agents::public_stream::BlockSeen], look: &Looked) -> Option<bool> {
+    let (at, heard) = (look.read.at, look.heard);
+    if blocks
+        .iter()
+        .any(|b| b.taken.1 <= at && b.given_back.is_none_or(|g| heard <= g.0))
+    {
+        return Some(true);
+    }
+    blocks
+        .iter()
+        .all(|b| heard < b.taken.0 || b.given_back.is_some_and(|g| g.1 < at))
+        .then_some(false)
+}
+
+/// Every look read what was there: the size of the output between what the test found before and after it, the block as
+/// the raw instants of the guards have it, and since the look before it exactly what they leave of blocking.
+#[cfg(debug_assertions)]
+fn looks_read_what_was_there(looks: &[Looked], blocks: &[hoh_agents::public_stream::BlockSeen]) {
+    let mut before: Option<&Looked> = None;
+    for (i, look) in looks.iter().enumerate() {
+        let had = before.and_then(|b| b.output);
+        assert!(
+            had <= look.read.bytes && look.read.bytes <= look.output,
+            "look {i}: {had:?}, {look:?}"
+        );
+        assert_ne!(
+            look.read.tool,
+            Some(Some(true)),
+            "look {i}: this agent starts no tool"
+        );
+        if let Some(blocked) = blocked_at(blocks, look) {
+            assert_eq!(
+                look.read.blocked.1, blocked,
+                "look {i}: {look:?}, {blocks:?}"
+            );
+        }
+        let (from, was) = before.map_or_else(
+            || {
+                let start = blocks.iter().map(|b| b.taken.0).min();
+                let start = start.unwrap_or(look.read.at).min(look.read.at);
+                ((start, start), Duration::ZERO)
+            },
+            |b| ((b.read.at, b.heard), b.read.blocked.0),
+        );
+        let (least, most) = blocked_between(blocks, from, (look.read.at, look.heard));
+        let taken = look.read.blocked.0.saturating_sub(was);
+        assert!(
+            least <= taken && taken <= most,
+            "look {i} took {taken:?} for blocking since the one before it, there were {least:?} to {most:?}"
+        );
+        before = Some(look);
+    }
+}
+
+/// What the rule makes of `looks` (CR-028 section 5.1, docs/adr/ADR-022.md decision 19), worked out from their instants
+/// and the raw instants of the blocks alone: the silence runs from the look that saw the output last and stands still
+/// while storage blocks; the quiet time counts again from a look that could not tell; the first look outside a block
+/// with `quiet` gone finds the attempt inactive, until its output grows again. For each such episode the look that saw
+/// the output, and the silence at every look that may be that first one (more than one only where `quiet` falls within
+/// the bounds). `open` says of each look whether it was outside a block.
+#[cfg(debug_assertions)]
+fn episodes(
+    looks: &[Looked],
+    blocks: &[hoh_agents::public_stream::BlockSeen],
+    open: &[bool],
+    quiet: Duration,
+) -> Vec<(usize, Vec<Bounds>)> {
+    let silence = |from: usize, to: usize| {
+        let (from, to) = (&looks[from], &looks[to]);
+        let (least, most) =
+            blocked_between(blocks, (from.read.at, from.heard), (to.read.at, to.heard));
+        let passed = to.read.at - from.read.at;
+        (passed.saturating_sub(most), passed.saturating_sub(least))
+    };
+    let mut found: Vec<(usize, Vec<Bounds>)> = Vec::new();
+    let mut size = Some(0);
+    let (mut active, mut waits) = (0, false);
+    for (i, look) in looks.iter().enumerate().filter(|(i, _)| open[*i]) {
+        if look.read.bytes.is_some() && look.read.bytes != size {
+            size = look.read.bytes;
+            // Output that goes on before anything was found belongs to the same episode.
+            if found.last().is_some_and(|(_, first)| first.is_empty()) {
+                found.pop();
+            }
+            found.push((i, Vec::new()));
+            (active, waits) = (i, true);
+            continue;
+        }
+        let Some((output, first)) = found.last_mut().filter(|_| waits) else {
+            continue;
+        };
+        if look.read.bytes.is_none() || look.read.tool == Some(None) {
             active = i;
         }
-        if silent(active, i) >= quiet {
-            return Some((output, i, silent(output, i)));
+        let (least, most) = silence(active, i);
+        if most >= quiet {
+            first.push(silence(*output, i));
         }
+        waits = least < quiet;
     }
-    None
+    found
+}
+
+/// The committed `events` (`attempt.inactive`, in order) are the episodes the rule makes of `looks`: as many, each found
+/// by the first look that could and with the silence there was. Where a block began or ended within a look, that look may
+/// have been on either side of it. For each episode the look that saw its output.
+#[cfg(debug_assertions)]
+fn inactive_as_the_rule_has_it(
+    looks: &[Looked],
+    blocks: &[hoh_agents::public_stream::BlockSeen],
+    quiet: Duration,
+    events: &[Value],
+) -> R<Vec<usize>> {
+    let known: Vec<Option<bool>> = looks.iter().map(|l| blocked_at(blocks, l)).collect();
+    let either: Vec<usize> = (0..looks.len()).filter(|i| known[*i].is_none()).collect();
+    if either.len() > 8 {
+        return Err(format!("{} looks met the edge of a block", either.len()).into());
+    }
+    let since = |event: &Value| event["since_ms"].as_u64().map(u128::from);
+    let mut tried = Vec::new();
+    for sides in 0..1usize << either.len() {
+        let open: Vec<bool> = (0..looks.len())
+            .map(|i| match either.iter().position(|e| *e == i) {
+                Some(bit) => sides >> bit & 1 == 1,
+                None => known[i] == Some(false),
+            })
+            .collect();
+        let found = episodes(looks, blocks, &open, quiet);
+        if found.len() == events.len()
+            && found.iter().zip(events).all(|((_, first), event)| {
+                first.iter().any(|(least, most)| {
+                    Some(least.as_millis()) <= since(event)
+                        && since(event) <= Some(most.as_millis())
+                })
+            })
+        {
+            return Ok(found.into_iter().map(|(output, _)| output).collect());
+        }
+        tried.push(found);
+    }
+    Err(format!("the rule finds {tried:?} (the look of the output, the silence at the first look), not {events:?}").into())
 }
 
 #[derive(Debug, Default)]
@@ -568,6 +755,8 @@ struct PublicBusy {
     /// How long the next refusal is held back, in milliseconds, and when each since then was given.
     late: std::sync::atomic::AtomicU64,
     refused: std::sync::Mutex<Vec<Instant>>,
+    /// When each public commit was let through since then.
+    accepted: std::sync::Mutex<Vec<Instant>>,
     /// The host's looks and an output size: the refusal held back waits for the look that saw more than it first.
     #[cfg(debug_assertions)]
     grown: std::sync::Mutex<Option<(std::sync::Arc<BusySeen>, Option<u64>)>>,
@@ -597,7 +786,7 @@ impl hoh_core::persistence::FaultHooks for PublicBusy {
                     && seen
                         .looks
                         .lock()
-                        .is_ok_and(|l| l.last().is_none_or(|(look, _)| look.bytes <= was))
+                        .is_ok_and(|l| l.last().is_none_or(|look| look.read.bytes <= was))
                 {
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -612,6 +801,11 @@ impl hoh_core::persistence::FaultHooks for PublicBusy {
                 "public stream fault injection".into(),
             ))
         } else {
+            if self.public.load(std::sync::atomic::Ordering::SeqCst)
+                && let Ok(mut accepted) = self.accepted.lock()
+            {
+                accepted.push(Instant::now());
+            }
             Ok(())
         }
     }
@@ -672,7 +866,13 @@ signal.pause()
         config.watchdog.every = Duration::from_millis(50);
         config.store.faults = faults.clone();
         #[cfg(debug_assertions)]
-        let seen = Arc::new(BusySeen::default());
+        let seen = Arc::new(BusySeen {
+            logs: world
+                .project()
+                .join(".hoh/attempts/PUBLIC-BUSY%2Fattempt-1"),
+            channel: std::sync::Mutex::default(),
+            looks: std::sync::Mutex::default(),
+        });
         #[cfg(debug_assertions)]
         {
             config.hooks = seen.clone();
@@ -684,7 +884,7 @@ signal.pause()
             let until=Instant::now()+Duration::from_secs(10);
             while faults.seen.load(Ordering::SeqCst)==0 {if Instant::now()>until{return Err("no real public persistence attempt".into());}tokio::time::sleep(Duration::from_millis(10)).await;}
             #[cfg(debug_assertions)]
-            let account=seen.queue.lock().map_err(|e|e.to_string())?.clone().ok_or("no queue account")?;
+            let (account,pressure)=seen.channel.lock().map_err(|e|e.to_string())?.clone().ok_or("no queue account")?;
             #[cfg(debug_assertions)]
             let (mut most,mut bytes)=(0u64,0u64);
             let longer_than_quiet=Instant::now()+Duration::from_millis(1500);
@@ -715,10 +915,11 @@ signal.pause()
                 let diagnosed=query(&project,&format!("SELECT coalesce(max(seq),0) {backpressure}"))?;
                 #[cfg(debug_assertions)]
                 {
-                    let was=seen.looks.lock().map_err(|e|e.to_string())?.iter().rev().find_map(|(look,_)|look.bytes);
+                    let was=seen.looks.lock().map_err(|e|e.to_string())?.iter().rev().find_map(|look|look.read.bytes);
                     *faults.grown.lock().map_err(|e|e.to_string())?=Some((seen.clone(),was));
                 }
                 faults.refused.lock().map_err(|e|e.to_string())?.clear();
+                faults.accepted.lock().map_err(|e|e.to_string())?.clear();
                 faults.late.store(300,Ordering::SeqCst);faults.busy.store(true,Ordering::SeqCst);
                 let sent=Instant::now();std::fs::write(&more,"")?;
                 let limit=sent+Duration::from_secs(10);
@@ -727,38 +928,61 @@ signal.pause()
                     if Instant::now()>limit {return Err("the second frame met no Busy".into());}
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 };
-                tokio::time::sleep_until((refused+quiet+Duration::from_millis(200)).into()).await;
+                // Storage accepts again once it has refused for longer than the quiet time, from the second refusal on
+                // (the drain was blocked by then): waited for as a fact, however far apart the retries come.
+                let limit=Instant::now()+Duration::from_secs(20);
+                loop {
+                    let refusals=faults.refused.lock().map_err(|e|e.to_string())?.clone();
+                    let span=refusals.last().zip(refusals.get(1)).map(|(last,second)|*last-*second);
+                    if span>Some(quiet) {break;}
+                    if Instant::now()>limit {return Err(format!("storage refused {} times over {span:?} in 20 s, never for longer than the quiet time {quiet:?}",refusals.len()).into());}
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
                 assert_eq!(query(&project,&watchdog_events("PUBLIC-BUSY/attempt-1","attempt.inactive"))?,"1","the block is longer than quiet and is not silence");
                 let released=Instant::now();faults.busy.store(false,Ordering::SeqCst);
                 super::until(&project,&watchdog_events("PUBLIC-BUSY/attempt-1","attempt.inactive"),"2",Duration::from_secs(10)).await?;
                 let after=released.elapsed();
-                let left=quiet.saturating_sub(refused-sent);
-                assert!(after+Duration::from_millis(100)>=left,"inactive {after:?} after the release, {left:?} of the quiet time were left");
                 // The committed event's own numbers: never before the quiet time, whatever the clock of this test says.
                 let events=attempt_events(&project,"PUBLIC-BUSY/attempt-1","attempt.inactive")?;
-                let [_,event]=&events[..] else {return Err(format!("not two episodes: {events:?}").into());};
-                assert_eq!((&event["episode"],&event["quiet_ms"]),(&json!(2),&json!(1000)),"{event}");
-                assert!(event["since_ms"].as_u64()>=Some(1000),"{event}");
-                // The block as it was committed, between what the test's own refusals bound: the drain was blocked from
-                // before the second of them, and not before the first.
+                for (episode,event) in (1..).zip(&events) {
+                    assert_eq!((&event["episode"],&event["quiet_ms"]),(&json!(episode),&json!(1000)),"{event}");
+                    assert!(event["since_ms"].as_u64()>=Some(1000),"{event}");
+                }
+                assert_eq!(events.len(),2,"{events:?}");
+                // The block as it was committed, between what the test's own faults bound: the drain was blocked from
+                // before the second refusal until after the commit that was let through.
                 let of_the_block=format!("{backpressure} AND seq>{diagnosed}");
                 super::until(&project,&format!("SELECT count(*) {of_the_block}"),"1",Duration::from_secs(10)).await?;
                 let committed=query(&project,&format!("SELECT json_extract(payload_json,'$.blocked_ms') {of_the_block}"))?.parse::<u64>()?;
                 let refusals=faults.refused.lock().map_err(|e|e.to_string())?.clone();
-                let [first,second,..,last]=&refusals[..] else {return Err(format!("{} refusals",refusals.len()).into());};
-                let at_least=*last-*second;
-                assert!(at_least>=quiet&&u128::from(committed)>=at_least.as_millis()&&u128::from(committed)<=first.elapsed().as_millis(),"blocked {committed} ms, refused for {at_least:?}");
-                // And the first look that could find it: later is a quiet time counted again, earlier one cut short.
+                let accepted=*faults.accepted.lock().map_err(|e|e.to_string())?.first().ok_or("no public commit after the block")?;
+                let [_,second,..]=&refusals[..] else {return Err(format!("{} refusals",refusals.len()).into());};
+                let at_least=accepted-*second;
+                assert!(u128::from(committed)>=at_least.as_millis(),"blocked {committed} ms, it was at least {at_least:?}");
+                // The raw instants of that block: the test's own faults bound them, and they the committed duration.
+                // Then every look, and with them each event, against those instants.
                 #[cfg(debug_assertions)]
                 {
+                    let first=&refusals[0];
+                    let blocks=pressure.blocks();
+                    let of_it:Vec<_>=blocks.iter().filter(|b|b.taken.1>*first).collect();
+                    let [block]=&of_it[..] else {return Err(format!("not one block after the refusal: {of_it:?}").into());};
+                    let given_back=block.given_back.ok_or("the block never ended")?;
+                    assert!(block.taken.0>=*first&&block.taken.1<=*second&&given_back.0>=accepted,"{block:?}, refused from {first:?} and {second:?}, accepted {accepted:?}");
+                    let at_most=given_back.1-block.taken.0;
+                    assert!(u128::from(committed)<=at_most.as_millis(),"blocked {committed} ms, it was at most {at_most:?}");
                     let looks=seen.looks.lock().map_err(|e|e.to_string())?.clone();
-                    let (output,fired,silence)=first_inactive(&looks,quiet).ok_or_else(||format!("no look could find it: {looks:?}"))?;
-                    let (from,(to,heard))=(looks[output].0,looks[fired]);
-                    assert_eq!(event["since_ms"].as_u64().map(u128::from),Some(silence.as_millis()),"{event}, the looks from its output on: {:?}",&looks[output..]);
-                    let blocked=to.blocked.0-from.blocked.0;
-                    assert!(blocked>=at_least&&blocked<=heard-*first,"the looks took {blocked:?} for the block, refused for {at_least:?}");
-                    assert!(*first-from.at>=Duration::from_millis(300),"part of the quiet time had run before the block");
+                    looks_read_what_was_there(&looks,&blocks);
+                    let outputs=inactive_as_the_rule_has_it(&looks,&blocks,quiet,&events)?;
+                    let output=looks[*outputs.last().ok_or("no episode")?].read.at;
+                    assert!(output>=sent&&*first-output>=Duration::from_millis(300),"part of the quiet time had run before the block");
                 }
+                let left=quiet.saturating_sub(refused-sent);
+                assert!(after+Duration::from_millis(100)>=left,"inactive {after:?} after the release, {left:?} of the quiet time were left");
+            } else {
+                // Blocked all this time: the looks say so, and none found anything.
+                #[cfg(debug_assertions)]
+                looks_read_what_was_there(&seen.looks.lock().map_err(|e|e.to_string())?.clone(),&pressure.blocks());
             }
             let revision=query(&project,&format!("SELECT revision FROM runs WHERE run_id='{run}'"))?.parse::<i64>()?;
             let(status,answer)=common::fresh(json!(revision),|revision|{let body=json!({"schema_version":"1.0","command_id":"cancel-public","idempotency_key":"cancel-public","expected_revision":revision,"kind":"CancelRun","run_id":run,"payload":{"reason":"stop fixture"}});let host=&host;async move{exchange(host,"POST","/v1/commands",Some(&body)).await}}).await?;

@@ -6,8 +6,9 @@ use super::*;
 /// segment, a native identity and an event belong to it).
 const KEPT: &str = "KEPT_BEFORE_THE_CUT";
 
-fn cut_body() -> String {
-    "CUT_AT_ITS_COMMIT 行\n".repeat(2000)
+/// The cut block of `task`: each task's is its own, so that its object says which request was cut.
+fn cut_body(task: &str) -> String {
+    format!("{task}_AT_ITS_COMMIT 行\n").repeat(2000)
 }
 
 /// How the reconcile ends an attempt that had started and has no observed result when its host was killed
@@ -29,7 +30,7 @@ fn sealed(project: &Path, body: &str) -> R<bool> {
     }
 }
 
-fn agents(bin: &Path, body: &str) -> R {
+fn agents(bin: &Path) -> R {
     use std::os::unix::fs::PermissionsExt as _;
     let help = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -37,7 +38,9 @@ fn agents(bin: &Path, body: &str) -> R {
     );
     let d = bin.join("claude.d");
     std::fs::create_dir_all(&d)?;
-    std::fs::write(d.join("cut"), body)?;
+    for task in ["CUT-BEFORE", "CUT-AFTER"] {
+        std::fs::write(d.join(format!("cut-{task}")), cut_body(task))?;
+    }
     std::fs::write(
         d.join("turn.py"),
         r#"import json,os,signal,sys,time
@@ -47,7 +50,7 @@ def text(n,body): send({'type':'assistant','uuid':n,'session_id':'cut','message'
 send({'type':'system','subtype':'init','session_id':'cut','model':'fixture'})
 text('kept','KEPT_BEFORE_THE_CUT')
 while not os.path.exists(f'{d}/go-{task}'): time.sleep(.005)
-text('cut',open(f'{d}/cut').read())
+text('cut',open(f'{d}/cut-{task}').read())
 signal.pause()
 "#,
     )?;
@@ -100,8 +103,7 @@ fn test_011_05_a_public_part_cut_at_its_commit_is_whole_or_a_gap_after_the_resta
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(project.join(".hoh"))?;
     std::fs::create_dir_all(&bin)?;
-    let body = cut_body();
-    agents(&bin, &body)?;
+    agents(&bin)?;
     std::fs::write(
         project.join(".hoh/config.toml"),
         MODEL_TEAM.replace(
@@ -127,6 +129,7 @@ fn test_011_05_a_public_part_cut_at_its_commit_is_whole_or_a_gap_after_the_resta
         ("CUT-AFTER", "qa", "Public:Committed"),
     ] {
         let attempt = format!("{task}/attempt-1");
+        let body = cut_body(task);
         let host = start_child(
             &project,
             &[
@@ -182,19 +185,15 @@ fn test_011_05_a_public_part_cut_at_its_commit_is_whole_or_a_gap_after_the_resta
         let before = public(&project, &attempt)?;
         assert_eq!(messages(&before[0])[0]["text"], KEPT, "{before:?}");
         let committed = task == "CUT-AFTER";
-        assert_eq!(
-            sealed(&project, &body)?,
-            committed,
-            "{task}: before the cut"
-        );
+        assert!(!sealed(&project, &body)?, "{task}: before the cut");
         // From here the next lone public part ends the host, at its commit.
         std::fs::write(armed(task), "")?;
         std::fs::write(bin.join(format!("claude.d/go-{task}")), "")?;
         let (status, stderr) = wait(host, limit)?;
         assert_eq!(status.signal(), Some(9), "{task}: {stderr}");
         let cut = public(&project, &attempt)?;
-        // The request it ended at carried the cut block: a large body's object is sealed before its rows commit, and that
-        // of the first cut is there without a row.
+        // The request it ended at carried the cut block: a large body's object is sealed before its rows commit, so it is
+        // there without a row when the cut came first.
         assert!(sealed(&project, &body)?, "{task}: another request was cut");
         for (part, (was, is)) in ["event", "identity", "segment"]
             .iter()
