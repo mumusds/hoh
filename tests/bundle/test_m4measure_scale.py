@@ -32,7 +32,7 @@ class T10S4Explain(unittest.TestCase):
         ran = {name: self.register[name] for name in real['plans']}
         encoded = json.dumps(ran, sort_keys=True, separators=(',', ':')).encode()
         self.assertEqual(hashlib.sha256(encoded).hexdigest(), real['register_sha256'])
-        # The delivered texts' statements came with M4-T07 S5b, after that run: SQLite's plans of them on the shipped schema
+        # The delivered texts' statements came with M4-T07 S5b, after that run: the engine's plans of them on the shipped schema
         # (contracts/sql), where the 13 have the real run's plans too.
         self.assertEqual(sorted(self.register), sorted([*real['plans'], *real['schema_plans']]))
         self.plans = {}
