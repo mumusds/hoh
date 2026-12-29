@@ -10,6 +10,25 @@ fn cut_body() -> String {
     "CUT_AT_ITS_COMMIT 行\n".repeat(2000)
 }
 
+/// How the reconcile ends an attempt that had started and has no observed result when its host was killed
+/// (docs/adr/ADR-022.md decision 17); its gap names that as the reason.
+const ENDED: &str = "UNKNOWN_EFFECT";
+
+/// Whether `body` (less than a segment) is sealed as an object of the project.
+fn sealed(project: &Path, body: &str) -> R<bool> {
+    use sha2::Digest as _;
+    let sha256: String = sha2::Sha256::digest(body.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let object = hoh_core::objects::relative_path(&sha256);
+    match std::fs::read(project.join(object)) {
+        Ok(bytes) => Ok(bytes == body.as_bytes()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn agents(bin: &Path, body: &str) -> R {
     use std::os::unix::fs::PermissionsExt as _;
     let help = concat!(
@@ -162,13 +181,21 @@ fn test_011_05_a_public_part_cut_at_its_commit_is_whole_or_a_gap_after_the_resta
         );
         let before = public(&project, &attempt)?;
         assert_eq!(messages(&before[0])[0]["text"], KEPT, "{before:?}");
+        let committed = task == "CUT-AFTER";
+        assert_eq!(
+            sealed(&project, &body)?,
+            committed,
+            "{task}: before the cut"
+        );
         // From here the next lone public part ends the host, at its commit.
         std::fs::write(armed(task), "")?;
         std::fs::write(bin.join(format!("claude.d/go-{task}")), "")?;
         let (status, stderr) = wait(host, limit)?;
         assert_eq!(status.signal(), Some(9), "{task}: {stderr}");
         let cut = public(&project, &attempt)?;
-        let committed = task == "CUT-AFTER";
+        // The request it ended at carried the cut block: a large body's object is sealed before its rows commit, and that
+        // of the first cut is there without a row.
+        assert!(sealed(&project, &body)?, "{task}: another request was cut");
         for (part, (was, is)) in ["event", "identity", "segment"]
             .iter()
             .zip(before.iter().zip(&cut))
@@ -226,17 +253,19 @@ fn test_011_05_a_public_part_cut_at_its_commit_is_whole_or_a_gap_after_the_resta
             (
                 &gap["payload"]["complete"],
                 &gap["payload"]["current"],
-                &gap["payload"]["role"]
+                &gap["payload"]["role"],
+                &gap["payload"]["reason"],
             ),
-            (&json!(false), &json!(false), &json!(role)),
+            (&json!(false), &json!(false), &json!(role), &json!(ENDED)),
             "{gap}"
         );
-        assert_ne!(
+        assert_eq!(
             query(
                 &db(&project),
                 &format!("SELECT state FROM attempts WHERE attempt_id='{attempt}'")
             )?,
-            "SETTLED"
+            ENDED,
+            "{task}"
         );
         let said = messages(&after[0]);
         assert_eq!(said.len(), 1 + usize::from(committed), "{after:?}");

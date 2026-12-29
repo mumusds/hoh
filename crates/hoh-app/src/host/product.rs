@@ -41,6 +41,9 @@ pub struct ProductExecutor {
     keeping: Option<KeepingHook>,
     /// A test's call as each turn is about to be prepared; the product has none.
     preparing: Option<PreparingHook>,
+    /// A test's look at the agent as each prepare read it; the product has none.
+    #[cfg(debug_assertions)]
+    prepared: Option<PreparedHook>,
     /// Set once the host stops ([`Executor::stop`]): a turn that ends after it has nothing done for it here.
     stopping: tokio::sync::watch::Sender<bool>,
     /// The task that waits for each turn's end and keeps its raw logs, until the host stops.
@@ -92,6 +95,23 @@ impl std::fmt::Debug for PreparingHook {
     }
 }
 
+/// Called with (attempt id, the agent as its prepare read it from the registry) before that prepare checks it (a
+/// test's: AC-011-05 sees the compat judgement of the very prepare apart from what refused it).
+#[cfg(debug_assertions)]
+pub type PreparedSeen = Arc<dyn Fn(&str, &Current) + Send + Sync>;
+
+/// A [`PreparedSeen`] the executor holds.
+#[cfg(debug_assertions)]
+#[derive(Clone)]
+struct PreparedHook(PreparedSeen);
+
+#[cfg(debug_assertions)]
+impl std::fmt::Debug for PreparedHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PreparedHook")
+    }
+}
+
 /// A [`KeySeen`] the executor holds.
 #[derive(Clone)]
 struct KeyHook(KeySeen);
@@ -122,6 +142,8 @@ impl ProductExecutor {
             reread_stats: None,
             keeping: None,
             preparing: None,
+            #[cfg(debug_assertions)]
+            prepared: None,
             stopping: tokio::sync::watch::Sender::new(false),
             watchers: Mutex::default(),
             resources: None,
@@ -186,6 +208,14 @@ impl ProductExecutor {
     #[doc(hidden)]
     pub fn with_preparing(mut self, hook: PreparingSeen) -> ProductExecutor {
         self.preparing = Some(PreparingHook(hook));
+        self
+    }
+
+    /// The executor calling `hook` with (attempt id, the agent as the registry gave it) in each prepare, before its checks.
+    #[doc(hidden)]
+    #[cfg(debug_assertions)]
+    pub fn with_prepared(mut self, hook: PreparedSeen) -> ProductExecutor {
+        self.prepared = Some(PreparedHook(hook));
         self
     }
 
@@ -1069,6 +1099,10 @@ impl ProductExecutor {
                 ));
             }
         };
+        #[cfg(debug_assertions)]
+        if let Some(PreparedHook(hook)) = &self.prepared {
+            hook(&work.attempt_id, &current);
+        }
         let usable = check(work, agent, &current)?;
         // The supervision turn runs in the read-only workspace profile, no other (docs/adr/ADR-032.md decision 2); its
         // agent must be granted it now, else it is refused by the source the registry names (decision 4, -201).

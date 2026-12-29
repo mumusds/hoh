@@ -246,6 +246,19 @@ fn commander_base() -> Option<PathBuf> {
     Some(state.join("hoh/commander"))
 }
 
+/// What one look of an attempt's inactivity watchdog read ([`HostHooks::watchdog_look`]).
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy)]
+pub struct WatchdogLook {
+    pub at: std::time::Instant,
+    /// The size of its output (`None`: cannot tell).
+    pub bytes: Option<u64>,
+    /// How long local storage has blocked its public channel in all, and whether it does now.
+    pub blocked: (std::time::Duration, bool),
+    /// Whether no tool process was found; `None` when the look did not ask.
+    pub no_tool: Option<bool>,
+}
+
 /// The host's fault injection points (REQ-036, CR-006, approved by the project owner): the product's
 /// implementation, [`NoHostFaults`], does nothing; implementations that make faults are test code, passed in process
 /// through [`HostConfig::hooks`].
@@ -260,6 +273,11 @@ pub trait HostHooks: Send + Sync + std::fmt::Debug {
     /// implementation reads the queue's peaks from it).
     #[cfg(debug_assertions)]
     fn public_queue(&self, _attempt_id: &str, _loss: &hoh_agents::public_stream::Loss) {}
+
+    /// A look of an attempt's inactivity watchdog, after it judged and before what it found is recorded (AC-011-05: a
+    /// test's implementation works out from the looks which one could first find the quiet time over).
+    #[cfg(debug_assertions)]
+    fn watchdog_look(&self, _attempt_id: &str, _look: &WatchdogLook) {}
 
     /// After a command committed, before its response is sent (AC-041-04: a test's implementation drops the
     /// connection here).
