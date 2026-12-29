@@ -6090,8 +6090,9 @@ def cmd_collect(a):
         summary=json.loads((ev/'m4-measurements.json').read_text())
         self.assertEqual(summary['phases'][0]['status'],'PASS')
         self.assertEqual(summary['phases'][0]['selector'],['--test','*'])
-        # Every debug name of derive.REQUIRED: 20 with T10's (S4), and 25 since TEST-015-03 is delivered (M4-T07 S5b).
-        self.assertEqual(summary['phases'][0]['tests']['count'],45)
+        # Every debug name of derive.REQUIRED: 20 with T10's (S4), and 25 since TEST-015-03 is delivered (M4-T07 S5b),
+        # and TEST-012-01's own mismatch case (M4-T04).
+        self.assertEqual(summary['phases'][0]['tests']['count'],46)
         results=map(json.loads,(ev/'test-results.jsonl').read_text().splitlines())
         blocks=[r for r in results if r['name'].startswith('m4_measure::test_012_01_blocks_')]
         self.assertEqual([(r['status'],json.loads(r['detail'])['reason']) for r in blocks],
@@ -6856,6 +6857,7 @@ class S0DeriveUnchanged(unittest.TestCase):
               ('TEST-012-01','t05::test_012_01_eight_kinds_product_pty_retained_bounds_and_draft','PASS',None),
               ('TEST-012-01','t05::test_012_01_t05_driver_captures_replays_and_restores_socket','PASS',None),
               ('TEST-012-01','t05::test_012_01_seventh_role_and_eight_product_blocks','PASS',None),
+              ('TEST-012-01','test_012_01_env_mismatch_skipped_78','PASS',None),
               *(('TEST-015-03',n,'PASS',None) for n in DELIVERED_015_03),
               *((t,n,'PASS',None) for t,names in T10_DEBUG.items() for n in names),
               ('TEST-064-05','m4_measure::test_064_05_sse_fast[service]','PASS',None),

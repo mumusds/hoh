@@ -1853,6 +1853,12 @@ fn test_064_05_env_mismatch_skipped_78() -> R {
     r1_fixture("mismatch")
 }
 
+/// TEST-012-01's own rows on a machine that is not the reference (AC-012-01 「环境不符SKIPPED诊断/退出78」).
+#[test]
+fn test_012_01_env_mismatch_skipped_78() -> R {
+    r1_fixture("mismatch-t05")
+}
+
 /// M4T03R-600: missing fixture ends work before either later workload starts; teardown still seals the failure.
 #[test]
 fn m4_fixture_verify_fail_ends_the_work() -> R {

@@ -25,7 +25,8 @@ REQUIRED = {
         't05::test_012_01_parametric_block_producer_markers_and_frame_bounds',
         't05::test_012_01_eight_kinds_product_pty_retained_bounds_and_draft',
         't05::test_012_01_t05_driver_captures_replays_and_restores_socket',
-        't05::test_012_01_seventh_role_and_eight_product_blocks'],
+        't05::test_012_01_seventh_role_and_eight_product_blocks',
+        'test_012_01_env_mismatch_skipped_78'],
         'release': [['blocks_' + kind, 't05-blocks'] for kind in T05_KINDS]},
     'TEST-015-03': {'owner': 'M4-T07', 'debug': ['test_015_03_' + name for name in (
         'a_later_session_of_an_attempt_moves_no_delivered_text_at_its_h',

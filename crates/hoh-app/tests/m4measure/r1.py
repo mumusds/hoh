@@ -61,6 +61,25 @@ def mismatch(root):
     failed = dict(debug[0], status='FAIL')
     merged, code = admission.merge([failed], list(derive.REQUIRED), verdict={'status': 'MISMATCH'})
     assert code == 1 and merged[0] == failed
+    return rows
+
+
+def mismatch_t05(root):
+    """AC-012-01: another environment is no result of the eight kinds. Each row of TEST-012-01, the debug tests that
+    passed and the eight release rows, is SKIPPED with the reason and what differs, never PASS and never left out."""
+    rows = [r for r in mismatch(root) if r['test_id'] == 'TEST-012-01']
+    kinds = ('message', 'task', 'tool', 'diff', 'test', 'evidence', 'decision', 'handoff')
+    names = [r['name'] for r in rows]
+    release = [f'm4_measure::test_012_01_blocks_{kind}[t05-blocks]' for kind in kinds]
+    assert sorted(n for n in names if n.startswith('m4_measure::')) == sorted(release), names
+    debug = [r for r in rows if not r['name'].startswith('m4_measure::')]
+    assert 'test_012_01_env_mismatch_skipped_78' in names and len(debug) == 5, names
+    for row in rows:
+        detail = json.loads(row['detail'])
+        assert row['status'] == 'SKIPPED', row
+        assert detail['reason'] == 'REFERENCE_ENV_MISMATCH' and detail['mismatch_count'] == 1, row
+        assert detail['keys'] == ['cpu_model'], row
+    assert all(json.loads(r['detail'])['was'] == 'PASS' for r in debug), debug
 
 
 def phase_inner(root):
@@ -142,5 +161,5 @@ def wrapped(root, mode):
 
 if __name__ == '__main__':
     mode, root = sys.argv[1], Path(sys.argv[2])
-    {'collector':collector,'mismatch':mismatch,'phase-inner':phase_inner,'teardown-inner':teardown_inner,
+    {'collector':collector,'mismatch':mismatch,'mismatch-t05':mismatch_t05,'phase-inner':phase_inner,'teardown-inner':teardown_inner,
      'phase':lambda r:wrapped(r,'phase-inner'),'teardown':lambda r:wrapped(r,'teardown-inner')}[mode](root)
