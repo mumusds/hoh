@@ -5295,16 +5295,29 @@ impl Blocks {
                 room.rows.max(1),
             )));
         }
-        // An evidence whose file could not be read is no result: its row of kind and check then goes without the outcome
-        // that was recorded (AC-012-03 「无PASS/空成功」).
-        let said = |line: &str| match line.rsplit_once('，') {
-            Some((named, _outcome)) if error.is_some() && line.starts_with("kind ") => {
-                format!("  {named}")
-            }
-            _ => format!("  {line}"),
+        // A block whose own body could not be read is no result, of whatever kind (AC-012-03 「无PASS/空成功」): none of
+        // its lines then says an outcome. It is the last part of the line that names a check (`…，check <id>，<outcome>`)
+        // and what follows the TEST id in an observation; a line that counts observations (`… 条…`) says none.
+        let said = |line: &str| {
+            let mut words = line.splitn(3, ' ');
+            let named = match (words.next(), words.next(), words.next()) {
+                _ if error.is_none() => None,
+                (Some("观测"), Some(test), Some(status)) if !status.contains('条') => {
+                    Some(format!("观测 {test}"))
+                }
+                (Some("kind" | "evidence"), ..) if line.contains("，check ") => {
+                    line.rsplit_once('，').map(|(named, _)| named.to_owned())
+                }
+                _ => None,
+            };
+            format!("  {}", named.as_deref().unwrap_or(line))
         };
         let mut rows: Vec<String> = fact.identity.iter().map(|l| said(l)).collect();
-        rows.extend(self.observed_rows(block_id, fact, observed, dot));
+        rows.extend(
+            self.observed_rows(block_id, fact, observed, dot)
+                .iter()
+                .map(|l| said(l.strip_prefix("  ").unwrap_or(l))),
+        );
         if self.big(block_id) {
             // M4-T05 S5b-2 (lead ruling Q1): one window of the body at a time, in the one 4 MiB ledger. The window
             // asked for is named before it is read too: the line takes the same rows then (L6).
