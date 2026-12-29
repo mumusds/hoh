@@ -1346,7 +1346,7 @@ fn test_012_03_copy_65kib_unwritable_dir_and_removed_ignore_rule() -> R {
     let files = fixture.exports()?;
     assert_eq!(files.len(), 1, "{files:?}");
     let bytes = std::fs::read(&files[0])?;
-    assert_eq!(bytes.len(), text.len());
+    assert_eq!(bytes.len(), 66_560, "65 KiB, whole and exactly");
     assert_eq!(sha256(&bytes), want, "the copy is the public plain text");
 
     // `.hoh/exports` unwritable: no success line, no file.
