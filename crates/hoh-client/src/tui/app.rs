@@ -2714,6 +2714,8 @@ impl App {
             in_flight: false,
         };
         self.pending_inputs_page = None;
+        #[cfg(debug_assertions)]
+        crate::debug_hold::inputs(requested_watermark, page);
         true
     }
 
@@ -2740,6 +2742,8 @@ impl App {
             .next_cursor
             .clone()
             .filter(|next| next.as_str() != req.cursor.as_str());
+        #[cfg(debug_assertions)]
+        crate::debug_hold::inputs(req.watermark, page);
         // PageUp admitted older inputs *above* an already visible
         // dialogue. Only new events below that dialogue should shift
         // its distance from the tail. Keep any unapplied SSE growth.

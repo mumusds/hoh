@@ -3798,6 +3798,7 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
         let output = pty.output();
         let mut frames = pty::frames(&output, wide, rows, 120)?;
         assert!(!frames.is_empty(), "no frame at 120 columns");
+        never_back(frames.iter().map(String::as_str))?;
         for cols in [180u16, 160] {
             frames.extend(pty::frames(&output[..wide], 0, rows, cols)?);
         }
@@ -4379,6 +4380,350 @@ fn modes_on(frame: &str) -> R<[String; 3]> {
     Ok([top.trim().to_owned(), first(status), first(bottom)])
 }
 
+/// Over the frames of one interval, in the order they were drawn: the number of the last event read (bottom bar) and the
+/// snapshot's H are never lower than on the frame before, and once there they stay.
+fn never_back<'a>(frames: impl IntoIterator<Item = &'a str>) -> R {
+    let mut last = (None, None);
+    for (at, frame) in frames.into_iter().enumerate() {
+        let now = (status_seq(frame), watermark_on(frame));
+        if now.0 < last.0 || now.1 < last.1 {
+            return Err(format!("frame {at} says {now:?} after {last:?}:\n{frame}").into());
+        }
+        last = now;
+    }
+    Ok(())
+}
+
+/// AC-010-02's mode on every one of `frames`, each with the byte it ended before, in every place that says it: BUILD
+/// alone until the 202 was passed on (at the byte `accepted`), BUILD and the pending PLAN at the latest once the request's
+/// event (#`requested`) is read, PLAN alone from the frame on that has read the committed change (#`changed`) and on
+/// none before it. From the first PLAN on it is PLAN, whatever a later frame says it has read, and none has read less.
+fn modes_as_read(frames: &[(usize, String)], accepted: usize, requested: i64, changed: i64) -> R {
+    let (mut pending, mut effect) = (0, 0);
+    for (at, (drawn, frame)) in frames.iter().enumerate() {
+        let read_to = status_seq(frame).max(watermark_on(frame));
+        let modes = modes_on(frame)?;
+        let want = if effect > 0 || read_to >= Some(changed) {
+            effect += 1;
+            ["PLAN"; 3]
+        } else if pending > 0
+            || status_seq(frame) >= Some(requested)
+            || *drawn > accepted && modes[0] != "BUILD"
+        {
+            pending += 1;
+            ["BUILD · 待 PLAN", "BUILD · 待 PLAN", "BUILD"]
+        } else {
+            ["BUILD"; 3]
+        };
+        if modes != want {
+            return Err(format!(
+                "frame {at} of {}, read to {read_to:?} (requested #{requested}, changed #{changed}), \
+                 says {modes:?}, not {want:?}:\n{frame}",
+                frames.len()
+            )
+            .into());
+        }
+    }
+    if pending == 0 || effect == 0 {
+        return Err(format!("{pending} frames pending, {effect} in PLAN").into());
+    }
+    never_back(frames.iter().map(|(_, frame)| frame.as_str()))
+}
+
+/// The lines of a client's record, and its frames, each with the byte it ended before.
+type OnRecord = (Vec<serde_json::Value>, Vec<(usize, String)>);
+
+/// What the client wrote down of its frames (`HOH_DEBUG_TUI_TIMES`), and the frames themselves from its first on, each
+/// with the byte it ended before: it writes one `drawn` line for each, so both are read until there are as many.
+fn on_record(pty: &Pty, record: &Path, rows: u16, cols: u16) -> R<OnRecord> {
+    let end = std::time::Instant::now() + WAIT;
+    loop {
+        let output = pty.output();
+        let entered = find(&output, b"\x1b[?1049h", 0).ok_or("no alternate screen")?;
+        let record: Vec<serde_json::Value> = std::fs::read_to_string(record)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let frames = pty::frames_at(&output, entered, rows, cols)?;
+        let lines = record.iter().filter(|line| line["drawn"].is_u64()).count();
+        if frames.len() == lines {
+            return Ok((record, frames));
+        }
+        if std::time::Instant::now() > end {
+            return Err(format!("{} frames, {lines} of them recorded", frames.len()).into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The end of an input: the state it came to, the seq of the event that says so, and its row whole, as a client says it
+/// that saw the events (`live`) and as one does that was given a page.
+struct InputEnd<'a> {
+    id: &'a str,
+    state: &'a str,
+    seq: i64,
+    live: Option<&'a str>,
+    page: &'a str,
+}
+
+/// AC-010-02's input rows on every frame of a client (`record` and `frames` as [`on_record`] gives them). The first row that
+/// gives an input's end is right for one of two reasons: the frame has read the event (the live form), or the client had
+/// taken in a page that says it, on a line of its record before the frame's, and the frame has that page's H (the page's
+/// form). A page is taken in only when it is of the watermark asked for, and it is what the host answered that request
+/// with (`wire`). From the first frame on that gives the end, each one does.
+fn ends_as_installed(
+    record: &[serde_json::Value],
+    frames: &[(usize, String)],
+    wire: &[wire::Exchange],
+    ends: &[InputEnd],
+) -> R {
+    let answers: Vec<(i64, usize, serde_json::Value)> = wire
+        .iter()
+        .filter(|e| e.method == "GET" && e.status() == Some(200))
+        .filter_map(|e| {
+            let (path, query) = e.path.split_once('?')?;
+            let asked = query.split('&').find_map(|p| p.strip_prefix("watermark="));
+            let asked = asked.filter(|_| path.ends_with("/inputs"))?.parse().ok()?;
+            Some((asked, e.drawn?, e.says()))
+        })
+        .collect();
+    let mut left = frames.iter();
+    let mut installed: Vec<(usize, &serde_json::Value)> = Vec::new();
+    let mut shown = vec![false; ends.len()];
+    for line in record {
+        if let Some(taken) = line["inputs"].as_array() {
+            let same = |page: &serde_json::Value| {
+                page["watermark"] == line["answered"]
+                    && page["items"].as_array().is_some_and(|items| {
+                        items.len() == taken.len()
+                            && items.iter().zip(taken).all(|(item, taken)| {
+                                item["input_id"] == taken[0] && item["state"] == taken[1]
+                            })
+                    })
+            };
+            let answer = answers
+                .iter()
+                .find(|(asked, _, page)| line["asked"] == *asked && same(page));
+            let Some((_, sent, _)) = answer.filter(|_| line["asked"] == line["answered"]) else {
+                return Err(
+                    format!("a page was taken in that the host did not give: {line}").into(),
+                );
+            };
+            installed.push((*sent, line));
+        }
+        if !line["drawn"].is_u64() {
+            continue;
+        }
+        let (drawn, frame) = left.next().ok_or("a frame was recorded and not drawn")?;
+        for (end, shown) in ends.iter().zip(&mut shown) {
+            let named = format!("输入 {} ", end.id);
+            let told: Vec<&str> = frame
+                .lines()
+                .map(str::trim_end)
+                .filter(|row| row.contains(&named))
+                .collect();
+            if !told
+                .iter()
+                .any(|row| row.contains(&format!("→{} ", end.state)))
+            {
+                if *shown {
+                    return Err(format!("{named} had ended, and then {told:?}:\n{frame}").into());
+                }
+                continue;
+            }
+            *shown = true;
+            let live =
+                end.live.is_some_and(|row| told == [row]) && status_seq(frame) >= Some(end.seq);
+            let page = told == [end.page]
+                && installed.iter().any(|(sent, page)| {
+                    sent < drawn
+                        && page["answered"].as_i64() <= watermark_on(frame)
+                        && page["inputs"].as_array().is_some_and(|inputs| {
+                            inputs.contains(&serde_json::json!([end.id, end.state]))
+                        })
+                });
+            if !live && !page {
+                return Err(format!(
+                    "{told:?} is neither {:?} after #{} nor {:?} of a page taken in before:\n{frame}",
+                    end.live, end.seq, end.page
+                )
+                .into());
+            }
+        }
+    }
+    if left.next().is_some() || shown.contains(&false) {
+        return Err(format!("frames not recorded, or an end on none of them: {shown:?}").into());
+    }
+    Ok(())
+}
+
+/// [`modes_as_read`] and [`never_back`]: PLAN has taken effect once and for all (T04GA-R-200).
+#[test]
+fn plan_that_has_taken_effect_is_not_taken_back() {
+    const PENDING: &str = "BUILD · 待 PLAN";
+    let frame = |(at, (n, mode)): (usize, (i64, &str))| {
+        let bottom = mode.split(' ').next().unwrap_or_default();
+        let frame = format!(
+            " HoH │ 模式 {mode} │ run R\n {mode} │ H{n} │ other\n> hello\n {bottom} │ 事件 {n} · #{n}"
+        );
+        (at + 1, frame)
+    };
+    let judged = |fourth: (i64, &'static str)| {
+        let said = [
+            (42, "BUILD"),
+            (43, PENDING),
+            (44, "PLAN"),
+            fourth,
+            (45, "PLAN"),
+        ];
+        let frames: Vec<_> = said.into_iter().enumerate().map(frame).collect();
+        modes_as_read(&frames, 1, 43, 44)
+    };
+    for healthy in [(44, "PLAN"), (45, "PLAN")] {
+        assert!(
+            judged(healthy).is_ok(),
+            "{healthy:?}: {:?}",
+            judged(healthy)
+        );
+    }
+    for wrong in [
+        // As if the change had not been read yet: the mode, H and the event number all as before it.
+        (43, PENDING),
+        (43, "BUILD"),
+        (44, PENDING),
+        // The mode stays, and what was read does not.
+        (43, "PLAN"),
+    ] {
+        assert!(judged(wrong).is_err(), "{wrong:?} after PLAN passed");
+    }
+}
+
+/// [`ends_as_installed`]: a page's row is right only after the client had taken that very page in, and an end stays (T04GA-R-201).
+#[test]
+fn an_input_ends_when_its_page_was_taken_in() -> R {
+    use serde_json::json;
+    const LIVE: &str = "输入 one QUEUED→DELIVERED→REJECTED role=qa";
+    const PAGE: &str = "输入 one QUEUED→REJECTED role=qa";
+    const EARLY: &str = "输入 one QUEUED role=qa";
+    let now = std::time::Instant::now();
+    let answer = |status: u16, id: &str, state: &str, h: i64, drawn: usize| wire::Exchange {
+        method: "GET".to_owned(),
+        path: "/v1/runs/R/inputs?limit=100&watermark=44".to_owned(),
+        body: Vec::new(),
+        after: now,
+        asked: now,
+        answered: Some((now, status)),
+        head: Vec::new(),
+        answer: json!({"watermark": h, "items": [{"input_id": id, "state": state}]})
+            .to_string()
+            .into_bytes(),
+        drawn: Some(drawn),
+    };
+    let good = [answer(200, "one", "REJECTED", 44, 0)];
+    let page = json!({"inputs": [["one", "REJECTED"]], "asked": 44, "answered": 44});
+    let drawn = json!({"drawn": 1});
+    // Frames that show `rows`, with the event `seq` read and the snapshot of 44, and the client's record; the rejection
+    // is the event 43.
+    let judged =
+        |wire: &[wire::Exchange], record: &[&serde_json::Value], rows: &[&str], seq: i64| {
+            let frames: Vec<(usize, String)> = rows
+                .iter()
+                .enumerate()
+                .map(|(n, row)| {
+                    let frame = format!("{row}\nBUILD │ H44 │ other\n>\nBUILD │ 事件 9 · #{seq}");
+                    (111 * (n + 1), frame)
+                })
+                .collect();
+            let record: Vec<_> = record.iter().map(|line| (*line).clone()).collect();
+            let end = InputEnd {
+                id: "one",
+                state: "REJECTED",
+                seq: 43,
+                live: Some(LIVE),
+                page: PAGE,
+            };
+            ends_as_installed(&record, &frames, wire, &[end])
+        };
+    judged(&good, &[&page, &drawn], &[PAGE], 42)?;
+    judged(
+        &good,
+        &[&drawn, &drawn, &page, &drawn],
+        &[EARLY, LIVE, PAGE],
+        43,
+    )?;
+    let wrong = |what: &str, judged: R| assert!(judged.is_err(), "{what} passed");
+    // On the wire in time, wherever the terminal's reader was then, and never taken in; or only after the frame.
+    wrong("a page on the wire", judged(&good, &[&drawn], &[PAGE], 44));
+    wrong("a later page", judged(&good, &[&drawn, &page], &[PAGE], 44));
+    wrong(
+        "the live form unread",
+        judged(&good, &[&drawn], &[LIVE], 42),
+    );
+    // The client says it took in what the host did not give, or a page of another watermark.
+    for (what, answer) in [
+        ("a page of H43", answer(200, "one", "REJECTED", 43, 0)),
+        ("another input", answer(200, "other", "REJECTED", 44, 0)),
+        ("another state", answer(200, "one", "QUEUED", 44, 0)),
+        ("a refusal", answer(409, "one", "REJECTED", 44, 0)),
+        (
+            "a page passed on later",
+            answer(200, "one", "REJECTED", 44, 111),
+        ),
+    ] {
+        wrong(what, judged(&[answer], &[&page, &drawn], &[PAGE], 44));
+    }
+    let older = json!({"inputs": [["one", "REJECTED"]], "asked": 44, "answered": 43});
+    let gave = [answer(200, "one", "REJECTED", 43, 0)];
+    wrong("H43 for H44", judged(&gave, &[&older, &drawn], &[PAGE], 44));
+    let record = [&page, &drawn, &drawn, &drawn];
+    wrong(
+        "back to QUEUED",
+        judged(&good, &record, &[PAGE, EARLY, PAGE], 44),
+    );
+    wrong("gone again", judged(&good, &record, &[PAGE, "", PAGE], 44));
+    Ok(())
+}
+
+/// [`s5_decisions_exact`]: only an event's own text, and as many rows as it takes, names a decision again (T04GA-R-203).
+#[cfg(debug_assertions)]
+#[test]
+fn a_decision_is_named_again_only_by_an_events_own_text() {
+    let expected = ["决策 D-100 · record_assumption · 已应用", "  影响 unknown"].map(str::to_owned);
+    let long = format!("#13 decision.applied {} D-100", "x".repeat(118));
+    let events = [
+        (11, "#11 run.created".to_owned()),
+        (12, "#12 decision.applied D-100".to_owned()),
+        (13, long.clone()),
+    ];
+    let judged = |more: &[&str]| {
+        let mut document = expected.to_vec();
+        document.extend(more.iter().map(|row| (*row).to_owned()));
+        let mut failures = Vec::new();
+        s5_decisions_exact(&document, &expected, &events, 120, &mut failures);
+        failures
+    };
+    let (first, _) = long.split_at(20);
+    let rows = [first, &long[21..139], "D-100"];
+    for healthy in [
+        &["#12 decision.applied D-100"][..],
+        &rows,
+        &["#11 run.created"],
+    ] {
+        assert_eq!(judged(healthy), Vec::<String>::new(), "{healthy:?}");
+    }
+    for wrong in [
+        &["决策 D-100 · record_assumption · PASS"][..],
+        &["  另记 D-100 PASS"],
+        &["#11 run.created", "  另记 D-100 PASS"],
+        &["#11 run.created D-100"],
+        &["#12 decision.applied D-100", "  另记 D-100 PASS"],
+        &["#14 run.created D-100"],
+        &["你：hello", "  另记 D-100 PASS"],
+    ] {
+        assert!(!judged(wrong).is_empty(), "{wrong:?} passed");
+    }
+}
+
 /// AC-010-02 (TEST-010-02). A writer attempt is running. `/plan` shows BUILD and a pending PLAN,
 /// and only PLAN after the safe point. Committed inputs show QUEUED→DELIVERED→APPLIED and
 /// QUEUED→REJECTED (or QUEUED→DELIVERED→REJECTED live) with rejection reason and real role/epoch/
@@ -4462,11 +4807,13 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
         let sendinput_revision_file = world.root().join("sendinput-revision");
         let trace = world.root().join("tui-commands");
         let command_log = world.root().join("tui-command-log.jsonl");
+        let times = world.root().join("tui-times");
         std::fs::write(&setmode_revision_file, b"")?;
         std::fs::write(&sendinput_revision_file, b"")?;
         let (rows, cols) = (36, 180);
         let wire = wire::Wire::front(&world.project())?;
         let mut pty = Pty::new(rows, cols)?;
+        wire.watch(pty.len_probe());
         let mut child = world.spawn_pty_with(
             &pty,
             std::ffi::OsStr::new(world::HOH),
@@ -4483,6 +4830,7 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
                 ),
                 ("HOH_DEBUG_TUI_COMMANDS", trace.as_os_str()),
                 ("HOH_DEBUG_TUI_COMMAND_LOG", command_log.as_os_str()),
+                ("HOH_DEBUG_TUI_TIMES", times.as_os_str()),
             ],
         )?;
         pty::screen_until(&pty, rows, cols, WAIT, |screen| {
@@ -4504,7 +4852,6 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
                 .filter(|line| *line == "SetMode")
                 .count())
         };
-        wire.watch(pty.len_probe());
         let asked_at = pty.output().len();
         pty.send(b"/plan\r")?;
         let pending = pty::screen_until(&pty, rows, cols, Duration::from_secs(20), |screen| {
@@ -4664,60 +5011,37 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
         pty::screen_until(&pty, rows, cols, Duration::from_secs(20), |screen| {
             whole_row(screen, &applied_line) && rejected_there(screen)
         })?;
-        // The row of each of the two on each of `frames` that gives its end, whole: the live form, or the page's own only
-        // on a frame drawn after the host's 200 with a page that says that end was passed on, with that page's H
-        // installed. `since`: this client's first request. `live`: whether it saw the events themselves.
-        let ends_as_read = |frames: &[(usize, String)], since: usize, live: bool| -> R {
-            let pages: Vec<(usize, i64, serde_json::Value)> = wire.log()[since..]
-                .iter()
-                .filter(|e| {
-                    e.method == "GET"
-                        && e.path.starts_with(&format!("/v1/runs/{run}/inputs"))
-                        && e.status() == Some(200)
-                })
-                .filter_map(|e| {
-                    let page = e.says();
-                    Some((e.drawn?, page["watermark"].as_i64()?, page["items"].clone()))
-                })
-                .collect();
-            for (item, live_form, page_form) in [
-                (applied_item, &applied_line, &applied_line),
-                (rejected_item, &rejected_live, &rejected_direct),
-            ] {
-                let (id, state) = (&item["input_id"], &item["state"]);
-                let named = format!("输入 {} ", id.as_str().ok_or("input_id")?);
-                let ended = format!("→{} ", state.as_str().ok_or("state")?);
-                let mut shown = 0;
-                for (drawn, frame) in frames {
-                    let told: Vec<&str> = frame
-                        .lines()
-                        .map(|row| row.trim_end())
-                        .filter(|row| row.contains(&named) && row.contains(&ended))
-                        .collect();
-                    if told.is_empty() {
-                        continue;
-                    }
-                    shown += 1;
-                    let read = || {
-                        pages.iter().any(|(sent, h, items)| {
-                            sent < drawn
-                                && Some(*h) <= watermark_on(frame)
-                                && items.as_array().is_some_and(|items| {
-                                    items
-                                        .iter()
-                                        .any(|i| i["input_id"] == *id && i["state"] == *state)
-                                })
-                        })
-                    };
-                    let whole = |form: &str| told == [form];
-                    assert!(
-                        live && whole(live_form) || whole(page_form) && read(),
-                        "{told:?} is neither {live_form:?} nor {page_form:?} of a page read before:\n{frame}"
-                    );
-                }
-                assert!(shown > 0, "no frame gives the end of {named}");
-            }
-            Ok(())
+        // The seq of the event each of the two ended with. Its row is judged below on every frame ([`ends_as_installed`]).
+        let ended = |item: &serde_json::Value, kind: &str| -> R<i64> {
+            let id = item["input_id"].as_str().ok_or("input_id")?;
+            Ok(world
+                .query(&format!(
+                    "SELECT seq FROM events WHERE run_id = '{run}' AND kind = '{kind}' \
+                     AND json_extract(payload_json, '$.input_id') = '{id}'"
+                ))?
+                .parse()?)
+        };
+        let (applied_at, rejected_at) = (
+            ended(applied_item, "input.applied")?,
+            ended(rejected_item, "input.rejected")?,
+        );
+        let ends = |live: bool| -> R<[InputEnd; 2]> {
+            Ok([
+                InputEnd {
+                    id: applied_item["input_id"].as_str().ok_or("input_id")?,
+                    state: "APPLIED",
+                    seq: applied_at,
+                    live: live.then_some(applied_line.as_str()),
+                    page: &applied_line,
+                },
+                InputEnd {
+                    id: rejected_item["input_id"].as_str().ok_or("input_id")?,
+                    state: "REJECTED",
+                    seq: rejected_at,
+                    live: live.then_some(rejected_live.as_str()),
+                    page: &rejected_direct,
+                },
+            ])
         };
 
         // 2. SetMode 409 path: forced stale expected_revision -> exactly 1 attempt (409), no retry, mode unchanged.
@@ -4924,45 +5248,17 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
             0 < writer_ended && writer_ended < changed,
             "the mode changed at #{changed}, the writer attempt left RUNNING at #{writer_ended}"
         );
-        // Every frame from the request on, not two looks at the screen, and on each every place that says the mode: what a
-        // frame has read (the last event of its bottom bar, or the snapshot's H) says what they must say together.
-        // BUILD alone until the 202 was passed on, BUILD and the pending PLAN at the latest once the request's event is
-        // read, PLAN alone from the frame on that has read the committed change, and on none before it.
+        // Every frame from the request on, not two looks at the screen, and on each every place that says the mode.
         let asked_plan = wire.commands("SetMode")[0].drawn.ok_or("no 202")?;
         let requested = last_of("e.kind = 'run.mode_change_pending'")?;
         assert!(
             0 < requested && requested < changed,
             "{requested}, {changed}"
         );
-        let frames = pty::frames_at(&pty.output(), asked_at, rows, cols)?;
-        let (mut pending, mut effect) = (0, 0);
-        for (at, (drawn, frame)) in frames.iter().enumerate() {
-            let read_to = status_seq(frame).max(watermark_on(frame));
-            let modes = modes_on(frame)?;
-            let want = if read_to >= Some(changed) {
-                effect += 1;
-                ["PLAN"; 3]
-            } else if pending > 0
-                || status_seq(frame) >= Some(requested)
-                || *drawn > asked_plan && modes[0] != "BUILD"
-            {
-                pending += 1;
-                ["BUILD · 待 PLAN", "BUILD · 待 PLAN", "BUILD"]
-            } else {
-                ["BUILD"; 3]
-            };
-            assert_eq!(
-                modes,
-                want,
-                "frame {at} of {}, read to {read_to:?} (requested #{requested}, changed #{changed}):\n{frame}",
-                frames.len()
-            );
-        }
-        assert!(
-            pending > 0 && effect > 0,
-            "{pending} pending, {effect} after"
-        );
-        ends_as_read(&frames, 0, true)?;
+        let (record, frames) = on_record(&pty, &times, rows, cols)?;
+        let asked = frames.partition_point(|(drawn, _)| *drawn < asked_at);
+        modes_as_read(&frames[asked..], asked_plan, requested, changed)?;
+        ends_as_installed(&record, &frames, &wire.log(), &ends(true)?)?;
         assert!(
             whole_row(&settled, &applied_line) && rejected_there(&settled),
             "{settled}"
@@ -4976,17 +5272,22 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
         let pty2 = Pty::new(rows, cols)?;
         wire.watch(pty2.len_probe());
         let entered = wire.log().len();
-        let mut child2 = world.hoh_pty(&pty2, &["attach", &run])?;
+        let times2 = world.root().join("tui-times-2");
+        let mut child2 = world.spawn_pty_with(
+            &pty2,
+            std::ffi::OsStr::new(world::HOH),
+            &["attach", &run],
+            true,
+            &[("HOH_DEBUG_TUI_TIMES", times2.as_os_str())],
+        )?;
         let reattached = pty::screen_until(&pty2, rows, cols, Duration::from_secs(20), |screen| {
             whole_row(screen, &applied_line) && whole_row(screen, &rejected_direct)
         })?;
         assert_eq!(modes_on(&reattached)?, ["PLAN"; 3], "{reattached}");
         // It shows inputs paged from GET /v1/runs/{run}/inputs: it was given them by no event.
-        ends_as_read(
-            &pty::frames_at(&pty2.output(), 0, rows, cols)?,
-            entered,
-            false,
-        )?;
+        let (record, frames) = on_record(&pty2, &times2, rows, cols)?;
+        ends_as_installed(&record, &frames, &wire.log()[entered..], &ends(false)?)?;
+        never_back(frames.iter().map(|(_, frame)| frame.as_str()))?;
 
         // 6. An input with a boundary: a STEER to the developer, whose next Attempt would take it, rejected there when
         // the run is cancelled. Its row says the role, epoch, boundary and reason the host committed.
@@ -6851,7 +7152,9 @@ fn test_010_03_expired_inputs_page_410_refetches_snapshot_and_keeps_anchor() -> 
         // The anchor's line is there whole on every frame from the pin on, over the snapshot at 109 and then the one at
         // 110, never the older one again.
         let mut levels = Vec::new();
-        for frame in pty::frames(&s.pty.output(), pinned_at, 30, 100)? {
+        let frames = pty::frames(&s.pty.output(), pinned_at, 30, 100)?;
+        never_back(frames.iter().map(String::as_str))?;
+        for frame in frames {
             assert_eq!(
                 s4_anchor_line(&frame).as_deref(),
                 Some(anchor.as_str()),
@@ -7309,7 +7612,9 @@ fn test_010_03_busy_control_is_unaccepted_while_the_old_snapshot_still_draws() -
         before.0.starts_with("run R ") && before.1.is_some(),
         "{before:?}:\n{drawn}"
     );
-    for frame in pty::frames(&session.pty.output(), locked, 30, 100)? {
+    let frames = pty::frames(&session.pty.output(), locked, 30, 100)?;
+    never_back(frames.iter().map(String::as_str))?;
+    for frame in frames {
         assert!(
             of_run(&frame) == before && !frame.contains("已接受"),
             "want {before:?} and no acceptance:\n{frame}"
@@ -8067,26 +8372,10 @@ fn test_010_03_db_full_retries_same_bytes_then_keeps_draft_and_target() -> R {
     // When, on the machine's one monotonic clock: a window of 10 s, the bytes of every POST gone out inside it, and 未接受
     // on no frame drawn before its end, whatever stands beside it. The client writes its times down; the recorder at
     // the socket has its own beside them, which no pause of it or of this test makes wrong.
-    // Each frame is the terminal's own, from the bytes `hoh` wrote; the client's record says when it began, one line for
-    // each: both are read until the last frame has its line.
-    let end = std::time::Instant::now() + WAIT;
-    let (times, frames) = loop {
-        let output = session.pty.output();
-        let entered = find(&output, b"\x1b[?1049h", 0).ok_or("no alternate screen")?;
-        let times: Vec<serde_json::Value> = std::fs::read_to_string(&times)?
-            .lines()
-            .map(serde_json::from_str)
-            .collect::<Result<_, _>>()?;
-        let frames = pty::frames(&output, entered, 30, 100)?;
-        let lines = times.iter().filter(|line| line["drawn"].is_u64()).count();
-        if frames.len() == lines {
-            break (times, frames);
-        }
-        if std::time::Instant::now() > end {
-            return Err(format!("{} frames, {lines} of them recorded", frames.len()).into());
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    // Each frame is the terminal's own, from the bytes `hoh` wrote; the client's record says when it began.
+    let (times, frames) = on_record(&session.pty, &times, 30, 100)?;
+    let frames: Vec<String> = frames.into_iter().map(|(_, frame)| frame).collect();
+    never_back(frames.iter().map(String::as_str))?;
     let two = |ends: &serde_json::Value| Some((ends[0].as_u64()?, ends[1].as_u64()?));
     let windows: Vec<(u64, u64)> = times
         .iter()
@@ -8157,6 +8446,17 @@ fn test_010_03_db_full_retries_same_bytes_then_keeps_draft_and_target() -> R {
         .skip_while(|(_, frame)| !frame.contains("提交中"))
         .collect();
     assert!(!waiting.is_empty(), "no frame of the window says 提交中");
+    // The input row shows the draft's last cells on every frame of both, as on the first.
+    let input = |frame: &str| -> Option<String> {
+        let row = frame.lines().find(|row| row.starts_with("> "))?;
+        Some(row.trim_end().to_owned())
+    };
+    let shown = input(&waiting[0].1).ok_or("no input row")?;
+    let cells = shown[2..].len();
+    assert!(cells > 90 && draft.ends_with(&shown[2..]), "{shown:?}");
+    for (when, frame) in drawn.iter().filter(|(when, _)| *when >= waiting[0].0) {
+        assert_eq!(input(frame).as_ref(), Some(&shown), "{when} us:\n{frame}");
+    }
     for (when, frame) in waiting {
         assert!(
             frame.contains("提交中") && !frame.contains("你："),
@@ -10303,11 +10603,12 @@ fn s5_document(screens: &[Vec<String>]) -> Vec<String> {
 /// AC-010-01 「不计PASS」 and 「不捏造占位依据/影响」: of each decision there is one entry, and its rows are exactly
 /// `expected`'s (its own line, then each basis and effect line up to the next decision's), each line whole with its blanks
 /// ([`pty::wrapped`]), with nothing between them and nothing after them but the next row of the body. No other row of the
-/// body names the decision but an event's own (`#<seq> …`).
+/// body names the decision but one of an event's own text, whole (`events`: the seq and the text of each committed one).
 #[cfg(debug_assertions)]
 fn s5_decisions_exact(
     document: &[String],
     expected: &[String],
+    events: &[(i64, String)],
     cols: u16,
     failures: &mut Vec<String>,
 ) {
@@ -10354,16 +10655,36 @@ fn s5_decisions_exact(
         {
             failures.push(format!("more than its rows after {}: {next}", lines[0]));
         }
-        let mut owner = "";
+        // The row after an event's own text.
+        let mut own = 0;
         for (n, row) in rows.iter().enumerate() {
-            if starts(row) {
-                owner = row;
+            let seq = row
+                .strip_prefix('#')
+                .and_then(|row| row.split(' ').next()?.parse::<i64>().ok());
+            if let Some((_, text)) = events.iter().find(|(of, _)| seq == Some(*of)) {
+                own = n + pty::wrapped(&rows[n..], text, usize::from(cols)).unwrap_or(0);
             }
-            if !(at..end).contains(&n) && row.contains(id) && !owner.starts_with('#') {
+            if !(at..end).contains(&n) && n >= own && row.contains(id) {
                 failures.push(format!("{} is also named by {row:?}", lines[0]));
             }
         }
     }
+}
+
+/// The seq of each committed event of `run` with the text its row has without what its payload says: no payload but a
+/// decision's names a decision.
+#[cfg(debug_assertions)]
+fn s5_event_texts(world: &world::World, run: &str) -> R<Vec<(i64, String)>> {
+    let events = world.rows(&format!(
+        "SELECT seq, kind FROM events WHERE run_id = '{run}' ORDER BY seq"
+    ))?;
+    Ok(events
+        .iter()
+        .filter_map(|event| {
+            let seq = event["seq"].as_i64()?;
+            Some((seq, format!("#{seq} {}", event["kind"].as_str()?)))
+        })
+        .collect())
 }
 
 /// The rows inside a popup's border, with their blanks.
@@ -10892,7 +11213,8 @@ fn test_010_01_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_h
                 failures.push(format!("decision row not shown: {line}"));
             }
         }
-        s5_decisions_exact(&s5_document(&screens), &expected, cols, &mut failures);
+        let own = s5_event_texts(&world, &run)?;
+        s5_decisions_exact(&s5_document(&screens), &expected, &own, cols, &mut failures);
         pty.send(
             b"\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~",
         )?;
@@ -11893,7 +12215,8 @@ fn t010_workspace_from_real_producers() -> R {
                 failures.push(format!("row not shown: {line}"));
             }
         }
-        s5_decisions_exact(&document, &expected, cols, &mut failures);
+        let own = s5_event_texts(&world, &r)?;
+        s5_decisions_exact(&document, &expected, &own, cols, &mut failures);
         for _ in 0..pages {
             pty.send(b"\x1b[6~")?;
         }

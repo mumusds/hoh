@@ -392,6 +392,16 @@ fn s5a_a_block_whose_body_cannot_be_read_says_no_outcome_whatever_its_kind() {
         app.key(key(KeyCode::Char(' ')));
     }
     check_with_blanks_in_its_ids(&mut app, 15);
+    // One that failed, its ids plain: the same block is read after its error below.
+    let observed = vec![
+        json!({"test_id": "TEST-901-01", "status": "PASS"}),
+        json!({"test_id": "TEST-901-02", "status": "FAIL"}),
+    ];
+    let files = json!([
+        file("exec-1", "execution", "execution.json", 41),
+        file("gone-out", "stdout", "stdout.log", 9)
+    ]);
+    check(&mut app, 16, "E10", observed, files);
     // The host's answers: the evidence with the outcome it was recorded with, its file gone; no task row.
     let answer = |app: &mut App| {
         for job in app.blocks.take_jobs() {
@@ -478,6 +488,20 @@ fn s5a_a_block_whose_body_cannot_be_read_says_no_outcome_whatever_its_kind() {
             false,
             GONE,
         ),
+        (
+            BlockKind::Test,
+            "entity:test:E10",
+            &[
+                "  正文 stdout.log（9 字节）",
+                "  evidence E10，candidate C1，check iora",
+                "  引用 execution.json execution 41 字节 sha256 sha-exec-1",
+                "  引用 stdout.log stdout 9 字节 sha256 sha-gone-out",
+                "  观测 TEST-901-02",
+                "  观测 TEST-901-01",
+            ],
+            false,
+            GONE,
+        ),
     ] {
         assert_eq!(app.blocks.kind(id), Some(kind), "{id}");
         open(&mut app, id);
@@ -514,6 +538,17 @@ fn s5a_a_block_whose_body_cannot_be_read_says_no_outcome_whatever_its_kind() {
         folded.contains("测试 E9 · iora，two b · ") && folded.contains("FAIL 1 PASS 2"),
         "{folded}"
     );
+    assert!(
+        folded.contains("测试 E10 · iora · ") && folded.contains("FAIL 1 PASS 1"),
+        "{folded}"
+    );
+    // The same block, read: the same lines say it again.
+    fake.put("gone-out", Ok(b"iora out\n".to_vec()));
+    open(&mut app, "entity:test:E10");
+    let shown = rows(&app, 60);
+    one_row(&shown, "  evidence E10，candidate C1，check iora，FAIL");
+    one_row(&shown, "  观测 TEST-901-02 FAIL");
+    one_row(&shown, "  观测 TEST-901-01 PASS");
 }
 
 /// An INVALID check: its ids are recorded as it was given them, with blanks, with 条 and with the lines' own comma.
