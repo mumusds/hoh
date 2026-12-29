@@ -5295,7 +5295,15 @@ impl Blocks {
                 room.rows.max(1),
             )));
         }
-        let mut rows: Vec<String> = fact.identity.iter().map(|l| format!("  {l}")).collect();
+        // An evidence whose file could not be read is no result: its row of kind and check then goes without the outcome
+        // that was recorded (AC-012-03 「无PASS/空成功」).
+        let said = |line: &str| match line.rsplit_once('，') {
+            Some((named, _outcome)) if error.is_some() && line.starts_with("kind ") => {
+                format!("  {named}")
+            }
+            _ => format!("  {line}"),
+        };
+        let mut rows: Vec<String> = fact.identity.iter().map(|l| said(l)).collect();
         rows.extend(self.observed_rows(block_id, fact, observed, dot));
         if self.big(block_id) {
             // M4-T05 S5b-2 (lead ruling Q1): one window of the body at a time, in the one 4 MiB ledger. The window
