@@ -996,11 +996,24 @@ fn test_012_03_error_views_open_retry_return() -> R {
     tui.same(&busy_kept, "after the second DB_BUSY")?;
     tui.screen_until("DB_BUSY again", |s| s.contains("error 503 DB_BUSY"))?;
     fixture.rebuilt(rebuilding)?;
+    // The very next Enter loads it, with nothing left of the DB_BUSY.
+    let since = tui.settled()?;
+    tui.key(b"\r")?;
+    tui.settle(since, Some("loaded"))?;
+    tui.same(&busy_kept, "after the rebuild")?;
     let seeded = fixture.seeded()?;
     let items = fixture.evidence()?;
     let record = record_object(&items, &seeded.evidence)?;
-    // The evidence's own file (its execution.json) gone, then with other bytes: 404 and 409 in the evidence block,
-    // on a retry in place, and on opening it again after Esc.
+    evidence_loaded(&mut tui, &busy_kept, record, seeded)?;
+    no_osc_or_dcs(&tui.pty.output());
+    assert_eq!(tui.detach()?, Some(0));
+
+    // The evidence's own file (its execution.json) gone, then with other bytes: 404 and 409 in the evidence block, on a
+    // retry in place, and on opening it again after Esc. A client of its own: the one above holds the record's bytes.
+    let mut tui = fixture.open("errors-evidence")?;
+    tui.draft_and_list()?;
+    tui.select(&evidence)?;
+    let kept = tui.kept()?;
     let file = Object::of(fixture.object(record["sha256"].as_str().ok_or("record sha256")?))?;
     for (code, bytes) in [
         ("404 ARTIFACT_NOT_FOUND", None),
@@ -1016,25 +1029,126 @@ fn test_012_03_error_views_open_retry_return() -> R {
         for reopened in [false, true] {
             if reopened {
                 tui.esc(0)?;
-                tui.same(&busy_kept, "after Esc from the evidence's error")?;
+                tui.same(&kept, "after Esc from the evidence's error")?;
             }
             let since = tui.settled()?;
             tui.key(b"\r")?;
             tui.settle(since, Some("failed"))?;
-            tui.same(&busy_kept, &format!("after the evidence's {code}"))?;
+            tui.same(&kept, &format!("after the evidence's {code}"))?;
             let shown = tui.screen_until("the evidence's error in the block", |s| {
                 s.contains(&format!("error {code}"))
             })?;
             assert_eq!(tui.layers()?, ["expand"]);
-            error_view(&expansion(&shown, &busy_header), code);
+            let own = expansion(&shown, &busy_header);
+            error_view(&own, code);
+            // Kind and check stand alone on their row, which ends there.
+            one_line(&own, "  kind check，check unit");
         }
     }
     file.put(&file.bytes)?;
     let since = tui.settled()?;
     tui.key(b"\r")?;
     tui.settle(since, Some("loaded"))?;
-    tui.same(&busy_kept, "after the evidence's file is back")?;
-    let rows = record_rows(&mut tui, &busy_kept, record, &seeded.evidence)?;
+    tui.same(&kept, "after the evidence's file is back")?;
+    evidence_loaded(&mut tui, &kept, record, seeded)?;
+    tui.esc(0)?;
+
+    // The check's test block, its stdout.log gone: the same rule for its two kinds of line that say an outcome.
+    // (`unit` prints nothing, and an empty file is not read: a check that prints 4 bytes.)
+    let checked = ioracle::run_check(
+        &fixture,
+        "prints",
+        &format!(
+            "echo out; printf '%s\\n' '{}' > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"",
+            r#"{"schema_version":"1.0","test_id":"TEST-901-01","name":"prints","status":"PASS"}"#
+        ),
+        "PASS",
+    )?;
+    let test = format!("entity:test:{checked}");
+    let check = fixture
+        .events()?
+        .into_iter()
+        .find(|e| e.kind == "evidence.recorded" && e.payload["evidence_id"] == checked)
+        .ok_or("the check's event")?;
+    let candidate = check.payload["candidate_id"].as_str().ok_or("candidate")?;
+    let output = Object::of(fixture.object(&sha256(b"out\n")))?;
+    tui.screen_until("the check's row", |s| {
+        row_of(s, check.seq, "evidence.recorded").is_some()
+    })?;
+    output.remove()?;
+    tui.select(&test)?;
+    let kept = tui.kept()?;
+    let since = tui.settled()?;
+    tui.key(b"\r")?;
+    tui.settle(since, Some("failed"))?;
+    tui.same(&kept, "after the test's 404")?;
+    let named = format!("  evidence {checked}，candidate {candidate}，check prints");
+    let test_header = format!("展开 test {test}");
+    let shown = tui.screen_until("the test's error in the block", |s| {
+        expansion(s, &test_header)
+            .iter()
+            .any(|l| l.contains("error 404 ARTIFACT_NOT_FOUND"))
+    })?;
+    tui.key(b"f")?;
+    let full_header = format!("全屏 test {test}");
+    let full = tui.screen_until("the test's error in full screen", |s| {
+        expansion(s, &full_header)
+            .iter()
+            .any(|l| l.contains("error 404 ARTIFACT_NOT_FOUND"))
+    })?;
+    for own in [
+        expansion(&shown, &test_header),
+        expansion(&full, &full_header),
+    ] {
+        error_view(&own, "404 ARTIFACT_NOT_FOUND");
+        one_line(&own, &named);
+        one_line(&own, "  观测 TEST-901-01");
+    }
+    tui.esc(1)?;
+    output.put(&output.bytes)?;
+    let since = tui.settled()?;
+    tui.key(b"\r")?;
+    tui.settle(since, Some("loaded"))?;
+    tui.same(&kept, "after the test's file is back")?;
+    let shown = tui.screen()?;
+    let own = expansion(&shown, &test_header);
+    assert!(!own.join("\n").contains("status error"), "{shown}");
+    one_line(&own, &format!("{named}，PASS"));
+    one_line(&own, "  观测 TEST-901-01 PASS");
+
+    assert_eq!(
+        fixture.host()?.commands_posted(),
+        before,
+        "block reads never post"
+    );
+    no_osc_or_dcs(&tui.pty.output());
+    assert_eq!(tui.detach()?, Some(0));
+    Ok(())
+}
+
+/// `want` is one of a block's own lines, whole: it begins at a row's first cell, goes on over the rows it was wrapped
+/// into (a wrap at a space drops it, so blanks are not compared), and nothing follows it on its last one.
+fn one_line(rows: &[&str], want: &str) {
+    let bare = |s: &str| s.split_whitespace().collect::<String>();
+    let indent = |s: &str| s.len() - s.trim_start().len();
+    let found = (0..rows.len())
+        .filter(|&from| {
+            let mut line = String::new();
+            indent(rows[from]) == indent(want)
+                && rows[from..].iter().any(|row| {
+                    line.push_str(&bare(row));
+                    line == bare(want)
+                })
+        })
+        .count();
+    assert_eq!(found, 1, "one line is {want:?}:\n{}", rows.join("\n"));
+}
+
+/// The evidence read: its identity, its outcome as it was recorded and its record, in the expansion and in full screen,
+/// and nothing of an error.
+fn evidence_loaded(tui: &mut Tui, kept: &Kept, record: &Value, seeded: &Seeded) -> R {
+    let screen = tui.screen()?;
+    let rows = record_rows(tui, kept, record, &seeded.evidence)?;
     assert!(
         rows.contains(&format!("candidate {}", seeded.candidate)),
         "{rows}"
@@ -1045,14 +1159,10 @@ fn test_012_03_error_views_open_retry_return() -> R {
     );
     assert!(rows.contains("state current"), "{rows}");
     assert!(!rows.contains("status error"), "{rows}");
-
-    assert_eq!(
-        fixture.host()?.commands_posted(),
-        before,
-        "block reads never post"
-    );
-    no_osc_or_dcs(&tui.pty.output());
-    assert_eq!(tui.detach()?, Some(0));
+    // The expansion's own header can be above the list's viewport ([`record_rows`]): the list's rows as they are.
+    for own in [screen.lines().collect::<Vec<_>>(), rows.lines().collect()] {
+        one_line(&own, "  kind check，check unit，PASS");
+    }
     Ok(())
 }
 
