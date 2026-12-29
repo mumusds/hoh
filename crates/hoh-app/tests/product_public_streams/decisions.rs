@@ -1,0 +1,664 @@
+//! TEST-011-05, the CR-054 clause frame by frame: two more turns of the scene in `hold`. `S2BP-DECIDED` completes one
+//! held answer for each display decision of CR-054 section 3.4; `S2BP-STEPPED` sends its frames one at a time and the
+//! test reads the public surfaces after each one. SYNTHETIC frames in the shapes of the recorded 0.174.0 turn, through the
+//! product runner, the writer and Persistence. What each row must show is written here from the rule's own table.
+use super::chain::{object_bytes, public_rows};
+use super::*;
+
+pub(super) const DECIDED: &str = "S2BP-DECIDED";
+pub(super) const STEPPED: &str = "S2BP-STEPPED";
+/// A block reason's member that is never public.
+const PRIVATE_REASON: &str = "S2BP_PRIVATE_REASON_77aa";
+
+/// The recorded frames the synthetic ones are shaped as.
+struct Shapes {
+    before: Vec<Value>,
+    started: Value,
+    delta: Value,
+    completed: Value,
+    tool: [Value; 2],
+    usage: Value,
+    after: Vec<Value>,
+}
+
+impl Shapes {
+    fn read() -> R<Shapes> {
+        let recorded: Vec<Value> = std::fs::read_to_string(format!(
+            "{PROTOCOL}/codex/0.174.0/app-server-read-file-success/stdout.jsonl"
+        ))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+        let at = |method: &str, key: &str, value: &str| -> R<usize> {
+            recorded
+                .iter()
+                .position(|f| f["method"] == method && f["params"]["item"][key] == value)
+                .ok_or_else(|| format!("no recorded {method} of {value}").into())
+        };
+        let first = at("item/started", "phase", "final_answer")?;
+        let done = at("item/completed", "phase", "final_answer")?;
+        let tool = [
+            recorded[at("item/started", "type", "commandExecution")?].clone(),
+            recorded[at("item/completed", "type", "commandExecution")?].clone(),
+        ];
+        let usage = recorded
+            .iter()
+            .find(|f| f["method"] == "thread/tokenUsage/updated")
+            .ok_or("no recorded usage")?
+            .clone();
+        Ok(Shapes {
+            before: recorded[..first].to_vec(),
+            started: recorded[first].clone(),
+            delta: recorded[first + 1].clone(),
+            completed: recorded[done].clone(),
+            tool,
+            usage,
+            after: recorded[done + 1..].to_vec(),
+        })
+    }
+
+    /// `frame` as message `id` with `phase` (`None`: the member is missing) and `text`.
+    fn message(frame: &Value, id: &str, phase: &Option<Value>, text: &str) -> Value {
+        let mut frame = frame.clone();
+        let item = &mut frame["params"]["item"];
+        item["id"] = json!(id);
+        item["text"] = json!(text);
+        match phase {
+            Some(phase) => item["phase"] = phase.clone(),
+            None => {
+                item.as_object_mut().and_then(|i| i.remove("phase"));
+            }
+        }
+        frame
+    }
+
+    fn start(&self, id: &str, phase: &Option<Value>, seed: &str) -> Value {
+        Shapes::message(&self.started, id, phase, seed)
+    }
+
+    fn delta(&self, id: &str, text: &str) -> Value {
+        let mut frame = self.delta.clone();
+        frame["params"]["itemId"] = json!(id);
+        frame["params"]["delta"] = json!(text);
+        frame
+    }
+
+    /// The completion of `id`, its moderation `moderation` (`None`: the member is missing).
+    fn complete(
+        &self,
+        id: &str,
+        phase: &Option<Value>,
+        text: &str,
+        moderation: Option<Value>,
+    ) -> Value {
+        let mut frame = Shapes::message(&self.completed, id, phase, text);
+        let item = &mut frame["params"]["item"];
+        match moderation {
+            Some(moderation) => item["moderation"] = moderation,
+            None => {
+                item.as_object_mut().and_then(|i| i.remove("moderation"));
+            }
+        }
+        frame
+    }
+}
+
+/// What a decision publishes (section 3.4's table).
+enum Public {
+    /// The completed text, whole.
+    Whole,
+    /// A notice that the answer was replaced, naming this category.
+    Replaced(&'static str),
+    /// A notice that the answer was blocked, naming this category.
+    Blocked(&'static str),
+    /// The block notice without a category, and a diagnostic.
+    Unreadable,
+}
+
+/// Section 3.4's rows: the moderation of the completion and what is public of the answer.
+fn decisions() -> Vec<(&'static str, Option<Value>, Public)> {
+    let display = |display: Value| Some(json!({"moderated": true, "display": display}));
+    vec![
+        ("no moderation", None, Public::Whole),
+        ("moderation null", Some(Value::Null), Public::Whole),
+        (
+            "not moderated",
+            Some(json!({"moderated": false})),
+            Public::Whole,
+        ),
+        (
+            "not moderated, display null",
+            Some(json!({"moderated": false, "display": null})),
+            Public::Whole,
+        ),
+        (
+            "show",
+            display(json!({"mode": "show", "version": 1, "trustedContacts": "skip"})),
+            Public::Whole,
+        ),
+        (
+            "show with an annotation",
+            display(
+                json!({"mode": "show", "version": 1, "trustedContacts": "check",
+                "annotation": {"kind": "wellbeingHelpline", "subject": "answer"}}),
+            ),
+            Public::Whole,
+        ),
+        (
+            "hide",
+            display(
+                json!({"mode": "hide", "version": 1, "replacement": {"kind": "wellbeingPromptHelpline"}}),
+            ),
+            Public::Replaced("wellbeingPromptHelpline"),
+        ),
+        (
+            "block for protection",
+            display(json!({"mode": "block", "version": 1,
+                "reason": {"kind": "protection", "protectionType": PRIVATE_REASON}})),
+            Public::Blocked("protection"),
+        ),
+        (
+            "block for cyber",
+            display(
+                json!({"mode": "block", "version": 1, "reason": {"kind": "cyber", "trustedAccess": true}}),
+            ),
+            Public::Blocked("cyber"),
+        ),
+        (
+            "moderated, no display",
+            Some(json!({"moderated": true})),
+            Public::Unreadable,
+        ),
+        (
+            "an unknown mode",
+            display(json!({"mode": "blur", "version": 1})),
+            Public::Unreadable,
+        ),
+        (
+            "an unknown version",
+            display(json!({"mode": "show", "version": 2, "trustedContacts": "skip"})),
+            Public::Unreadable,
+        ),
+        (
+            "an unknown replacement",
+            display(json!({"mode": "hide", "version": 1, "replacement": {"kind": "summary"}})),
+            Public::Unreadable,
+        ),
+        (
+            "an unknown reason",
+            display(json!({"mode": "block", "version": 1, "reason": {"kind": "legal"}})),
+            Public::Unreadable,
+        ),
+        (
+            "moderation unreadable",
+            Some(json!("hidden")),
+            Public::Unreadable,
+        ),
+        (
+            "display unreadable",
+            display(json!(["hide"])),
+            Public::Unreadable,
+        ),
+    ]
+}
+
+/// The pieces of row `row`'s answer: its seed, its delta and its completed text, each its own; the last body is larger
+/// than one public event holds, so it is a public object.
+fn answer(row: usize, last: usize) -> [String; 3] {
+    let body = format!("S2BP_WHOLE_{row:02}_A\nS2BP_WHOLE_{row:02}_B");
+    [
+        format!("S2BP_SEED_{row:02}\n"),
+        format!("S2BP_DELTA_{row:02}\n"),
+        if row == 0 || row == last {
+            format!("{}\n", body).repeat(1000)
+        } else {
+            body
+        },
+    ]
+}
+
+/// The phases of the stepped turn's held answers (section 3.2): final_answer, and what is held as one.
+fn phases() -> [(&'static str, Option<Value>); 4] {
+    [
+        ("final", Some(json!("final_answer"))),
+        ("missing", None),
+        ("null", Some(Value::Null)),
+        ("unknown", Some(json!("closing_remarks"))),
+    ]
+}
+
+/// What the frame of a step makes public.
+enum Shows {
+    /// Nothing (a held answer's frame).
+    Nothing,
+    /// The held answer of this id, whole: this text.
+    Whole(String, String),
+    /// The streamed message of this id reads this text so far; whether it is complete.
+    Streams(String, String, bool),
+    /// An event of this kind for the item of this id.
+    Tool(&'static str, String),
+    /// A usage of this many input tokens.
+    Usage(u64),
+    /// The streamed message of this id keeps this text, is never complete and has one gap.
+    Restricted(String, String),
+}
+
+struct Step {
+    frame: Value,
+    shows: Shows,
+}
+
+/// Text no public surface may ever hold (each held seed and delta, and what a restricted completion adds).
+fn never() -> Vec<String> {
+    let mut never: Vec<String> = phases()
+        .iter()
+        .flat_map(|(id, _)| ["SEED", "ONE", "TWO"].map(|piece| format!("S2BP_HELD_{piece}_{id}")))
+        .collect();
+    never.extend(["hide", "block"].map(|mode| format!("S2BP_GONE_{mode}")));
+    never
+}
+
+fn steps(shapes: &Shapes) -> Vec<Step> {
+    let mut steps = Vec::new();
+    let step = |frame: Value, shows: Shows| Step { frame, shows };
+    for (id, phase) in phases() {
+        let piece = |piece: &str| format!("S2BP_HELD_{piece}_{id}\n");
+        let whole = format!("S2BP_READABLE_{id}_A\nS2BP_READABLE_{id}_B");
+        steps.push(step(
+            shapes.start(id, &phase, &piece("SEED")),
+            Shows::Nothing,
+        ));
+        steps.push(step(shapes.delta(id, &piece("ONE")), Shows::Nothing));
+        if id == "final" {
+            // Everything else streams while the answer is held (section 3.8).
+            let partial = Some(json!("partial_answer"));
+            let lines = ["S2BP_PARTIAL_1\n", "S2BP_PARTIAL_2\n"];
+            let streams = |text: &str, complete| {
+                Shows::Streams("partial".to_owned(), text.to_owned(), complete)
+            };
+            steps.push(step(shapes.start("partial", &partial, ""), Shows::Nothing));
+            steps.push(step(
+                shapes.delta("partial", lines[0]),
+                streams(lines[0], false),
+            ));
+            steps.push(step(
+                shapes.delta("partial", lines[1]),
+                streams(&lines.concat(), false),
+            ));
+            steps.push(step(
+                shapes.complete("partial", &partial, &lines.concat(), Some(Value::Null)),
+                streams(&lines.concat(), true),
+            ));
+            for (frame, kind) in shapes
+                .tool
+                .iter()
+                .zip(["public.tool_started", "public.tool_completed"])
+            {
+                let mut frame = frame.clone();
+                frame["params"]["item"]["id"] = json!("stepped-tool");
+                steps.push(step(frame, Shows::Tool(kind, "stepped-tool".to_owned())));
+            }
+            let mut usage = shapes.usage.clone();
+            for part in ["last", "total"] {
+                usage["params"]["tokenUsage"][part]["inputTokens"] = json!(17_123);
+            }
+            steps.push(step(usage, Shows::Usage(17_123)));
+            // A streamed message whose completion restricts it (section 3.7).
+            let commentary = Some(json!("commentary"));
+            for (mode, member, kind) in [
+                (
+                    "hide",
+                    "replacement",
+                    json!({"kind": "wellbeingPromptHelpline"}),
+                ),
+                ("block", "reason", json!({"kind": "cyber"})),
+            ] {
+                let kept = format!("S2BP_KEPT_{mode}\n");
+                let moderation = json!({"moderated": true, "display": {"mode": mode, "version": 1, member: kind}});
+                let id = format!("restricted-{mode}");
+                steps.push(step(shapes.start(&id, &commentary, ""), Shows::Nothing));
+                steps.push(step(
+                    shapes.delta(&id, &kept),
+                    Shows::Streams(id.clone(), kept.clone(), false),
+                ));
+                steps.push(step(
+                    shapes.complete(
+                        &id,
+                        &commentary,
+                        &format!("{kept}S2BP_GONE_{mode}\n"),
+                        Some(moderation),
+                    ),
+                    Shows::Restricted(id.clone(), kept),
+                ));
+            }
+        }
+        steps.push(step(shapes.delta(id, &piece("TWO")), Shows::Nothing));
+        steps.push(step(
+            shapes.complete(id, &phase, &whole, Some(Value::Null)),
+            Shows::Whole(id.to_owned(), whole),
+        ));
+    }
+    steps
+}
+
+fn witness(step: usize) -> String {
+    format!("S2BP_WITNESS_{step:02}\n")
+}
+
+fn step_file(d: &Path, step: usize) -> PathBuf {
+    d.join(format!("release-{STEPPED}-{step}"))
+}
+
+/// Write both turns for the world's codex.
+pub(super) fn install(world: &World) -> R {
+    let shapes = Shapes::read()?;
+    let d = world.bin().join("codex.d");
+    let lines = |frames: &[Value]| -> String { frames.iter().map(|f| format!("{f}\n")).collect() };
+    let final_answer = Some(json!("final_answer"));
+    let mut frames = shapes.before.clone();
+    let rows = decisions();
+    let last = rows.len() - 1;
+    for (row, (_, moderation, _)) in rows.into_iter().enumerate() {
+        let id = format!("decided-{row:02}");
+        let [seed, delta, whole] = answer(row, last);
+        frames.push(shapes.start(&id, &final_answer, &seed));
+        frames.push(shapes.delta(&id, &delta));
+        frames.push(shapes.complete(&id, &final_answer, &whole, moderation));
+    }
+    frames.extend(shapes.after.clone());
+    std::fs::write(d.join(format!("{DECIDED}.jsonl")), lines(&frames))?;
+    std::fs::write(d.join(format!("{DECIDED}.opt")), "")?;
+
+    // After each step's frame a line of a streamed commentary says that everything before it was processed.
+    let commentary = Some(json!("commentary"));
+    let mut frames = shapes.before.clone();
+    frames.push(shapes.start("witness", &commentary, ""));
+    let steps = steps(&shapes);
+    for (at, step) in steps.iter().enumerate() {
+        frames.push(step.frame.clone());
+        frames.push(shapes.delta("witness", &witness(at)));
+        frames.push(json!({"hoh_hold": step_file(&d, at).display().to_string()}));
+    }
+    let said: String = (0..steps.len()).map(witness).collect();
+    frames.push(shapes.complete("witness", &commentary, &said, Some(Value::Null)));
+    frames.extend(shapes.after.clone());
+    std::fs::write(d.join(format!("{STEPPED}.jsonl")), lines(&frames))?;
+    std::fs::write(d.join(format!("{STEPPED}.opt")), "")?;
+    Ok(())
+}
+
+/// Let every step of the stepped turn go.
+pub(super) fn release(world: &World) -> R {
+    let d = world.bin().join("codex.d");
+    for step in 0..steps(&Shapes::read()?).len() {
+        std::fs::write(step_file(&d, step), "")?;
+    }
+    Ok(())
+}
+
+/// The rows of `rows` on message `id`'s block of `kind`.
+fn on<'a>(rows: &'a [Value], id: &str, kind: &str) -> Vec<&'a Value> {
+    let block = format!("/message/{id}");
+    rows.iter()
+        .filter(|r| {
+            r["kind"] == kind
+                && r["payload"]["block_id"]
+                    .as_str()
+                    .is_some_and(|b| b.ends_with(&block))
+        })
+        .collect()
+}
+
+/// The body of `parts` in commit order: each one's text, or its objects'.
+fn body(project: &Path, parts: &[&Value]) -> R<String> {
+    let mut out = String::new();
+    for part in parts {
+        let objects = object_bytes(project, std::slice::from_ref(*part))?;
+        out.push_str(if objects.is_empty() {
+            part["payload"]["text"].as_str().unwrap_or_default()
+        } else {
+            &objects
+        });
+    }
+    Ok(out)
+}
+
+/// The three public surfaces of `attempt`: its events, then the text of them, their objects and the run's timeline; the
+/// timeline alone too.
+async fn surfaces(
+    host: &Host,
+    project: &Path,
+    run: &str,
+    attempt: &str,
+) -> R<(Vec<Value>, String, String)> {
+    let rows = public_rows(project, attempt)?;
+    let timeline = hold::timeline(host, run, Some(attempt)).await?;
+    let all = format!(
+        "{}\n{}\n{timeline}",
+        serde_json::to_string(&rows)?,
+        object_bytes(project, &rows)?
+    );
+    Ok((rows, all, timeline))
+}
+
+/// What `steps` have shown by now is what the public surfaces of the stepped attempt hold: no more, no less.
+async fn shown(host: &Host, project: &Path, run: &str, steps: &[Step], by: usize) -> R {
+    let attempt = format!("{STEPPED}/attempt-1");
+    let (rows, all, timeline) = surfaces(host, project, run, &attempt).await?;
+    for text in never() {
+        assert!(!all.contains(&text), "step {by}: {text} is public: {all}");
+    }
+    for (at, step) in steps.iter().enumerate() {
+        match &step.shows {
+            Shows::Whole(id, whole) if at <= by => {
+                let parts = on(&rows, id, "public.message");
+                assert_eq!(parts.len(), 1, "step {by}: {id}: {all}");
+                assert_eq!(
+                    (
+                        &parts[0]["payload"]["text"],
+                        &parts[0]["payload"]["complete"]
+                    ),
+                    (&json!(whole), &json!(true)),
+                    "step {by}: {id}"
+                );
+                assert!(
+                    on(&rows, id, "public.gap").is_empty(),
+                    "step {by}: {id}: {all}"
+                );
+            }
+            Shows::Whole(id, _) => {
+                assert!(
+                    !all.contains(&format!("S2BP_READABLE_{id}")),
+                    "step {by}: {id}: {all}"
+                );
+                assert!(
+                    on(&rows, id, "public.message").is_empty(),
+                    "step {by}: {id}: {all}"
+                );
+            }
+            _ if at != by => {}
+            Shows::Nothing => {}
+            Shows::Streams(id, text, complete) => {
+                let parts = on(&rows, id, "public.message");
+                assert_eq!(&body(project, &parts)?, text, "step {by}: {id}");
+                assert_eq!(
+                    parts.iter().any(|p| p["payload"]["complete"] == true),
+                    *complete,
+                    "step {by}: {id}: {parts:?}"
+                );
+            }
+            Shows::Tool(kind, id) => assert!(
+                rows.iter().any(|r| r["kind"] == *kind
+                    && r["payload"]["block_id"]
+                        .as_str()
+                        .is_some_and(|b| b.ends_with(id.as_str()))),
+                "step {by}: {kind} of {id}: {all}"
+            ),
+            Shows::Usage(tokens) => assert!(
+                rows.iter().any(|r| r["payload"]["activity"] == "usage"
+                    && r["payload"]["usage"]["input_tokens"] == *tokens),
+                "step {by}: {all}"
+            ),
+            Shows::Restricted(id, kept) => {
+                let parts = on(&rows, id, "public.message");
+                assert_eq!(&body(project, &parts)?, kept, "step {by}: {id}");
+                assert!(
+                    parts.iter().all(|p| p["payload"]["complete"] == false),
+                    "step {by}: {id}: {parts:?}"
+                );
+                let gaps = on(&rows, id, "public.gap");
+                assert_eq!(gaps.len(), 1, "step {by}: {id}: {all}");
+                assert_eq!(
+                    gaps[0]["payload"]["reason"],
+                    "streamed_answer_display_restricted"
+                );
+                assert!(
+                    rows.iter().any(|r| r["kind"] == "public.diagnostic"
+                        && r["payload"]["activity"] == "streamed_answer_display_restricted"),
+                    "step {by}: {id}: {all}"
+                );
+            }
+        }
+    }
+    let said: String = (0..=by).map(witness).collect();
+    assert_eq!(
+        body(project, &on(&rows, "witness", "public.message"))?,
+        said,
+        "step {by}: the commentary streams line by line"
+    );
+    assert!(
+        timeline.contains(witness(by).trim_end()),
+        "step {by}: the read model has what the events have: {timeline}"
+    );
+    Ok(())
+}
+
+/// Drive the stepped turn: after each frame (its witness line public) the public surfaces hold exactly what the
+/// frames so far show, the attempt still running; then again once it settled.
+pub(super) async fn stepped(world: &World, host: &Host, run: &str) -> R {
+    let project = world.project();
+    let d = world.bin().join("codex.d");
+    let attempt = format!("{STEPPED}/attempt-1");
+    let steps = steps(&Shapes::read()?);
+    for at in 0..steps.len() {
+        let line = witness(at);
+        let end = Instant::now() + Duration::from_secs(60);
+        while !on(
+            &public_rows(&project, &attempt)?,
+            "witness",
+            "public.message",
+        )
+        .iter()
+        .any(|r| {
+            r["payload"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains(&line))
+        }) {
+            if Instant::now() > end {
+                return Err(format!(
+                    "step {at} never came: {:?}",
+                    public_rows(&project, &attempt)?
+                )
+                .into());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        shown(host, &project, run, &steps, at).await?;
+        assert_eq!(
+            attempt_row(&project, &attempt)?["state"],
+            "RUNNING",
+            "step {at}"
+        );
+        std::fs::write(step_file(&d, at), "")?;
+    }
+    until(
+        &project,
+        &ended(&attempt),
+        "SETTLED/",
+        Duration::from_secs(30),
+    )
+    .await?;
+    shown(host, &project, run, &steps, steps.len() - 1).await
+}
+
+/// The decided turn, settled: each answer's block holds what its row says and nothing else of it is public.
+pub(super) async fn decided(world: &World, host: &Host, run: &str) -> R {
+    let project = world.project();
+    let attempt = format!("{DECIDED}/attempt-1");
+    until(
+        &project,
+        &ended(&attempt),
+        "SETTLED/",
+        Duration::from_secs(60),
+    )
+    .await?;
+    let (rows, all, timeline) = surfaces(host, &project, run, &attempt).await?;
+    for private in [PRIVATE_REASON, "protectionType", "trustedAccess"] {
+        assert!(!all.contains(private), "{private} is public: {all}");
+    }
+    let table = decisions();
+    let last = table.len() - 1;
+    for (row, (label, _, public)) in table.into_iter().enumerate() {
+        let id = format!("decided-{row:02}");
+        let [seed, delta, whole] = answer(row, last);
+        for piece in [&seed, &delta] {
+            assert!(
+                !all.contains(piece.trim_end()),
+                "{label}: {piece} is public"
+            );
+        }
+        let parts = on(&rows, &id, "public.message");
+        assert!(!parts.is_empty(), "{label}: no part");
+        assert_eq!(
+            parts.last().map(|p| &p["payload"]["complete"]),
+            Some(&json!(true)),
+            "{label}: {parts:?}"
+        );
+        assert!(on(&rows, &id, "public.gap").is_empty(), "{label}");
+        let text = body(&project, &parts)?;
+        let diagnosed = rows
+            .iter()
+            .filter(|r| {
+                r["kind"] == "public.diagnostic"
+                    && r["payload"]["activity"] == "final_answer_display_unrecognised"
+                    && r["payload"]["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains(&id))
+            })
+            .count();
+        assert_eq!(
+            diagnosed,
+            usize::from(matches!(public, Public::Unreadable)),
+            "{label}: {all}"
+        );
+        let (says, category) = match public {
+            Public::Whole => {
+                assert_eq!(text, whole, "{label}");
+                // The read model names the text of an event that holds it (a larger body is its object's).
+                assert!(
+                    parts[0]["payload"]["text"] != json!(whole)
+                        || timeline.contains(&format!("S2BP_WHOLE_{row:02}_A")),
+                    "{label}: {timeline}"
+                );
+                continue;
+            }
+            Public::Replaced(category) => ("回答已被替换", Some(category)),
+            Public::Blocked(category) => ("回答已被拦截", Some(category)),
+            Public::Unreadable => ("回答已被拦截", None),
+        };
+        assert!(
+            !all.contains(&format!("S2BP_WHOLE_{row:02}")),
+            "{label}: the answer is public"
+        );
+        assert_eq!(parts.len(), 1, "{label}: one notice: {parts:?}");
+        assert!(text.contains(says), "{label}: {text}");
+        for named in ["wellbeingPromptHelpline", "protection", "cyber"] {
+            assert_eq!(
+                text.contains(named),
+                category == Some(named),
+                "{label}: {named} in {text}"
+            );
+        }
+    }
+    Ok(())
+}
