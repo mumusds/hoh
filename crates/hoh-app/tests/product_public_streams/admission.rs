@@ -812,8 +812,9 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
         let epoch = attempt_row(&project, "OWN-PI/attempt-1")?["role_epoch"].as_i64().ok_or("epoch")?;
         let mut manifest = member.clone();
         manifest["agents"]["pi"] = pi_b;
-        registry.look(Agent::Pi)?;
+        // The manifest first: a try after the look finds the replacement verified.
         hold_manifest(&project, &registry, Some(&manifest))?;
+        registry.look(Agent::Pi)?;
         let swapped = settled(&project, "SWAPPED").await?;
         assert_eq!(attempt_row(&project, &swapped)?["role_epoch"], json!(epoch + 1));
         record.push(published(&project, &swapped)?);
