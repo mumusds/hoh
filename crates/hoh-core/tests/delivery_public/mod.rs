@@ -940,6 +940,8 @@ async fn test_013_05_writer_cas_and_control_snapshots_use_run_close_intervals() 
             ])
             .current_dir(dir.path())
             .env(CHILD, dir.path().canonicalize()?)
+            // Its harness lines are not this binary's results; what it has to say goes to stderr.
+            .stdout(std::process::Stdio::null())
             .status()?;
         assert_eq!(
             status.signal(),

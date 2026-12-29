@@ -189,19 +189,14 @@ fn expect_f13(
             "{level:?} tail: {rows:?} vs {expected:?}"
         );
         session.pty.send(b"\x1b[H")?;
-        let top = pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
+        // The whole prefix is part of the wait: a frame drawn halfway has the marker and other rows too.
+        pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
             s.lines().any(|line| line.trim().starts_with("> #"))
-                && timeline_rows(s) != timeline_rows(&screen)
-        })?;
-        let prefix = event_rows(&top)?;
-        assert!(
-            prefix.len() + rows.len() > expected.len(),
-            "gap between windows"
-        );
-        assert!(
-            expected.starts_with(&prefix),
-            "{level:?} prefix: {prefix:?} vs {expected:?}"
-        );
+                && event_rows(s).is_ok_and(|prefix| {
+                    prefix.len() + rows.len() > expected.len() && expected.starts_with(&prefix)
+                })
+        })
+        .map_err(|e| format!("{level:?}: no prefix of {expected:?} that meets {rows:?}: {e}"))?;
         session.pty.send(b"\x1b[F")?;
         pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
             timeline_rows(s) == timeline_rows(&screen)
