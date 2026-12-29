@@ -332,3 +332,206 @@ fn ioracle_a_poll_is_a_change_only_when_a_page_arrived() {
         quiet(&mut app, "the next page is held, or the body is whole");
     }
 }
+
+/// AC-012-03 「无PASS/空成功」 for each of the eight kinds: a block whose own body cannot be read says no outcome of its
+/// own, expanded or fullscreen. What names it stays (its evidence, candidate, check, TEST ids and references), its
+/// folded history row keeps the outcome, and so does the body once it is read.
+#[test]
+fn s5a_a_block_whose_body_cannot_be_read_says_no_outcome_whatever_its_kind() {
+    const MIB: usize = 1024 * 1024;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, fake) = workspace(dir.path());
+    six(&mut app, &fake);
+    // The kinds whose body is the event's own payload, each naming an outcome; the task's row is read at the host.
+    event(
+        &mut app,
+        7,
+        "handoff.prepared",
+        json!({"from": "dev", "to": "qa", "outcome": "PASS"}),
+    );
+    event(
+        &mut app,
+        8,
+        "decision.applied",
+        json!({"decision_id": "D2", "outcome": "PASS"}),
+    );
+    event(
+        &mut app,
+        9,
+        "candidate.frozen",
+        json!({"candidate_id": "C1", "diff_base": "b0",
+            "diff_stats": {"files_changed": 1, "insertions": 2, "deletions": 3},
+            "artifacts": [file("gone-diff", "candidate_diff", "candidate.diff", 9)]}),
+    );
+    for (seq, kind, id) in [
+        (11, "public.message", "gone-msg"),
+        (12, "public.tool_completed", "gone-tool"),
+    ] {
+        event(
+            &mut app,
+            seq,
+            kind,
+            json!({"block_id": id, "speaker": "assistant", "role": "developer", "stream": "text", "name": "bash",
+                "outcome": "PASS", "first_offset": 0, "complete": true,
+                "refs": [file(id, "public_segment", "public text", 9)]}),
+        );
+    }
+    // Two bodies that do not fit the 4 MiB ledger together: the payloads above them leave it, and this source has no
+    // events route to read them again.
+    for (seq, id, len) in [(13, "blk-2m", 2 * MIB), (14, "blk-3m", 3 * MIB)] {
+        fake.put(id, Ok(vec![b'm'; len]));
+        event(
+            &mut app,
+            seq,
+            "public.message",
+            json!({"block_id": id, "speaker": "assistant", "role": "developer", "stream": "text",
+                "first_offset": 0, "complete": true,
+                "refs": [file(id, "public_segment", "public text", len as u64)]}),
+        );
+        open(&mut app, id);
+        app.key(key(KeyCode::Char(' ')));
+    }
+    let observed = vec![
+        json!({"test_id": "TEST-901-01", "status": "PASS"}),
+        json!({"test_id": "TEST-901-02", "status": "FAIL"}),
+    ];
+    let files = json!([
+        file("exec-1", "execution", "execution.json", 41),
+        file("gone-out", "stdout", "stdout.log", 9)
+    ]);
+    check(&mut app, 15, "E9", observed, files);
+    // The host's answers: the evidence with the outcome it was recorded with, its file gone; no task row.
+    let answer = |app: &mut App| {
+        for job in app.blocks.take_jobs() {
+            let done = match job {
+                Job::Resolve {
+                    tag,
+                    need: Need::Evidence { .. },
+                } => JobDone::Resolved {
+                    tag,
+                    result: Ok((
+                        vec![Piece::Segment(BodySegment {
+                            artifact_id: "gone-evidence".to_owned(),
+                            sha256: "s".to_owned(),
+                            first_offset: 0,
+                            len: 9,
+                            text: true,
+                        })],
+                        vec![
+                            "candidate C1".to_owned(),
+                            "evidence E1  state current (current)".to_owned(),
+                            "kind check，check unit，PASS".to_owned(),
+                        ],
+                    )),
+                },
+                Job::Resolve { tag, .. } => JobDone::Resolved {
+                    tag,
+                    result: Err(failure(ReaderErrorKind::NotFound, "no such task")),
+                },
+                Job::Copy { tag, .. } => panic!("{}: no copy was asked", tag.block_id),
+            };
+            app.blocks.done(done);
+        }
+        read(app);
+    };
+    let outcomes = |shown: &[String]| -> Vec<String> {
+        shown
+            .iter()
+            .filter(|row| {
+                ["PASS", "FAIL", "SKIPPED", "（正文为空）"]
+                    .iter()
+                    .any(|word| row.contains(word))
+            })
+            .cloned()
+            .collect()
+    };
+    for (kind, id, own) in [
+        (BlockKind::Message, "gone-msg", &[][..]),
+        (BlockKind::Tool, "gone-tool", &[]),
+        (BlockKind::Handoff, "event:p1:7:0", &[]),
+        (BlockKind::Decision, "event:p1:8:0", &[]),
+        (BlockKind::Task, "entity:task:T1", &[]),
+        (
+            BlockKind::Diff,
+            "entity:diff:C1",
+            &["  candidate C1", "  差异 基线 b0，文件 1，+2 -3"],
+        ),
+        (
+            BlockKind::Evidence,
+            "event:p1:5:0",
+            &[
+                "  candidate C1",
+                "  evidence E1  state current (current)",
+                "  kind check，check unit",
+            ],
+        ),
+        (
+            BlockKind::Test,
+            "entity:test:E9",
+            &[
+                "  正文 stdout.log（9 字节）",
+                "  evidence E9，candidate C1，check iora",
+                "  引用 execution.json execution 41 字节 sha256 sha-exec-1",
+                "  引用 stdout.log stdout 9 字节 sha256 sha-gone-out",
+                "  观测 TEST-901-02",
+                "  观测 TEST-901-01",
+            ],
+        ),
+    ] {
+        assert_eq!(app.blocks.kind(id), Some(kind), "{id}");
+        open(&mut app, id);
+        answer(&mut app);
+        let room = blocks::Room {
+            width: usize::from(WIDE),
+            rows: blocks::EXPANDED_LINES,
+        };
+        let expanded = app.blocks.rows(id, room);
+        let (_, full) = {
+            app.key(key(KeyCode::Char('f')));
+            answer(&mut app);
+            app.blocks
+                .fullscreen_rows(
+                    blocks::Room {
+                        width: usize::from(WIDE),
+                        rows: 40,
+                    },
+                    crate::tui::icons::IconSet::Auto,
+                )
+                .unwrap_or_else(|| panic!("{id} fullscreen"))
+        };
+        for (view, shown) in [("expanded", &expanded), ("fullscreen", &full)] {
+            let text = shown.join("\n");
+            assert!(
+                text.contains("  status error") && text.contains("  actions retry return"),
+                "{id} {view}: not an error view:\n{text}"
+            );
+            assert_eq!(
+                outcomes(shown),
+                Vec::<String>::new(),
+                "{kind:?} {view}: an outcome of a block that was not read:\n{text}"
+            );
+            // Its own lines, whole and in their order, between its header and the error.
+            let error = shown.iter().position(|row| row.starts_with("  block "));
+            assert_eq!(
+                shown[1..error.expect("the error's first row")],
+                *own,
+                "{kind:?} {view}"
+            );
+        }
+        app.key(key(KeyCode::Esc));
+        app.key(key(KeyCode::Char(' ')));
+    }
+    // The list's own rows are history: the check's folded row says what was recorded.
+    let folded = rows(&app, 60).join("\n");
+    assert!(
+        folded.contains("测试 E9 · iora · ") && folded.contains("FAIL 1 PASS 1"),
+        "{folded}"
+    );
+    // Read, the same lines say it again.
+    fake.put("gone-out", Ok(b"iora out\n".to_vec()));
+    open(&mut app, "entity:test:E9");
+    let shown = rows(&app, 60);
+    one_row(&shown, "  evidence E9，candidate C1，check iora，FAIL");
+    one_row(&shown, "  观测 TEST-901-02 FAIL");
+    one_row(&shown, "  观测 TEST-901-01 PASS");
+}

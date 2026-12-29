@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The checkout with the check `id` (`script`) in its frozen plan: its candidate, and the evidence of that check run by
 /// the product, which must end as `outcome`.
-fn run_check(fixture: &Fixture, id: &str, script: &str, outcome: &str) -> R<String> {
+pub(super) fn run_check(fixture: &Fixture, id: &str, script: &str, outcome: &str) -> R<String> {
     let plan_path = fixture.root().join("tests/check-plan.json");
     let mut plan: Value = serde_json::from_slice(&std::fs::read(&plan_path)?)?;
     plan["checks"][id] = f13::check(script);
