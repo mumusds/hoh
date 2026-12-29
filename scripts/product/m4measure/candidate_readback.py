@@ -365,15 +365,7 @@ def fixture_fields(helper, db, objects, max_seq, ranges=None, mode='--immutable'
                          'referenced_by_bytes': dict(sorted(referenced.items(), key=lambda kv: int(kv[0]))),
                          'unreferenced_by_bytes': dict(sorted(unreferenced.items(), key=lambda kv: int(kv[0])))}
     if ranges is not None:
-        rows = []
-        for before, after in ranges:
-            before, after = int(before), min(int(after), m)
-            got = q("SELECT count(*), coalesce(sum(octet_length(event_id) + octet_length(kind) + octet_length(payload_json)), 0), "
-                    "coalesce(sum(kind = 'adapter.item'), 0), coalesce(sum(CASE WHEN kind = 'adapter.item' THEN "
-                    "octet_length(event_id) + octet_length(kind) + octet_length(payload_json) ELSE 0 END), 0), "
-                    f"min(seq), max(seq) FROM events WHERE seq > {before} AND seq <= {after}")
-            rows.append([before, after, *got[0]])
-        out['ranges'] = rows
+        out['ranges'] = range_rows(q, [(int(before), min(int(after), m)) for before, after in ranges])
     return out
 
 
@@ -388,6 +380,27 @@ def compare(expected, actual, fields, field=''):
             out += compare(a, b, None, name)
         elif type(a) is not type(b) or a != b:
             out.append((name, a, b))
+    return out
+
+
+RANGES_AT_ONCE = 1000   # of 23,000: one argument of a process holds at most 128 KiB
+
+
+def range_rows(q, ranges):
+    """For each (before, after), in order: [before, after, rows, bytes, adapter.item rows, their bytes, first seq, last
+    seq] of the events with before < seq <= after. Many ranges in one statement: a million-event fixture has 23,000, and
+    a process for each took 70 s of the clone's readback."""
+    size = 'octet_length(e.event_id) + octet_length(e.kind) + octet_length(e.payload_json)'
+    out = []
+    for at in range(0, len(ranges), RANGES_AT_ONCE):
+        part = ranges[at:at + RANGES_AT_ONCE]
+        got = q('WITH r(n, lo, hi) AS (VALUES ' + ', '.join(f'({n}, {b}, {a})' for n, (b, a) in enumerate(part)) + ') '
+                f"SELECT r.n, count(e.seq), coalesce(sum({size}), 0), coalesce(sum(e.kind = 'adapter.item'), 0), "
+                f"coalesce(sum(CASE WHEN e.kind = 'adapter.item' THEN {size} ELSE 0 END), 0), min(e.seq), max(e.seq) "
+                'FROM r LEFT JOIN events e ON e.seq > r.lo AND e.seq <= r.hi GROUP BY r.n ORDER BY r.n')
+        if [row[0] for row in got] != list(range(len(part))):
+            raise ReadbackError(f'{len(got)} rows for {len(part)} ranges')
+        out += [[b, a, *row[1:]] for (b, a), row in zip(part, got)]
     return out
 
 

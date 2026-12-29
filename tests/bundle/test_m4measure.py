@@ -10659,6 +10659,55 @@ class T10S1Explain(unittest.TestCase):
         self.assertEqual(self.judge({'TimelineRun':[]})['reason'],'EXPLAIN_MISSING')
         self.assertEqual(self.judge(self.plans(),{})['reason'],'OBSERVATION_INVALID')
 
+class RangeRows(unittest.TestCase):
+    """DC-T10-BUDGET3: the events of 23,000 seq ranges read by 24 statements, with the numbers one statement each gave."""
+
+    def setUp(self):
+        import sqlite3
+        self.db = sqlite3.connect(':memory:')
+        self.addCleanup(self.db.close)
+        self.db.create_function('octet_length', 1, lambda s: None if s is None else len(s.encode()))
+        self.db.execute('CREATE TABLE events(seq INTEGER PRIMARY KEY, event_id TEXT, kind TEXT, payload_json TEXT)')
+        self.db.executemany('INSERT INTO events VALUES (?,?,?,?)', [
+            (n, f'e{n}', ('adapter.item', 'run.created', 'adapter.item')[n % 3], 'é' * (n % 5)) for n in range(1, 61) if n % 7])
+        self.said = []
+
+    def q(self, sql):
+        self.said.append(sql)
+        return [list(r) for r in self.db.execute(sql).fetchall()]
+
+    def by_hand(self, before, after):
+        rows = [(n, len(i.encode()) + len(k.encode()) + len(p.encode()), k) for n, i, k, p in self.db.execute(
+            'SELECT * FROM events ORDER BY seq') if before < n <= after]
+        items = [size for _n, size, kind in rows if kind == 'adapter.item']
+        return [before, after, len(rows), sum(r[1] for r in rows), len(items), sum(items),
+                rows[0][0] if rows else None, rows[-1][0] if rows else None]
+
+    def test_every_range_has_its_own_numbers_in_the_order_asked(self):
+        import candidate_readback as cr
+        from unittest import mock
+        # Adjacent, overlapping, repeated, the whole, one event, none (6 to 7, past the end, end before begin).
+        ranges = [(0, 0), (0, 5), (5, 20), (3, 9), (3, 9), (0, 60), (0, 1000), (58, 59), (6, 7), (100, 200), (9, 4), (20, 41)]
+        want = [self.by_hand(*r) for r in ranges]
+        self.assertEqual([w[2] for w in want], [0, 5, 13, 5, 5, 52, 52, 1, 0, 0, 0, 18])
+        for many in (1, 5, 12, 1000):   # the seam of two statements anywhere, and one statement
+            with self.subTest(ranges_at_once=many), mock.patch.object(cr, 'RANGES_AT_ONCE', many):
+                self.said.clear()
+                self.assertEqual(cr.range_rows(self.q, ranges), want)
+                self.assertEqual(len(self.said), -(-len(ranges) // many))
+        self.assertEqual(cr.range_rows(self.q, []), [])
+
+    def test_a_statement_fits_one_argument_and_a_missing_range_is_an_error(self):
+        import candidate_readback as cr
+        big = [(10 ** 9 + n, 10 ** 9 + n + 1) for n in range(cr.RANGES_AT_ONCE + 1)]
+        cr.range_rows(self.q, big)
+        self.assertEqual(len(self.said), 2)
+        self.assertLess(max(len(sql.encode()) for sql in self.said), 128 * 1024)   # MAX_ARG_STRLEN
+        for spoil in (lambda rows: rows[:-1], lambda rows: rows[::-1], lambda rows: rows + rows[-1:]):
+            with self.assertRaisesRegex(cr.ReadbackError, 'for 3 ranges'):
+                cr.range_rows(lambda sql: spoil(self.q(sql)), [(0, 5), (5, 20), (20, 41)])
+
+
 class T10S1ReadbackExclusion(unittest.TestCase):
     """candidate_readback with the release probe's control Runs (exact recorded ids): their Run-owned rows counted apart,
     every other change still failing, an Attempt of theirs still not quiescent; with none, today's statements and

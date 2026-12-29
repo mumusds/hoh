@@ -55,11 +55,11 @@ import candidate_readback
 from deadline import Deadline
 import scale_judge
 
-# Q15: each part's cap; the reserves are the C5 attempt-11 spans (kill clone t0 -> end of its readback 163.2 s; normal
-# clone stop -> end of its readback 141.9 s) plus a margin.
+# Q15: each part's cap; the reserves are component round 4's spans (the whole kill clone, its integrity check and its
+# readback included, 93.5 s; the normal clone's readback 8.2 s) plus a margin.
 PROBE_S = 30.0
-KILL_CLONE_RESERVE_S = 175.0
-NORMAL_READBACK_RESERVE_S = 150.0
+KILL_CLONE_RESERVE_S = 110.0
+NORMAL_READBACK_RESERVE_S = 20.0
 REQUEST_S = 10.0          # one read of an HTTP exchange, clamped to what is left of its part's bound
 READ_FLOOR_S = 0.001      # a read's timeout once the bound is nearly over (0 would make the socket non-blocking)
 POLL_S = 0.05             # the ready getRun's and the settling pause's polling step
