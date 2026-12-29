@@ -433,6 +433,62 @@ fn s5a_fix1_r104_fullscreen_pages_by_its_drawn_window_without_a_gap() {
 }
 
 #[test]
+fn s5a_page_up_from_a_short_last_window_shows_the_whole_window_before_it() {
+    // DC-T05S5A-FIX1 rule 4 (T04GA-F1-001): the last window may hold a few rows only. PageUp from there shows the window
+    // before it, not a window that begins those few rows higher; expanded and fullscreen, by the key and by the wheel.
+    let dir = tempfile::tempdir().expect("tempdir");
+    for full in [false, true] {
+        for wheel in [false, true] {
+            let (mut app, _) = workspace(dir.path());
+            let text: String = (0..53).map(|i| format!("RVLINE-{i:03}\n")).collect();
+            event(
+                &mut app,
+                1,
+                "public.message",
+                json!({"block_id": "paging", "speaker": "assistant", "text": text}),
+            );
+            select_by_keys(&mut app, "paging");
+            app.key(key(KeyCode::Enter));
+            app.poll_blocks();
+            if full {
+                app.key(key(KeyCode::Char('f')));
+            }
+            // The body's rows alone: the list's own row above the expansion repeats the text in one line.
+            let shown = |app: &App| {
+                let rows = draw(app, 120, 30);
+                let head = rows.iter().position(|row| row.contains("展开 "));
+                markers(&rows[head.map_or(0, |at| at + 1)..], "RVLINE-", 3)
+            };
+            let mut windows = vec![shown(&app)];
+            while windows.last().and_then(|w| w.last()) != Some(&52) {
+                assert!(windows.len() < 20, "{windows:?}");
+                app.key(key(KeyCode::PageDown));
+                windows.push(shown(&app));
+            }
+            let [.., before, last] = &windows[..] else {
+                panic!("one window only: {windows:?}");
+            };
+            assert!(
+                last.len() * 2 < before.len(),
+                "the last window is a short one: {windows:?}"
+            );
+            if wheel {
+                let row = row_with(&draw(&app, 120, 30), "RVLINE-052");
+                app.mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollUp,
+                    column: 4,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                });
+            } else {
+                app.key(key(KeyCode::PageUp));
+            }
+            assert_eq!(&shown(&app), before, "full {full} wheel {wheel}");
+        }
+    }
+}
+
+#[test]
 fn s5a_fix1_r104_an_expanded_wrapped_block_pages_by_its_rendered_rows() {
     // DC-T05S5A-FIX1 rule 4 (S5A1-R-104): lines longer than the pane wrap; the expansion shows its rendered rows from
     // the anchor, and PageDown moves past exactly the words shown (at most one word cut at the window's edge).
