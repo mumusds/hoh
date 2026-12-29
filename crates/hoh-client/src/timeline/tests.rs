@@ -5,6 +5,9 @@ use hoh_core::ids::child_id;
 use hoh_core::persistence::{BlockRef, TimelinePage};
 use serde_json::{Value, json};
 
+#[cfg(debug_assertions)]
+mod persisted;
+
 const H: i64 = 12;
 
 /// F13 (CR-028 §2) as the Timeline route resolves its twelve events: a fixture in the OpenAPI `BlockDescriptor` shape
@@ -318,6 +321,14 @@ fn reconnect_backfill(f13: &[BlockDescriptor]) -> TimelineFold {
 
 #[test]
 fn test_013_04_timeline_fold_full_snapshot_increment_and_backfill_agree() {
+    #[cfg(debug_assertions)]
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| panic!("{e}"))
+        .block_on(persisted::real_pages())
+        .unwrap_or_else(|e| panic!("{e}"));
     let f13 = f13();
     assert_eq!(f13.len(), 12);
     let full = full(&f13);

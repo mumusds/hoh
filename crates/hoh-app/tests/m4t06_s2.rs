@@ -84,9 +84,8 @@ async fn f13_body(host: &Host, project: &Project, index: &Index) -> R {
     );
     // The producers' identities the index reads: event 2 names its creation session (CR-028 F13 row 2). Event 6 keeps
     // the real producer's identity, the reviewing attempt's (A-rev, reviewer), where CR-028's F13 row 6 writes null: the
-    // check runner records evidence for the attempt that ran the check. evidence.recorded is I-layer only, so no F13
-    // filter row selects it by identity and every expected set holds; the row's identity cell is a table imprecision the
-    // lead recorded for the next refinement CR (LEAD-LOW-5, M4 low package), not a fixture to bend to null.
+    // check runner records evidence for the attempt that ran the check. Keep the real
+    // identity and query its I-layer intersections (DC-T04-GAPS R11).
     let w12 = seqs[11];
     let ids = store.reader()?.ui_identities(&r1, w12)?;
     let of = |seq: i64| ids.iter().find(|i| i.seq == seq).cloned();
@@ -102,8 +101,13 @@ async fn f13_body(host: &Host, project: &Project, index: &Index) -> R {
     );
     let recorded = of(seqs[5]).ok_or("event 6 identity")?;
     assert_eq!(
-        (recorded.attempt_id.as_deref(), recorded.role.as_deref()),
-        (Some("A-rev"), Some("reviewer")),
+        (
+            recorded.attempt_id.as_deref(),
+            recorded.role.as_deref(),
+            recorded.role_epoch,
+            recorded.session_id.as_deref()
+        ),
+        (Some("A-rev"), Some("reviewer"), Some(1), None),
         "event 6 carries the real producer's identity, not CR-028 F13 row 6's null"
     );
     let event13 = commit_event(
@@ -379,6 +383,115 @@ async fn f13_body(host: &Host, project: &Project, index: &Index) -> R {
             .await?;
         }
     }
+
+    for extra in [
+        vec![("role", "reviewer")],
+        vec![("role", "reviewer"), ("role_epoch", "1")],
+        vec![("attempt_id", "A-rev")],
+        vec![
+            ("role", "reviewer"),
+            ("role_epoch", "1"),
+            ("attempt_id", "A-rev"),
+        ],
+    ] {
+        for path in [
+            "/v1/timeline".to_string(),
+            format!("/v1/runs/{r1}/timeline"),
+        ] {
+            expect_levels(
+                host,
+                &path,
+                &extra,
+                after,
+                w12,
+                &seqs,
+                &[("project", none), ("iteration", &[6]), ("agent", none)],
+            )
+            .await?;
+        }
+    }
+    // Intersections of the F13 rows, not of results returned by the server. Epoch 1 includes
+    // the reviewing attempt, even though it has no session. A boundary excludes the event at it.
+    let before_four = seqs[3].to_string();
+    let before_nine = seqs[8].to_string();
+    for (extra, project, iteration, agent) in [
+        (vec![("role_epoch", "1")], none, &[2, 6][..], a.as_slice()),
+        (
+            vec![("attempt_id", "A1"), ("session_id", "S2")],
+            none,
+            none,
+            none,
+        ),
+        (vec![("session_id", "S1"), ("role", "qa")], none, none, none),
+        (
+            vec![("attempt_id", "A2"), ("role", "developer")],
+            none,
+            none,
+            none,
+        ),
+        (
+            vec![("before_seq", before_nine.as_str())],
+            &[1, 5, 7, 8],
+            &[2, 5, 6, 7, 8],
+            &[3, 4],
+        ),
+        (
+            vec![("before_seq", before_four.as_str()), ("role_epoch", "1")],
+            none,
+            dev_i,
+            &[3],
+        ),
+    ] {
+        expect_levels(
+            host,
+            "/v1/timeline",
+            &extra,
+            after,
+            w12,
+            &seqs,
+            &[
+                ("project", project),
+                ("iteration", iteration),
+                ("agent", agent),
+            ],
+        )
+        .await?;
+    }
+
+    // Run pages must intersect those same filters with their own membership.
+    for (run, iteration, agent) in [
+        (&r1, &[2, 6][..], dev_a.as_slice()),
+        (&r2, none, qa_a.as_slice()),
+    ] {
+        expect_levels(
+            host,
+            &format!("/v1/runs/{run}/timeline"),
+            &[("role_epoch", "1")],
+            after,
+            w12,
+            &seqs,
+            &[
+                ("project", none),
+                ("iteration", iteration),
+                ("agent", agent),
+            ],
+        )
+        .await?;
+    }
+    expect_levels(
+        host,
+        &format!("/v1/runs/{r1}/timeline"),
+        &[("before_seq", before_nine.as_str())],
+        after,
+        w12,
+        &seqs,
+        &[
+            ("project", &[5, 7, 8]),
+            ("iteration", &[2, 5, 6, 7, 8]),
+            ("agent", dev_a),
+        ],
+    )
+    .await?;
 
     let later = pages(
         host,
@@ -978,13 +1091,23 @@ async fn test_013_03_four_chains_round_trip_labels_before_and_after_revision() -
             ("result 4", "fl"),
         ],
     );
-    let index = project.commit(
-        &spec,
-        &json!({"br": check_passing("TEST-902-01"), "or": check_passing("TEST-902-02"),
-            "cu": check_passing("TEST-902-03"), "fl": check_failing("TEST-902-04"),
-            "veto": check_vetoing()}),
-        "pub fn chains() {}\n",
-    )?;
+    // Count starts outside the checkout, before even a result-less check can exit. Pass the
+    // counter as a positional argument, never interpolate the temporary path into shell code.
+    let starts = project.root().with_file_name("check-starts");
+    let mut plan = json!({"br": check_passing("TEST-902-01"), "or": check_passing("TEST-902-02"),
+        "cu": check_passing("TEST-902-03"), "fl": check_failing("TEST-902-04"),
+        "veto": check_vetoing()});
+    for check in plan.as_object_mut().ok_or("checks")?.values_mut() {
+        let script = check["argv"][2].as_str().ok_or("check script")?;
+        check["argv"] = json!([
+            "sh",
+            "-c",
+            format!("printf x >> \"$1\" || exit 97; {script}"),
+            "check",
+            starts
+        ]);
+    }
+    let index = project.commit(&spec, &plan, "pub fn chains() {}\n")?;
     let host = start_host(&project.root()).await?;
     let outcome = chains_body(&host, &project, &index, &spec).await;
     let shut = host.shutdown().await;
@@ -1174,6 +1297,15 @@ async fn route_agrees_with_trace(
     at: &str,
 ) -> R<Vec<String>> {
     use hoh_core::trace::NodeKind;
+    let mut seen = std::collections::BTreeSet::new();
+    for node in nodes {
+        assert!(
+            seen.insert((node.kind, &node.id)),
+            "{at}: duplicate label for {:?} {}",
+            node.kind,
+            node.id
+        );
+    }
     let rows = evidence(host, run, "").await?;
     let ids: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
     let exported: Vec<&str> = trace["evidence"]
@@ -1332,6 +1464,8 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
     );
 
     let h0 = store.reader()?.max_seq()?;
+    let starts = project.root().with_file_name("check-starts");
+    assert_eq!(std::fs::read(&starts)?, b"xxxxx", "including both vetoes");
     let before_counts = written(host, &run).await?;
     let timeline0 = pages(
         host,
@@ -1472,6 +1606,12 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
         "the reads wrote nothing"
     );
 
+    assert_eq!(
+        std::fs::read(&starts)?,
+        b"xxxxx",
+        "revision 1 reads ran a check"
+    );
+
     // Revision 2 (only AC-902-03's then changes), proposed and approved through the product.
     let path = project.root().join("docs/spec/spec.md");
     let text = format!("{PREFIX}{spec}").replacen("then: result 3", "then: result X", 1);
@@ -1495,6 +1635,7 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
     assert_eq!(outcome, "PASS", "{why}");
 
     let h1 = store.reader()?.max_seq()?;
+    assert_eq!(std::fs::read(&starts)?, b"xxxxxx", "one new check");
     let after_counts = written(host, &run).await?;
     // The H0 page is the same page: identity, original seq and refs kept.
     let again = pages(
@@ -1646,6 +1787,11 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
         written(host, &run).await?,
         after_counts,
         "the reads wrote nothing"
+    );
+    assert_eq!(
+        std::fs::read(&starts)?,
+        b"xxxxxx",
+        "revision 2 reads ran a check"
     );
     Ok(())
 }

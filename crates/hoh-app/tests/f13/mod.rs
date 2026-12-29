@@ -302,8 +302,9 @@ pub(crate) async fn pages(host: &Host, path: &str) -> R<Vec<Value>> {
         let page = reply.json()?;
         let batch = page["items"].as_array().cloned().ok_or("items")?;
         if batch.is_empty() {
-            assert!(
-                page["next_cursor"].is_null(),
+            assert_eq!(
+                page.get("next_cursor"),
+                Some(&Value::Null),
                 "empty page next_cursor at {url}: {page}"
             );
             break;
