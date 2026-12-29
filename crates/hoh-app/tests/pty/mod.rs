@@ -587,6 +587,26 @@ pub fn screen_until(
     }
 }
 
+/// Every frame `bytes` drew on a terminal of `rows` x `cols`, from byte `from` on, as [`screen`] gives one: what stood on
+/// it each time a frame ended with [`SHOW_CURSOR`]. Two looks at a screen miss what was there between them.
+pub fn frames(bytes: &[u8], from: usize, rows: u16, cols: u16) -> R<Vec<String>> {
+    let size = |n: u16| {
+        std::num::NonZeroU16::new(n).ok_or("a terminal has at least one row and one column")
+    };
+    let mut parser = vt100::Parser::new(size(rows)?, size(cols)?, 0);
+    let (mut at, mut frames) = (0, Vec::new());
+    while let Some(shown) = find(bytes, SHOW_CURSOR, at) {
+        parser.process(&bytes[at..shown]);
+        at = shown;
+        if shown >= from {
+            frames.push(trimmed(parser.screen()));
+        }
+        parser.process(SHOW_CURSOR);
+        at += SHOW_CURSOR.len();
+    }
+    Ok(frames)
+}
+
 /// The screen a terminal of `rows` x `cols` shows after `bytes`: each row's text without its trailing blanks, the rows
 /// joined by LF, trailing empty rows dropped.
 pub fn screen(bytes: &[u8], rows: u16, cols: u16) -> R<String> {
@@ -595,8 +615,11 @@ pub fn screen(bytes: &[u8], rows: u16, cols: u16) -> R<String> {
     };
     let mut parser = vt100::Parser::new(size(rows)?, size(cols)?, 0);
     parser.process(bytes);
-    let rows: Vec<String> = parser
-        .screen()
+    Ok(trimmed(parser.screen()))
+}
+
+fn trimmed(screen: &vt100::Screen) -> String {
+    let rows: Vec<String> = screen
         .contents()
         .split('\n')
         .map(|row| row.trim_end().to_owned())
@@ -605,7 +628,7 @@ pub fn screen(bytes: &[u8], rows: u16, cols: u16) -> R<String> {
         .iter()
         .rposition(|r| !r.is_empty())
         .map_or(0, |i| i + 1);
-    Ok(rows[..used].join("\n"))
+    rows[..used].join("\n")
 }
 
 /// The erase counter-examples (docs/adr/ADR-031.md decision 14) `screen` must pass: a project name written and the

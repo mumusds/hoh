@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 mod pty;
+#[allow(dead_code)]
+mod wire;
 mod world;
 
 use hoh_client::HostInfo;
@@ -49,38 +51,39 @@ fn raw_pages(info: &HostInfo, query: &FocusQuery) -> R<Vec<TimelinePage>> {
     Ok(pages)
 }
 
+/// Each key and each string of `value` at any depth: none is an internal field or holds the secret; the objects are
+/// counted into `objects`.
+fn holds_no_internal_field(value: &Value, at: &str, objects: &mut usize) -> R {
+    match value {
+        Value::Object(fields) => {
+            *objects += 1;
+            for (key, value) in fields {
+                let named = key.to_ascii_lowercase();
+                if ["thinking", "system_prompt", "authorization", "env"].contains(&named.as_str()) {
+                    return Err(format!("internal field {at}/{key}").into());
+                }
+                holds_no_internal_field(value, &format!("{at}/{key}"), objects)?;
+            }
+        }
+        Value::Array(items) => {
+            for (i, value) in items.iter().enumerate() {
+                holds_no_internal_field(value, &format!("{at}/{i}"), objects)?;
+            }
+        }
+        Value::String(text) if text.contains(SECRET) => {
+            return Err(format!("the internal secret at {at}").into());
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// AC-011-03 「内部字段不在响应」 on what the host sent: every page of `query` as raw JSON, no field dropped by a type.
 /// Each key and each string at any depth; how many objects were looked at.
 fn raw_pages_hold_no_internal_field(
     get: &dyn Fn(&str) -> R<(u16, Value)>,
     query: &FocusQuery,
 ) -> R<usize> {
-    fn walk(value: &Value, at: &str, objects: &mut usize) -> R {
-        match value {
-            Value::Object(fields) => {
-                *objects += 1;
-                for (key, value) in fields {
-                    let named = key.to_ascii_lowercase();
-                    if ["thinking", "system_prompt", "authorization", "env"]
-                        .contains(&named.as_str())
-                    {
-                        return Err(format!("internal field {at}/{key}").into());
-                    }
-                    walk(value, &format!("{at}/{key}"), objects)?;
-                }
-            }
-            Value::Array(items) => {
-                for (i, value) in items.iter().enumerate() {
-                    walk(value, &format!("{at}/{i}"), objects)?;
-                }
-            }
-            Value::String(text) if text.contains(SECRET) => {
-                return Err(format!("the internal secret at {at}").into());
-            }
-            _ => {}
-        }
-        Ok(())
-    }
     let mut objects = 0;
     let (mut watermark, mut cursor) = (None, None::<String>);
     let mut cursors = std::collections::BTreeSet::new();
@@ -88,7 +91,7 @@ fn raw_pages_hold_no_internal_field(
         let path = query.path(watermark, cursor.as_deref());
         let (status, page) = get(&path)?;
         assert_eq!(status, 200, "{path}: {page}");
-        walk(&page, "", &mut objects).map_err(|e| format!("{path}: {e}"))?;
+        holds_no_internal_field(&page, "", &mut objects).map_err(|e| format!("{path}: {e}"))?;
         watermark = page["watermark"].as_i64();
         match page["next_cursor"].as_str() {
             Some(next) if cursors.insert(next.to_owned()) => cursor = Some(next.to_owned()),
@@ -385,6 +388,9 @@ fn test_011_03_focus_query_fold_h13_and_missing_segment() -> R {
         let counts_before = snapshot_counts()?;
 
         let info = host_info(&host);
+        // What the queries of the client really get is written down as the host sends it, before any type of the client's
+        // drops a field of it.
+        let wire = wire::Wire::front(&world.project())?;
 
         // 1. Traverse Focus by A1 with small page size (limit=2) so client pagination + TimelineFold run.
         let a1_view = load_focus(
@@ -773,6 +779,41 @@ fn test_011_03_focus_query_fold_h13_and_missing_segment() -> R {
             let objects = raw_pages_hold_no_internal_field(&get, &query)?;
             assert!(objects > 1, "{} answered no block", query.path(None, None));
         }
+        // And on what the client's own path received above, newest page first as it asks: every page of every load, each
+        // of its answers read whole.
+        let mut newest_first = 0;
+        for page in wire.log() {
+            if page.method != "GET" || !page.path.contains("/timeline") {
+                continue;
+            }
+            assert_eq!(page.status(), Some(200), "{}", page.path);
+            let answer = page.says();
+            let mut objects = 0;
+            holds_no_internal_field(&answer, "", &mut objects)
+                .map_err(|e| format!("{}: {e}", page.path))?;
+            assert!(objects > 0, "{} answered no JSON: {answer}", page.path);
+            newest_first += usize::from(page.path.contains("order=desc"));
+        }
+        let loaded: usize = [
+            &a1_view,
+            &a1_no_sess,
+            &dev_e1,
+            &dev_e2,
+            &sess_s1,
+            &sess_s2,
+            &mixed_e2_s1,
+            &s1_with_a1,
+            &dev_e1_with_a1,
+            &qa_e1,
+            &cto_with_attempt,
+        ]
+        .iter()
+        .map(|view| view.pages_fetched)
+        .sum();
+        assert!(
+            loaded > 11 && newest_first >= loaded,
+            "{newest_first} descending answers were looked at, the client loaded {loaded} pages"
+        );
 
         // 5. Missing segment: ARTIFACT_NOT_FOUND with descriptor keeping identity and missing note, never empty success.
         assert!(

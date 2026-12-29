@@ -2453,11 +2453,16 @@ fn reconnect(app: &mut App, conn: &Conn, link: &mut Option<Link>) -> Result<(), 
     );
     let taken = waited(crate::signals::wait(move || {
         connection.reconnect(|found| match &path {
-            Some(path) => match crate::client::call(found, "GET", path, None) {
-                Ok(reply) if reply.status == 200 => Ok(Snapshot::Run(reply.json())),
-                Ok(reply) => Err(format!("getRun 答 {}", reply.status)),
-                Err(e) => Err(e.to_string()),
-            },
+            Some(path) => {
+                // No frame is drawn while this read is awaited: what the connection is meanwhile, for the PTY test.
+                let refused = connection.refused().unwrap_or_default();
+                crate::debug_hold::mark("reconnect-getrun", &refused);
+                match crate::client::call(found, "GET", path, None) {
+                    Ok(reply) if reply.status == 200 => Ok(Snapshot::Run(reply.json())),
+                    Ok(reply) => Err(format!("getRun 答 {}", reply.status)),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
             None => crate::client::runs_page(found, None)
                 .map(Snapshot::Runs)
                 .map_err(|f| format!("{}：{}", f.code, f.message)),
@@ -2937,7 +2942,9 @@ fn paint_cycle<E>(
         return Ok(());
     }
     let now = statusline::now_epoch_secs();
+    let began = std::time::Instant::now();
     let drawn = draw(&mut |frame| app.draw_at(frame, now))?;
+    crate::debug_hold::timed(|us| json!({"drawn": us(began)}));
     write_debug_draft(app);
     write_debug_frame(app, drawn, debug_frame, now);
     *dirty = false;
@@ -3274,6 +3281,7 @@ mod debug_hooks_guard {
             "HOH_DEBUG_TUI_TRANSPORT",
             "HOH_DEBUG_TUI_SETMODE_REVISION",
             "HOH_DEBUG_TUI_SSE_LAST_EVENT_ID",
+            "HOH_DEBUG_TUI_TIMES",
             "HOH_DEBUG_TUI_WIDTH_FAIL",
             "HOH_DEBUG_TUI_WORKER_PANIC",
             "HOH_DEBUG_WRITER_WAIT",

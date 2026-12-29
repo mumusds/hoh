@@ -1396,12 +1396,15 @@ fn submit_with(
     command["idempotency_key"] = json!(id);
     command["schema_version"] = json!("1.0");
     let body = command.to_string().into_bytes();
-    let end = Instant::now() + WAIT;
+    let start = Instant::now();
+    let end = start + WAIT;
     let left = || end.saturating_duration_since(Instant::now());
+    crate::debug_hold::timed(|us| json!({"window": [us(start), us(end)]}));
     let mut host = host.clone();
     // What the host answered last, for a last attempt without an answer.
     let mut answered: Option<Failure> = None;
     loop {
+        crate::debug_hold::timed(|_| json!({"post": id}));
         let refused = match call(&host, "POST", "/v1/commands", Some(&body)) {
             Ok(reply) if reply.status == 202 => {
                 debug_log_command(&command, &body, Some(202), None, None);

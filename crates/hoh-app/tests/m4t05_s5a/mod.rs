@@ -433,13 +433,20 @@ impl Fixture {
         let baseline = pty.stty()?;
         let record = self.home.join(format!("{label}.draft.json"));
         let record_env = record.to_str().ok_or("record path")?.to_owned();
+        // Its marks only: no hold point has a file there.
+        let holds = self.home.join(format!("{label}.holds"));
+        std::fs::create_dir(&holds)?;
+        let holds_env = holds.to_str().ok_or("holds path")?.to_owned();
         let r1 = self.r1()?;
         let hoh = spawn_in(
             &pty,
             &self.root(),
             &self.home,
             &["attach", &r1],
-            &[("HOH_DEBUG_TUI_DRAFT", &record_env)],
+            &[
+                ("HOH_DEBUG_TUI_DRAFT", &record_env),
+                ("HOH_DEBUG_HOLD_DIR", &holds_env),
+            ],
         )?;
         let tui = Tui {
             hoh: Some(hoh),
@@ -926,11 +933,9 @@ fn test_012_03_error_views_open_retry_return() -> R {
     })?;
     let unreadable = tui.screen()?;
     error_view(&expansion(&unreadable, &header), "503 ARTIFACT_UNREADABLE");
-    assert!(
-        expansion(&unreadable, &header)
-            .join("\n")
-            .contains("permission"),
-        "the reason is shown:\n{unreadable}"
+    one_line(
+        &expansion(&unreadable, &header),
+        "  detail HTTP 503 ARTIFACT_UNREADABLE (permission)",
     );
     // LOW7-R-107: selecting another block leaves this one's error rows on screen. Selecting it again starts its
     // anchor at grapheme 0 (S1 `select_id`, a selection of another block), so only the editor and the block
@@ -1110,9 +1115,11 @@ fn test_012_03_error_views_open_retry_return() -> R {
     tui.key(b"\r")?;
     tui.settle(since, Some("loaded"))?;
     tui.same(&kept, "after the test's file is back")?;
-    let shown = tui.screen()?;
+    let shown = tui.screen_until("the test's body in the block", |s| {
+        let own = expansion(s, &test_header);
+        !own.is_empty() && own.iter().all(|l| !l.contains("status error"))
+    })?;
     let own = expansion(&shown, &test_header);
-    assert!(!own.join("\n").contains("status error"), "{shown}");
     one_line(&own, &format!("{named}，PASS"));
     one_line(&own, "  观测 TEST-901-01 PASS");
 
@@ -1162,6 +1169,13 @@ fn evidence_loaded(tui: &mut Tui, kept: &Kept, record: &Value, seeded: &Seeded) 
     // The expansion's own header can be above the list's viewport ([`record_rows`]): the list's rows as they are.
     for own in [screen.lines().collect::<Vec<_>>(), rows.lines().collect()] {
         one_line(&own, "  kind check，check unit，PASS");
+        // Nothing is left of the refusals before it.
+        for code in ["DB_BUSY", "ARTIFACT_NOT_FOUND", "ARTIFACT_INVALID"] {
+            assert!(
+                own.iter().all(|row| !row.contains(code)),
+                "{code} is still said: {own:#?}"
+            );
+        }
     }
     Ok(())
 }
@@ -2059,6 +2073,36 @@ fn snapshot_watermark(screen: &str) -> Option<i64> {
     })
 }
 
+/// What `screen` says of the Run, whole: the top bar's fields but the connection's, the status line's (from the row with
+/// the watermark to the input row) but the elapsed time, and the mode the last row begins with.
+fn run_state(screen: &str) -> R<Vec<String>> {
+    let fields = |row: &str| -> Vec<String> {
+        row.split(" │ ")
+            .map(|field| field.trim().to_owned())
+            .collect()
+    };
+    let rows: Vec<&str> = screen.lines().collect();
+    let top = rows.first().ok_or("no top bar")?;
+    let status = rows
+        .iter()
+        .position(|row| snapshot_watermark(row).is_some())
+        .ok_or("no status line")?;
+    let mut state: Vec<String> = fields(top)
+        .into_iter()
+        .filter(|field| !field.starts_with("host "))
+        .collect();
+    state.extend(
+        rows[status..]
+            .iter()
+            .take_while(|row| !row.starts_with('>'))
+            .flat_map(|row| fields(row))
+            .filter(|field| !field.starts_with("elapsed ")),
+    );
+    let last = fields(rows.last().ok_or("no last row")?);
+    state.push(last.into_iter().next().ok_or("no mode")?);
+    Ok(state)
+}
+
 /// Waits, at most 5 s, until every thread of `pid` is stopped: each task listed in /proc/<pid>/task has state `T` in
 /// its /proc/<tid>/stat (S5AF2-R-203).
 fn stopped(pid: u32) -> R {
@@ -2118,6 +2162,13 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
     tui.select(&big)?;
     let kept = tui.kept()?;
     let old = host_token(&fixture.root())?;
+    let (state, state_from) = (run_state(&tui.screen()?)?, tui.pty.output().len());
+    assert!(
+        state.iter().any(|field| field == "模式 BUILD")
+            && state.contains(&format!("H{h_old}"))
+            && state.iter().any(|field| field == "budget iterations 0/100"),
+        "{state:?}"
+    );
     pty::signal(tui.hoh()?, Signal::STOP)?;
     // The stop is delivered asynchronously: the host is restarted only once every thread of hoh is stopped, so its
     // stream reader cannot meet the restart's missing socket and find the new host before the proxy (S5AF2-R-203).
@@ -2178,8 +2229,12 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
     };
     let screen = tui.screen()?;
     refused_now(&screen, "after the 403");
-    let block_403 = expansion(&screen, &format!("展开 message {big}")).join("\n");
-    assert!(block_403.contains("403"), "the block's 403:\n{screen}");
+    let block_403 = expansion(&screen, &format!("展开 message {big}"));
+    one_line(&block_403, "  error 403 AUTH_REQUIRED");
+    one_line(
+        &block_403,
+        "  detail HTTP 403 FORBIDDEN (missing or wrong X-HoH-Token)",
+    );
     // The trigger left the block expanded; it is closed, so that the read below is one attempted while stale.
     tui.esc(0)?;
     let screen = tui.screen()?;
@@ -2266,6 +2321,13 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
     proxy.until("the reconnect's getRun", asked)?;
     let held = tui.screen()?;
     refused_now(&held, "while the reconnect's getRun is held");
+    // No frame is drawn while hoh waits for that answer: what its connection is meanwhile is written down by itself, just
+    // before the request. The refusal of before, still.
+    assert_eq!(
+        std::fs::read_to_string(fixture.home.join("auth403.holds/reconnect-getrun"))?,
+        "host 答 403 FORBIDDEN",
+        "the connection while the reconnect's getRun is awaited"
+    );
     assert!(!held.contains("已重新连接"), "{held}");
     proxy.snapshot(SNAPSHOT_CLOSED);
     let failed = tui.screen_until("the reconnect failed", |s| s.contains("重新连接失败"))?;
@@ -2299,6 +2361,35 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
                 .is_some_and(|top| top.contains("host 已连接"))
             && !s.contains("认证失效 stale")
     })?;
+    // From before the restart to the reconnect every frame that was drawn has the old snapshot's mode and state as a whole,
+    // and once the connection is stale each one says so.
+    let frames = pty::frames(&tui.pty.output(), state_from, ROWS, COLS)?;
+    let host_is = |frame: &str, what: &str| {
+        frame
+            .lines()
+            .next()
+            .is_some_and(|top| top.contains(&format!("host {what}")))
+    };
+    let stale_at = frames
+        .iter()
+        .position(|frame| host_is(frame, "认证失效"))
+        .ok_or("no stale frame")?;
+    let connected = (stale_at..frames.len())
+        .find(|&at| !host_is(&frames[at], "认证失效"))
+        .ok_or("no frame after the reconnect")?;
+    assert!(connected - stale_at > 10, "{stale_at} to {connected}");
+    assert!(
+        host_is(&frames[connected], "已连接"),
+        "after the stale frames:\n{}",
+        frames[connected]
+    );
+    for (at, frame) in frames[..connected].iter().enumerate() {
+        assert_eq!(
+            run_state(frame)?,
+            state,
+            "frame {at} (stale from {stale_at}) is not the old snapshot's:\n{frame}"
+        );
+    }
     proxy.pass_window();
     // The refusal's message goes with the window, so no frame from before it is taken for one after it (FLKD2-R-100).
     tui.screen_until("the window installed, connected, the notice there", |s| {
