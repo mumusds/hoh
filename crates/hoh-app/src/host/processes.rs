@@ -354,11 +354,9 @@ fn tools_with(
     }
     // One look, one budget.
     let mut budget = SETTLE_WITHIN;
-    #[cfg(debug_assertions)]
-    let waited = ending.len();
-    if !unknown && !ending.is_empty() && !settled(root, ending, wait, &mut budget) {
+    if !unknown && !ending.is_empty() && !settled(root, &mut ending, wait, &mut budget) {
         #[cfg(debug_assertions)]
-        met(waited, 0);
+        met(ending.len(), 0);
         unknown = true;
     }
     if unknown {
@@ -389,11 +387,11 @@ fn ended(root: &Path, process: &Proc) -> bool {
 }
 
 /// Whether every process of `ending` ends by [`ended`] within what is left of `budget` (taken from it), looked at every
-/// [`SETTLE_STEP`]; at most [`SETTLE_AT_MOST`] of them are waited for. One observation's waits share one budget of
-/// [`SETTLE_WITHIN`] (WDF-100, FLK07-101).
+/// [`SETTLE_STEP`]; those that did not stay in `ending`. At most [`SETTLE_AT_MOST`] of them are waited for. One
+/// observation's waits share one budget of [`SETTLE_WITHIN`] (WDF-100, FLK07-101).
 fn settled(
     root: &Path,
-    mut ending: Vec<&Proc>,
+    ending: &mut Vec<&Proc>,
     wait: &mut dyn FnMut(Duration),
     budget: &mut Duration,
 ) -> bool {
@@ -1040,12 +1038,12 @@ impl Outside {
             if !pass.complete || pass.ending.is_empty() {
                 break (pass.processes, pass.by_marker, pass.holders, pass.complete);
             }
-            let ending = pass.ending.iter().map(|at| &pass.processes[*at]).collect();
+            let mut ending = pass.ending.iter().map(|at| &pass.processes[*at]).collect();
             let mut wait = |step| {
                 wait(step);
                 beside.tick();
             };
-            if !settled(&self.root, ending, &mut wait, &mut budget) {
+            if !settled(&self.root, &mut ending, &mut wait, &mut budget) {
                 break (pass.processes, pass.by_marker, pass.holders, false);
             }
         };
@@ -2959,6 +2957,45 @@ ctypes.CDLL(None).syscall(ctypes.c_long({'x86_64': 60, 'aarch64': 93}[platform.m
         assert_eq!(
             (count(many.path()), count(beside.path())),
             ((Tools::Unknown, 0), (Tools::Unknown, 0))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_look_met_counts_the_processes_that_did_not_end()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // T04GB1-R-250: of two unreadable processes that are let end, one ends at the first pause. The look cannot tell
+        // because of the other, and that one alone is what it met.
+        let me = rustix::process::getuid().as_raw();
+        let stat = |pid: u32, state: &str, threads: u32| {
+            format!(
+                "{pid} (probe) {state} 1 {pid} {pid} 0 -1 {} 0 0 0 0 0 0 0 0 20 0 {threads} 0 900 0",
+                0x40_000C
+            )
+        };
+        let tree = tree(&[(100, LEADER, MARKED)])?;
+        for pid in [300, 301] {
+            let dir = tree.path().join(pid.to_string());
+            std::fs::create_dir_all(dir.join("environ"))?;
+            std::fs::write(dir.join("stat"), stat(pid, "R", 1))?;
+            std::fs::write(
+                dir.join("status"),
+                format!("Name:\tprobe\nUid:\t{me}\t{me}\t{me}\t{me}\n"),
+            )?;
+        }
+        let ends = tree.path().join("300/stat");
+        let found = tools_with(tree.path(), (100, Some(500)), "p/A1", None, &mut |_| {
+            let _ = std::fs::write(&ends, stat(300, "Z", 1));
+        });
+        assert_eq!(found, Tools::Unknown);
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            scanned(),
+            Some(ToolScan {
+                complete: true,
+                unreadable: 1,
+                found: 0
+            })
         );
         Ok(())
     }

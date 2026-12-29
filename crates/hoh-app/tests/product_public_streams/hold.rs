@@ -973,6 +973,9 @@ async fn test_011_05_s2bp_fix1_a_no_client_readable_surface_carries_a_held_answe
             .collect();
         let published = object_bytes(&project, &of_it)?;
         assert!(published == chain_text(tasks[0]).repeat(400), "published whole, once: {} bytes", published.len());
+        // And no other public block of the attempt holds a copy of it (T04GB1-R-251).
+        let copies = object_bytes(&project, &rows)?.matches(&chain_text(tasks[0])).count();
+        assert_eq!(copies, 400, "in the whole attempt");
         let huge = format!("{}/attempt-1", tasks[1]);
         withheld(&public_rows(&project, &huge)?, &huge)?;
         R::Ok(())
@@ -1699,10 +1702,15 @@ async fn test_011_05_s2bp_fix2_r302_an_exec_fallback_turn_on_0_174_0_answers_wit
             "{}",
             seen(&project, &second)
         );
+        // The manifest of this project says the suite set this test works out by itself (T04GB1-R-252).
+        let set = admission::suite_set(None);
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(project.join(".hoh/compat-manifest.json"))?)?;
+        assert_eq!(manifest["agents"]["codex"]["suite"]["fixture_set_sha256"], set.as_str());
         let want = admission::diagnosis(
             "codex codex-cli 0.174.0 / exec",
             "codex-exec-v1",
-            (&world.bin().join("codex"), &admission::suite_set(None)),
+            (&world.bin().join("codex"), &set),
             "公开组 FAIL；FAIL: display_decision_absent；",
             "exec drops the final-answer display decision (show, hide with a replacement, block) this implementation \
              makes, so a hidden or blocked answer's text would be published (docs/adr/ADR-043.md decision 4; \
