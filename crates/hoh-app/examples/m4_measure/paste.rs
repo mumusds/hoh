@@ -310,8 +310,25 @@ mod tests {
     use super::*;
 
     /// S5B-N1: a buffer held only for a moment is in the high-water mark after it is gone, whatever the peak before.
+    /// In a process of its own (FLAKE-140): beside other tests, pages one of them gives back after `statm` was read take
+    /// the buffer's place under the old peak, and the mark does not rise.
     #[test]
     fn test_015_03_the_high_water_mark_keeps_a_peak_that_is_gone() -> R {
+        const ALONE: &str = "HOH_TEST_PASTE_HIGH_WATER_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "paste::tests::test_015_03_the_high_water_mark_keeps_a_peak_that_is_gone";
+            let out = std::process::Command::new(std::env::current_exe()?)
+                .args([name, "--exact", "--test-threads=1"])
+                .env(ALONE, "1")
+                .output()?;
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && said.contains("test result: ok. 1 passed;"),
+                "{said}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return Ok(());
+        }
         const MIB: u64 = 1 << 20;
         let me = std::process::id();
         let kib = |mark: &Value| mark["vm_hwm_kib"].as_u64().ok_or("no VmHWM");
