@@ -1,11 +1,11 @@
 {
   "schema_version": "1.1",
   "baseline_id": "HOH-BASELINE-1.1",
-  "revision": 50,
+  "revision": 51,
   "change_policy": "Formal CR + new baseline; never lower required gates to pass",
   "previous": {
     "baseline_id": "HOH-BASELINE-1.1",
-    "lock_sha256": "6c9778b3ddf42eb3780ac06528a1ad7f5b7119a8701cb021a994ea7d52a05d31"
+    "lock_sha256": "a10d83782c056b589cff77e3ac2e04b748e0d395d9f6005752fbb2e049d9f39b"
   },
   "change_requests": [
     {
@@ -252,6 +252,11 @@
       "id": "CR-070",
       "path": "docs/cr/CR-070-run-check-unproved-group-record.md",
       "sha256": "ed2ac72eac3156e0e43732c85d15056aa18d3675d4b5b4482c9c352df90e8533"
+    },
+    {
+      "id": "CR-071",
+      "path": "docs/cr/CR-071-f13-evidence-identity.md",
+      "sha256": "86fd6c21e0901d3c9cda481f7760ce7f90788ec7ef5e41142e5131a20f83bbfa"
     }
   ],
   "files": {

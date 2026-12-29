@@ -83,9 +83,8 @@ async fn f13_body(host: &Host, project: &Project, index: &Index) -> R {
         F13_KINDS.to_vec()
     );
     // The producers' identities the index reads: event 2 names its creation session (CR-028 F13 row 2). Event 6 keeps
-    // the real producer's identity, the reviewing attempt's (A-rev, reviewer), where CR-028's F13 row 6 writes null: the
-    // check runner records evidence for the attempt that ran the check. Keep the real
-    // identity and query its I-layer intersections (DC-T04-GAPS R11).
+    // the real producer's identity, the reviewing attempt's (A-rev, reviewer), as CR-071 corrects F13 row 6: evidence is
+    // recorded for the attempt that ran the check.
     let w12 = seqs[11];
     let ids = store.reader()?.ui_identities(&r1, w12)?;
     let of = |seq: i64| ids.iter().find(|i| i.seq == seq).cloned();
@@ -108,7 +107,7 @@ async fn f13_body(host: &Host, project: &Project, index: &Index) -> R {
             recorded.session_id.as_deref()
         ),
         (Some("A-rev"), Some("reviewer"), Some(1), None),
-        "event 6 carries the real producer's identity, not CR-028 F13 row 6's null"
+        "event 6 carries the real producer's identity (CR-071)"
     );
     let event13 = commit_event(
         host,
@@ -203,6 +202,23 @@ async fn f13_body(host: &Host, project: &Project, index: &Index) -> R {
             vec![("session_id", "S-missing")],
         ),
         ("/v1/timeline".to_string(), vec![("role", "no-such-role")]),
+        // CR-071: event 6 belongs to R1 and has no session.
+        (
+            "/v1/timeline".to_string(),
+            vec![("run_id", r2.as_str()), ("role", "reviewer")],
+        ),
+        (
+            format!("/v1/runs/{r2}/timeline"),
+            vec![("role", "reviewer"), ("role_epoch", "1")],
+        ),
+        (
+            "/v1/timeline".to_string(),
+            vec![("role", "reviewer"), ("session_id", "S1")],
+        ),
+        (
+            format!("/v1/runs/{r1}/timeline"),
+            vec![("attempt_id", "A-rev"), ("session_id", "S1")],
+        ),
     ] {
         expect_levels(
             host,
@@ -388,6 +404,7 @@ async fn f13_body(host: &Host, project: &Project, index: &Index) -> R {
         vec![("role", "reviewer")],
         vec![("role", "reviewer"), ("role_epoch", "1")],
         vec![("attempt_id", "A-rev")],
+        vec![("attempt_id", "A-rev"), ("role_epoch", "1")],
         vec![
             ("role", "reviewer"),
             ("role_epoch", "1"),
