@@ -3868,7 +3868,8 @@ fn focus_page(model: &mut Model) {
 /// Workspace's pane no other place and takes nothing of what was on the screen before Enter (T04PRE-R-102).
 #[test]
 fn s5b_r580_an_answer_for_another_view_leaves_the_opening_and_its_screen() {
-    let acts: [(&str, fn(&mut Model)); 2] = [
+    type Act = fn(&mut Model);
+    let acts: [(&str, Act); 2] = [
         ("the Timeline's list", |m| m.app.place_list(0)),
         ("a page of the Focus", focus_page),
     ];

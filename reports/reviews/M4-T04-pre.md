@@ -39,4 +39,12 @@ The lead's fix of R-400 and R-401: both reds failed for the reason given, two mu
 ## On top of M4-T07 S5 part B, fixes 8 and 9
 The 26 commits were replayed on them. Two places had to be put together by hand, both in the client: where the Timeline's list and a page of the Focus are placed. T04PRE-R-102 (an answer for a page that is not on the screen changes that page's own data only) comes first; only when that view is on the screen does the pane move, and then the protection of T07S5B-R-560 ends with it. So T07S5B-R-580 (medium, deferred there) is closed by this rule: the S5b reviewer's own probe `late_timeline_refresh`, red on fix 9, is green here, and `s5b_r580_an_answer_for_another_view_leaves_the_opening_and_its_screen` keeps it (two mutants, one per place, killed). One S5b test called the two answers without their view on the screen; it opens the view first now, its assertions are as they were. T07S5B-R-581 is unchanged and stays deferred.
 
+Limited review of this join by Codex, on the tree of the commit before this record: PASS, no critical or high. It found R-580 closed on every path of the Timeline (list, level, detail) and of the Focus but the one of R-450, no assertion, bound or count weaker (26 commits compared pair by pair), and its six mutants were killed. Three mediums, each red on S5b's fix 9 too, so none comes from the join. They are deferred with that rating; the owner decides on one more change of S5b's opening rules:
+
+| Id | Severity | What a person meets | The smallest fix |
+|---|---|---|---|
+| T04PRE-R-450 | medium | A Focus page that arrives while a fullscreen block covers the Focus moves the shared place and ends the protection, though nothing changes on the screen | The shared place changes only when the Focus is really seen |
+| T04PRE-R-451 | medium | The connection is renewed while an opened block still waits for its body: the block comes back open and loads, and the last rows that were on the screen before Enter leave. One PageDown brings them back byte for byte | The restored opening of the same block keeps what was protected |
+| T04PRE-R-452 | medium | A block is opened in history, refused, and then shown fullscreen: its body may take the whole window of events, and no page key asks for more. `/resume` of the same Run brings everything back | A fullscreen opening keeps the rows under it, at least one event to page from |
+
 Evidence: `.hoh-dev/m4t04/` (ruling `dc-t04-pre.md`, prompts, finals, probes), `.hoh-dev/self-tests/m4t04-pre*/`.
