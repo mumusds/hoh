@@ -121,6 +121,7 @@ async fn over(project: &Path, attempt: &str, want: &str) -> R {
 
 /// The attempt of `task` that ran to its end, after its agent was replaced. The host may have started the task before
 /// its staffing bound the role again: such a try is refused for exactly that and the host tries again by itself.
+/// SWAPPED is retried as well while the host has looked at the new file and its manifest is not held yet: refused too.
 async fn settled(project: &Path, task: &str) -> R<String> {
     let of = format!("FROM attempts WHERE task_id='{task}'");
     until(
@@ -142,7 +143,8 @@ async fn settled(project: &Path, task: &str) -> R<String> {
             .unwrap_or_default();
         assert!(
             detail.contains("it waits for its rebind")
-                || detail.contains("files changed since the last look"),
+                || detail.contains("files changed since the last look")
+                || (task == "SWAPPED" && detail.contains("the manifest's identity is")),
             "{attempt}: {events:?}"
         );
     }
@@ -812,9 +814,8 @@ async fn test_011_05_one_fact_admits_the_attempt_and_its_public_channel_through_
         let epoch = attempt_row(&project, "OWN-PI/attempt-1")?["role_epoch"].as_i64().ok_or("epoch")?;
         let mut manifest = member.clone();
         manifest["agents"]["pi"] = pi_b;
-        // The manifest first: a try after the look finds the replacement verified.
-        hold_manifest(&project, &registry, Some(&manifest))?;
         registry.look(Agent::Pi)?;
+        hold_manifest(&project, &registry, Some(&manifest))?;
         let swapped = settled(&project, "SWAPPED").await?;
         assert_eq!(attempt_row(&project, &swapped)?["role_epoch"], json!(epoch + 1));
         record.push(published(&project, &swapped)?);

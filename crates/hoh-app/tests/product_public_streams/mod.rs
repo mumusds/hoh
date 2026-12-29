@@ -553,12 +553,12 @@ async fn test_011_05_db_busy_pauses_inactivity_and_cancel_still_reaches_process(
         let script = world.bin().join("claude.d/public-busy.py");
         let emitted = world.bin().join("claude.d/public-emitted");
         let more = world.bin().join("claude.d/public-more");
-        // One turn fills the queue by its count of parts, the other by their bytes; both begin with small ones, so the
-        // first read holds several.
+        // One turn fills the queue by its count of parts (all of them are less than the byte bound), the other by their
+        // bytes; both begin with small ones, so the first read holds several.
         let (parts, big, each) = if cancel_while_busy {
             (60, 100 << 10, "x\n".repeat(50 << 10))
         } else {
-            (300, 4096, "x".repeat(4096))
+            (400, 4096, "x".repeat(2048))
         };
         std::fs::write(world.bin().join("claude.d/public-body"), &each)?;
         std::fs::write(
