@@ -924,9 +924,13 @@ fn test_012_03_error_views_open_retry_return() -> R {
     tui.screen_until("503 in the block", |s| {
         s.contains("error 503 ARTIFACT_UNREADABLE")
     })?;
-    error_view(
-        &expansion(&tui.screen()?, &header),
-        "503 ARTIFACT_UNREADABLE",
+    let unreadable = tui.screen()?;
+    error_view(&expansion(&unreadable, &header), "503 ARTIFACT_UNREADABLE");
+    assert!(
+        expansion(&unreadable, &header)
+            .join("\n")
+            .contains("permission"),
+        "the reason is shown:\n{unreadable}"
     );
     // LOW7-R-107: selecting another block leaves this one's error rows on screen. Selecting it again starts its
     // anchor at grapheme 0 (S1 `select_id`, a selection of another block), so only the editor and the block
@@ -992,13 +996,44 @@ fn test_012_03_error_views_open_retry_return() -> R {
     tui.same(&busy_kept, "after the second DB_BUSY")?;
     tui.screen_until("DB_BUSY again", |s| s.contains("error 503 DB_BUSY"))?;
     fixture.rebuilt(rebuilding)?;
-    let since = tui.settled()?;
-    tui.key(b"\r")?;
-    tui.settle(since, Some("loaded"))?;
-    tui.same(&busy_kept, "after the rebuild")?;
     let seeded = fixture.seeded()?;
     let items = fixture.evidence()?;
     let record = record_object(&items, &seeded.evidence)?;
+    // The evidence's own file (its execution.json) gone, then with other bytes: 404 and 409 in the evidence block,
+    // on a retry in place, and on opening it again after Esc.
+    let file = Object::of(fixture.object(record["sha256"].as_str().ok_or("record sha256")?))?;
+    for (code, bytes) in [
+        ("404 ARTIFACT_NOT_FOUND", None),
+        (
+            "409 ARTIFACT_INVALID",
+            Some(b"not the evidence\n".as_slice()),
+        ),
+    ] {
+        match bytes {
+            None => file.remove()?,
+            Some(bytes) => file.put(bytes)?,
+        }
+        for reopened in [false, true] {
+            if reopened {
+                tui.esc(0)?;
+                tui.same(&busy_kept, "after Esc from the evidence's error")?;
+            }
+            let since = tui.settled()?;
+            tui.key(b"\r")?;
+            tui.settle(since, Some("failed"))?;
+            tui.same(&busy_kept, &format!("after the evidence's {code}"))?;
+            let shown = tui.screen_until("the evidence's error in the block", |s| {
+                s.contains(&format!("error {code}"))
+            })?;
+            assert_eq!(tui.layers()?, ["expand"]);
+            error_view(&expansion(&shown, &busy_header), code);
+        }
+    }
+    file.put(&file.bytes)?;
+    let since = tui.settled()?;
+    tui.key(b"\r")?;
+    tui.settle(since, Some("loaded"))?;
+    tui.same(&busy_kept, "after the evidence's file is back")?;
     let rows = record_rows(&mut tui, &busy_kept, record, &seeded.evidence)?;
     assert!(
         rows.contains(&format!("candidate {}", seeded.candidate)),
@@ -1245,14 +1280,23 @@ fn test_012_03_c1_is_never_replaced_by_c2() -> R {
     Ok(())
 }
 
-/// The 65 KiB public text (one sealed segment) for the copy test: Chinese and ASCII lines.
+/// The 65 KiB public text (one sealed segment) for the copy test: Chinese and ASCII lines, 65 * 1024 bytes exactly.
 fn big_text() -> String {
+    const BYTES: usize = 65 * 1024;
     let mut text = String::new();
-    let mut n = 0;
-    while text.len() < 65 * 1024 {
-        text.push_str(&format!("第{n:05}行 public text 公开正文 line {n}\n"));
-        n += 1;
+    for n in 0.. {
+        let line = format!("第{n:05}行 public text 公开正文 line {n}\n");
+        // The last line takes what is left, in ASCII after its own words.
+        if text.len() + 2 * line.len() > BYTES {
+            let left = BYTES - text.len() - line.len();
+            text.push_str(line.trim_end());
+            text.push_str(&"=".repeat(left));
+            text.push('\n');
+            break;
+        }
+        text.push_str(&line);
     }
+    assert_eq!(text.len(), BYTES);
     text
 }
 
@@ -1564,6 +1608,11 @@ enum Seen {
 /// reconnect step on ([`Proxy::release`]) every request is passed on. Only [`Proxy::start`] arms this hold;
 /// [`Proxy::forward`] holds nothing (FLAKE-79).
 ///
+/// The looks it holds are counted ([`Proxy::looked`]): the old stream's end is what makes the reader look.
+///
+/// The run's snapshot (getRun) a reconnect asks for with the new token is written down and then held until
+/// [`Proxy::snapshot`] says whether it is passed on or its connection closed without an answer.
+///
 /// FLAKE-61: the first page of the window the reconnect opens with is written down and then held until
 /// [`Proxy::pass_window`], so that the test sees what the reconnect says before that window replaces it.
 struct Proxy {
@@ -1572,8 +1621,15 @@ struct Proxy {
     stop: Arc<std::sync::atomic::AtomicBool>,
     released: Arc<std::sync::atomic::AtomicBool>,
     window: Arc<std::sync::atomic::AtomicBool>,
+    looks: Arc<std::sync::atomic::AtomicUsize>,
+    snapshot: Arc<std::sync::atomic::AtomicU8>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
+
+/// What the proxy does with a getRun that carries the new token ([`Shared::snapshot`]).
+const SNAPSHOT_HELD: u8 = 0;
+const SNAPSHOT_CLOSED: u8 = 1;
+const SNAPSHOT_PASSED: u8 = 2;
 
 impl Proxy {
     fn start(root: &Path, old: &str) -> R<Proxy> {
@@ -1606,6 +1662,13 @@ impl Proxy {
         let window = Arc::new(std::sync::atomic::AtomicBool::new(!hold));
         let (refused_in, released_in, window_in) =
             (refused.clone(), released.clone(), window.clone());
+        let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let snapshot = Arc::new(std::sync::atomic::AtomicU8::new(if hold {
+            SNAPSHOT_HELD
+        } else {
+            SNAPSHOT_PASSED
+        }));
+        let (looks_in, snapshot_in) = (looks.clone(), snapshot.clone());
         let thread = std::thread::spawn(move || {
             let mut conn = 0usize;
             while !stop_in.load(Ordering::SeqCst) {
@@ -1622,6 +1685,8 @@ impl Proxy {
                             refused: refused_in.clone(),
                             released: released_in.clone(),
                             window: window_in.clone(),
+                            looks: looks_in.clone(),
+                            snapshot: snapshot_in.clone(),
                         };
                         std::thread::spawn(move || {
                             let _ = relay(conn, client, &shared);
@@ -1640,6 +1705,8 @@ impl Proxy {
             stop,
             released,
             window,
+            looks,
+            snapshot,
             thread: Some(thread),
         })
     }
@@ -1653,6 +1720,24 @@ impl Proxy {
     /// The reconnect's notice was seen: its window's pages are passed on from now on (FLAKE-61).
     fn pass_window(&self) {
         self.window.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Waits until the reader looked for the host again: the stream it had is gone.
+    fn looked(&self) -> R {
+        let end = Instant::now() + LOAD;
+        while self.looks.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            if Instant::now() > end {
+                return Err("the old stream's reader never looked for the host again".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    /// What becomes of the getRun held now and of every later one with the new token.
+    fn snapshot(&self, answer: u8) {
+        self.snapshot
+            .store(answer, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn log(&self) -> Vec<Seen> {
@@ -1703,6 +1788,8 @@ struct Shared {
     refused: Arc<std::sync::atomic::AtomicBool>,
     released: Arc<std::sync::atomic::AtomicBool>,
     window: Arc<std::sync::atomic::AtomicBool>,
+    looks: Arc<std::sync::atomic::AtomicUsize>,
+    snapshot: Arc<std::sync::atomic::AtomicU8>,
 }
 
 /// One connection through the proxy: the request head (and a body by Content-Length) read and written down, sent to
@@ -1765,11 +1852,16 @@ fn relay(
                 .push(Seen::Request { conn, line, token });
             return Ok(());
         }
+        s.looks.fetch_add(1, seq);
         while !s.refused.load(seq) && !s.stop.load(seq) {
             std::thread::sleep(Duration::from_millis(10));
         }
         return Ok(());
     }
+    let get_run = token == Token::New
+        && line
+            .strip_prefix("GET /v1/runs/")
+            .is_some_and(|run| !run.contains(['/', '?']));
     s.log
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1777,6 +1869,14 @@ fn relay(
     if page {
         while !s.window.load(seq) && !s.stop.load(seq) {
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    if get_run {
+        while s.snapshot.load(seq) == SNAPSHOT_HELD && !s.stop.load(seq) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if s.snapshot.load(seq) == SNAPSHOT_CLOSED {
+            return Ok(());
         }
     }
     let mut host = std::os::unix::net::UnixStream::connect(&s.upstream)?;
@@ -1822,13 +1922,31 @@ fn palette_row(tui: &mut Tui, row: usize) -> R {
 
 /// The palette's row just before its last (Timeline): Down past the end (the selection stops there), Up, Enter.
 fn palette_before_last(tui: &mut Tui) -> R {
+    palette_at_before_last(tui)?;
+    tui.key(b"\r")
+}
+
+/// The same row selected and not yet entered.
+fn palette_at_before_last(tui: &mut Tui) -> R {
     tui.key(b"\x10")?;
     tui.screen_until("the palette", |s| s.contains("命令面板"))?;
     for _ in 0..40 {
         tui.key(DOWN)?;
     }
-    tui.key(UP)?;
-    tui.key(b"\r")
+    tui.key(UP)
+}
+
+/// The snapshot's watermark in the status line (` │ H<n>`).
+fn snapshot_watermark(screen: &str) -> Option<i64> {
+    screen.lines().find_map(|line| {
+        let digits: String = line
+            .split_once("│ H")?
+            .1
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().ok()
+    })
 }
 
 /// Waits, at most 5 s, until every thread of `pid` is stopped: each task listed in /proc/<pid>/task has state `T` in
@@ -1875,6 +1993,17 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
     let (evidence, _) = fixture.block_of("evidence.recorded")?;
     let r1 = fixture.r1()?;
     let mut tui = fixture.open("auth403")?;
+    // The old stream is live: with the first window drawn (its last row is the message above), an event committed
+    // now reaches the screen, and only the stream can bring it.
+    let window_last = fixture.events()?.last().ok_or("no event")?.seq;
+    tui.screen_until("the first window", |s| {
+        s.contains(&format!("· #{window_last}"))
+    })?;
+    let (_, live) = fixture.message("live403", "live before the restart")?;
+    let snapshot = tui.screen_until("an event over the old stream", |s| {
+        row_of(s, live, "public.message").is_some() && snapshot_watermark(s) >= Some(live)
+    })?;
+    let h_old = snapshot_watermark(&snapshot).ok_or("no H on the status line")?;
     tui.draft_and_list()?;
     tui.select(&big)?;
     let kept = tui.kept()?;
@@ -1895,6 +2024,8 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
         .and_then(|()| Proxy::start(&fixture.root(), &old));
     pty::signal(tui.hoh()?, Signal::CONT)?;
     let proxy = proxy?;
+    // The old stream is gone: its reader looks for the host again.
+    proxy.looked()?;
     // The trigger: the reader's look is held by the proxy, the connection's host is still the one read before the
     // restart, and the selected block's read carries the old token to the real host, which answers 403.
     tui.key(b"\r")?;
@@ -1910,8 +2041,49 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
             .is_some_and(|top| top.contains("host 认证失效"))
             && s.contains("认证失效 stale")
     })?;
+    // The host's own refusal is named, on the connection and in the block that met it; nothing is a success, and the
+    // last snapshot is still there.
+    let refused_now = |screen: &str, what: &str| {
+        assert!(
+            screen
+                .lines()
+                .next()
+                .is_some_and(|top| top.contains("host 认证失效"))
+                && screen.contains("认证失效 stale"),
+            "{what}: not stale:\n{screen}"
+        );
+        // The check's own row in the list keeps the outcome it was recorded with: it is the last snapshot's.
+        assert!(
+            screen
+                .lines()
+                .filter(|line| !test_row(line))
+                .all(|line| !line.contains("PASS") && !line.contains("（正文为空）")),
+            "{what}: a success or an empty body:\n{screen}"
+        );
+        assert_eq!(
+            snapshot_watermark(screen),
+            Some(h_old),
+            "{what}: the last snapshot's H:\n{screen}"
+        );
+    };
+    let screen = tui.screen()?;
+    refused_now(&screen, "after the 403");
+    let block_403 = expansion(&screen, &format!("展开 message {big}")).join("\n");
+    assert!(block_403.contains("403"), "the block's 403:\n{screen}");
     // The trigger left the block expanded; it is closed, so that the read below is one attempted while stale.
     tui.esc(0)?;
+    let screen = tui.screen()?;
+    refused_now(&screen, "with the block closed");
+    assert!(
+        screen.contains("host 答 403 FORBIDDEN"),
+        "the connection's 403:\n{screen}"
+    );
+    assert!(
+        row_of(&screen, live, "public.message").is_some(),
+        "the last snapshot's rows:\n{screen}"
+    );
+    // What the host commits from here is not on the screen before the reconnect.
+    let (_, unseen) = fixture.message("unseen403", "committed during the outage")?;
     // While stale: the selected block's segment read, the evidence block's resolution, the Task drawer, Enter on the
     // draft. Each is stopped in the client and says why; the draft stays.
     tui.key(b"\r")?;
@@ -1969,8 +2141,43 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
         "before it only the old token, refused: {stale:?}"
     );
     // connection.reconnect: the palette row just before Timeline. From here the proxy passes every request on.
+    // Its getRun is held first: the health check passed and the connection is still stale, with the old snapshot. Then
+    // that getRun gets no answer: the reconnect failed, says so, and nothing changed.
     let mark = stale.len();
     proxy.release();
+    palette_at_before_last(&mut tui)?;
+    tui.pty.send(b"\r")?;
+    let get_run = format!("GET /v1/runs/{r1}");
+    let asked = |log: &[Seen]| {
+        log[mark..]
+            .iter()
+            .any(|seen| matches!(seen, Seen::Request { line, .. } if *line == get_run))
+    };
+    proxy.until("the reconnect's getRun", asked)?;
+    let held = tui.screen()?;
+    refused_now(&held, "while the reconnect's getRun is held");
+    assert!(!held.contains("已重新连接"), "{held}");
+    proxy.snapshot(SNAPSHOT_CLOSED);
+    let failed = tui.screen_until("the reconnect failed", |s| s.contains("重新连接失败"))?;
+    refused_now(&failed, "after a getRun without an answer");
+    assert!(!failed.contains("已重新连接"), "{failed}");
+    assert!(
+        row_of(&failed, unseen, "public.message").is_none(),
+        "an event of the new host before a snapshot of it:\n{failed}"
+    );
+    tui.fence()?;
+    let tried = proxy.log();
+    assert!(
+        tried[mark..].iter().all(|seen| match seen {
+            Seen::Request { line, token, .. } =>
+                *token == Token::New && (line == "GET /healthz" || *line == get_run),
+            Seen::Answer { .. } => true,
+        }),
+        "a reconnect without its snapshot opens nothing else: {tried:?}"
+    );
+    // Again, and now the getRun is answered.
+    let mark = tried.len();
+    proxy.snapshot(SNAPSHOT_PASSED);
     palette_before_last(&mut tui)?;
     // The window the reconnect opens with replaces every message but the notice (FLKE-R-102). Until the notice is seen,
     // the proxy keeps that window's first page (FLAKE-61); the refusal's own message is still there with it.
@@ -1991,6 +2198,8 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
                 .next()
                 .is_some_and(|top| top.contains("host 已连接"))
             && !s.contains("stale")
+            && snapshot_watermark(s) >= Some(unseen)
+            && row_of(s, unseen, "public.message").is_some()
     })?;
     proxy.until("the stream opened again", |log| {
         log[mark..].iter().any(

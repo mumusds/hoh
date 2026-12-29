@@ -49,6 +49,54 @@ fn raw_pages(info: &HostInfo, query: &FocusQuery) -> R<Vec<TimelinePage>> {
     Ok(pages)
 }
 
+/// AC-011-03 「内部字段不在响应」 on what the host sent: every page of `query` as raw JSON, no field dropped by a type.
+/// Each key and each string at any depth; how many objects were looked at.
+fn raw_pages_hold_no_internal_field(
+    get: &dyn Fn(&str) -> R<(u16, Value)>,
+    query: &FocusQuery,
+) -> R<usize> {
+    fn walk(value: &Value, at: &str, objects: &mut usize) -> R {
+        match value {
+            Value::Object(fields) => {
+                *objects += 1;
+                for (key, value) in fields {
+                    let named = key.to_ascii_lowercase();
+                    if ["thinking", "system_prompt", "authorization", "env"]
+                        .contains(&named.as_str())
+                    {
+                        return Err(format!("internal field {at}/{key}").into());
+                    }
+                    walk(value, &format!("{at}/{key}"), objects)?;
+                }
+            }
+            Value::Array(items) => {
+                for (i, value) in items.iter().enumerate() {
+                    walk(value, &format!("{at}/{i}"), objects)?;
+                }
+            }
+            Value::String(text) if text.contains(SECRET) => {
+                return Err(format!("the internal secret at {at}").into());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    let mut objects = 0;
+    let (mut watermark, mut cursor) = (None, None::<String>);
+    let mut cursors = std::collections::BTreeSet::new();
+    loop {
+        let path = query.path(watermark, cursor.as_deref());
+        let (status, page) = get(&path)?;
+        assert_eq!(status, 200, "{path}: {page}");
+        walk(&page, "", &mut objects).map_err(|e| format!("{path}: {e}"))?;
+        watermark = page["watermark"].as_i64();
+        match page["next_cursor"].as_str() {
+            Some(next) if cursors.insert(next.to_owned()) => cursor = Some(next.to_owned()),
+            _ => return Ok(objects),
+        }
+    }
+}
+
 #[test]
 fn test_011_03_focus_query_fold_h13_and_missing_segment() -> R {
     let world = world::World::named("focus-011-03")?;
@@ -581,6 +629,26 @@ fn test_011_03_focus_query_fold_h13_and_missing_segment() -> R {
                 == Some(a_cto.as_str())),
             "fold layer: the run-wide pages must carry the cto Attempt's blocks"
         );
+        // H13 whole, as the host sent it and before the copy below is relabelled: neither handoff has an attempt_id.
+        for (name, pages) in [
+            ("run-wide", &run_pages),
+            (
+                "developer/epoch2",
+                &raw_pages(&info, &FocusQuery::for_role_epoch(&run, "developer", 2))?,
+            ),
+        ] {
+            let sent: Vec<(i64, Option<&str>)> = pages
+                .iter()
+                .flat_map(|page| page.items.iter())
+                .filter(|block| is_handoff_kind(&block.kind))
+                .map(|block| (block.seq, block.attempt_id.as_deref()))
+                .collect();
+            assert_eq!(
+                sent,
+                [(h1_seq, None), (h2_seq, None)],
+                "query layer: H13 in the {name} pages"
+            );
+        }
         // A copy of the run-wide pages in which every handoff carries the cto Attempt's id: a page
         // the host never sends, so the fold alone must drop a handoff of another Attempt.
         let mut mismatched_pages = run_pages.clone();
@@ -685,6 +753,25 @@ fn test_011_03_focus_query_fold_h13_and_missing_segment() -> R {
                     "internal field {forbidden} leaked in Focus response: {serialized}"
                 );
             }
+        }
+
+        // And on the bytes the host sent for each of them, before a type drops the fields it does not know.
+        let get = |path: &str| -> R<(u16, Value)> {
+            runtime.block_on(world::exchange(&host, "GET", path, None))
+        };
+        for query in [
+            FocusQuery::for_attempt(&run, "developer", 1, &a1, Some(s1.clone())),
+            FocusQuery::for_attempt(&run, "developer", 1, &a1, None),
+            FocusQuery::for_role_epoch(&run, "developer", 1),
+            FocusQuery::for_role_epoch(&run, "developer", 2),
+            FocusQuery::for_session(&run, &s1),
+            FocusQuery::for_session(&run, &s2),
+            FocusQuery::for_role_epoch(&run, "cto", 1),
+            FocusQuery::for_session(&run, &s3),
+            run_wide.clone(),
+        ] {
+            let objects = raw_pages_hold_no_internal_field(&get, &query)?;
+            assert!(objects > 1, "{} answered no block", query.path(None, None));
         }
 
         // 5. Missing segment: ARTIFACT_NOT_FOUND with descriptor keeping identity and missing note, never empty success.

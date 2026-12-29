@@ -36,6 +36,7 @@ mod s5;
 mod t10tx_pty;
 #[cfg(debug_assertions)]
 mod width_start;
+mod wire;
 mod world;
 
 use s4::{
@@ -152,6 +153,33 @@ impl Session {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+/// An RFC 4122 UUID as text: 8-4-4-4-12 lower-case hex digits, a version 1 to 8 and the variant's two bits.
+fn is_uuid(text: &str) -> bool {
+    let groups: Vec<&str> = text.split('-').collect();
+    groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
+        && groups
+            .concat()
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && matches!(groups[2].as_bytes()[0], b'1'..=b'8')
+        && matches!(groups[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b')
+}
+
+/// Resize the terminal to `rows`×`cols` and wait for a frame of that size `shown` accepts: a frame of the size before
+/// can show the same words, so the whole clear the first frame of a new size begins with is awaited first.
+fn resized(pty: &mut Pty, rows: u16, cols: u16, shown: impl Fn(&str) -> bool) -> R<String> {
+    let before = pty.output().len();
+    pty.resize(rows, cols)?;
+    let deadline = std::time::Instant::now() + WAIT;
+    while find(&pty.output()[before..], b"\x1b[2J", 0).is_none() {
+        if std::time::Instant::now() > deadline {
+            return Err(format!("no frame of {rows}×{cols} after the resize").into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    pty::screen_until(pty, rows, cols, WAIT, shown)
 }
 
 /// The editor prompt row: the status bar is the last line of a 30×100 frame.
@@ -3409,12 +3437,27 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
         );
         let cto_epoch = cto["role_epoch"].as_i64().ok_or("cto epoch")?;
         let developer_epoch = developer["role_epoch"].as_i64().ok_or("developer epoch")?;
+        // The six positions of the fixture, each once.
+        let mut roles: Vec<&str> = snapshot["projection"]["team"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["role"].as_str())
+            .collect();
+        roles.sort_unstable();
+        assert_eq!(
+            roles,
+            [
+                "commander",
+                "cto",
+                "developer",
+                "qa",
+                "researcher",
+                "reviewer"
+            ],
+            "{snapshot}"
+        );
         let rows = 32u16;
-        let mut pty = Pty::new(rows, 120)?;
-        let mut child = world.hoh_pty(&pty, &["attach", &run])?;
-        pty::screen_until(&pty, rows, 120, WAIT, |s| {
-            s.lines().next().is_some_and(|top| top.contains(&run))
-        })?;
         let counts = || -> R<(String, String, String)> {
             Ok((
                 world.query("SELECT count(*) FROM commands")?,
@@ -3422,7 +3465,35 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
                 world.query("SELECT count(*) FROM attempts")?,
             ))
         };
+        // Counted before the client opens, and every request of it written down: a refused POST leaves no row.
         let before = counts()?;
+        let wire = wire::Wire::front(&world.project())?;
+        // The default Workspace first where three columns would fit: it does not take them.
+        let mut pty = Pty::new(rows, 180)?;
+        let mut child = world.hoh_pty(&pty, &["attach", &run])?;
+        let named = |s: &str| {
+            s.lines()
+                .next()
+                .is_some_and(|top| top.contains(&run) && top.contains("布局 "))
+        };
+        for cols in [180u16, 160] {
+            let screen = if cols == 180 {
+                pty::screen_until(&pty, rows, cols, WAIT, named)?
+            } else {
+                resized(&mut pty, rows, cols, named)?
+            };
+            assert!(
+                screen
+                    .lines()
+                    .next()
+                    .is_some_and(|top| top.contains("布局 主区 │")),
+                "the default Workspace is not one main area at {cols}:\n{screen}"
+            );
+        }
+        pty.resize(rows, 120)?;
+        pty::screen_until(&pty, rows, 120, WAIT, |s| {
+            s.lines().next().is_some_and(|top| top.contains(&run))
+        })?;
         pty.send("尚未发送".as_bytes())?;
         pty::screen_until(&pty, rows, 120, WAIT, |s| s.contains("尚未发送"))?;
         for _ in 0..12 {
@@ -3456,7 +3527,21 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
             )),
             "developer epoch next to its session: {open}"
         );
-        assert!(!open.contains("聚焦 developer"), "{open}");
+        // Each row names its own role: the epoch and session above are cto's and developer's, not swapped.
+        for (role, epoch, session) in [
+            ("cto", cto_epoch, &cto_session),
+            ("developer", developer_epoch, &developer_session),
+        ] {
+            let row = format!("{role} · claude · epoch {epoch} · session {session}");
+            assert!(open.contains(&row), "no selector row {row}:\n{open}");
+        }
+        // Nothing is focused before the choice, whichever role a default would be.
+        for role in &roles {
+            assert!(
+                !open.contains(&format!("聚焦 {role}")),
+                "{role} is focused before the choice:\n{open}"
+            );
+        }
         pty.send(b"\x1b[B")?;
         pty.send(b"\r")?;
         let chosen = pty::screen_until(&pty, rows, 120, WAIT, |s| s.contains("聚焦 developer"))?;
@@ -3471,6 +3556,33 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
         );
         let fits =
             |screen: &str, cols: u16| screen.lines().all(|line| line.width() <= usize::from(cols));
+        // What the user chose and wrote stays through every size and view: developer's own identity, K/12, the draft.
+        let chosen_kept = |screen: &str, at: &str| {
+            for want in [
+                "聚焦 developer".to_owned(),
+                format!("epoch {developer_epoch}"),
+                developer_session.clone(),
+                "尚未发送".to_owned(),
+            ] {
+                assert!(screen.contains(&want), "{at} lost {want}:\n{screen}");
+            }
+            // At 100 columns the main area beside the detail has 43: the anchor's line ends with `…` there, and the
+            // next size shows K/12 whole again. Everywhere else it is whole.
+            let line = format!("锚 {anchor}");
+            let kept = screen.contains(&line)
+                || at == "100 columns"
+                    && screen
+                        .lines()
+                        .filter_map(|row| row.find("锚 ").and_then(|i| row[i..].split_once('…')))
+                        .any(|(shown, _)| {
+                            shown.len() > "锚 event:".len() && line.starts_with(shown)
+                        });
+            assert!(kept, "{at} lost {line}:\n{screen}");
+            assert!(
+                !screen.contains(&cto_session),
+                "{at} shows the role not chosen:\n{screen}"
+            );
+        };
         for (cols, label) in [
             (80u16, "布局 单区"),
             (99, "布局 单区"),
@@ -3480,9 +3592,8 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
             (160, "布局 主区 │"),
             (180, "布局 主区 │"),
         ] {
-            pty.resize(rows, cols)?;
-            let screen = pty::screen_until(&pty, rows, cols, WAIT, |s| {
-                s.lines().next().is_some_and(|top| top.contains(label))
+            let screen = resized(&mut pty, rows, cols, |s| {
+                s.lines().next().is_some_and(|top| top.contains(label)) && s.contains("尚未发送")
             })?;
             assert!(
                 !screen.contains("布局 三列"),
@@ -3495,6 +3606,7 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
                 );
             }
             assert!(fits(&screen, cols), "{cols} {screen}");
+            chosen_kept(&screen, &format!("{cols} columns"));
         }
         // 分屏 is the fourth palette row.
         pty.send(&[0x10])?;
@@ -3502,6 +3614,17 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
         pty.send(b"\r")?;
         let split = pty::screen_until(&pty, rows, 180, WAIT, |s| s.contains("布局 三列"))?;
         assert!(fits(&split, 180), "{split}");
+        chosen_kept(&split, "分屏 at 180");
+        // The same choice at 160, the other width that has three columns.
+        let split = resized(&mut pty, rows, 160, |s| {
+            s.lines()
+                .next()
+                .is_some_and(|top| top.contains("布局 三列"))
+                && s.contains("尚未发送")
+        })?;
+        assert!(fits(&split, 160), "{split}");
+        chosen_kept(&split, "分屏 at 160");
+        resized(&mut pty, rows, 180, |s| s.contains("布局 三列"))?;
         pty.send(&[0x10])?;
         pty.send(b"\r")?;
         let back = pty::screen_until(&pty, rows, 180, WAIT, |s| {
@@ -3509,7 +3632,20 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
         })?;
         assert!(back.contains("尚未发送"), "{back}");
         assert!(back.contains(&anchor), "{back}");
+        // Focus again (the third palette row): the role chosen before, with no second choice.
+        pty.send(&[0x10])?;
+        pty.send(b"\x1b[B\x1b[B")?;
+        pty.send(b"\r")?;
+        let again = pty::screen_until(&pty, rows, 180, WAIT, |s| {
+            s.contains("聚焦 developer") || s.contains("选择聚焦")
+        })?;
+        chosen_kept(&again, "Focus after the Workspace");
         assert_eq!(counts()?, before, "navigation must not post");
+        assert_eq!(
+            wire.writes(),
+            Vec::<String>::new(),
+            "the client posted, refused or not"
+        );
         signal(&child, Signal::TERM)?;
         assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
         pty.drained(WAIT)?;
@@ -3992,6 +4128,7 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
         std::fs::write(&setmode_revision_file, b"")?;
         std::fs::write(&sendinput_revision_file, b"")?;
         let (rows, cols) = (36, 180);
+        let wire = wire::Wire::front(&world.project())?;
         let mut pty = Pty::new(rows, cols)?;
         let mut child = world.spawn_pty_with(
             &pty,
@@ -4110,26 +4247,82 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
             .iter()
             .find(|i| i["state"] == "REJECTED")
             .ok_or("rejected item")?;
-        assert!(
-            applied_item["role"].as_str().is_some()
-                && applied_item["role_epoch"].as_i64().is_some(),
+        // Ordinary input goes to the Commander, at the epoch the team really has it.
+        let team_page = runtime.block_on(world::exchange(
+            &host,
+            "GET",
+            &format!("/v1/runs/{run}/team?limit=100"),
+            None,
+        ))?;
+        let commander_epoch = team_page.1["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|m| m["role"] == "commander"))
+            .and_then(|m| m["role_epoch"].as_i64())
+            .ok_or("the commander's role_epoch")?;
+        for item in [applied_item, rejected_item] {
+            assert_eq!(item["role"], "commander", "{item}");
+            assert_eq!(item["role_epoch"], commander_epoch, "{item}");
+        }
+        // The boundary is the committed delivery's own. The host writes none for the Commander, whose turn takes the
+        // input itself, and 无 is shown then; step 6 has one with a boundary.
+        let delivered: serde_json::Value = serde_json::from_str(&world.query(&format!(
+            "SELECT payload_json FROM events WHERE run_id = '{run}' AND kind = 'input.delivered' \
+             AND json_extract(payload_json, '$.input_id') = '{}'",
+            applied_item["input_id"].as_str().ok_or("input_id")?
+        ))?)?;
+        assert_eq!(
+            applied_item["boundary"], delivered["boundary"],
             "{applied_item}"
         );
         assert!(
-            rejected_item["role"].as_str().is_some()
-                && rejected_item["rejection_reason"].as_str().is_some(),
+            rejected_item["rejection_reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty()),
             "{rejected_item}"
         );
+        // Each input's committed transitions by its id, in seq order: accepted and queued, then delivered, then applied. The
+        // rejected one is live what its own events say: with a delivery in between, or without.
+        let transitions = |item: &serde_json::Value| -> R<Vec<String>> {
+            let id = item["input_id"].as_str().ok_or("input_id")?;
+            Ok(world
+                .rows(&format!(
+                    "SELECT kind FROM events WHERE run_id = '{run}' AND kind LIKE 'input.%' \
+                     AND json_extract(payload_json, '$.input_id') = '{id}' ORDER BY seq"
+                ))?
+                .iter()
+                .filter_map(|row| row["kind"].as_str().map(str::to_owned))
+                .collect())
+        };
+        assert_eq!(
+            transitions(applied_item)?,
+            [
+                "input.accepted",
+                "input.queued",
+                "input.delivered",
+                "input.applied"
+            ]
+        );
+        let rejected_trail = transitions(rejected_item)?;
+        let live_delivered = rejected_trail
+            == [
+                "input.accepted",
+                "input.queued",
+                "input.delivered",
+                "input.rejected",
+            ];
+        assert!(
+            live_delivered
+                || rejected_trail == ["input.accepted", "input.queued", "input.rejected"],
+            "{rejected_trail:?}"
+        );
         let applied_line = input_line_from_item(applied_item, false)?;
-        let rejected_live_delivered = input_line_from_item(rejected_item, true)?;
+        let rejected_live = input_line_from_item(rejected_item, live_delivered)?;
         let rejected_direct = input_line_from_item(rejected_item, false)?;
         let shown = pty::screen_until(&pty, rows, cols, Duration::from_secs(20), |screen| {
-            screen.contains(&applied_line)
-                && (screen.contains(&rejected_live_delivered) || screen.contains(&rejected_direct))
+            screen.contains(&applied_line) && screen.contains(&rejected_live)
         })?;
         assert!(
-            shown.contains(&applied_line)
-                && (shown.contains(&rejected_live_delivered) || shown.contains(&rejected_direct)),
+            shown.contains(&applied_line) && shown.contains(&rejected_live),
             "{shown}"
         );
 
@@ -4232,6 +4425,37 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
             id_first, id_retry,
             "SendInput retry must use a fresh UUID: {sendinput_entries:?}"
         );
+        assert!(
+            is_uuid(id_first) && is_uuid(id_retry),
+            "a command id is a UUID: {sendinput_entries:?}"
+        );
+        // Between the 409 and the second submission the client read the run again, and it resubmitted with the
+        // revision that answer gave it: not a guess.
+        let log = wire.log();
+        let at = |id: &str| -> R<usize> {
+            Ok(log
+                .iter()
+                .position(|e| e.asks()["command_id"] == id)
+                .ok_or_else(|| format!("no request carried {id}"))?)
+        };
+        let (first, retry) = (at(id_first)?, at(id_retry)?);
+        assert_eq!(
+            (log[first].status(), log[retry].status()),
+            (Some(409), Some(202))
+        );
+        let refused_at = log[first].answered.ok_or("the 409")?.0;
+        let read = log[first..retry]
+            .iter()
+            .filter(|e| e.asked >= refused_at)
+            .rfind(|e| e.is("GET", &format!("/v1/runs/{run}")) && e.status() == Some(200))
+            .ok_or("no getRun between the 409 and the second SendInput")?
+            .says();
+        assert!(read["revision"].as_i64().is_some(), "{read}");
+        assert_eq!(
+            log[retry].asks()["expected_revision"],
+            read["revision"],
+            "the retry's revision is the one read after the 409"
+        );
         assert_eq!(
             world.query(&format!(
                 "SELECT count(*) FROM commands WHERE command_id = '{id_first}'"
@@ -4254,19 +4478,47 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
             world.query(&format!("SELECT mode FROM runs WHERE run_id = '{run}'"))?,
             "BUILD"
         );
-        world.wait(
-            &format!("SELECT mode FROM runs WHERE run_id = '{run}'"),
-            "PLAN",
-            Duration::from_secs(120),
-        )?;
-        let settled = pty::screen_until(&pty, rows, cols, Duration::from_secs(20), |screen| {
+        let still = pty::snapshot(&pty.output(), rows, cols)?;
+        assert!(
+            still
+                .lines()
+                .next()
+                .is_some_and(|top| top.contains("模式 BUILD · 待 PLAN")),
+            "{still}"
+        );
+        // The screen is waited for first: when it says PLAN, the run's mode is PLAN already.
+        let settled = pty::screen_until(&pty, rows, cols, Duration::from_secs(120), |screen| {
             screen.lines().next().is_some_and(|top| {
                 top.contains("模式 PLAN") && !top.contains("待 PLAN") && !top.contains("待 BUILD")
             })
         })?;
-        assert!(settled.contains(&applied_line), "{settled}");
+        assert_eq!(
+            world.query(&format!("SELECT mode FROM runs WHERE run_id = '{run}'"))?,
+            "PLAN",
+            "PLAN was on screen before the run was in it:\n{settled}"
+        );
+        // The safe point, by the committed order: the writer attempt's own end, then the change of mode.
+        let last_of = |sql: &str| -> R<i64> {
+            Ok(world
+                .query(&format!(
+                    "SELECT coalesce(max(e.seq), 0) FROM events e WHERE e.run_id = '{run}' AND {sql}"
+                ))?
+                .parse()?)
+        };
+        let writer_ended = last_of(&format!(
+            "e.kind = 'attempt.moved' AND json_extract(e.payload_json, '$.from') = 'RUNNING' \
+             AND json_extract(e.payload_json, '$.attempt_id') IN \
+             (SELECT attempt_id FROM attempts WHERE task_id = '{run}-dev')"
+        ))?;
+        let changed = last_of("e.kind = 'run.mode_changed'")?;
         assert!(
-            settled.contains(&rejected_live_delivered) || settled.contains(&rejected_direct),
+            0 < writer_ended && writer_ended < changed,
+            "the mode changed at #{changed}, the writer attempt left RUNNING at #{writer_ended}"
+        );
+        assert!(settled.contains(&applied_line), "{settled}");
+        // Once the inputs were read again the row has the page's own form, with no delivery in between.
+        assert!(
+            settled.contains(&rejected_live) || settled.contains(&rejected_direct),
             "{settled}"
         );
         signal(&child, Signal::TERM)?;
@@ -4289,6 +4541,52 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
             reattached.contains(&applied_line) && reattached.contains(&rejected_direct),
             "re-attached client must show inputs paged from GET /v1/runs/{{run}}/inputs:\n{reattached}"
         );
+
+        // 6. An input with a boundary: a STEER to the developer, whose next Attempt would take it, rejected there when
+        // the run is cancelled. Its row says the role, epoch, boundary and reason the host committed.
+        let post = |id: &str, kind: &str, payload: serde_json::Value| -> R<serde_json::Value> {
+            let (_, now) = runtime.block_on(world::exchange(
+                &host,
+                "GET",
+                &format!("/v1/runs/{run}"),
+                None,
+            ))?;
+            let body = json!({"schema_version": "1.0", "command_id": id, "idempotency_key": id,
+                "expected_revision": now["revision"], "kind": kind, "run_id": run, "payload": payload});
+            let (status, answer) =
+                runtime.block_on(world::exchange(&host, "POST", "/v1/commands", Some(&body)))?;
+            assert_eq!(status, 202, "{kind}: {answer}");
+            Ok(answer)
+        };
+        post(
+            "steer-boundary",
+            "SendInput",
+            json!({"text": "next attempt only", "target_role": "developer", "input_kind": "STEER"}),
+        )?;
+        let steer = world.query(&format!(
+            "SELECT input_id FROM input_queue WHERE run_id = '{run}' AND target_role = 'developer'"
+        ))?;
+        world.wait(
+            &format!(
+                "SELECT coalesce(json_extract(payload_json, '$.boundary'), '') FROM input_queue \
+                 WHERE input_id = '{steer}'"
+            ),
+            "next_attempt",
+            Duration::from_secs(20),
+        )?;
+        let developer_epoch = world.query(&format!(
+            "SELECT max(role_epoch) FROM role_bindings WHERE run_id = '{run}' AND role = 'developer'"
+        ))?;
+        post(
+            "cancel-boundary",
+            "CancelRun",
+            json!({"reason": "test_010_02 ends"}),
+        )?;
+        pty::screen_until(&pty2, rows, cols, Duration::from_secs(20), |screen| {
+            screen.contains(&format!(
+                "输入 {steer} QUEUED→REJECTED role=developer epoch={developer_epoch} boundary=next_attempt reason=run_ended"
+            ))
+        })?;
         signal(&child2, Signal::TERM)?;
         assert_eq!(exit_within(&mut child2, WAIT)?.code(), Some(143));
         pty2.drained(WAIT)?;
@@ -4606,7 +4904,12 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
             "expected anchor offset /1: {anchor}"
         );
 
+        // The role selection of the fixture: developer's Focus, chosen at 80×24 with the draft and the anchor there.
+        let focused = hold.focus_role(&mut pty, 24, 80, "developer")?;
+        assert!(focused.contains("稿"), "{focused}");
+
         // 40×8 compact screen: preserve draft, accept input, open status page and verify all 4 real fact groups.
+        let at_40x8 = pty.output().len();
         pty.resize(8, 40)?;
         let compact = hold.screen_until(&pty, 8, 40, WAIT, |screen| {
             screen.contains("窗口过小") && screen.contains("输入 / Ctrl+C退出")
@@ -4670,6 +4973,9 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
         hold.screen_until(&pty, 8, 40, WAIT, |screen| screen.contains("窗口过小"))?;
 
         // 1×1 tiny screen: ASCII "!", accept input, scroll full ASCII diagnosis and verify all 4 real groups.
+        pty.drained(WAIT)?;
+        drawn_within(&pty.output()[at_40x8..], 8, 40)?;
+        let at_1x1 = pty.output().len();
         pty.resize(1, 1)?;
         let bang = hold.screen_until(&pty, 1, 1, WAIT, |screen| screen == "!")?;
         assert!(bang.is_ascii(), "{bang}");
@@ -4735,16 +5041,26 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
         pty.send(b"\x1b")?;
         hold.screen_until(&pty, 1, 1, WAIT, |screen| screen == "!")?;
 
-        // 120×32 restoration: draft `稿aa`, anchor, removed role `auditor`, Ctrl+C detach, zero writes.
+        // 120×32 restoration: draft `稿aa`, anchor, the role still selected, then the removed role `auditor`, Ctrl+C
+        // detach, zero writes.
+        pty.drained(WAIT)?;
+        drawn_within(&pty.output()[at_1x1..], 1, 1)?;
+        let at_120x32 = pty.output().len();
         pty.resize(32, 120)?;
         let restored = hold.screen_until(&pty, 32, 120, Duration::from_secs(20), |screen| {
             screen.contains("稿aa") && screen.contains(&anchor)
         })?;
         assert!(!restored.contains("窗口过小"), "{restored}");
+        assert!(
+            restored.contains("聚焦 developer"),
+            "the role selected at 80×24 is not the one shown after 40×8 and 1×1:\n{restored}"
+        );
         let focused = hold.focus_role(&mut pty, 32, 120, "auditor")?;
         assert!(focused.contains("已移除"), "{focused}");
         assert!(focused.contains(&anchor), "{focused}");
         assert!(focused.contains("稿aa"), "{focused}");
+        pty.drained(WAIT)?;
+        drawn_within(&pty.output()[at_120x32..], 32, 120)?;
 
         pty.resize(8, 40)?;
         hold.screen_until(&pty, 8, 40, WAIT, |screen| screen.contains("窗口过小"))?;
@@ -5945,6 +6261,7 @@ fn test_010_03_expired_inputs_page_410_refetches_snapshot_and_keeps_anchor() -> 
         let command_log = dir.path().join("command-log.txt");
         let commands_s = commands.display().to_string();
         let log_s = command_log.display().to_string();
+        let wire = wire::Wire::front(&project)?;
         let mut s = open_attach_with(
             &project,
             &home,
@@ -6023,6 +6340,39 @@ fn test_010_03_expired_inputs_page_410_refetches_snapshot_and_keeps_anchor() -> 
             expired.contains(&anchor),
             "the pin stays through the expired page and the refetch:\n{expired}"
         );
+        // The snapshot was really read again after the 410, at 110, and the inputs from its own H.
+        let refetched = |log: &[wire::Exchange], path: &dyn Fn(&str) -> bool| -> Option<usize> {
+            let gone = log.iter().position(|e| {
+                e.path.starts_with("/v1/runs/R/inputs?") && e.status() == Some(410)
+            })?;
+            log.iter()
+                .skip(gone + 1)
+                .position(|e| {
+                    path(&e.path) && e.status() == Some(200) && e.says()["watermark"] == 110
+                })
+                .map(|at| gone + 1 + at)
+        };
+        let log = wire.until("getRun and the inputs at 110 after the 410", WAIT, |log| {
+            refetched(log, &|path| path == "/v1/runs/R").is_some()
+                && refetched(log, &|path| path.starts_with("/v1/runs/R/inputs?")).is_some()
+        })?;
+        assert_eq!(
+            log.iter()
+                .find(|e| e.status() == Some(410))
+                .map(|e| e.says()["snapshot_watermark"].clone()),
+            Some(serde_json::json!(110)),
+            "the host's own 410 names 110"
+        );
+        assert!(
+            refetched(&log, &|path| path == "/v1/runs/R")
+                < refetched(&log, &|path| path.starts_with("/v1/runs/R/inputs?")),
+            "the inputs were read before the new snapshot"
+        );
+        // Its cursor works: the next PageUp loads the input that was not on the first page, and the pin stays.
+        s.pty.send(b"\x1b[5~")?;
+        pty::screen_until(&s.pty, 30, 100, Duration::from_secs(20), |screen| {
+            screen.contains("输入 s4a ") && screen.contains("输入 s4b ") && screen.contains(&anchor)
+        })?;
         assert_eq!(
             scalar(&project, "SELECT count(*) FROM commands")?,
             "0",
@@ -6419,6 +6769,7 @@ fn test_010_03_busy_control_is_unaccepted_while_the_old_snapshot_still_draws() -
         "INSERT INTO runs(run_id, project_id, state, mode, revision, created_at) VALUES
            ('R', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');",
     )?;
+    let wire = wire::Wire::front(&project)?;
     let mut session = open_attach_with(&project, &home, &[])?;
     let drawn = pty::snapshot(&session.pty.output(), 30, 100)?;
     assert!(
@@ -6452,6 +6803,13 @@ fn test_010_03_busy_control_is_unaccepted_while_the_old_snapshot_still_draws() -
         s4_status_line(&refused).contains("事件"),
         "the run is still drawn after the refusal:\n{refused}"
     );
+    // What the host answered the control, each time it was asked: 503 DB_BUSY, not another status of that code.
+    let pauses = wire.commands("PauseRun");
+    assert!(!pauses.is_empty(), "the pause reached no host");
+    for pause in &pauses {
+        assert_eq!(pause.status(), Some(503), "{}", pause.says());
+        assert_eq!(pause.says()["code"], "DB_BUSY", "{}", pause.says());
+    }
     // Before: only `CancelRun` was counted. Now no command of any kind was accepted, so the
     // refused PauseRun left nothing, and the run is still RUNNING (M4T02S4-113/206).
     assert_eq!(
@@ -7071,6 +7429,7 @@ fn test_010_03_db_full_retries_same_bytes_then_keeps_draft_and_target() -> R {
     )?;
     let draft_s = draft_path.to_str().ok_or("draft path")?;
     let log_s = command_log.to_str().ok_or("command log path")?;
+    let wire = wire::Wire::front(&project)?;
     let mut session = open_attach_with(
         &project,
         &home,
@@ -7126,6 +7485,7 @@ fn test_010_03_db_full_retries_same_bytes_then_keeps_draft_and_target() -> R {
         std::thread::sleep(Duration::from_millis(500));
     };
     let elapsed = started.elapsed();
+    let shown_at = std::time::Instant::now();
     assert!(
         elapsed >= Duration::from_secs(8),
         "DB_FULL was shown before the retry window ({elapsed:?})"
@@ -7172,6 +7532,36 @@ fn test_010_03_db_full_retries_same_bytes_then_keeps_draft_and_target() -> R {
         assert_eq!(attempt["status"], 503, "{log}");
         assert_eq!(attempt["code"], "DB_FULL", "{log}");
     }
+    // The same on the wire: each refusal says it may be retried, every retry is the first one's bytes, all of them
+    // start within the 10 s window, and only its end shows the refusal.
+    let posts = wire.commands("SendInput");
+    assert_eq!(posts.len(), sends.len(), "{log}");
+    for post in &posts {
+        let said = post.says();
+        assert_eq!(post.status(), Some(503), "{said}");
+        assert_eq!(said["code"], "DB_FULL", "{said}");
+        assert_eq!(said["retryable"], true, "{said}");
+        assert!(
+            post.body == posts[0].body,
+            "a retry of {id} was not the same bytes ({} and {})",
+            posts[0].body.len(),
+            post.body.len()
+        );
+    }
+    let window = Duration::from_secs(10);
+    let first = posts[0].asked;
+    let last = posts[posts.len() - 1].asked;
+    assert!(
+        last.duration_since(first) <= window,
+        "a retry started {:?} after the first submission",
+        last.duration_since(first)
+    );
+    // The window begins at the first connect, a moment before its request is read here.
+    assert!(
+        shown_at.duration_since(first) + Duration::from_millis(500) >= window,
+        "未接受 was shown {:?} after the first submission, before the window ended",
+        shown_at.duration_since(first)
+    );
     assert_eq!(
         scalar(
             &project,
@@ -7311,6 +7701,10 @@ fn test_010_03_recovered_user_action_uses_a_new_uuid() -> R {
     assert_eq!(new_ids[0]["status"], 202, "{log}");
     let new_id = new_ids[0]["command_id"].as_str().unwrap_or("");
     assert_ne!(new_id, old_id);
+    assert!(
+        is_uuid(&old_id) && is_uuid(new_id),
+        "a command id is a UUID: {old_id}, {new_id}"
+    );
     assert_eq!(
         scalar(
             &project,
@@ -8820,7 +9214,13 @@ fn s5_ui_task_seeded_orderings(name: &str) -> R {
     let host = runtime.block_on(world.start_plain_host(None))?;
     let started = (|| -> R<Vec<String>> {
         let mut runs = Vec::new();
-        for case in ["tie", "unknown-last", "all-unknown", "none-running"] {
+        for case in [
+            "tie",
+            "unknown-last",
+            "all-unknown",
+            "none-running",
+            "instants",
+        ] {
             let body = json!({"schema_version":"1.0","command_id":format!("s5-{case}"),
                 "idempotency_key":format!("s5-{case}"),"expected_revision":0,"kind":"StartRun",
                 "run_id":null,"payload":{"goal":case,"mode":"BUILD","interactive":true}});
@@ -8853,12 +9253,12 @@ fn s5_ui_task_seeded_orderings(name: &str) -> R {
         world.hosts()?.is_empty(),
         "the host is stopped before seeding"
     );
-    let [tie, unknown, all, none] = [&runs[0], &runs[1], &runs[2], &runs[3]];
+    let [tie, unknown, all, none, instants] = [&runs[0], &runs[1], &runs[2], &runs[3], &runs[4]];
     // 2. The ordering inputs, seeded while the host is stopped. Every Task is born by a
     // plan.imported and every Attempt moved by an attempt.moved, as the UI reducer reads them;
     // started_at lives in attempts (the write-once start fact the reducer reads).
     let spec = world.seed_spec()?;
-    let tasks: [(&str, &str, &str); 14] = [
+    let tasks: [(&str, &str, &str); 18] = [
         (tie, "tie-b", "RUNNING"),
         (tie, "tie-a", "RUNNING"),
         (tie, "tie-c", "RUNNING"),
@@ -8873,9 +9273,13 @@ fn s5_ui_task_seeded_orderings(name: &str) -> R {
         (none, "n-a", "READY"),
         (none, "n-b", "CANCELLED"),
         (none, "n-c", "READY"),
+        (instants, "i-a", "RUNNING"),
+        (instants, "i-b", "RUNNING"),
+        (instants, "i-c", "RUNNING"),
+        (instants, "i-d", "RUNNING"),
     ];
     // (attempt, task, state, started_at)
-    let attempts: [(&str, &str, &str, Option<&str>); 12] = [
+    let attempts: [(&str, &str, &str, Option<&str>); 16] = [
         ("tie-b/a1", "tie-b", "RUNNING", Some("2026-12-01T10:00:00Z")),
         ("tie-a/a1", "tie-a", "RUNNING", Some("2026-12-01T10:00:00Z")),
         ("tie-c/a1", "tie-c", "RUNNING", Some("2026-12-01T09:00:00Z")),
@@ -8895,9 +9299,25 @@ fn s5_ui_task_seeded_orderings(name: &str) -> R {
         ("w-c/a1", "w-c", "RUNNING", None),
         ("w-a/a1", "w-a", "RUNNING", Some("2026-12-01T07:00:00Z")),
         ("w-a/a2", "w-a", "RUNNING", Some("2026-12-01T07:30:00Z")),
+        // The parsed UTC instant decides, not the text: i-b and i-c are one instant (10:00:00.5Z) at two offsets and
+        // two precisions, i-a is half a second before it, and i-d, the greatest text, is 09:00:00Z.
+        ("i-a/a1", "i-a", "RUNNING", Some("2026-12-01T10:00:00Z")),
+        (
+            "i-b/a1",
+            "i-b",
+            "RUNNING",
+            Some("2026-12-01T05:00:00.5-05:00"),
+        ),
+        ("i-c/a1", "i-c", "RUNNING", Some("2026-12-01T10:00:00.500Z")),
+        (
+            "i-d/a1",
+            "i-d",
+            "RUNNING",
+            Some("2026-12-01T14:00:00+05:00"),
+        ),
     ];
     let mut sql = String::from("BEGIN;\n");
-    for run in [tie, unknown, all, none] {
+    for run in [tie, unknown, all, none, instants] {
         let members: Vec<serde_json::Value> = tasks
             .iter()
             .filter(|(r, ..)| r == run)
@@ -8945,11 +9365,12 @@ fn s5_ui_task_seeded_orderings(name: &str) -> R {
     let seeded = world.rows(&format!(
         "SELECT t.run_id, t.task_id, t.state, a.attempt_id, a.state AS attempt_state, a.started_at \
          FROM tasks t LEFT JOIN attempts a ON a.task_id = t.task_id \
-         WHERE t.run_id IN ('{tie}','{unknown}','{all}','{none}') ORDER BY t.run_id, t.task_id, a.attempt_id"
+         WHERE t.run_id IN ('{tie}','{unknown}','{all}','{none}','{instants}') ORDER BY t.run_id, t.task_id, a.attempt_id"
     ))?;
     let seeded_max: i64 = world.query("SELECT max(seq) FROM events")?.parse()?;
     let record = json!({"sql": sql, "rows": seeded, "max_seq_after_seed": seeded_max,
-        "runs": {"tie": tie, "unknown_last": unknown, "all_unknown": all, "none_running": none}});
+        "runs": {"tie": tie, "unknown_last": unknown, "all_unknown": all, "none_running": none,
+            "instants": instants}});
     std::fs::write(
         world.root().join("s5-ui-task-seed.json"),
         record.to_string(),
@@ -8975,7 +9396,7 @@ fn s5_ui_task_seeded_orderings(name: &str) -> R {
         };
         let end = std::time::Instant::now() + Duration::from_secs(30);
         let snapshots = loop {
-            let snapshots: Vec<serde_json::Value> = [tie, unknown, all, none]
+            let snapshots: Vec<serde_json::Value> = [tie, unknown, all, none, instants]
                 .iter()
                 .map(|run| get(&format!("/v1/runs/{run}")))
                 .collect::<R<_>>()?;
@@ -9014,6 +9435,11 @@ fn s5_ui_task_seeded_orderings(name: &str) -> R {
             ),
             (all, Some("w-a"), "all unknown: task_id ascending"),
             (none, None, "no RUNNING Task: null"),
+            (
+                instants,
+                Some("i-b"),
+                "the parsed UTC instant, across offsets and fractions; the same instant by task_id",
+            ),
         ];
         let mut failures = Vec::new();
         for ((run, want, clause), snapshot) in expected.iter().zip(&snapshots) {
@@ -9056,6 +9482,7 @@ fn s5_ui_task_seeded_orderings(name: &str) -> R {
         };
         let before = counts()?;
         let (rows, cols) = (32u16, 120u16);
+        let wire = wire::Wire::front(&world.project())?;
         for ((run, want, clause), snapshot) in expected.iter().zip(&snapshots) {
             let mut pty = Pty::new(rows, cols)?;
             let mut child = world.hoh_pty(&pty, &["attach", run])?;
@@ -9102,6 +9529,9 @@ fn s5_ui_task_seeded_orderings(name: &str) -> R {
                 counts()?
             ));
         }
+        if !wire.writes().is_empty() {
+            failures.push(format!("opening drawers posted {:?}", wire.writes()));
+        }
         assert!(failures.is_empty(), "{failures:#?}");
         Ok(())
     })();
@@ -9121,6 +9551,179 @@ fn task_drawer_header(screen: &str) -> Option<String> {
                 .to_owned()
         })
     })
+}
+
+/// AC-011-04 「无越界」, on the bytes `hoh` wrote and not on a parsed screen, which clamps a position outside it: from
+/// the first whole clear in `raw` (what the first frame of a new size begins with; what comes before it was drawn for
+/// the size before), every cursor position is inside `rows`×`cols` and no text runs past the last column.
+fn drawn_within(raw: &[u8], rows: u16, cols: u16) -> R {
+    use unicode_width::UnicodeWidthChar as _;
+    const CLEAR: &[u8] = b"\x1b[2J";
+    let from = find(raw, CLEAR, 0).ok_or("no whole clear after the resize")?;
+    let text = String::from_utf8_lossy(&raw[from..]).into_owned();
+    let (rows, cols) = (usize::from(rows), usize::from(cols));
+    let (mut row, mut col) = (1usize, 1usize);
+    let mut placed = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' if chars.peek() == Some(&'[') => {
+                chars.next();
+                let mut parameters = String::new();
+                let mut last = None;
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        last = Some(c);
+                        break;
+                    }
+                    parameters.push(c);
+                }
+                let mut numbers = parameters
+                    .split(';')
+                    .map(|n| n.parse::<usize>().unwrap_or(1).max(1));
+                match last {
+                    Some('H' | 'f') => {
+                        row = numbers.next().unwrap_or(1);
+                        col = numbers.next().unwrap_or(1);
+                        placed += 1;
+                    }
+                    Some('G') => col = numbers.next().unwrap_or(1),
+                    Some('d') => row = numbers.next().unwrap_or(1),
+                    // Colours, modes and erases move no cursor (it may rest one past the last column after a glyph
+                    // there); anything that does move it is not read here, so it is refused.
+                    Some('m' | 'h' | 'l' | 'J' | 'K' | 'X' | 'n' | 'u' | 'q' | 't') => continue,
+                    other => {
+                        return Err(format!("CSI {parameters}{other:?} is not judged").into());
+                    }
+                }
+                if !(1..=rows).contains(&row) || !(1..=cols).contains(&col) {
+                    return Err(format!(
+                        "the cursor was put at {row};{col} of a {rows}×{cols} terminal (CSI {parameters}{last:?})"
+                    )
+                    .into());
+                }
+            }
+            c if c.is_control() => {}
+            c => {
+                let width = c.width().unwrap_or(0);
+                // `col` is where this glyph begins; after the last column it is one past it.
+                if width > 0 && col + width - 1 > cols {
+                    return Err(format!(
+                        "{c:?} was written past the last column at {row};{col} of {rows}×{cols}"
+                    )
+                    .into());
+                }
+                col += width;
+            }
+        }
+    }
+    if placed == 0 {
+        return Err("no cursor position was drawn".into());
+    }
+    Ok(())
+}
+
+/// The reader of [`drawn_within`]: positions and text at the last cell pass, one past it is refused, on each axis.
+#[test]
+fn the_draw_bounds_reader_refuses_one_cell_too_far() -> R {
+    let drawn = |bytes: &str| drawn_within(format!("\x1b[99;99H\x1b[2J{bytes}").as_bytes(), 8, 40);
+    drawn("\x1b[8;40Hx\x1b[1;39H窗\x1b[0m\x1b[?25h\x1b[H")?;
+    for beyond in [
+        "\x1b[9;1H",
+        "\x1b[1;41H",
+        "\x1b[8;40Hxy",
+        "\x1b[1;40H窗",
+        "\x1b[1;1H\x1b[2C",
+        "text without a position",
+    ] {
+        assert!(drawn(beyond).is_err(), "{beyond:?} passed");
+    }
+    Ok(())
+}
+
+/// The body of `screens` (newest first, one page up each) as one document, oldest first.
+///
+/// PageUp moves the body by whole pages, so a wrapped block across a page boundary is on
+/// no single screen: the body as one document, each screen without its chrome, oldest
+/// first. Rows identical on every screen are chrome when the text is stable. The S4
+/// statusline is not: H and elapsed change, so the event hint under it changes too and
+/// the shared suffix is empty. Strip that chrome by role (docs/03: the body is the
+/// terminal minus the statusline's rows). A question or exchange pinned above it is
+/// identical on every screen once the chrome is set aside; drop that too, or it lands
+/// between the two halves of a wrapped decision. Keep the larger of the two counts.
+#[cfg(debug_assertions)]
+fn s5_document(screens: &[Vec<String>]) -> String {
+    let shared = |row: &dyn Fn(&Vec<String>, usize) -> Option<String>| {
+        (0..)
+            .take_while(|&i| {
+                let first = row(&screens[0], i);
+                first.is_some() && screens.iter().all(|p| row(p, i) == first)
+            })
+            .count()
+    };
+    let (above, below) = if screens.len() > 1 {
+        (
+            shared(&|p, i| p.get(i).cloned()),
+            shared(&|p, i| p.len().checked_sub(i + 1).and_then(|j| p.get(j).cloned())),
+        )
+    } else {
+        (0, 0)
+    };
+    let pinned = workspace_pinned_tail(screens);
+    s5_flat(
+        &screens
+            .iter()
+            .rev()
+            .flat_map(|p| {
+                let len = p.len();
+                let drop_head = above.max(workspace_top_chrome(p)).min(len);
+                let drop_tail = below.max(workspace_bottom_chrome(p).saturating_add(pinned));
+                let end = len.saturating_sub(drop_tail).max(drop_head);
+                p[drop_head..end].to_vec()
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+/// AC-010-01 「不计PASS」 and 「不捏造占位依据/影响」: a decision's rows are exactly `expected`'s (its own line, then each
+/// basis and effect line up to the next decision's), with nothing between them and nothing after them but the next
+/// row of the body.
+#[cfg(debug_assertions)]
+fn s5_decisions_exact(document: &str, expected: &[String], failures: &mut Vec<String>) {
+    let mut blocks: Vec<String> = Vec::new();
+    for line in expected {
+        let line = s5_flat(line);
+        match blocks.last_mut() {
+            // `… · 已应用` is also a line of its own before the one that goes on with its unknown basis.
+            Some(last) if line.starts_with(last.as_str()) => *last = line,
+            Some(last) if !line.starts_with("决策 ") => {
+                last.push(' ');
+                last.push_str(&line);
+            }
+            _ => blocks.push(line),
+        }
+    }
+    for block in &blocks {
+        let Some(at) = document.find(block.as_str()) else {
+            failures.push(format!("not these rows alone: {block}"));
+            continue;
+        };
+        let rest = document[at + block.len()..].trim_start();
+        let next_row = rest.is_empty()
+            || ["决策 ", "你：", "助手 ", "输入 ", "测试 "]
+                .iter()
+                .any(|start| rest.starts_with(start))
+            || rest
+                .strip_prefix('#')
+                .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
+        if !next_row {
+            failures.push(format!(
+                "more than its rows after {block}: {}",
+                rest.chars().take(80).collect::<String>()
+            ));
+        }
+    }
 }
 
 /// Collapse every run of whitespace (spaces, wrapped rows) to one space, so a line the TUI wrapped
@@ -9276,7 +9879,7 @@ fn workspace_body(screen: &str) -> Vec<String> {
 /// three routes' ids and states and return; nothing of this posts or adds a Task or Attempt.
 #[cfg(debug_assertions)]
 #[test]
-fn s5_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_host() -> R {
+fn test_010_01_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_host() -> R {
     use serde_json::json;
     let world = world::World::named("s5-workspace")?;
     world.commit_project(&world::fixture_spec())?;
@@ -9426,6 +10029,16 @@ fn s5_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_host() -> 
                 world.rows("SELECT decision_id, run_id, state, reason_code FROM decisions")?
             );
         }
+        // The rejected decision is the one with no committed effect: not even a turn woken again for it.
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM events w JOIN events d ON d.run_id = w.run_id \
+                 AND json_extract(d.payload_json, '$.decision_id') = json_extract(w.payload_json, '$.decision_id') \
+                 WHERE w.run_id = '{run}' AND w.kind = 'supervisor.retrigger' AND d.kind = 'decision.rejected'"
+            ))?,
+            "0",
+            "the rejected decision has an effect"
+        );
         let snapshot = get(&format!("/v1/runs/{run}"))?;
         let head = world.git(&["rev-parse", "HEAD"])?.trim().to_owned();
         assert_eq!(
@@ -9457,6 +10070,7 @@ fn s5_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_host() -> 
             ))
         };
         let before = counts()?;
+        let wire = wire::Wire::front(&world.project())?;
         let (rows, cols) = (32u16, 120u16);
         let mut pty = Pty::new(rows, cols)?;
         let frame_file = world.root().join("s5-testbackend-frame.json");
@@ -9526,6 +10140,7 @@ fn s5_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_host() -> 
         }
         // Decisions: page up until every expected row has been on the screen.
         let mut seen = s5_flat(&first);
+        let mut screens = vec![first.lines().map(str::to_owned).collect::<Vec<_>>()];
         let mut page = first;
         for _ in 0..12 {
             if expected.iter().all(|line| seen.contains(&s5_flat(line))) {
@@ -9540,6 +10155,7 @@ fn s5_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_host() -> 
                 workspace_body,
             )?;
             page = next;
+            screens.push(page.lines().map(str::to_owned).collect());
             seen.push(' ');
             seen.push_str(&s5_flat(&page));
             if !changed {
@@ -9551,6 +10167,7 @@ fn s5_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_host() -> 
                 failures.push(format!("decision row not shown: {line}"));
             }
         }
+        s5_decisions_exact(&s5_document(&screens), &expected, &mut failures);
         pty.send(
             b"\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~",
         )?;
@@ -9650,6 +10267,9 @@ fn s5_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_host() -> 
         if counts()? != before {
             failures.push(format!("navigation changed {before:?} to {:?}", counts()?));
         }
+        if !wire.writes().is_empty() {
+            failures.push(format!("opening or navigating posted {:?}", wire.writes()));
+        }
         signal(&child, Signal::TERM)?;
         assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
         pty.drained(WAIT)?;
@@ -9746,6 +10366,107 @@ fn t010_palette(pty: &mut Pty, rows: u16, cols: u16, label: &str) -> R {
     Err(format!("palette action missing: {label}").into())
 }
 
+/// Every action of ADR-041's registry by the palette's label, in the palette's order (AC-010-01 「面板列全部已实现动作」).
+#[cfg(debug_assertions)]
+const T010_ACTIONS: [&str; 31] = [
+    "工作区",
+    "团队",
+    "聚焦",
+    "分屏",
+    "状态",
+    "团队摘要 收起/展开",
+    "基线详情",
+    "Task 清单",
+    "Issue 清单",
+    "Evidence 清单",
+    "聚焦 会话筛选",
+    "状态行 切换档位",
+    "打开命令面板",
+    "键位设置",
+    "恢复默认键位",
+    "切换模式",
+    "历史搜索",
+    "下一个锚点",
+    "列表搜索",
+    "帮助",
+    "切换焦点",
+    "展开",
+    "折叠",
+    "全屏",
+    "复制到文件",
+    "下一处",
+    "上一处",
+    "重试",
+    "附着 Run /resume",
+    "重新连接",
+    "Timeline 时间线",
+];
+
+/// The label of every row of the palette, read by selecting each with ↓ until the last one stays selected.
+#[cfg(debug_assertions)]
+fn t010_palette_rows(pty: &mut Pty, rows: u16, cols: u16) -> R<Vec<String>> {
+    let label = |screen: &str| -> Option<String> {
+        screen.lines().find_map(|line| {
+            let row = line.split_once("│> ")?.1;
+            Some(row.split_once("  [")?.0.trim_end().to_owned())
+        })
+    };
+    pty.send(&[0x10])?;
+    let mut screen = pty::screen_until(pty, rows, cols, WAIT, |s| {
+        s.contains("命令面板") && label(s).is_some()
+    })?;
+    let mut seen = vec![label(&screen).ok_or("no selected palette row")?];
+    // More than any registry has: the end is the row ↓ no longer leaves.
+    for _ in 0..100 {
+        let (next, _) =
+            pty::scroll_step_checked(pty, rows, cols, b"\x1b[B", &screen, WAIT, &|| Ok(()))?;
+        let now = label(&next).ok_or_else(|| format!("no selected palette row:\n{next}"))?;
+        if seen.last() == Some(&now) {
+            pty.send(b"\x1b")?;
+            pty::screen_until(pty, rows, cols, WAIT, |s| !s.contains("命令面板"))?;
+            return Ok(seen);
+        }
+        seen.push(now);
+        screen = next;
+    }
+    Err(format!("the palette has no last row: {seen:?}").into())
+}
+
+/// Holds one named attempt while it is being prepared (`PreparingSeen`): it has been taken by the runner (STARTING is
+/// committed) and has no process yet. Released by the test; a minute at most.
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct StartingHold {
+    attempt: std::sync::Mutex<Option<String>>,
+    released: std::sync::Condvar,
+}
+
+#[cfg(debug_assertions)]
+impl StartingHold {
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.attempt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn hold(&self, attempt: &str) {
+        *self.held() = Some(attempt.to_owned());
+    }
+
+    fn release(&self) {
+        *self.held() = None;
+        self.released.notify_all();
+    }
+
+    fn wait(&self, attempt: &str) {
+        let _ = self
+            .released
+            .wait_timeout_while(self.held(), Duration::from_secs(60), |held| {
+                held.as_deref() == Some(attempt)
+            });
+    }
+}
+
 /// TEST-010-01 (AC-010-01) at 120×32 with real producers only, then the seeded ui.task sub-cases.
 ///
 /// Given, each from its producer (S5b plan, `.hoh-dev/self-tests/m4t02/s5b-plan.md`): three Agents
@@ -9797,7 +10518,14 @@ fn t010_workspace_from_real_producers() -> R {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let host = runtime.block_on(world.start_host())?;
+    let starting = std::sync::Arc::new(StartingHold::default());
+    let hold = starting.clone();
+    let host = runtime.block_on(world.start_host_with(world.host_config_with(
+        std::sync::Arc::new(world.registry()),
+        Some(std::sync::Arc::new(move |_role: &str, attempt: &str| {
+            hold.wait(attempt)
+        })),
+    )?))?;
     let outcome = (|| -> R {
         let get = |path: &str| -> R<serde_json::Value> {
             let (status, body) = runtime.block_on(world::exchange(&host, "GET", path, None))?;
@@ -9872,6 +10600,16 @@ fn t010_workspace_from_real_producers() -> R {
         let plan_basis = "REQ-901 先由 c 实现，a 在 c 被接受后继续";
         let gate = "t010-release-a";
         world.setting(&["commander", "complete"], json!(false))?;
+        // The Reviewer passes c with one low finding: R has an Issue of a real report for its drawer.
+        world.verifier(
+            "reviewer",
+            &world::Verifier {
+                findings: vec![
+                    json!({"id": "t010-low", "severity": "low", "summary": "t010 low finding"}),
+                ],
+                ..world::Verifier::default()
+            },
+        )?;
         world.setting(
             &["commander", "plan"],
             json!([{"suffix": "c"}, {"suffix": "a", "depends_on": ["c"]}]),
@@ -9983,6 +10721,19 @@ fn t010_workspace_from_real_producers() -> R {
             })
             .collect();
         // 4. The real TUI.
+        // Counted before the client opens: every request of it is written down, a refused POST too, and no Task or
+        // Attempt but the Commander's own turns (which the host starts by itself) may appear with it.
+        let work = || -> R<(String, String)> {
+            Ok((
+                world.query("SELECT count(*) FROM tasks WHERE role <> 'commander'")?,
+                world.query(
+                    "SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
+                     WHERE t.role <> 'commander'",
+                )?,
+            ))
+        };
+        let work_before = work()?;
+        let wire = wire::Wire::front(&world.project())?;
         let (rows, cols) = (32u16, 120u16);
         let mut pty = Pty::new(rows, cols)?;
         let frame_file = world.root().join("t010-testbackend-frame.json");
@@ -9998,6 +10749,13 @@ fn t010_workspace_from_real_producers() -> R {
             s.lines().next().is_some_and(|top| top.contains(&r))
         })?;
         tui_frame_matches(&pty, &frame_file, (rows, cols), &mut failures, "workspace")?;
+        if !wire.writes().is_empty() || work()? != work_before {
+            failures.push(format!(
+                "opening posted {:?}; Tasks and Attempts {work_before:?} to {:?}",
+                wire.writes(),
+                work()?
+            ));
+        }
         let project_name = world
             .project()
             .file_name()
@@ -10121,66 +10879,48 @@ fn t010_workspace_from_real_producers() -> R {
                 std::thread::sleep(Duration::from_millis(200));
             }
             let _ = last;
-            // Sampled until one sample is comparable (below): under load the TUI's H can stay
-            // behind for a while, so the wait is bounded by time, not by a few tries; the
-            // comparison itself is the same for every sample.
-            let end = std::time::Instant::now() + Duration::from_secs(60);
-            let mut samples = 0usize;
-            loop {
-                samples += 1;
-                t010_palette(pty, rows, cols, "Task 清单")?;
-                let shown = pty::screen_until(pty, rows, cols, WAIT, |s| {
-                    s.contains("Task 清单 ") && s.contains("当前 Task（ui.task @H")
-                })?;
-                let header = task_drawer_header(&shown).unwrap_or_default();
-                let (h, current) = header
-                    .strip_prefix("当前 Task（ui.task @H")
-                    .and_then(|rest| rest.split_once("）："))
-                    .unwrap_or(("", ""));
-                // `<task_id> · <phase>` (phase 无 when getRun's is null), or 无 with no ui.task.
-                let (task, phase) = current.split_once(" · ").unwrap_or((current, ""));
-                pty.send(b"\x1b")?;
-                pty::screen_until(pty, rows, cols, WAIT, |s| !s.contains("Task 清单 ·"))?;
-                let snapshot = get(&format!("/v1/runs/{r}"))?;
-                let (Ok(h_drawer), Some(h_now)) =
-                    (h.parse::<i64>(), snapshot["watermark"].as_i64())
-                else {
-                    failures.push(format!("{clause}: drawer header {header:?}"));
-                    return Ok(());
-                };
-                // The TUI refetches getRun after each event of its Run it applies, so a later H of
-                // the project (another Run's or no Run's event) leaves its H behind. getRun has no
-                // H parameter: the drawer's ui.task is compared with getRun's when the two H are
-                // equal, or when no Task, Attempt, plan or spec-review fact of R was committed
-                // between them (ui.task and its phase are a function of those facts at H: hoh-core
-                // ui_task.rs, the phase from the Task, its task.rework and spec_review.opened).
-                let between = world.rows(&format!(
-                    "SELECT seq, kind FROM events WHERE seq > {h_drawer} AND seq <= {h_now} \
-                     AND run_id = '{r}' AND (kind LIKE 'task.%' OR kind LIKE 'attempt.%' \
-                     OR kind = 'plan.imported' OR kind = 'spec_review.opened') ORDER BY seq"
-                ))?;
-                let ui_task = &snapshot["projection"]["ui"]["task"];
-                // The drawer writes a null phase as 无 (app.rs drawer_lines).
-                let phase_now = ui_task["phase"].as_str().unwrap_or("无");
-                eprintln!(
-                    "T010 {clause} sample {samples}: drawer H{h_drawer} {task} · {phase}, getRun H{h_now} {ui_task}, R's Task/Attempt/plan events between {between:?}"
-                );
-                if h_drawer <= h_now && between.is_empty() {
-                    if task != want || ui_task["task_id"] != want || phase != phase_now {
-                        failures.push(format!(
-                            "{clause}: Task drawer at H{h_drawer} shows {task} · {phase}, getRun at H{h_now} {ui_task}, want {want} · {phase_now}"
-                        ));
-                    }
-                    return Ok(());
-                }
-                if std::time::Instant::now() > end {
-                    failures.push(format!(
-                        "{clause}: no Task drawer sample comparable with getRun's in 60 s ({samples} samples)"
-                    ));
-                    return Ok(());
-                }
-                std::thread::sleep(Duration::from_millis(500));
+            // The drawer names the H of the getRun answer it shows. The same ui.task and phase must be in the host's
+            // answer at that very H: the one the client was given (its bytes, as the host sent them).
+            t010_palette(pty, rows, cols, "Task 清单")?;
+            let shown = pty::screen_until(pty, rows, cols, WAIT, |s| {
+                s.contains("Task 清单 ") && s.contains("当前 Task（ui.task @H")
+            })?;
+            let header = task_drawer_header(&shown).unwrap_or_default();
+            let (h, current) = header
+                .strip_prefix("当前 Task（ui.task @H")
+                .and_then(|rest| rest.split_once("）："))
+                .unwrap_or(("", ""));
+            // `<task_id> · <phase>` (phase 无 when getRun's is null), or 无 with no ui.task.
+            let (task, phase) = current.split_once(" · ").unwrap_or((current, ""));
+            pty.send(b"\x1b")?;
+            pty::screen_until(pty, rows, cols, WAIT, |s| !s.contains("Task 清单 ·"))?;
+            let Ok(h_drawer) = h.parse::<i64>() else {
+                failures.push(format!("{clause}: drawer header {header:?}"));
+                return Ok(());
+            };
+            let at_h: Vec<serde_json::Value> = wire
+                .log()
+                .iter()
+                .filter(|e| e.is("GET", &format!("/v1/runs/{r}")) && e.status() == Some(200))
+                .map(wire::Exchange::says)
+                .filter(|answer| answer["watermark"].as_i64() == Some(h_drawer))
+                .map(|answer| answer["projection"]["ui"]["task"].clone())
+                .collect();
+            if at_h.is_empty() {
+                failures.push(format!(
+                    "{clause}: the drawer says H{h_drawer}, and the host answered no getRun at it"
+                ));
             }
+            for ui_task in &at_h {
+                // The drawer writes a null phase as 无 (app.rs drawer_lines).
+                let phase_at = ui_task["phase"].as_str().unwrap_or("无");
+                if task != want || ui_task["task_id"] != want || phase != phase_at {
+                    failures.push(format!(
+                        "{clause}: Task drawer at H{h_drawer} shows {task} · {phase}, getRun at the same H {ui_task}, want {want} · {phase_at}"
+                    ));
+                }
+            }
+            Ok(())
         };
         // H0: a's first Attempt and b's are RUNNING; b started later: b is ui.task.
         let (a1, b1) = (
@@ -10195,8 +10935,22 @@ fn t010_workspace_from_real_producers() -> R {
             &mut failures,
         )?;
         assert_eq!(attempt_state(&format!("{task_a}/attempt-1"))?, "RUNNING");
-        // a's first Attempt fails; the runner retries it.
+        // a's first Attempt fails; the runner retries it. The retry is held as it is taken, before its process: STARTING
+        // has its started_at already, and RUNNING keeps that one.
+        let retry = format!("{task_a}/attempt-2");
+        starting.hold(&retry);
         std::fs::write(world.fakes().join(gate), "")?;
+        let taken = world.wait(
+            &format!("SELECT state FROM attempts WHERE attempt_id = '{retry}'"),
+            "STARTING",
+            Duration::from_secs(60),
+        );
+        let at_starting = started(&retry);
+        let still = attempt_state(&retry);
+        starting.release();
+        taken.map_err(|e| format!("a's retry was not seen STARTING: {e}; {}", r_rows()))?;
+        assert_eq!(still?, "STARTING", "{}", r_rows());
+        let at_starting = at_starting.map_err(|e| format!("in STARTING, {e}"))?;
         world
             .wait(
                 &format!("SELECT state FROM attempts WHERE attempt_id = '{task_a}/attempt-2'"),
@@ -10210,7 +10964,8 @@ fn t010_workspace_from_real_producers() -> R {
             "{}",
             r_rows()
         );
-        let a2 = started(&format!("{task_a}/attempt-2"))?;
+        let a2 = started(&retry)?;
+        assert_eq!(a2, at_starting, "RUNNING wrote the retry's start again");
         // The FAILED first Attempt started before b, the retry after it: borrowing a's first
         // start, or counting the FAILED Attempt (no unique RUNNING Attempt: unknown), keeps b.
         assert!(a1 < b1 && b1 < a2, "{a1} < {b1} < {a2}");
@@ -10367,6 +11122,7 @@ fn t010_workspace_from_real_producers() -> R {
                 && screen.contains("助手 developer · #")
                 && has_activity
                 && status_seq(&screen).is_some()
+                && editor_row(&screen).trim_end() == ">"
             {
                 together = true;
             }
@@ -10401,54 +11157,17 @@ fn t010_workspace_from_real_producers() -> R {
         }
         if !together {
             failures.push(
-                "U, A and activity rows never on one screen with the top bar and status line"
+                "U, A and activity rows never on one screen with the top bar, the input row and status line"
                     .to_owned(),
             );
         }
-        // PageUp moves the body by whole pages, so a wrapped block across a page boundary is on
-        // no single screen: the body as one document, each screen without its chrome, oldest
-        // first. Rows identical on every screen are chrome when the text is stable. The S4
-        // statusline is not: H and elapsed change, so the event hint under it changes too and
-        // the shared suffix is empty. Strip that chrome by role (docs/03: the body is the
-        // terminal minus the statusline's rows). A question or exchange pinned above it is
-        // identical on every screen once the chrome is set aside; drop that too, or it lands
-        // between the two halves of a wrapped decision. Keep the larger of the two counts.
-        let shared = |row: &dyn Fn(&Vec<String>, usize) -> Option<String>| {
-            (0..)
-                .take_while(|&i| {
-                    let first = row(&screens[0], i);
-                    first.is_some() && screens.iter().all(|p| row(p, i) == first)
-                })
-                .count()
-        };
-        let (above, below) = if screens.len() > 1 {
-            (
-                shared(&|p, i| p.get(i).cloned()),
-                shared(&|p, i| p.len().checked_sub(i + 1).and_then(|j| p.get(j).cloned())),
-            )
-        } else {
-            (0, 0)
-        };
-        let pinned = workspace_pinned_tail(&screens);
-        let document = s5_flat(
-            &screens
-                .iter()
-                .rev()
-                .flat_map(|p| {
-                    let len = p.len();
-                    let drop_head = above.max(workspace_top_chrome(p)).min(len);
-                    let drop_tail = below.max(workspace_bottom_chrome(p).saturating_add(pinned));
-                    let end = len.saturating_sub(drop_tail).max(drop_head);
-                    p[drop_head..end].to_vec()
-                })
-                .collect::<Vec<_>>()
-                .join(" "),
-        );
+        let document = s5_document(&screens);
         for line in expected.iter().chain(&assistant).chain(&activity) {
             if !seen.contains(&s5_flat(line)) && !document.contains(&s5_flat(line)) {
                 failures.push(format!("row not shown: {line}"));
             }
         }
+        s5_decisions_exact(&document, &expected, &mut failures);
         for _ in 0..pages {
             pty.send(b"\x1b[6~")?;
         }
@@ -10486,27 +11205,11 @@ fn t010_workspace_from_real_producers() -> R {
         }
         t010_palette(&mut pty, rows, cols, "工作区")?;
         pty::screen_until(&pty, rows, cols, WAIT, |s| s.contains("另 "))?;
-        // The palette lists every action.
-        pty.send(&[0x10])?;
-        let palette = pty::screen_until(&pty, rows, cols, WAIT, |s| s.contains("命令面板"))?;
-        for label in [
-            "工作区",
-            "团队",
-            "聚焦",
-            "分屏",
-            "状态",
-            "团队摘要 收起/展开",
-            "基线详情",
-            "Task 清单",
-            "Issue 清单",
-            "Evidence 清单",
-        ] {
-            if !palette.contains(label) {
-                failures.push(format!("palette lacks {label}"));
-            }
+        // The palette lists every action, in order, to the last one below the fold.
+        let palette = t010_palette_rows(&mut pty, rows, cols)?;
+        if palette != T010_ACTIONS {
+            failures.push(format!("palette rows {palette:?}, want {T010_ACTIONS:?}"));
         }
-        pty.send(b"\x1b")?;
-        pty::screen_until(&pty, rows, cols, WAIT, |s| !s.contains("命令面板"))?;
         // The baseline detail: B on its first line, B0 below; the top bar keeps B.
         t010_palette(&mut pty, rows, cols, "基线详情")?;
         let detail = pty::screen_until(&pty, rows, cols, WAIT, |s| s.contains("基线详情 ·"))?;
@@ -10592,10 +11295,12 @@ fn t010_workspace_from_real_producers() -> R {
                         text(&item["role"])
                     ),
                     "issues" => format!(
-                        "{} · {} · {}",
+                        "{} · {} · {} · 报告 {} · finding {}",
                         text(&item["issue_id"]),
                         text(&item["severity"]),
-                        text(&item["state"])
+                        text(&item["state"]),
+                        text(&item["report_id"]),
+                        text(&item["finding_id"])
                     ),
                     _ => format!(
                         "{} · {} · {} · {} · 产物 {} {}",
@@ -10607,12 +11312,27 @@ fn t010_workspace_from_real_producers() -> R {
                         text(&item["artifact"]["path"])
                     ),
                 };
-                if !flat.contains(&s5_flat(&want)) {
+                // A row of an Issue is wider than the frame and wraps inside its ids too: compared without spaces.
+                let dense = |text: &str| text.split_whitespace().collect::<String>();
+                if !flat.contains(&s5_flat(&want))
+                    && !(route == "issues" && dense(&flat).contains(&dense(&want)))
+                {
                     failures.push(format!("{title} lacks {want}:\n{shown}"));
                 }
             }
-            if route == "evidence" && items.is_empty() {
-                failures.push("R's evidence route is empty: QA's check should be there".to_owned());
+            // R has its plan's Tasks, the Reviewer's finding and QA's check: an empty drawer proves no row.
+            if items.is_empty() {
+                failures.push(format!("R's {route} route is empty"));
+            }
+            if route == "issues"
+                && !items.iter().any(|item| {
+                    item["severity"] == "low"
+                        && item["state"] == "OPEN"
+                        && item["report_id"].is_string()
+                        && item["finding_id"].is_string()
+                })
+            {
+                failures.push(format!("R has no Issue of the Reviewer's finding: {page}"));
             }
             pty.send(b"\x1b")?;
             pty::screen_until(&pty, rows, cols, WAIT, |s| {
@@ -10621,6 +11341,10 @@ fn t010_workspace_from_real_producers() -> R {
         }
         if counts()? != before {
             failures.push(format!("navigation changed {before:?} to {:?}", counts()?));
+        }
+        // Over the whole session, the first frame included, the client sent the one SendInput the user typed.
+        if wire.writes() != ["POST /v1/commands"] || wire.commands("SendInput").len() != 1 {
+            failures.push(format!("the client posted {:?}", wire.writes()));
         }
         signal(&child, Signal::TERM)?;
         assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
@@ -11914,6 +12638,22 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
         let status1 = hold.status_page(&mut pty, 32, 120)?;
         assert!(status1.contains("requirements 2/3 accepted"), "{status1}");
         assert!(status1.contains("blocked 2"), "{status1}");
+        // The Run's own reason is a fact beside the count, on a line of its own: said, and not counted.
+        let run_reason = world.query(&format!(
+            "SELECT coalesce(blocked_reason, '') FROM runs WHERE run_id = '{run}'"
+        ))?;
+        assert!(!run_reason.is_empty(), "the run has a reason of its own");
+        assert_eq!(
+            snap1["projection"]["blocked_reason"], run_reason,
+            "getRun names the run's own reason: {}",
+            snap1["projection"]
+        );
+        assert!(
+            status1
+                .lines()
+                .any(|line| line.trim() == format!("run_blocked {run_reason}")),
+            "no line of its own for run_blocked {run_reason}:\n{status1}"
+        );
         assert!(status1.contains("open 2"), "{status1}");
         assert!(status1.contains("reopened 1"), "{status1}");
         assert!(
@@ -11942,10 +12682,17 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
             !qa_focus.contains("requested-X"),
             "Focus must never substitute configured requested-X:\n{qa_focus}"
         );
-        assert!(
-            qa_focus.contains("未知（qa/pi，"),
-            "Focus must show 未知（qa/pi，原因） for unknown usage/cost:\n{qa_focus}"
-        );
+        // Each of the two fields says it is unknown, for which binding and why.
+        for field in ["上下文", "费用"] {
+            assert!(
+                qa_focus.lines().any(|line| {
+                    line.split_once(&format!("{field} 未知（qa/pi，"))
+                        .and_then(|(_, why)| why.split_once('）'))
+                        .is_some_and(|(why, _)| !why.trim().is_empty())
+                }),
+                "Focus must show {field} 未知（qa/pi，原因）:\n{qa_focus}"
+            );
+        }
         assert!(
             !qa_focus.contains("$0") && !qa_focus.contains("0%"),
             "Focus must never render $0 or 0% for unknown:\n{qa_focus}"
