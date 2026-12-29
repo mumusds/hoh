@@ -97,15 +97,133 @@ fn f13_cells(screen: &str, fixture: &f13::F13) -> Vec<i64> {
 }
 
 #[cfg(debug_assertions)]
-fn expect_f13(session: &Session, fixture: &f13::F13, indices: &[usize]) -> R<String> {
+enum Selection {
+    Project,
+    I1,
+    I2,
+    A1,
+}
+
+#[cfg(debug_assertions)]
+fn event_rows(screen: &str) -> R<Vec<(i64, &str)>> {
+    timeline_rows(screen)
+        .into_iter()
+        .map(|line| {
+            let mut fields = line[1..].split_whitespace();
+            let seq = fields.next().ok_or("missing seq")?.parse::<i64>()?;
+            let kind = fields.next().ok_or("missing kind")?;
+            Ok((seq, kind))
+        })
+        .collect()
+}
+
+/// The TUI has no selectable seq range. First compare *every* event row (including the
+/// setup and any later diagnostic) with a complete host read for the selected level.
+/// Then check the fixture interval independently against the CR-028 table.
+#[cfg(debug_assertions)]
+fn expect_f13(
+    host: &hoh_app::host::Host,
+    session: &mut Session,
+    fixture: &f13::F13,
+    selection: Selection,
+    indices: &[usize],
+) -> R<String> {
+    use hoh_core::{ids::child_id, kinds::Layer, persistence::TimelineFilter};
+    let (level, run_id, iteration_id, attempt_id) = match selection {
+        Selection::Project => (Layer::Project, None, None, None),
+        Selection::I1 | Selection::I2 => {
+            let run = if matches!(selection, Selection::I1) {
+                &fixture.r1
+            } else {
+                &fixture.r2
+            };
+            (
+                Layer::Iteration,
+                Some(run.clone()),
+                Some(child_id(run, "iteration/1")),
+                None,
+            )
+        }
+        Selection::A1 => (
+            Layer::Agent,
+            Some(fixture.r1.clone()),
+            None,
+            Some("A1".to_owned()),
+        ),
+    };
+    let page = host
+        .store()
+        .reader()?
+        .timeline_page(
+            "project_timeline",
+            &TimelineFilter {
+                level: Some(level),
+                run_id,
+                iteration_id,
+                attempt_id,
+                limit: 100,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    assert!(
+        page.next_cursor.is_none(),
+        "all rows must fit on one host page"
+    );
+    let expected: Vec<_> = page
+        .items
+        .iter()
+        .map(|b| (b.seq, b.kind.as_str()))
+        .collect();
     let want = f13::pick(&fixture.seqs, indices);
-    pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
+    let screen = pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
         f13_cells(s, fixture) == want && !s.contains(" · stale")
     })
-    .map_err(|error| {
-        format!("F13 cells must equal indices {indices:?} / committed seqs {want:?}: {error}")
-            .into()
-    })
+    .map_err(|e| format!("F13 {level:?} {want:?}: {e}"))?;
+    let rows = event_rows(&screen)?;
+    if rows.len() < expected.len() {
+        // On a 32-line terminal the project prelude can scroll above the window. Home
+        // must reveal the exact remaining prefix, overlapping the already verified tail.
+        assert!(
+            expected.ends_with(&rows),
+            "{level:?} tail: {rows:?} vs {expected:?}"
+        );
+        session.pty.send(b"\x1b[H")?;
+        let top = pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
+            s.lines().any(|line| line.trim().starts_with("> #"))
+                && timeline_rows(s) != timeline_rows(&screen)
+        })?;
+        let prefix = event_rows(&top)?;
+        assert!(
+            prefix.len() + rows.len() > expected.len(),
+            "gap between windows"
+        );
+        assert!(
+            expected.starts_with(&prefix),
+            "{level:?} prefix: {prefix:?} vs {expected:?}"
+        );
+        session.pty.send(b"\x1b[F")?;
+        pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
+            timeline_rows(s) == timeline_rows(&screen)
+        })?;
+    } else {
+        assert_eq!(
+            rows, expected,
+            "{level:?}: whole visible list at H={}",
+            page.watermark
+        );
+    }
+    let last = *fixture.seqs.last().ok_or("empty F13")?;
+    let interval: Vec<_> = rows
+        .into_iter()
+        .filter(|(seq, _)| *seq > fixture.after && *seq <= last)
+        .collect();
+    let table: Vec<_> = indices
+        .iter()
+        .map(|&i| (fixture.after + i as i64, f13::F13_KINDS[i - 1]))
+        .collect();
+    assert_eq!(interval, table, "{level:?}: F13 rows");
+    Ok(screen)
 }
 
 /// Exact memberships, read against committed producer events and rendered cells at 120x32.
@@ -155,11 +273,23 @@ fn test_013_01_f13_project_iteration_and_attempt_cells() -> R {
             first.contains("Timeline"),
             "missing Timeline view:\n{first}"
         );
-        let project_screen = expect_f13(&session, &fixture, &[1, 5, 7, 8, 9, 10, 12])?;
+        let project_screen = expect_f13(
+            &host,
+            &mut session,
+            &fixture,
+            Selection::Project,
+            &[1, 5, 7, 8, 9, 10, 12],
+        )?;
         assert!(project_screen.contains("Project"));
         capture("levels-project", &session)?;
         session.pty.send(b"i")?;
-        let iteration_screen = expect_f13(&session, &fixture, &[2, 5, 6, 7, 8, 9])?;
+        let iteration_screen = expect_f13(
+            &host,
+            &mut session,
+            &fixture,
+            Selection::I1,
+            &[2, 5, 6, 7, 8, 9],
+        )?;
         assert!(
             iteration_screen.contains("Iteration")
                 && iteration_screen.contains(&hoh_core::ids::child_id(&fixture.r1, "iteration/1")),
@@ -173,12 +303,18 @@ fn test_013_01_f13_project_iteration_and_attempt_cells() -> R {
         pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
             s.contains(&format!("Run {}", fixture.r2)) && s.contains(&r2_iteration)
         })?;
-        expect_f13(&session, &fixture, &[12])?;
+        expect_f13(&host, &mut session, &fixture, Selection::I2, &[12])?;
         capture("levels-other-run", &session)?;
         session.pty.send(b"r")?;
-        expect_f13(&session, &fixture, &[2, 5, 6, 7, 8, 9])?;
+        expect_f13(
+            &host,
+            &mut session,
+            &fixture,
+            Selection::I1,
+            &[2, 5, 6, 7, 8, 9],
+        )?;
         session.pty.send(b"a")?;
-        let agent_screen = expect_f13(&session, &fixture, &[3, 4])?;
+        let agent_screen = expect_f13(&host, &mut session, &fixture, Selection::A1, &[3, 4])?;
         assert!(
             agent_screen.contains("Agent") && agent_screen.contains("A1"),
             "A1 filter must be visible: {agent_screen}"
@@ -368,9 +504,9 @@ fn test_013_01_reconnect_keeps_filter_anchor_and_all_f13_members() -> R {
                 screen.contains("Timeline"),
                 "missing Timeline view:\n{screen}"
             );
-            expect_f13(session, &fixture, &[1, 5, 7])?;
+            expect_f13(&host, session, &fixture, Selection::Project, &[1, 5, 7])?;
             session.pty.send(b"i")?;
-            expect_f13(session, &fixture, &[2, 5, 6, 7])?;
+            expect_f13(&host, session, &fixture, Selection::I1, &[2, 5, 6, 7])?;
             select_seq(session, fixture.seqs[4])?;
             session.pty.send(b"ll")?;
             pty::screen_until(&session.pty, 32, 120, WAIT, |s| {
@@ -388,7 +524,13 @@ fn test_013_01_reconnect_keeps_filter_anchor_and_all_f13_members() -> R {
         pty::screen_until(&recovering.pty, 32, 120, WAIT, |s| s.contains("stale"))?;
         shared(runtime.block_on(fixture.through_twelve(&host)))?;
         capture_f13_facts(&host, &fixture, "reconnect-f13-through-twelve")?;
-        expect_f13(&continuous, &fixture, &[2, 5, 6, 7, 8, 9])?;
+        expect_f13(
+            &host,
+            &mut continuous,
+            &fixture,
+            Selection::I1,
+            &[2, 5, 6, 7, 8, 9],
+        )?;
         // The one file this test created is the S4 reader gate; remove exactly that path.
         std::fs::remove_file(&gate)?;
         let until = std::time::Instant::now() + WAIT;
@@ -409,7 +551,13 @@ fn test_013_01_reconnect_keeps_filter_anchor_and_all_f13_members() -> R {
         })?;
         assert_eq!(anchor_line(&replayed), saved, "redelivery keeps the anchor");
         std::fs::remove_file(&replay)?;
-        let direct = expect_f13(&continuous, &fixture, &[2, 5, 6, 7, 8, 9])?;
+        let direct = expect_f13(
+            &host,
+            &mut continuous,
+            &fixture,
+            Selection::I1,
+            &[2, 5, 6, 7, 8, 9],
+        )?;
         let recovered = recovered_like(&recovering, &fixture, &direct, &[2, 5, 6, 7, 8, 9])?;
         assert_eq!(
             timeline_rows(&recovered),
@@ -436,7 +584,13 @@ fn test_013_01_reconnect_keeps_filter_anchor_and_all_f13_members() -> R {
         let mut project_screens = Vec::new();
         for session in [&mut continuous, &mut recovering] {
             session.pty.send(b"p")?;
-            project_screens.push(expect_f13(session, &fixture, &[1, 5, 7, 8, 9, 10, 12])?);
+            project_screens.push(expect_f13(
+                &host,
+                session,
+                &fixture,
+                Selection::Project,
+                &[1, 5, 7, 8, 9, 10, 12],
+            )?);
         }
         assert_eq!(
             timeline_rows(&project_screens[0]),
@@ -680,7 +834,13 @@ fn test_013_01_ref_details_match_sources_and_return_anchor() -> R {
         let mut session = open_timeline(&project.root(), &home, &r1, &[])?;
         session.pty.drained(WAIT)?;
         session.pty.send(b"i")?;
-        expect_f13(&session, &fixture, &[2, 5, 6, 7, 8, 9])?;
+        expect_f13(
+            &host,
+            &mut session,
+            &fixture,
+            Selection::I1,
+            &[2, 5, 6, 7, 8, 9],
+        )?;
         open_and_return(
             &mut session,
             fixture.seqs[4],
@@ -708,7 +868,13 @@ fn test_013_01_ref_details_match_sources_and_return_anchor() -> R {
             &[("decision", decision_lines)],
             "decision",
         )?;
-        expect_f13(&session, &fixture, &[2, 5, 6, 7, 8, 9])?;
+        expect_f13(
+            &host,
+            &mut session,
+            &fixture,
+            Selection::I1,
+            &[2, 5, 6, 7, 8, 9],
+        )?;
         assert_eq!(
             host.commands_posted(),
             before,
