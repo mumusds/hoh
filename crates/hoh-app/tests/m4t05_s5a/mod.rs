@@ -792,15 +792,36 @@ fn no_osc_or_dcs(output: &[u8]) {
     );
 }
 
-/// An error view in the block's own rows: its code, `status error`, `retry return`; never `PASS` or an empty body.
+/// An error view in the block's own rows: its lines for the error, each whole; never `PASS` or an empty body.
 fn error_view(rows: &[&str], code: &str) {
+    for line in ["  status error", &format!("  error {code}")] {
+        one_line(rows, line);
+    }
+    one_line(rows, "  actions retry return");
     let text = rows.join("\n");
-    assert!(text.contains("status error"), "{text}");
-    assert!(text.contains(&format!("error {code}")), "{code}:\n{text}");
-    assert!(text.contains("detail "), "{text}");
-    assert!(text.contains("actions retry return"), "{text}");
+    let detail = |row: &&&str| row.starts_with("  detail ") && row.trim_end().len() > 9;
+    assert_eq!(rows.iter().filter(detail).count(), 1, "{text}");
     assert!(!text.contains("PASS"), "{text}");
     assert!(!text.contains("（正文为空）"), "{text}");
+}
+
+/// `rows` are `lines` and nothing else, each whole, in this order; rows without text after them are not a line.
+fn these_lines(rows: &[&str], lines: &[String]) {
+    let mut at = 0;
+    for line in lines {
+        let taken = pty::wrapped(&rows[at..], line, usize::from(COLS));
+        assert!(
+            taken.is_some(),
+            "row {at} does not begin {line:?}:\n{}",
+            rows.join("\n")
+        );
+        at += taken.unwrap_or_default();
+    }
+    assert!(
+        rows[at..].iter().all(|row| row.trim().is_empty()),
+        "more than its lines, from row {at}:\n{}",
+        rows.join("\n")
+    );
 }
 
 /// Restores an object file's bytes and mode when a step ends.
@@ -1058,70 +1079,23 @@ fn test_012_03_error_views_open_retry_return() -> R {
     evidence_loaded(&mut tui, &kept, record, seeded)?;
     tui.esc(0)?;
 
-    // The check's test block, its stdout.log gone: the same rule for its two kinds of line that say an outcome.
-    // (`unit` prints nothing, and an empty file is not read: a check that prints 4 bytes.)
-    let checked = ioracle::run_check(
+    // A check's test block, its stdout.log gone: the same rule for its lines that say an outcome. The second check is
+    // INVALID for the ids it recorded, which it names as they are, with their blanks.
+    // (`unit` prints nothing, and an empty file is not read: checks that print some bytes.)
+    unreadable_check(
         &fixture,
+        &mut tui,
         "prints",
-        &format!(
-            "echo out; printf '%s\\n' '{}' > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"",
-            r#"{"schema_version":"1.0","test_id":"TEST-901-01","name":"prints","status":"PASS"}"#
-        ),
+        &[("TEST-901-01", "PASS")],
         "PASS",
     )?;
-    let test = format!("entity:test:{checked}");
-    let check = fixture
-        .events()?
-        .into_iter()
-        .find(|e| e.kind == "evidence.recorded" && e.payload["evidence_id"] == checked)
-        .ok_or("the check's event")?;
-    let candidate = check.payload["candidate_id"].as_str().ok_or("candidate")?;
-    let output = Object::of(fixture.object(&sha256(b"out\n")))?;
-    tui.screen_until("the check's row", |s| {
-        row_of(s, check.seq, "evidence.recorded").is_some()
-    })?;
-    output.remove()?;
-    tui.select(&test)?;
-    let kept = tui.kept()?;
-    let since = tui.settled()?;
-    tui.key(b"\r")?;
-    tui.settle(since, Some("failed"))?;
-    tui.same(&kept, "after the test's 404")?;
-    let named = format!("  evidence {checked}，candidate {candidate}，check prints");
-    let test_header = format!("展开 test {test}");
-    let shown = tui.screen_until("the test's error in the block", |s| {
-        expansion(s, &test_header)
-            .iter()
-            .any(|l| l.contains("error 404 ARTIFACT_NOT_FOUND"))
-    })?;
-    tui.key(b"f")?;
-    let full_header = format!("全屏 test {test}");
-    let full = tui.screen_until("the test's error in full screen", |s| {
-        expansion(s, &full_header)
-            .iter()
-            .any(|l| l.contains("error 404 ARTIFACT_NOT_FOUND"))
-    })?;
-    for own in [
-        expansion(&shown, &test_header),
-        expansion(&full, &full_header),
-    ] {
-        error_view(&own, "404 ARTIFACT_NOT_FOUND");
-        one_line(&own, &named);
-        one_line(&own, "  观测 TEST-901-01");
-    }
-    tui.esc(1)?;
-    output.put(&output.bytes)?;
-    let since = tui.settled()?;
-    tui.key(b"\r")?;
-    tui.settle(since, Some("loaded"))?;
-    tui.same(&kept, "after the test's file is back")?;
-    let shown = tui.screen_until("the test's body in the block", |s| {
-        let own = expansion(s, &test_header);
-        !own.is_empty() && own.iter().all(|l| !l.contains("status error"))
-    })?;
-    let own = expansion(&shown, &test_header);
-    one_line(&own, &format!("{named}，PASS"));
-    one_line(&own, "  观测 TEST-901-01 PASS");
+    unreadable_check(
+        &fixture,
+        &mut tui,
+        "ids",
+        &[("TEST-901-01 条目", "PASS"), ("TEST-901-02 second", "PASS")],
+        "INVALID",
+    )?;
 
     assert_eq!(
         fixture.host()?.commands_posted(),
@@ -1133,20 +1107,151 @@ fn test_012_03_error_views_open_retry_return() -> R {
     Ok(())
 }
 
-/// `want` is one of a block's own lines, whole: it begins at a row's first cell, goes on over the rows it was wrapped
-/// into (a wrap at a space drops it, so blanks are not compared), and nothing follows it on its last one.
-fn one_line(rows: &[&str], want: &str) {
-    let bare = |s: &str| s.split_whitespace().collect::<String>();
-    let indent = |s: &str| s.len() - s.trim_start().len();
-    let found = (0..rows.len())
-        .filter(|&from| {
-            let mut line = String::new();
-            indent(rows[from]) == indent(want)
-                && rows[from..].iter().any(|row| {
-                    line.push_str(&bare(row));
-                    line == bare(want)
-                })
+/// The check `id` run with `observed` recorded, and its test block with its stdout gone: the whole block, title included,
+/// expanded and in full screen, is the check's own lines without an outcome and the error's. With the file back the next
+/// Enter shows them with every outcome that was recorded.
+fn unreadable_check(
+    fixture: &Fixture,
+    tui: &mut Tui,
+    id: &str,
+    observed: &[(&str, &str)],
+    outcome: &str,
+) -> R {
+    let records: Vec<String> = observed
+        .iter()
+        .map(|(test, status)| {
+            let record =
+                json!({"schema_version": "1.0", "test_id": test, "name": id, "status": status});
+            format!("'{record}'")
         })
+        .collect();
+    let checked = ioracle::run_check(
+        fixture,
+        id,
+        &format!(
+            "echo {id}; printf '%s\\n' {} > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"",
+            records.join(" ")
+        ),
+        outcome,
+    )?;
+    let block = format!("entity:test:{checked}");
+    let check = fixture
+        .events()?
+        .into_iter()
+        .find(|e| e.kind == "evidence.recorded" && e.payload["evidence_id"] == checked)
+        .ok_or("the check's event")?;
+    let candidate = check.payload["candidate_id"].as_str().ok_or("candidate")?;
+    let stdout = format!("{id}\n");
+    let output = Object::of(fixture.object(&sha256(stdout.as_bytes())))?;
+    tui.screen_until("the check's row", |s| {
+        row_of(s, check.seq, "evidence.recorded").is_some()
+    })?;
+    // Its lines with and without what they say as an outcome.
+    let own = |outcomes: bool| -> R<Vec<String>> {
+        let said = |line: String, joint: &str, outcome: &str| {
+            if outcomes {
+                format!("{line}{joint}{outcome}")
+            } else {
+                line
+            }
+        };
+        let mut lines = vec![
+            format!("  正文 stdout.log（{} 字节）", stdout.len()),
+            said(
+                format!("  evidence {checked}，candidate {candidate}，check {id}"),
+                "，",
+                outcome,
+            ),
+        ];
+        for file in check.payload["artifacts"].as_array().ok_or("artifacts")? {
+            let field = |name: &str| file[name].as_str().unwrap_or_default().to_owned();
+            lines.push(format!(
+                "  引用 {} {} {} 字节 sha256 {}",
+                field("name"),
+                field("kind"),
+                file["bytes"],
+                field("sha256")
+            ));
+        }
+        for (test, status) in observed {
+            lines.push(said(format!("  观测 {test}"), " ", status));
+        }
+        Ok(lines)
+    };
+    output.remove()?;
+    tui.select(&block)?;
+    let kept = tui.kept()?;
+    let since = tui.settled()?;
+    tui.key(b"\r")?;
+    tui.settle(since, Some("failed"))?;
+    tui.same(&kept, "after the test's 404")?;
+    let expanded = format!("  展开 test {block} · Space 折叠 · Esc 返回");
+    let full = format!("全屏 test {block} · Esc 返回");
+    let mut wrong = own(false)?;
+    wrong.extend(
+        [
+            &format!("  block {block}"),
+            "  status error",
+            "  error 404 ARTIFACT_NOT_FOUND",
+            "  detail HTTP 404 ARTIFACT_NOT_FOUND (missing_file)",
+            "  actions retry return",
+        ]
+        .map(str::to_owned),
+    );
+    for title in [&expanded, &full] {
+        if title == &full {
+            tui.key(b"f")?;
+        }
+        let shown = tui.screen_until("the test's error", |s| {
+            block_rows(s, title)
+                .iter()
+                .any(|l| l.contains("error 404 ARTIFACT_NOT_FOUND"))
+        })?;
+        let mut lines = vec![title.clone()];
+        lines.extend(wrong.iter().cloned());
+        these_lines(&block_rows(&shown, title), &lines);
+    }
+    tui.esc(1)?;
+    output.put(&output.bytes)?;
+    let since = tui.settled()?;
+    tui.key(b"\r")?;
+    tui.settle(since, Some("loaded"))?;
+    tui.same(&kept, "after the test's file is back")?;
+    let shown = tui.screen_until("the test's body in the block", |s| {
+        let rows = block_rows(s, &expanded);
+        !rows.is_empty() && rows.iter().all(|l| !l.contains("status error"))
+    })?;
+    let mut lines = vec![expanded.clone()];
+    lines.extend(own(true)?);
+    lines.push(format!("  {id}"));
+    these_lines(&block_rows(&shown, &expanded), &lines);
+    tui.esc(0)
+}
+
+/// The rows of the block titled `title` on `screen`, its title's row first, up to the next block's row, the status line
+/// or the input row.
+fn block_rows<'a>(screen: &'a str, title: &str) -> Vec<&'a str> {
+    let header = title.split(" · ").next().unwrap_or(title);
+    screen
+        .lines()
+        .skip_while(|row| !row.starts_with(header))
+        .enumerate()
+        .take_while(|(at, row)| {
+            *at == 0
+                || !event_row(row)
+                    && !test_row(row)
+                    && !row.starts_with("> ")
+                    && snapshot_watermark(row).is_none()
+        })
+        .map(|(_, row)| row)
+        .collect()
+}
+
+/// `want` is one of a block's own lines, whole, once: from a row's first cell over the rows it was wrapped into, with
+/// its blanks as they are ([`pty::wrapped`]), and nothing follows it on its last one.
+fn one_line(rows: &[&str], want: &str) {
+    let found = (0..rows.len())
+        .filter(|&from| pty::wrapped(&rows[from..], want, usize::from(COLS)).is_some())
         .count();
     assert_eq!(found, 1, "one line is {want:?}:\n{}", rows.join("\n"));
 }
@@ -1156,15 +1261,12 @@ fn one_line(rows: &[&str], want: &str) {
 fn evidence_loaded(tui: &mut Tui, kept: &Kept, record: &Value, seeded: &Seeded) -> R {
     let screen = tui.screen()?;
     let rows = record_rows(tui, kept, record, &seeded.evidence)?;
-    assert!(
-        rows.contains(&format!("candidate {}", seeded.candidate)),
-        "{rows}"
+    let full: Vec<&str> = rows.lines().collect();
+    one_line(&full, &format!("  candidate {}", seeded.candidate));
+    one_line(
+        &full,
+        &format!("  evidence {}  state current (current)", seeded.evidence),
     );
-    assert!(
-        rows.contains(&format!("evidence {}", seeded.evidence)),
-        "{rows}"
-    );
-    assert!(rows.contains("state current"), "{rows}");
     assert!(!rows.contains("status error"), "{rows}");
     // The expansion's own header can be above the list's viewport ([`record_rows`]): the list's rows as they are.
     for own in [screen.lines().collect::<Vec<_>>(), rows.lines().collect()] {
@@ -1210,14 +1312,14 @@ fn record_rows(tui: &mut Tui, kept: &Kept, record: &Value, evidence: &str) -> R<
     let shown = tui.screen_until("the full-screen evidence record", |s| s.contains(&header))?;
     let rows = expansion(&shown, &header).join("\n");
     // The full artifact id wraps over multiple rows in a 120-column terminal.
-    assert!(
-        rows.split_whitespace()
-            .collect::<String>()
-            .contains(&format!("artifact{id}")),
-        "{rows}"
-    );
-    assert!(rows.contains(&format!("sha256 {sha}")), "{rows}");
-    assert!(rows.contains(&format!("bytes {bytes}")), "{rows}");
+    let full: Vec<&str> = rows.lines().collect();
+    for line in [
+        format!("  artifact {id}"),
+        format!("  sha256 {sha}"),
+        format!("  bytes {bytes}"),
+    ] {
+        one_line(&full, &line);
+    }
     assert!(rows.contains(JSON), "{rows}");
     assert!(rows.contains(&record_id), "{rows}");
     assert!(!rows.contains("action download"), "{rows}");
@@ -2044,13 +2146,7 @@ fn palette_row(tui: &mut Tui, row: usize) -> R {
     tui.key(b"\r")
 }
 
-/// The palette's row just before its last (Timeline): Down past the end (the selection stops there), Up, Enter.
-fn palette_before_last(tui: &mut Tui) -> R {
-    palette_at_before_last(tui)?;
-    tui.key(b"\r")
-}
-
-/// The same row selected and not yet entered.
+/// The palette's row just before its last (Timeline) selected: Down past the end (the selection stops there), Up.
 fn palette_at_before_last(tui: &mut Tui) -> R {
     tui.key(b"\x10")?;
     tui.screen_until("the palette", |s| s.contains("命令面板"))?;
@@ -2073,14 +2169,17 @@ fn snapshot_watermark(screen: &str) -> Option<i64> {
     })
 }
 
+/// The fields of a bar's row.
+fn fields(row: &str) -> Vec<String> {
+    row.split(" │ ")
+        .map(|field| field.trim().to_owned())
+        .collect()
+}
+
 /// What `screen` says of the Run, whole: the top bar's fields but the connection's, the status line's (from the row with
-/// the watermark to the input row) but the elapsed time, and the mode the last row begins with.
+/// the watermark to the input row) but the elapsed time, and the bottom bar's mode, event count and event number. The
+/// mode stands in each of the three.
 fn run_state(screen: &str) -> R<Vec<String>> {
-    let fields = |row: &str| -> Vec<String> {
-        row.split(" │ ")
-            .map(|field| field.trim().to_owned())
-            .collect()
-    };
     let rows: Vec<&str> = screen.lines().collect();
     let top = rows.first().ok_or("no top bar")?;
     let status = rows
@@ -2098,9 +2197,53 @@ fn run_state(screen: &str) -> R<Vec<String>> {
             .flat_map(|row| fields(row))
             .filter(|field| !field.starts_with("elapsed ")),
     );
-    let last = fields(rows.last().ok_or("no last row")?);
-    state.push(last.into_iter().next().ok_or("no mode")?);
+    let bottom = fields(rows.last().ok_or("no last row")?);
+    let [mode, events, ..] = &bottom[..] else {
+        return Err(format!("no mode and events in the bottom bar: {bottom:?}").into());
+    };
+    let mut events = events.split(" · ");
+    let (Some(count), Some(number)) = (events.next(), events.next()) else {
+        return Err(format!("no event count and number: {bottom:?}").into());
+    };
+    if !count.contains("事件 ") || !number.starts_with('#') {
+        return Err(format!("no event count and number: {bottom:?}").into());
+    }
+    state.extend([mode, count, number].map(str::to_owned));
     Ok(state)
+}
+
+/// Whether `screen` says the connection is refused, in each of the two places that say what it is: the top bar's host
+/// field, which says 已连接 otherwise, and the bottom bar beside the event number.
+fn refused_places(screen: &str) -> R<[bool; 2]> {
+    let host = screen
+        .lines()
+        .next()
+        .and_then(|top| fields(top).into_iter().find(|f| f.starts_with("host ")))
+        .ok_or("no host in the top bar")?;
+    let top = match host.as_str() {
+        "host 已连接" => false,
+        "host 认证失效 [~]" => true,
+        other => return Err(format!("{other:?} is no state of the connection").into()),
+    };
+    let bottom = fields(screen.lines().last().ok_or("no last row")?);
+    let word = bottom.get(1).ok_or("no events in the bottom bar")?;
+    Ok([
+        top,
+        word.split(" · ").any(|part| part == "认证失效 stale [~]"),
+    ])
+}
+
+/// The number of the last event read, in the bottom bar.
+fn event_number(screen: &str) -> Option<i64> {
+    screen
+        .lines()
+        .last()?
+        .split_once(" · #")?
+        .1
+        .split(' ')
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// Waits, at most 5 s, until every thread of `pid` is stopped: each task listed in /proc/<pid>/task has state `T` in
@@ -2205,12 +2348,9 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
     // The host's own refusal is named, on the connection and in the block that met it; nothing is a success, and the
     // last snapshot is still there.
     let refused_now = |screen: &str, what: &str| {
-        assert!(
-            screen
-                .lines()
-                .next()
-                .is_some_and(|top| top.contains("host 认证失效"))
-                && screen.contains("认证失效 stale"),
+        assert_eq!(
+            refused_places(screen).ok(),
+            Some([true; 2]),
             "{what}: not stale:\n{screen}"
         );
         // The check's own row in the list keeps the outcome it was recorded with: it is the last snapshot's.
@@ -2347,61 +2487,84 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
         }),
         "a reconnect without its snapshot opens nothing else: {tried:?}"
     );
-    // Again, and now the getRun is answered.
+    // Again, and now the getRun is answered: held first too, so that what was drawn before its answer is known.
     let mark = tried.len();
+    proxy.snapshot(SNAPSHOT_HELD);
+    palette_at_before_last(&mut tui)?;
+    tui.pty.send(b"\r")?;
+    proxy.until("the second reconnect's getRun", |log| {
+        log[mark..]
+            .iter()
+            .any(|seen| matches!(seen, Seen::Request { line, .. } if *line == get_run))
+    })?;
+    tui.pty.drained(WAIT)?;
+    let passed_at = tui.pty.output().len();
     proxy.snapshot(SNAPSHOT_PASSED);
-    palette_before_last(&mut tui)?;
     // The window the reconnect opens with replaces every message but the notice (FLKE-R-102). Until the notice is seen,
     // the proxy keeps that window's first page (FLAKE-61); the refusal's own message is still there with it.
     tui.screen_until("reconnected", |s| {
         s.contains("已重新连接")
             && s.contains("连接认证失效")
-            && s.lines()
-                .next()
-                .is_some_and(|top| top.contains("host 已连接"))
-            && !s.contains("认证失效 stale")
+            && refused_places(s).is_ok_and(|places| places == [false; 2])
     })?;
-    // From before the restart to the reconnect every frame that was drawn has the old snapshot's mode and state as a whole,
-    // and once the connection is stale each one says so.
-    let frames = pty::frames(&tui.pty.output(), state_from, ROWS, COLS)?;
-    let host_is = |frame: &str, what: &str| {
-        frame
-            .lines()
-            .next()
-            .is_some_and(|top| top.contains(&format!("host {what}")))
-    };
-    let stale_at = frames
-        .iter()
-        .position(|frame| host_is(frame, "认证失效"))
-        .ok_or("no stale frame")?;
-    let connected = (stale_at..frames.len())
-        .find(|&at| !host_is(&frames[at], "认证失效"))
-        .ok_or("no frame after the reconnect")?;
-    assert!(connected - stale_at > 10, "{stale_at} to {connected}");
-    assert!(
-        host_is(&frames[connected], "已连接"),
-        "after the stale frames:\n{}",
-        frames[connected]
-    );
-    for (at, frame) in frames[..connected].iter().enumerate() {
-        assert_eq!(
-            run_state(frame)?,
-            state,
-            "frame {at} (stale from {stale_at}) is not the old snapshot's:\n{frame}"
-        );
-    }
     proxy.pass_window();
     // The refusal's message goes with the window, so no frame from before it is taken for one after it (FLKD2-R-100).
     tui.screen_until("the window installed, connected, the notice there", |s| {
         s.contains("已重新连接")
             && !s.contains("连接认证失效")
-            && s.lines()
-                .next()
-                .is_some_and(|top| top.contains("host 已连接"))
+            && refused_places(s).is_ok_and(|places| places == [false; 2])
             && !s.contains("stale")
             && snapshot_watermark(s) >= Some(unseen)
             && row_of(s, unseen, "public.message").is_some()
     })?;
+    // Every frame, from before the restart to now, and on each every place that says the mode, the event number, the
+    // snapshot's H and the connection. Until the answer of that getRun was let through each is the old snapshot whole,
+    // and from the first refusal on both places say it. Once a frame holds the answer, both say the connection is
+    // there, and none goes back: not to the refusal, not to an older H or event number.
+    let frames = pty::frames_at(&tui.pty.output(), state_from, ROWS, COLS)?;
+    let (mut stale, mut held, mut last) = (0, 0, (Some(h_old), None));
+    for (at, (drawn, frame)) in frames.iter().enumerate() {
+        let what = format!(
+            "frame {at} of {} ({stale} refused, {held} after)",
+            frames.len()
+        );
+        let places = refused_places(frame).map_err(|e| format!("{what}: {e}:\n{frame}"))?;
+        if held == 0 && (*drawn <= passed_at || places[0]) {
+            assert_eq!(
+                run_state(frame)?,
+                state,
+                "{what}: the old snapshot:\n{frame}"
+            );
+            assert!(
+                places == [stale > 0; 2] || places == [true; 2],
+                "{what}: refused at {places:?}:\n{frame}"
+            );
+            stale += usize::from(places[0]);
+        } else {
+            held += 1;
+            assert_eq!(places, [false; 2], "{what}: refused still:\n{frame}");
+            let now = (snapshot_watermark(frame), event_number(frame));
+            // The window with the new snapshot comes after the connection: until then the old one is there whole.
+            assert!(
+                now.0 > Some(h_old) || run_state(frame)? == state,
+                "{what}: not the old snapshot, and no newer one:\n{frame}"
+            );
+            assert!(
+                now.0 >= last.0 && now.1 >= last.1,
+                "{what}: {now:?} after {last:?}:\n{frame}"
+            );
+            last = now;
+            assert_eq!(
+                run_state(frame)?
+                    .iter()
+                    .filter(|f| f.ends_with("BUILD"))
+                    .count(),
+                3,
+                "{what}: the mode:\n{frame}"
+            );
+        }
+    }
+    assert!(stale > 10 && held > 0, "{stale} refused, {held} after");
     proxy.until("the stream opened again", |log| {
         log[mark..].iter().any(
             |seen| matches!(seen, Seen::Request { line, .. } if line.starts_with("GET /v1/events")),

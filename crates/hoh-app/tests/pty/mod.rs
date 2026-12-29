@@ -588,23 +588,66 @@ pub fn screen_until(
 }
 
 /// Every frame `bytes` drew on a terminal of `rows` x `cols`, from byte `from` on, as [`screen`] gives one: what stood on
-/// it each time a frame ended with [`SHOW_CURSOR`]. Two looks at a screen miss what was there between them.
+/// it each time a frame ended with [`SHOW_CURSOR`], or with [`HIDE_CURSOR`] when it has no cursor (the block list has the
+/// focus). Two looks at a screen miss what was there between them.
 pub fn frames(bytes: &[u8], from: usize, rows: u16, cols: u16) -> R<Vec<String>> {
+    Ok(frames_at(bytes, from, rows, cols)?
+        .into_iter()
+        .map(|(_, frame)| frame)
+        .collect())
+}
+
+/// [`frames`], each with the byte it ended before. A frame that ended before something was handed to the program (the
+/// output's length then, [`Pty::len_probe`]) cannot show it.
+pub fn frames_at(bytes: &[u8], from: usize, rows: u16, cols: u16) -> R<Vec<(usize, String)>> {
     let size = |n: u16| {
         std::num::NonZeroU16::new(n).ok_or("a terminal has at least one row and one column")
     };
     let mut parser = vt100::Parser::new(size(rows)?, size(cols)?, 0);
     let (mut at, mut frames) = (0, Vec::new());
-    while let Some(shown) = find(bytes, SHOW_CURSOR, at) {
+    while let Some(shown) = [SHOW_CURSOR, HIDE_CURSOR]
+        .into_iter()
+        .filter_map(|end| find(bytes, end, at))
+        .min()
+    {
         parser.process(&bytes[at..shown]);
         at = shown;
         if shown >= from {
-            frames.push(trimmed(parser.screen()));
+            frames.push((shown, trimmed(parser.screen())));
         }
-        parser.process(SHOW_CURSOR);
         at += SHOW_CURSOR.len();
+        parser.process(&bytes[shown..at]);
     }
     Ok(frames)
+}
+
+/// How many of `rows`, from the first one on, are `text` laid out in an area `cols` cells wide that begins at their
+/// first cell; `None` when they are not `text` whole. Only what a terminal and a wrap take away is given back: the
+/// blanks a row ends with, and a break where what comes next (the next word, or inside a word the next glyph) did not
+/// fit on the row before. A blank that is missing, added or doubled inside a row is another text. The first row is blank
+/// only when `text` begins with blanks and a word that does not fit beside them.
+pub fn wrapped(rows: &[&str], text: &str, cols: usize) -> Option<usize> {
+    use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+    let mut rest = text.trim_end();
+    for (n, row) in rows.iter().enumerate() {
+        let row = row.trim_end();
+        rest = rest.strip_prefix(row)?;
+        if rest.is_empty() {
+            return Some(n + 1);
+        }
+        let next = rest.trim_start_matches(' ');
+        let blanks = rest.len() - next.len();
+        let unfit = if blanks > 0 {
+            next.split(' ').next().map_or(0, |word| word.width())
+        } else {
+            next.chars().next().and_then(|c| c.width()).unwrap_or(0)
+        };
+        if row.is_empty() && (n > 0 || blanks == 0) || row.width() + blanks + unfit <= cols {
+            return None;
+        }
+        rest = next;
+    }
+    None
 }
 
 /// The screen a terminal of `rows` x `cols` shows after `bytes`: each row's text without its trailing blanks, the rows
@@ -1091,8 +1134,11 @@ pub fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .map(|i| i + from)
 }
 
-/// CSI sequence ratatui emits at the end of every drawn frame (cursor show).
+/// CSI sequence ratatui emits at the end of every drawn frame that has a cursor (cursor show).
 pub const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
+
+/// The one it emits at the end of a frame without a cursor, as long as [`SHOW_CURSOR`].
+const HIDE_CURSOR: &[u8] = b"\x1b[?25l";
 
 /// Which record of a frame is at `path`, `None` when there is none. `hoh` publishes each as a new file renamed over the
 /// last (`debug_hold::publish`), and two that are made within one tick of the kernel's clock have the same time: a fence

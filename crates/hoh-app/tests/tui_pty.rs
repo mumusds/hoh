@@ -167,6 +167,19 @@ fn is_uuid_v4(text: &str) -> bool {
         && matches!(groups[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b')
 }
 
+/// The ids of `sent`, a command as it went over the wire: a random UUID, and its key the very same one.
+fn wire_id(sent: &wire::Exchange) -> String {
+    let command = sent.asks();
+    let id = command["command_id"].as_str().unwrap_or_default();
+    assert!(
+        is_uuid_v4(id) && command["idempotency_key"] == id,
+        "command_id {} and idempotency_key {} on the wire",
+        command["command_id"],
+        command["idempotency_key"]
+    );
+    id.to_owned()
+}
+
 /// Resize the terminal to `rows`×`cols` and wait for a frame of that size `shown` accepts: a frame of the size before
 /// can show the same words, so the whole clear the first frame of a new size begins with is awaited first.
 fn resized(pty: &mut Pty, rows: u16, cols: u16, shown: impl Fn(&str) -> bool) -> R<String> {
@@ -211,10 +224,122 @@ fn detail_rows(screen: &str, cols: usize) -> Vec<String> {
         .collect()
 }
 
+/// The cells `from..to` of a row, its text there; `None` when a glyph lies over one of the two edges.
+fn cells(row: &str, from: usize, to: usize) -> Option<String> {
+    use unicode_width::UnicodeWidthChar as _;
+    let (mut cell, mut text) = (0, String::new());
+    for c in row.chars() {
+        let end = cell + c.width().unwrap_or(0);
+        if [from, to].iter().any(|edge| cell < *edge && *edge < end) {
+            return None;
+        }
+        if cell >= from && end <= to {
+            text.push(c);
+        }
+        cell = end;
+    }
+    Some(text)
+}
+
+/// A text without a blank, of which no piece stands twice: where a row of it is cut shows the width it was laid out in.
+fn long_text() -> String {
+    (0..100).map(|n| format!("c{n:03}")).collect()
+}
+
+/// [`pty::frames`] gives every frame, one that ends without a cursor too.
+#[test]
+fn a_frame_without_a_cursor_is_a_frame() -> R {
+    let bytes = b"\x1b[1;1Hone\x1b[?25h\x1b[1;1Htwo\x1b[?25l\x1b[1;1Hsix\x1b[?25l\x1b[1;1Hten\x1b[?25hnot yet";
+    assert_eq!(pty::frames(bytes, 0, 2, 20)?, ["one", "two", "six", "ten"]);
+    assert_eq!(pty::frames(bytes, 20, 2, 20)?, ["two", "six", "ten"]);
+    Ok(())
+}
+
+/// [`pty::wrapped`] takes a text for whole only when a wrap explains every blank it does not find.
+#[test]
+fn a_wrapped_text_is_whole_with_its_blanks() {
+    let line = "  kind check，check unit，PASS";
+    let whole = |rows: &[&str], text: &str, cols| pty::wrapped(rows, text, cols);
+    assert_eq!(whole(&[line, "next"], line, 40), Some(1));
+    // A wrap at a blank, and one inside a word wider than the row.
+    assert_eq!(
+        whole(&["  kind check，check", "unit，PASS"], line, 20),
+        Some(2)
+    );
+    assert_eq!(whole(&["ab", "cdefgh", "ij  "], "ab cdefghij", 6), Some(3));
+    // The blanks a list begins its rows with, before a word that does not fit beside them.
+    assert_eq!(whole(&["  ", "abcdef", "gh"], "  abcdefgh", 6), Some(3));
+    for rows in [
+        &["  kind check，check un it，PASS"][..],
+        &["  kind check，checkunit，PASS"],
+        &["  kind  check，check unit，PASS"],
+        &["  kind check，check unit"],
+        &["  kind check，check unit，PASS [+]"],
+        &[" kind check，check unit，PASS"],
+        // It had room on the row before.
+        &["  kind check，check", "unit，PASS"],
+        &["", "  kind check，check unit，PASS"],
+    ] {
+        assert_eq!(whole(rows, line, 40), None, "{rows:?}");
+    }
+}
+
+/// How many columns of the body are drawn on `screen`, `cols` wide: [`columns_by_heading`], and each column by its cells.
+/// Every full row of [`long_text`] has the main area's own cells, from its first one to its last, and in the detail the
+/// same after the four blanks its rows go on with; the third column holds its heading and nothing else. Together they are
+/// the terminal's width: no cell is left for another column.
+fn columns_drawn(screen: &str, cols: u16, detail: &str) -> R<usize> {
+    let drawn = columns_by_heading(screen, cols, detail)?;
+    let cols = usize::from(cols);
+    let texts = match drawn {
+        1 => vec![(0, cols, "")],
+        2 => vec![(0, cols - 56, ""), (cols - 56, cols, "    ")],
+        _ => vec![(0, cols - 64, ""), (cols - 64, cols - 8, "    ")],
+    };
+    let rows: Vec<&str> = screen.lines().collect();
+    let long = long_text();
+    for (from, to, indent) in texts {
+        let width = to - from - indent.len();
+        let laid = (0..rows.len()).find_map(|at| {
+            let column: Vec<String> = rows[at..]
+                .iter()
+                .map_while(|row| Some(cells(row, from, to)?.strip_prefix(indent)?.to_owned()))
+                .collect();
+            let column: Vec<&str> = column.iter().map(String::as_str).collect();
+            pty::wrapped(&column, &long, width)
+        });
+        if laid != Some(long.len().div_ceil(width)) {
+            return Err(format!(
+                "the cells {from}..{to} of {cols} are no column: the long text does not fill them ({laid:?}):\n{screen}"
+            )
+            .into());
+        }
+    }
+    let other = |row: &&str| {
+        let glyphs: Vec<char> = row.chars().collect();
+        glyphs
+            .windows(3)
+            .any(|w| w[0] == '第' && w[1] != '三' && w[2] == '列')
+    };
+    // The last four rows are the status line, the input row and the bottom bar, as wide as the terminal.
+    let third: Vec<String> = rows[..rows.len().saturating_sub(4)]
+        .iter()
+        .skip_while(|row| !row.contains("第三列"))
+        .map(|row| {
+            cells(row, cols - 8, cols).map_or_else(|| "?".to_owned(), |s| s.trim().to_owned())
+        })
+        .filter(|text| !text.is_empty())
+        .collect();
+    if rows.iter().any(other) || drawn == 3 && third != ["第三列"] {
+        return Err(format!("not the third column alone ({third:?}):\n{screen}").into());
+    }
+    Ok(drawn)
+}
+
 /// How many columns of the body are drawn on `screen`, `cols` wide, by what stands where and not by the label of the top
 /// bar: the third column is the last 8 cells and begins with 第三列, the detail is the 56 before it (or the last 56) and
 /// begins with `detail`; neither word stands anywhere else. No glyph of the detail's first three rows lies over an edge.
-fn columns_drawn(screen: &str, cols: u16, detail: &str) -> R<usize> {
+fn columns_by_heading(screen: &str, cols: u16, detail: &str) -> R<usize> {
     use unicode_width::UnicodeWidthStr as _;
     let cols = usize::from(cols);
     // The cell of each row where `text` begins.
@@ -3479,6 +3604,37 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
         assert_eq!(status, 202, "{accepted}");
         let run = accepted["run_id"].as_str().ok_or("run_id")?.to_owned();
         world.staff(&run)?;
+        // The developer said a text longer than any row: the main area and the developer's Focus both show it. The event
+        // after it is the block the anchor stands on.
+        let epoch: i64 = world
+            .query(&format!(
+                "SELECT role_epoch FROM role_bindings WHERE run_id = '{run}' AND role = 'developer'"
+            ))?
+            .parse()?;
+        let project = world.query("SELECT project_id FROM projects")?;
+        for (kind, payload) in [
+            (
+                hoh_core::kinds::ProducedEventKind::PublicMessage,
+                json!({"text": long_text(), "speaker": "assistant", "role": "developer", "role_epoch": epoch,
+                    "session_id": format!("world-{run}-developer")}),
+            ),
+            (
+                hoh_core::kinds::ProducedEventKind::RunWaiting,
+                json!({"next_retry_at": "2026-11-30T00:00:00Z", "waiting": []}),
+            ),
+        ] {
+            runtime.block_on(host.store().commit(hoh_core::persistence::Commit {
+                events: vec![hoh_core::persistence::NewEvent {
+                    project_id: project.clone(),
+                    event_id: format!("focus-layout-{kind:?}"),
+                    run_id: Some(run.clone()),
+                    kind,
+                    payload,
+                    intent: hoh_core::persistence::Intent::Progress,
+                }],
+                ..Default::default()
+            }))?;
+        }
         let (status, snapshot) = runtime.block_on(world::exchange(
             &host,
             "GET",
@@ -3555,7 +3711,9 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
                 .next()
                 .is_some_and(|top| top.contains(&run) && top.contains("布局 "))
         };
-        let asked = |s: &str| named(s) && s.contains("问题：");
+        // The history and the Focus are read after the first frame: the message stands in the main area, and in the Focus.
+        let told = |s: &str, times: usize| s.matches(&long_text()[..8]).count() == times;
+        let asked = |s: &str| named(s) && s.contains("问题：") && told(s, 1);
         for cols in [180u16, 160] {
             let screen = if cols == 180 {
                 pty::screen_until(&pty, rows, cols, WAIT, asked)?
@@ -3585,6 +3743,7 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
                 "the main area stops where a detail would begin at {cols}:\n{screen}"
             );
         }
+        let wide = pty.output().len();
         resized(&mut pty, rows, 120, named)?;
         pty.send("尚未发送".as_bytes())?;
         pty::screen_until(&pty, rows, 120, WAIT, |s| s.contains("尚未发送"))?;
@@ -3627,14 +3786,29 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
             let row = format!("{role} · claude · epoch {epoch} · session {session}");
             assert!(whole_row(&open, &row), "no selector row {row}:\n{open}");
         }
-        // Nothing is focused before the choice, whichever role a default would be.
-        for role in &roles {
-            assert!(
-                !open.contains(&format!("聚焦 {role}")),
-                "{role} is focused before the choice:\n{open}"
-            );
-        }
+        // Nothing is focused before the choice, whichever role a default would be, on any frame since the client opened
+        // (the first ones 180 and 160 cells wide).
         pty.send(b"\x1b[B")?;
+        pty::screen_until(&pty, rows, 120, WAIT, |s| {
+            s.lines().any(|row| {
+                row.trim_start_matches([' ', '│'])
+                    .starts_with("> developer · ")
+            })
+        })?;
+        let output = pty.output();
+        let mut frames = pty::frames(&output, wide, rows, 120)?;
+        assert!(!frames.is_empty(), "no frame at 120 columns");
+        for cols in [180u16, 160] {
+            frames.extend(pty::frames(&output[..wide], 0, rows, cols)?);
+        }
+        for frame in &frames {
+            for role in &roles {
+                assert!(
+                    !frame.contains(&format!("聚焦 {role}")),
+                    "{role} is focused before the choice:\n{frame}"
+                );
+            }
+        }
         pty.send(b"\r")?;
         let chosen = pty::screen_until(&pty, rows, 120, WAIT, |s| s.contains("聚焦 developer"))?;
         assert!(chosen.contains(&developer_session), "{chosen}");
@@ -3650,25 +3824,49 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
             |screen: &str, cols: u16| screen.lines().all(|line| line.width() <= usize::from(cols));
         // What the user chose and wrote stays through every size and view: developer's own identity, K/12, the draft.
         let chosen_kept = |screen: &str, at: &str| {
-            for want in [
-                "聚焦 developer".to_owned(),
-                format!("epoch {developer_epoch}"),
-                developer_session.clone(),
-                "尚未发送".to_owned(),
-            ] {
-                assert!(screen.contains(&want), "{at} lost {want}:\n{screen}");
-            }
+            assert_eq!(
+                editor_row(screen).trim_end(),
+                "> 尚未发送",
+                "{at} lost the draft:\n{screen}"
+            );
+            // The Focus begins where its heading stands: its first rows from there, whole.
+            let heading = screen
+                .lines()
+                .enumerate()
+                .find_map(|(n, row)| Some((n, row[..row.find("聚焦 developer")?].width())));
+            assert!(heading.is_some(), "{at} lost the Focus:\n{screen}");
+            let (first, from) = heading.unwrap_or_default();
+            let detail: Vec<String> = screen
+                .lines()
+                .skip(first)
+                .take(3)
+                .filter_map(|row| cells(row, from, from + 56))
+                .map(|text| text.trim_end().to_owned())
+                .collect();
+            assert_eq!(
+                detail,
+                [
+                    "聚焦 developer".to_owned(),
+                    developer_session.clone(),
+                    format!("epoch {developer_epoch} · claude"),
+                ],
+                "{at} lost the chosen role:\n{screen}"
+            );
             // At 100 columns the main area beside the detail has 43: the anchor's line ends with `…` there, and the
             // next size shows K/12 whole again. Everywhere else it is whole.
             let line = format!("锚 {anchor}");
-            let kept = screen.contains(&line)
-                || at == "100 columns"
-                    && screen
-                        .lines()
-                        .filter_map(|row| row.find("锚 ").and_then(|i| row[i..].split_once('…')))
-                        .any(|(shown, _)| {
-                            shown.len() > "锚 event:".len() && line.starts_with(shown)
-                        });
+            let main = if from == 0 { usize::MAX } else { from };
+            let kept = screen
+                .lines()
+                .filter_map(|row| cells(row, 0, main))
+                .any(|row| {
+                    let row = row.trim_end();
+                    row == line
+                        || at == "100 columns"
+                            && row.strip_suffix('…').is_some_and(|shown| {
+                                shown.len() > "锚 event:".len() && line.starts_with(shown)
+                            })
+                });
             assert!(kept, "{at} lost {line}:\n{screen}");
             assert!(
                 !screen.contains(&cto_session),
@@ -3684,8 +3882,15 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
             (160, "布局 主区 │"),
             (180, "布局 主区 │"),
         ] {
+            let want = if label.contains("主区+详情") {
+                2
+            } else {
+                1
+            };
             let screen = resized(&mut pty, rows, cols, |s| {
-                s.lines().next().is_some_and(|top| top.contains(label)) && s.contains("尚未发送")
+                s.lines().next().is_some_and(|top| top.contains(label))
+                    && s.contains("尚未发送")
+                    && told(s, 2)
             })?;
             assert!(
                 !screen.contains("布局 三列"),
@@ -3699,11 +3904,6 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
             }
             assert!(fits(&screen, cols), "{cols} {screen}");
             chosen_kept(&screen, &format!("{cols} columns"));
-            let want = if label.contains("主区+详情") {
-                2
-            } else {
-                1
-            };
             assert_eq!(
                 columns_drawn(&screen, cols, "聚焦 developer")?,
                 want,
@@ -3714,7 +3914,9 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
         pty.send(&[0x10])?;
         pty.send(b"\x1b[B\x1b[B\x1b[B")?;
         pty.send(b"\r")?;
-        let split = pty::screen_until(&pty, rows, 180, WAIT, |s| s.contains("布局 三列"))?;
+        let split = pty::screen_until(&pty, rows, 180, WAIT, |s| {
+            s.contains("布局 三列") && told(s, 2)
+        })?;
         assert!(fits(&split, 180), "{split}");
         assert_eq!(columns_drawn(&split, 180, "聚焦 developer")?, 3, "{split}");
         chosen_kept(&split, "分屏 at 180");
@@ -3724,6 +3926,7 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
                 .next()
                 .is_some_and(|top| top.contains("布局 三列"))
                 && s.contains("尚未发送")
+                && told(s, 2)
         })?;
         assert!(fits(&split, 160), "{split}");
         assert_eq!(columns_drawn(&split, 160, "聚焦 developer")?, 3, "{split}");
@@ -3732,10 +3935,10 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
         pty.send(&[0x10])?;
         pty.send(b"\r")?;
         let back = pty::screen_until(&pty, rows, 180, WAIT, |s| {
-            s.contains("布局 主区 │") && !s.contains("布局 三列")
+            s.contains("布局 主区 │") && !s.contains("布局 三列") && told(s, 1)
         })?;
-        assert!(back.contains("尚未发送"), "{back}");
-        assert!(back.contains(&anchor), "{back}");
+        assert_eq!(editor_row(&back).trim_end(), "> 尚未发送", "{back}");
+        assert!(whole_row(&back, &format!("锚 {anchor}")), "{back}");
         assert_eq!(columns_drawn(&back, 180, "聚焦")?, 1, "{back}");
         // Focus again (the third palette row): the role chosen before, with no second choice.
         pty.send(&[0x10])?;
@@ -4147,6 +4350,35 @@ fn input_line_from_item(item: &serde_json::Value, live_delivered_before_reject: 
     Ok(line)
 }
 
+/// Every place of a frame of a terminal wide enough for one status row that says the Run's mode: the top bar's field,
+/// the first field of the status line (the row with the snapshot's H) and the first field of the bottom bar.
+fn modes_on(frame: &str) -> R<[String; 3]> {
+    let first = |row: &str| -> String {
+        row.split(" │ ")
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    let rows: Vec<&str> = frame.lines().collect();
+    let top = rows
+        .first()
+        .and_then(|top| {
+            top.split(" │ ")
+                .find_map(|f| f.trim().strip_prefix("模式 "))
+        })
+        .ok_or_else(|| format!("no mode in the top bar:\n{frame}"))?;
+    let status = rows
+        .iter()
+        .find(|row| watermark_on(row).is_some())
+        .ok_or_else(|| format!("no status line:\n{frame}"))?;
+    let bottom = rows
+        .last()
+        .filter(|row| status_seq(row).is_some())
+        .ok_or_else(|| format!("no bottom bar:\n{frame}"))?;
+    Ok([top.trim().to_owned(), first(status), first(bottom)])
+}
+
 /// AC-010-02 (TEST-010-02). A writer attempt is running. `/plan` shows BUILD and a pending PLAN,
 /// and only PLAN after the safe point. Committed inputs show QUEUED→DELIVERED→APPLIED and
 /// QUEUED→REJECTED (or QUEUED→DELIVERED→REJECTED live) with rejection reason and real role/epoch/
@@ -4272,6 +4504,7 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
                 .filter(|line| *line == "SetMode")
                 .count())
         };
+        wire.watch(pty.len_probe());
         let asked_at = pty.output().len();
         pty.send(b"/plan\r")?;
         let pending = pty::screen_until(&pty, rows, cols, Duration::from_secs(20), |screen| {
@@ -4425,29 +4658,67 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
         let rejected_live = input_line_from_item(rejected_item, live_delivered)?;
         let rejected_direct = input_line_from_item(rejected_item, false)?;
         // A client that has read the inputs again since the rejection shows the page's own form, with no delivery in
-        // between: right only when the host really gave it that page.
-        let rejected_id = rejected_item["input_id"].as_str().ok_or("input_id")?;
-        let read_again = || {
-            wire.log().iter().any(|e| {
-                e.method == "GET"
-                    && e.path.starts_with(&format!("/v1/runs/{run}/inputs"))
-                    && e.says()["items"].as_array().is_some_and(|items| {
-                        items
-                            .iter()
-                            .any(|i| i["input_id"] == rejected_id && i["state"] == "REJECTED")
-                    })
-            })
-        };
-        let rejected_there = |screen: &str| {
-            whole_row(screen, &rejected_live) || whole_row(screen, &rejected_direct) && read_again()
-        };
-        let shown = pty::screen_until(&pty, rows, cols, Duration::from_secs(20), |screen| {
+        // between: which frame may is judged below, on every one of them.
+        let rejected_there =
+            |screen: &str| whole_row(screen, &rejected_live) || whole_row(screen, &rejected_direct);
+        pty::screen_until(&pty, rows, cols, Duration::from_secs(20), |screen| {
             whole_row(screen, &applied_line) && rejected_there(screen)
         })?;
-        assert!(
-            whole_row(&shown, &applied_line) && rejected_there(&shown),
-            "{shown}"
-        );
+        // The row of each of the two on each of `frames` that gives its end, whole: the live form, or the page's own only
+        // on a frame drawn after the host's 200 with a page that says that end was passed on, with that page's H
+        // installed. `since`: this client's first request. `live`: whether it saw the events themselves.
+        let ends_as_read = |frames: &[(usize, String)], since: usize, live: bool| -> R {
+            let pages: Vec<(usize, i64, serde_json::Value)> = wire.log()[since..]
+                .iter()
+                .filter(|e| {
+                    e.method == "GET"
+                        && e.path.starts_with(&format!("/v1/runs/{run}/inputs"))
+                        && e.status() == Some(200)
+                })
+                .filter_map(|e| {
+                    let page = e.says();
+                    Some((e.drawn?, page["watermark"].as_i64()?, page["items"].clone()))
+                })
+                .collect();
+            for (item, live_form, page_form) in [
+                (applied_item, &applied_line, &applied_line),
+                (rejected_item, &rejected_live, &rejected_direct),
+            ] {
+                let (id, state) = (&item["input_id"], &item["state"]);
+                let named = format!("输入 {} ", id.as_str().ok_or("input_id")?);
+                let ended = format!("→{} ", state.as_str().ok_or("state")?);
+                let mut shown = 0;
+                for (drawn, frame) in frames {
+                    let told: Vec<&str> = frame
+                        .lines()
+                        .map(|row| row.trim_end())
+                        .filter(|row| row.contains(&named) && row.contains(&ended))
+                        .collect();
+                    if told.is_empty() {
+                        continue;
+                    }
+                    shown += 1;
+                    let read = || {
+                        pages.iter().any(|(sent, h, items)| {
+                            sent < drawn
+                                && Some(*h) <= watermark_on(frame)
+                                && items.as_array().is_some_and(|items| {
+                                    items
+                                        .iter()
+                                        .any(|i| i["input_id"] == *id && i["state"] == *state)
+                                })
+                        })
+                    };
+                    let whole = |form: &str| told == [form];
+                    assert!(
+                        live && whole(live_form) || whole(page_form) && read(),
+                        "{told:?} is neither {live_form:?} nor {page_form:?} of a page read before:\n{frame}"
+                    );
+                }
+                assert!(shown > 0, "no frame gives the end of {named}");
+            }
+            Ok(())
+        };
 
         // 2. SetMode 409 path: forced stale expected_revision -> exactly 1 attempt (409), no retry, mode unchanged.
         let mode_before = world.query(&format!("SELECT mode FROM runs WHERE run_id = '{run}'"))?;
@@ -4482,6 +4753,13 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
             1,
             "SetMode 409 must issue exactly one HTTP submission: {setmode_entries:?}"
         );
+        // On the wire too: /plan's, accepted, and the stale one, refused, each once and with an id of its own.
+        let on_wire = wire.commands("SetMode");
+        assert_eq!(
+            on_wire.iter().map(|sent| sent.status()).collect::<Vec<_>>(),
+            [Some(202), Some(409)]
+        );
+        assert_ne!(wire_id(&on_wire[0]), wire_id(&on_wire[1]));
         assert_eq!(setmode_entries[0]["status"], 409, "{setmode_entries:?}");
         assert_eq!(
             setmode_entries[0]["code"], "STALE_REVISION",
@@ -4562,13 +4840,14 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
                 .ok_or_else(|| format!("no request carried {id}"))?)
         };
         let (first, retry) = (at(id_first)?, at(id_retry)?);
-        for sent in [&log[first], &log[retry]] {
-            let command = sent.asks();
-            assert_eq!(
-                command["idempotency_key"], command["command_id"],
-                "a new command's key is its own id"
-            );
-        }
+        // Each of the two went out once, with its id as its key.
+        let sent: Vec<String> = wire
+            .commands("SendInput")
+            .iter()
+            .filter(|sent| sent.asks()["payload"]["text"] == "conflict-retry")
+            .map(wire_id)
+            .collect();
+        assert_eq!(sent, [id_first, id_retry]);
         assert_eq!(
             (log[first].status(), log[retry].status()),
             (Some(409), Some(202))
@@ -4645,47 +4924,49 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
             0 < writer_ended && writer_ended < changed,
             "the mode changed at #{changed}, the writer attempt left RUNNING at #{writer_ended}"
         );
-        // Every frame from the request to the effect, not two looks at the screen: BUILD alone until the request is known,
-        // then pending on each one, whatever else is submitted meanwhile; and the first that says PLAN has read the
-        // committed change.
-        let frames = pty::frames(&pty.output(), asked_at, rows, cols)?;
-        let mode_on = |frame: &str| -> String {
-            let top = frame.lines().next().unwrap_or_default();
-            let (_, rest) = top.split_once(" 模式 ").unwrap_or_default();
-            rest.split(" │ ").next().unwrap_or_default().to_owned()
-        };
-        let modes: Vec<String> = frames.iter().map(|frame| mode_on(frame)).collect();
-        let first_pending = modes
-            .iter()
-            .position(|mode| mode == "BUILD · 待 PLAN")
-            .ok_or("no frame pending")?;
-        let effect = modes
-            .iter()
-            .position(|mode| mode == "PLAN")
-            .ok_or("no frame in PLAN")?;
-        for (at, mode) in modes.iter().enumerate() {
-            let want = match at {
-                at if at < first_pending => "BUILD",
-                at if at < effect => "BUILD · 待 PLAN",
-                _ => "PLAN",
+        // Every frame from the request on, not two looks at the screen, and on each every place that says the mode: what a
+        // frame has read (the last event of its bottom bar, or the snapshot's H) says what they must say together.
+        // BUILD alone until the 202 was passed on, BUILD and the pending PLAN at the latest once the request's event is
+        // read, PLAN alone from the frame on that has read the committed change, and on none before it.
+        let asked_plan = wire.commands("SetMode")[0].drawn.ok_or("no 202")?;
+        let requested = last_of("e.kind = 'run.mode_change_pending'")?;
+        assert!(
+            0 < requested && requested < changed,
+            "{requested}, {changed}"
+        );
+        let frames = pty::frames_at(&pty.output(), asked_at, rows, cols)?;
+        let (mut pending, mut effect) = (0, 0);
+        for (at, (drawn, frame)) in frames.iter().enumerate() {
+            let read_to = status_seq(frame).max(watermark_on(frame));
+            let modes = modes_on(frame)?;
+            let want = if read_to >= Some(changed) {
+                effect += 1;
+                ["PLAN"; 3]
+            } else if pending > 0
+                || status_seq(frame) >= Some(requested)
+                || *drawn > asked_plan && modes[0] != "BUILD"
+            {
+                pending += 1;
+                ["BUILD · 待 PLAN", "BUILD · 待 PLAN", "BUILD"]
+            } else {
+                ["BUILD"; 3]
             };
             assert_eq!(
-                mode,
+                modes,
                 want,
-                "frame {at} of {} (pending from {first_pending}, PLAN from {effect}):\n{}",
-                modes.len(),
-                frames[at]
+                "frame {at} of {}, read to {read_to:?} (requested #{requested}, changed #{changed}):\n{frame}",
+                frames.len()
             );
         }
-        let read_to = status_seq(&frames[effect]).max(watermark_on(&frames[effect]));
         assert!(
-            read_to >= Some(changed),
-            "PLAN on a frame that had read to {read_to:?}, the change is #{changed}:\n{}",
-            frames[effect]
+            pending > 0 && effect > 0,
+            "{pending} pending, {effect} after"
         );
-        assert!(whole_row(&settled, &applied_line), "{settled}");
-        // Once the inputs were read again the row has the page's own form, with no delivery in between.
-        assert!(rejected_there(&settled), "{settled}");
+        ends_as_read(&frames, 0, true)?;
+        assert!(
+            whole_row(&settled, &applied_line) && rejected_there(&settled),
+            "{settled}"
+        );
         signal(&child, Signal::TERM)?;
         assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
         pty.drained(WAIT)?;
@@ -4693,19 +4974,19 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
         // 5. Re-attach a second client at H: must load committed inputs via GET /v1/runs/{run}/inputs
         //    and display the exact QUEUED→DELIVERED→APPLIED and QUEUED→REJECTED rows.
         let pty2 = Pty::new(rows, cols)?;
+        wire.watch(pty2.len_probe());
+        let entered = wire.log().len();
         let mut child2 = world.hoh_pty(&pty2, &["attach", &run])?;
         let reattached = pty::screen_until(&pty2, rows, cols, Duration::from_secs(20), |screen| {
-            screen
-                .lines()
-                .next()
-                .is_some_and(|top| top.contains("模式 PLAN"))
-                && screen.contains(&applied_line)
-                && screen.contains(&rejected_direct)
+            whole_row(screen, &applied_line) && whole_row(screen, &rejected_direct)
         })?;
-        assert!(
-            reattached.contains(&applied_line) && reattached.contains(&rejected_direct),
-            "re-attached client must show inputs paged from GET /v1/runs/{{run}}/inputs:\n{reattached}"
-        );
+        assert_eq!(modes_on(&reattached)?, ["PLAN"; 3], "{reattached}");
+        // It shows inputs paged from GET /v1/runs/{run}/inputs: it was given them by no event.
+        ends_as_read(
+            &pty::frames_at(&pty2.output(), 0, rows, cols)?,
+            entered,
+            false,
+        )?;
 
         // 6. An input with a boundary: a STEER to the developer, whose next Attempt would take it, rejected there when
         // the run is cancelled. Its row says the role, epoch, boundary and reason the host committed.
@@ -5086,9 +5367,11 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
         pty.send(b"a")?;
         hold.screen_until(&pty, 8, 40, WAIT, |screen| screen.contains('a'))?;
         let (status_text, frames) = status_page_with_frames(&hold, &mut pty, 8, 40)?;
-        assert!(status_text.contains("mode BUILD"), "{status_text}");
+        // Each fact is a line of its own, whole: `blocked 1` is not a part of `blocked 12`.
+        let says = |fact: &str| status_text.lines().any(|line| line == fact);
+        assert!(says("mode BUILD"), "{status_text}");
         assert!(
-            status_text.contains(&format!("phase {expected_phase}")),
+            says(&format!("phase {expected_phase}")),
             "40x8 status page missing phase {expected_phase}:\n{status_text}"
         );
         let task_fact = format!("task {expected_task}");
@@ -5109,19 +5392,19 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
             "40x8 task rows must be adjacent on one raw frame:\n{status_text}"
         );
         assert!(
-            status_text.contains("requirements 1/2 accepted"),
+            says("requirements 1/2 accepted"),
             "AC-011-04 real requirements fact missing:\n{status_text}"
         );
         assert!(
-            status_text.contains("blocked 1"),
+            says("blocked 1"),
             "AC-011-04 real blocked fact missing:\n{status_text}"
         );
         assert!(
-            status_text.contains("open 1"),
+            says("open 1"),
             "AC-011-04 real open fact missing:\n{status_text}"
         );
         assert!(
-            status_text.contains("reopened 1"),
+            says("reopened 1"),
             "AC-011-04 real reopened fact missing:\n{status_text}"
         );
         for forbidden in [
@@ -5179,15 +5462,14 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
             "{diagnosis}"
         );
         assert!(diagnosis.is_ascii(), "{diagnosis}");
-        for field in [
-            "mode=BUILD",
-            "requirements=1/2",
-            "blocked=1",
-            "open=1",
-            "reopened=1",
-        ] {
-            assert!(diagnosis.contains(field), "{field} in {diagnosis}");
-        }
+        // The whole text, from its first glyph to its last.
+        assert_eq!(
+            diagnosis,
+            format!(
+                "small terminal/input/Ctrl+C exit mode=BUILD phase={expected_phase} task={expected_task} \
+                 requirements=1/2 blocked=1 open=1 reopened=1"
+            )
+        );
         assert!(
             diagnosis.contains(&format!("phase={expected_phase}")),
             "1x1 diagnosis missing phase={expected_phase} in {diagnosis}"
@@ -6502,6 +6784,7 @@ fn test_010_03_expired_inputs_page_410_refetches_snapshot_and_keeps_anchor() -> 
             s4_anchor_line(screen).is_some()
         })?;
         let anchor = s4_anchor_line(&pinned).ok_or("anchor line missing after Ctrl+N")?;
+        let pinned_at = s.pty.output().len();
         assert!(
             folded.contains("PageUp 加载更多"),
             "the live refetch still has a cursor:\n{folded}"
@@ -6565,6 +6848,24 @@ fn test_010_03_expired_inputs_page_410_refetches_snapshot_and_keeps_anchor() -> 
         pty::screen_until(&s.pty, 30, 100, Duration::from_secs(20), |screen| {
             screen.contains("输入 s4a ") && screen.contains("输入 s4b ") && screen.contains(&anchor)
         })?;
+        // The anchor's line is there whole on every frame from the pin on, over the snapshot at 109 and then the one at
+        // 110, never the older one again.
+        let mut levels = Vec::new();
+        for frame in pty::frames(&s.pty.output(), pinned_at, 30, 100)? {
+            assert_eq!(
+                s4_anchor_line(&frame).as_deref(),
+                Some(anchor.as_str()),
+                "a frame without the pin:\n{frame}"
+            );
+            let level = watermark_on(&frame);
+            if levels.last() != Some(&level) {
+                levels.push(level);
+            }
+        }
+        assert!(
+            levels == [Some(109), Some(110)] || levels == [Some(110)],
+            "the snapshots drawn after the pin: {levels:?}"
+        );
         assert_eq!(
             scalar(&project, "SELECT count(*) FROM commands")?,
             "0",
@@ -6969,7 +7270,8 @@ fn test_010_03_busy_control_is_unaccepted_while_the_old_snapshot_still_draws() -
         "the snapshot is on screen before the lock:\n{drawn}"
     );
     let holder = hold_immediate(&project.join(".hoh/state.db"))?;
-    let from = session.pty.output().len();
+    let locked = session.pty.output().len();
+    let from = locked;
     session.pty.send(b"\x03")?;
     session.pty.wait_for("暂停", from, WAIT)?;
     session.pty.send(b"\x1b[B")?;
@@ -6995,12 +7297,32 @@ fn test_010_03_busy_control_is_unaccepted_while_the_old_snapshot_still_draws() -
         s4_status_line(&refused).contains("事件"),
         "the run is still drawn after the refusal:\n{refused}"
     );
+    // On every frame from the lock to the refusal: the run in the top bar, its event number in the bottom one, both as
+    // the snapshot of before has them, and no acceptance.
+    let of_run = |frame: &str| -> (String, Option<i64>) {
+        let top = frame.lines().next().unwrap_or_default();
+        let run = top.split(" │ ").find(|field| field.starts_with("run "));
+        (run.unwrap_or_default().to_owned(), status_seq(frame))
+    };
+    let before = of_run(&drawn);
+    assert!(
+        before.0.starts_with("run R ") && before.1.is_some(),
+        "{before:?}:\n{drawn}"
+    );
+    for frame in pty::frames(&session.pty.output(), locked, 30, 100)? {
+        assert!(
+            of_run(&frame) == before && !frame.contains("已接受"),
+            "want {before:?} and no acceptance:\n{frame}"
+        );
+    }
     // What the host answered the control, each time it was asked: 503 DB_BUSY, not another status of that code.
     let pauses = wire.commands("PauseRun");
     assert!(!pauses.is_empty(), "the pause reached no host");
     for pause in &pauses {
         assert_eq!(pause.status(), Some(503), "{}", pause.says());
         assert_eq!(pause.says()["code"], "DB_BUSY", "{}", pause.says());
+        // Asked again, it is the same command.
+        assert_eq!(wire_id(pause), wire_id(&pauses[0]));
     }
     // Before: only `CancelRun` was counted. Now no command of any kind was accepted, so the
     // refused PauseRun left nothing, and the run is still RUNNING (M4T02S4-113/206).
@@ -7725,10 +8047,12 @@ fn test_010_03_db_full_retries_same_bytes_then_keeps_draft_and_target() -> R {
         assert_eq!(attempt["status"], 503, "{log}");
         assert_eq!(attempt["code"], "DB_FULL", "{log}");
     }
-    // The same on the wire: each refusal says it may be retried and every retry is the first one's bytes, the key its id.
+    // The same on the wire: each refusal says it may be retried and every retry is the first one's bytes; both ids of
+    // each are the one id.
     let posts = wire.commands("SendInput");
     assert_eq!(posts.len(), sends.len(), "{log}");
     for post in &posts {
+        assert_eq!(wire_id(post), id, "another id on the wire:\n{log}");
         let said = post.says();
         assert_eq!(post.status(), Some(503), "{said}");
         assert_eq!(said["code"], "DB_FULL", "{said}");
@@ -7740,9 +8064,9 @@ fn test_010_03_db_full_retries_same_bytes_then_keeps_draft_and_target() -> R {
             post.body.len()
         );
     }
-    assert_eq!(posts[0].asks()["idempotency_key"], id);
-    // When, by the client's own clock alone (what this test or its recorder pauses moves nothing): a window of 10 s,
-    // every POST started inside it, and 未接受 on no frame drawn before its end, whatever stands beside it.
+    // When, on the machine's one monotonic clock: a window of 10 s, the bytes of every POST gone out inside it, and 未接受
+    // on no frame drawn before its end, whatever stands beside it. The client writes its times down; the recorder at
+    // the socket has its own beside them, which no pause of it or of this test makes wrong.
     // Each frame is the terminal's own, from the bytes `hoh` wrote; the client's record says when it began, one line for
     // each: both are read until the last frame has its line.
     let end = std::time::Instant::now() + WAIT;
@@ -7763,25 +8087,44 @@ fn test_010_03_db_full_retries_same_bytes_then_keeps_draft_and_target() -> R {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let at = |line: &serde_json::Value| line["at"].as_u64().unwrap_or_default();
+    let two = |ends: &serde_json::Value| Some((ends[0].as_u64()?, ends[1].as_u64()?));
     let windows: Vec<(u64, u64)> = times
         .iter()
-        .filter_map(|line| Some((line["window"][0].as_u64()?, line["window"][1].as_u64()?)))
+        .filter_map(|line| two(&line["window"]))
         .collect();
     let [(from, to)] = windows[..] else {
         return Err(format!("one submission has one window: {windows:?}").into());
     };
     assert_eq!(to - from, 10_000_000, "the window is 10 s");
-    let started: Vec<u64> = times
+    // Each POST's bytes, taken where the client writes them: when they began to go out and when they were out.
+    let sent: Vec<(u64, u64)> = times
         .iter()
         .filter(|line| line["post"] == id)
-        .map(at)
+        .filter_map(|line| two(&line["out"]))
         .collect();
-    assert_eq!(started.len(), posts.len(), "every POST has its start");
-    assert!(
-        started.iter().all(|start| (from..to).contains(start)),
-        "a POST started outside {from}..{to}: {started:?}"
+    let recorded = times.iter().filter(|line| !line["post"].is_null()).count();
+    assert_eq!(
+        (sent.len(), recorded),
+        (posts.len(), posts.len()),
+        "each POST on the wire has its line, and none is of another id: {times:?}"
     );
+    for (n, (&(began, out), post)) in sent.iter().zip(&posts).enumerate() {
+        assert!(
+            from <= began && began <= out && out < to,
+            "POST {n} went out at {began} to {out}, outside the window {from}..{to}"
+        );
+        // The recorder read it whole after the client began to write it. At its last look before that the request was not
+        // whole, so bytes of it went out after that look: at the end of the window it is too late.
+        assert!(
+            wire::monotonic(post.asked) >= began,
+            "POST {n} arrived before the client wrote it ({began})"
+        );
+        let after = wire::monotonic(post.after);
+        assert!(
+            after < to,
+            "POST {n} went out after {after}, when the window had ended at {to}"
+        );
+    }
     let drawn: Vec<(u64, String)> = times
         .iter()
         .filter_map(|line| line["drawn"].as_u64())
@@ -7797,11 +8140,16 @@ fn test_010_03_db_full_retries_same_bytes_then_keeps_draft_and_target() -> R {
         to.saturating_sub(told.0),
         told.1
     );
-    assert!(
-        told.1.contains("DB_FULL") && !told.1.contains("提交中"),
-        "the first frame after the window says why:\n{}",
-        told.1
-    );
+    // From that frame on each one says why, none goes back to 提交中 and none has a user block.
+    for (when, frame) in drawn.iter().filter(|(when, _)| *when >= told.0) {
+        assert!(
+            frame.contains("未接受")
+                && frame.contains("DB_FULL")
+                && !frame.contains("提交中")
+                && !frame.contains("你："),
+            "{when} us, after the window:\n{frame}"
+        );
+    }
     // Inside the window it is being submitted, on every frame since the first that says so.
     let waiting: Vec<&(u64, String)> = drawn
         .iter()
@@ -7959,24 +8307,10 @@ fn test_010_03_recovered_user_action_uses_a_new_uuid() -> R {
         is_uuid_v4(&old_id) && is_uuid_v4(new_id),
         "a command id is a random UUID: {old_id}, {new_id}"
     );
-    // On the wire each of the two has its own id as its key too.
-    let keys: std::collections::BTreeSet<(String, String)> = wire
-        .commands("SendInput")
-        .iter()
-        .map(|sent| {
-            let command = sent.asks();
-            let field = |name: &str| command[name].as_str().unwrap_or_default().to_owned();
-            (field("command_id"), field("idempotency_key"))
-        })
-        .collect();
-    assert_eq!(
-        keys,
-        [
-            (old_id.clone(), old_id.clone()),
-            (new_id.to_owned(), new_id.to_owned())
-        ]
-        .into()
-    );
+    // On the wire each POST has one of the two, as its id and as its key.
+    let on_wire: std::collections::BTreeSet<String> =
+        wire.commands("SendInput").iter().map(wire_id).collect();
+    assert_eq!(on_wire, [old_id.clone(), new_id.to_owned()].into(), "{log}");
     assert_eq!(
         scalar(
             &project,
@@ -9949,66 +10283,169 @@ fn s5_document(screens: &[Vec<String>]) -> Vec<String> {
         (0, 0)
     };
     let pinned = workspace_pinned_tail(screens);
-    screens
-        .iter()
-        .rev()
-        .flat_map(|p| {
-            let len = p.len();
-            let drop_head = above.max(workspace_top_chrome(p)).min(len);
-            let drop_tail = below.max(workspace_bottom_chrome(p).saturating_add(pinned));
-            let end = len.saturating_sub(drop_tail).max(drop_head);
-            p[drop_head..end].to_vec()
-        })
+    // The oldest page begins at the first row, so it can end with rows the next one begins with: those are one time in
+    // the document.
+    let mut document: Vec<String> = Vec::new();
+    for p in screens.iter().rev() {
+        let len = p.len();
+        let drop_head = above.max(workspace_top_chrome(p)).min(len);
+        let drop_tail = below.max(workspace_bottom_chrome(p).saturating_add(pinned));
+        let page = &p[drop_head..len.saturating_sub(drop_tail).max(drop_head)];
+        let shared = (0..=page.len())
+            .rev()
+            .find(|&n| document.ends_with(&page[..n]))
+            .unwrap_or(0);
+        document.extend_from_slice(&page[shared..]);
+    }
+    document
+}
+
+/// AC-010-01 「不计PASS」 and 「不捏造占位依据/影响」: of each decision there is one entry, and its rows are exactly
+/// `expected`'s (its own line, then each basis and effect line up to the next decision's), each line whole with its blanks
+/// ([`pty::wrapped`]), with nothing between them and nothing after them but the next row of the body. No other row of the
+/// body names the decision but an event's own (`#<seq> …`).
+#[cfg(debug_assertions)]
+fn s5_decisions_exact(
+    document: &[String],
+    expected: &[String],
+    cols: u16,
+    failures: &mut Vec<String>,
+) {
+    let rows: Vec<&str> = document.iter().map(String::as_str).collect();
+    // The rows the entry beginning at `at` goes on for, up to the next one's first row.
+    let starts = |row: &str| {
+        ["决策 ", "你：", "助手 ", "输入 ", "测试 "]
+            .iter()
+            .any(|start| row.starts_with(start))
+            || row
+                .strip_prefix('#')
+                .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    for lines in expected.chunk_by(|_, next| !next.starts_with("决策 ")) {
+        let id = lines[0].split(' ').nth(1).unwrap_or_default();
+        let head = format!("决策 {id} ");
+        let entries: Vec<usize> = (0..rows.len())
+            .filter(|&at| rows[at].starts_with(&head))
+            .collect();
+        let [at] = entries[..] else {
+            failures.push(format!(
+                "{} entries of {}: {:#?}",
+                entries.len(),
+                lines[0],
+                entries.iter().map(|&at| rows[at]).collect::<Vec<_>>()
+            ));
+            continue;
+        };
+        let mut end = at;
+        for line in lines {
+            match pty::wrapped(&rows[end..], line, usize::from(cols)) {
+                Some(taken) => end += taken,
+                None => {
+                    failures.push(format!(
+                        "not this line alone: {line:?} in {:#?}",
+                        &rows[at..(end + 4).min(rows.len())]
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Some(next) = rows[end..].iter().find(|row| !row.trim().is_empty())
+            && !starts(next)
+        {
+            failures.push(format!("more than its rows after {}: {next}", lines[0]));
+        }
+        let mut owner = "";
+        for (n, row) in rows.iter().enumerate() {
+            if starts(row) {
+                owner = row;
+            }
+            if !(at..end).contains(&n) && row.contains(id) && !owner.starts_with('#') {
+                failures.push(format!("{} is also named by {row:?}", lines[0]));
+            }
+        }
+    }
+}
+
+/// The rows inside a popup's border, with their blanks.
+#[cfg(debug_assertions)]
+fn boxed(screen: &str) -> Vec<&str> {
+    screen
+        .lines()
+        .filter_map(|row| row.strip_prefix('│')?.strip_suffix('│'))
         .collect()
 }
 
-/// AC-010-01 「不计PASS」 and 「不捏造占位依据/影响」: a decision's rows are exactly `expected`'s (its own line, then each
-/// basis and effect line up to the next decision's), from the first cell of its first row to the end of its last, with
-/// nothing between them and nothing after them but the next row of the body.
+/// An item of `route` as its drawer writes it: every field the route gave, whole.
 #[cfg(debug_assertions)]
-fn s5_decisions_exact(document: &[String], expected: &[String], failures: &mut Vec<String>) {
-    let mut blocks: Vec<String> = Vec::new();
-    for line in expected {
-        let line = s5_flat(line);
-        match blocks.last_mut() {
-            // `… · 已应用` is also a line of its own before the one that goes on with its unknown basis.
-            Some(last) if line.starts_with(last.as_str()) => *last = line,
-            Some(last) if !line.starts_with("决策 ") => {
-                last.push(' ');
-                last.push_str(&line);
-            }
-            _ => blocks.push(line),
-        }
+fn drawer_entry(route: &str, item: &serde_json::Value) -> String {
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or("无").to_owned();
+    match route {
+        "tasks" => format!(
+            "{} · {} · {} · lease {}",
+            text(&item["task_id"]),
+            text(&item["state"]),
+            text(&item["role"]),
+            text(&item["lease_holder"])
+        ),
+        "issues" => format!(
+            "{} · {} · {} · 报告 {} · finding {}",
+            text(&item["issue_id"]),
+            text(&item["severity"]),
+            text(&item["state"]),
+            text(&item["report_id"]),
+            text(&item["finding_id"])
+        ),
+        _ => format!(
+            "{} · {} · {} · {} · 产物 {} {}",
+            text(&item["evidence_id"]),
+            text(&item["candidate_id"]),
+            text(&item["check_id"]),
+            text(&item["outcome"]),
+            text(&item["artifact"]["sha256"]),
+            text(&item["artifact"]["path"])
+        ),
     }
-    for block in &blocks {
-        // Rows wrap at spaces only, so the rows of an entry, joined by one, are its text.
-        let whole = (0..document.len())
-            .filter(|&at| document[at].starts_with("决策 "))
-            .find_map(|at| {
-                (at + 1..=document.len())
-                    .map(|end| (end, s5_flat(&document[at..end].join(" "))))
-                    .take_while(|(_, text)| block.starts_with(text.as_str()))
-                    .find(|(_, text)| text == block)
-            });
-        let Some((end, _)) = whole else {
-            failures.push(format!("not these rows alone: {block}"));
-            continue;
+}
+
+/// Whether the drawer page `rows` (of a popup `cols` wide) has the entry `want`: its rows, from the list's mark and the
+/// status marker on, are the text with its blanks and no more, and no other entry of the page begins with its id.
+#[cfg(debug_assertions)]
+fn drawer_shows(rows: &[&str], want: &str, cols: u16) -> bool {
+    let id = want.split(" · ").next().unwrap_or(want);
+    // `> ` or two blanks, then the marker of a state that has one (`[x] `).
+    let lead = |row: &str| -> Option<usize> {
+        let rest = row.strip_prefix("> ").or_else(|| row.strip_prefix("  "))?;
+        let marked = rest.starts_with('[') && rest.get(2..4) == Some("] ");
+        Some(if marked { 6 } else { 2 })
+    };
+    // An id that does not fit beside them stands on the row after them.
+    let of_id = |&at: &usize| {
+        let first = lead(rows[at]).and_then(|lead| rows[at].get(lead..));
+        let first = match first.map(str::trim_end) {
+            Some("") => rows.get(at + 1).map(|row| row.trim_end()),
+            first => first,
         };
-        let rest = s5_flat(&document[end..].join(" "));
-        let next_row = rest.is_empty()
-            || ["决策 ", "你：", "助手 ", "输入 ", "测试 "]
-                .iter()
-                .any(|start| rest.starts_with(start))
-            || rest
-                .strip_prefix('#')
-                .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
-        if !next_row {
-            failures.push(format!(
-                "more than its rows after {block}: {}",
-                rest.chars().take(80).collect::<String>()
-            ));
-        }
-    }
+        first.is_some_and(|text| {
+            !text.is_empty() && id.starts_with(text)
+                || text
+                    .strip_prefix(id)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        })
+    };
+    let whole = (0..rows.len()).any(|at| {
+        lead(rows[at]).is_some_and(|lead| {
+            let text = format!("{}{want}", rows[at].get(..lead).unwrap_or_default());
+            pty::wrapped(&rows[at..], &text, usize::from(cols) - 2).is_some()
+        })
+    });
+    whole && (0..rows.len()).filter(of_id).count() == 1
+}
+
+/// The fields of the top bar, each whole.
+#[cfg(debug_assertions)]
+fn top_fields(screen: &str) -> Vec<&str> {
+    let top = screen.lines().next().unwrap_or("");
+    top.split('│').map(str::trim).collect()
 }
 
 /// Collapse every run of whitespace (spaces, wrapped rows) to one space, so a line the TUI wrapped
@@ -10253,14 +10690,14 @@ fn test_010_01_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_h
             match (event["kind"].as_str(), p["kind"].as_str()) {
                 (Some("decision.applied"), Some("record_assumption")) => expected.extend([
                     format!("决策 {id} · record_assumption · 已应用"),
-                    format!("依据 assumptions.world {cite}"),
-                    format!("影响 unknown（只记录假设，未改 Task/Run/计划 {cite}）"),
+                    format!("  依据 assumptions.world {cite}"),
+                    format!("  影响 unknown（只记录假设，未改 Task/Run/计划 {cite}）"),
                 ]),
                 (Some("decision.applied"), Some("transition_run")) => expected.extend([
                     format!("决策 {id} · transition_run · 已应用"),
-                    format!("决策 {id} · transition_run · 已应用 依据 unknown"),
+                    "  依据 unknown".to_owned(),
                     format!(
-                        "影响 Run {}→{} {cite}",
+                        "  影响 Run {}→{} {cite}",
                         p["run"]["from"].as_str().unwrap_or(""),
                         p["run"]["to"].as_str().unwrap_or("")
                     ),
@@ -10278,9 +10715,9 @@ fn test_010_01_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_h
                         .ok_or("the import naming the plan decision")?;
                     expected.extend([
                         format!("决策 {id} · create_tasks · 已应用"),
-                        format!("依据 {basis} {cite}"),
+                        format!("  依据 {basis} {cite}"),
                         format!(
-                            "影响 导入 Task {run}-dev [#{} {}]",
+                            "  影响 导入 Task {run}-dev [#{} {}]",
                             plan["seq"],
                             plan["event_id"].as_str().unwrap_or("")
                         ),
@@ -10290,8 +10727,8 @@ fn test_010_01_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_h
                     let code = p["reason_code"].as_str().unwrap_or_default();
                     expected.extend([
                         format!("决策 {id} · transition_task · 未应用 {code}"),
-                        format!("依据 提前放行 {cite}"),
-                        format!("影响 unknown（未应用：{code} {cite}）"),
+                        format!("  依据 提前放行 {cite}"),
+                        format!("  影响 unknown（未应用：{code} {cite}）"),
                     ]);
                 }
                 _ => {}
@@ -10400,11 +10837,14 @@ fn test_010_01_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_h
             }
         };
         same_frame(&pty, &mut failures, "workspace")?;
-        let top = first.lines().next().unwrap_or("").to_owned();
-        for want in ["模式 BUILD", "baseline 无", &run] {
-            if !top.contains(want) {
-                failures.push(format!("top bar lacks {want}: {top}"));
+        let top = top_fields(&first);
+        for want in ["模式 BUILD", "baseline 无"] {
+            if !top.contains(&want) {
+                failures.push(format!("top bar lacks {want}: {top:?}"));
             }
+        }
+        if !top.iter().any(|f| f.starts_with(&format!("run {run} "))) {
+            failures.push(format!("top bar lacks {run}: {top:?}"));
         }
         // The team summary: the first two roles of the team route and the count of the rest.
         let band: Vec<String> = first
@@ -10452,7 +10892,7 @@ fn test_010_01_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_h
                 failures.push(format!("decision row not shown: {line}"));
             }
         }
-        s5_decisions_exact(&s5_document(&screens), &expected, &mut failures);
+        s5_decisions_exact(&s5_document(&screens), &expected, cols, &mut failures);
         pty.send(
             b"\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~",
         )?;
@@ -10484,8 +10924,10 @@ fn test_010_01_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_h
         pty.send(b"\r")?;
         let detail = pty::screen_until(&pty, rows, cols, WAIT, |s| s.contains("基线详情 ·"))?;
         same_frame(&pty, &mut failures, "baseline detail")?;
-        if !detail.contains(&format!("head {head}"))
-            || !detail.lines().next().unwrap_or("").contains("baseline 无")
+        if !boxed(&detail)
+            .iter()
+            .any(|row| row.trim_end() == format!("head {head}"))
+            || !top_fields(&detail).contains(&"baseline 无")
             || detail.lines().next().unwrap_or("").contains(&head[..12])
         {
             failures.push(format!("baseline detail:\n{detail}"));
@@ -10518,10 +10960,10 @@ fn test_010_01_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_h
         pty.send(b"\x1b")?;
         pty::screen_until(&pty, rows, cols, WAIT, |s| !s.contains("团队 · ↑↓ 选择"))?;
         // The three drawers against their routes.
-        for (down, route, id_key, title) in [
-            (7usize, "tasks", "task_id", "Task 清单"),
-            (8, "issues", "issue_id", "Issue 清单"),
-            (9, "evidence", "evidence_id", "Evidence 清单"),
+        for (down, route, title) in [
+            (7usize, "tasks", "Task 清单"),
+            (8, "issues", "Issue 清单"),
+            (9, "evidence", "Evidence 清单"),
         ] {
             let page = get(&format!("/v1/runs/{run}/{route}?limit=100"))?;
             let items = page["items"].as_array().cloned().unwrap_or_default();
@@ -10535,13 +10977,9 @@ fn test_010_01_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_h
             })?;
             same_frame(&pty, &mut failures, title)?;
             for item in &items {
-                let id = item[id_key].as_str().unwrap_or_default();
-                let state = item["state"]
-                    .as_str()
-                    .or(item["outcome"].as_str())
-                    .unwrap_or("");
-                if !shown.lines().any(|l| l.contains(id) && l.contains(state)) {
-                    failures.push(format!("{title} lacks {id} {state}:\n{shown}"));
+                let want = drawer_entry(route, item);
+                if !drawer_shows(&boxed(&shown), &want, cols) {
+                    failures.push(format!("{title} lacks {want}:\n{shown}"));
                 }
             }
             pty.send(b"\x1b")?;
@@ -11051,12 +11489,13 @@ fn t010_workspace_from_real_producers() -> R {
             "布局 主区".to_owned(),
             project_name.clone(),
             "模式 BUILD".to_owned(),
-            r.clone(),
             format!("baseline {}", &b[..12]),
         ];
         let top_ok = |screen: &str| {
-            let top = screen.lines().next().unwrap_or("");
-            top_wants.iter().all(|w| top.contains(w.as_str())) && !top.contains(&b0[..12])
+            let top = top_fields(screen);
+            top_wants.iter().all(|w| top.contains(&w.as_str()))
+                && top.iter().any(|f| f.starts_with(&format!("run {r} ")))
+                && !top.iter().any(|f| f.contains(&b0[..12]))
         };
         if !top_ok(&first) {
             failures.push(format!("top bar: {:?}", first.lines().next()));
@@ -11284,18 +11723,19 @@ fn t010_workspace_from_real_producers() -> R {
                     expected.extend([
                         format!("决策 {id} · record_assumption · 已应用"),
                         format!(
-                            "依据 {} {cite}",
+                            "  依据 {} {cite}",
                             p["payload"]["basis"].as_str().unwrap_or("")
                         ),
-                        format!("影响 unknown（只记录假设，未改 Task/Run/计划 {cite}）"),
+                        format!("  影响 unknown（只记录假设，未改 Task/Run/计划 {cite}）"),
                     ]);
                 }
                 (Some("decision.applied"), Some("transition_run")) => {
                     kinds_seen.insert("transition_run");
                     expected.extend([
-                        format!("决策 {id} · transition_run · 已应用 依据 unknown"),
+                        format!("决策 {id} · transition_run · 已应用"),
+                        "  依据 unknown".to_owned(),
                         format!(
-                            "影响 Run {}→{} {cite}",
+                            "  影响 Run {}→{} {cite}",
                             p["run"]["from"].as_str().unwrap_or(""),
                             p["run"]["to"].as_str().unwrap_or("")
                         ),
@@ -11318,11 +11758,11 @@ fn t010_workspace_from_real_producers() -> R {
                     expected.extend([
                         format!("决策 {id} · create_tasks · 已应用"),
                         format!(
-                            "依据 {} {cite}",
+                            "  依据 {} {cite}",
                             p["payload"]["basis"].as_str().unwrap_or("")
                         ),
                         format!(
-                            "影响 导入 Task {} [#{} {}]",
+                            "  影响 导入 Task {} [#{} {}]",
                             tasks.join(", "),
                             plan["seq"],
                             plan["event_id"].as_str().unwrap_or("")
@@ -11338,7 +11778,7 @@ fn t010_workspace_from_real_producers() -> R {
         // The plan's basis is the Commander's, carried through its decision (not a placeholder).
         if !expected
             .iter()
-            .any(|l| l.starts_with(&format!("依据 {plan_basis} ")))
+            .any(|l| l.starts_with(&format!("  依据 {plan_basis} ")))
         {
             failures.push(format!("no create_tasks basis {plan_basis}: {expected:?}"));
         }
@@ -11453,7 +11893,7 @@ fn t010_workspace_from_real_producers() -> R {
                 failures.push(format!("row not shown: {line}"));
             }
         }
-        s5_decisions_exact(&document, &expected, &mut failures);
+        s5_decisions_exact(&document, &expected, cols, &mut failures);
         for _ in 0..pages {
             pty.send(b"\x1b[6~")?;
         }
@@ -11506,18 +11946,13 @@ fn t010_workspace_from_real_producers() -> R {
             &mut failures,
             "baseline detail",
         )?;
-        let inner: Vec<&str> = detail
-            .lines()
-            .map(|l| l.trim().trim_matches('│').trim())
-            .collect();
-        let flat = s5_flat(&inner.join(" "));
-        // The source is one token wider than the frame, so the wrap breaks inside it (decision
-        // 74): it is read from the rows joined without separators and without whitespace.
-        let squeezed = |text: &str| text.split_whitespace().collect::<String>();
-        if !flat.contains(&format!("项目基线（顶部）：{b} · 来源 "))
-            || !squeezed(&inner.concat())
-                .contains(&squeezed(&format!("项目基线（顶部）：{b} · 来源 {source}")))
-            || !flat.contains(&format!("head {b0}"))
+        let inner = boxed(&detail);
+        let says = |line: &str| {
+            (0..inner.len())
+                .any(|at| pty::wrapped(&inner[at..], line, usize::from(cols) - 2).is_some())
+        };
+        if !says(&format!("项目基线（顶部）：{b} · 来源 {source}"))
+            || !says(&format!("head {b0}"))
             || !top_ok(&detail)
         {
             failures.push(format!("baseline detail:\n{detail}"));
@@ -11543,83 +11978,30 @@ fn t010_workspace_from_real_producers() -> R {
                 s.contains(&format!("{title} {} 条", items.len()))
             })?;
             tui_frame_matches(&pty, &frame_file, (rows, cols), &mut failures, title)?;
-            // The page's rows without the block's borders (a row wider than the frame wraps), at
-            // each scroll position: ↓ moves the page by one line until every line has been on top.
-            let laid = |screen: &str| -> Vec<String> {
-                screen
-                    .lines()
-                    .map(|l| l.trim().trim_matches('│').trim().to_owned())
-                    .collect()
-            };
-            let inner = |screen: &str| s5_flat(&laid(screen).join(" "));
-            let mut flat = inner(&shown);
-            let mut pages = vec![laid(&shown)];
-            let mut drawer_screen = shown.clone();
+            // The page's rows inside the popup's border, at each scroll position: ↓ moves the page by one line until every
+            // line has been on top.
+            let mut pages = vec![shown.clone()];
             for _ in 0..items.len() + 2 {
                 let (next, changed) = pty::scroll_step_checked(
                     &mut pty,
                     rows,
                     cols,
                     b"\x1b[B",
-                    &drawer_screen,
+                    pages.last().unwrap_or(&shown),
                     Duration::from_secs(5),
                     &|| Ok(()),
                 )?;
-                drawer_screen = next;
-                flat.push(' ');
-                flat.push_str(&inner(&drawer_screen));
-                pages.push(laid(&drawer_screen));
+                pages.push(next);
                 if !changed {
                     break;
                 }
             }
             for item in &items {
-                let text = |v: &serde_json::Value| v.as_str().unwrap_or("无").to_owned();
-                let want = match route {
-                    "tasks" => format!(
-                        "{} · {} · {}",
-                        text(&item["task_id"]),
-                        text(&item["state"]),
-                        text(&item["role"])
-                    ),
-                    "issues" => format!(
-                        "{} · {} · {} · 报告 {} · finding {}",
-                        text(&item["issue_id"]),
-                        text(&item["severity"]),
-                        text(&item["state"]),
-                        text(&item["report_id"]),
-                        text(&item["finding_id"])
-                    ),
-                    _ => format!(
-                        "{} · {} · {} · {} · 产物 {} {}",
-                        text(&item["evidence_id"]),
-                        text(&item["candidate_id"]),
-                        text(&item["check_id"]),
-                        text(&item["outcome"]),
-                        text(&item["artifact"]["sha256"]),
-                        text(&item["artifact"]["path"])
-                    ),
-                };
-                // An Issue and an Evidence are wider than the frame and wrap inside their ids too: compared without
-                // spaces, and whole: the rows of the entry on one page, after its status marker, are the text and no more.
-                let dense = |text: &str| text.split_whitespace().collect::<String>();
-                let whole = |page: &Vec<String>| {
-                    (0..page.len()).any(|at| {
-                        (at + 1..=page.len()).any(|end| {
-                            let entry = dense(&page[at..end].join(" "));
-                            let entry = entry
-                                .strip_prefix('[')
-                                .and_then(|rest| rest.split_once(']'))
-                                .map_or(entry.as_str(), |(_, rest)| rest);
-                            entry == dense(&want)
-                        })
-                    })
-                };
-                let there = match route {
-                    "tasks" => flat.contains(&s5_flat(&want)),
-                    _ => pages.iter().any(whole),
-                };
-                if !there {
+                let want = drawer_entry(route, item);
+                if !pages
+                    .iter()
+                    .any(|page| drawer_shows(&boxed(page), &want, cols))
+                {
                     failures.push(format!("{title} lacks {want}:\n{shown}"));
                 }
             }
@@ -12955,8 +13337,17 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
         );
 
         let status1 = hold.status_page(&mut pty, 32, 120)?;
-        assert!(status1.contains("requirements 2/3 accepted"), "{status1}");
-        assert!(status1.contains("blocked 2"), "{status1}");
+        for fact in [
+            "requirements 2/3 accepted",
+            "blocked 2",
+            "open 2",
+            "reopened 1",
+        ] {
+            assert!(
+                status1.lines().any(|line| line.trim_end() == fact),
+                "no line of its own for {fact}:\n{status1}"
+            );
+        }
         // The Run's own reason is a fact beside the count, on a line of its own: said, and not counted.
         let run_reason = world.query(&format!(
             "SELECT coalesce(blocked_reason, '') FROM runs WHERE run_id = '{run}'"
@@ -12978,8 +13369,6 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
                 .any(|line| line.trim() == format!("run_blocked {run_reason}")),
             "no line of its own for run_blocked {run_reason}:\n{status1}"
         );
-        assert!(status1.contains("open 2"), "{status1}");
-        assert!(status1.contains("reopened 1"), "{status1}");
         assert!(
             status1.contains("预算 风险 max_iterations 6/7"),
             "budget.risk missing on status page:\n{status1}"
@@ -13006,15 +13395,15 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
             !qa_focus.contains("requested-X"),
             "Focus must never substitute configured requested-X:\n{qa_focus}"
         );
-        // Each of the two fields says it is unknown, for which binding and why.
-        for field in ["上下文", "费用"] {
+        // Each of the two fields says it is unknown, for which binding and why: the reason this scene's pi has (its usage
+        // names no used tokens, its turns no cost), not just any.
+        for want in [
+            "上下文 未知（qa/pi，缺已用量）",
+            "费用 未知（qa/pi，底座未提供费用）",
+        ] {
             assert!(
-                detail_rows(&qa_focus, 120).iter().any(|line| {
-                    line.strip_prefix(&format!("{field} 未知（qa/pi，"))
-                        .and_then(|why| why.strip_suffix('）'))
-                        .is_some_and(|why| !why.trim().is_empty() && !why.contains('）'))
-                }),
-                "Focus must show {field} 未知（qa/pi，原因）:\n{qa_focus}"
+                detail_rows(&qa_focus, 120).iter().any(|line| line == want),
+                "Focus must show {want}:\n{qa_focus}"
             );
         }
         assert!(

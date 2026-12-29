@@ -578,6 +578,20 @@ fn sha256_hex(text: &str) -> String {
 /// One block's cached inline text: the block version it belongs to and its pieces' text by offset.
 type Cached = (u64, BTreeMap<u64, String>);
 
+/// Between what a line of a block names and what it says as its outcome, from where the line is built until it is drawn
+/// ([`drawn_line`]). No part holds it (`fold::visible` leaves no control character), so no blank, word or mark of an id is
+/// ever taken for it.
+const OUTCOME: char = '\u{1f}';
+
+/// The text of `line`: its parts with `joint` between them, or without its outcome.
+fn drawn_line(line: &str, joint: &str, outcomes: bool) -> String {
+    match line.split_once(OUTCOME) {
+        Some((named, outcome)) if outcomes => format!("  {named}{joint}{outcome}"),
+        Some((named, _)) => format!("  {named}"),
+        None => format!("  {line}"),
+    }
+}
+
 /// A resolution's answer: the block's pieces and its identity lines.
 pub(crate) type Resolution = Result<(Vec<Piece>, Vec<String>), ReaderError>;
 
@@ -1255,7 +1269,7 @@ struct Fact {
     /// replaces the earlier.
     pieces: BTreeMap<u64, Piece>,
     need: Option<Need>,
-    /// The candidate identity of a resolved evidence block (`evidence_identity_view`).
+    /// The candidate identity of a resolved evidence block (`evidence_identity_view`); a line's outcome after [`OUTCOME`].
     identity: Vec<String>,
     /// Known only from a Focus timeline descriptor: the block's own event, once it comes, replaces it.
     provisional: bool,
@@ -5206,8 +5220,15 @@ impl Blocks {
         rows
     }
 
-    /// The observation lines of a test block (CR-060 decision 1), at most `most` of them.
-    fn observed_rows(&self, block_id: &str, fact: &Fact, most: usize, dot: &str) -> Vec<String> {
+    /// The observation lines of a test block (CR-060 decision 1), at most `most` of them, with their outcomes or without.
+    fn observed_rows(
+        &self,
+        block_id: &str,
+        fact: &Fact,
+        most: usize,
+        dot: &str,
+        outcomes: bool,
+    ) -> Vec<String> {
         let (count, _) = fact.observed;
         if count == 0 {
             return Vec::new();
@@ -5227,7 +5248,7 @@ impl Blocks {
             .flat_map(|(_, texts)| texts.values())
             .flat_map(|text| text.lines())
             .take(most)
-            .map(|line| format!("  {line}"))
+            .map(|line| drawn_line(line, " ", outcomes))
             .collect();
         if rows.len() < count && rows.len() == most {
             rows.push(format!(
@@ -5296,28 +5317,14 @@ impl Blocks {
             )));
         }
         // A block whose own body could not be read is no result, of whatever kind (AC-012-03 「无PASS/空成功」): none of
-        // its lines then says an outcome. It is the last part of the line that names a check (`…，check <id>，<outcome>`)
-        // and what follows the TEST id in an observation; a line that counts observations (`… 条…`) says none.
-        let said = |line: &str| {
-            let mut words = line.splitn(3, ' ');
-            let named = match (words.next(), words.next(), words.next()) {
-                _ if error.is_none() => None,
-                (Some("观测"), Some(test), Some(status)) if !status.contains('条') => {
-                    Some(format!("观测 {test}"))
-                }
-                (Some("kind" | "evidence"), ..) if line.contains("，check ") => {
-                    line.rsplit_once('，').map(|(named, _)| named.to_owned())
-                }
-                _ => None,
-            };
-            format!("  {}", named.as_deref().unwrap_or(line))
-        };
-        let mut rows: Vec<String> = fact.identity.iter().map(|l| said(l)).collect();
-        rows.extend(
-            self.observed_rows(block_id, fact, observed, dot)
-                .iter()
-                .map(|l| said(l.strip_prefix("  ").unwrap_or(l))),
-        );
+        // its lines then says its outcome.
+        let outcomes = error.is_none();
+        let mut rows: Vec<String> = fact
+            .identity
+            .iter()
+            .map(|line| drawn_line(line, "，", outcomes))
+            .collect();
+        rows.extend(self.observed_rows(block_id, fact, observed, dot, outcomes));
         if self.big(block_id) {
             // M4-T05 S5b-2 (lead ruling Q1): one window of the body at a time, in the one 4 MiB ledger. The window
             // asked for is named before it is read too: the line takes the same rows then (L6).
@@ -5580,7 +5587,7 @@ fn test_body(payload: &Value) -> (Option<Piece>, Vec<String>) {
     }];
     let candidate = payload["candidate_id"].as_str().filter(|c| !c.is_empty());
     identity.push(format!(
-        "evidence {}，candidate {}，check {}，{}",
+        "evidence {}，candidate {}，check {}{OUTCOME}{}",
         shown(&payload["evidence_id"]),
         candidate.map_or_else(|| UNKNOWN.to_owned(), |c| shown(&Value::from(c))),
         shown(&payload["check_id"]),
@@ -5607,7 +5614,7 @@ fn observation_lines(payload: &Value) -> (usize, String) {
     let mut text = String::new();
     for (i, (test, status)) in all.iter().enumerate() {
         let line = format!(
-            "观测 {} {}",
+            "观测 {}{OUTCOME}{}",
             crate::tui::fold::visible(test),
             crate::tui::fold::visible(status)
         );
@@ -5993,7 +6000,7 @@ fn resolve_evidence(
         .map(str::to_owned)
         .collect();
     identity.push(format!(
-        "kind {}，check {}，{}",
+        "kind {}，check {}{OUTCOME}{}",
         crate::tui::fold::visible(&item.kind),
         crate::tui::fold::visible(&item.check_id),
         crate::tui::fold::visible(&item.outcome)

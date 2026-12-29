@@ -3392,6 +3392,31 @@ pub async fn exchange(
     Ok((status, serde_json::from_str(body)?))
 }
 
+/// A GET's answer as `host` sent it: the status, the head and the body, no byte of them read as anything.
+pub async fn exchange_raw(host: &Host, path: &str) -> R<(u16, Vec<u8>, Vec<u8>)> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nX-HoH-Token: {token}\r\n\r\n",
+        port = host.port,
+        token = host.token,
+    );
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", host.port)).await?;
+    stream.write_all(request.as_bytes()).await?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await?;
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("no response head")?;
+    let body = raw.split_off(end + 4);
+    let status = std::str::from_utf8(&raw)?
+        .split(' ')
+        .nth(1)
+        .ok_or("no status")?
+        .parse()?;
+    Ok((status, raw, body))
+}
+
 /// A run started on an in-process host (StartRun, headless AUTO): its id.
 pub async fn start_run(host: &Host, key: &str, goal: &str) -> R<String> {
     let body = json!({
