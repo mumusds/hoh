@@ -365,7 +365,7 @@ def fixture_fields(helper, db, objects, max_seq, ranges=None, mode='--immutable'
                          'referenced_by_bytes': dict(sorted(referenced.items(), key=lambda kv: int(kv[0]))),
                          'unreferenced_by_bytes': dict(sorted(unreferenced.items(), key=lambda kv: int(kv[0])))}
     if ranges is not None:
-        out['ranges'] = range_rows(q, [(int(before), min(int(after), m)) for before, after in ranges])
+        out['ranges'] = range_rows(q, ranges, m)
     return out
 
 
@@ -386,11 +386,12 @@ def compare(expected, actual, fields, field=''):
 RANGES_AT_ONCE = 1000   # of 23,000: one argument of a process holds at most 128 KiB
 
 
-def range_rows(q, ranges):
+def range_rows(q, ranges, last):
     """For each (before, after), in order: [before, after, rows, bytes, adapter.item rows, their bytes, first seq, last
-    seq] of the events with before < seq <= after. Many ranges in one statement: a million-event fixture has 23,000, and
-    a process for each took 70 s of the clone's readback."""
+    seq] of the events with before < seq <= after, no range going past `last`. Many ranges in one statement: a
+    million-event fixture has 23,000, and a process for each took 70 s of the clone's readback."""
     size = 'octet_length(e.event_id) + octet_length(e.kind) + octet_length(e.payload_json)'
+    ranges = [(int(before), min(int(after), last)) for before, after in ranges]
     out = []
     for at in range(0, len(ranges), RANGES_AT_ONCE):
         part = ranges[at:at + RANGES_AT_ONCE]
@@ -398,8 +399,13 @@ def range_rows(q, ranges):
                 f"SELECT r.n, count(e.seq), coalesce(sum({size}), 0), coalesce(sum(e.kind = 'adapter.item'), 0), "
                 f"coalesce(sum(CASE WHEN e.kind = 'adapter.item' THEN {size} ELSE 0 END), 0), min(e.seq), max(e.seq) "
                 'FROM r LEFT JOIN events e ON e.seq > r.lo AND e.seq <= r.hi GROUP BY r.n ORDER BY r.n')
-        if [row[0] for row in got] != list(range(len(part))):
+        if len(got) != len(part):
             raise ReadbackError(f'{len(got)} rows for {len(part)} ranges')
+        for n, row in enumerate(got):
+            # Its number, four counts, and the first and last seq, both None for a range with no event.
+            if not (isinstance(row, list) and len(row) == 7 and row[0] == n and all(isinstance(v, int) for v in row[:5])
+                    and (row[5:] == [None, None] or all(isinstance(v, int) for v in row[5:]))):
+                raise ReadbackError(f'row {n} of {len(part)} ranges is {row}')
         out += [[b, a, *row[1:]] for (b, a), row in zip(part, got)]
     return out
 

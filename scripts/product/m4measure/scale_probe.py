@@ -56,7 +56,8 @@ from deadline import Deadline
 import scale_judge
 
 # Q15: each part's cap; the reserves are component round 4's spans (the whole kill clone, its integrity check and its
-# readback included, 93.5 s; the normal clone's readback 8.2 s) plus a margin.
+# readback included, 93.5 s; the normal clone's readback 8.2 s) plus a margin. The ENOSPC round after them has a start rule
+# of its own (enospc_round) and is not in them.
 PROBE_S = 30.0
 KILL_CLONE_RESERVE_S = 110.0
 NORMAL_READBACK_RESERVE_S = 20.0

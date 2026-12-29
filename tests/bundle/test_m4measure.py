@@ -10693,19 +10693,34 @@ class RangeRows(unittest.TestCase):
         for many in (1, 5, 12, 1000):   # the seam of two statements anywhere, and one statement
             with self.subTest(ranges_at_once=many), mock.patch.object(cr, 'RANGES_AT_ONCE', many):
                 self.said.clear()
-                self.assertEqual(cr.range_rows(self.q, ranges), want)
+                self.assertEqual(cr.range_rows(self.q, ranges, 1000), want)
                 self.assertEqual(len(self.said), -(-len(ranges) // many))
-        self.assertEqual(cr.range_rows(self.q, []), [])
+        self.assertEqual(cr.range_rows(self.q, [], 1000), [])
+
+    def test_no_range_goes_past_the_last_seq_of_the_fixture(self):
+        import candidate_readback as cr
+        # Events after the fixture's last seq are the candidate's own (T10BUD3-R-101).
+        self.assertEqual(cr.range_rows(self.q, [('0', '60'), (20, 41), (50, 60)], 40),
+                         [self.by_hand(0, 40), self.by_hand(20, 40), [50, 40, 0, 0, 0, 0, None, None]])
 
     def test_a_statement_fits_one_argument_and_a_missing_range_is_an_error(self):
         import candidate_readback as cr
-        big = [(10 ** 9 + n, 10 ** 9 + n + 1) for n in range(cr.RANGES_AT_ONCE + 1)]
-        cr.range_rows(self.q, big)
+        last = 2 ** 63 - 1   # the longest seq there is
+        cr.range_rows(self.q, [(last - n - 1, last - n) for n in range(cr.RANGES_AT_ONCE + 1)], last)
         self.assertEqual(len(self.said), 2)
         self.assertLess(max(len(sql.encode()) for sql in self.said), 128 * 1024)   # MAX_ARG_STRLEN
-        for spoil in (lambda rows: rows[:-1], lambda rows: rows[::-1], lambda rows: rows + rows[-1:]):
-            with self.assertRaisesRegex(cr.ReadbackError, 'for 3 ranges'):
-                cr.range_rows(lambda sql: spoil(self.q(sql)), [(0, 5), (5, 20), (20, 41)])
+        for spoil, said in ((lambda rows: rows[:-1], '2 rows for 3 ranges'),
+                            (lambda rows: rows + rows[-1:], '4 rows for 3 ranges'),
+                            (lambda rows: rows[::-1], r'row 0 of 3 ranges is \[2, '),
+                            # T10BUD3-R-100: a row that is none, too short, too long, without a count or with a text.
+                            (lambda rows: [[]] + rows[1:], r'row 0 of 3 ranges is \[\]'),
+                            (lambda rows: rows[:2] + [None], 'row 2 of 3 ranges is None'),
+                            (lambda rows: rows[:1] + [rows[1][:6]] + rows[2:], 'row 1 of 3 ranges is'),
+                            (lambda rows: rows[:1] + [rows[1] + [0]] + rows[2:], 'row 1 of 3 ranges is'),
+                            (lambda rows: rows[:2] + [rows[2][:3] + [None] + rows[2][4:]], 'row 2 of 3 ranges is'),
+                            (lambda rows: rows[:2] + [rows[2][:6] + ['41']], 'row 2 of 3 ranges is')):
+            with self.subTest(said=said), self.assertRaisesRegex(cr.ReadbackError, said):
+                cr.range_rows(lambda sql: spoil(self.q(sql)), [(0, 5), (5, 20), (20, 41)], 60)
 
 
 class T10S1ReadbackExclusion(unittest.TestCase):
