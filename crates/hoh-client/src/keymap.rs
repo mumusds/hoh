@@ -121,9 +121,25 @@ pub enum KeymapError {
     MissingPaletteGlobalKey {
         action: String,
     },
+    PaletteMoved(Box<BindingDetail>),
 }
 
 impl KeymapError {
+    /// At the load and save boundaries the original spelling and order of the overrides
+    /// are available. Replacing an action removes its defaults in *all* scopes.
+    pub(crate) fn with_overrides(self, overrides: &[Keybinding]) -> Self {
+        if let Self::MissingPaletteGlobalKey { action } = &self
+            && let Some(binding) = overrides.iter().find(|b| b.action == *action)
+        {
+            return Self::PaletteMoved(Box::new(BindingDetail {
+                action: binding.action.clone(),
+                scope: binding.scope.clone(),
+                key: binding.key.clone(),
+            }));
+        }
+        self
+    }
+
     /// Conflict details when this error is a binding conflict.
     pub fn conflict_details(&self) -> Option<&ConflictDetails> {
         match self {
@@ -194,6 +210,15 @@ impl KeymapError {
                 "kind": "missing_palette_global_key",
                 "action": action,
                 "scope": Scope::Global.as_str(),
+                "key": null,
+                "missing": {"action": action, "scope": Scope::Global.as_str()},
+            }),
+            Self::PaletteMoved(binding) => serde_json::json!({
+                "kind": "missing_palette_global_key",
+                "action": binding.action,
+                "scope": binding.scope,
+                "key": binding.key,
+                "missing": {"action": binding.action, "scope": Scope::Global.as_str()},
             }),
         }
     }
@@ -243,6 +268,11 @@ impl fmt::Display for KeymapError {
                 details.b.action,
                 details.b.scope,
                 details.b.key
+            ),
+            Self::PaletteMoved(binding) => write!(
+                f,
+                "command palette action \"{}\" must keep a working global keybinding. The override ({}, {}, {}) took it away",
+                binding.action, binding.action, binding.scope, binding.key
             ),
             Self::MissingPaletteGlobalKey { action } => write!(
                 f,

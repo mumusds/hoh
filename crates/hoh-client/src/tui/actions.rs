@@ -218,6 +218,7 @@ const INTRINSIC: &[(Scope, &str, &str)] = &[
 pub(crate) fn load(root: &Path) -> Result<(Config, Keymap), ConfigError> {
     let config = hoh_core::config::load(root)?;
     let map = keymap(&config.ui.keybindings).map_err(|error| {
+        let error = error.with_overrides(&config.ui.keybindings);
         let details = error.details_json();
         let at = config.ui.keybindings.iter().position(|b| {
             details["action"].as_str() == Some(b.action.as_str())

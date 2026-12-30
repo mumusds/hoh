@@ -195,6 +195,24 @@ def corpus_records() -> list[dict]:
     ]
 
 
+class WidthEvidenceTests(unittest.TestCase):
+    def test_every_width_case_has_a_writer_in_the_evidence_gate(self) -> None:
+        roster = json.loads((ROOT / "tests/fixtures/tui-evidence/required.json").read_text())
+        expected = {}
+        for path, suffix in GATE.CLAUSE_PATHS:
+            prefix = f"test-015-01/{path}/"
+            for clause in (*GATE.CLAUSES, "corpus"):
+                expected[prefix + clause] = f"test_015_01_{clause}_{suffix}"
+            for width in GATE.WIDTH_COLUMNS:
+                expected[prefix + f"last-column-{width}"] = f"test_015_01_{suffix}"
+            for case in GATE.TABLE_CASES:
+                expected[prefix + case] = f"test_015_01_tables_{suffix}"
+        actual = {case: row["by"] for case, row in roster["cases"].items()
+                  if case.startswith("test-015-01/") and not row["by"].startswith("test_015_01_reports_")}
+        self.assertFalse(set(expected.values()) & roster["not_recorded"].keys())
+        self.assertEqual(actual, expected)
+
+
 class CorpusGateTests(unittest.TestCase):
     """M4-T07 S4b-2 2b-2 S2 (AC-015-01): the whole corpus is drawn and judged on every path."""
 

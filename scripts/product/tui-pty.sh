@@ -93,8 +93,18 @@ arch = subprocess.check_output(["uname", "-m"], text=True).strip()
 print(f"{vals['ID']}-{vals['VERSION_ID']}-{arch}")
 PY
 )"
+# Judge the same completed runs independently, before starting terminal-width.
+# A failure in one gate must not hide the result of the other.
+matrix_rc=0
+evidence_rc=0
 python3 scripts/product/tui_matrix_gate.py --log "$matrix_log" --manifest "tests/fixtures/tui-matrix/${platform}.json" \
-  --record "$record"
+  --record "$record" || matrix_rc=$?
+if [[ -n "${HOH_EVIDENCE_DIR:-}" ]]; then
+  python3 scripts/product/evidence_gate.py --check tui-pty --evidence "$HOH_EVIDENCE_DIR" --log "$log" --log "$matrix_log" || evidence_rc=$?
+  echo "tui-pty: matrix gate exit $matrix_rc, evidence gate exit $evidence_rc" >&2
+fi
+[[ "$matrix_rc" -eq 0 ]] || exit "$matrix_rc"
+[[ "$evidence_rc" -eq 0 ]] || exit "$evidence_rc"
 passed="$(grep -h -Eo 'test result: [a-z]+\. [0-9]+ passed' "$log" "$matrix_log" | awk '{s+=$4} END {print s+0}')"
 if [[ "$passed" -eq 0 ]]; then
   echo "NO_TESTS: the tui-pty check passed 0 executed tests; an empty or all-ignored suite is not evidence." >&2
@@ -126,11 +136,5 @@ if [[ -f Cargo.toml ]]; then
     exit 1
   fi
   [[ -z "$tw_parent" ]] || rm -rf -- "$tw_parent"
-fi
-# The records of TEST-015-01, 015-02, 015-04, 016-01 and 016-03 (T07AU-R-015, T08AU-R-005): each listed case left its own,
-# whole and as it was written. Without an evidence directory there are none to judge; the bundle's stand-in
-# trees have no crates, so nothing there could leave them.
-if [[ -n "${HOH_EVIDENCE_DIR:-}" && -d crates/hoh-app/tests ]]; then
-  python3 scripts/product/evidence_gate.py --check tui-pty --evidence "$HOH_EVIDENCE_DIR" --log "$log" --log "$matrix_log"
 fi
 echo "tui-pty: $passed tests passed." >&2

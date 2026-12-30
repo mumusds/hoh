@@ -28,6 +28,7 @@
 //! the classifier's and reached every layer, not how wide anything was drawn. What tmux itself answers directly after a
 //! cluster is not asked here (that needs a report inside hoh's frame: the acceptance surface of slice 2b-2).
 
+use super::evidence;
 use super::{COLS, Client, Fixture, Stopped, WAIT, transport, world};
 use crate::pty::R;
 use serde_json::{Value, json};
@@ -736,7 +737,10 @@ fn check_cursor(client: &Client, redraw: &Redraw, picked: &Clusters, heads: &[He
             }
         }
         Ok(match problem {
-            None => Ok(y),
+            None => {
+                evidence::compared("composer column", &x, &want, x == want);
+                Ok(y)
+            }
             Some(why) => Err(format!(
                 "{width} columns, composer: {why}\n{}",
                 screen.row(y)
@@ -745,11 +749,11 @@ fn check_cursor(client: &Client, redraw: &Redraw, picked: &Clusters, heads: &[He
     })?;
     if transport::active_kind().tmux() {
         let answer = pane_dsr(client)?;
-        if answer != (row, want) {
-            return Err(
-                format!("{width} columns: CSI 6n {answer:?}, hoh's ({row}, {want})").into(),
-            );
-        }
+        evidence::fail_ne!(
+            answer,
+            (row, want),
+            format!("{width} columns: CSI 6n {answer:?}, hoh's ({row}, {want})")
+        );
     }
     Ok(want)
 }
@@ -845,6 +849,13 @@ pub(crate) fn run_last_column() -> R {
     let fixture = Fixture::new()?;
     for (i, width) in COLUMNS.into_iter().enumerate() {
         let started = Instant::now();
+        let kept = evidence::case(
+            "TEST-015-01",
+            path,
+            &format!("last-column-{width}"),
+            "product",
+        );
+        evidence::input(format!("{width} columns"));
         let label = format!("width-{width}");
         let short = ROWS - 1;
         let mut client = Client::open_in(
@@ -862,12 +873,14 @@ pub(crate) fn run_last_column() -> R {
             input.push('\n');
             input.push_str(&case.line());
         }
+        evidence::input(&input);
         paste(&mut client, &input)?;
         client.wait_draft(&input)?;
         client.send(b"\r")?;
         client.bound_count(1)?;
         fixture.sent(&input, i + 1)?;
         client.wait_draft("")?;
+        evidence::action(format!("resize to {ROWS} rows, check rows and cursors"));
         let redraw = Redraw::new(&client, (short, width), (ROWS, width))?;
         let head = format!("你：cols{width}");
         let (mut captured, bytes) = check_body(&client, &redraw, &head, &cases, picked)?;
@@ -902,57 +915,52 @@ pub(crate) fn run_last_column() -> R {
         }
         let last = cases.last().ok_or("no case")?;
         let narrow = last.cluster.span - 1;
+        evidence::action(format!("resize to {narrow} columns, check fallback"));
         let redraw = Redraw::new(&client, (ROWS, width), (ROWS, narrow))?;
         captured["narrow-safe-4"] = check_narrow(&client, &redraw, last)?;
         done.push("narrow-safe-4".to_owned());
         client.close()?;
-        let mut proof = proof::Proof::default();
-        proof.equal("manifest cases", named["cases"].clone(), json!(done));
+        let mut checks = Checks::default();
+        checks.equal("manifest cases", named["cases"].clone(), json!(done));
         for case in cases.iter().filter(|c| c.name.starts_with("last-column")) {
             let cluster = &case.cluster;
             let observed = &captured[&case.name];
             let drawn = observed["written"][0]
                 .as_str()
                 .ok_or("missing cluster on the wire")?;
-            proof.equal(
+            checks.equal(
                 &format!("{} cluster on the wire", case.name),
                 json!(cluster.text),
                 json!(drawn),
             );
             let class = super::corpus::classify(drawn)?;
             let expected = hoh_width_oracle::IndependentVerdict::Decision2Eligible(cluster.span);
-            proof.equal(
+            checks.equal(
                 &format!("{} independent classification", case.name),
                 json!(format!("{expected:?}")),
                 json!(format!("{class:?}")),
             );
-            proof.equal(
+            checks.equal(
                 &format!("{} VS16", case.name),
                 json!(true),
                 json!(drawn.contains('\u{fe0f}')),
             );
-            proof.equal(
+            checks.equal(
                 &format!("{} wrap column", case.name),
                 json!(0),
                 observed["at"][1].clone(),
             );
-            proof.equal(
+            checks.equal(
                 &format!("{} cursor after cluster", case.name),
                 json!(cluster.span),
                 observed["cursor_directly_after"][0][1].clone(),
             );
         }
-        proof.finish(
-            path,
-            &format!("last-column-{width}"),
-            json!([width, input]),
-            &["paste", "submit", "resize", "check rows and cursors"],
-            &[
-                ("redraw.json", &bytes),
-                ("cases.json", &captured),
-                ("cursor.json", &json!(columns)),
-            ],
-        )?;
+        checks.verify(&[
+            ("redraw.json", &bytes),
+            ("cases.json", &captured),
+            ("cursor.json", &json!(columns)),
+        ])?;
         transport::record_width(&json!({
             "path": path,
             "width_columns": width,
@@ -962,6 +970,7 @@ pub(crate) fn run_last_column() -> R {
             "cursor_columns": columns,
             "milliseconds": u64::try_from(started.elapsed().as_millis())?,
         }))?;
+        kept.done()?;
     }
     Ok(())
 }
@@ -1185,74 +1194,44 @@ fn t07s4b2b_what_an_earlier_frame_left_is_refused() -> R {
     Ok(())
 }
 
-pub(super) mod proof {
-    //! A case publishes its comparisons last. Only the fixed names supplied by the
-    //! matrix are path components. Without an evidence directory the checks still run.
-    use crate::{pty::R, world::sha256_hex};
-    use serde_json::{Value, json};
-    use std::path::PathBuf;
+/// Compare every observation even if an earlier one differed. Only the recorder
+/// holds the evidence. With recording off the very same comparisons still run.
+#[derive(Default)]
+pub(super) struct Checks {
+    frame: Option<usize>,
+    count: usize,
+    errors: Vec<String>,
+}
 
-    #[derive(Default)]
-    pub(in crate::keyboard) struct Proof {
-        assertions: Vec<Value>,
-        frame: Option<usize>,
+impl Checks {
+    pub(super) fn frame(&mut self, n: usize) {
+        self.frame = Some(n);
     }
 
-    impl Proof {
-        pub(in crate::keyboard) fn frame(&mut self, n: usize) {
-            self.frame = Some(n);
+    pub(super) fn equal(&mut self, what: &str, expected: Value, seen: Value) {
+        let what = match self.frame {
+            Some(n) => format!("frame {n} {what}"),
+            None => what.to_owned(),
+        };
+        let ok = seen == expected;
+        evidence::compared(&what, &seen, &expected, ok);
+        self.count += 1;
+        if !ok {
+            self.errors
+                .push(format!("{what}: expected {expected}, saw {seen}"));
         }
+    }
 
-        pub(in crate::keyboard) fn equal(&mut self, what: &str, expected: Value, seen: Value) {
-            let what = match self.frame {
-                Some(n) => format!("frame {n} {what}"),
-                None => what.to_owned(),
-            };
-            self.assertions.push(json!({
-                "what":what, "expected":expected, "seen":seen, "ok":expected==seen
-            }));
-        }
-
-        pub(in crate::keyboard) fn finish(
-            self,
-            path: &str,
-            case: &str,
-            inputs: Value,
-            actions: &[&str],
-            raw: &[(&str, &Value)],
-        ) -> R {
-            assert!(!self.assertions.is_empty() && !raw.is_empty());
-            if let Some(root) = std::env::var_os("HOH_EVIDENCE_DIR") {
-                let dir = PathBuf::from(root)
-                    .join("test-015-01")
-                    .join(path)
-                    .join(case);
-                std::fs::create_dir_all(&dir)?;
-                let write = |file: &str, data: &Value| -> R<Value> {
-                    let bytes = serde_json::to_vec(data)?;
-                    let tmp = dir.join(format!(".{file}.part"));
-                    std::fs::write(&tmp, &bytes)?;
-                    std::fs::rename(tmp, dir.join(file))?;
-                    Ok(json!({"name":file, "bytes":bytes.len(), "sha256":sha256_hex(&bytes)}))
-                };
-                let files = raw
-                    .iter()
-                    .map(|(file, data)| write(file, data))
-                    .collect::<R<Vec<_>>>()?;
-                write(
-                    "record.json",
-                    &json!({
-                        "test":"test-015-01","path":path,"case":case,"source":"product",
-                        "inputs":inputs,"actions":actions,"assertions":self.assertions,"files":files
-                    }),
-                )?;
+    pub(super) fn verify(self, raw: &[(&str, &Value)]) -> R {
+        evidence::assert!(self.count > 0 && !raw.is_empty());
+        if evidence::recording("TEST-015-01") {
+            for (file, data) in raw {
+                evidence::file(file, serde_json::to_vec(data)?);
             }
-            for a in &self.assertions {
-                if a["ok"] != true {
-                    return Err(format!("{path} {case}: {a}").into());
-                }
-            }
-            Ok(())
         }
+        if !self.errors.is_empty() {
+            return Err(self.errors.join("\n").into());
+        }
+        Ok(())
     }
 }

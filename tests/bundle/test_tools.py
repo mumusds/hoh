@@ -919,6 +919,14 @@ class TestLogStreams(unittest.TestCase):
             for name in (script,'test_results.py'):shutil.copy(ROOT/'scripts/product'/name,product/name)
             if script=='tui-pty.sh':
                 shutil.copy(ROOT/'scripts/product'/'tui_matrix_gate.py',product/'tui_matrix_gate.py')
+                # This stand-in has no product clients. Both gates still get the original stdout streams.
+                (product/'evidence_gate.py').write_text("""import os,sys
+from pathlib import Path
+args=sys.argv[1:]
+assert args[:4]==['--check','tui-pty','--evidence',os.environ['HOH_EVIDENCE_DIR']]
+assert args[4::2]==['--log','--log']
+assert 'test_001_01' in Path(args[5]).read_text() and 'test_015_01' in Path(args[7]).read_text()
+""")
                 plat=matrix_platform()
                 man=d/'repo'/'tests'/'fixtures'/'tui-matrix'
                 man.mkdir(parents=True)
