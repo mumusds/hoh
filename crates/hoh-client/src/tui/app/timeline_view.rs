@@ -24,9 +24,9 @@ enum Intent {
 #[derive(Debug, Default)]
 pub(super) struct State {
     query: TimelineQuery,
-    /// Only a successful answer replaces the visible filter and page.
+    /// Only a successful answer replaces the visible filter and page. Asked for until the host answers it.
     requested_range: Option<TimelineRange>,
-    /// Why the last range was refused: until the next range, another level, R or another Run.
+    /// Why the host refused the last range: until the next step in the view.
     range_error: Option<String>,
     fold: TimelineFold,
     blocks: RefCell<BlockState>,
@@ -108,6 +108,7 @@ impl App {
         self.pop_layer(Layer::Question);
         if !again {
             self.push_layer(Layer::Body);
+            self.timeline.range_error = None;
         }
         if self.timeline.query.run_id.is_none() {
             self.timeline.query.run_id = self.run.as_ref().map(|run| run.run_id.clone());
@@ -134,7 +135,7 @@ impl App {
         if self.timeline.query.run_id.as_deref() != Some(run_id) {
             self.close_detail();
         }
-        self.timeline.query.set_seek(None);
+        self.timeline.query.seek = None;
         self.timeline.query.run_id = Some(run_id.to_owned());
         self.timeline.query.iteration_id = None;
         self.timeline.query.attempt_id = None;
@@ -629,7 +630,7 @@ impl App {
                 });
             }
         } else if let Some(seek) = self.timeline.fold.seek(older) {
-            self.timeline.query.set_seek(Some(seek));
+            self.timeline.query.seek = Some(seek);
             self.timeline.pending = true;
         }
     }
@@ -644,7 +645,7 @@ impl App {
         let mut query = self.timeline.query.clone();
         if let Some(range) = self.timeline.requested_range {
             query.range = range;
-            query.set_seek(None);
+            query.seek = None;
         }
         query
     }
@@ -659,7 +660,7 @@ impl App {
         }
         self.timeline.pending = false;
         if self.timeline.choose {
-            self.timeline.query.set_seek(None);
+            self.timeline.query.seek = None;
         }
         let query = self.next_timeline_query();
         self.timeline.reading = Some(query.clone());
@@ -683,7 +684,10 @@ impl App {
             self.timeline.pending = true;
             return;
         }
-        let range_change = self.timeline.requested_range.take().is_some();
+        // A lost connection or a busy host refused nothing: the range is asked for again with the next read.
+        let refused = |error: &String| error.starts_with("HTTP 4");
+        let answered = result.as_ref().err().is_none_or(refused);
+        let range_change = answered && self.timeline.requested_range.take().is_some();
         let fold = match result {
             Ok(fold) => fold,
             Err(error) if range_change => {
@@ -833,7 +837,7 @@ impl App {
         match key.code {
             KeyCode::Enter => self.open_detail(),
             KeyCode::Char('R') => {
-                self.timeline.query.set_seek(None);
+                self.timeline.query.seek = None;
                 self.timeline.pending = true;
                 self.timeline.range_error = None;
             }
@@ -852,6 +856,7 @@ impl App {
                 self.timeline.attempts.clear();
                 self.timeline.choose = true;
                 self.timeline.pending = true;
+                self.timeline.range_error = None;
             }
             KeyCode::Char('[' | ']') => {
                 let forward = key.code == KeyCode::Char(']');
@@ -874,6 +879,7 @@ impl App {
                 }
                 self.timeline.choose = true;
                 self.timeline.pending = true;
+                self.timeline.range_error = None;
             }
             KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => {
                 let ids: Vec<String> = self

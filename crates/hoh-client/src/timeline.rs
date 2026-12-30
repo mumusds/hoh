@@ -337,9 +337,6 @@ pub struct TimelineRange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineQuery {
     pub(crate) seek: Option<crate::focus::Seek>,
-    /// The window reader supplies a tighter exclusive bound from the first
-    /// reversal onward, including continuation cursors in that direction.
-    turned: bool,
     pub range: TimelineRange,
     pub level: hoh_core::kinds::Layer,
     pub run_id: Option<String>,
@@ -351,7 +348,6 @@ impl Default for TimelineQuery {
     fn default() -> Self {
         Self {
             seek: None,
-            turned: false,
             range: TimelineRange::default(),
             level: hoh_core::kinds::Layer::Project,
             run_id: None,
@@ -362,17 +358,6 @@ impl Default for TimelineQuery {
 }
 
 impl TimelineQuery {
-    pub(crate) fn set_seek(&mut self, next: Option<crate::focus::Seek>) {
-        // An empty, sparse continuation can return to the initial window
-        // without changing direction. Only an actual turn has a seq edge.
-        self.turned = self
-            .seek
-            .as_ref()
-            .zip(next.as_ref())
-            .is_some_and(|(old, new)| self.turned || old.older != new.older);
-        self.seek = next;
-    }
-
     pub fn path(&self, watermark: Option<i64>, cursor: Option<&str>) -> String {
         use crate::client::encode;
         use hoh_core::kinds::Layer;
@@ -395,9 +380,9 @@ impl TimelineQuery {
                 Layer::Project => {}
             }
         }
-        // The host rejects duplicate parameters. On reversal the seek
-        // boundary is inside the user's range, so it alone gives that side.
-        let edge = self.seek.as_ref().filter(|_| self.turned);
+        // The host rejects duplicate parameters. A seek with a seq of its
+        // own is inside the user's range, so it alone gives that side.
+        let edge = self.seek.as_ref().filter(|edge| edge.bounds());
         if let Some(n) = self.range.after_seq
             && edge.is_none_or(|e| e.older)
         {

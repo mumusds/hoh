@@ -315,6 +315,13 @@ pub(crate) struct Seek {
     cursor: Option<String>,
 }
 
+impl Seek {
+    /// The request says an exclusive seq of its own on its side.
+    pub(crate) fn bounds(&self) -> bool {
+        self.seq.is_some()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Edges {
     older: Option<Seek>,

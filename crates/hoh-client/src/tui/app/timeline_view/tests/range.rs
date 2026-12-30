@@ -75,19 +75,19 @@ fn test_013_01_range_paths_with_cursor_and_reverse_seek() -> R {
         );
         let (path, newest) = read(&peer, &q, 8, h)?;
         parameters(&path, &format!("{base}{a}{b}{w}&order=desc"));
-        q.set_seek(Some(newest.seek(true).expect("older")));
+        q.seek = Some(newest.seek(true).expect("older"));
         let (path, older) = read(&peer, &q, 4, h)?;
         parameters(
             &path,
             &format!("{base}{a}{b}&watermark={h}&order=desc&cursor=c%2F8"),
         );
-        q.set_seek(Some(older.seek(false).expect("reverse")));
+        q.seek = Some(older.seek(false).expect("reverse"));
         let (path, newer) = read(&peer, &q, 5, h)?;
         parameters(
             &path,
             &format!("{base}&after_seq=4{b}&watermark={h}&order=asc"),
         );
-        q.set_seek(Some(newer.seek(true).expect("back")));
+        q.seek = Some(newer.seek(true).expect("back"));
         let (path, _) = read(&peer, &q, 3, h)?;
         parameters(
             &path,
@@ -361,4 +361,184 @@ fn test_013_01_range_refused_still_owes_the_refresh_it_took_along() {
     app.apply_timeline_read(&asked, Err("HTTP 400 QUERY_INVALID: watermark".into()));
     let owed = app.take_pending_timeline_read().expect("the refresh");
     parameters(&owed.path(None, None), "level=project&limit=100");
+}
+
+/// What the host does with a window's GET, for rows 1..=14 in pages of three: one of each name, a cursor only with the
+/// query it was made for, exclusive bounds, an inclusive watermark. The rows in the order that was asked for.
+fn model(path: &str) -> Result<(Vec<u64>, Option<String>), String> {
+    let mut given = std::collections::BTreeMap::new();
+    for (name, value) in path
+        .split_once('?')
+        .ok_or("no query")?
+        .1
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+    {
+        if given.insert(name, value).is_some() {
+            return Err(format!("{name} twice: {path}"));
+        }
+    }
+    let cursor = given.remove("cursor").map(|c| c.replace("%2F", "/"));
+    let bound = |name: &str, none| {
+        given
+            .get(name)
+            .map_or(none, |n| n.parse::<u64>().expect("seq"))
+    };
+    let desc = given["order"] == "desc";
+    let of = format!("{}-{}", bound("after_seq", 0), bound("before_seq", 99));
+    let mut rows: Vec<u64> = (1..=14)
+        .filter(|n| *n > bound("after_seq", 0) && *n < bound("before_seq", 99))
+        .filter(|n| *n <= bound("watermark", 14))
+        .collect();
+    if desc {
+        rows.reverse();
+    }
+    if let Some(cursor) = &cursor {
+        let (at, made) = cursor.split_once('/').ok_or("cursor")?;
+        if made != of {
+            return Err(format!("the cursor of {made} with {of}: {path}"));
+        }
+        let at: u64 = at.parse().expect("seq");
+        rows.retain(|n| if desc { *n < at } else { *n > at });
+    }
+    let more = rows.len() > 3;
+    rows.truncate(3);
+    Ok((rows.clone(), more.then(|| format!("{}/{of}", rows[2]))))
+}
+
+/// Every order of four of: a page up, a page down, R, and a page either way whose answer never comes. The host takes
+/// each request, and the page is the next one of the range beside the page that is shown (T06RNG-R-100).
+#[test]
+fn test_013_01_range_every_order_of_pages_reloads_and_lost_answers() -> R {
+    let peer = Peer::new()?;
+    let ask = |query: &TimelineQuery| -> R<TimelineFold> {
+        let host = peer.conn.host();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || crate::timeline::load_timeline(&host, query));
+            let (mut socket, path) = peer.accept()?;
+            let (rows, next) = model(path.split_whitespace().nth(1).unwrap_or(&path))?;
+            let pages: Vec<_> = rows.iter().map(|n| fold_span(*n, *n, "word")).collect();
+            let items: Vec<_> = pages.iter().flat_map(|page| page.blocks()).collect();
+            let answer = serde_json::json!({"items": items, "next_cursor": next, "watermark": 12});
+            reply(&mut socket, 200, answer)?;
+            Ok(worker.join().expect("reader")?)
+        })
+    };
+    let shown = |fold: &TimelineFold| -> Vec<i64> { fold.blocks().map(|b| b.seq).collect() };
+    for range in [[Some(2), Some(12), Some(12)], [None, Some(12), None]] {
+        let first = TimelineQuery {
+            range: TimelineRange {
+                after_seq: range[0],
+                before_seq: range[1],
+                watermark: range[2],
+            },
+            ..TimelineQuery::default()
+        };
+        let low = range[0].unwrap_or(0) + 1;
+        let newest = ask(&first)?;
+        assert_eq!(shown(&newest), [9, 10, 11]);
+        for order in 0..625 {
+            let (mut query, mut fold) = (first.clone(), newest.clone());
+            for step in [order % 5, order / 5 % 5, order / 25 % 5, order / 125] {
+                let now = shown(&fold);
+                let (older, lost) = (step == 0 || step == 3, step >= 3);
+                let next: Vec<i64> = if step == 2 {
+                    vec![9, 10, 11]
+                } else if older {
+                    (low.max(now[0] - 3)..now[0]).collect()
+                } else {
+                    (now[now.len() - 1] + 1..12).take(3).collect()
+                };
+                let seek = fold.seek(older).filter(|_| step != 2);
+                if step != 2 && seek.is_none() {
+                    assert!(next.is_empty(), "{order}: no way to {next:?} from {now:?}");
+                    continue;
+                }
+                query.seek = seek;
+                let answer = ask(&query).map_err(|why| format!("order {order}: {why}"))?;
+                if !lost {
+                    assert_eq!(shown(&answer), next, "order {order} from {now:?}");
+                    fold = answer;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A connection that is lost while a range is asked for refuses nothing: the range is asked for again, and what the
+/// host then says is what is shown (T06RNG-R-101).
+#[test]
+fn test_013_01_range_is_asked_for_again_after_a_lost_connection() {
+    for lost in [
+        "UNREACHABLE: the host did not answer: connection reset",
+        "HTTP 503 DB_BUSY: database is busy",
+        "Timeline: worker unavailable",
+    ] {
+        let (_dir, mut app) = load(9);
+        edit(&mut app, ["1", "8", "7"]);
+        let asked = app.take_pending_timeline_read().expect("the range");
+        app.apply_timeline_read(&asked, Err(lost.into()));
+        assert!(draw(&app, 120, 32).join("\n").contains(lost));
+        assert!(app.take_pending_timeline_read().is_none(), "no loop");
+        app.timeline_disconnected();
+        app.timeline_caught_up(9);
+        let again = app.take_pending_timeline_read().expect("asked for again");
+        assert_eq!(again, asked);
+        app.apply_timeline_read(&again, Ok(fold_span(2, 7, "word")));
+        let screen = draw(&app, 120, 32);
+        assert_eq!(events(&screen), [2, 3, 4, 5, 6, 7]);
+        let screen = screen.join("\n");
+        assert!(screen.contains("范围 >1 <8 H=7"), "{screen}");
+        assert!(!screen.contains(lost), "{screen}");
+    }
+}
+
+/// The reason of a refusal goes with the reader's next step in the view, whichever it is (T06RNG-R-101).
+#[test]
+fn test_013_01_range_the_next_step_takes_the_refusal_away() {
+    for step in ['r', '[', ']', 'p', 'i', 'a', 'R', 'e'] {
+        let (_dir, mut app) = load(9);
+        if step == 'p' {
+            press(&mut app, KeyCode::Char('i'));
+            deliver(&mut app, fold(9));
+        }
+        edit(&mut app, ["", "", "99"]);
+        let asked = app.take_pending_timeline_read().expect("the range");
+        let reason = "watermark 99 exceeds committed watermark 9";
+        app.apply_timeline_read(&asked, Err(format!("HTTP 400 QUERY_INVALID: {reason}")));
+        assert!(draw(&app, 120, 32).join("\n").contains(reason), "{step}");
+        if step == 'e' {
+            press(&mut app, KeyCode::Esc);
+            app.enter_timeline();
+        } else {
+            press(&mut app, KeyCode::Char(step));
+        }
+        assert!(!draw(&app, 120, 32).join("\n").contains(reason), "{step}");
+    }
+}
+
+/// A wrong entry is not sent by Enter, and with the range's line on top a click still selects the row it is on
+/// (T06RNG-R-102).
+#[test]
+fn test_013_01_range_wrong_entry_is_not_sent_and_rows_answer_under_the_heading() {
+    let (_dir, mut app) = load(9);
+    press(&mut app, KeyCode::Char('g'));
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('x'));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.stack.last(), Some(&Layer::TimelineRange));
+    assert!(app.take_pending_timeline_read().is_none());
+    press(&mut app, KeyCode::Esc);
+    edit(&mut app, ["1", "8", "7"]);
+    deliver(&mut app, fold_span(2, 7, "word"));
+    let screen = draw(&app, 120, 32);
+    for n in 2..=7 {
+        let row = screen
+            .iter()
+            .position(|l| l.contains(&format!(" #{n} note")))
+            .expect("row");
+        let id = format!("id-{n}");
+        assert_eq!(app.hit(4, row as u16), click::Target::Block(id));
+    }
 }
