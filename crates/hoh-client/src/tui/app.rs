@@ -2390,6 +2390,8 @@ pub struct App {
     pub(super) focus_seek: Option<crate::focus::Seek>,
     // A split Focus pane has its own height, wrap points and distance from the tail.
     focus_scroll: usize,
+    /// Where a page that came under a fullscreen block puts the place the Focus shares with the transcript's pane.
+    focus_wants: Option<usize>,
     focus_room: std::cell::Cell<Option<(usize, usize)>>,
     /// The agent whose roles the open Focus picker lists.
     focus_agent: Option<String>,
@@ -2583,6 +2585,7 @@ impl App {
             pending_focus_read: None,
             focus_seek: None,
             focus_scroll: 0,
+            focus_wants: None,
             focus_room: std::cell::Cell::new(None),
             focus_agent: None,
             focus_at: None,
@@ -5376,7 +5379,8 @@ impl App {
         } else {
             next
         };
-        if self.body_scroll != current {
+        // A page of the Timeline ends in its own step ([`App::scroll_timeline`]).
+        if !self.timeline_active() && self.body_scroll != current {
             self.end_opening();
         }
         self.let_go |= listed && !older && self.body_scroll == 0;
@@ -6350,6 +6354,7 @@ impl App {
     fn request_focus_read(&mut self) {
         self.focus_seek = None;
         self.focus_scroll = 0;
+        self.focus_wants = None;
         self.pending_focus_read = self.focus_query();
     }
 
@@ -6376,16 +6381,26 @@ impl App {
             let scroll = if edge.older { 0 } else { usize::MAX };
             if self.focus_room.get().is_some() {
                 self.focus_scroll = scroll;
-            } else if self.view == View::Focus {
-                // The transcript's pane shares this place.
-                if self.body_scroll != scroll {
-                    self.end_opening();
-                }
-                self.body_scroll = scroll;
-                self.scroll_doc = usize::MAX;
+            } else if self.covered() {
+                // Nobody sees the Focus: only its own data changes now.
+                self.focus_wants = Some(scroll);
+            } else {
+                self.place_focus(scroll);
             }
         }
         self.apply_focus_view(query, view);
+    }
+
+    /// The Focus alone in the pane goes to the row its page was asked for. The transcript's pane shares this place.
+    fn place_focus(&mut self, scroll: usize) {
+        if self.view != View::Focus || self.focus_room.get().is_some() {
+            return;
+        }
+        if self.body_scroll != scroll {
+            self.end_opening();
+        }
+        self.body_scroll = scroll;
+        self.scroll_doc = usize::MAX;
     }
 
     /// Apply the host's answer to `query`. Ignored when the pinned Focus target has moved on.
