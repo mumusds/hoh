@@ -68,7 +68,6 @@ fn accepted(seq: i64, command: &str) -> Value {
 fn window(h: i64, events: Vec<Value>) -> feed::Window {
     feed::Window {
         events,
-        mode: None,
         bindings: Vec::new(),
         older: false,
         inputs: None,

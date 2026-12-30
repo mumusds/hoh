@@ -501,7 +501,6 @@ fn older_in_flight(peer: &Peer) -> R<(App, UnixStream)> {
         ],
         bindings: vec![],
         inputs: None,
-        mode: None,
         older: true,
     });
     tests::typed(&mut app, "草稿");
@@ -634,7 +633,6 @@ fn history_generation_races() -> R {
             json!({"run_id":"R","seq":700,"kind":"future.kind","payload":{"summary":"new-tail"}}),
         ],
         bindings: vec![],
-        mode: None,
         inputs: None,
         older: true,
     });

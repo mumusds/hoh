@@ -24,7 +24,6 @@ fn message(seq: i64, text: &str) -> Value {
 fn window(h: i64, events: Vec<Value>) -> feed::Window {
     feed::Window {
         events,
-        mode: None,
         bindings: Vec::new(),
         older: false,
         inputs: None,
@@ -210,7 +209,7 @@ fn t10tx_status_snapshot_facts_survive_history_eviction() -> R {
     let (_dir, mut app) = app()?;
     app.set_transcript_capacity(3);
     let mut w = window(9900, vec![message(50, "tail")]);
-    w.mode = Some(json!({"seq":3,"kind":"run.mode_change_pending","payload":{"to":"BUILD"}}));
+    w.snapshot["projection"]["mode_pending"] = json!({"to":"BUILD","seq":3});
     app.install_window(w);
     for s in [9901, 9905, 9907, 9913] {
         app.event(&message(s, "current"));

@@ -1438,11 +1438,10 @@ fn set_mode(
         return;
     };
     match result {
-        Ok(accepted) => {
+        Ok(_) => {
             if let Some(run) = run.as_ref() {
                 take_run(app, conn, run);
             }
-            app.mode_requested(mode, &accepted, run.as_ref());
             app.outcome(
                 exchange_id,
                 Outcome::answer(format!("SetMode {mode} 已受理")),

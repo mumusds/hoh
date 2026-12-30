@@ -6409,7 +6409,6 @@ fn t07s4b2b_the_first_window_is_drawn_before_its_backlog() {
             events: vec![s4_note(seq)],
             older: false,
             bindings: Vec::new(),
-            mode: None,
             inputs: None,
         }))
     };

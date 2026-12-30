@@ -71,7 +71,7 @@ fn held(attempt: &str, holders: usize) -> Value {
 fn answer(h: i64, mode: &str, label: &str, waits: &[(&str, usize)], q: &str, agent: &str) -> Value {
     let waits: Vec<_> = waits.iter().map(|(id, n)| held(id, *n)).collect();
     json!({"run_id":"R","state":"RUNNING","revision":h,"watermark":h,"projection":{
-        "mode":mode,"label":label,"proof_held":waits,"progress":{},"ui":{},"degraded_tracking":[],
+        "mode":mode,"mode_pending":null,"label":label,"proof_held":waits,"progress":{},"ui":{},"degraded_tracking":[],
         "questions":[{"question_id":q,"text":q,"choices":[{"choice_id":"a","label":"yes"}]}],
         "active_roles":["developer"],
         "team":[{"role":"developer","agent":agent,"role_epoch":h,"session_id":format!("S{h}")}]}})
@@ -112,7 +112,6 @@ fn mode_event(seq: i64, kind: &str, from: &str, to: &str) -> Value {
 fn window(snapshot: &Value, events: Vec<Value>) -> feed::Window {
     feed::Window {
         events,
-        mode: None,
         bindings: Vec::new(),
         older: false,
         inputs: None,
@@ -120,9 +119,17 @@ fn window(snapshot: &Value, events: Vec<Value>) -> feed::Window {
     }
 }
 
+/// `answer` with a change to `to` waiting, asked for by the event `seq`.
+fn waiting(mut answer: Value, to: &str, seq: i64) -> Value {
+    answer["projection"]["mode_pending"] = json!({"to":to,"seq":seq});
+    answer
+}
+
 struct Shell {
     app: App,
     peer: Peer,
+    /// The mode each Shift+Tab submitted ([`Way::Cycle`]).
+    submitted: Vec<String>,
 }
 
 impl Shell {
@@ -137,7 +144,11 @@ impl Shell {
         );
         app.projection(first);
         app.mark_stale();
-        Ok(Shell { app, peer })
+        Ok(Shell {
+            app,
+            peer,
+            submitted: Vec::new(),
+        })
     }
 
     /// The same after a first window at 1 and an event of it: the next window is a reconnect's (`run.last` is not 0).
@@ -221,7 +232,7 @@ impl Shell {
             }
             Way::Cycle => {
                 let (_put, link) = self.link();
-                let (jobs, _taken) = std::sync::mpsc::channel();
+                let (jobs, taken) = std::sync::mpsc::channel();
                 let (app, peer) = (&mut self.app, &self.peer);
                 let sent = std::thread::scope(|s| {
                     s.spawn(|| {
@@ -233,6 +244,12 @@ impl Shell {
                     dispatch_one(app, conn, &mut link, &jobs, id, Request::CycleMode)
                 });
                 assert!(sent, "the next mode was not asked for");
+                let crate::tui::worker::Work::Bound(Request::SetMode(mode)) =
+                    taken.try_recv()?.work
+                else {
+                    panic!("Shift+Tab submitted something else");
+                };
+                self.submitted.push(mode);
             }
         }
         Ok(())
@@ -451,7 +468,7 @@ fn t04ga_r255_an_answer_undoes_nothing_an_event_after_it_wrote() -> R {
             )?;
             let seen = shell.sees();
             let is = shown(45, "AUTO", "进行中", 1, "45?", "claude");
-            if name != "mode_change_pending" && seen != is {
+            if seen != is {
                 wrong.push(format!(
                     "{name}, 45 by {way:?}:\n  seen {seen:?}\n  not  {is:?}"
                 ));
@@ -494,27 +511,31 @@ fn t04ga_r255_an_event_the_shown_answer_holds_already_undoes_nothing_of_it() -> 
     Ok(())
 }
 
-/// R47: the window of 2 comes after the answer of 3. Its pending mode is shown unless what is shown decided it.
+/// R47, R53: the window of 2 comes after the answer of 3. It leaves the mode alone: what waits at 3 is what that answer says.
 #[test]
-fn t04ga_r255_an_older_windows_pending_mode_is_shown_until_it_is_decided() -> R {
+fn t04ga_r255_an_older_window_says_nothing_of_the_mode() -> R {
     for reconnect in [false, true] {
-        for (mode, is) in [
-            ("BUILD", "BUILD · 待 PLAN"),
-            ("PLAN", "PLAN"),
-            ("AUTO", "AUTO"),
+        for (mode, waits, is) in [
+            ("BUILD", Some(("PLAN", 2)), "BUILD · 待 PLAN"),
+            ("BUILD", Some(("AUTO", 3)), "BUILD · 待 AUTO"),
+            ("BUILD", None, "BUILD"),
+            ("PLAN", None, "PLAN"),
+            ("AUTO", None, "AUTO"),
         ] {
             let (old, _) = two();
+            let old = waiting(old, "PLAN", 2);
             let mut shell = if reconnect {
                 Shell::again(&old)?
             } else {
                 Shell::attached(&old)?
             };
-            let new = answer(3, mode, "已阻塞", &[], "third?", "codex");
+            let mut new = answer(3, mode, "已阻塞", &[], "third?", "codex");
+            if let Some((to, seq)) = waits {
+                new = waiting(new, to, seq);
+            }
             shell.comes(Way::Refresh, &new)?;
             let pending = mode_event(2, "run.mode_change_pending", "BUILD", "PLAN");
-            let mut late = window(&old, vec![pending.clone()]);
-            late.mode = Some(pending);
-            shell.installs(late)?;
+            shell.installs(window(&old, vec![pending]))?;
             assert_eq!(
                 shell.sees(),
                 shown(3, is, "已阻塞", 0, "third?", "codex"),
@@ -530,6 +551,7 @@ fn t04ga_r255_an_older_windows_pending_mode_is_shown_until_it_is_decided() -> R 
         };
         let id = shell.app.open_control("暂停");
         let read = answer(3, "BUILD", "进行中", &[], "third?", "codex");
+        let read = waiting(read, "PLAN", 3);
         let accepted = Some(Ok(
             json!({"run_id":"R","command_id":"C3","status":"ACCEPTED"}),
         ));
@@ -545,6 +567,42 @@ fn t04ga_r255_an_older_windows_pending_mode_is_shown_until_it_is_decided() -> R 
         assert_eq!(shell.sees(), is, "asked, reconnect {reconnect}");
         shell.installs(window(&old, Vec::new()))?;
         assert_eq!(shell.sees(), is, "the older window, reconnect {reconnect}");
+    }
+    Ok(())
+}
+
+/// R53: a 202 whose getRun could not be read, and an answer without `mode_pending`: nothing is guessed, nothing waits. The
+/// event then says what does.
+#[test]
+fn test_010_02_what_no_answer_or_event_said_does_not_wait() -> R {
+    let (first, _) = two();
+    let mut without = answer(3, "BUILD", "进行中", &[], "second?", "claude");
+    without["projection"]
+        .as_object_mut()
+        .ok_or("projection")?
+        .remove("mode_pending");
+    for read in [None, Some(without)] {
+        let mut shell = Shell::attached(&first)?;
+        shell.installs(window(&first, Vec::new()))?;
+        let id = shell.app.open_control("模式");
+        let accepted = Some(Ok(
+            json!({"run_id":"R","command_id":"C4","status":"ACCEPTED"}),
+        ));
+        set_mode(
+            &mut shell.app,
+            &shell.peer.conn,
+            &id,
+            "PLAN",
+            accepted,
+            read,
+        );
+        assert_eq!(shell.sees().mode, says("BUILD"));
+        assert_eq!(shell.app.next_mode(), "AUTO");
+        shell
+            .app
+            .event(&mode_event(4, "run.mode_change_pending", "BUILD", "PLAN"));
+        assert_eq!(shell.sees().mode, says("BUILD · 待 PLAN"));
+        assert_eq!(shell.app.next_mode(), "BUILD");
     }
     Ok(())
 }
@@ -687,5 +745,276 @@ fn t04ga_r255_an_older_window_leaves_the_next_page_of_newer_inputs_to_be_read() 
             vec![event(1, "future.kind", json!({"summary":"one"}))],
         ))?;
     }
+    Ok(())
+}
+
+/// The three places of a screen that say the mode: the last one says only the mode that took effect.
+fn says(label: &str) -> [String; 3] {
+    shown(0, label, "", 0, "", "").mode
+}
+
+/// R53, T04GA-R-300: PLAN waited at 2, asked for AUTO by another client, AUTO took effect. The answer of 8 says so, whether
+/// the window of 2 came before it or comes after it: nothing waits, and PLAN is next.
+#[test]
+fn test_010_02_an_answer_that_says_nothing_waits_ends_what_an_older_window_said() -> R {
+    let pending = mode_event(2, "run.mode_change_pending", "BUILD", "PLAN");
+    let old = waiting(two().0, "PLAN", 2);
+    let new = answer(8, "AUTO", "进行中", &[], "8?", "codex");
+    for reconnect in [false, true] {
+        for late in [false, true] {
+            let mut shell = if reconnect {
+                Shell::again(&old)?
+            } else {
+                Shell::attached(&old)?
+            };
+            for window_comes in if late { [false, true] } else { [true, false] } {
+                if window_comes {
+                    shell.installs(window(&old, vec![pending.clone()]))?;
+                } else {
+                    shell.comes(Way::Refresh, &new)?;
+                }
+            }
+            let seen = shell.sees().mode;
+            shell.comes(Way::Cycle, &new)?;
+            assert_eq!(
+                (seen, shell.submitted),
+                (says("AUTO"), vec!["PLAN".to_owned()]),
+                "reconnect {reconnect}, the window last {late}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// R53, T04GA-R-301: the person asks for AUTO (event 2), then for PLAN (event 3), whose answer is read at 3; the event of
+/// the first request comes only then. PLAN still waits, and BUILD is next.
+#[test]
+fn test_010_02_a_late_event_of_a_replaced_request_changes_nothing() -> R {
+    let first = answer(1, "BUILD", "进行中", &[], "1?", "claude");
+    let asked = waiting(answer(3, "BUILD", "进行中", &[], "1?", "claude"), "PLAN", 3);
+    let auto = mode_event(2, "run.mode_change_pending", "BUILD", "AUTO");
+    for late in [false, true] {
+        let mut shell = Shell::attached(&first)?;
+        shell.installs(window(&first, Vec::new()))?;
+        if !late {
+            shell.app.event(&auto);
+        }
+        let id = shell.app.open_control("模式");
+        let accepted = Some(Ok(
+            json!({"run_id":"R","command_id":"C3","status":"ACCEPTED"}),
+        ));
+        let conn = &shell.peer.conn;
+        let read = Some(asked.clone());
+        set_mode(&mut shell.app, conn, &id, "PLAN", accepted, read);
+        if late {
+            shell.app.event(&auto);
+        }
+        let seen = shell.sees().mode;
+        shell.comes(Way::Cycle, &asked)?;
+        assert_eq!(
+            (seen, shell.submitted),
+            (says("BUILD · 待 PLAN"), vec!["BUILD".to_owned()]),
+            "the event late {late}"
+        );
+    }
+    Ok(())
+}
+
+/// R53: BUILD, PLAN asked for (event 2), BUILD asked for again (event 3). The answer of 3 comes before that event: BUILD is
+/// said alone, and AUTO is next.
+#[test]
+fn test_010_02_a_request_back_to_the_mode_in_effect_leaves_that_mode_alone() -> R {
+    let first = answer(1, "BUILD", "进行中", &[], "1?", "claude");
+    let back = waiting(
+        answer(3, "BUILD", "进行中", &[], "1?", "claude"),
+        "BUILD",
+        3,
+    );
+    let plan = mode_event(2, "run.mode_change_pending", "BUILD", "PLAN");
+    for way in WAYS.into_iter().filter(|way| *way != Way::Window) {
+        let mut shell = Shell::attached(&first)?;
+        shell.installs(window(&first, Vec::new()))?;
+        shell.app.event(&plan);
+        assert_eq!(shell.sees().mode, says("BUILD · 待 PLAN"));
+        shell.comes(way, &back)?;
+        let seen = shell.sees().mode;
+        shell.submitted.clear();
+        shell.comes(Way::Cycle, &back)?;
+        assert_eq!(
+            (seen, shell.submitted),
+            (says("BUILD"), vec!["AUTO".to_owned()]),
+            "{way:?}"
+        );
+    }
+    Ok(())
+}
+
+/// One thing that reaches the client.
+#[derive(Debug, Clone, Copy)]
+enum Comes {
+    Window(i64),
+    Event(i64),
+    Refresh(i64),
+    /// The 202 of its own SetMode, committed at the first seq, with the watermark of the answer read after it.
+    Own(i64, Option<i64>),
+}
+
+/// The Run at BUILD at 40, then three mode events: whether each took effect or waits, and the mode.
+type Past = [(bool, &'static str); 3];
+
+/// The host's rule at `h`: the mode in effect, and the last request after the last change that took effect.
+fn at(past: &Past, h: i64) -> (&'static str, Option<(&'static str, i64)>) {
+    let (mut mode, mut waits) = ("BUILD", None);
+    for (seq, (changed, to)) in (41..=h).zip(*past) {
+        if changed {
+            (mode, waits) = (to, None);
+        } else {
+            waits = Some((to, seq));
+        }
+    }
+    (mode, waits)
+}
+
+fn answer_at(past: &Past, h: i64) -> Value {
+    let (mode, waits) = at(past, h);
+    let answer = answer(h, mode, "进行中", &[], "?", "claude");
+    match waits {
+        Some((to, seq)) => waiting(answer, to, seq),
+        None => answer,
+    }
+}
+
+/// Every way to put `one` and `other` each anywhere among `steps`, whose own order stays.
+fn among(steps: &[Comes], one: Comes, other: Comes) -> Vec<Vec<Comes>> {
+    let with = |steps: &[Comes], one: Comes| -> Vec<Vec<Comes>> {
+        (0..=steps.len())
+            .map(|n| [&steps[..n], &[one], &steps[n..]].concat())
+            .collect()
+    };
+    with(steps, one)
+        .iter()
+        .flat_map(|steps| with(steps, other))
+        .collect()
+}
+
+/// R54 (2): two clients' requests and one safe point (and a request back to the mode in effect), one window, the stream
+/// that goes on from it, a refresh's answer and the answer of the client's own request, in every order they can arrive in,
+/// of every watermark. After each step the mode, the waiting one and the next one are the host's at the highest seq known.
+#[test]
+fn test_010_02_every_order_of_arrival_shows_the_hosts_mode_at_the_newest_seq_known() -> R {
+    const PASTS: [Past; 4] = [
+        [(false, "PLAN"), (false, "AUTO"), (true, "AUTO")],
+        [(false, "AUTO"), (false, "PLAN"), (true, "PLAN")],
+        [(false, "PLAN"), (false, "BUILD"), (true, "BUILD")],
+        [(false, "PLAN"), (true, "PLAN"), (false, "AUTO")],
+    ];
+    let peer = Peer::new()?;
+    let dir = tempfile::tempdir()?;
+    let next = |mode: &str| match mode {
+        "PLAN" => "BUILD",
+        "BUILD" => "AUTO",
+        _ => "PLAN",
+    };
+    let (mut orders, mut steps_taken, mut wrong) = (0, 0, Vec::new());
+    for past in &PASTS {
+        let mode_events: Vec<Value> = (41..)
+            .zip(past)
+            .map(|(seq, (changed, to))| {
+                let kind = if *changed {
+                    "run.mode_changed"
+                } else {
+                    "run.mode_change_pending"
+                };
+                mode_event(seq, kind, at(past, seq - 1).0, to)
+            })
+            .collect();
+        let of = |seq: i64| &mode_events[usize::try_from(seq - 41).expect("a seq from 41 on")];
+        let answers: Vec<Value> = (40..=43).map(|h| answer_at(past, h)).collect();
+        let answer_of = |h: i64| &answers[usize::try_from(h - 40).expect("an H from 40 on")];
+        let own: Vec<Comes> = (41..=43)
+            .zip(past)
+            .filter(|(_, (changed, _))| !changed)
+            .flat_map(|(seq, _)| {
+                std::iter::once(None)
+                    .chain((seq..=43).map(Some))
+                    .map(move |read| Comes::Own(seq, read))
+            })
+            .collect();
+        for (reconnect, hw) in [false, true]
+            .into_iter()
+            .flat_map(|r| (40..=43).map(move |hw| (r, hw)))
+        {
+            let stream: Vec<Comes> = std::iter::once(Comes::Window(hw))
+                .chain((hw + 1..=43).map(Comes::Event))
+                .collect();
+            let orders_of = (40..=43)
+                .flat_map(|ha| own.iter().map(move |own| (Comes::Refresh(ha), *own)))
+                .flat_map(|(refresh, own)| among(&stream, refresh, own));
+            for order in orders_of {
+                orders += 1;
+                let mut app =
+                    App::new("p".into(), History::load(dir.path())).with_global_root(None);
+                app.attach("R", "进行中");
+                app.projection(answer_of(40));
+                app.mark_stale();
+                if reconnect {
+                    let before = event(39, "future.kind", json!({"summary":"before"}));
+                    app.install_window(window(answer_of(40), vec![before]));
+                }
+                let mut known = 40;
+                for (n, step) in order.iter().enumerate() {
+                    steps_taken += 1;
+                    match *step {
+                        Comes::Window(h) => {
+                            let events = (41..=h).map(|seq| of(seq).clone()).collect();
+                            app.install_window(window(answer_of(h), events));
+                            known = known.max(h);
+                        }
+                        Comes::Event(seq) => {
+                            app.event(of(seq));
+                            known = known.max(seq);
+                        }
+                        Comes::Refresh(h) => {
+                            crate::tui::take_run(&mut app, &peer.conn, answer_of(h));
+                            known = known.max(h);
+                        }
+                        Comes::Own(seq, read) => {
+                            let id = app.open_control("模式");
+                            let to = past[usize::try_from(seq - 41)?].1;
+                            let accepted = json!({"run_id":"R","command_id":format!("C{seq}"),"status":"ACCEPTED"});
+                            let run = read.map(|h| answer_of(h).clone());
+                            set_mode(&mut app, &peer.conn, &id, to, Some(Ok(accepted)), run);
+                            known = known.max(read.unwrap_or_default());
+                        }
+                    }
+                    let (mode, waits) = at(past, known);
+                    let waits = waits.map(|(to, _)| to);
+                    let label = match waits.filter(|to| *to != mode) {
+                        Some(to) => format!("{mode} · 待 {to}"),
+                        None => mode.to_owned(),
+                    };
+                    let is = (label.as_str(), mode, next(waits.unwrap_or(mode)));
+                    let (seen, target) = (app.mode_label(), app.next_mode());
+                    let seen = (seen.as_str(), app.mode(), target.as_str());
+                    if seen != is {
+                        wrong.push(format!(
+                            "{past:?}, reconnect {reconnect}, {order:?}, step {n}: {seen:?}, not {is:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {steps_taken} steps in {orders} orders are wrong, the first of them:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(8)].join("\n")
+    );
+    assert_eq!(
+        (orders, steps_taken),
+        (14_688, 74_736),
+        "the orders there are"
+    );
     Ok(())
 }

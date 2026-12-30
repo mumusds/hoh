@@ -183,7 +183,6 @@ pub(super) struct Window {
     pub(super) events: Vec<Value>,
     pub(super) older: bool,
     pub(super) bindings: Vec<Binding>,
-    pub(super) mode: Option<Value>,
     pub(super) inputs: Option<(usize, InputsPage)>,
 }
 
@@ -202,7 +201,6 @@ impl Window {
                 })
                 .sum::<usize>()
             + self.events.iter().map(size).sum::<usize>()
-            + self.mode.as_ref().map_or(0, size)
             + self.inputs.as_ref().map_or(0, |(_, p)| {
                 p.items.len() * std::mem::size_of::<hoh_core::persistence::InputStateItem>()
                     + serde_json::to_vec(p).map_or(0, |v| v.len())
@@ -389,14 +387,6 @@ fn tail(get: Get<'_>, run: &str, snapshot: &Value, h: i64) -> Result<Window, Fai
         }
     }
     events.reverse();
-    let mode = read_events(
-        get,
-        run,
-        h,
-        "order=desc&limit=1&kinds=run.mode_changed,run.mode_change_pending",
-    )?["items"]
-        .get(0)
-        .cloned();
     let reference = &snapshot["projection"]["ui"]["input_states"][0];
     let inputs = if reference.is_object() {
         if reference["run_id"] != run || reference["watermark"] != h {
@@ -416,7 +406,6 @@ fn tail(get: Get<'_>, run: &str, snapshot: &Value, h: i64) -> Result<Window, Fai
         older: next.is_some(),
         bindings: active_attempts(get, run, snapshot, h)?,
         events,
-        mode,
         inputs,
     })
 }
