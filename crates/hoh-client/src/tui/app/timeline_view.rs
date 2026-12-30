@@ -26,6 +26,7 @@ pub(super) struct State {
     query: TimelineQuery,
     /// Only a successful answer replaces the visible filter and page.
     requested_range: Option<TimelineRange>,
+    /// Why the last range was refused: until the next range, another level, R or another Run.
     range_error: Option<String>,
     fold: TimelineFold,
     blocks: RefCell<BlockState>,
@@ -687,6 +688,8 @@ impl App {
             Ok(fold) => fold,
             Err(error) if range_change => {
                 self.timeline.range_error = Some(super::super::fold::visible(&error));
+                // What went along with the range is still to be read: a level chosen meanwhile, a refresh.
+                self.timeline.pending = true;
                 return;
             }
             Err(error) => {
@@ -695,7 +698,6 @@ impl App {
             }
         };
         self.timeline.error = None;
-        self.timeline.range_error = None;
         if range_change {
             self.timeline.query = query.clone();
             self.timeline.choose = true;
@@ -833,6 +835,7 @@ impl App {
             KeyCode::Char('R') => {
                 self.timeline.query.set_seek(None);
                 self.timeline.pending = true;
+                self.timeline.range_error = None;
             }
             KeyCode::Char('g') => self.open_range(self.timeline.query.range),
             KeyCode::Char('G') => self.request_range(TimelineRange::default()),
@@ -916,6 +919,7 @@ impl App {
         self.timeline.choose = true;
         self.timeline.pending = true;
         self.timeline.error = None;
+        self.timeline.range_error = None;
         self.return_to_end();
     }
 
