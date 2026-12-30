@@ -32,7 +32,7 @@ impl GetRunPort {
         let wanted = run_id.clone();
         match read(&self.shared, move |r| r.run_projection(&wanted)).await {
             Ok(Some(projection)) => {
-                let (_, _, _, _, _, _, _, _, _, _, _, _, _, live, _, _, _) = &projection;
+                let (_, _, _, _, _, _, _, _, _, _, _, _, _, live, _, _, _, _) = &projection;
                 // The projection determines which held proofs still belong to a live attempt at H.
                 // This book is in memory; consulting it does not perform another database read.
                 let proof_held = self

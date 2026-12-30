@@ -706,8 +706,8 @@ fn template_cases(b: &str) {
             "all_entry_twice",
             mutate(
                 b,
-                "const ALL: [RouteSql; 12] = [\n        RouteSql::Watermark,",
-                "const ALL: [RouteSql; 13] = [\n        RouteSql::Watermark,\n        RouteSql::Watermark,",
+                "const ALL: [RouteSql; 13] = [\n        RouteSql::Watermark,",
+                "const ALL: [RouteSql; 14] = [\n        RouteSql::Watermark,\n        RouteSql::Watermark,",
             ),
         ),
         (
@@ -780,8 +780,8 @@ fn template_cases(b: &str) {
                 &mutate(
                     &mutate(
                         &mutate(b, route_end, "    TaskRework,\n    H,\n}\n"),
-                        "const ALL: [RouteSql; 12] = [",
                         "const ALL: [RouteSql; 13] = [",
+                        "const ALL: [RouteSql; 14] = [",
                     ),
                     "        RouteSql::TaskRework,\n    ];",
                     "        RouteSql::TaskRework,\n        RouteSql::H,\n    ];",

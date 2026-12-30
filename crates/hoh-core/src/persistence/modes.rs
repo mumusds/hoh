@@ -1,6 +1,8 @@
 //! SetMode and its durable safe point (REQ-007; ADR-036).
 
 use super::commands::SubmitCommand;
+use super::query_sql::read_sql::RouteSql;
+use super::read_handle::RouteReads;
 use super::writer::{self, Change, Commit, Ctx, Entity, Intent, NewEvent, StateCas};
 use super::{PersistError, sqlite_error};
 use crate::lifecycle::Lifecycle as _;
@@ -8,18 +10,38 @@ use crate::protocol::{Mode, RunState};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
-/// The latest pending command, unless a later change already fulfilled it.
-pub(super) fn pending(conn: &Connection, run: &str) -> Result<Option<Value>, PersistError> {
-    let raw: Option<String> = conn.query_row(
-        "SELECT payload_json FROM events WHERE run_id = ?1 AND kind = 'run.mode_change_pending' \
-         AND seq > (SELECT coalesce(max(seq), 0) FROM events WHERE run_id = ?1 AND kind = 'run.mode_changed') \
-         ORDER BY seq DESC LIMIT 1", params![run], |r| r.get(0),
-    ).optional().map_err(sqlite_error)?;
-    raw.map(|s| {
-        serde_json::from_str(&s)
+/// The latest pending command, unless a later change already fulfilled it: its event's seq and payload. The one text of
+/// the rule, for the writers' transactions and for getRun's ([`shown`]).
+pub(super) fn pending(
+    db: &dyn RouteReads,
+    run: &str,
+) -> Result<Option<(i64, Value)>, PersistError> {
+    let mut statement = db.registered(RouteSql::ModePending)?;
+    let last: Option<(i64, String)> = statement
+        .query_row(params![run], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(sqlite_error)?;
+    last.map(|(seq, payload)| {
+        serde_json::from_str(&payload)
+            .map(|payload| (seq, payload))
             .map_err(|e| PersistError::IntegrityViolation(format!("pending mode of {run}: {e}")))
     })
     .transpose()
+}
+
+/// getRun's `projection.mode_pending` (docs/adr/ADR-036.md): the mode the run waits for and the seq of the event that asked
+/// for it, or null. In a state [`step`] never leaves nothing takes effect any more, so nothing waits: the same
+/// `is_terminal` decides both.
+pub(super) fn shown(
+    db: &dyn RouteReads,
+    (run, state): (String, String),
+) -> Result<Value, PersistError> {
+    let asked = pending(db, &run)?;
+    let ended = writer::parse::<RunState>(&state)?.is_terminal();
+    Ok(match asked {
+        Some((seq, asked)) if !ended => json!({"to": asked["to"], "seq": seq}),
+        _ => Value::Null,
+    })
 }
 
 fn writing(conn: &Connection, run: &str) -> Result<bool, PersistError> {
@@ -135,7 +157,7 @@ fn change(
 
 pub(super) fn step(conn: &mut Connection, run: &str, ctx: &Ctx<'_>) -> Result<bool, PersistError> {
     let tx = writer::begin(conn, ctx)?;
-    let Some(pending) = pending(&tx, run)? else {
+    let Some((_, pending)) = pending(&tx, run)? else {
         return Ok(false);
     };
     let row = super::commands::snapshot_rows(&tx, run)?

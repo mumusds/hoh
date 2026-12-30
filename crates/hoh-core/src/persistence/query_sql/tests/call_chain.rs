@@ -1942,6 +1942,7 @@ const GET_RUN_READ_FUNCTIONS: &[&str] = &[
     "handover::first_input_pending",
     "issues::issues",
     "issues::world",
+    "modes::pending",
     "questions::asked_seq",
     "questions::commander",
     "questions::open",

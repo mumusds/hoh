@@ -987,6 +987,7 @@ pub type RunProjection = (
     crate::verification::requirement_progress::RequirementProgress,
     crate::verification::activity_view::ActivityView,
     super::status_projection::StatusView,
+    serde_json::Value,
 );
 
 /// An attempt that runs for a running task under its role's present binding, as getRun shows it at its watermark
@@ -1105,6 +1106,8 @@ pub(super) fn run_projection(
         super::activity_projection::load(tx, run_id, watermark, &ui.index_status, &team)?;
     // CR-028 statusline/status-page facts (AC-014-01, AC-014-03, AC-011-04). Same read.
     let status = super::status_projection::load(tx, run_id, &run.project_id, watermark)?;
+    // The change of mode it waits for (docs/adr/ADR-036.md), in the same read as its mode and the watermark.
+    let mode_pending = tx.route((run_id.to_owned(), run.state.clone()), super::modes::shown)?;
     Ok::<_, PersistError>(Some((
         run,
         team,
@@ -1123,6 +1126,7 @@ pub(super) fn run_projection(
         progress,
         activity,
         status,
+        mode_pending,
     )))
 }
 

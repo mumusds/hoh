@@ -118,6 +118,7 @@ pub(in crate::persistence) enum RouteSql {
     TaskWinnerAtH,
     TaskStateAtH,
     ImmutableTaskMeta,
+    ModePending,
     TaskWorkOf,
     TaskRework,
 }
@@ -631,7 +632,7 @@ impl ReadSql {
 }
 
 impl RouteSql {
-    pub(in crate::persistence) const ALL: [RouteSql; 12] = [
+    pub(in crate::persistence) const ALL: [RouteSql; 13] = [
         RouteSql::Watermark,
         RouteSql::UiRunSpec,
         RouteSql::ServingGeneration,
@@ -642,6 +643,7 @@ impl RouteSql {
         RouteSql::TaskWinnerAtH,
         RouteSql::TaskStateAtH,
         RouteSql::ImmutableTaskMeta,
+        RouteSql::ModePending,
         RouteSql::TaskWorkOf,
         RouteSql::TaskRework,
     ];
@@ -658,6 +660,7 @@ impl RouteSql {
             RouteSql::TaskWinnerAtH => StmtId::TaskWinnerAtH,
             RouteSql::TaskStateAtH => StmtId::TaskStateAtH,
             RouteSql::ImmutableTaskMeta => StmtId::ImmutableTaskMeta,
+            RouteSql::ModePending => StmtId::ModePending,
             RouteSql::TaskWorkOf => StmtId::TaskWorkOf,
             RouteSql::TaskRework => StmtId::TaskRework,
         }

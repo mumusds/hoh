@@ -143,6 +143,7 @@ pub(super) enum StmtId {
 
     SpecReviewDue,
     DraftRevisionInput,
+    ModePending,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -352,6 +353,21 @@ fn fixed_paths() -> Vec<AccessPath> {
             equality_keys: &["rowid"],
             searches: &["SEARCH events USING INTEGER PRIMARY KEY (rowid=?)"],
             bound: "One primary-key lookup in the page snapshot",
+        },
+        AccessPath {
+            id: StmtId::ModePending,
+            sql: "SELECT seq, payload_json FROM events INDEXED BY events_run_kind \
+                WHERE run_id = ?1 AND kind = 'run.mode_change_pending' \
+                AND seq > (SELECT coalesce(max(seq), 0) FROM events INDEXED BY events_run_kind \
+                WHERE run_id = ?1 AND kind = 'run.mode_changed') ORDER BY seq DESC LIMIT 1".into(),
+            purpose: "The change of mode a run waits for (ADR-036)",
+            indexes: &["events_run_kind"],
+            equality_keys: &["run_id", "kind"],
+            searches: &[
+                "SEARCH events USING INDEX events_run_kind (run_id=? AND kind=? AND seq>?)",
+                "SEARCH events USING COVERING INDEX events_run_kind (run_id=? AND kind=?)",
+            ],
+            bound: "One run and kind: the last changed seq, then the last pending one after it; LIMIT 1",
         },
         AccessPath { id: StmtId::RunExists, sql: "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id=?1)".into(), purpose: "Run existence", indexes: &["sqlite_autoindex_runs_1"], equality_keys: &["run_id"], searches: &["SEARCH runs USING COVERING INDEX sqlite_autoindex_runs_1 (run_id=?)"], bound: "One unique run_id" },
         AccessPath { id: StmtId::IterationRange, sql: "SELECT run_id,close_seq FROM ui_iteration_ranges WHERE generation=?1 AND iteration_key=?2".into(), purpose: "Iteration interval", indexes: &["sqlite_autoindex_ui_iteration_ranges_2"], equality_keys: &["generation", "iteration_key"], searches: &["SEARCH ui_iteration_ranges USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?)"], bound: "One unique generation/iteration_key" },

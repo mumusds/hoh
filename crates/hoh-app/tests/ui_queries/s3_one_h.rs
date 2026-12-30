@@ -758,6 +758,9 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
                     json!({"run_id": run, "commands": [{"command": "cargo test", "incomplete": true}]})),
                 event(&host, &run, "s3fix3-team".to_owned(), ProducedEventKind::TeamConfigured,
                     json!({"team_revision": 1})),
+                // A change of mode asked for after H (the writer's attempt runs on, so it waits).
+                event(&host, &run, "s3fix3-mode".to_owned(), ProducedEventKind::RunModeChangePending,
+                    json!({"from": "BUILD", "to": "PLAN", "command_id": "s3fix3-mode"})),
             ];
             // The live run turns COMPLETED after H through the writer's own run.result, so the
             // baseline of every later H names it (CR-046 D3); getRun at H must not see it.
@@ -787,6 +790,8 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
         for (key, value) in expected.as_object().ok_or("fixture UI object")? {
             assert_ne!(at(&after, &format!("/projection/ui/{key}")), Some(value), "fixture must change {key} at {point:?}: {after}");
         }
+        assert_eq!(at(&at_h, "/projection/mode_pending"), Some(&Value::Null), "nothing waits at H: {at_h}");
+        assert_eq!(at(&after, "/projection/mode_pending/to"), Some(&json!("PLAN")), "the change waits after H: {after}");
         // Exact equality (DC-CR046f item 3): the whole answer is the quiescent answer at H, as the
         // hugging oracle judges it; its watermark and projection.ui are the independent oracle's.
         let mut failures = Vec::new();
@@ -1247,6 +1252,10 @@ const READ_SQL_SNAPSHOT: &[(&str, &str)] = &[
         "SELECT run_id,role,writer,kind,created_seq FROM tasks WHERE task_id=?1",
     ),
     (
+        "ModePending",
+        "SELECT seq, payload_json FROM events INDEXED BY events_run_kind WHERE run_id = ?1 AND kind = 'run.mode_change_pending' AND seq > (SELECT coalesce(max(seq), 0) FROM events INDEXED BY events_run_kind WHERE run_id = ?1 AND kind = 'run.mode_changed') ORDER BY seq DESC LIMIT 1",
+    ),
+    (
         "ServingGeneration",
         "SELECT generation,indexed_through,target_watermark,index_ready FROM ui_index_generations INDEXED BY ui_one_active_generation WHERE active=1 AND index_ready=1 AND access_version=5",
     ),
@@ -1476,6 +1485,7 @@ const OUTSIDE_INVENTORY: &[(&str, &str)] = &[
     ("commands.rs snapshot_rows", "RunSnapshot"),
     ("context.rs reverification", "ResourceLatest"),
     ("decide.rs answered", "ResourceLatest"),
+    ("modes.rs pending", "ModePending"),
     ("modes.rs pending", "ResourceLatest"),
     ("resources.rs latest", "ResourceLatest"),
     ("staffing.rs exclusions_of", "ResourceLatest"),
@@ -2911,6 +2921,12 @@ const COMPONENTS: &[Component] = &[
         post: "PLAN",
     },
     Component {
+        at: "/projection/mode_pending",
+        reads: "modes::shown (events: the run's mode events)",
+        pre: "a run.mode_change_pending (PLAN) event committed",
+        post: "its target rewritten in place",
+    },
+    Component {
         at: "/projection/resume_state",
         reads: "the run row",
         pre: "RUNNING",
@@ -3480,6 +3496,13 @@ async fn b_pre_write(host: &Host, db: &Path, f: &OneH) -> R {
             ProducedEventKind::AttemptTracking,
             json!({"attempt_id": "s3fix3-att", "tracking": "proc", "reason": "cr046e-pre"}),
         ),
+        event(
+            host,
+            run,
+            "cr046e-mode".to_owned(),
+            ProducedEventKind::RunModeChangePending,
+            json!({"from": "BUILD", "to": "PLAN", "command_id": "cr046e-mode"}),
+        ),
     ];
     let cas = vec![StateCas {
         id: live.clone(),
@@ -3583,6 +3606,7 @@ fn b_post_in_place(host: &Host, db: &Path, f: &OneH, generation: i64, h: i64) ->
          UPDATE ui_event_index SET kind='cr046e.post'
            WHERE generation={generation} AND seq=(SELECT seq FROM events WHERE event_id='{DECOY_REWORK}');
          UPDATE events SET payload_json=json_set(payload_json,'$.reason','cr046e-post') WHERE event_id='cr046e-tracking';
+         UPDATE events SET payload_json=json_set(payload_json,'$.to','AUTO') WHERE event_id='cr046e-mode';
          COMMIT;",
         project = host.project_id, sha_c = "c".repeat(64), commit = "9".repeat(40), head = "8".repeat(40),
         baseline = child_id(run, "baseline"), below = h - 1,
