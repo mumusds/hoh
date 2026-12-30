@@ -1,31 +1,16 @@
 //! AC-016-03, real PTY/client/host with T07's scripted-agent harness (product, not live).
+use super::evidence::{self, assert, assert_eq};
 use super::*;
 
 fn shown(client: &Client) -> R<String> {
-    let screen = pty::snapshot(&client.pty.output(), ROWS, COLS)?;
-    if let Some(root) = std::env::var_os("HOH_S1_EVIDENCE") {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let at = PathBuf::from(root).join(&client.label);
-        std::fs::create_dir_all(&at)?;
-        std::fs::write(
-            at.join(format!(
-                "screen-{:04}.txt",
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            )),
-            &screen,
-        )?;
-    }
-    Ok(screen)
+    client.looked(ROWS, COLS)
 }
 
 /// Read-only product facts beside the raw PTY stream, never live-agent evidence.
 fn audit(fixture: &Fixture, phase: &str) -> R {
-    let Some(root) = std::env::var_os("HOH_S1_EVIDENCE") else {
+    if !evidence::recording("TEST-016-03") {
         return Ok(());
-    };
-    let at = PathBuf::from(root).join("checkpoints");
-    std::fs::create_dir_all(&at)?;
+    }
     let run = quote(&fixture.run);
     let facts = json!({
         "phase": phase, "source": "product-client-host/scripted-agent-fixture", "run_id": fixture.run,
@@ -36,10 +21,7 @@ fn audit(fixture: &Fixture, phase: &str) -> R {
         "run_snapshot": fixture.world.query(&format!("SELECT config_snapshot_json FROM runs WHERE run_id={run}"))?,
         "config_text": std::fs::read_to_string(fixture.world.project().join(hoh_core::config::FILE))?
     });
-    std::fs::write(
-        at.join(format!("{phase}.json")),
-        serde_json::to_vec_pretty(&facts)?,
-    )?;
+    evidence::file(&format!("{phase}.json"), serde_json::to_vec_pretty(&facts)?);
     Ok(())
 }
 
@@ -85,6 +67,12 @@ fn bind(client: &mut Client, shortcut: &[u8], line: &str) -> R {
 
 #[allow(dead_code)] // Registered by tui_pty; the shared keyboard module also compiles in tui_matrix.
 pub(crate) fn test_016_03_keys_completion_focus_save_restart_restore() -> R {
+    let case = evidence::case(
+        "TEST-016-03",
+        "keyboard",
+        "keys_completion_focus_save_restart_restore",
+        "product",
+    );
     let fixture = Fixture::with_ui(
         "# UI comment preserved\n[ui]\nmouse = false\nmode_cycle = ['BUILD','PLAN']\n[budget]\nmax_iterations = 100\n",
     )?;
@@ -199,11 +187,17 @@ pub(crate) fn test_016_03_keys_completion_focus_save_restart_restore() -> R {
     client.no_bound_commands()?;
     fixture.untouched()?;
     client.close()?;
-    Ok(())
+    Ok(case.done()?)
 }
 
 #[allow(dead_code)] // Registered by tui_pty; the shared keyboard module also compiles in tui_matrix.
 pub(crate) fn test_016_03_mode_order_and_ui_saves_preserve_host_identity() -> R {
+    let case = evidence::case(
+        "TEST-016-03",
+        "keyboard",
+        "mode_order_and_ui_saves_preserve_host_identity",
+        "product",
+    );
     let fixture = Fixture::with_ui(
         "# mode order preserved\n[ui]\nmouse = false\nmode_cycle = ['BUILD','PLAN']\n[budget]\nmax_iterations = 100\n",
     )?;
@@ -213,12 +207,12 @@ pub(crate) fn test_016_03_mode_order_and_ui_saves_preserve_host_identity() -> R 
         "SELECT a.attempt_id,a.role_epoch,a.config_revision FROM attempts a JOIN tasks t ON t.task_id=a.task_id WHERE t.run_id={} AND t.role='developer' ORDER BY a.attempt_id",
         quote(&fixture.run)
     );
-    let identity = fixture.world.rows(&identity_sql)?;
+    let identity = fixture.rows(&identity_sql)?;
     let roles_sql = format!(
         "SELECT role,role_epoch,config_revision FROM role_bindings WHERE run_id={} ORDER BY role",
         quote(&fixture.run)
     );
-    let roles = fixture.world.rows(&roles_sql)?;
+    let roles = fixture.rows(&roles_sql)?;
     let snapshot_sql = format!(
         "SELECT config_snapshot_json FROM runs WHERE run_id={}",
         quote(&fixture.run)
@@ -253,8 +247,8 @@ pub(crate) fn test_016_03_mode_order_and_ui_saves_preserve_host_identity() -> R 
             .query("SELECT max(revision) FROM team_revisions")?,
         revision
     );
-    assert_eq!(fixture.world.rows(&identity_sql)?, identity);
-    assert_eq!(fixture.world.rows(&roles_sql)?, roles);
+    assert_eq!(fixture.rows(&identity_sql)?, identity);
+    assert_eq!(fixture.rows(&roles_sql)?, roles);
     assert_eq!(fixture.world.query(&snapshot_sql)?, snapshot);
     audit(&fixture, "host-after-save-sync")?;
     client.close()?;
@@ -303,8 +297,8 @@ pub(crate) fn test_016_03_mode_order_and_ui_saves_preserve_host_identity() -> R 
             .query("SELECT max(revision) FROM team_revisions")?,
         revision
     );
-    assert_eq!(fixture.world.rows(&identity_sql)?, identity);
-    assert_eq!(fixture.world.rows(&roles_sql)?, roles);
+    assert_eq!(fixture.rows(&identity_sql)?, identity);
+    assert_eq!(fixture.rows(&roles_sql)?, roles);
     assert_eq!(fixture.world.query(&snapshot_sql)?, snapshot);
     assert_eq!(
         fixture.world.query(
@@ -316,5 +310,5 @@ pub(crate) fn test_016_03_mode_order_and_ui_saves_preserve_host_identity() -> R 
     client.send(b"\x10")?;
     assert!(shown(&client)?.contains("命令面板"));
     client.close()?;
-    Ok(())
+    Ok(case.done()?)
 }

@@ -5,6 +5,7 @@
 //! the first byte of the diagnostic the product writes, and refuses anything between the final
 //! cursor show and that byte.
 
+use super::keyboard::evidence::{self, fail_if, fail_ne};
 use super::pty::{self, Hoh, Pty, R, exit_within, spawn_in};
 use super::{Project, hosts_of};
 use rustix::process::Signal;
@@ -203,9 +204,7 @@ fn write_seed(pty: &Pty, bytes: &[u8], echo_off: bool) -> R {
         .stderr(pty.stdio()?)
         .spawn()?;
     let status = child.wait()?;
-    if !status.success() {
-        return Err(format!("seed writer exited {status}").into());
-    }
+    fail_if!(!status.success(), format!("seed writer exited {status}"));
     Ok(())
 }
 
@@ -223,6 +222,9 @@ fn wait_marker(pty: &Pty, marker: &str) -> R<usize> {
 }
 
 fn mouse_config(project: &Path) -> R {
+    evidence::input(format!(
+        "a project with [ui] mouse = true, a terminal of {ROWS} rows and {COLS} columns"
+    ));
     let dir = project.join(".hoh");
     std::fs::create_dir_all(&dir)?;
     // A present file must name this release. `mouse = true` is also the default; the file makes
@@ -257,6 +259,10 @@ impl Held {
         wait_marker(&pty, marker)?;
         let seed_len = pty.output().len();
         let entry_stty = pty.stty()?;
+        evidence::action(format!(
+            "hoh started, hooks {:?}",
+            env.iter().map(|(name, _)| name).collect::<Vec<_>>()
+        ));
         let child = spawn_in(&pty, project.path(), home.path(), &[], env)?;
         Ok(Held {
             child,
@@ -270,6 +276,32 @@ impl Held {
     }
 }
 
+/// What the case leaves: every byte of the terminal, the seed's first, and its screen then; taken before the host is
+/// stopped, whose token must be in no record.
+fn keep(pty: &Pty, project: &Path, label: &str, seed_len: usize) -> R {
+    if !evidence::recording("") {
+        return Ok(());
+    }
+    if let Ok(info) = std::fs::read(project.join(".hoh/host.json")) {
+        let info: serde_json::Value = serde_json::from_slice(&info)?;
+        evidence::secret(info["token"].as_str().unwrap_or_default());
+    }
+    let out = pty.output();
+    let screen = parser(&out)?.screen().clone();
+    let (row, col) = screen.cursor_position();
+    let at =
+        serde_json::json!({"cursor": [row, col], "pty_bytes": out.len(), "seed_bytes": seed_len});
+    evidence::screen(label, &grid(&screen).join("\n"), at);
+    evidence::file(&format!("{label}.pty.bin"), out);
+    Ok(())
+}
+
+impl Held {
+    fn keep(&self, label: &str) -> R {
+        keep(&self.pty, self.project.path(), label, self.seed_len)
+    }
+}
+
 fn hoh_bytes(held: &Held) -> Vec<u8> {
     let out = held.pty.output();
     out.get(held.seed_len..).unwrap_or_default().to_vec()
@@ -279,22 +311,24 @@ fn assert_one_leave(hoh: &[u8]) -> R<Vec<Mode>> {
     let modes = modes_of(hoh);
     let enters = count_mode(&modes, 1049, true);
     let leaves = count_mode(&modes, 1049, false);
-    if enters != 1 || leaves != 1 {
-        return Err(format!("1049h={enters} 1049l={leaves}, want one pair").into());
-    }
-    if count_mode(&modes, 1047, true) != 0 || count_mode(&modes, 1047, false) != 0 {
-        return Err("1047 was sent".into());
-    }
+    fail_if!(
+        enters != 1 || leaves != 1,
+        format!("1049h={enters} 1049l={leaves}, want one pair")
+    );
+    fail_if!(
+        count_mode(&modes, 1047, true) != 0 || count_mode(&modes, 1047, false) != 0,
+        "1047 was sent"
+    );
     let first_enter = modes
         .iter()
         .find(|m| m.mode == 1049 && m.high)
         .ok_or("1049h")?;
-    if modes
-        .iter()
-        .any(|m| m.mode == 1049 && !m.high && m.end <= first_enter.end)
-    {
-        return Err("1049l was sent before this instance's 1049h".into());
-    }
+    fail_if!(
+        modes
+            .iter()
+            .any(|m| m.mode == 1049 && !m.high && m.end <= first_enter.end),
+        "1049l was sent before this instance's 1049h"
+    );
     Ok(modes)
 }
 
@@ -303,21 +337,20 @@ fn assert_one_leave(hoh: &[u8]) -> R<Vec<Mode>> {
 fn assert_exact_start_reset(hoh: &[u8]) -> R<()> {
     let marker = b"\x1b[?1049h";
     let enter = find_slice(hoh, marker).ok_or("this instance never sent 1049h")?;
-    if &hoh[..enter] != START_RESET {
-        return Err(format!(
+    fail_ne!(
+        &hoh[..enter],
+        START_RESET,
+        format!(
             "bytes before the first 1049h were {:?}, want exactly {:?}",
             String::from_utf8_lossy(&hoh[..enter]),
             String::from_utf8_lossy(START_RESET)
         )
-        .into());
-    }
+    );
     Ok(())
 }
 
 fn assert_mouse_paired(modes: &[Mode]) -> R<()> {
-    if count_mode(modes, 1003, true) != 0 {
-        return Err("1003h was enabled".into());
-    }
+    fail_ne!(count_mode(modes, 1003, true), 0, "1003h was enabled");
     for (mode, high, n) in [
         (1000u16, true, 1usize),
         (1002, true, 1),
@@ -330,13 +363,14 @@ fn assert_mouse_paired(modes: &[Mode]) -> R<()> {
         (2004, false, 2),
     ] {
         let got = count_mode(modes, mode, high);
-        if got != n {
-            return Err(format!(
+        fail_ne!(
+            got,
+            n,
+            format!(
                 "mode {mode}{} count {got}, want {n}",
                 if high { "h" } else { "l" }
             )
-            .into());
-        }
+        );
     }
     let enter = modes
         .iter()
@@ -347,36 +381,33 @@ fn assert_mouse_paired(modes: &[Mode]) -> R<()> {
             .iter()
             .find(|m| m.mode == mode && m.high)
             .ok_or(format!("{mode}h missing"))?;
-        if on.end <= enter.end {
-            return Err(format!("{mode}h was not after 1049h").into());
-        }
+        fail_if!(on.end <= enter.end, format!("{mode}h was not after 1049h"));
         let off_after = modes
             .iter()
             .any(|m| m.mode == mode && !m.high && m.end > on.end);
-        if !off_after {
-            return Err(format!("{mode}h has no later {mode}l").into());
-        }
+        fail_if!(!off_after, format!("{mode}h has no later {mode}l"));
     }
     Ok(())
 }
 
 fn assert_terminal_idle(bytes: &[u8]) -> R<()> {
     let screen = parser(bytes)?.screen().clone();
-    if screen.hide_cursor() {
-        return Err("the cursor is hidden".into());
-    }
-    if screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None {
-        return Err(format!("mouse mode {:?}", screen.mouse_protocol_mode()).into());
-    }
-    if screen.mouse_protocol_encoding() != vt100::MouseProtocolEncoding::Default {
-        return Err(format!("mouse encoding {:?}", screen.mouse_protocol_encoding()).into());
-    }
-    if screen.bracketed_paste() {
-        return Err("bracketed paste is still on".into());
-    }
-    if screen.alternate_screen() {
-        return Err("still on the alternate screen at the teardown cutoff".into());
-    }
+    fail_if!(screen.hide_cursor(), "the cursor is hidden");
+    fail_ne!(
+        screen.mouse_protocol_mode(),
+        vt100::MouseProtocolMode::None,
+        format!("mouse mode {:?}", screen.mouse_protocol_mode())
+    );
+    fail_ne!(
+        screen.mouse_protocol_encoding(),
+        vt100::MouseProtocolEncoding::Default,
+        format!("mouse encoding {:?}", screen.mouse_protocol_encoding())
+    );
+    fail_if!(screen.bracketed_paste(), "bracketed paste is still on");
+    fail_if!(
+        screen.alternate_screen(),
+        "still on the alternate screen at the teardown cutoff"
+    );
     Ok(())
 }
 
@@ -387,10 +418,12 @@ fn assert_round_trip(full: &[u8], seed_len: usize, sample: &[u8]) -> R<()> {
     let after = parser(&joined)?;
     let (brow, bcol) = before.screen().cursor_position();
     let (arow, acol) = after.screen().cursor_position();
-    if (brow, bcol) != (CURSOR_CUP_ROW - 1, CURSOR_CUP_COL - 1) {
-        return Err(format!("baseline cursor {brow},{bcol} is not row r col c").into());
-    }
-    if (arow, acol) != (brow, bcol) {
+    fail_ne!(
+        (brow, bcol),
+        (CURSOR_CUP_ROW - 1, CURSOR_CUP_COL - 1),
+        format!("baseline cursor {brow},{bcol} is not row r col c")
+    );
+    fail_ne!((arow, acol), (brow, bcol), {
         let tail = sample
             .windows(SHOW_CURSOR.len())
             .rposition(|w| w == SHOW_CURSOR)
@@ -398,29 +431,31 @@ fn assert_round_trip(full: &[u8], seed_len: usize, sample: &[u8]) -> R<()> {
             .unwrap_or(sample);
         let end = &sample[sample.len().saturating_sub(48)..];
         let end_hex: String = end.iter().map(|b| format!("\\x{b:02x}")).collect();
-        return Err(format!(
+        format!(
             "cursor after teardown is {arow},{acol}, baseline {brow},{bcol}, tail {:?}, end {end_hex}",
             String::from_utf8_lossy(tail)
         )
-        .into());
-    }
+    });
     let left = grid(before.screen());
     let right = grid(after.screen());
-    if left != right {
-        return Err(format!("primary rows differ\nbefore:\n{left:?}\nafter:\n{right:?}").into());
-    }
+    fail_ne!(
+        left,
+        right,
+        format!("primary rows differ\nbefore:\n{left:?}\nafter:\n{right:?}")
+    );
     Ok(())
 }
 
 fn assert_stty(held: &Held) -> R<()> {
     let now = held.pty.stty()?;
-    if now != held.entry_stty {
-        return Err(format!(
+    fail_ne!(
+        now,
+        held.entry_stty,
+        format!(
             "stty after exit differs from entry\nentry {}\nnow   {now}",
             held.entry_stty
         )
-        .into());
-    }
+    );
     Ok(())
 }
 
@@ -430,9 +465,10 @@ fn release_hosts(project: &Project) -> R<()> {
     // path checks the listing after the stop, not only from Drop.
     super::stop_hosts(&path);
     let left = hosts_of(&path)?;
-    if !left.is_empty() {
-        return Err(format!("hoh __host leaked after stop: {left:?}").into());
-    }
+    fail_if!(
+        !left.is_empty(),
+        format!("hoh __host leaked after stop: {left:?}")
+    );
     Ok(())
 }
 
@@ -440,11 +476,13 @@ fn detach_and_wait(held: &mut Held) -> R<i32> {
     let from = held.pty.output().len();
     held.pty.wait_for("host 已连接", held.seed_len, WAIT)?;
     pty::in_poll(&held.child, WAIT)?;
+    evidence::bytes_action("keys", b"\x03");
     held.pty.send(b"\x03")?;
     held.pty.wait_for("脱离", from, WAIT).map_err(|e| {
         let screen = pty::snapshot(&held.pty.output(), ROWS, COLS).unwrap_or_default();
         format!("{e}\n{screen}")
     })?;
+    evidence::bytes_action("keys", b"\r");
     held.pty.send(b"\r")?;
     let status = exit_within(&mut held.child, WAIT)?;
     held.pty.drained(Duration::from_secs(2))?;
@@ -470,9 +508,10 @@ fn paint_sentinel(pty: &Pty) -> R<()> {
 fn assert_sentinel_visible(bytes: &[u8]) -> R<()> {
     let screen = parser(bytes)?.screen().clone();
     let text = screen.contents();
-    if !text.contains(SENTINEL) {
-        return Err(format!("the sentinel was swallowed\n{text}").into());
-    }
+    fail_if!(
+        !text.contains(SENTINEL),
+        format!("the sentinel was swallowed\n{text}")
+    );
     Ok(())
 }
 
@@ -500,9 +539,7 @@ fn finish_clean(decsc: bool) -> R<()> {
     let bytes = seed_bytes(decsc);
     let mut held = Held::open(&bytes, "S2ROW20-ECHO", false, &[])?;
     let code = detach_and_wait(&mut held)?;
-    if code != 0 {
-        return Err(format!("exit {code}, want 0").into());
-    }
+    fail_ne!(code, 0, format!("exit {code}, want 0"));
     // The sentinel is painted after these bytes, so the sample is the whole stream up to it.
     let full = held.pty.output();
     let hoh = hoh_bytes(&held);
@@ -512,35 +549,56 @@ fn finish_clean(decsc: bool) -> R<()> {
     assert_stty(&held)?;
     paint_sentinel(&held.pty)?;
     assert_sentinel_visible(&held.pty.output())?;
+    held.keep("clean")?;
     release_hosts(&held.project)?;
     Ok(())
 }
 
 #[test]
 fn test_015_04_clean_round_trip_resets_modes_before_alt_and_pairs_mouse() -> R {
-    finish_clean(false)
+    let case = evidence::case(
+        "TEST-015-04",
+        "direct",
+        "clean_round_trip_resets_modes_before_alt_and_pairs_mouse",
+        "product",
+    );
+    finish_clean(false)?;
+    Ok(case.done()?)
 }
 
 #[test]
 fn test_015_04_decsc_round_trip_keeps_row_r_and_column() -> R {
+    let case = evidence::case(
+        "TEST-015-04",
+        "direct",
+        "decsc_round_trip_keeps_row_r_and_column",
+        "product",
+    );
     // The saved row is not r. A start-reset `1049l` restores that saved cursor before our `1049h`
     // overwrites it, so the teardown cursor is no longer row r.
-    if SAVED_CUP_ROW == CURSOR_CUP_ROW {
-        return Err("the fixture saved the live row".into());
-    }
-    finish_clean(true)
+    fail_if!(
+        SAVED_CUP_ROW == CURSOR_CUP_ROW,
+        "the fixture saved the live row"
+    );
+    finish_clean(true)?;
+    Ok(case.done()?)
 }
 
 #[test]
 fn test_015_04_leftover_alt_resets_mouse_and_paste_only() -> R {
+    let case = evidence::case(
+        "TEST-015-04",
+        "direct",
+        "leftover_alt_resets_mouse_and_paste_only",
+        "product",
+    );
     let mut held = Held::open(&leftover_bytes(), "ALT-LEFTOVER-NOT-A-PROMISE", true, &[])?;
-    if held.entry_stty == held.original_stty {
-        return Err("the leftover seed did not change termios".into());
-    }
+    fail_if!(
+        held.entry_stty == held.original_stty,
+        "the leftover seed did not change termios"
+    );
     let code = detach_and_wait(&mut held)?;
-    if code != 0 {
-        return Err(format!("exit {code}, want 0").into());
-    }
+    fail_ne!(code, 0, format!("exit {code}, want 0"));
     let full = held.pty.output();
     let hoh = hoh_bytes(&held);
     // Not the seeded row-r fixture: the primary cursor is wherever the leftover process left it.
@@ -555,15 +613,18 @@ fn test_015_04_leftover_alt_resets_mouse_and_paste_only() -> R {
     assert_terminal_idle(&joined)?;
     // Entry termios, not the termios from before the leftover process.
     assert_stty(&held)?;
-    if held.pty.stty()? == held.original_stty {
-        return Err("exit restored termios from before the leftover process".into());
-    }
+    fail_if!(
+        held.pty.stty()? == held.original_stty,
+        "exit restored termios from before the leftover process"
+    );
     let text = parser(&joined)?.screen().contents();
-    if text.contains("ALT-LEFTOVER-NOT-A-PROMISE") {
-        return Err("the leftover alt text was treated as the restored primary screen".into());
-    }
+    fail_if!(
+        text.contains("ALT-LEFTOVER-NOT-A-PROMISE"),
+        "the leftover alt text was treated as the restored primary screen"
+    );
+    held.keep("leftover")?;
     release_hosts(&held.project)?;
-    Ok(())
+    Ok(case.done()?)
 }
 
 fn signal_exit(signal: Signal, want: i32) -> R<()> {
@@ -571,12 +632,15 @@ fn signal_exit(signal: Signal, want: i32) -> R<()> {
     let mut held = Held::open(&bytes, "S2ROW20-ECHO", false, &[])?;
     held.pty.wait_for("host 已连接", held.seed_len, WAIT)?;
     pty::in_poll(&held.child, WAIT)?;
+    evidence::action(format!("signal {signal:?}"));
     pty::signal(&held.child, signal)?;
     let status = exit_within(&mut held.child, WAIT)?;
     held.pty.drained(Duration::from_secs(2))?;
-    if status.code() != Some(want) {
-        return Err(format!("{signal:?} exit {:?}, want {want}", status.code()).into());
-    }
+    fail_ne!(
+        status.code(),
+        Some(want),
+        format!("{signal:?} exit {:?}, want {want}", status.code())
+    );
     let full = held.pty.output();
     let hoh = hoh_bytes(&held);
     // A signal prints no diagnostic. The sample is the whole stream and ends at the cursor show.
@@ -586,12 +650,19 @@ fn signal_exit(signal: Signal, want: i32) -> R<()> {
     assert_stty(&held)?;
     paint_sentinel(&held.pty)?;
     assert_sentinel_visible(&held.pty.output())?;
+    held.keep(&format!("{signal:?}"))?;
     release_hosts(&held.project)?;
     Ok(())
 }
 
 #[test]
 fn test_015_04_exit_codes_for_detach_signals_panic_and_io() -> R {
+    let case = evidence::case(
+        "TEST-015-04",
+        "direct",
+        "exit_codes_for_detach_signals_panic_and_io",
+        "product",
+    );
     // Detach is exit 0 inside the clean round-trip. Here: signals, panic 101, I/O 74.
     signal_exit(Signal::INT, 130)?;
     signal_exit(Signal::TERM, 143)?;
@@ -607,9 +678,7 @@ fn test_015_04_exit_codes_for_detach_signals_panic_and_io() -> R {
     held.pty
         .wait_for("HOH_DEBUG_TUI_PANIC", held.seed_len, WAIT)?;
     let code = wait_exit(&mut held)?;
-    if code != 101 {
-        return Err(format!("panic exit {code}, want 101").into());
-    }
+    fail_ne!(code, 101, format!("panic exit {code}, want 101"));
     let full = held.pty.output();
     let hoh = hoh_bytes(&held);
     let modes = assert_one_leave(&hoh)?;
@@ -618,9 +687,7 @@ fn test_015_04_exit_codes_for_detach_signals_panic_and_io() -> R {
         .find(|m| m.mode == 1049 && !m.high)
         .ok_or("1049l")?;
     let message = find_slice(&hoh, b"HOH_DEBUG_TUI_PANIC").ok_or("panic text missing")?;
-    if message < left.end {
-        return Err("panic text was written before 1049l".into());
-    }
+    fail_if!(message < left.end, "panic text was written before 1049l");
     // The panic hook writes a leading newline, then `thread '`. Raw mode is already off, so the
     // PTY turns that newline into CR LF. That CR is the diagnostic's first byte on the drained
     // stream (T07S2-300), not a byte of the teardown.
@@ -628,12 +695,14 @@ fn test_015_04_exit_codes_for_detach_signals_panic_and_io() -> R {
     // Pairing first: a cut frame that also leaves a second CAN still fails on 1006l (T07S2-200).
     assert_restored(&full, held.seed_len, sample).map_err(|e| format!("panic: {e}"))?;
     let screen = parser(&full)?.screen().contents();
-    if !screen.contains("HOH_DEBUG_TUI_PANIC") {
-        return Err(format!("panic text was swallowed\n{screen}").into());
-    }
+    fail_if!(
+        !screen.contains("HOH_DEBUG_TUI_PANIC"),
+        format!("panic text was swallowed\n{screen}")
+    );
     assert_stty(&held)?;
     paint_sentinel(&held.pty)?;
     assert_sentinel_visible(&held.pty.output())?;
+    held.keep("panic")?;
     release_hosts(&held.project)?;
 
     let bytes = seed_bytes(false);
@@ -644,26 +713,29 @@ fn test_015_04_exit_codes_for_detach_signals_panic_and_io() -> R {
         &[("HOH_DEBUG_TUI_INIT_FAIL", "1")],
     )?;
     let code = wait_exit(&mut held)?;
-    if code != 74 {
+    fail_ne!(code, 74, {
         let bytes = held.pty.output();
         let shown = String::from_utf8_lossy(&bytes);
-        return Err(format!("init-fail exit {code}, want 74\n{shown}").into());
-    }
+        format!("init-fail exit {code}, want 74\n{shown}")
+    });
     let full = held.pty.output();
     let hoh = hoh_bytes(&held);
-    if pty::squash(&hoh).contains("host已连接") {
-        return Err("init failed after the workspace was drawn".into());
-    }
+    fail_if!(
+        pty::squash(&hoh).contains("host已连接"),
+        "init failed after the workspace was drawn"
+    );
     let sample = sample_at_diagnostic(&hoh, "hoh：")?;
     // Pairing first: a cut frame that also leaves a second CAN still fails on 1006l (T07S2-200).
     assert_restored(&full, held.seed_len, sample).map_err(|e| format!("init-fail: {e}"))?;
     let screen = parser(&full)?.screen().contents();
-    if !screen.contains("HOH_DEBUG_TUI_INIT_FAIL") {
-        return Err(format!("init-fail diagnostic was swallowed\n{screen}").into());
-    }
+    fail_if!(
+        !screen.contains("HOH_DEBUG_TUI_INIT_FAIL"),
+        format!("init-fail diagnostic was swallowed\n{screen}")
+    );
     assert_stty(&held)?;
     paint_sentinel(&held.pty)?;
     assert_sentinel_visible(&held.pty.output())?;
+    held.keep("init-fail")?;
     release_hosts(&held.project)?;
 
     let bytes = seed_bytes(false);
@@ -674,11 +746,11 @@ fn test_015_04_exit_codes_for_detach_signals_panic_and_io() -> R {
         &[("HOH_DEBUG_TUI_PARTIAL_OUTPUT", "1")],
     )?;
     let code = wait_exit(&mut held)?;
-    if code != 74 {
+    fail_ne!(code, 74, {
         let bytes = held.pty.output();
         let shown = String::from_utf8_lossy(&bytes);
-        return Err(format!("partial-output exit {code}, want 74\n{shown}").into());
-    }
+        format!("partial-output exit {code}, want 74\n{shown}")
+    });
     let full = held.pty.output();
     let hoh = hoh_bytes(&held);
     // Cut-frame teardown is parsed with ESC restart and CAN to ground, then paired (T07S2-200).
@@ -686,18 +758,26 @@ fn test_015_04_exit_codes_for_detach_signals_panic_and_io() -> R {
     // Pairing first: a cut frame that also leaves a second CAN still fails on 1006l (T07S2-200).
     assert_restored(&full, held.seed_len, sample).map_err(|e| format!("partial: {e}"))?;
     let screen = parser(&full)?.screen().contents();
-    if !screen.contains("HOH_DEBUG_TUI_PARTIAL_OUTPUT") {
-        return Err(format!("partial-output diagnostic was swallowed\n{screen}").into());
-    }
+    fail_if!(
+        !screen.contains("HOH_DEBUG_TUI_PARTIAL_OUTPUT"),
+        format!("partial-output diagnostic was swallowed\n{screen}")
+    );
     paint_sentinel(&held.pty)?;
     assert_sentinel_visible(&held.pty.output())?;
     assert_stty(&held)?;
+    held.keep("partial-output")?;
     release_hosts(&held.project)?;
-    Ok(())
+    Ok(case.done()?)
 }
 
 #[test]
 fn test_015_04_signal_plus_io_keeps_the_signal_code() -> R {
+    let case = evidence::case(
+        "TEST-015-04",
+        "direct",
+        "signal_plus_io_keeps_the_signal_code",
+        "product",
+    );
     let home = tempfile::tempdir()?;
     let project = Project::bare()?;
     mouse_config(project.path())?;
@@ -718,37 +798,40 @@ fn test_015_04_signal_plus_io_keeps_the_signal_code() -> R {
     )?;
     pty.wait_for("host 已连接", seed_len, WAIT)?;
     pty::in_poll(&child, WAIT)?;
+    evidence::action("signal TERM");
     pty::signal(&child, Signal::TERM)?;
     let status = exit_within(&mut child, WAIT)?;
     pty.drained(Duration::from_secs(2))?;
-    if status.code() != Some(143) {
-        return Err(format!(
+    fail_ne!(
+        status.code(),
+        Some(143),
+        format!(
             "signal+I/O exit {:?}, want 143 (signal wins over 74)",
             status.code()
         )
-        .into());
-    }
-    if !marker.is_file() {
-        return Err("the I/O fault did not run; only the signal was observed".into());
-    }
+    );
+    fail_if!(
+        !marker.is_file(),
+        "the I/O fault did not run; only the signal was observed"
+    );
     // `State::exit` also reports a received signal, so the process status alone hides an
     // `outcome` that preferred the I/O error. That path says the I/O failure; the signal path
     // does not.
     let hoh_now = pty.output().get(seed_len..).unwrap_or_default().to_vec();
-    if pty::squash(&hoh_now).contains("终端读写失败") {
-        return Err("the I/O error was reported; the signal did not win".into());
-    }
+    fail_if!(
+        pty::squash(&hoh_now).contains("终端读写失败"),
+        "the I/O error was reported; the signal did not win"
+    );
     let full = pty.output();
     let hoh = full.get(seed_len..).unwrap_or_default().to_vec();
     let sample = whole_before_sentinel(&hoh);
     assert_restored(&full, seed_len, sample)?;
-    if pty.stty()? != entry {
-        return Err("stty changed".into());
-    }
+    fail_ne!(pty.stty()?, entry, "stty changed");
     paint_sentinel(&pty)?;
     assert_sentinel_visible(&pty.output())?;
+    keep(&pty, project.path(), "signal-and-io", seed_len)?;
     release_hosts(&project)?;
-    Ok(())
+    Ok(case.done()?)
 }
 
 /// `CSI 4 l` is not a private mode. A start-reset check that only lists private modes would
@@ -769,6 +852,7 @@ fn get_run(project: &Path, run_id: &str) -> R<String> {
     use std::io::{Read as _, Write as _};
     let info: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(project.join(".hoh/host.json"))?)?;
+    evidence::secret(info["token"].as_str().unwrap_or_default());
     let mut stream =
         std::os::unix::net::UnixStream::connect(info["socket"].as_str().ok_or("no socket")?)?;
     stream.set_read_timeout(Some(WAIT))?;
@@ -809,6 +893,10 @@ fn attached_exit(
         .iter()
         .map(|(k, v)| (k.as_str(), std::ffi::OsStr::new(v.as_str())))
         .collect();
+    evidence::action(format!(
+        "hoh attach, hooks {:?}",
+        env.iter().map(|(name, _)| name).collect::<Vec<_>>()
+    ));
     let mut child = world.spawn_pty_with(
         &pty,
         std::ffi::OsStr::new(super::world::HOH),
@@ -819,14 +907,12 @@ fn attached_exit(
     drive(&mut pty, &mut child)?;
     let status = exit_within(&mut child, WAIT)?;
     pty.drained(Duration::from_secs(2))?;
-    if status.code() != Some(want) {
+    fail_ne!(status.code(), Some(want), {
         let bytes = pty.output();
         let shown = String::from_utf8_lossy(&bytes);
-        return Err(format!("exit {:?}, want {want}\n{shown}", status.code()).into());
-    }
-    if pty.stty()? != entry {
-        return Err("stty changed".into());
-    }
+        format!("exit {:?}, want {want}\n{shown}", status.code())
+    });
+    fail_ne!(pty.stty()?, entry, "stty changed");
     let full = pty.output();
     let hoh = full.get(seed_len..).unwrap_or_default();
     let sample = match diagnostic {
@@ -837,7 +923,13 @@ fn attached_exit(
         .map_err(|e| format!("attached want {want} diagnostic {diagnostic:?}: {e}"))?;
     paint_sentinel(&pty)?;
     assert_sentinel_visible(&pty.output())?;
-    Ok(())
+    let hook = env.first().map_or("", |(name, _)| *name);
+    keep(
+        &pty,
+        &world.project(),
+        &format!("attached-{want}{hook}"),
+        seed_len,
+    )
 }
 
 fn assert_running_untouched(
@@ -848,40 +940,59 @@ fn assert_running_untouched(
 ) -> R<()> {
     let pauses = world.query("SELECT count(*) FROM commands WHERE kind = 'PauseRun'")?;
     let cancels = world.query("SELECT count(*) FROM commands WHERE kind = 'CancelRun'")?;
-    if pauses != "0" || cancels != "0" {
-        return Err(format!("{label}: pause={pauses} cancel={cancels}").into());
-    }
+    fail_if!(
+        pauses != "0" || cancels != "0",
+        format!("{label}: pause={pauses} cancel={cancels}")
+    );
     let state = world.query(&format!(
         "SELECT state FROM runs WHERE run_id = {}",
         sql_quote(run)
     ))?;
-    if state != "RUNNING" {
-        return Err(format!("{label}: run state {state}, want RUNNING").into());
-    }
+    fail_ne!(
+        state,
+        "RUNNING",
+        format!("{label}: run state {state}, want RUNNING")
+    );
     let attempt_state = world.query(&format!(
         "SELECT state FROM attempts WHERE attempt_id = {}",
         sql_quote(attempt)
     ))?;
-    if attempt_state != "RUNNING" {
-        return Err(format!("{label}: attempt {attempt} is {attempt_state}, want RUNNING").into());
-    }
+    fail_ne!(
+        attempt_state,
+        "RUNNING",
+        format!("{label}: attempt {attempt} is {attempt_state}, want RUNNING")
+    );
     let reply = get_run(&world.project(), run)?;
     let status_line = reply.lines().next().unwrap_or("");
-    if !status_line.contains(" 200 ") {
-        return Err(format!("{label}: new client query: {status_line}").into());
-    }
-    if !reply.contains(run) {
-        return Err(format!("{label}: query body has no run id\n{reply}").into());
-    }
+    let status = status_line.split(' ').nth(1).unwrap_or_default().parse()?;
+    let body = reply.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    let body = serde_json::from_str(body).unwrap_or_else(|_| serde_json::json!(body));
+    evidence::action(format!("{label}: a new client asks for the run"));
+    evidence::http(format!("GET /v1/runs/{run}"), status, &body);
+    fail_if!(
+        !status_line.contains(" 200 "),
+        format!("{label}: new client query: {status_line}")
+    );
+    fail_if!(
+        !reply.contains(run),
+        format!("{label}: query body has no run id\n{reply}")
+    );
     Ok(())
 }
 
 #[test]
 fn test_015_04_background_run_has_no_pause_or_cancel_and_a_new_client_can_query() -> R {
+    let case = evidence::case(
+        "TEST-015-04",
+        "direct",
+        "background_run_has_no_pause_or_cancel_and_a_new_client_can_query",
+        "product",
+    );
     use serde_json::json;
     // A scripted team holds one developer attempt in RUNNING. Bare `hoh -p` never reaches that
     // state, so a PauseRun on an attached exit could not fail the old test (T07S2-104).
     let world = super::world::World::named("s2run")?;
+    evidence::input("a scripted Team holding one developer attempt in RUNNING, [ui] mouse = true");
     world.configure(&super::world::TEAM, "[ui]\nmouse = true\n")?;
     world.commit_project(&super::world::fixture_spec())?;
     let team = super::world::Team::holding(
@@ -918,6 +1029,7 @@ fn test_015_04_background_run_has_no_pause_or_cancel_and_a_new_client_can_query(
         .enable_all()
         .build()?;
     let host = runtime.block_on(world.team_host(team.clone(), None))?;
+    evidence::secret(&host.token);
     world.seed_spec()?;
     let body = json!({"schema_version":"1.0","command_id":"start-01504","idempotency_key":"start-01504",
         "expected_revision":0,"kind":"StartRun","run_id":null,
@@ -928,9 +1040,7 @@ fn test_015_04_background_run_has_no_pause_or_cancel_and_a_new_client_can_query(
         "/v1/commands",
         Some(&body),
     ))?;
-    if status != 202 {
-        return Err(format!("StartRun {status} {accepted}").into());
-    }
+    fail_ne!(status, 202, format!("StartRun {status} {accepted}"));
     let run = accepted["run_id"].as_str().ok_or("run_id")?.to_owned();
     world.staff(&run)?;
     let writer = format!(
@@ -958,8 +1068,10 @@ fn test_015_04_background_run_has_no_pause_or_cancel_and_a_new_client_can_query(
         pty.wait_for("模式BUILD", 0, WAIT)?;
         pty::in_poll(child, WAIT)?;
         let from = pty.output().len();
+        evidence::bytes_action("keys", b"\x03");
         pty.send(b"\x03")?;
         pty.wait_for("脱离", from, WAIT)?;
+        evidence::bytes_action("keys", b"\r");
         pty.send(b"\r")?;
         Ok(())
     };
@@ -976,6 +1088,7 @@ fn test_015_04_background_run_has_no_pause_or_cancel_and_a_new_client_can_query(
             // on the visible prefix of that same bar.
             pty.wait_for("模式BUILD", 0, WAIT)?;
             pty::in_poll(child, WAIT)?;
+            evidence::action(format!("signal {signal:?}"));
             pty::signal(child, signal)?;
             Ok(())
         })?;
@@ -1028,14 +1141,13 @@ fn test_015_04_background_run_has_no_pause_or_cancel_and_a_new_client_can_query(
             // on the visible prefix of that same bar.
             pty.wait_for("模式BUILD", 0, WAIT)?;
             pty::in_poll(child, WAIT)?;
+            evidence::action("signal TERM");
             pty::signal(child, Signal::TERM)?;
             Ok(())
         },
     )?;
-    if !marker.is_file() {
-        return Err("the I/O fault did not run".into());
-    }
+    fail_if!(!marker.is_file(), "the I/O fault did not run");
     assert_running_untouched(&world, &run, &attempt, "signal+io")?;
     drop(host);
-    Ok(())
+    Ok(case.done()?)
 }

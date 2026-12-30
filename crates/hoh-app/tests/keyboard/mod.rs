@@ -7,6 +7,7 @@ pub(crate) mod blocks;
 #[allow(dead_code)]
 // tui_pty runs these through direct_names; tui_matrix compiles the keyboard tree without them
 pub(crate) mod click;
+pub(crate) mod evidence;
 pub(super) mod keybindings;
 pub(crate) mod paste;
 #[allow(dead_code)]
@@ -39,6 +40,7 @@ pub(crate) mod pictures;
 #[allow(dead_code)] // as above
 mod tables;
 
+use self::evidence::{assert, assert_eq, assert_ne};
 use super::pty::{self, Hoh, Pty, R};
 use super::world::{self, Team, World};
 use hoh_app::host::Host;
@@ -53,6 +55,59 @@ const COLS: u16 = 120;
 
 fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
+}
+
+/// The end of the alternate screen: what comes behind it is no longer a frame of hoh's.
+const LEAVE: &[u8] = b"\x1b[?1049l";
+
+/// A terminal of that size that got `bytes`.
+fn terminal(bytes: &[u8], rows: u16, cols: u16) -> R<vt100::Parser> {
+    let (rows, cols) = (rows.try_into()?, cols.try_into()?);
+    let mut terminal = vt100::Parser::new(rows, cols, 0);
+    terminal.process(bytes);
+    Ok(terminal)
+}
+
+/// The cursor and every row of a screen as runs of cells that look alike: `[column, text, look]`, blanks of the plain
+/// look left out.
+fn cells(screen: &vt100::Screen) -> Value {
+    let (rows, cols) = screen.size();
+    let mut all = Vec::new();
+    for row in 0..rows.get() {
+        let mut runs: Vec<(u16, String, String)> = Vec::new();
+        for col in 0..cols.get() {
+            let Some(cell) = screen.cell(row, col).filter(|c| !c.is_wide_continuation()) else {
+                continue;
+            };
+            let mut look = String::new();
+            for (what, color) in [("fg", cell.fgcolor()), ("bg", cell.bgcolor())] {
+                if color != vt100::Color::Default {
+                    look += &format!("{what} {color:?} ");
+                }
+            }
+            for (what, on) in [
+                ("bold ", cell.bold()),
+                ("italic ", cell.italic()),
+                ("underline ", cell.underline()),
+                ("inverse ", cell.inverse()),
+            ] {
+                look += if on { what } else { "" };
+            }
+            let text = if cell.has_contents() {
+                cell.contents()
+            } else {
+                " "
+            };
+            match runs.last_mut() {
+                Some((_, run, same)) if *same == look => run.push_str(text),
+                _ => runs.push((col, text.to_owned(), look)),
+            }
+        }
+        runs.retain(|(_, text, look)| !look.is_empty() || !text.trim().is_empty());
+        all.push(json!(runs));
+    }
+    let (row, col) = screen.cursor_position();
+    json!({"cursor": [row, col], "hidden": screen.hide_cursor(), "rows": all})
 }
 
 /// Owns shutdown from the moment Host::start succeeds, including setup errors and unwinding.
@@ -145,6 +200,10 @@ impl Fixture {
             .enable_all()
             .build()?;
         let host = runtime.block_on(world.team_host(team.clone(), None))?;
+        evidence::secret(&host.token);
+        evidence::input(format!(
+            "project UI configuration {ui:?}; a scripted Team, one developer held in RUNNING"
+        ));
         let mut fixture = Self {
             host: Some(host),
             runtime,
@@ -170,8 +229,7 @@ impl Fixture {
             )?;
             fixture.run = fixture.start_run("s1-start", "S1 keyboard fixture")?;
         } else {
-            let (status, body) = fixture.runtime.block_on(world::exchange(
-                fixture.host.as_ref().ok_or("host")?,
+            let (status, body) = fixture.ask(
                 "POST",
                 "/v1/commands",
                 Some(
@@ -179,7 +237,7 @@ impl Fixture {
                     "expected_revision":0,"kind":"StartRun","run_id":null,
                     "payload":{"goal":"S1 keyboard fixture","mode":"BUILD","interactive":true}}),
                 ),
-            ))?;
+            )?;
             assert_eq!(status, 202, "{body}");
             fixture.run = body["run_id"].as_str().ok_or("run_id")?.to_owned();
         }
@@ -193,12 +251,29 @@ impl Fixture {
         Ok(fixture)
     }
 
+    /// A request of the test's own to the host, not the client's.
+    fn ask(&self, method: &str, path: &str, body: Option<&Value>) -> R<(u16, Value)> {
+        let host = self.host.as_ref().ok_or("host")?;
+        let (status, answer) = self
+            .runtime
+            .block_on(world::exchange(host, method, path, body))?;
+        let kind = body.map_or(Value::Null, |body| body["kind"].clone());
+        evidence::http(format!("{method} {path} {kind}"), status, &answer);
+        Ok((status, answer))
+    }
+
+    /// Read-only rows, kept in the open case's record.
+    fn rows(&self, query: &str) -> R<Vec<Value>> {
+        let rows = self.world.rows(query)?;
+        evidence::rows(query, &rows);
+        Ok(rows)
+    }
+
     /// StartRun for a new run. One retry on 409 uses the body's current_revision.
     fn start_run(&self, command_id: &str, goal: &str) -> R<String> {
         let mut revision = 0_i64;
         for _ in 0..2 {
-            let (status, body) = self.runtime.block_on(world::exchange(
-                self.host.as_ref().ok_or("host")?,
+            let (status, body) = self.ask(
                 "POST",
                 "/v1/commands",
                 Some(&json!({
@@ -210,7 +285,7 @@ impl Fixture {
                     "run_id": null,
                     "payload": {"goal": goal, "mode": "BUILD", "interactive": true}
                 })),
-            ))?;
+            )?;
             if status == 202 {
                 return Ok(body["run_id"].as_str().ok_or("run_id")?.to_owned());
             }
@@ -226,14 +301,13 @@ impl Fixture {
     }
 
     fn attempt_rows(&self) -> R<Vec<Value>> {
-        self.world.rows(&format!(
+        self.rows(&format!(
             "SELECT a.attempt_id,a.state,a.pid,a.process_start_id,a.boot_id FROM attempts a JOIN tasks t ON t.task_id=a.task_id WHERE t.run_id={} AND t.role='developer' ORDER BY a.attempt_id",
             quote(&self.run)))
     }
 
     fn command_rows(&self) -> R<Vec<Value>> {
-        self.world
-            .rows("SELECT command_id,kind FROM commands ORDER BY rowid")
+        self.rows("SELECT command_id,kind FROM commands ORDER BY rowid")
     }
 
     fn untouched(&self) -> R {
@@ -288,7 +362,7 @@ impl Fixture {
                 WAIT,
             )
             .map_err(|e| format!("sent count: {e}"))?;
-        let bodies = self.world.rows(
+        let bodies = self.rows(
             "SELECT json_extract(payload_json,'$.text') AS text FROM input_queue ORDER BY rowid",
         )?;
         assert_eq!(bodies.len(), count, "one input per send");
@@ -374,7 +448,12 @@ impl Client {
         )?;
         let child_start =
             hoh_agents::identity::start_id(launched.child.0.id())?.ok_or("outer start time")?;
+        evidence::action(format!(
+            "{label}: hoh opened in a terminal of {rows} rows, {cols} columns"
+        ));
         Ok(Client {
+            size: (rows, cols),
+            kept: false,
             child: launched.child,
             child_start,
             app_pid: launched.app_pid,
@@ -415,6 +494,10 @@ impl Client {
 }
 
 pub(super) struct Client {
+    /// The terminal's rows and columns when it was opened.
+    size: (u16, u16),
+    /// The open case has this client's files ([`Client::keep`]).
+    kept: bool,
     child: Hoh,
     child_start: String,
     app_pid: u32,
@@ -438,24 +521,8 @@ pub(super) struct Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        // Optional diagnostic artifacts remain outside the temporary world even on a red assertion.
-        if let Some(root) = std::env::var_os("HOH_S1_EVIDENCE") {
-            let at = PathBuf::from(root).join(&self.label);
-            let _ = std::fs::create_dir_all(&at);
-            let _ = std::fs::write(at.join("pty.bin"), self.pty.output());
-            if let Ok(bytes) = std::fs::read(&self.draft) {
-                let _ = std::fs::write(at.join("draft.json"), bytes);
-            }
-            if let Ok(bytes) = std::fs::read(&self.trace) {
-                let _ = std::fs::write(at.join("posts.log"), bytes);
-            }
-            if let Ok(bytes) = std::fs::read(&self.keys) {
-                let _ = std::fs::write(at.join("keys.jsonl"), bytes);
-            }
-            if let Ok(bytes) = std::fs::read(&self.bound) {
-                let _ = std::fs::write(at.join("commands.jsonl"), bytes);
-            }
-        }
+        // Also of a client that did not reach its end: the case then leaves them beside its failure.
+        self.keep(None);
         self.stop_owned();
         // Drop the wrapper supervision after the application and the outer child.
         drop(self.supervision.take());
@@ -463,8 +530,55 @@ impl Drop for Client {
 }
 
 impl Client {
+    /// What is left of this client, into the open case: every byte its terminal got, the last frame it drew (cells and
+    /// cursor), its last draw record (draft, focus, anchor), its POSTs, bound commands and decoded keys.
+    fn keep(&mut self, exit: Option<i32>) {
+        if std::mem::replace(&mut self.kept, true) || !evidence::recording("") {
+            return;
+        }
+        let out = self.pty.output();
+        let drawn = out
+            .windows(LEAVE.len())
+            .rposition(|w| w == LEAVE)
+            .unwrap_or(out.len());
+        let (rows, cols) = self.size;
+        let last = terminal(&out[..drawn], rows, cols).map(|t| cells(t.screen()));
+        let lines = |path: &PathBuf| -> Vec<Value> {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            let line = |line: &str| serde_json::from_str(line).unwrap_or_else(|_| json!(line));
+            text.lines().map(line).collect()
+        };
+        let record = std::fs::read(&self.draft).unwrap_or_default();
+        let of = json!({
+            "exit": exit, "size": [rows, cols], "last_frame": last.ok(),
+            "draw_record": serde_json::from_slice::<Value>(&record).ok(),
+            "posts": lines(&self.trace), "bound_commands": lines(&self.bound), "keys": lines(&self.keys),
+        });
+        evidence::file(&format!("{}.client.json", self.label), of.to_string());
+        evidence::file(&format!("{}.pty.bin", self.label), out);
+    }
+
+    /// The outer terminal's screen now, also into the open case.
+    fn looked(&self, rows: u16, cols: u16) -> R<String> {
+        let out = self.pty.output();
+        let screen = pty::snapshot(&out, rows, cols)?;
+        if evidence::recording("") {
+            let (row, col) = terminal(&out, rows, cols)?.screen().cursor_position();
+            let at = json!({"cursor": [row, col], "pty_bytes": out.len()});
+            evidence::screen(&self.label, &screen, at);
+        }
+        Ok(screen)
+    }
+
+    /// Bytes to the outer terminal with no wait for what comes of them.
+    fn raw(&mut self, bytes: &[u8]) -> R {
+        evidence::bytes_action(&format!("{}: bytes", self.label), bytes);
+        self.pty.send(bytes)
+    }
+
     fn same_process(&self) -> R {
-        assert_eq!(
+        // The harness's own footing, not what a case is about: not noted.
+        ::std::assert_eq!(
             hoh_agents::identity::start_id(self.app_pid)?.as_deref(),
             Some(self.start.as_str()),
             "application pid {} changed",
@@ -537,6 +651,7 @@ impl Client {
             .map_err(|e| format!("deliver identity: {e}"))?;
         self.wait_for_input()
             .map_err(|e| format!("deliver before stop: {e}"))?;
+        evidence::bytes_action(&format!("{}: keys", self.label), bytes);
         let stopped = Stopped::new(self).map_err(|e| format!("deliver stop: {e}"))?;
         self.pty
             .send(bytes)
@@ -785,6 +900,7 @@ impl Client {
             .stty()
             .map_err(|e| format!("outer stty after exit: {e}"))?;
         assert_eq!(restored, self.baseline);
+        self.keep(Some(code));
         Ok(())
     }
 }
@@ -818,6 +934,16 @@ pub(crate) fn s1_keyboard_shift_enter_no_action() -> R {
     // tmux delivers Shift+Enter as CR (Q3). The identifiable-no-action clause does not apply;
     // recording that is the requirement, and sending the sequence would submit the draft.
     if !transport::shift_enter_identifiable() {
+        let arrives = transport::expected(b"[13;2u");
+        evidence::input(format!(
+            "Shift+Enter as ESC [ 13 ; 2 u, delivered by this path as {arrives:?}"
+        ));
+        evidence::action("not pressed: the clause does not apply where the key arrives as Enter");
+        assert_ne!(
+            transport::expected(b"\x1b[13;2u"),
+            b"\x1b[13;2u",
+            "the path delivers another key"
+        );
         transport::record_na(transport::SHIFT_CLAUSE);
         transport::finished("shift-enter");
         return Ok(());
@@ -850,7 +976,7 @@ impl Stopped {
             pid: c.app_pid,
             start: c.start.clone(),
         };
-        assert!(hoh_agents::identity::signal_if_same(
+        ::std::assert!(hoh_agents::identity::signal_if_same(
             held.pid,
             &held.start,
             rustix::process::Signal::STOP
@@ -954,12 +1080,12 @@ impl Client {
             // between the writes whatever was requested (T07S3B-R-203).
             let first_n = transport::expected(b"\x1b").len();
             let second_n = first_n + transport::expected(b"\r").len();
-            self.pty.send(b"\x1b")?;
+            self.raw(b"\x1b")?;
             let first_at = transport::wait_app_queued(self.app_pid, first_n, WAIT)?;
             let requested = Duration::from_millis(millis);
             // Only the retry regression delays CR. The requested gap and its bounds stay fixed.
             until(first_at + requested.max(delay_cr_until));
-            self.pty.send(b"\r")?;
+            self.raw(b"\r")?;
             let second_at = transport::wait_app_queued(self.app_pid, second_n, WAIT)?;
             let gap = second_at.saturating_duration_since(first_at);
             eprintln!(
@@ -968,6 +1094,10 @@ impl Client {
             );
             drop(stopped);
             if let late @ EscapeOutcome::Inconclusive(_) = fast_pair_outcome(requested, gap)? {
+                evidence::action(format!(
+                    "{}: attempt {attempt} came to nothing, the arrivals were {gap:?} apart",
+                    self.label
+                ));
                 self.close()?;
                 return Ok(late);
             }
@@ -1002,7 +1132,7 @@ impl Client {
     }
 
     pub(super) fn screen(&self) -> R<String> {
-        pty::snapshot(&self.pty.output(), ROWS, COLS)
+        self.looked(ROWS, COLS)
     }
 
     fn palette(&mut self, row: usize) -> R {
@@ -1412,7 +1542,7 @@ pub(crate) fn s1_keyboard_rejected_paste_does_not_arm() -> R {
         "x".repeat(hoh_client::input_model::multiline::BODY_LIMIT)
     );
     let before = c.pty.output().len();
-    c.pty.send(bytes.as_bytes())?;
+    c.raw(bytes.as_bytes())?;
     c.pty.wait_for("UI_INPUT_TOO_LARGE", before, WAIT)?;
     c.fence()?;
     assert_eq!(c.draft()?, "甲");
@@ -1477,7 +1607,7 @@ pub(crate) fn s1_keyboard_bounded_paste_discards_tail_then_resumes_keys() -> R {
     c.escaped()?;
     let bytes = format!("\x1b[200~{}\r/resume\r\x03\x1b[201~", "x".repeat(2 << 20));
     let before = c.pty.output().len();
-    c.pty.send(bytes.as_bytes())?;
+    c.raw(bytes.as_bytes())?;
     c.pty.wait_for("UI_INPUT_TOO_LARGE", before, WAIT)?;
     c.fence()?;
     let held: Vec<u64> = c
@@ -1532,6 +1662,7 @@ pub(crate) fn run_keyboard_set() -> R {
 
 // FLAKE-42, AC-015-02: exercise the same decision as the PTY cases without a scheduler.
 mod fast_pair_tests {
+    use super::evidence::{self, assert, assert_eq};
     use super::*;
     use EscapeOutcome::{Conclusive, Inconclusive};
 
@@ -1668,21 +1799,33 @@ fn assert_fence_drained_past_show_cursor(client: &mut Client, bytes: &[u8]) -> R
 /// TEST-016-01: the frame barrier used by the timeline ("读取中") must include the reader's tail.
 #[test]
 fn flake70_test_016_01_fence_returns_before_the_pty_reader_drains() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "keyboard",
+        "flake70_test_016_01_fence_returns_before_the_pty_reader_drains",
+        "product",
+    );
     let fixture = Fixture::s3a()?;
     let mut client = fixture.open_s3a("flake70-fence")?;
     assert_fence_drained_past_show_cursor(&mut client, "甲".as_bytes())?;
     client.close()?;
-    Ok(())
+    Ok(case.done()?)
 }
 
 /// TEST-016-01: the palette path (`Ctrl+P`, then Down) uses the same fence. A stale frame makes
 /// `palette_resume` treat one row's label as the end of the palette ("切换焦点" twice).
 #[test]
 fn flake72_test_016_01_palette_fence_returns_before_the_pty_reader_drains() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "keyboard",
+        "flake72_test_016_01_palette_fence_returns_before_the_pty_reader_drains",
+        "product",
+    );
     let fixture = Fixture::s3a()?;
     let mut client = fixture.open_s3a("flake72-palette")?;
     assert_fence_drained_past_show_cursor(&mut client, b"\x10")?;
     assert_fence_drained_past_show_cursor(&mut client, b"\x1b[B")?;
     client.close()?;
-    Ok(())
+    Ok(case.done()?)
 }

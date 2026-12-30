@@ -31,7 +31,7 @@
 
 use super::super::pty::{self, Hoh, Pty, R};
 use super::super::world::{self, World};
-use super::WAIT;
+use super::{WAIT, evidence};
 use hoh_terminal_width::TMUX_CONFIG;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -93,6 +93,11 @@ impl Kind {
             Kind::Ssh => "ssh",
             Kind::SshTmux { .. } => "ssh-tmux",
         }
+    }
+
+    /// The path and tmux's mouse: what tells one variant of the matrix from another.
+    fn view(self) -> String {
+        format!("{}{}", self.id(), if self.mouse() { "-mouse" } else { "" })
     }
 
     fn mouse(self) -> bool {
@@ -270,10 +275,19 @@ pub(crate) fn clear_ran() {
 }
 
 /// A case reached its end: recorded after its last assertion, so an early return is not a run
-/// (T07S3B-R-206). `began` stays a no-op marker at the entry for the logs.
-pub(crate) fn began(_name: &str) {}
+/// (T07S3B-R-206). Its TEST-015-02 record opens at `began` and is written here; one that `began` and never got here is
+/// a failed one.
+pub(crate) fn began(name: &str) {
+    evidence::abandon();
+    evidence::case("TEST-015-02", &active_kind().view(), name, "product").keep_open();
+}
 
 pub(crate) fn finished(name: &str) {
+    if evidence::recording("TEST-015-02")
+        && let Err(error) = evidence::end()
+    {
+        panic!("{error}");
+    }
     RAN.with(|r| r.borrow_mut().push(name.to_owned()));
 }
 
@@ -806,7 +820,6 @@ impl Drop for OwnedTemp {
 
 impl Drop for Supervision {
     fn drop(&mut self) {
-        preserve_temp(&self.temp.path);
         if let Some(sock) = &self.tmux_socket {
             if let Ok(bin) = tmux_bin() {
                 kill_server(&bin, sock);
@@ -882,28 +895,6 @@ impl Drop for Supervision {
         }
         // The owned directory goes last (its drop, after this): it waits for the foreman, which the end of the tmux
         // server and the sshd ends (`foreman_settled`).
-    }
-}
-
-fn preserve_temp(dir: &Path) {
-    let Some(root) = std::env::var_os("HOH_S3B_EVIDENCE") else {
-        return;
-    };
-    let dest = PathBuf::from(root).join(format!(
-        "temp-{}-{}",
-        std::process::id(),
-        dir.file_name().and_then(|s| s.to_str()).unwrap_or("dir")
-    ));
-    let _ = fs::create_dir_all(&dest);
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            // The test sshd's private host and user keys stay out of shared evidence (T07S3B-R-106).
-            if name == "host" || name == "user" {
-                continue;
-            }
-            let _ = fs::copy(entry.path(), dest.join(name));
-        }
     }
 }
 

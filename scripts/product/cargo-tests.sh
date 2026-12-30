@@ -93,6 +93,11 @@ if [[ "$passed" -eq 0 ]]; then
   echo "NO_TESTS: the $1 check passed 0 executed tests; an empty or all-ignored suite is not evidence." >&2
   exit 3
 fi
+# The records of the TESTs this check owns: 015-03 in integration, 016-02 and 016-04 in unit (T07AU-R-015, T08AU-R-005).
+# The bundle's stand-in trees have no crates, so nothing there could leave them.
+if [[ -n "${HOH_EVIDENCE_DIR:-}" && -d crates/hoh-app/tests ]]; then
+  python3 scripts/product/evidence_gate.py --check "$1" --evidence "$HOH_EVIDENCE_DIR" --log "$log"
+fi
 echo "$1: $passed tests passed." >&2
 if [[ "$1" == integration ]]; then
   earlier='' reason=''

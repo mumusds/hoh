@@ -15,6 +15,7 @@ mod world;
 
 use hoh_app::host::{Host, HostConfig};
 use hoh_core::persistence::selftest::{PROBE_ARG, ProbeCommand};
+use keyboard::evidence::{self, assert, assert_eq};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -118,9 +119,12 @@ struct Owner<'a> {
 
 impl<'a> Owner<'a> {
     fn start(runtime: &'a tokio::runtime::Runtime, config: HostConfig) -> R<Self> {
+        let host = runtime.block_on(start_when_free(config))?;
+        evidence::secret(&host.token);
+        evidence::action("an in-process host starts on the project");
         Ok(Self {
             runtime,
-            host: Some(runtime.block_on(start_when_free(config))?),
+            host: Some(host),
         })
     }
 
@@ -151,6 +155,7 @@ impl Drop for Owner<'_> {
 async fn post_raw(host: &Host, body: String) -> R<(u16, Value)> {
     let port = host.port;
     let token = host.token.clone();
+    let sent = body.len();
     let head = format!(
         "POST /v1/commands HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nX-HoH-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         body.len()
@@ -194,12 +199,27 @@ async fn post_raw(host: &Host, body: String) -> R<(u16, Value)> {
         .split_once("\r\n\r\n")
         .ok_or_else(|| format!("no response head: {text:?}"))?;
     let status: u16 = text.split(' ').nth(1).ok_or("no status")?.parse()?;
-    Ok((status, serde_json::from_str(body)?))
+    let answer = serde_json::from_str(body)?;
+    evidence::http(format!("POST /v1/commands, {sent} bytes"), status, &answer);
+    Ok((status, answer))
+}
+
+/// [`world::exchange`], kept in the open case's record.
+async fn asked(host: &Host, method: &str, path: &str, body: Option<&Value>) -> R<(u16, Value)> {
+    let (status, answer) = world::exchange(host, method, path, body).await?;
+    let what = body.map_or(String::new(), |b| {
+        format!(" {} {}", b["kind"], b["command_id"])
+    });
+    evidence::http(format!("{method} {path}{what}"), status, &answer);
+    Ok((status, answer))
 }
 
 /// A world with run R RUNNING (the Commander bound to a claude session), its first host stopped: a test starts its
 /// own host on it. Sync: each await is driven by its own `block_on`.
 fn seeded_world(runtime: &tokio::runtime::Runtime, name: &str) -> R<world::World> {
+    evidence::input(format!(
+        "project {name}: run R RUNNING, a claude CTO and developer, no task"
+    ));
     let world = world::World::named(name)?;
     world.configure(&[("cto", "claude"), ("developer", "claude")], "")?;
     let initial = runtime.block_on(world.start_plain_host(None))?;
@@ -224,10 +244,14 @@ fn config(world: &world::World) -> HostConfig {
 
 /// The number of command and event rows: what a refused request must not change.
 fn counts(world: &world::World) -> R<(String, String)> {
-    Ok((
-        world.query("SELECT count(*) FROM commands")?,
-        world.query("SELECT count(*) FROM events")?,
-    ))
+    let commands = world.query("SELECT count(*) FROM commands")?;
+    let events = world.query("SELECT count(*) FROM events")?;
+    let row = json!({"commands": commands, "events": events});
+    evidence::rows(
+        "SELECT count(*) FROM commands, SELECT count(*) FROM events",
+        &[row],
+    );
+    Ok((commands, events))
 }
 
 /// `command`'s JSON with `pad` spaces inserted before its closing brace (JSON whitespace the decoder accepts, and
@@ -253,6 +277,12 @@ const KIND_TOO_LARGE: &str = "the request body is too large (this command kind: 
 
 #[test]
 fn test_015_03_an_8_mib_send_input_is_read_to_its_limit_and_one_byte_more_is_400() -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "host",
+        "an_8_mib_send_input_is_read_to_its_limit_and_one_byte_more_is_400",
+        "product",
+    );
     let runtime = runtime()?;
     let world = seeded_world(&runtime, "s5h-http-8mib")?;
     let mut host = Owner::start(&runtime, config(&world))?;
@@ -314,12 +344,18 @@ fn test_015_03_an_8_mib_send_input_is_read_to_its_limit_and_one_byte_more_is_400
         "nor an input"
     );
     assert!(host.stop(), "the host stopped");
-    Ok(())
+    Ok(case.done()?)
 }
 
 #[test]
 fn test_015_03_a_non_send_input_command_padded_with_json_whitespace_to_3_mib_is_400_before_any_write()
 -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "host",
+        "a_non_send_input_command_padded_with_json_whitespace_to_3_mib_is_400_before_any_write",
+        "product",
+    );
     let runtime = runtime()?;
     let world = seeded_world(&runtime, "s5h-http-3mib")?;
     let mut host = Owner::start(&runtime, config(&world))?;
@@ -370,7 +406,7 @@ fn test_015_03_a_non_send_input_command_padded_with_json_whitespace_to_3_mib_is_
     let (status, accepted) = runtime.block_on(post_raw(host.host(), body))?;
     assert_eq!(status, 202, "{accepted}");
     assert!(host.stop(), "the host stopped");
-    Ok(())
+    Ok(case.done()?)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -694,6 +730,9 @@ fn seeded_developer_world(
     name: &str,
     agent: &str,
 ) -> R<world::World> {
+    evidence::input(format!(
+        "project {name}: run R RUNNING, a {agent} developer session, task T1 READY"
+    ));
     let world = world::World::named(name)?;
     world.configure(&[("cto", "claude"), ("developer", agent)], "")?;
     let initial = runtime.block_on(world.start_plain_host(None))?;
@@ -792,7 +831,7 @@ fn post_command(
     for _ in 0..50 {
         let body = make(revision(world)?);
         let (status, answer) =
-            runtime.block_on(world::exchange(host, "POST", "/v1/commands", Some(&body)))?;
+            runtime.block_on(asked(host, "POST", "/v1/commands", Some(&body)))?;
         if status == 409 && answer["code"] == "STALE_REVISION" {
             std::thread::sleep(Duration::from_millis(20));
             continue;
@@ -901,6 +940,12 @@ fn delivered_once(world: &world::World, inputs: &[&str]) -> R {
 
 #[test]
 fn test_015_03_each_adapter_sends_inline_up_to_256_kib_and_a_reference_for_1_mib() -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "host",
+        "each_adapter_sends_inline_up_to_256_kib_and_a_reference_for_1_mib",
+        "product",
+    );
     for agent in ["claude", "codex", "pi"] {
         let runtime = runtime()?;
         let (world, mut host, recording) =
@@ -1004,7 +1049,7 @@ fn test_015_03_each_adapter_sends_inline_up_to_256_kib_and_a_reference_for_1_mib
         no_refused_frame(&world)?;
         assert!(host.stop(), "the host stopped");
     }
-    Ok(())
+    Ok(case.done()?)
 }
 
 /// What `agent` is really sent for a user text: each request's bytes and the text that its receiver reads out of them.
@@ -1246,6 +1291,12 @@ fn no_refused_frame(world: &world::World) -> R {
 
 #[test]
 fn test_015_03_worst_case_escaping_under_256_kib_goes_to_a_file_and_quotes_stay_inline() -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "host",
+        "worst_case_escaping_under_256_kib_goes_to_a_file_and_quotes_stay_inline",
+        "product",
+    );
     // `(key, text, inline)`: the text's limit and one byte over it; two bytes a character (quotes, backslashes) and
     // six (NUL). 131,072 NULs are 768 KiB encoded, so no frame of them fits; 130,901 leave 1,026 bytes for the
     // wrapper, which every adapter's needs less of. Between them, each adapter's own: its request fits, its echo not.
@@ -1307,7 +1358,7 @@ fn test_015_03_worst_case_escaping_under_256_kib_goes_to_a_file_and_quotes_stay_
         no_refused_frame(&world)?;
         assert!(host.stop(), "the host stopped");
     }
-    Ok(())
+    Ok(case.done()?)
 }
 
 /// Pauses `HostHooks::input_delivered` for one target message_id, so the role's serial delivery loop stays inside
@@ -1381,6 +1432,12 @@ const ROOM: u64 = MIN_FREE + (512 << 10);
 
 #[test]
 fn test_015_03_low_space_before_the_file_keeps_an_accepted_input_queued_with_the_diagnostic() -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "host",
+        "low_space_before_the_file_keeps_an_accepted_input_queued_with_the_diagnostic",
+        "product",
+    );
     let runtime = runtime()?;
     let faults = SpaceFault::new(None);
     let hold = Arc::new(HoldDelivery::default());
@@ -1505,7 +1562,7 @@ fn test_015_03_low_space_before_the_file_keeps_an_accepted_input_queued_with_the
         &[("first", &first), ("large", &large)],
     )?;
     assert!(host.stop(), "the host stopped");
-    Ok(())
+    Ok(case.done()?)
 }
 
 /// A world with run R RUNNING and task T1 READY for the developer, the STEER inputs `texts` QUEUED for the developer
@@ -1765,6 +1822,12 @@ fn low_space_diagnostic(world: &world::World, input_id: &str) -> R<Value> {
 #[test]
 fn test_015_03_the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_its_reference_once_after_low_space()
 -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "host",
+        "the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_its_reference_once_after_low_space",
+        "product",
+    );
     let runtime = runtime()?;
     let inline = numbered(INLINE_BYTES);
     let large = numbered(MIB);
@@ -1949,12 +2012,18 @@ fn test_015_03_the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_it
         &[("inline", &inline), ("large", &large)],
     )?;
     assert!(host.stop(), "the host stopped");
-    Ok(())
+    Ok(case.done()?)
 }
 
 #[test]
 fn test_015_03_a_prompt_text_that_would_overflow_its_frame_or_the_context_budget_is_carried_as_a_file()
 -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "host",
+        "a_prompt_text_that_would_overflow_its_frame_or_the_context_budget_is_carried_as_a_file",
+        "product",
+    );
     // T07S5H-200: on the prompt path a text is in its line's JSON, which the adapter encodes once more, and the line
     // is a mandatory item of a prompt packed within the run's context budget. The reviewer's 256 KiB of quotes fits
     // inline by its own encoding (about 512 KiB) but its line's frame is over 1 MiB and its line alone is about
@@ -2057,7 +2126,7 @@ fn test_015_03_a_prompt_text_that_would_overflow_its_frame_or_the_context_budget
         "one attempt"
     );
     assert!(host.stop(), "the host stopped");
-    Ok(())
+    Ok(case.done()?)
 }
 
 /// The `inputs` directory of `attempt`'s readable root.
@@ -2084,6 +2153,12 @@ const REFUSED_FILES: [(&str, &str); 6] = [
 #[cfg(debug_assertions)]
 #[test]
 fn test_015_03_an_unreadable_file_or_a_digest_mismatch_rejects_the_input_explicitly() -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "host",
+        "an_unreadable_file_or_a_digest_mismatch_rejects_the_input_explicitly",
+        "product",
+    );
     for (agent, case) in REFUSED_FILES {
         let runtime = runtime()?;
         let (world, mut host, recording) = running_attempt(
@@ -2148,7 +2223,7 @@ fn test_015_03_an_unreadable_file_or_a_digest_mismatch_rejects_the_input_explici
         own_blocks(&world, &[&large_id])?;
         assert!(host.stop(), "the host stopped");
     }
-    Ok(())
+    Ok(case.done()?)
 }
 
 /// The same two refusals on the prompt path: a reserved input whose file cannot be read back, or is not the
@@ -2157,6 +2232,12 @@ fn test_015_03_an_unreadable_file_or_a_digest_mismatch_rejects_the_input_explici
 #[test]
 fn test_015_03_an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_input_explicitly()
 -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "host",
+        "an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_input_explicitly",
+        "product",
+    );
     for (agent, case) in REFUSED_FILES {
         let runtime = runtime()?;
         let large = "r".repeat(MIB);
@@ -2278,7 +2359,7 @@ fn test_015_03_an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_
         own_blocks(&world, &[&large_id])?;
         assert!(host.stop(), "the host stopped");
     }
-    Ok(())
+    Ok(case.done()?)
 }
 
 /// The owner on the two paths a test can end without stopping its host itself (DC-ATTACH-HOST's two red cases):
@@ -2320,6 +2401,12 @@ fn a_panic_or_an_error_after_the_host_started_leaves_the_project_free_after_the_
 #[test]
 fn test_015_03_two_inputs_with_the_same_text_keep_two_blocks_and_a_replayed_input_id_keeps_one() -> R
 {
+    let case = evidence::case(
+        "TEST-015-03",
+        "host",
+        "two_inputs_with_the_same_text_keep_two_blocks_and_a_replayed_input_id_keeps_one",
+        "product",
+    );
     let runtime = runtime()?;
     let world = seeded_world(&runtime, "s5h-duplicates")?;
     let mut host = Owner::start(&runtime, config(&world))?;
@@ -2349,12 +2436,8 @@ fn test_015_03_two_inputs_with_the_same_text_keep_two_blocks_and_a_replayed_inpu
     assert!(host.stop(), "the first host stopped");
     let mut host = Owner::start(&runtime, config(&world))?;
     // The same bytes as the first acceptance, at its own (now stale) revision: a replay, not a new command.
-    let (status, replayed) = runtime.block_on(world::exchange(
-        host.host(),
-        "POST",
-        "/v1/commands",
-        Some(&a),
-    ))?;
+    let (status, replayed) =
+        runtime.block_on(asked(host.host(), "POST", "/v1/commands", Some(&a)))?;
     assert_eq!(status, 202, "{replayed}");
     assert_eq!(
         replayed, first,
@@ -2369,7 +2452,7 @@ fn test_015_03_two_inputs_with_the_same_text_keep_two_blocks_and_a_replayed_inpu
     );
     assert_eq!(world.query("SELECT count(*) FROM input_queue")?, "2");
     assert!(host.stop(), "the host stopped");
-    Ok(())
+    Ok(case.done()?)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2381,32 +2464,67 @@ fn terminal<T>(result: pty::R<T>) -> R<T> {
 
 #[test]
 fn test_015_03_paste_of_exactly_one_mib_waits_for_enter_and_one_byte_more_is_refused() -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "terminal",
+        "paste_of_exactly_one_mib_waits_for_enter_and_one_byte_more_is_refused",
+        "product",
+    );
     keyboard::transport::clear_active();
-    terminal(keyboard::paste::s5_paste_final_body_exactly_one_mib_waits_for_enter_and_one_byte_more_is_refused())
+    terminal(keyboard::paste::s5_paste_final_body_exactly_one_mib_waits_for_enter_and_one_byte_more_is_refused())?;
+    Ok(case.done()?)
 }
 
 #[test]
 fn test_015_03_paste_split_at_utf8_crlf_and_marker_boundaries() -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "terminal",
+        "paste_split_at_utf8_crlf_and_marker_boundaries",
+        "product",
+    );
     keyboard::transport::clear_active();
-    terminal(keyboard::paste::s5_paste_split_at_utf8_crlf_and_marker_boundaries())
+    terminal(keyboard::paste::s5_paste_split_at_utf8_crlf_and_marker_boundaries())?;
+    Ok(case.done()?)
 }
 
 #[test]
 fn test_015_03_unfinished_paste_then_signal_exits_without_sending() -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "terminal",
+        "unfinished_paste_then_signal_exits_without_sending",
+        "product",
+    );
     keyboard::transport::clear_active();
-    terminal(keyboard::paste::s5_unfinished_paste_then_signal_exits_without_sending())
+    terminal(keyboard::paste::s5_unfinished_paste_then_signal_exits_without_sending())?;
+    Ok(case.done()?)
 }
 
 #[test]
 fn test_015_03_unfinished_64_mib_paste_holds_at_most_the_limit() -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "terminal",
+        "unfinished_64_mib_paste_holds_at_most_the_limit",
+        "product",
+    );
     keyboard::transport::clear_active();
-    terminal(keyboard::paste::s5_unfinished_64_mib_paste_holds_at_most_the_limit())
+    terminal(keyboard::paste::s5_unfinished_64_mib_paste_holds_at_most_the_limit())?;
+    Ok(case.done()?)
 }
 
 #[test]
 fn test_015_03_legal_paste_ctrl_c_and_slash_are_data() -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "terminal",
+        "legal_paste_ctrl_c_and_slash_are_data",
+        "product",
+    );
     keyboard::transport::clear_active();
-    terminal(keyboard::paste::s5_legal_paste_ctrl_c_and_slash_are_data())
+    terminal(keyboard::paste::s5_legal_paste_ctrl_c_and_slash_are_data())?;
+    Ok(case.done()?)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2536,6 +2654,12 @@ fn delivered_by_file<'a>(
 
 #[test]
 fn test_015_03_workspace_expands_the_accepted_text_of_a_file_delivery_for_each_adapter() -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "terminal",
+        "workspace_expands_the_accepted_text_of_a_file_delivery_for_each_adapter",
+        "product",
+    );
     for agent in ["claude", "codex", "pi"] {
         let runtime = runtime()?;
         let (world, mut host, recording, text) = delivered_by_file(&runtime, "s5b-ws", agent)?;
@@ -2546,11 +2670,17 @@ fn test_015_03_workspace_expands_the_accepted_text_of_a_file_delivery_for_each_a
         terminal(reader.close())?;
         assert!(host.stop(), "the host stopped");
     }
-    Ok(())
+    Ok(case.done()?)
 }
 
 #[test]
 fn test_015_03_focus_expands_the_accepted_text_of_a_file_delivery_for_each_adapter() -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "terminal",
+        "focus_expands_the_accepted_text_of_a_file_delivery_for_each_adapter",
+        "product",
+    );
     for agent in ["claude", "codex", "pi"] {
         let runtime = runtime()?;
         let (world, mut host, recording, text) = delivered_by_file(&runtime, "s5b-focus", agent)?;
@@ -2561,7 +2691,7 @@ fn test_015_03_focus_expands_the_accepted_text_of_a_file_delivery_for_each_adapt
         terminal(reader.close())?;
         assert!(host.stop(), "the host stopped");
     }
-    Ok(())
+    Ok(case.done()?)
 }
 
 /// Every page of `attempt`'s timeline at `h` as the client's Focus asks for it, `limit` blocks a page, newest first: the
@@ -2584,7 +2714,7 @@ fn attempt_pages(
     let (mut cursor, mut pages): (Option<String>, Vec<Value>) = (None, Vec::new());
     loop {
         let path = format!("{}&order=desc", query.path(Some(h), cursor.as_deref()));
-        let (status, page) = runtime.block_on(world::exchange(host, "GET", &path, None))?;
+        let (status, page) = runtime.block_on(asked(host, "GET", &path, None))?;
         assert_eq!(status, 200, "{path}: {page}");
         assert_eq!(page["watermark"], h, "{path}");
         pages.push(page["items"].clone());
@@ -2614,6 +2744,12 @@ fn texts_of(pages: &[Value]) -> Vec<String> {
 #[cfg(debug_assertions)] // the rebuild is a debug seam
 #[test]
 fn test_015_03_an_attempts_timeline_has_a_text_from_its_delivery_on_and_keeps_its_pages() -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "host",
+        "an_attempts_timeline_has_a_text_from_its_delivery_on_and_keeps_its_pages",
+        "product",
+    );
     let runtime = runtime()?;
     let hold = Arc::new(HoldDelivery::default());
     let (world, mut host, recording) =
@@ -2669,13 +2805,19 @@ fn test_015_03_an_attempts_timeline_has_a_text_from_its_delivery_on_and_keeps_it
     assert_eq!(at(queued_b)?, first, "the same H after a rebuild");
     assert_eq!(at(delivered_b)?, both, "the same H after a rebuild");
     assert!(host.stop(), "the host stopped");
-    Ok(())
+    Ok(case.done()?)
 }
 
 /// S5B-F1: an open Focus gets each text when it is delivered to its Attempt, once, as a reopened one shows it. The
 /// recording agent writes nothing, so no other event of the Attempt can bring the block.
 #[test]
 fn test_015_03_an_open_focus_gets_each_delivered_text_once_as_a_reopened_one_shows_it() -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "terminal",
+        "an_open_focus_gets_each_delivered_text_once_as_a_reopened_one_shows_it",
+        "product",
+    );
     let runtime = runtime()?;
     let (world, mut host, recording) =
         running_attempt(&runtime, "s5b2-live", "claude", None, None)?;
@@ -2722,12 +2864,18 @@ fn test_015_03_an_open_focus_gets_each_delivered_text_once_as_a_reopened_one_sho
     assert_eq!(terminal(reader.blocks())?, want, "reopened");
     terminal(reader.close())?;
     assert!(host.stop(), "the host stopped");
-    Ok(())
+    Ok(case.done()?)
 }
 
 #[test]
 fn test_015_03_the_same_text_twice_is_two_blocks_in_workspace_and_focus_and_a_replay_adds_none() -> R
 {
+    let case = evidence::case(
+        "TEST-015-03",
+        "terminal",
+        "the_same_text_twice_is_two_blocks_in_workspace_and_focus_and_a_replay_adds_none",
+        "product",
+    );
     let runtime = runtime()?;
     let world = seeded_world(&runtime, "s5b-twice")?;
     ignore_state(&world)?;
@@ -2748,12 +2896,8 @@ fn test_015_03_the_same_text_twice_is_two_blocks_in_workspace_and_focus_and_a_re
         if round == "reopened" {
             assert!(host.stop(), "the first host stopped");
             host = Owner::start(&runtime, config(&world))?;
-            let (status, replayed) = runtime.block_on(world::exchange(
-                host.host(),
-                "POST",
-                "/v1/commands",
-                Some(&sent),
-            ))?;
+            let (status, replayed) =
+                runtime.block_on(asked(host.host(), "POST", "/v1/commands", Some(&sent)))?;
             assert_eq!((status, &replayed), (202, &first), "the replay's answer");
         }
         let mut reader = terminal(Reader::open(&world, "R", &format!("s5b-twice-{round}")))?;
@@ -2772,11 +2916,17 @@ fn test_015_03_the_same_text_twice_is_two_blocks_in_workspace_and_focus_and_a_re
         terminal(reader.close())?;
     }
     assert!(host.stop(), "the host stopped");
-    Ok(())
+    Ok(case.done()?)
 }
 
 #[test]
 fn test_015_03_equal_segments_at_two_offsets_are_shown_and_exported_by_offset() -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "terminal",
+        "equal_segments_at_two_offsets_are_shown_and_exported_by_offset",
+        "product",
+    );
     use hoh_core::public_output::{PublicKind, PublicPart};
     let runtime = runtime()?;
     let world = seeded_developer_world(&runtime, "s5b-offsets", "claude")?;
@@ -2903,13 +3053,19 @@ fn test_015_03_equal_segments_at_two_offsets_are_shown_and_exported_by_offset() 
         terminal(reader.close())?;
     }
     assert!(host.stop(), "the host stopped");
-    Ok(())
+    Ok(case.done()?)
 }
 
 /// The client cannot make a request over the limits itself (its editor stops at 1 MiB): a relay on the host's socket
 /// makes its own requests that large, the real host refuses them, and the client handles the real 400.
 #[test]
 fn test_015_03_a_refused_request_keeps_the_draft_and_writes_nothing() -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "terminal",
+        "a_refused_request_keeps_the_draft_and_writes_nothing",
+        "product",
+    );
     let runtime = runtime()?;
     let world = seeded_world(&runtime, "s5b-refused")?;
     let mut host = Owner::start(&runtime, config(&world))?;
@@ -2972,7 +3128,7 @@ fn test_015_03_a_refused_request_keeps_the_draft_and_writes_nothing() -> R {
     terminal(reader.close())?;
     drop(relay);
     assert!(host.stop(), "the host stopped");
-    Ok(())
+    Ok(case.done()?)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2999,7 +3155,7 @@ fn two_texts_delivered(
         );
         body["run_id"] = json!(run);
         let (status, answer) =
-            runtime.block_on(world::exchange(host, "POST", "/v1/commands", Some(&body)))?;
+            runtime.block_on(asked(host, "POST", "/v1/commands", Some(&body)))?;
         assert_eq!(status, 202, "{answer}");
     }
     let store = host.store();
@@ -3092,6 +3248,12 @@ fn session_blocks(
 #[cfg(debug_assertions)] // the rebuild is a debug seam
 #[test]
 fn test_015_03_a_later_session_of_an_attempt_moves_no_delivered_text_at_its_h() -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "host",
+        "a_later_session_of_an_attempt_moves_no_delivered_text_at_its_h",
+        "product",
+    );
     use hoh_core::lifecycle::AttemptState::{Running, Settled};
     let runtime = runtime()?;
     let world = seeded_developer_world(&runtime, "s5b3-later", "claude")?;
@@ -3118,13 +3280,19 @@ fn test_015_03_a_later_session_of_an_attempt_moves_no_delivered_text_at_its_h() 
         runtime.block_on(host.host().store().debug_rebuild_ui_index(true))?;
     }
     assert!(host.stop(), "the host stopped");
-    Ok(())
+    Ok(case.done()?)
 }
 
 /// S5B R-102: a session the store holds in two Runs has the texts of both in the project's timeline.
 #[cfg(debug_assertions)]
 #[test]
 fn test_015_03_a_session_of_two_runs_has_the_delivered_texts_of_both() -> R {
+    let case = evidence::case(
+        "TEST-015-03",
+        "host",
+        "a_session_of_two_runs_has_the_delivered_texts_of_both",
+        "product",
+    );
     let runtime = runtime()?;
     let world = seeded_developer_world(&runtime, "s5b3-runs", "claude")?;
     seed(
@@ -3159,7 +3327,7 @@ fn test_015_03_a_session_of_two_runs_has_the_delivered_texts_of_both() -> R {
     project.sort_unstable();
     assert_eq!(project, both, "the project's timeline of the session");
     assert!(host.stop(), "the host stopped");
-    Ok(())
+    Ok(case.done()?)
 }
 
 /// S5B R-101 (S5B-F2 on the local path): a text sent from this terminal is, in this terminal, the block that a
@@ -3167,6 +3335,12 @@ fn test_015_03_a_session_of_two_runs_has_the_delivered_texts_of_both() -> R {
 #[test]
 fn test_015_03_a_text_sent_from_this_terminal_is_the_block_a_reopened_one_and_the_focus_show() -> R
 {
+    let case = evidence::case(
+        "TEST-015-03",
+        "terminal",
+        "a_text_sent_from_this_terminal_is_the_block_a_reopened_one_and_the_focus_show",
+        "product",
+    );
     let runtime = runtime()?;
     let (world, mut host, recording) =
         running_attempt(&runtime, "s5b3-local", "claude", None, None)?;
@@ -3234,5 +3408,5 @@ fn test_015_03_a_text_sent_from_this_terminal_is_the_block_a_reopened_one_and_th
     }
     terminal(live.close())?;
     assert!(host.stop(), "the host stopped");
-    Ok(())
+    Ok(case.done()?)
 }

@@ -5,6 +5,7 @@
 //! not live agents. m4t07_s5h.rs runs these bodies under their `test_015_03_*` names (integration
 //! only); states are reached by queue handshakes, decoder records and frame barriers, never by sleeps.
 
+use super::evidence::{self, assert, assert_eq};
 use super::*;
 use sha2::{Digest, Sha256};
 
@@ -159,7 +160,7 @@ fn sent_exactly(f: &Fixture, expected: &str, count: usize) -> R {
 /// read all of it: `marker` drawn after the write, then a frame after the queue drained.
 fn stream_until_drawn(c: &mut Client, bytes: &[u8], marker: &str) -> R {
     let before = c.pty.output().len();
-    c.pty.send(bytes)?;
+    c.raw(bytes)?;
     c.pty.wait_for(marker, before, WAIT)?;
     transport::wait_app_queue_empty(c.app_pid, WAIT)?;
     c.fence()
@@ -331,7 +332,7 @@ pub(crate) fn s5_unfinished_paste_then_signal_exits_without_sending() -> R {
                 "{label}: the decoder holds the unfinished paste"
             );
         } else {
-            c.pty.send(bytes)?;
+            c.raw(bytes)?;
             // Over the limit the body is dropped: the record falls to 0 after its peak.
             let end = Instant::now() + WAIT;
             loop {
@@ -392,6 +393,7 @@ pub(crate) fn s5_unfinished_64_mib_paste_holds_at_most_the_limit() -> R {
         bytes.extend_from_slice(block.as_bytes());
     }
     let streamed = Instant::now();
+    evidence::action(format!("{} bytes of an unfinished paste", bytes.len()));
     c.pty.send(&bytes)?;
     drop(bytes);
     transport::wait_app_queue_empty(c.app_pid, WAIT)?;

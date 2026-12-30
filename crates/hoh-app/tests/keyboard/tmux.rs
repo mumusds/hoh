@@ -6,6 +6,7 @@
 //! each mouse mode it enabled off exactly once. Only one keyboard case runs here: the whole keyboard set on every path
 //! is S3b's matrix, so this test carries no TEST id.
 
+use super::evidence::{self, assert, assert_eq, assert_ne};
 use super::{COLS, Fixture, ROWS, WAIT};
 use crate::pty::{self, Pty, R};
 use crate::world;
@@ -338,12 +339,6 @@ fn s3_tmux_capturing_the_mouse_exempts_only_the_click() -> R {
     })?;
     let tapped = std::fs::read(&tap)?;
     std::fs::write(dir.join("tap.copy.bin"), &tapped)?;
-    if let Some(root) = std::env::var_os("HOH_S1_EVIDENCE") {
-        let at = PathBuf::from(root).join("tmux-mouse");
-        std::fs::create_dir_all(&at)?;
-        std::fs::write(at.join("app-tap.bin"), &tapped)?;
-        std::fs::write(at.join("outer.bin"), tmux.outer.output())?;
-    }
     // The application's own bytes, before tmux translated them: each mode enabled once and turned off once after.
     for mode in ["1000", "1002", "1006", "2004", "1049"] {
         let on = format!("\x1b[?{mode}h");
@@ -379,12 +374,13 @@ pub(crate) fn mouse_capture_exit_pairing() -> R {
             format!("the mouse-capture clause needs tmux with mouse on, not {kind:?}").into(),
         );
     }
+    super::transport::began(super::transport::MOUSE_CAPTURE);
     let f = Fixture::with_ui("[ui]\nmouse = true\n")?;
     let tap = f.world.root().join("mouse-capture.tap");
     let mut c = super::Client::open_tapped(&f.world, &f.run, "mouse-capture", Some(&tap))?;
     c.send("甲".as_bytes())?;
     // A click on the pane: tmux owns it; whether it forwards it is not asserted (exempt either way).
-    c.pty.send(b"\x1b[<0;10;5M\x1b[<0;10;5m")?;
+    c.raw(b"\x1b[<0;10;5M\x1b[<0;10;5m")?;
     c.send("乙".as_bytes())?;
     assert_eq!(c.draft()?, "甲乙", "{kind:?}: the next key arrived whole");
     c.no_bound_commands()?;
@@ -396,6 +392,7 @@ pub(crate) fn mouse_capture_exit_pairing() -> R {
         Ok(std::fs::read(&tap).is_ok_and(|t| count(&t, b"\x1b[?1049l") == 1))
     })?;
     let tapped = std::fs::read(&tap)?;
+    evidence::file("mouse-capture.tap.bin", tapped.clone());
     for mode in ["1000", "1002", "1006", "2004", "1049"] {
         let on = format!("\x1b[?{mode}h");
         let off = format!("\x1b[?{mode}l");
