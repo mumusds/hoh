@@ -143,6 +143,8 @@ fn ioracle_pty_observations_over_the_text_bound_are_counted() -> R {
     let mut tui = fixture.open("ioracle-bound")?;
     tui.draft_and_list()?;
     open_loaded(&mut tui, &format!("entity:test:{evidence}"))?;
+    // The first row of the opened block stays (V8a, T07S5B-R-600). Its text is one line, so End goes to the list's end.
+    tui.key(b"\x1b[F")?;
     let shown = tui.screen_until("the lines not listed", |s| s.contains("未列出"))?;
     one_row(&shown, "  观测 另有 4 条未列出（文本上限 1 MiB）");
     assert_eq!(tui.detach()?, Some(0));

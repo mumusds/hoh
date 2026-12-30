@@ -372,9 +372,9 @@ impl App {
                 if self.block_actions_live() && self.blocks.page(key.code == KeyCode::PageDown) => {
             }
             // Home/End: the selected open block's first or last page (M4-T05 S5b-2: any offset of a body above the
-            // 4 MiB bound is reachable, after any eviction).
-            KeyCode::Home | KeyCode::End
-                if self.block_actions_live() && self.blocks.jump(key.code == KeyCode::End) => {}
+            // 4 MiB bound is reachable, after any eviction). An End that finds the last page shown is the list's.
+            KeyCode::Home if self.block_actions_live() && self.blocks.jump(false) => {}
+            KeyCode::End if self.block_actions_live() && self.blocks.end() => {}
             // At the end of the pane, a window that is kept over it goes there (M4), and the pin of the keys with it.
             KeyCode::End
                 if self.view == View::Workspace

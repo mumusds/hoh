@@ -2938,6 +2938,23 @@ impl Blocks {
         true
     }
 
+    /// The End key in the open block: false when it shows the end of its body already, and the key is the list's.
+    pub(crate) fn end(&mut self) -> bool {
+        let before = self.shown_from();
+        self.jump(true) && (before.is_none() || self.shown_from() != before)
+    }
+
+    /// Where the selected block's body is shown from. None while there is no body, or another page is still read.
+    fn shown_from(&self) -> Option<(u64, Offset)> {
+        let anchor = self.anchor()?;
+        let id = &anchor.block_id;
+        if self.seeks.contains_key(id) || !self.has_body(id) {
+            return None;
+        }
+        let at = Offset::from(anchor.grapheme_offset);
+        Some((self.base(id), self.continuation.map_or(at, |(_, at)| at)))
+    }
+
     /// Shows `block_id`'s body above the bound from the window at byte `base`, its anchor at the body byte `at` (as
     /// `back` says) once read: at once when that window is held, else the window is asked for (its place at the tail of
     /// the wait list). `search` is the ticket of the search that asks, None for a key.
