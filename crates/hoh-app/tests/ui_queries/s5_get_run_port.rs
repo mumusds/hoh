@@ -4,7 +4,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 const SIGNATURE: &str = "async fn get_run(\n    State(port): State<GetRunPort>,\n    run_id: Result<UrlPath<String>, axum::extract::rejection::PathRejection>,\n) -> Response {";
-const PORT_SHA256: &str = "bf973a94a5bf2003b70134d76b271491019bc787e74c14760de3bce41a89604d";
+const PORT_SHA256: &str = "d6ee57ff644c1db3bf86b10346155b0dac737605dcc71aa5a3771dbc5b8ae343";
 
 fn signature_problem(http: &str) -> Vec<String> {
     let actual = http

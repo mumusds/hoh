@@ -1810,6 +1810,7 @@ fn render_get_run(projection: Box<RunProjection>, proof_held: Value) -> Response
         progress,
         activity,
         status,
+        mode_pending,
     ) = *projection;
     let mut active_roles: Vec<_> = active_attempts.iter().map(|a| &a.role).collect();
     active_roles.dedup();
@@ -1832,6 +1833,9 @@ fn render_get_run(projection: Box<RunProjection>, proof_held: Value) -> Response
         "watermark": watermark,
         "projection": {
             "mode": run.mode,
+            // The change of mode that waits for its safe point: {to, seq} or null, always there
+            // (docs/adr/ADR-036.md; a free object, no CR).
+            "mode_pending": mode_pending,
             // The latest candidate's acceptance summary (docs/adr/ADR-029.md decision 5).
             "acceptance": {
                 "candidate_id": acceptance.candidate.as_ref().map(|c| c.candidate_id.clone()),
