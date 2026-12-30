@@ -11,6 +11,7 @@ mod bindings;
 pub(crate) mod blocks;
 mod click;
 mod status_page;
+mod timeline_range;
 mod timeline_view;
 pub(super) mod transcript;
 #[cfg(test)]
@@ -497,6 +498,7 @@ struct Row {
 /// sat when the document was `scroll_doc` rows long. Lines appended after that stay below the
 /// window, so a page the user already reached does not slide off.
 struct BodyWindow {
+    heading: Option<String>,
     width: usize,
     height: usize,
     scroll_from_end: usize,
@@ -707,6 +709,7 @@ struct HeldExchange {
 /// returned [`Laid::scroll_max`] is that same document.
 fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWindow) -> Laid {
     let BodyWindow {
+        heading,
         width,
         height,
         scroll_from_end,
@@ -716,7 +719,7 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     if width == 0 || height == 0 {
         return Laid::empty(0, 1, 0);
     }
-    // Pinned rows take the bottom first and leave the rest one row when there are two or more.
+    // A fixed heading takes the top row. Pinned notices leave the document one of the remaining rows when possible.
     let pinned: Vec<String> = blocks
         .iter()
         .filter_map(|block| match block {
@@ -724,17 +727,19 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
             _ => None,
         })
         .collect();
-    if !pinned.is_empty() {
+    if heading.is_some() || !pinned.is_empty() {
+        let height = height - usize::from(heading.is_some());
         let rows = wrap_blocks(&pinned, width);
         let keep = rows
             .len()
-            .min(height.saturating_sub(usize::from(height >= 2)).max(1));
+            .min(height.saturating_sub(usize::from(height >= 2)));
         blocks.retain(|b| !matches!(b, BodyBlock::Pinned(_)));
         let mut laid = layout_body(
             app,
             main,
             blocks,
             BodyWindow {
+                heading: None,
                 width,
                 height: height - keep,
                 scroll_from_end,
@@ -749,6 +754,11 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
             cost[2] += extra;
             cost[3] = cost[3].max(cost[2]);
             app.paint_cost.set(cost);
+        }
+        if let Some(line) = heading {
+            laid.push(Line::from(cut(&line, width, icons)), None);
+            laid.lines.rotate_right(1);
+            laid.owners.rotate_right(1);
         }
         for row in rows[rows.len() - keep..].iter().cloned() {
             laid.push(Line::from(row), None);
@@ -1893,6 +1903,7 @@ enum Layer {
     Body,
     Keybindings,
     ListSearch,
+    TimelineRange,
     Team,
     Focus,
     RunPicker,
@@ -2218,6 +2229,7 @@ pub struct App {
     global_root: Option<Option<std::path::PathBuf>>,
     view: View,
     timeline: timeline_view::State,
+    range_dialog: Option<timeline_range::RangeDialog>,
     /// Three columns only after the user picks 分屏. Returning to the Workspace clears it.
     split: bool,
     /// The pinned Focus target. None until the user picks one. A shared agent never fills this in,
@@ -2416,6 +2428,7 @@ impl App {
             global_root: None,
             view: View::Workspace,
             timeline: timeline_view::State::default(),
+            range_dialog: None,
             split: false,
             focus_target: None,
             focus_view: None,
@@ -2897,9 +2910,7 @@ impl App {
             attempts: std::collections::BTreeMap::new(),
             renewed: None,
         });
-        if self.timeline_active() {
-            self.timeline_attach(run_id);
-        }
+        self.bind_timeline(run_id, again);
         self.pending_inputs_page = None;
         self.focus_target = None;
         self.focus_view = None;
@@ -4691,6 +4702,10 @@ impl App {
                 self.binding_key(key);
                 None
             }
+            Layer::TimelineRange => {
+                self.range_key(key);
+                None
+            }
             Layer::ListSearch => {
                 self.list_search_key(key);
                 None
@@ -5403,6 +5418,7 @@ impl App {
             | Layer::Drawer => {}
             Layer::Keybindings => self.binding_paste(text),
             Layer::ListSearch => self.list_search_paste(text),
+            Layer::TimelineRange => self.range_paste(text),
             Layer::BlockSearch => {
                 if let Some(query) = &mut self.block_query {
                     query.insert(text);
@@ -6508,6 +6524,7 @@ impl App {
                 Action::Workspace | Action::Team | Action::Focus | Action::FocusSession
             )
         {
+            self.close_range();
             self.pop_layer(Layer::Body);
         }
         match action {
@@ -7208,11 +7225,18 @@ impl App {
         } else {
             (self.body_scroll, self.scroll_doc)
         };
+        let mut blocks = self.frame_blocks(with_focus);
+        let heading = if self.timeline_active() && height > 0 {
+            self.range_heading(width, &mut blocks)
+        } else {
+            None
+        };
         layout_body(
             self,
             true,
-            self.frame_blocks(with_focus),
+            blocks,
             BodyWindow {
+                heading,
                 width,
                 height,
                 scroll_from_end,
@@ -7380,6 +7404,7 @@ impl App {
                 false,
                 focus,
                 BodyWindow {
+                    heading: None,
                     width: usize::from(detail.width),
                     height: usize::from(detail.height),
                     scroll_from_end: self.focus_scroll,
@@ -7399,6 +7424,7 @@ impl App {
                 false,
                 column,
                 BodyWindow {
+                    heading: None,
                     width: usize::from(third.width),
                     height: usize::from(third.height),
                     scroll_from_end: 0,
@@ -7720,6 +7746,7 @@ impl App {
                 Layer::Body
                     | Layer::Keybindings
                     | Layer::ListSearch
+                    | Layer::TimelineRange
                     | Layer::Team
                     | Layer::Focus
                     | Layer::RunPicker
@@ -7796,6 +7823,10 @@ impl App {
                 Layer::Keybindings => {
                     self.draw_bindings(frame, body);
                     self.binding_dialog.is_some()
+                }
+                Layer::TimelineRange => {
+                    self.draw_range(frame, body);
+                    self.range_dialog.is_some()
                 }
                 Layer::ListSearch => {
                     self.draw_list_search(frame, body);

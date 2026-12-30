@@ -324,10 +324,23 @@ mod tests;
 
 pub mod detail;
 
+/// The user's bounds, independent of the current page. Both sequence
+/// endpoints are exclusive. The watermark is inclusive.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TimelineRange {
+    pub after_seq: Option<i64>,
+    pub before_seq: Option<i64>,
+    pub watermark: Option<i64>,
+}
+
 /// Read-only selection for the three-level Timeline. Project is deliberately not Run-filtered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineQuery {
     pub(crate) seek: Option<crate::focus::Seek>,
+    /// The window reader supplies a tighter exclusive bound from the first
+    /// reversal onward, including continuation cursors in that direction.
+    turned: bool,
+    pub range: TimelineRange,
     pub level: hoh_core::kinds::Layer,
     pub run_id: Option<String>,
     pub iteration_id: Option<String>,
@@ -338,6 +351,8 @@ impl Default for TimelineQuery {
     fn default() -> Self {
         Self {
             seek: None,
+            turned: false,
+            range: TimelineRange::default(),
             level: hoh_core::kinds::Layer::Project,
             run_id: None,
             iteration_id: None,
@@ -347,6 +362,17 @@ impl Default for TimelineQuery {
 }
 
 impl TimelineQuery {
+    pub(crate) fn set_seek(&mut self, next: Option<crate::focus::Seek>) {
+        // An empty, sparse continuation can return to the initial window
+        // without changing direction. Only an actual turn has a seq edge.
+        self.turned = self
+            .seek
+            .as_ref()
+            .zip(next.as_ref())
+            .is_some_and(|(old, new)| self.turned || old.older != new.older);
+        self.seek = next;
+    }
+
     pub fn path(&self, watermark: Option<i64>, cursor: Option<&str>) -> String {
         use crate::client::encode;
         use hoh_core::kinds::Layer;
@@ -369,7 +395,20 @@ impl TimelineQuery {
                 Layer::Project => {}
             }
         }
-        if let Some(h) = watermark {
+        // The host rejects duplicate parameters. On reversal the seek
+        // boundary is inside the user's range, so it alone gives that side.
+        let edge = self.seek.as_ref().filter(|_| self.turned);
+        if let Some(n) = self.range.after_seq
+            && edge.is_none_or(|e| e.older)
+        {
+            path.push_str(&format!("&after_seq={n}"));
+        }
+        if let Some(n) = self.range.before_seq
+            && edge.is_none_or(|e| !e.older)
+        {
+            path.push_str(&format!("&before_seq={n}"));
+        }
+        if let Some(h) = self.range.watermark.or(watermark) {
             path.push_str(&format!("&watermark={h}"));
         }
         if let Some(cursor) = cursor {
@@ -384,7 +423,9 @@ pub fn load_timeline(
     host: &crate::client::HostInfo,
     query: &TimelineQuery,
 ) -> Result<TimelineFold, crate::focus::FocusError> {
-    let page = crate::focus::read_window(host, None, query.seek.as_ref(), |h| query.path(h, None))?;
+    let page = crate::focus::read_window(host, query.range.watermark, query.seek.as_ref(), |h| {
+        query.path(h, None)
+    })?;
     let mut fold = TimelineFold::from_snapshot(std::slice::from_ref(&page)).map_err(|error| {
         crate::focus::FocusError {
             status: None,

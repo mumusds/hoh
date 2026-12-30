@@ -1,0 +1,323 @@
+//! AC-013-01. The socket peer records the client's actual GETs. Its deliberately
+//! out-of-range row detects a second, terminal-side implementation of membership.
+use super::*;
+use crate::tui::t10tx_tests::{Peer, R, reply};
+
+fn edit(app: &mut App, fields: [&str; 3]) {
+    press(app, KeyCode::Char('g'));
+    for (i, text) in fields.into_iter().enumerate() {
+        if i > 0 {
+            press(app, KeyCode::Tab);
+        }
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+    press(app, KeyCode::Enter);
+}
+
+fn read(peer: &Peer, query: &TimelineQuery, n: u64, h: u64) -> R<(String, TimelineFold)> {
+    let host = peer.conn.host();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || crate::timeline::load_timeline(&host, query));
+        let (mut socket, path) = peer.accept()?;
+        let page = fold_span(n, n, "word");
+        let items: Vec<_> = page.blocks().collect();
+        reply(
+            &mut socket,
+            200,
+            serde_json::json!({
+                "items": items, "next_cursor": format!("c/{n}"), "watermark": h
+            }),
+        )?;
+        Ok((path, worker.join().expect("reader")?))
+    })
+}
+
+fn parameters(path: &str, expected: &str) {
+    let mut params = path
+        .strip_prefix("/v1/timeline?")
+        .expect("GET path")
+        .split('&')
+        .collect::<Vec<_>>();
+    let mut want = expected.split('&').collect::<Vec<_>>();
+    params.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(params, want, "{path}");
+}
+
+#[test]
+fn test_013_01_range_paths_with_cursor_and_reverse_seek() -> R {
+    let peer = Peer::new()?;
+    for mask in 0..8 {
+        let (_dir, mut app) = load(10);
+        let after = if mask & 1 == 0 { "" } else { "2" };
+        let before = if mask & 2 == 0 { "" } else { "9" };
+        let water = if mask & 4 == 0 { "" } else { "10" };
+        edit(&mut app, [after, before, water]);
+        let mut q = app.take_pending_timeline_read().expect("Enter applies");
+        let a = if after.is_empty() { "" } else { "&after_seq=2" };
+        let b = if before.is_empty() {
+            ""
+        } else {
+            "&before_seq=9"
+        };
+        let w = if water.is_empty() {
+            ""
+        } else {
+            "&watermark=10"
+        };
+        let base = "level=project&limit=100";
+        let h = if water.is_empty() { 17 } else { 10 };
+        parameters(
+            &q.path(Some(17), Some("c/8")),
+            &format!("{base}{a}{b}&watermark={h}&cursor=c%2F8"),
+        );
+        let (path, newest) = read(&peer, &q, 8, h)?;
+        parameters(&path, &format!("{base}{a}{b}{w}&order=desc"));
+        q.set_seek(Some(newest.seek(true).expect("older")));
+        let (path, older) = read(&peer, &q, 4, h)?;
+        parameters(
+            &path,
+            &format!("{base}{a}{b}&watermark={h}&order=desc&cursor=c%2F8"),
+        );
+        q.set_seek(Some(older.seek(false).expect("reverse")));
+        let (path, newer) = read(&peer, &q, 5, h)?;
+        parameters(
+            &path,
+            &format!("{base}&after_seq=4{b}&watermark={h}&order=asc"),
+        );
+        q.set_seek(Some(newer.seek(true).expect("back")));
+        let (path, _) = read(&peer, &q, 3, h)?;
+        parameters(
+            &path,
+            &format!("{base}{a}&before_seq=5&watermark={h}&order=desc"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_013_01_range_old_answer_and_terminal_membership() -> R {
+    let (_dir, mut app) = load(5);
+    edit(&mut app, ["1", "5", "5"]);
+    let old = app.take_pending_timeline_read().expect("first range");
+    edit(&mut app, ["2", "4", "5"]);
+    app.apply_timeline_read(&old, Ok(fold(1)));
+    assert_eq!(
+        events(&draw(&app, 120, 32)),
+        [1, 2, 3, 4, 5],
+        "old answer must be dropped"
+    );
+    let q = app.take_pending_timeline_read().expect("replacement");
+    assert_ne!(q, old);
+    parameters(
+        &q.path(None, None),
+        "level=project&limit=100&after_seq=2&before_seq=4&watermark=5",
+    );
+    let (_, result) = read(&Peer::new()?, &q, 1, 5)?;
+    app.apply_timeline_read(&q, Ok(result));
+    assert_eq!(
+        events(&draw(&app, 120, 32)),
+        [1],
+        "display the host's entire answer"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_013_01_range_dialog_cancels_validates_and_clears() {
+    let (_dir, mut app) = load(7);
+    let before = draw(&app, 80, 32);
+    press(&mut app, KeyCode::Char('g'));
+    for (w, h) in [(40, 10), (80, 24), (120, 32), (180, 40)] {
+        let shown = draw(&app, w, h).join("\n");
+        for label in ["大于 seq", "小于 seq", "截至水位"] {
+            assert!(shown.contains(label), "{shown}");
+        }
+    }
+    for kind in [
+        MouseEventKind::ScrollUp,
+        MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+    ] {
+        app.mouse(MouseEvent {
+            kind,
+            column: 3,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+    app.paste("31");
+    press(&mut app, KeyCode::Backspace);
+    app.paste("1x2");
+    let invalid = draw(&app, 80, 32).join("\n");
+    assert!(
+        invalid.contains("请输入数字") && invalid.contains("大于 seq 3"),
+        "{invalid}"
+    );
+    app.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    app.paste("9223372036854775808");
+    press(&mut app, KeyCode::Enter);
+    assert!(draw(&app, 80, 32).join("\n").contains("超出范围"));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(draw(&app, 80, 32), before);
+    assert!(app.take_pending_timeline_read().is_none());
+    edit(&mut app, ["3", "7", "7"]);
+    deliver(&mut app, fold_span(4, 6, "word"));
+    let prior = draw(&app, 80, 32);
+    assert_eq!(events(&prior), [4, 5, 6]);
+    press(&mut app, KeyCode::Char('g'));
+    let shown = draw(&app, 80, 32).join("\n");
+    for field in ["大于 seq 3", "小于 seq 7", "截至水位 7"] {
+        assert!(shown.contains(field), "{shown}");
+    }
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(draw(&app, 80, 32), prior);
+    press(&mut app, KeyCode::Char('g'));
+    for key in [
+        KeyCode::Backspace,
+        KeyCode::Tab,
+        KeyCode::Backspace,
+        KeyCode::Tab,
+        KeyCode::Backspace,
+        KeyCode::Enter,
+    ] {
+        press(&mut app, key);
+    }
+    let clear = app
+        .take_pending_timeline_read()
+        .expect("empty fields clear");
+    parameters(&clear.path(None, None), "level=project&limit=100");
+    app.apply_timeline_read(&clear, Ok(fold(7)));
+    assert_eq!(draw(&app, 80, 32), before);
+    assert!(app.take_requests().is_empty());
+    assert_eq!(app.editor.text(), "");
+    // List bindings win before the fixed view table, including upper case.
+    for key in ['g', 'G'] {
+        app.keymap
+            .apply_overrides(&[hoh_core::config::Keybinding {
+                action: "list.search".into(),
+                scope: "list".into(),
+                key: key.to_string(),
+            }])
+            .expect("free List key");
+        press(&mut app, KeyCode::Char(key));
+        assert_eq!(app.stack.last(), Some(&Layer::ListSearch));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.take_pending_timeline_read().is_none());
+    }
+}
+
+#[test]
+fn test_013_01_range_head_empty_refusal_and_anchor() {
+    let (_dir, mut app) = load(50);
+    press(&mut app, KeyCode::Home);
+    edit(&mut app, ["0", "51", "50"]);
+    deliver(&mut app, fold(50));
+    for (width, height) in [(40, 10), (80, 24), (120, 32), (180, 40)] {
+        let screen = draw(&app, width, height);
+        assert!(
+            screen
+                .iter()
+                .any(|l| l.contains("范围 >0 <51 H=50  G 清除")),
+            "{screen:?}"
+        );
+        assert_eq!(markers(&screen), [50]);
+    }
+    press(&mut app, KeyCode::Up);
+    let original = draw(&app, 80, 32);
+    press(&mut app, KeyCode::Char('g'));
+    press(&mut app, KeyCode::BackTab);
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Enter);
+    let invalid = app.take_pending_timeline_read().expect("host validation");
+    assert!(invalid.path(None, None).contains("&watermark=501"));
+    app.apply_timeline_read(
+        &invalid,
+        Err("HTTP 400 QUERY_INVALID: watermark 501 exceeds committed watermark 50".into()),
+    );
+    let refused = draw(&app, 80, 32);
+    assert!(
+        refused
+            .join("\n")
+            .contains("watermark 501 exceeds committed watermark 50")
+    );
+    assert_eq!(markers(&refused), [49]);
+    assert_eq!(events(&refused), events(&original));
+    press(&mut app, KeyCode::Char('R'));
+    let retry = app.take_pending_timeline_read().expect("reload old query");
+    parameters(
+        &retry.path(None, None),
+        "level=project&limit=100&after_seq=0&before_seq=51&watermark=50",
+    );
+    app.apply_timeline_read(&retry, Ok(fold(0)));
+    assert!(draw(&app, 80, 32).join("\n").contains("范围内无匹配"));
+    press(&mut app, KeyCode::Char('G'));
+    let whole = app.take_pending_timeline_read().expect("G clears");
+    parameters(&whole.path(None, None), "level=project&limit=100");
+    app.apply_timeline_read(&whole, Ok(fold(52)));
+    assert_eq!(markers(&draw(&app, 80, 32)), [52]);
+}
+
+#[test]
+fn test_013_01_range_lifetime_discovery_replay_and_attach() {
+    let (_dir, mut app) = load(9);
+    edit(&mut app, ["1", "8", "7"]);
+    let range = "&after_seq=1&before_seq=8&watermark=7";
+    let reload = |app: &mut App| {
+        let q = app.take_pending_timeline_read().expect("read");
+        assert!(q.path(None, None).contains(range), "{q:?}");
+        let mut items: Vec<_> = fold_span(2, 7, "word").blocks().cloned().collect();
+        for row in &mut items {
+            row.iteration_id = Some("iteration/1".into());
+            row.attempt_id = Some("A1".into());
+        }
+        let page = hoh_core::persistence::TimelinePage {
+            items,
+            watermark: 7,
+            next_cursor: None,
+        };
+        app.apply_timeline_read(&q, Ok(TimelineFold::from_snapshot(&[page]).expect("page")));
+    };
+    reload(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.timeline_detail_open());
+    press(&mut app, KeyCode::Esc);
+    for c in ['i', ']', '[', 'a', 'r', 'p', 'R'] {
+        press(&mut app, KeyCode::Char(c));
+        reload(&mut app);
+        if matches!(c, 'i' | 'a' | 'r') {
+            assert!(app.timeline.pending, "discovery on {c}");
+            reload(&mut app);
+        }
+        assert!(!app.timeline.pending);
+    }
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.timeline_active());
+    app.enter_timeline();
+    reload(&mut app);
+    app.timeline_disconnected();
+    app.timeline_caught_up(90);
+    reload(&mut app);
+    assert!(!app.timeline.stale);
+    assert!(
+        app.take_pending_timeline_read().is_none(),
+        "H=7 cannot catch up to 90"
+    );
+    app.attach("R", "RUNNING");
+    reload(&mut app);
+    anchor::queue_seek(&mut app, true);
+    press(&mut app, KeyCode::Char('G'));
+    let reset = app.take_pending_timeline_read().expect("clear from a page");
+    assert!(reset.seek.is_none());
+    parameters(&reset.path(None, None), "level=project&limit=100");
+    app.apply_timeline_read(&reset, Ok(fold(90)));
+    edit(&mut app, ["1", "8", "7"]);
+    reload(&mut app);
+    press(&mut app, KeyCode::Esc);
+    app.attach("B", "RUNNING");
+    app.enter_timeline();
+    let other = app.take_pending_timeline_read().expect("new Run");
+    assert_eq!(other.run_id.as_deref(), Some("B"));
+    parameters(&other.path(None, None), "level=project&limit=100");
+}

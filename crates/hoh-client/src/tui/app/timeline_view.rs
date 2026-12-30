@@ -2,7 +2,7 @@
 use super::*;
 use crate::block_action::{BlockAction, BlockBody, BlockDescriptor, BlockKind, BlockState};
 use crate::timeline::detail::{self, DetailQuery, DetailSources, Facts};
-use crate::timeline::{TimelineFold, TimelineQuery};
+use crate::timeline::{TimelineFold, TimelineQuery, TimelineRange};
 use hoh_core::kinds::Layer as Level;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -24,6 +24,9 @@ enum Intent {
 #[derive(Debug, Default)]
 pub(super) struct State {
     query: TimelineQuery,
+    /// Only a successful answer replaces the visible filter and page.
+    requested_range: Option<TimelineRange>,
+    range_error: Option<String>,
     fold: TimelineFold,
     blocks: RefCell<BlockState>,
     pending: bool,
@@ -85,6 +88,7 @@ pub(super) fn over_timeline(layer: Layer) -> bool {
             | Layer::Baseline
             | Layer::Drawer
             | Layer::ListSearch
+            | Layer::TimelineRange
             | Layer::Keybindings
             | Layer::Settings
             | Layer::Diagnosis
@@ -110,12 +114,26 @@ impl App {
         self.timeline.pending = true;
     }
 
+    pub(super) fn bind_timeline(&mut self, run_id: &str, again: bool) {
+        let ranged = self.timeline.query.range != TimelineRange::default()
+            || self.timeline.requested_range.is_some();
+        if !again {
+            self.close_range();
+            self.timeline.requested_range = None;
+            self.timeline.range_error = None;
+            self.timeline.query.range = TimelineRange::default();
+        }
+        if self.timeline_active() || (!again && ranged) {
+            self.timeline_attach(run_id);
+        }
+    }
+
     pub(super) fn timeline_attach(&mut self, run_id: &str) {
         // Another Run is a new view, so the former one's detail closes here; no read closes one (DC-T08ANC-2 D5).
         if self.timeline.query.run_id.as_deref() != Some(run_id) {
             self.close_detail();
         }
-        self.timeline.query.seek = None;
+        self.timeline.query.set_seek(None);
         self.timeline.query.run_id = Some(run_id.to_owned());
         self.timeline.query.iteration_id = None;
         self.timeline.query.attempt_id = None;
@@ -610,9 +628,24 @@ impl App {
                 });
             }
         } else if let Some(seek) = self.timeline.fold.seek(older) {
-            self.timeline.query.seek = Some(seek);
+            self.timeline.query.set_seek(Some(seek));
             self.timeline.pending = true;
         }
+    }
+
+    pub(super) fn request_range(&mut self, range: TimelineRange) {
+        self.timeline.requested_range = Some(range);
+        self.timeline.range_error = None;
+        self.timeline.pending = true;
+    }
+
+    fn next_timeline_query(&self) -> TimelineQuery {
+        let mut query = self.timeline.query.clone();
+        if let Some(range) = self.timeline.requested_range {
+            query.range = range;
+            query.set_seek(None);
+        }
+        query
     }
 
     pub fn take_pending_timeline_read(&mut self) -> Option<TimelineQuery> {
@@ -625,9 +658,9 @@ impl App {
         }
         self.timeline.pending = false;
         if self.timeline.choose {
-            self.timeline.query.seek = None;
+            self.timeline.query.set_seek(None);
         }
-        let query = self.timeline.query.clone();
+        let query = self.next_timeline_query();
         self.timeline.reading = Some(query.clone());
         Some(query)
     }
@@ -645,18 +678,28 @@ impl App {
         {
             self.timeline.reads_settled += 1;
         }
-        if &self.timeline.query != query {
+        if &self.next_timeline_query() != query {
             self.timeline.pending = true;
             return;
         }
+        let range_change = self.timeline.requested_range.take().is_some();
         let fold = match result {
             Ok(fold) => fold,
+            Err(error) if range_change => {
+                self.timeline.range_error = Some(super::super::fold::visible(&error));
+                return;
+            }
             Err(error) => {
                 self.timeline.error = Some(error);
                 return;
             }
         };
         self.timeline.error = None;
+        self.timeline.range_error = None;
+        if range_change {
+            self.timeline.query = query.clone();
+            self.timeline.choose = true;
+        }
         // An unselected level first discovers its actual committed identities. Subsequent
         // refreshes keep the user's exact filter, even when it becomes an empty set.
         match query.level {
@@ -713,10 +756,13 @@ impl App {
         self.timeline.fold = fold;
         let choose = std::mem::take(&mut self.timeline.choose);
         self.anchor_in_new_fold(query.seek.as_ref().map(|edge| edge.older), choose);
-        let behind = self
-            .timeline
-            .replay_watermark
-            .is_some_and(|upto| self.timeline.fold.watermark() < upto);
+        // A historical watermark is complete at H, even after replay
+        // caught up to a later committed event on the live stream.
+        let behind = query.range.watermark.is_none()
+            && self
+                .timeline
+                .replay_watermark
+                .is_some_and(|upto| self.timeline.fold.watermark() < upto);
         if behind && query.seek.is_none() {
             self.timeline.pending = true;
         }
@@ -785,9 +831,11 @@ impl App {
         match key.code {
             KeyCode::Enter => self.open_detail(),
             KeyCode::Char('R') => {
-                self.timeline.query.seek = None;
+                self.timeline.query.set_seek(None);
                 self.timeline.pending = true;
             }
+            KeyCode::Char('g') => self.open_range(self.timeline.query.range),
+            KeyCode::Char('G') => self.request_range(TimelineRange::default()),
             KeyCode::Char('p') => self.timeline_level(Level::Project),
             KeyCode::Char('i') => self.timeline_level(Level::Iteration),
             KeyCode::Char('a') => self.timeline_level(Level::Agent),
@@ -875,6 +923,43 @@ impl App {
         self.timeline.fold.get(seq)
     }
 
+    /// The range stays above the scrolling document, including on a
+    /// window long enough to push the ordinary Timeline title out of view.
+    pub(super) fn range_heading(
+        &self,
+        width: usize,
+        blocks: &mut Vec<BodyBlock>,
+    ) -> Option<String> {
+        let state = &self.timeline;
+        let r = state.query.range;
+        if r == TimelineRange::default() {
+            if let Some(reason) = &state.range_error {
+                blocks.push(BodyBlock::Pinned(reason.clone()));
+            }
+            return None;
+        }
+        let [a, b, h] = [r.after_seq, r.before_seq, r.watermark]
+            .map(|n| n.map_or_else(|| "-".into(), |v| v.to_string()));
+        let mut line = format!("范围 >{a} <{b} H={h}  G 清除");
+        if text_width(&line) > width {
+            line = format!("G清除 >{a} <{b} H{h}");
+        }
+        if let Some(error) = state.range_error.as_deref() {
+            // Keep the host's full reason. Put longer refusals in the
+            // wrapping notice area instead of clipping either endpoint.
+            let reason = error
+                .strip_prefix("HTTP 400 QUERY_INVALID: ")
+                .unwrap_or(error);
+            if text_width(&line) + 2 + text_width(reason) <= width {
+                line.push_str("  ");
+                line.push_str(reason);
+            } else {
+                blocks.push(BodyBlock::Pinned(error.to_owned()));
+            }
+        }
+        Some(line)
+    }
+
     pub(super) fn timeline_blocks(&self) -> Vec<BodyBlock> {
         let state = &self.timeline;
         let selection = state.blocks.borrow();
@@ -901,7 +986,7 @@ impl App {
                 format!("详情 {dot} Esc 返回列表")
             } else {
                 format!(
-                    "p Project {dot} i Iteration {dot} a Agent {dot} r Run {dot} [ ] 选择 {dot} Enter 详情 {dot} h/l 锚点 {dot} R Retry"
+                    "p Project {dot} i Iteration {dot} a Agent {dot} r Run {dot} g 范围 G 清除 {dot} [ ] 选择 {dot} Enter 详情 {dot} h/l 锚点 {dot} R Retry"
                 )
             })),
         ];
@@ -944,6 +1029,8 @@ impl App {
                         "读取中"
                     } else if state.fold.seek(true).is_some() || state.fold.seek(false).is_some() {
                         "本页无匹配 · 尚有未载入的历史"
+                    } else if state.query.range != TimelineRange::default() {
+                        "范围内无匹配"
                     } else {
                         "无匹配"
                     }
@@ -1093,6 +1180,7 @@ impl App {
 #[cfg(test)]
 pub(super) mod tests {
     pub(in crate::tui::app) mod anchor;
+    mod range;
     use super::*;
     use crate::timeline::TimelineFold;
     use ratatui::Terminal;
