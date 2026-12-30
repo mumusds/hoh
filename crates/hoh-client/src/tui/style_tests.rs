@@ -9,6 +9,9 @@
 //! Status page; and every selectable control of the client. Every frame is a real `App::draw`; nothing here draws a
 //! widget of its own. Self-test of the developer, not acceptance.
 
+pub(in crate::tui) mod evidence;
+
+use self::evidence::{assert, assert_eq, claim_eq, wrong_if};
 use super::app::{App, DrawerKind, DrawerRead, Request};
 use super::history::History;
 use super::icons::{Icon, IconSet};
@@ -207,6 +210,38 @@ impl Frame {
     }
 }
 
+/// A drawn frame into the open case: its text and, beside it, every run of cells with a look of its own.
+fn drawn(what: &str, look: Look, width: u16, buffer: &Buffer) {
+    if !evidence::recording("") {
+        return;
+    }
+    evidence::input(format!("{what}: {look:?}, {width} columns, {HEIGHT} rows"));
+    evidence::action(format!("draw {what} at {width} columns"));
+    let mut rows = Vec::new();
+    let mut looks: Vec<Value> = Vec::new();
+    for y in 0..HEIGHT {
+        rows.push(
+            cells_of(buffer, width, y)
+                .into_iter()
+                .map(|(_, g)| g)
+                .collect::<String>(),
+        );
+        let mut runs: Vec<(u16, u16, String)> = Vec::new();
+        for x in 0..width {
+            let cell = &buffer[(x, y)];
+            let style = format!("{:?} on {:?} {:?}", cell.fg, cell.bg, cell.modifier);
+            match runs.last_mut() {
+                Some((_, to, same)) if *same == style => *to = x,
+                _ => runs.push((x, x, style)),
+            }
+        }
+        looks.push(json!(runs));
+    }
+    let icons = if look == COLOUR { "colour" } else { "plain" };
+    let at = json!({"frame": what, "look": format!("{look:?}"), "width": width, "cells": looks});
+    evidence::screen(&format!("{icons}-{width}"), &rows.join("\n"), at);
+}
+
 /// Every frame: each look, width, drawer and selected item (the item rows selected in turn with ↓).
 fn frames() -> Vec<Frame> {
     let dir = tempfile::Builder::new()
@@ -236,6 +271,8 @@ fn frames() -> Vec<Frame> {
                     let mut terminal =
                         Terminal::new(TestBackend::new(width, HEIGHT)).expect("terminal");
                     terminal.draw(|f| app.draw(f)).expect("draw");
+                    let what = format!("drawer {index} selected {selected}");
+                    drawn(&what, look, width, terminal.backend().buffer());
                     frames.push(Frame {
                         look,
                         width,
@@ -295,6 +332,7 @@ impl Shot {
 fn shoot(app: &App, what: &str, look: Look, width: u16) -> Shot {
     let mut terminal = Terminal::new(TestBackend::new(width, HEIGHT)).expect("terminal");
     terminal.draw(|f| app.draw(f)).expect("draw");
+    drawn(what, look, width, terminal.backend().buffer());
     Shot {
         what: what.to_owned(),
         look,
@@ -489,6 +527,12 @@ fn inside(row: &str) -> &str {
 /// both looks at every width.
 #[test]
 fn test_016_04_a_each_status_stays_distinct_without_styles() {
+    let case = evidence::case(
+        "TEST-016-04",
+        "surfaces",
+        "a_each_status_stays_distinct_without_styles",
+        "fixture",
+    );
     let frames = frames();
     let mut failures = Vec::new();
     for look in LOOKS {
@@ -511,12 +555,15 @@ fn test_016_04_a_each_status_stays_distinct_without_styles() {
                 match found {
                     Some((marker, true, _)) => {
                         let chip = format!("{marker} {}", status.word());
-                        if chip != format!("{} {}", status.marker(), status.word()) {
-                            failures.push(format!(
+                        claim_eq!(
+                            failures,
+                            chip,
+                            format!("{} {}", status.marker(), status.word()),
+                            format!(
                                 "{look:?} {width}: {status:?} is drawn {chip:?}, not {:?}",
                                 format!("{} {}", status.marker(), status.word())
-                            ));
-                        }
+                            )
+                        );
                         chips.push((status, marker, chip));
                     }
                     Some((_, false, row)) => failures.push(format!(
@@ -527,14 +574,16 @@ fn test_016_04_a_each_status_stays_distinct_without_styles() {
             }
             for (i, (a, marker_a, chip_a)) in chips.iter().enumerate() {
                 for (b, marker_b, chip_b) in &chips[i + 1..] {
-                    if chip_a == chip_b {
-                        failures.push(format!("{look:?} {width}: {a:?} and {b:?} both {chip_a:?}"));
-                    }
-                    if marker_a == marker_b {
-                        failures.push(format!(
-                            "{look:?} {width}: {a:?} and {b:?} share the marker {marker_a:?}"
-                        ));
-                    }
+                    wrong_if!(
+                        failures,
+                        chip_a == chip_b,
+                        format!("{look:?} {width}: {a:?} and {b:?} both {chip_a:?}")
+                    );
+                    wrong_if!(
+                        failures,
+                        marker_a == marker_b,
+                        format!("{look:?} {width}: {a:?} and {b:?} share the marker {marker_a:?}")
+                    );
                 }
             }
             // The top bar's Run and the status bar's own facts: the link's stale and the degraded tracking, each
@@ -542,25 +591,22 @@ fn test_016_04_a_each_status_stays_distinct_without_styles() {
             for frame in &mine {
                 let rows = frame.rows();
                 let top = format!("run R {} {bar}", chip(Status::Blocked, "BLOCKED"));
-                if !rows[0].contains(&top) {
-                    failures.push(format!(
-                        "{}: the top bar lacks {top:?}: {:?}",
-                        frame.what(),
-                        rows[0]
-                    ));
-                }
+                wrong_if!(
+                    failures,
+                    !rows[0].contains(&top),
+                    format!("{}: the top bar lacks {top:?}: {:?}", frame.what(), rows[0])
+                );
                 let facts = format!(
                     " {dot} {} {dot} {} {bar} ",
                     chip(Status::Stale, "stale"),
                     chip(Status::Degraded, "跟踪降级 1")
                 );
                 let last = &rows[usize::from(HEIGHT) - 1];
-                if !last.contains(&facts) {
-                    failures.push(format!(
-                        "{}: the status bar lacks {facts:?}: {last:?}",
-                        frame.what()
-                    ));
-                }
+                wrong_if!(
+                    failures,
+                    !last.contains(&facts),
+                    format!("{}: the status bar lacks {facts:?}: {last:?}", frame.what())
+                );
             }
         }
     }
@@ -588,21 +634,30 @@ fn test_016_04_a_each_status_stays_distinct_without_styles() {
                 text.starts_with(prefix).then(|| text.to_owned())
             })
         };
-        match listed("R-000000") {
-            Some(row) if row.starts_with(&blocked) => {}
-            other => failures.push(format!(
-                "{}: R's row is {other:?}, not {blocked:?}…",
-                shot.name()
-            )),
-        }
+        let row = listed("R-000000").map(|row| {
+            let begins = row.chars().take(blocked.chars().count());
+            begins.collect::<String>()
+        });
+        claim_eq!(
+            failures,
+            row.as_ref(),
+            Some(&blocked),
+            format!("{}: R's row begins {row:?}, not {blocked:?}…", shot.name())
+        );
         for want in [
             "S-000000  RUNNING  short goal",
             "P-000000  PAUSED  paused goal",
         ] {
-            match listed(&want[..8]) {
-                Some(row) if row.trim_end().trim_end_matches('│').trim_end() == want => {}
-                other => failures.push(format!("{}: {other:?}, not {want:?}", shot.name())),
-            }
+            let row = listed(&want[..8]);
+            let row = row
+                .as_deref()
+                .map(|row| row.trim_end().trim_end_matches('│').trim_end());
+            claim_eq!(
+                failures,
+                row,
+                Some(want),
+                format!("{}: {row:?}, not {want:?}", shot.name())
+            );
         }
     }
     // R's timeline, `/status` answer, status rows and Status page.
@@ -636,43 +691,52 @@ fn test_016_04_a_each_status_stays_distinct_without_styles() {
             vec![format!("phase {}", chip(Status::Blocked, "BLOCKED"))]
         };
         for want in wants {
-            if !text.contains(&want) {
-                failures.push(format!("{}: lacks {want:?}:\n{text}", shot.name()));
-            }
+            wrong_if!(
+                failures,
+                !text.contains(&want),
+                format!("{}: lacks {want:?}:\n{text}", shot.name())
+            );
         }
     }
     for look in LOOKS {
         for width in WIDTHS {
             let (rows, facts, diagnosis) = status_texts(look, usize::from(width));
             let phase = format!(" {}/无", chip(Status::Blocked, "BLOCKED"));
-            if !rows.iter().any(|row| row.contains(&phase)) {
-                failures.push(format!(
-                    "{look:?} {width}: status rows lack {phase:?}: {rows:?}"
-                ));
-            }
+            wrong_if!(
+                failures,
+                !rows.iter().any(|row| row.contains(&phase)),
+                format!("{look:?} {width}: status rows lack {phase:?}: {rows:?}")
+            );
             let page = format!("phase {}", chip(Status::Blocked, "BLOCKED"));
-            if !facts.iter().any(|fact| fact == &page) {
-                failures.push(format!(
-                    "{look:?} {width}: Status page lacks {page:?}: {facts:?}"
-                ));
-            }
+            wrong_if!(
+                failures,
+                !facts.iter().any(|fact| fact == &page),
+                format!("{look:?} {width}: Status page lacks {page:?}: {facts:?}")
+            );
             let tiny = format!(" phase={} task=", chip(Status::Blocked, "BLOCKED"));
-            if !diagnosis.contains(&tiny) {
-                failures.push(format!(
-                    "{look:?} {width}: diagnosis lacks {tiny:?}: {diagnosis:?}"
-                ));
-            }
+            wrong_if!(
+                failures,
+                !diagnosis.contains(&tiny),
+                format!("{look:?} {width}: diagnosis lacks {tiny:?}: {diagnosis:?}")
+            );
         }
     }
     failures.dedup();
     failures.truncate(60);
     assert!(failures.is_empty(), "{failures:#?}");
+    case.done().unwrap();
 }
 
 /// TEST-016-04 (b): the selected item's row starts with the ASCII focus marker `>` inside the drawer, and every
 /// unselected item's row does not; in both looks (the focus marker is never drawn by colour alone).
 #[test]
 fn test_016_04_b_the_selected_item_has_the_ascii_focus_marker() {
+    let case = evidence::case(
+        "TEST-016-04",
+        "surfaces",
+        "b_the_selected_item_has_the_ascii_focus_marker",
+        "fixture",
+    );
     let mut failures = Vec::new();
     for frame in frames() {
         let drawer = &drawers()[frame.drawer];
@@ -683,21 +747,20 @@ fn test_016_04_b_the_selected_item_has_the_ascii_focus_marker() {
                 continue;
             };
             let focused = inside(&row).starts_with("> ");
-            if index == frame.selected && !focused {
-                failures.push(format!(
-                    "{}: selected {id} lacks '> ': {row:?}",
-                    frame.what()
-                ));
-            }
-            if index != frame.selected && inside(&row).trim_start().starts_with('>') {
-                failures.push(format!(
-                    "{}: unselected {id} has '>': {row:?}",
-                    frame.what()
-                ));
-            }
+            wrong_if!(
+                failures,
+                index == frame.selected && !focused,
+                format!("{}: selected {id} lacks '> ': {row:?}", frame.what())
+            );
+            wrong_if!(
+                failures,
+                index != frame.selected && inside(&row).trim_start().starts_with('>'),
+                format!("{}: unselected {id} has '>': {row:?}", frame.what())
+            );
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+    case.done().unwrap();
 }
 
 /// A Run R the agent claude serves in two roles, so `@claude` asks which.
@@ -826,21 +889,29 @@ fn controls(dir: &std::path::Path) -> Vec<Control> {
 /// unselected entry is not, and under NO_COLOR nothing on the frame has a colour.
 #[test]
 fn test_016_04_c_no_color_draws_no_colour_and_keeps_the_focus_attribute() {
+    let case = evidence::case(
+        "TEST-016-04",
+        "surfaces",
+        "c_no_color_draws_no_colour_and_keeps_the_focus_attribute",
+        "fixture",
+    );
     let mut failures = Vec::new();
     for frame in frames() {
         if frame.look == PLAIN {
             for y in 0..HEIGHT {
                 for x in 0..frame.width {
                     let cell = &frame.buffer[(x, y)];
-                    if cell.fg != Color::Reset || cell.bg != Color::Reset {
-                        failures.push(format!(
+                    wrong_if!(
+                        failures,
+                        cell.fg != Color::Reset || cell.bg != Color::Reset,
+                        format!(
                             "{}: cell ({x},{y}) {:?} has fg {:?} bg {:?}",
                             frame.what(),
                             cell.symbol(),
                             cell.fg,
                             cell.bg
-                        ));
-                    }
+                        )
+                    );
                 }
             }
         }
@@ -855,12 +926,14 @@ fn test_016_04_c_no_color_draws_no_colour_and_keeps_the_focus_attribute() {
                 match cells.iter().find(|(_, g)| g == ">") {
                     Some((x, _)) => {
                         let m = frame.buffer[(*x, y)].modifier;
-                        if !m.contains(Modifier::REVERSED) {
-                            failures.push(format!(
+                        wrong_if!(
+                            failures,
+                            !m.contains(Modifier::REVERSED),
+                            format!(
                                 "{}: selected {id}'s '>' is {m:?}, not reversed: {row:?}",
                                 frame.what()
-                            ));
-                        }
+                            )
+                        );
                     }
                     None => failures.push(format!("{}: selected {id} has no '>'", frame.what())),
                 }
@@ -875,15 +948,19 @@ fn test_016_04_c_no_color_draws_no_colour_and_keeps_the_focus_attribute() {
                 continue;
             };
             let cell = &frame.buffer[(*x, y)];
-            if !cell.modifier.contains(Modifier::BOLD) {
-                failures.push(format!("{}: {id}'s marker is not bold", frame.what()));
-            }
-            if frame.look == COLOUR && cell.fg == Color::Reset {
-                failures.push(format!(
+            wrong_if!(
+                failures,
+                !cell.modifier.contains(Modifier::BOLD),
+                format!("{}: {id}'s marker is not bold", frame.what())
+            );
+            wrong_if!(
+                failures,
+                frame.look == COLOUR && cell.fg == Color::Reset,
+                format!(
                     "{}: {id}'s marker has no colour in the colour set",
                     frame.what()
-                ));
-            }
+                )
+            );
         }
     }
     let dir = tempfile::Builder::new()
@@ -896,15 +973,17 @@ fn test_016_04_c_no_color_draws_no_colour_and_keeps_the_focus_attribute() {
             for y in 0..HEIGHT {
                 for x in 0..shot.width {
                     let cell = &shot.buffer[(x, y)];
-                    if cell.fg != Color::Reset || cell.bg != Color::Reset {
-                        failures.push(format!(
+                    wrong_if!(
+                        failures,
+                        cell.fg != Color::Reset || cell.bg != Color::Reset,
+                        format!(
                             "{}: cell ({x},{y}) {:?} has fg {:?} bg {:?}",
                             shot.name(),
                             cell.symbol(),
                             cell.fg,
                             cell.bg
-                        ));
-                    }
+                        )
+                    );
                 }
             }
         }
@@ -920,13 +999,15 @@ fn test_016_04_c_no_color_draws_no_colour_and_keeps_the_focus_attribute() {
                     .map_or(x, |(at, _)| at);
                 for at in [x, text] {
                     let m = shot.buffer[(at, y)].modifier;
-                    if !m.contains(Modifier::REVERSED) {
-                        failures.push(format!(
+                    wrong_if!(
+                        failures,
+                        !m.contains(Modifier::REVERSED),
+                        format!(
                             "{}: the selected {:?} at ({at},{y}) is {m:?}, not reversed: {row:?}",
                             shot.name(),
                             control.selected
-                        ));
-                    }
+                        )
+                    );
                 }
             }
             None => failures.push(format!(
@@ -946,13 +1027,15 @@ fn test_016_04_c_no_color_draws_no_colour_and_keeps_the_focus_attribute() {
             Some((y, n, row)) => {
                 if let Some((x, _)) = shot.cells(y).get(n) {
                     let m = shot.buffer[(*x, y)].modifier;
-                    if m.contains(Modifier::REVERSED) {
-                        failures.push(format!(
+                    wrong_if!(
+                        failures,
+                        m.contains(Modifier::REVERSED),
+                        format!(
                             "{}: the unselected {:?} is reversed: {row:?}",
                             shot.name(),
                             control.unselected
-                        ));
-                    }
+                        )
+                    );
                 }
             }
             None => failures.push(format!(
@@ -965,6 +1048,7 @@ fn test_016_04_c_no_color_draws_no_colour_and_keeps_the_focus_attribute() {
     }
     failures.truncate(60);
     assert!(failures.is_empty(), "{failures:#?}");
+    case.done().unwrap();
 }
 
 /// TEST-016-04 (d): no row is wider than the frame by the committed width table (CR-028 第 6 稿 rule 3: the
@@ -972,6 +1056,12 @@ fn test_016_04_c_no_color_draws_no_colour_and_keeps_the_focus_attribute() {
 /// itself, in the cells ratatui gave it.
 #[test]
 fn test_016_04_d_no_row_exceeds_the_display_width_by_the_committed_table() {
+    let case = evidence::case(
+        "TEST-016-04",
+        "surfaces",
+        "d_no_row_exceeds_the_display_width_by_the_committed_table",
+        "fixture",
+    );
     let table = crate::width::Intersection::embedded().expect("embedded width tables");
     let mut failures = Vec::new();
     for frame in frames() {
@@ -991,24 +1081,33 @@ fn test_016_04_d_no_row_exceeds_the_display_width_by_the_committed_table() {
                     }
                 }
             }
-            if used > usize::from(frame.width) {
-                failures.push(format!(
+            wrong_if!(
+                failures,
+                used > usize::from(frame.width),
+                format!(
                     "{}: row {y} takes {used} > {} cells: {:?}",
                     frame.what(),
                     frame.width,
                     frame.row(y)
-                ));
-            }
+                )
+            );
         }
     }
     failures.truncate(40);
     assert!(failures.is_empty(), "{failures:#?}");
+    case.done().unwrap();
 }
 
 /// TEST-016-04 (e): no required action is drawn as an icon alone: wherever the ↑↓ icon (or its ASCII form) names
 /// keys, the action's label follows it on the same row, never a separator, another icon or the row's end.
 #[test]
 fn test_016_04_e_every_action_icon_has_its_label() {
+    let case = evidence::case(
+        "TEST-016-04",
+        "surfaces",
+        "e_every_action_icon_has_its_label",
+        "fixture",
+    );
     let separators: Vec<&str> = [
         Icon::Dot,
         Icon::Bar,
@@ -1029,20 +1128,23 @@ fn test_016_04_e_every_action_icon_has_its_label() {
                 seen += 1;
                 let rest = &row[at + icon.len()..];
                 let label = rest.strip_prefix(' ').and_then(|r| r.split(' ').next());
-                match label {
-                    Some(label)
-                        if !label.is_empty()
-                            && !separators.iter().any(|s| label.starts_with(s)) => {}
-                    _ => failures.push(format!(
+                let named =
+                    label.filter(|l| !l.is_empty() && !separators.iter().any(|s| l.starts_with(s)));
+                claim_eq!(
+                    failures,
+                    named,
+                    label.or(Some("a label")),
+                    format!(
                         "{}: row {y} has {icon:?} without a label: {row:?}",
                         frame.what()
-                    )),
-                }
+                    )
+                );
             }
         }
     }
     assert!(seen > 0, "no frame draws the ↑↓ icon");
     assert!(failures.is_empty(), "{failures:#?}");
+    case.done().unwrap();
 }
 
 /// Where `rows` draw a box (an overlay's or the drawer's): its top and bottom rows and its left and right columns.
@@ -1093,6 +1195,12 @@ fn non_ascii(
 /// no icon glyph is drawn anywhere else. The colour set (auto) does draw the icon glyphs, so the check is not vacuous.
 #[test]
 fn test_016_04_f_ascii_icons_draw_no_glyph_outside_ascii_but_borders_and_text() {
+    let case = evidence::case(
+        "TEST-016-04",
+        "surfaces",
+        "f_ascii_icons_draw_no_glyph_outside_ascii_but_borders_and_text",
+        "fixture",
+    );
     let mut failures = Vec::new();
     let mut auto_icons = 0usize;
     for frame in frames() {
@@ -1118,17 +1226,24 @@ fn test_016_04_f_ascii_icons_draw_no_glyph_outside_ascii_but_borders_and_text() 
             let user = |n: usize| {
                 draft_from.is_some_and(|from| n >= from && n < from + DRAFT.chars().count())
             };
-            for (x, g) in non_ascii(y, &grid[usize::from(y)], Some(bounds), &user) {
-                failures.push(format!("{}: ({x},{y}) draws {g:?}: {row:?}", frame.what()));
-            }
+            let outside = non_ascii(y, &grid[usize::from(y)], Some(bounds), &user);
+            claim_eq!(
+                failures,
+                outside,
+                [],
+                format!("{}: row {y} draws {outside:?}: {row:?}", frame.what())
+            );
         }
-        if !frame.joined().contains(&format!("> {DRAFT}")) {
-            failures.push(format!("{}: the draft is not drawn as typed", frame.what()));
-        }
+        wrong_if!(
+            failures,
+            !frame.joined().contains(&format!("> {DRAFT}")),
+            format!("{}: the draft is not drawn as typed", frame.what())
+        );
     }
     assert!(auto_icons > 0, "the auto icon set drew no icon glyph");
     failures.truncate(40);
     assert!(failures.is_empty(), "{failures:#?}");
+    case.done().unwrap();
 }
 
 /// TEST-016-04 (g): rows actually cut keep to the frame and, with `ui.icons = "ascii"`, draw nothing outside
@@ -1143,6 +1258,12 @@ fn test_016_04_f_ascii_icons_draw_no_glyph_outside_ascii_but_borders_and_text() 
 /// table, one grapheme at a time.
 #[test]
 fn test_016_04_g_cut_rows_keep_to_the_frame_and_to_ascii() {
+    let case = evidence::case(
+        "TEST-016-04",
+        "surfaces",
+        "g_cut_rows_keep_to_the_frame_and_to_ascii",
+        "fixture",
+    );
     let table = crate::width::Intersection::embedded().expect("embedded width tables");
     let dir = tempfile::Builder::new()
         .prefix("t08s2-style-")
@@ -1164,14 +1285,17 @@ fn test_016_04_g_cut_rows_keep_to_the_frame_and_to_ascii() {
             .map(|y| (y, shot.row(y)))
             .filter(|(_, row)| row.contains("R-000000") || row.contains("输入 in-1"))
             .collect();
-        if cut.len() != 1 {
-            failures.push(format!(
+        claim_eq!(
+            failures,
+            cut.len(),
+            1,
+            format!(
                 "{}: {} cut rows, not 1:\n{}",
                 shot.name(),
                 cut.len(),
                 shot.joined()
-            ));
-        }
+            )
+        );
         // The factual status rows: from the one holding R's phase down to the row above the editor.
         let status: Vec<(u16, String)> = if shot.what == "timeline" {
             match (0..HEIGHT).find(|y| shot.row(*y).contains("BLOCKED [#]/无")) {
@@ -1194,57 +1318,67 @@ fn test_016_04_g_cut_rows_keep_to_the_frame_and_to_ascii() {
         for (y, row, is_cut) in &rows {
             let text = row.trim_end().trim_end_matches('│').trim_end();
             if *is_cut {
-                if !text.ends_with(ellipsis) || text.contains("-END") {
-                    failures.push(format!(
+                wrong_if!(
+                    failures,
+                    !text.ends_with(ellipsis) || text.contains("-END"),
+                    format!(
                         "{}: row {y} is not cut with {ellipsis:?}: {row:?}",
                         shot.name()
-                    ));
-                }
+                    )
+                );
             } else {
                 let hint = format!("{ellipsis} 状态页");
-                if text.contains("branch-") || text.contains("-END") {
-                    failures.push(format!(
-                        "{}: status row {y} draws the branch: {row:?}",
-                        shot.name()
-                    ));
-                }
+                wrong_if!(
+                    failures,
+                    text.contains("branch-") || text.contains("-END"),
+                    format!("{}: status row {y} draws the branch: {row:?}", shot.name())
+                );
                 if text.contains("状态页") {
                     hinted.push(shot.look);
-                    if !text.ends_with(&hint) {
-                        failures.push(format!(
+                    wrong_if!(
+                        failures,
+                        !text.ends_with(&hint),
+                        format!(
                             "{}: status row {y} does not end in {hint:?}: {row:?}",
                             shot.name()
-                        ));
-                    }
+                        )
+                    );
                 }
             }
             let used: usize = grid[usize::from(*y)]
                 .iter()
                 .map(|(_, g)| table.columns(g))
                 .sum();
-            if used > usize::from(shot.width) {
-                failures.push(format!(
+            wrong_if!(
+                failures,
+                used > usize::from(shot.width),
+                format!(
                     "{}: row {y} takes {used} > {} cells: {row:?}",
                     shot.name(),
                     shot.width
-                ));
-            }
+                )
+            );
             if shot.look == PLAIN {
-                for (x, g) in non_ascii(*y, &grid[usize::from(*y)], bounds, &|_| false) {
-                    failures.push(format!("{}: ({x},{y}) draws {g:?}: {row:?}", shot.name()));
-                }
+                let outside = non_ascii(*y, &grid[usize::from(*y)], bounds, &|_| false);
+                claim_eq!(
+                    failures,
+                    outside,
+                    [],
+                    format!("{}: row {y} draws {outside:?}: {row:?}", shot.name())
+                );
             }
         }
     }
     for look in LOOKS {
-        if !hinted.contains(&look) {
-            failures.push(format!(
-                "{look:?}: no status row ends in the Status page hint at any width"
-            ));
-        }
+        wrong_if!(
+            failures,
+            !hinted.contains(&look),
+            format!("{look:?}: no status row ends in the Status page hint at any width")
+        );
     }
     failures.truncate(60);
     assert!(failures.is_empty(), "{failures:#?}");
+    case.done().unwrap();
 }
 
 /// TEST-016-04 (h): Timeline's navigation hint is an icon plus a label. ASCII draws `Up/Down` and
@@ -1252,6 +1386,12 @@ fn test_016_04_g_cut_rows_keep_to_the_frame_and_to_ascii() {
 /// and not one of the frames (a)–(g) already cover.
 #[test]
 fn test_016_04_h_timeline_ascii_nav_has_icon_and_label() {
+    let case = evidence::case(
+        "TEST-016-04",
+        "surfaces",
+        "h_timeline_ascii_nav_has_icon_and_label",
+        "fixture",
+    );
     let dir = tempfile::Builder::new()
         .prefix("t08s3a-style-")
         .tempdir()
@@ -1280,23 +1420,27 @@ fn test_016_04_h_timeline_ascii_nav_has_icon_and_label() {
             ));
             continue;
         };
-        if !hint.contains("- Esc 工作区") {
-            failures.push(format!("width {width}: {hint:?}"));
-        }
-        if hint.contains('↑') || hint.contains('·') {
-            failures.push(format!("width {width}: ascii hint drew a glyph: {hint:?}"));
-        }
+        wrong_if!(
+            failures,
+            !hint.contains("- Esc 工作区"),
+            format!("width {width}: {hint:?}")
+        );
+        wrong_if!(
+            failures,
+            hint.contains('↑') || hint.contains('·'),
+            format!("width {width}: ascii hint drew a glyph: {hint:?}")
+        );
     }
     let mut app = attached(dir.path(), COLOUR);
     palette(&mut app, row);
     let colour = shoot(&app, "timeline-colour", COLOUR, 80);
-    if !colour.rows().iter().any(|line| line.contains("↑↓ 选择")) {
-        failures.push(format!(
-            "colour frame has no ↑↓ 选择:\n{}",
-            colour.rows().join("\n")
-        ));
-    }
+    wrong_if!(
+        failures,
+        !colour.rows().iter().any(|line| line.contains("↑↓ 选择")),
+        format!("colour frame has no ↑↓ 选择:\n{}", colour.rows().join("\n"))
+    );
     assert!(failures.is_empty(), "{failures:#?}");
+    case.done().unwrap();
 }
 
 /// The Chinese UI copy's characters: CJK ideographs, CJK symbols and punctuation, fullwidth forms.
