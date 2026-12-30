@@ -98,6 +98,11 @@ impl App {
         // validation keeps free of text and editing keys.
         let text = spec.is_some_and(|k| k.is_text_input() || k.is_editing_key());
         let scope = match self.stack.last() {
+            Some(Layer::TimelineRange)
+                if text || matches!(key.code, KeyCode::Tab | KeyCode::BackTab) =>
+            {
+                return None;
+            }
             Some(
                 Layer::Keybindings | Layer::ListSearch | Layer::BlockSearch | Layer::Diagnosis,
             ) if text => {
@@ -258,6 +263,9 @@ impl App {
                 }
             }
             Some(Layer::Diagnosis) => self.diag_scroll = self.diag_scroll.saturating_add(1),
+            Some(Layer::TimelineRange) => {
+                self.range_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            }
             Some(Layer::BlockSearch) => {}
             None | Some(Layer::Slash | Layer::Search | Layer::RejectNote) => {
                 let text = self.editor.text();
