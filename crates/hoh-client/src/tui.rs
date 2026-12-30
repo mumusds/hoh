@@ -837,8 +837,6 @@ pub fn attach(project: &Path, host: HostInfo, run: &Value, state: &State) -> u8 
     app.attach(&run_id, &label);
     app.projection(run);
     app.mark_stale();
-    app.tracking(&run["projection"]["degraded_tracking"]);
-    app.proof_held(&run["projection"]["proof_held"]);
     run_with(app, state, &conn, Some(run))
 }
 
@@ -1332,8 +1330,7 @@ fn resolve_target(
     };
     match run {
         Some(Ok(Some(run))) => {
-            app.projection(&run);
-            load_inputs_history(app, conn, &run);
+            take_run(app, conn, &run);
             app.target(exchange_id, &name, &text, &draft, role_only);
         }
         // The machine writes the refusal: pinned for a pending submission, and never a second
@@ -1441,12 +1438,11 @@ fn set_mode(
         return;
     };
     match result {
-        Ok(_) => {
-            app.mode_requested(mode);
+        Ok(accepted) => {
             if let Some(run) = run.as_ref() {
-                app.projection(run);
-                load_inputs_history(app, conn, run);
+                take_run(app, conn, run);
             }
+            app.mode_requested(mode, &accepted, run.as_ref());
             app.outcome(
                 exchange_id,
                 Outcome::answer(format!("SetMode {mode} 已受理")),
@@ -1489,12 +1485,17 @@ fn attach_to(
     app.attach(run_id, &label);
     app.projection(&run);
     app.mark_stale();
-    app.tracking(&run["projection"]["degraded_tracking"]);
-    app.proof_held(&run["projection"]["proof_held"]);
     if let Ok(runs) = conn.runs() {
         app.list_page(runs, false);
     }
     Ok(())
+}
+
+/// A getRun answer read after the attach's: shown, and its first page of inputs asked for, unless a newer one is shown.
+fn take_run(app: &mut App, conn: &Conn, run: &Value) {
+    if app.projection(run) {
+        load_inputs_history(app, conn, run);
+    }
 }
 
 /// Load only the first committed input-history page at getRun's watermark H using
@@ -1980,8 +1981,7 @@ fn dispatch_one(
             return false;
         };
         if let Ok(Some(run)) = current.run() {
-            app.projection(&run);
-            load_inputs_history(app, conn, &run);
+            take_run(app, conn, &run);
         }
         let mode = app.next_mode();
         let endpoint = endpoint_of(current);
@@ -3074,8 +3074,7 @@ fn answer_question(
         ),
     }
     if let Some(run) = run.as_ref() {
-        app.projection(run);
-        load_inputs_history(app, conn, run);
+        take_run(app, conn, run);
     }
 }
 

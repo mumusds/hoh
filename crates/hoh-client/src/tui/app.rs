@@ -2087,13 +2087,43 @@ struct Attached {
     /// The newest getRun watermark seen. Every event committed before it was committed before
     /// a later Enter, so it bounds the echo heuristic (M4T02S4-109). Not used for stale.
     seen_watermark: i64,
-    held: std::collections::BTreeMap<String, usize>,
+    /// The seq of the last event that wrote the mode or the pending one (or the watermark by which the person's own request
+    /// was committed), and that event's command.
+    mode_at: i64,
+    mode_command: Value,
+    /// How many processes hold each attempt's proof, with the seq of the event that said so (0: an answer did). A count an
+    /// event ended stays as 0 until an answer that knows of it comes.
+    held: std::collections::BTreeMap<String, (usize, i64)>,
+    /// The seq of the event that ended the Run: nothing is held from there on.
+    held_ended: i64,
     /// `task_id -> role` recorded from committed `plan.imported` events.
     task_roles: std::collections::BTreeMap<String, String>,
     /// Attempt states and session/role links tracked from committed SSE events.
     attempts: std::collections::BTreeMap<String, AttemptTrack>,
     /// The row that says the connection was renewed, until the window the reconnect asked for is in (FLKE-R-102).
     renewed: Option<u64>,
+}
+
+impl Attached {
+    /// Whether the shown answer is of event `seq` or later and says `field` itself: the event is behind it there.
+    fn answered(&self, seq: i64, field: &str) -> bool {
+        self.snapshot["watermark"].as_i64() >= Some(seq)
+            && !self.snapshot["projection"][field].is_null()
+    }
+
+    /// A change to `to` was waiting when the mode was `then`. It still is, unless the mode shown is that one already or no
+    /// longer the one it was then: a change came after it.
+    fn waits_for(&mut self, to: &str, then: &Value) {
+        let decided = self.mode == to || then.as_str().is_some_and(|then| then != self.mode);
+        self.pending_mode = (!decided).then(|| to.to_owned());
+    }
+
+    /// An event at `seq` said how many processes hold the proof of `attempt`.
+    fn holds(&mut self, attempt: &str, count: usize, seq: i64) {
+        if !self.answered(seq, "proof_held") {
+            self.held.insert(attempt.to_owned(), (count, seq));
+        }
+    }
 }
 
 /// A public block id is resolved. An event id is resolved only with a non-empty
@@ -2574,16 +2604,27 @@ impl App {
             inputs,
             snapshot,
         } = window;
+        let newer_inputs = self.inputs_watermark() > snapshot["watermark"].as_i64();
+        if newer_inputs && let Some((req, _)) = self.pages.input_query.take() {
+            // The read of its next page ends with the reads below: its cursor is there to be asked again.
+            self.inputs_page_failed(&req, false);
+        }
         let Some(run) = self.run.as_mut().filter(|r| snapshot["run_id"] == r.run_id) else {
             return;
         };
         let run_id = run.run_id.clone();
         let renewed = run.renewed.take();
         let h = snapshot["watermark"].as_i64().unwrap_or_default();
+        let (asked, asked_at) = (run.pending_mode.clone(), run.mode_at);
         if run.last != 0 {
             run.last = 0;
-            run.folded = super::fold::Projection::default();
-            run.input_paging = InputPaging::default();
+            // Inputs of a later watermark than this window's stay; its events come again.
+            if newer_inputs {
+                run.folded.seqs.clear();
+            } else {
+                run.folded = super::fold::Projection::default();
+                run.input_paging = InputPaging::default();
+            }
             run.attempts.clear();
             run.task_roles.clear();
             self.clear_rows();
@@ -2600,16 +2641,18 @@ impl App {
             self.timeline_fact(&event);
             self.event(&event);
         }
+        // The window is the history the stream goes on from, also when an answer newer than its own is shown.
         self.projection(&snapshot);
-        if let Some(label) = snapshot["projection"]["label"].as_str() {
-            self.relabel(label);
-        }
         if let Some(run) = self.run.as_mut() {
-            run.pending_mode = mode
-                .as_ref()
-                .filter(|m| m["kind"] == "run.mode_change_pending")
-                .and_then(|m| m["payload"]["to"].as_str())
-                .map(str::to_owned);
+            run.pending_mode = asked.filter(|_| asked_at > h);
+            if asked_at <= h
+                && let Some(to) = mode
+                    .as_ref()
+                    .filter(|m| m["kind"] == "run.mode_change_pending")
+                    .and_then(|m| m["payload"]["to"].as_str())
+            {
+                run.waits_for(to, &snapshot["projection"]["mode"]);
+            }
         }
         if let Some(run) = self.run.as_mut() {
             // Snapshot identities are resolved by same-H E and T, even when
@@ -2631,8 +2674,6 @@ impl App {
         if let Some((limit, page)) = inputs {
             self.apply_inputs_first_page(&run_id, h, limit, &page);
         }
-        self.tracking(&snapshot["projection"]["degraded_tracking"]);
-        self.proof_held(&snapshot["projection"]["proof_held"]);
         // The reconnect's own window: its notice is the newest row, not one the window replaced or put its events below.
         if let Some(id) = renewed {
             self.messages.retain(|row| row.id != id);
@@ -2640,19 +2681,44 @@ impl App {
         }
     }
 
-    pub fn projection(&mut self, value: &Value) {
-        if let Some(run) = self.run.as_mut() {
-            run.snapshot = value.clone();
-            if let Some(mode) = value["projection"]["mode"].as_str() {
-                run.mode = mode.to_owned();
-                if run.pending_mode.as_deref() == Some(mode) {
-                    run.pending_mode = None;
-                }
-            }
-            if let Some(watermark) = value["watermark"].as_i64() {
-                run.seen_watermark = run.seen_watermark.max(watermark);
+    /// A getRun answer, whoever read it: the one way in for all that it replaces (the snapshot, the mode, the label, the
+    /// proofs held). The ways of reading one are ordered by nothing else, so one that is older than the answer shown, or
+    /// of another Run, replaces nothing (false); what an event after its watermark wrote stays. One without a watermark
+    /// counts as new.
+    pub fn projection(&mut self, value: &Value) -> bool {
+        let watermark = value["watermark"].as_i64();
+        let Some(run) = self.run.as_mut() else {
+            return false;
+        };
+        if value["run_id"].as_str().is_some_and(|id| id != run.run_id) {
+            return false;
+        }
+        self.tracking(&value["projection"]["degraded_tracking"]);
+        let Some(run) = self.run.as_mut() else {
+            return false;
+        };
+        if watermark
+            .zip(run.snapshot["watermark"].as_i64())
+            .is_some_and(|(h, shown)| h < shown)
+        {
+            return false;
+        }
+        run.snapshot = value.clone();
+        if let Some(mode) = value["projection"]["mode"].as_str()
+            && watermark.is_none_or(|h| h >= run.mode_at)
+        {
+            run.mode = mode.to_owned();
+            if run.pending_mode.as_deref() == Some(mode) {
+                run.pending_mode = None;
             }
         }
+        if let Some(watermark) = watermark {
+            run.seen_watermark = run.seen_watermark.max(watermark);
+        }
+        if let Some(label) = value["projection"]["label"].as_str() {
+            run.label = label.to_owned();
+        }
+        self.proof_held(&value["projection"]["proof_held"]);
         if self.question_choice.as_ref().is_some_and(|selected| {
             !self
                 .question_options()
@@ -2661,6 +2727,7 @@ impl App {
         }) {
             self.question_choice = None;
         }
+        true
     }
 
     /// Seed committed input history from `GET /v1/runs/{run_id}/inputs` at snapshot watermark H
@@ -2691,7 +2758,7 @@ impl App {
     }
 
     /// Apply the first `GET /v1/runs/{run_id}/inputs` page at `requested_watermark` (CTO Q6).
-    /// Pages whose `page.watermark != requested_watermark` are ignored.
+    /// Pages whose `page.watermark != requested_watermark`, or older than the one taken in, are ignored.
     pub fn apply_inputs_first_page(
         &mut self,
         run_id: &str,
@@ -2699,6 +2766,9 @@ impl App {
         limit: usize,
         page: &hoh_core::persistence::InputsPage,
     ) -> bool {
+        if self.inputs_watermark() > Some(requested_watermark) {
+            return false;
+        }
         let Some(run) = self.run.as_mut() else {
             return false;
         };
@@ -2790,10 +2860,26 @@ impl App {
         self.pending_inputs_page.take()
     }
 
-    pub fn mode_requested(&mut self, mode: &str) {
-        if let Some(run) = self.run.as_mut() {
-            run.pending_mode = Some(mode.to_owned());
+    /// The attached Run's SetMode to `mode` was `accepted`; `read` is the getRun answer read after that. The change is waited
+    /// for, unless its events have come already or a newer answer shows what became of it.
+    pub fn mode_requested(&mut self, mode: &str, accepted: &Value, read: Option<&Value>) {
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        let h = read.and_then(|read| read["watermark"].as_i64());
+        let told = h.is_some_and(|h| run.last.max(run.mode_at) >= h)
+            || accepted["command_id"].is_string() && accepted["command_id"] == run.mode_command;
+        let elsewhere = accepted["run_id"]
+            .as_str()
+            .is_some_and(|id| id != run.run_id);
+        if told || elsewhere {
+            return;
         }
+        run.waits_for(
+            mode,
+            read.map_or(&Value::Null, |read| &read["projection"]["mode"]),
+        );
+        run.mode_at = run.mode_at.max(h.unwrap_or_default());
     }
 
     pub fn next_mode(&self) -> String {
@@ -2909,7 +2995,10 @@ impl App {
             caught: false,
             refresh_pending: false,
             seen_watermark: 0,
+            mode_at: 0,
+            mode_command: Value::Null,
             held: std::collections::BTreeMap::new(),
+            held_ended: 0,
             task_roles: std::collections::BTreeMap::new(),
             attempts: std::collections::BTreeMap::new(),
             renewed: None,
@@ -3474,24 +3563,28 @@ impl App {
                     state,
                 );
             }
-            if let Some(mode) = payload["to"].as_str() {
+            if let Some(mode) = payload["to"].as_str()
+                && matches!(kind, "run.mode_changed" | "run.mode_change_pending")
+            {
+                let behind = run.answered(seq, "mode");
                 if kind == "run.mode_changed" {
-                    run.mode = mode.to_owned();
+                    if !behind {
+                        run.mode = mode.to_owned();
+                    }
                     run.pending_mode = None;
-                } else if kind == "run.mode_change_pending" {
+                } else if behind {
+                    run.waits_for(mode, &payload["from"]);
+                } else {
                     run.pending_mode = Some(mode.to_owned());
                 }
+                run.mode_at = run.mode_at.max(seq);
+                run.mode_command = payload["command_id"].clone();
             }
             if let Some(attempt) = payload["attempt_id"].as_str() {
                 if kind == "attempt.tracking" && payload["tracking"] == "proc" {
                     run.degraded.insert(attempt.to_owned());
                 } else if payload["holders"].is_array() {
-                    let count = holders_count(payload);
-                    if count == 0 {
-                        run.held.remove(attempt);
-                    } else {
-                        run.held.insert(attempt.to_owned(), count);
-                    }
+                    run.holds(attempt, holders_count(payload), seq);
                 }
             }
             // An attempt's proof ended (proven, or its end recorded without holders), or an unreaped record of it names
@@ -3503,7 +3596,7 @@ impl App {
                 ) || (matches!(kind, "reconcile.attempt" | "runner.unreaped")
                     && !payload["holders"].is_array()))
             {
-                run.held.remove(attempt);
+                run.holds(attempt, 0, seq);
             }
             if kind == "run.cancelled"
                 || (kind == "run.result"
@@ -3513,6 +3606,7 @@ impl App {
                     .is_ok_and(hoh_core::lifecycle::Lifecycle::is_terminal))
             {
                 run.held.clear();
+                run.held_ended = seq;
             }
             kind
         };
@@ -3700,27 +3794,23 @@ impl App {
 
     /// What holds the attached run's attempts' termination proofs, as getRun's `projection.proof_held` lists them
     /// (DC-FLAKE35); its events replace them from then on. The list is every attempt held now, so it replaces the
-    /// counts: one it omits is no longer counted, `[]` clears them (DCF35I-200). A reply without it changes nothing.
+    /// counts: one it omits is no longer counted, `[]` clears them (DCF35I-200). A reply without it changes nothing. What
+    /// an event past the shown answer's watermark said stays. Of an answer only [`Self::projection`] hands it on.
     pub fn proof_held(&mut self, held: &Value) {
         if let Some(run) = self.run.as_mut()
             && let Some(entries) = held.as_array()
         {
-            run.held.clear();
+            let h = run.snapshot["watermark"].as_i64().unwrap_or(i64::MAX);
+            if run.held_ended > h {
+                return;
+            }
+            run.held.retain(|_, (_, seq)| *seq > h);
             for entry in entries {
                 if let Some(attempt) = entry["attempt_id"].as_str() {
-                    match holders_count(entry) {
-                        0 => run.held.remove(attempt),
-                        count => run.held.insert(attempt.to_owned(), count),
-                    };
+                    let said = (holders_count(entry), 0);
+                    run.held.entry(attempt.to_owned()).or_insert(said);
                 }
             }
-        }
-    }
-
-    /// The attached run's label changed.
-    pub fn relabel(&mut self, label: &str) {
-        if let Some(run) = self.run.as_mut() {
-            run.label = label.to_owned();
         }
     }
 
@@ -7630,7 +7720,7 @@ impl App {
                     ));
                 }
                 // What holds its attempts' termination proofs (DC-FLAKE35).
-                let held = match run.held.values().sum::<usize>() {
+                let held = match run.held.values().map(|(count, _)| count).sum::<usize>() {
                     0 => String::new(),
                     waiting => format!(" {dot} 证明等待 {waiting}"),
                 };
@@ -8575,3 +8665,6 @@ mod canvas_tests;
 
 #[cfg(test)]
 mod own_text_tests;
+
+#[cfg(test)]
+mod gate_tests;

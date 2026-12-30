@@ -8703,6 +8703,62 @@ fn s4_attached(dir: &Path, env: &[(&str, &str)]) -> R<S4Attached> {
     })
 }
 
+/// AC-010-02, with the window last (T04GA-R-255): the reader's window is pinned at the attach's H and held; the change of
+/// mode is answered meanwhile, at a later H. The window then takes nothing of that back, on any frame, and the events go on.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_02_a_window_that_comes_after_a_newer_answer_takes_nothing_back() -> R {
+    let _slot = s4_slot();
+    let dir = tempfile::Builder::new().prefix("m4t04-gate-").tempdir()?;
+    let hold = dir.path().join("hold");
+    std::fs::create_dir_all(&hold)?;
+    std::fs::write(hold.join("tx-snapshot"), b"1")?;
+    let hold_s = hold.display().to_string();
+    let mut a = s4_attached(dir.path(), &[("HOH_DEBUG_HOLD_DIR", &hold_s)])?;
+    let end = std::time::Instant::now() + WAIT;
+    while !hold.join("tx-snapshot.reached").exists() {
+        assert!(std::time::Instant::now() < end, "the reader was not held");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let first = pty::screen_until(&a.session.pty, 30, 100, WAIT, |s| watermark_on(s).is_some())?;
+    let pinned = watermark_on(&first).ok_or("no H")?;
+    assert_eq!(modes_on(&first)?, ["AUTO"; 3], "{first}");
+    a.session.pty.send(b"\x1b[Z")?;
+    let newer = pty::screen_until(&a.session.pty, 30, 100, WAIT, |s| {
+        watermark_on(s) > Some(pinned) && s.contains("SetMode PLAN 已受理")
+    })?;
+    assert_eq!(modes_on(&newer)?, ["PLAN"; 3], "{newer}");
+    let changed: i64 = scalar(
+        &a.project,
+        "SELECT max(seq) FROM events WHERE kind = 'run.mode_changed'",
+    )?
+    .parse()?;
+    assert!(
+        pinned < changed && Some(changed) <= watermark_on(&newer),
+        "{newer}"
+    );
+    std::fs::remove_file(hold.join("tx-snapshot"))?;
+    pty::screen_until(&a.session.pty, 30, 100, WAIT, |s| {
+        status_seq(s) >= Some(changed) && !s.contains("载入中") && !s.contains("stale")
+    })?;
+    let output = a.session.pty.output();
+    let entered = find(&output, b"\x1b[?1049h", 0).ok_or("no alternate screen")?;
+    let frames = pty::frames(&output, entered, 30, 100)?;
+    never_back(frames.iter().map(String::as_str))?;
+    // From the first answer with the change in it on, there is no other mode (the key's own getRun is older than it).
+    let effect = frames
+        .iter()
+        .skip_while(|f| watermark_on(f) < Some(changed));
+    for frame in effect {
+        assert_eq!(modes_on(frame)?, ["PLAN"; 3], "taken back:\n{frame}");
+    }
+    a.session.pty.send(b"\x03")?;
+    assert_eq!(a.session.detach()?, Some(0));
+    let _ = a.host.child.kill();
+    let _ = a.host.child.wait();
+    Ok(())
+}
+
 /// The SendInput lines of the command log.
 #[cfg(debug_assertions)]
 fn s4_sends(log: &Path) -> Vec<serde_json::Value> {

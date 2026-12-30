@@ -1,6 +1,6 @@
 //! Short, independently polled HTTP reads. The receiver belongs to the current attachment.
 //! Replacing it discards a late answer. Only the transport releases an in-flight permit.
-use super::{App, Conn, Connection, Failure, HostInfo, InputsPageRequest, load_inputs_history};
+use super::{App, Conn, Connection, Failure, HostInfo, InputsPageRequest, take_run};
 use crate::client::{self, RunsPage};
 use hoh_core::persistence::InputsPage;
 use serde_json::Value;
@@ -52,7 +52,7 @@ impl<T: Send + 'static> Pending<T> {
 pub(super) struct Reads {
     pub(super) snapshot: Option<Pending<Value>>,
     input: Option<Pending<InputsPage>>,
-    input_query: Option<(InputsPageRequest, bool)>,
+    pub(super) input_query: Option<(InputsPageRequest, bool)>,
     runs: Option<Pending<RunsPage>>,
     lookup: Option<Pending<InputsPage>>,
     input_id: Option<(String, String, i64)>,
@@ -175,20 +175,7 @@ pub(super) fn poll(app: &mut App, conn: &Conn) -> bool {
     if let Some(result) = Pending::poll(&mut app.pages.snapshot, conn) {
         dirty = true;
         match result {
-            Ok(run)
-                if run["run_id"]
-                    .as_str()
-                    .is_none_or(|id| app.attached_run_id() == Some(id)) =>
-            {
-                if let Some(label) = run["projection"]["label"].as_str() {
-                    app.relabel(label);
-                }
-                app.projection(&run);
-                load_inputs_history(app, conn, &run);
-                app.tracking(&run["projection"]["degraded_tracking"]);
-                app.proof_held(&run["projection"]["proof_held"]);
-            }
-            Ok(_) => {}
+            Ok(run) => take_run(app, conn, &run),
             Err(e) => app.say(e.message),
         }
     }
