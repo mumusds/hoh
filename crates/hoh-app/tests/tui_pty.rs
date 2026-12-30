@@ -5384,19 +5384,8 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
 
         // 6. An input with a boundary: a STEER to the developer, whose next Attempt would take it, rejected there when
         // the run is cancelled. Its row says the role, epoch, boundary and reason the host committed.
-        let post = |id: &str, kind: &str, payload: serde_json::Value| -> R<serde_json::Value> {
-            let (_, now) = runtime.block_on(world::exchange(
-                &host,
-                "GET",
-                &format!("/v1/runs/{run}"),
-                None,
-            ))?;
-            let body = json!({"schema_version": "1.0", "command_id": id, "idempotency_key": id,
-                "expected_revision": now["revision"], "kind": kind, "run_id": run, "payload": payload});
-            let (status, answer) =
-                runtime.block_on(world::exchange(&host, "POST", "/v1/commands", Some(&body)))?;
-            assert_eq!(status, 202, "{kind}: {answer}");
-            Ok(answer)
+        let post = |id: &str, kind: &str, payload: serde_json::Value| {
+            accept_command(&runtime, &host, &run, (id, kind, payload))
         };
         post(
             "steer-boundary",
@@ -5438,6 +5427,35 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
     runtime.block_on(host.shutdown());
     drop(team);
     outcome
+}
+
+/// The answer to a command of another client, accepted. The host may commit between its getRun and the command: then, as
+/// a client does, it reads again and sends a new command; any other answer but 202 fails.
+fn accept_command(
+    runtime: &tokio::runtime::Runtime,
+    host: &hoh_app::host::Host,
+    run: &str,
+    (id, kind, payload): (&str, &str, serde_json::Value),
+) -> R<serde_json::Value> {
+    let mut id = id.to_owned();
+    for _ in 0..5 {
+        let path = format!("/v1/runs/{run}");
+        let (status, now) = runtime.block_on(world::exchange(host, "GET", &path, None))?;
+        assert_eq!(status, 200, "{now}");
+        let body = serde_json::json!({
+            "schema_version": "1.0", "command_id": id, "idempotency_key": id,
+            "expected_revision": now["revision"], "kind": kind, "run_id": run, "payload": payload,
+        });
+        let (status, answer) =
+            runtime.block_on(world::exchange(host, "POST", "/v1/commands", Some(&body)))?;
+        if status == 409 && answer["code"] == "STALE_REVISION" {
+            id.push_str("-again");
+            continue;
+        }
+        assert_eq!(status, 202, "{kind}: {answer}");
+        return Ok(answer);
+    }
+    Err(format!("{kind}: the revision moved five times").into())
 }
 
 /// A Run at BUILD whose one write task runs until the test lets it end: what the scenes of the mode state share
@@ -5539,17 +5557,8 @@ impl ModeScene<'_> {
 
     /// Another client asks for `mode`; accepted.
     fn set(&self, id: &str, mode: &str) -> R {
-        let body = serde_json::json!({
-            "schema_version": "1.0", "command_id": id, "idempotency_key": id, "kind": "SetMode",
-            "expected_revision": self.answer()?["revision"], "run_id": self.run, "payload": {"mode": mode},
-        });
-        let (status, answer) = self.runtime.block_on(world::exchange(
-            self.host,
-            "POST",
-            "/v1/commands",
-            Some(&body),
-        ))?;
-        assert_eq!(status, 202, "{answer}");
+        let payload = serde_json::json!({ "mode": mode });
+        accept_command(self.runtime, self.host, &self.run, (id, "SetMode", payload))?;
         Ok(())
     }
 
@@ -8960,10 +8969,12 @@ fn test_010_03_db_full_retries_same_bytes_then_keeps_draft_and_target() -> R {
             "{when} us, after the window:\n{frame}"
         );
     }
-    // Inside the window it is being submitted, on every frame since the first that says so.
-    let waiting: Vec<&(u64, String)> = drawn
+    // Inside the window it is being submitted, on every frame since the first that says so. The frame on the terminal when
+    // the window begins is one of them: the thread that draws does not wait for the one that sends.
+    let begins = drawn.partition_point(|(when, _)| *when <= from);
+    let waiting: Vec<&(u64, String)> = drawn[begins.saturating_sub(1)..]
         .iter()
-        .filter(|(when, _)| (from..to).contains(when))
+        .take_while(|(when, _)| *when < to)
         .skip_while(|(_, frame)| !frame.contains("提交中"))
         .collect();
     assert!(!waiting.is_empty(), "no frame of the window says 提交中");
