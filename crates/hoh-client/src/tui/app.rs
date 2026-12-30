@@ -2062,8 +2062,8 @@ const RENEWED: &str = "已重新连接：凭据已重新读取，快照已更新
 #[derive(Debug)]
 struct Attached {
     snapshot: Value,
-    mode: String,
-    pending_mode: Option<String>,
+    /// The mode events after the shown answer's watermark, by seq: whether it took effect, and the mode ([`mode_state`]).
+    modes: std::collections::BTreeMap<i64, (bool, String)>,
     run_id: String,
     label: String,
     last: i64,
@@ -2087,10 +2087,6 @@ struct Attached {
     /// The newest getRun watermark seen. Every event committed before it was committed before
     /// a later Enter, so it bounds the echo heuristic (M4T02S4-109). Not used for stale.
     seen_watermark: i64,
-    /// The seq of the last event that wrote the mode or the pending one (or the watermark by which the person's own request
-    /// was committed), and that event's command.
-    mode_at: i64,
-    mode_command: Value,
     /// How many processes hold each attempt's proof, with the seq of the event that said so (0: an answer did). A count an
     /// event ended stays as 0 until an answer that knows of it comes.
     held: std::collections::BTreeMap<String, (usize, i64)>,
@@ -2104,6 +2100,26 @@ struct Attached {
     renewed: Option<u64>,
 }
 
+/// The mode in effect and the one that waits, by the host's rule (docs/adr/ADR-036.md): what the shown getRun `answer`
+/// says of both at its watermark, then the mode events `after` it in the order of their seq. No mode without an answer
+/// that says one or a change after it; a `mode_pending` the answer does not have is not known, and nothing waits.
+fn mode_state<'a>(
+    answer: &'a Value,
+    after: &'a std::collections::BTreeMap<i64, (bool, String)>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let told = &answer["projection"];
+    let at_answer = (told["mode"].as_str(), told["mode_pending"]["to"].as_str());
+    after
+        .values()
+        .fold(at_answer, |(mode, _), (in_effect, to)| {
+            if *in_effect {
+                (Some(to), None)
+            } else {
+                (mode, Some(to))
+            }
+        })
+}
+
 impl Attached {
     /// Whether the shown answer is of event `seq` or later and says `field` itself: the event is behind it there.
     fn answered(&self, seq: i64, field: &str) -> bool {
@@ -2111,11 +2127,12 @@ impl Attached {
             && !self.snapshot["projection"][field].is_null()
     }
 
-    /// A change to `to` was waiting when the mode was `then`. It still is, unless the mode shown is that one already or no
-    /// longer the one it was then: a change came after it.
-    fn waits_for(&mut self, to: &str, then: &Value) {
-        let decided = self.mode == to || then.as_str().is_some_and(|then| then != self.mode);
-        self.pending_mode = (!decided).then(|| to.to_owned());
+    /// The event `seq` said that the mode is `to`, or that a change to it waits. What the shown answer knows already
+    /// changes nothing.
+    fn mode_event(&mut self, seq: i64, in_effect: bool, to: &str) {
+        if self.snapshot["watermark"].as_i64().is_none_or(|h| seq > h) {
+            self.modes.insert(seq, (in_effect, to.to_owned()));
+        }
     }
 
     /// An event at `seq` said how many processes hold the proof of `attempt`.
@@ -2549,7 +2566,16 @@ impl App {
 
     /// The mode new runs start in: the applied mode.
     pub fn mode(&self) -> &str {
-        self.run.as_ref().map_or(self.mode.as_str(), |r| &r.mode)
+        self.modes().0
+    }
+
+    /// The mode in effect, and the one that waits for its safe point.
+    fn modes(&self) -> (&str, Option<&str>) {
+        let (mode, waits) = self
+            .run
+            .as_ref()
+            .map_or((None, None), |run| mode_state(&run.snapshot, &run.modes));
+        (mode.unwrap_or(&self.mode), waits)
     }
 
     fn question_options(&self) -> Vec<(String, String, String)> {
@@ -2580,12 +2606,8 @@ impl App {
 
     /// Applied mode, plus `待 {pending}` while a requested mode has not taken effect (AC-010-02).
     fn mode_label(&self) -> String {
-        let mode = self.mode();
-        match self
-            .run
-            .as_ref()
-            .and_then(|run| run.pending_mode.as_deref())
-        {
+        let (mode, waits) = self.modes();
+        match waits {
             Some(pending) if pending != mode => {
                 format!("{mode} {} 待 {pending}", self.look.icon(Icon::Dot))
             }
@@ -2600,7 +2622,6 @@ impl App {
             events,
             bindings,
             older,
-            mode,
             inputs,
             snapshot,
         } = window;
@@ -2615,7 +2636,6 @@ impl App {
         let run_id = run.run_id.clone();
         let renewed = run.renewed.take();
         let h = snapshot["watermark"].as_i64().unwrap_or_default();
-        let (asked, asked_at) = (run.pending_mode.clone(), run.mode_at);
         if run.last != 0 {
             run.last = 0;
             // Inputs of a later watermark than this window's stay; its events come again.
@@ -2643,17 +2663,6 @@ impl App {
         }
         // The window is the history the stream goes on from, also when an answer newer than its own is shown.
         self.projection(&snapshot);
-        if let Some(run) = self.run.as_mut() {
-            run.pending_mode = asked.filter(|_| asked_at > h);
-            if asked_at <= h
-                && let Some(to) = mode
-                    .as_ref()
-                    .filter(|m| m["kind"] == "run.mode_change_pending")
-                    .and_then(|m| m["payload"]["to"].as_str())
-            {
-                run.waits_for(to, &snapshot["projection"]["mode"]);
-            }
-        }
         if let Some(run) = self.run.as_mut() {
             // Snapshot identities are resolved by same-H E and T, even when
             // there was a creation or a message in the tail. A session alone
@@ -2704,14 +2713,9 @@ impl App {
             return false;
         }
         run.snapshot = value.clone();
-        if let Some(mode) = value["projection"]["mode"].as_str()
-            && watermark.is_none_or(|h| h >= run.mode_at)
-        {
-            run.mode = mode.to_owned();
-            if run.pending_mode.as_deref() == Some(mode) {
-                run.pending_mode = None;
-            }
-        }
+        // The answer says the mode at its watermark: only what came after it is still to be added.
+        run.modes
+            .retain(|seq, _| watermark.is_some_and(|h| *seq > h));
         if let Some(watermark) = watermark {
             run.seen_watermark = run.seen_watermark.max(watermark);
         }
@@ -2860,34 +2864,9 @@ impl App {
         self.pending_inputs_page.take()
     }
 
-    /// The attached Run's SetMode to `mode` was `accepted`; `read` is the getRun answer read after that. The change is waited
-    /// for, unless its events have come already or a newer answer shows what became of it.
-    pub fn mode_requested(&mut self, mode: &str, accepted: &Value, read: Option<&Value>) {
-        let Some(run) = self.run.as_mut() else {
-            return;
-        };
-        let h = read.and_then(|read| read["watermark"].as_i64());
-        let told = h.is_some_and(|h| run.last.max(run.mode_at) >= h)
-            || accepted["command_id"].is_string() && accepted["command_id"] == run.mode_command;
-        let elsewhere = accepted["run_id"]
-            .as_str()
-            .is_some_and(|id| id != run.run_id);
-        if told || elsewhere {
-            return;
-        }
-        run.waits_for(
-            mode,
-            read.map_or(&Value::Null, |read| &read["projection"]["mode"]),
-        );
-        run.mode_at = run.mode_at.max(h.unwrap_or_default());
-    }
-
     pub fn next_mode(&self) -> String {
-        let current = self
-            .run
-            .as_ref()
-            .and_then(|r| r.pending_mode.as_deref())
-            .unwrap_or(self.mode());
+        let (mode, waits) = self.modes();
+        let current = waits.unwrap_or(mode);
         let next = self
             .mode_cycle
             .iter()
@@ -2980,8 +2959,7 @@ impl App {
         let again = self.attached_run_id() == Some(run_id);
         self.run = Some(Attached {
             snapshot: Value::Null,
-            mode: self.mode.clone(),
-            pending_mode: None,
+            modes: std::collections::BTreeMap::new(),
             run_id: run_id.to_owned(),
             label: label.to_owned(),
             last: 0,
@@ -2995,8 +2973,6 @@ impl App {
             caught: false,
             refresh_pending: false,
             seen_watermark: 0,
-            mode_at: 0,
-            mode_command: Value::Null,
             held: std::collections::BTreeMap::new(),
             held_ended: 0,
             task_roles: std::collections::BTreeMap::new(),
@@ -3566,19 +3542,7 @@ impl App {
             if let Some(mode) = payload["to"].as_str()
                 && matches!(kind, "run.mode_changed" | "run.mode_change_pending")
             {
-                let behind = run.answered(seq, "mode");
-                if kind == "run.mode_changed" {
-                    if !behind {
-                        run.mode = mode.to_owned();
-                    }
-                    run.pending_mode = None;
-                } else if behind {
-                    run.waits_for(mode, &payload["from"]);
-                } else {
-                    run.pending_mode = Some(mode.to_owned());
-                }
-                run.mode_at = run.mode_at.max(seq);
-                run.mode_command = payload["command_id"].clone();
+                run.mode_event(seq, kind == "run.mode_changed", mode);
             }
             if let Some(attempt) = payload["attempt_id"].as_str() {
                 if kind == "attempt.tracking" && payload["tracking"] == "proc" {
@@ -5990,7 +5954,7 @@ impl App {
                     "Run {} {dot} 状态 {} {dot} 模式 {} {dot} revision {}",
                     run.run_id,
                     marked(run.snapshot["state"].as_str().unwrap_or(&run.label)),
-                    run.mode,
+                    mode,
                     run.snapshot["revision"]
                 );
                 if let Some(line) =

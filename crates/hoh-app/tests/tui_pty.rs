@@ -5440,6 +5440,434 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
     outcome
 }
 
+/// A Run at BUILD whose one write task runs until the test lets it end: what the scenes of the mode state share
+/// (T04GA-R-300, T04GA-R-301). No step waits on a time: the writer ends by a file, the client is held at its debug holds.
+#[cfg(debug_assertions)]
+struct ModeScene<'a> {
+    runtime: &'a tokio::runtime::Runtime,
+    host: &'a hoh_app::host::Host,
+    world: &'a world::World,
+    run: String,
+}
+
+/// One client attached to the scene's Run.
+#[cfg(debug_assertions)]
+struct ModeClient {
+    child: pty::Hoh,
+    pty: Pty,
+    holds: std::path::PathBuf,
+    /// Where the output was when its first judged frame was on.
+    from: usize,
+}
+
+#[cfg(debug_assertions)]
+const SCENE: (u16, u16) = (36, 180);
+
+/// Create the hold `name`, or let it go.
+#[cfg(debug_assertions)]
+fn hold(dir: &std::path::Path, name: &str, on: bool) -> R {
+    let file = dir.join(name);
+    if on {
+        std::fs::write(file, b"1")?;
+    } else {
+        std::fs::remove_file(file)?;
+    }
+    Ok(())
+}
+
+/// The three places of a screen ([`modes_on`]) where the top bar says `text`: the bottom bar says only the mode in effect.
+#[cfg(debug_assertions)]
+fn mode_places(text: &str) -> [String; 3] {
+    [text, text, text.split(' ').next().unwrap_or(text)].map(str::to_owned)
+}
+
+/// How a screen says a mode and the mode that waits.
+#[cfg(debug_assertions)]
+fn mode_text(mode: &str, waiting: &str) -> String {
+    if waiting == mode {
+        mode.to_owned()
+    } else {
+        format!("{mode} · 待 {waiting}")
+    }
+}
+
+#[cfg(debug_assertions)]
+impl ModeScene<'_> {
+    /// The Run's mode events, in order: the seq, whether it took effect, the mode.
+    fn events(&self) -> R<Vec<(i64, bool, String)>> {
+        self.world
+            .rows(&format!(
+                "SELECT seq, kind, json_extract(payload_json, '$.to') AS new FROM events WHERE run_id = '{}' \
+                 AND kind IN ('run.mode_changed', 'run.mode_change_pending') ORDER BY seq",
+                self.run
+            ))?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row["seq"].as_i64().ok_or("seq")?,
+                    row["kind"] == "run.mode_changed",
+                    row["new"].as_str().ok_or("to")?.to_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    /// What a screen says at the beginning and after each mode event.
+    fn said(&self) -> R<Vec<String>> {
+        let mut mode = "BUILD".to_owned();
+        let mut said = vec![mode.clone()];
+        for (_, changed, to) in self.events()? {
+            said.push(if changed {
+                mode = to;
+                mode.clone()
+            } else {
+                mode_text(&mode, &to)
+            });
+        }
+        Ok(said)
+    }
+
+    /// getRun's answer, by a client of its own.
+    fn answer(&self) -> R<serde_json::Value> {
+        let path = format!("/v1/runs/{}", self.run);
+        let (status, answer) = self
+            .runtime
+            .block_on(world::exchange(self.host, "GET", &path, None))?;
+        assert_eq!(status, 200, "{answer}");
+        Ok(answer)
+    }
+
+    /// Another client asks for `mode`; accepted.
+    fn set(&self, id: &str, mode: &str) -> R {
+        let body = serde_json::json!({
+            "schema_version": "1.0", "command_id": id, "idempotency_key": id, "kind": "SetMode",
+            "expected_revision": self.answer()?["revision"], "run_id": self.run, "payload": {"mode": mode},
+        });
+        let (status, answer) = self.runtime.block_on(world::exchange(
+            self.host,
+            "POST",
+            "/v1/commands",
+            Some(&body),
+        ))?;
+        assert_eq!(status, 202, "{answer}");
+        Ok(())
+    }
+
+    /// Whether the write task runs.
+    fn writes(&self, count: &str) -> R {
+        let running = format!(
+            "SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
+             WHERE t.run_id = '{}' AND t.role = 'developer' AND a.state = 'RUNNING'",
+            self.run
+        );
+        self.world.wait(&running, count, Duration::from_secs(20))
+    }
+
+    /// The write task ends, the mode that waits takes effect at that safe point, and the next attempt writes again.
+    fn safe_point(&self, mode: &str) -> R {
+        let release = self.world.root().join("writer-release");
+        std::fs::write(&release, b"1")?;
+        let now = format!("SELECT mode FROM runs WHERE run_id = '{}'", self.run);
+        self.world.wait(&now, mode, Duration::from_secs(20))?;
+        std::fs::remove_file(&release)?;
+        self.writes("1")
+    }
+
+    /// `hoh attach` of the Run in a terminal of its own, with the holds `held` on from the start.
+    fn attach(
+        &self,
+        name: &str,
+        held: &[&str],
+        more: &[(&str, &std::ffi::OsStr)],
+    ) -> R<ModeClient> {
+        let holds = self.world.root().join(format!("holds-{name}"));
+        std::fs::create_dir(&holds)?;
+        for point in held {
+            hold(&holds, point, true)?;
+        }
+        let pty = Pty::new(SCENE.0, SCENE.1)?;
+        let mut env = vec![("HOH_DEBUG_HOLD_DIR", holds.as_os_str())];
+        env.extend_from_slice(more);
+        let child = self.world.spawn_pty_with(
+            &pty,
+            std::ffi::OsStr::new(world::HOH),
+            &["attach", &self.run],
+            true,
+            &env,
+        )?;
+        let mut client = ModeClient {
+            child,
+            pty,
+            holds,
+            from: 0,
+        };
+        client.until(|screen| {
+            watermark_on(screen).is_some()
+                && held
+                    .iter()
+                    .all(|point| client.holds.join(format!("{point}.reached")).exists())
+        })?;
+        client.from = client.pty.output().len();
+        Ok(client)
+    }
+
+    /// Shift+Tab at `client`, whose command's result is held: the screen of the answer it read before, and the mode of
+    /// the row its command left in the database.
+    fn shift_tab(&self, client: &mut ModeClient) -> R<(String, String)> {
+        let before = self.events()?.len();
+        let read = self.answer()?["watermark"].as_i64().ok_or("watermark")?;
+        hold(&client.holds, "worker-effect", true)?;
+        client.pty.send(b"\x1b[Z")?;
+        let more = format!(
+            "SELECT count(*) > {before} FROM events WHERE run_id = '{}' \
+             AND kind IN ('run.mode_changed', 'run.mode_change_pending')",
+            self.run
+        );
+        self.world.wait(&more, "1", WAIT)?;
+        let screen = client.until(|screen| watermark_on(screen) >= Some(read))?;
+        // One command: what it asked for, and that taking effect if the write task has just ended.
+        let events = self.events()?;
+        let new = &events[before..];
+        let submitted = new[0].2.clone();
+        assert!(
+            matches!(new, [_] | [(_, false, _), (_, true, _)])
+                && new.iter().all(|event| event.2 == submitted),
+            "one command: {events:?}"
+        );
+        hold(&client.holds, "worker-effect", false)?;
+        Ok((screen, submitted))
+    }
+
+    /// Once everything has arrived, `client` says what the host does, and no frame before said a mode the Run was not
+    /// in or went back to one; then it detaches.
+    fn ends(&self, mut client: ModeClient) -> R {
+        let last = self.events()?.last().ok_or("a mode event")?.0;
+        let end = client.until(|screen| {
+            status_seq(screen) >= Some(last)
+                && watermark_on(screen) >= Some(last)
+                && !screen.contains("载入中")
+        })?;
+        let said = self.said()?;
+        let host = said.last().ok_or("said")?;
+        assert_eq!(modes_on(&end)?, mode_places(host), "{end}");
+        let mut at = 0;
+        for (_, frame) in pty::frames_at(&client.pty.output(), client.from, SCENE.0, SCENE.1)? {
+            let shown = modes_on(&frame)?;
+            at = (at..said.len())
+                .find(|n| shown == mode_places(&said[*n]))
+                .ok_or_else(|| format!("{shown:?} after {at} of {said:?}:\n{frame}"))?;
+        }
+        client.pty.send(b"\x03")?;
+        client.until(|screen| screen.contains("脱离"))?;
+        client.pty.send(b"\r")?;
+        let exit = exit_within(&mut client.child, WAIT)?;
+        assert_eq!(exit.code(), Some(0));
+        client.pty.drained(WAIT)
+    }
+}
+
+#[cfg(debug_assertions)]
+impl ModeClient {
+    fn until(&self, want: impl Fn(&str) -> bool) -> R<String> {
+        pty::screen_until(&self.pty, SCENE.0, SCENE.1, WAIT, want)
+    }
+
+    /// Wait until the top bar says `text` for the mode.
+    fn says(&self, text: &str) -> R<String> {
+        self.until(|screen| modes_on(screen).is_ok_and(|modes| modes[0] == text))
+    }
+
+    /// Type `line`, whose SetMode the host accepts.
+    fn types(&mut self, line: &str) -> R {
+        self.pty.send(format!("{line}\r").as_bytes())
+    }
+}
+
+/// `scene` over a Run at BUILD whose write task runs.
+#[cfg(debug_assertions)]
+fn mode_scene(name: &str, scene: impl FnOnce(&ModeScene<'_>) -> R) -> R {
+    use serde_json::json;
+    let world = world::World::named(name)?;
+    world.commit_project(&world::fixture_spec())?;
+    let source = hoh_core::specindex::Source {
+        path: "docs/spec/fixture.md".into(),
+        bytes: std::fs::read(world.project().join("docs/spec/fixture.md"))?,
+    };
+    let team = world::Team::planning_with_review(
+        world.project(),
+        source,
+        |turn| {
+            if turn.state != "CREATED" {
+                return Vec::new();
+            }
+            let mut decided = vec![json!({
+                "kind": "record_assumption",
+                "statement": "fixture 默认：沿用项目已批准的规格，不另作假设",
+                "basis": "assumptions.world",
+            })];
+            decided.extend(world::steps("CREATED", "SPECIFYING"));
+            decided.push(json!({
+                "kind": "create_tasks",
+                "plan": {"tasks": [{
+                    "task_id": "held-writer", "title": "write", "role": "developer", "writer": true,
+                    "depends_on": [], "requirement_ids": ["REQ-901"],
+                }]},
+            }));
+            decided.push(world::transition("READY"));
+            decided.push(world::transition("RUNNING"));
+            decided
+        },
+        Some(Duration::from_secs(60)),
+        Some(("held-writer".into(), world.root().join("writer-release"))),
+        |_| world::Verdict::Pass,
+    );
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.team_host(team.clone(), None))?;
+    let outcome = (|| -> R {
+        world.seed_spec()?;
+        let body = json!({
+            "schema_version": "1.0", "command_id": "start-mode", "idempotency_key": "start-mode",
+            "expected_revision": 0, "kind": "StartRun", "run_id": null,
+            "payload": {"goal": "mode state", "mode": "BUILD", "interactive": true},
+        });
+        let (status, accepted) =
+            runtime.block_on(world::exchange(&host, "POST", "/v1/commands", Some(&body)))?;
+        assert_eq!(status, 202, "{accepted}");
+        let run = accepted["run_id"].as_str().ok_or("run_id")?.to_owned();
+        world.staff(&run)?;
+        let scene_of = ModeScene {
+            runtime: &runtime,
+            host: &host,
+            world: &world,
+            run,
+        };
+        scene_of.writes("1")?;
+        assert_eq!(scene_of.answer()?["projection"]["mode"], "BUILD");
+        scene(&scene_of)
+    })();
+    runtime.block_on(host.shutdown());
+    drop(team);
+    outcome
+}
+
+/// AC-010-02, T04GA-R-300. PLAN waits when the client attaches; with its stream held, another client asks for AUTO and
+/// AUTO takes effect at the safe point. The answer read at Shift+Tab says so: AUTO, nothing waits, and PLAN is next.
+#[cfg(debug_assertions)]
+fn a_newer_answer_ends_what_waited(held: &str) -> R {
+    mode_scene("mode-answer", |scene| {
+        scene.set("first-plan", "PLAN")?;
+        let mut client = scene.attach("a", &[held], &[])?;
+        client.says("BUILD · 待 PLAN")?;
+        scene.set("then-auto", "AUTO")?;
+        scene.safe_point("AUTO")?;
+        let (screen, submitted) = scene.shift_tab(&mut client)?;
+        assert_eq!(
+            (modes_on(&screen)?, submitted.as_str()),
+            (mode_places("AUTO"), "PLAN"),
+            "the screen, and the target Shift+Tab submitted; {:?}\n{screen}",
+            scene.events()?
+        );
+        hold(&client.holds, held, false)?;
+        scene.ends(client)
+    })
+}
+
+/// The window that said PLAN waits is in before the newer answer.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_02_a_newer_answer_ends_what_the_window_said_waits() -> R {
+    a_newer_answer_ends_what_waited("tx-tail")
+}
+
+/// The window comes after the newer answer.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_02_a_window_after_the_newer_answer_brings_nothing_back() -> R {
+    a_newer_answer_ends_what_waited("tx-snapshot")
+}
+
+/// AC-010-02, T04GA-R-301. The client asks for AUTO, then for PLAN, while its stream is held; then the event of the
+/// first request arrives alone. PLAN still waits, and BUILD is next.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_02_a_late_event_of_an_older_request_takes_nothing_back() -> R {
+    mode_scene("mode-late", |scene| {
+        let gate = scene.world.root().join("link-gate");
+        std::fs::write(&gate, b"1")?;
+        let read = scene.answer()?["watermark"].as_i64().ok_or("watermark")?;
+        let first = (read + 1).to_string();
+        let mut client = scene.attach(
+            "a",
+            &["tx-tail"],
+            &[
+                ("HOH_DEBUG_TUI_LINK_GATE", gate.as_os_str()),
+                ("HOH_DEBUG_TUI_DROP_AFTER_SEQ", first.as_ref()),
+            ],
+        )?;
+        client.types("/auto")?;
+        client.says("BUILD · 待 AUTO")?;
+        client.types("/plan")?;
+        client.says("BUILD · 待 PLAN")?;
+        assert_eq!(scene.events()?[0].0, read + 1, "{:?}", scene.events()?);
+        hold(&client.holds, "tx-tail", false)?;
+        let late = client.until(|screen| status_seq(screen) == Some(read + 1))?;
+        let (screen, submitted) = scene.shift_tab(&mut client)?;
+        let waits = || mode_places("BUILD · 待 PLAN");
+        assert_eq!(
+            (modes_on(&late)?, modes_on(&screen)?, submitted.as_str()),
+            (waits(), waits(), "BUILD"),
+            "the screen of the late event, the one of Shift+Tab, and the target it submitted; {:?}\n{late}",
+            scene.events()?
+        );
+        std::fs::remove_file(&gate)?;
+        scene.ends(client)
+    })
+}
+
+/// AC-010-02. Two clients of one Run, whose write task runs: one asks for PLAN, the other for BUILD again. Both say
+/// BUILD and nothing else, and for both AUTO is next, also for the one that has not read an event of either.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_02_two_clients_go_to_plan_and_back_and_agree_on_the_next() -> R {
+    mode_scene("mode-two", |scene| {
+        let mut a = scene.attach("a", &["tx-tail"], &[])?;
+        let mut b = scene.attach("b", &[], &[])?;
+        a.types("/plan")?;
+        a.says("BUILD · 待 PLAN")?;
+        b.says("BUILD · 待 PLAN")?;
+        b.types("/build")?;
+        b.says("BUILD")?;
+        let (screen, submitted) = scene.shift_tab(&mut a)?;
+        assert_eq!(
+            (modes_on(&screen)?, submitted.as_str()),
+            (mode_places("BUILD"), "AUTO"),
+            "the first client; {:?}\n{screen}",
+            scene.events()?
+        );
+        hold(&a.holds, "tx-tail", false)?;
+        a.says("BUILD · 待 AUTO")?;
+        b.says("BUILD · 待 AUTO")?;
+        a.types("/build")?;
+        a.says("BUILD")?;
+        // This one reads its events: its own request may be on the screen as soon as it is committed.
+        let screen = b.says("BUILD")?;
+        let (_, submitted) = scene.shift_tab(&mut b)?;
+        assert_eq!(
+            (modes_on(&screen)?, submitted.as_str()),
+            (mode_places("BUILD"), "AUTO"),
+            "the second client; {:?}\n{screen}",
+            scene.events()?
+        );
+        a.says("BUILD · 待 AUTO")?;
+        b.says("BUILD · 待 AUTO")?;
+        scene.ends(a)?;
+        scene.ends(b)
+    })
+}
+
 /// Column slices of an ASCII fact. The status page wraps a fact on cell width, and a task id is ASCII.
 fn task_fact_parts(fact: &str, cols: usize) -> Option<Vec<&str>> {
     if cols == 0 || !fact.is_ascii() {

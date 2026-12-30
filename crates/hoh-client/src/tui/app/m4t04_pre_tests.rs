@@ -33,7 +33,6 @@ fn block_event(seq: i64, block_id: &str, text: &str) -> Value {
 fn window(h: i64, events: Vec<Value>) -> feed::Window {
     feed::Window {
         events,
-        mode: None,
         bindings: Vec::new(),
         older: false,
         inputs: None,
@@ -393,7 +392,6 @@ fn m4t04_pre_flke_r101_a_bookmark_of_the_run_left_behind_selects_nothing_in_the_
         app.install_window(feed::Window {
         events: vec![json!({"seq":1,"run_id":"S","project_id":"P","kind":"public.message","event_id":"S1",
             "payload":{"text":"other run","block_id":"s1","speaker":"system"}})],
-        mode: None,
         bindings: Vec::new(),
         older: false,
         inputs: None,
@@ -2202,13 +2200,8 @@ fn listed_of_a1(seq: i64, kind: &str) -> Value {
     row
 }
 
-/// The pages of a window at #200 in the order they are asked for: the tail, the mode, the lifecycle, the Timeline of A1.
-const PAGES: [&str; 4] = [
-    "limit=100",
-    "kinds=run.mode",
-    "attempt.created",
-    "/timeline?",
-];
+/// The pages of a window at #200 in the order they are asked for: the tail, the lifecycle, the Timeline of A1.
+const PAGES: [&str; 3] = ["limit=100", "attempt.created", "/timeline?"];
 
 /// The host serves them (#101 to #200, the newest first); `more` stands in the page `place`.
 fn serves_a_window(peer: &Peer, place: usize, more: &Value) -> R {
@@ -2220,7 +2213,7 @@ fn serves_a_window(peer: &Peer, place: usize, more: &Value) -> R {
                 .rev()
                 .map(|n| block_event(n, &format!("b{n}"), &format!("row {n}")))
                 .collect(),
-            2 => vec![
+            1 => vec![
                 json!({"seq":100,"run_id":"R","project_id":"P","event_id":"E100","kind":"attempt.moved",
                     "payload":{"attempt_id":"A1","task_id":"T1","to":"RUNNING"}}),
             ],
@@ -2278,7 +2271,7 @@ fn m4t04_pre_r200_the_timeline_of_an_active_attempt_was_seen() -> R {
         open_at(&mut app, 1);
         pages::poll(&mut app, &peer.conn);
         app.reset_blocks();
-        let window = window_read(&peer, 3, &listed_of_a1(91, kind), running())?;
+        let window = window_read(&peer, 2, &listed_of_a1(91, kind), running())?;
         assert_eq!(window.bindings.len(), 1, "the scene: it is folded");
         app.install_window(window);
         pages::poll(&mut app, &peer.conn);
@@ -2308,7 +2301,7 @@ fn m4t04_pre_r200_a_window_that_is_read_again_under_a_selected_block() -> R {
     pages::poll(&mut app, &peer.conn);
     assert!(app.transcript.bookmark.is_none(), "the scene");
     let link = peer.conn.bootstrap(&running(), false);
-    serves_a_window(&peer, 3, &listed_of_a1(91, "public.message"))?;
+    serves_a_window(&peer, 2, &listed_of_a1(91, "public.message"))?;
     let start = Instant::now();
     while app.transcript.h != 200 {
         assert!(start.elapsed() < Duration::from_secs(10), "no window");
@@ -2392,7 +2385,7 @@ enum Then {
 
 /// The window's reader reads #91 of `b10` in the page `place`; then a window without it is installed.
 fn window_then(app: &mut App, peer: &Peer, place: usize, run: Value, then: Then) -> R<bool> {
-    let more = if place == 3 {
+    let more = if place == 2 {
         listed_of_a1(91, "public.message")
     } else {
         block_event(91, "b10", "NEW-BODY")
@@ -2422,23 +2415,20 @@ fn m4t04_pre_r200_r201_what_a_reader_saw_was_seen_whatever_becomes_of_its_answer
     use blocks::SegmentFetch;
     // Whether a window was installed after the answer: the exact read that was on the way is nobody's then.
     type Reader = fn(&mut App, &Peer, Then) -> R<bool>;
-    let readers: [(&str, Reader); 11] = [
+    let readers: [(&str, Reader); 10] = [
         ("the window's tail", |app, peer, then| {
             window_then(app, peer, 0, running(), then)
         }),
-        ("the window's mode", |app, peer, then| {
+        ("the window's lifecycle", |app, peer, then| {
             window_then(app, peer, 1, running(), then)
         }),
-        ("the window's lifecycle", |app, peer, then| {
-            window_then(app, peer, 2, running(), then)
-        }),
         ("an active attempt's Timeline", |app, peer, then| {
-            window_then(app, peer, 3, running(), then)
+            window_then(app, peer, 2, running(), then)
         }),
         ("the same, no member for it", |app, peer, then| {
             let mut run = running();
             run["projection"]["team"][0]["role_epoch"] = json!(2);
-            window_then(app, peer, 3, run, then)
+            window_then(app, peer, 2, run, then)
         }),
         ("a history page", |app, peer, then| {
             app.key(key(KeyCode::PageUp));
@@ -2780,7 +2770,7 @@ fn m4t04_pre_r200_an_answer_that_its_reader_refuses_was_not_seen() -> R {
     // The Timeline of an active attempt lists another attempt's row.
     let mut other = listed_of_a1(91, "public.message");
     other["attempt_id"] = json!("A2");
-    assert!(window_read(&peer, 3, &other, running()).is_err());
+    assert!(window_read(&peer, 2, &other, running()).is_err());
     assert_eq!(noted(&peer), r#"("R", {"b10": 10})"#);
     Ok(())
 }

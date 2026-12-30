@@ -1082,7 +1082,7 @@ fn t10tx_bootstrap_rediscovers_an_unanswered_host_at_the_same_h() -> R {
             .iter()
             .filter(|p| p.starts_with("GET /v1/runs/R/events?"))
             .collect();
-        assert_eq!(tails.len(), 2);
+        assert_eq!(tails.len(), 1);
         assert!(tails.iter().all(|p| p.contains("watermark=5&")));
         assert!(
             requests
