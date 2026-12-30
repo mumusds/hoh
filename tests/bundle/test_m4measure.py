@@ -12128,8 +12128,12 @@ class T10S1MutantKillers(unittest.TestCase):
     def test_s1_every_part_but_the_stopped_one_keeps_both_reserves(self):
         # RM06 (and P-M05): the rebuild and ready parts end before the normal readback's and the kill clone's reserves.
         import scale_probe
-        end=1000.0;p=scale_probe.Probe(end,{'iterations':[]})
+        from deadline import now
         both=scale_probe.KILL_CLONE_RESERVE_S+scale_probe.NORMAL_READBACK_RESERVE_S
+        # The end is counted from the clock, a second after both reserves, so that PROBE_S cuts no part: a fixed end went by
+        # the time since the machine started (FLAKE-143).
+        self.assertLess(scale_probe.NORMAL_READBACK_RESERVE_S+1,scale_probe.PROBE_S)
+        end=now()+both+1;p=scale_probe.Probe(end,{'iterations':[]})
         for part in ('rebuild','ready'):
             self.assertLessEqual(p.bound(part).end,end-both+1e-6,part)
         self.assertLessEqual(p.bound('stopped').end,end-scale_probe.KILL_CLONE_RESERVE_S+1e-6)

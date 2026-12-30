@@ -40,4 +40,9 @@ On the commit "M4-T04: gaps B1: what a look met counts the processes left at its
 
 An earlier run of the whole workspace with package A in it had one failure, T04GA-R-255 again.
 
+## Two red jobs of the first CI run
+FLAKE-143 (bundle, Python 3.14): the test that each part of the scale probe keeps its reserves used a fixed end of 1000 s against the machine's clock. With budget 3's smaller reserves it failed on any machine up for less than 14 minutes, as the runner was. The end is counted from the clock now; at five ages of the machine the product is green, and four wrong bounds are red at each of three.
+
+T05-VIEW-1 (tui_pty, the check block that counts its observations): a defect of the product, on main before this change and not touched by it. While the list shows its end and the selected block above it is open, the body of a block below it that arrives late pushes the selected block out of the window; Enter then shows the end of its lines, not their start. With that read delayed by 1.5 s it fails each time, with CI's screen. Nothing is lost, and moving the selection or a page up brings the block back. The test stays as it is. The lead rates it medium; no independent rating yet. The fix belongs to its own change.
+
 Evidence: `.hoh-dev/m4t04/gaps/` (rulings.md, prompts, finals), `.hoh-dev/m4t10/{dc-budget3.md,compround3,compround4}`.
