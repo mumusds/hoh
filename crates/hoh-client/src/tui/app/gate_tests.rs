@@ -354,6 +354,29 @@ fn t04ga_r255_an_older_answer_replaces_nothing_whichever_way_it_comes() -> R {
     Ok(())
 }
 
+/// R45: an answer of the shown one's own watermark is taken: the host's book of proofs held is ahead of its events, so two
+/// answers of one watermark are not always the same.
+#[test]
+fn t04ga_r255_an_answer_of_the_same_watermark_is_taken() -> R {
+    let (old, at_two) = two();
+    let waits = [("A1", 1), ("A2", 4)];
+    let again = answer(2, "BUILD", "进行中", &waits, "second?", "claude");
+    let is = shown(2, "BUILD", "进行中", 5, "second?", "claude");
+    for reconnect in [false, true] {
+        for way in WAYS {
+            let mut shell = if reconnect {
+                Shell::again(&old)?
+            } else {
+                Shell::attached(&old)?
+            };
+            assert_eq!(shell.sees(), at_two);
+            shell.comes(way, &again)?;
+            assert_eq!(shell.sees(), is, "reconnect {reconnect}, {way:?}");
+        }
+    }
+    Ok(())
+}
+
 /// R46: the Run at 42 is shown, events 43 and 44 are in, then the answer of 43 comes, by each way: it is newer than the one
 /// shown, so the rest of it counts, and what event 44 wrote stays.
 #[test]
