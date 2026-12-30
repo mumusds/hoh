@@ -314,26 +314,25 @@ impl App {
     }
 
     pub(super) fn leave_body_focus(&mut self) {
+        // The window that is seen, also when the pin of the keys held it over new rows; the place where none is.
+        let window = |app: &Self| {
+            let pane = app.history_layout();
+            pane.map_or(app.body_scroll, |pane| pane.reveal.from_end)
+        };
+        let before = window(self);
         self.pop_layer(Layer::Body);
         if let Some(saved) = self.focus_bookmark.take() {
             self.anchor_identity = saved.identity;
             self.anchor_pinned = saved.pinned;
             self.anchor_offset = saved.offset;
-            // The end of the pane is a place of its own; any other is the row at it, in the document it was recorded with.
-            let moves = if saved.scroll == 0 || self.body_scroll == 0 {
-                saved.scroll != self.body_scroll
-            } else {
-                saved.doc.wrapping_sub(saved.scroll)
-                    != self.scroll_doc.wrapping_sub(self.body_scroll)
-            };
-            if moves {
-                self.end_opening();
-            }
             if saved.scroll == 0 {
                 self.go_to_end();
             }
             self.body_scroll = saved.scroll;
             self.scroll_doc = saved.doc;
+        }
+        if window(self) != before {
+            self.end_opening();
         }
         self.focus_visible = true;
     }
@@ -376,6 +375,16 @@ impl App {
             // 4 MiB bound is reachable, after any eviction).
             KeyCode::Home | KeyCode::End
                 if self.block_actions_live() && self.blocks.jump(key.code == KeyCode::End) => {}
+            // At the end of the pane, a window that is kept over it goes there (M4), and the pin of the keys with it.
+            KeyCode::End
+                if self.view == View::Workspace
+                    && !self.covered()
+                    && self.body_scroll == 0
+                    && self.place() > 0 =>
+            {
+                self.leave_for_end();
+                self.scroll_doc = self.frame_body.borrow().doc_len;
+            }
             KeyCode::Up | KeyCode::PageUp => self.scroll_body(true),
             KeyCode::Down | KeyCode::PageDown => self.scroll_body(false),
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {

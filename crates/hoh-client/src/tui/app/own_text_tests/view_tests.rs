@@ -1412,6 +1412,23 @@ fn its_event(model: &mut Model, asked: &transcript::Bookmark) {
     assert_eq!(said, None);
 }
 
+/// R-603: the same Run attached again is a renewed connection too: what the opening protects comes back with the block,
+/// unless the reader moved.
+#[test]
+fn view1_r603_the_same_run_attached_again_keeps_the_opening() {
+    for moved in [false, true] {
+        let (mut model, id, _, _) = pushed_off(32, true);
+        model.app.attach("R", "RUNNING");
+        if moved {
+            model.app.end_opening();
+        }
+        installs(&mut model, "R");
+        assert!(model.app.anchor_back(&Default::default()));
+        assert_eq!(model.app.blocks.anchored(), Some(id));
+        assert_eq!(guards(&model), (!moved, false), "moved: {moved}");
+    }
+}
+
 /// R-603: the reader went to the end while the event of the block was read. The answer brings the block back, but not
 /// what its opening protected before: it is read, as when the reader goes there after the answer.
 #[test]
