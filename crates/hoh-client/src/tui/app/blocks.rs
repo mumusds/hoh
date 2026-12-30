@@ -2715,6 +2715,10 @@ impl Blocks {
         }
         Some((anchor, base))
     }
+    /// The body of the block `id` is here.
+    pub(super) fn has_body(&self, id: &str) -> bool {
+        matches!(self.list.body_load(id), Some(BodyLoad::Loaded))
+    }
     /// The block of `anchor` is selected again at the place that [`Self::place`] gave.
     pub(super) fn restore(&mut self, anchor: &Anchor, base: u64, expanded: bool) {
         self.layout_revision += 1;

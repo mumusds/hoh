@@ -50,6 +50,8 @@ pub(in crate::tui) struct Bookmark {
     expanded: bool,
     /// Its first row was on the screen at the end of the pane, over the events up to this one (V8).
     seen: Option<i64>,
+    /// What its opening protects while its body is waited for (T04PRE-R-451).
+    opening: Option<Opening>,
 }
 
 /// What the answer to the exact read of the bookmark's event says (T04PRE-R-103).
@@ -125,7 +127,7 @@ type Refused = (
 
 /// What had a row on the screen when the user opened the block `id`: the first and the last event, and the exchanges of
 /// the settled texts. The lines of the opened block push rows off before anything is painted (T07S5B-R-520).
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct Opening {
     id: String,
     events: Option<(i64, i64)>,
@@ -505,6 +507,9 @@ impl App {
                 version,
                 expanded: self.blocks.is_expanded(&anchor.block_id),
                 seen: self.shown_at_end(&anchor.block_id),
+                opening: self.transcript.opening.clone().filter(|opening| {
+                    opening.id == anchor.block_id && !self.blocks.has_body(&opening.id)
+                }),
                 anchor,
             });
         }
@@ -520,11 +525,17 @@ impl App {
         (end && shown).then(|| newest.map_or(0, |(seq, _)| *seq))
     }
 
-    /// The bookmark's block is known again: it is selected as it was. When its first row was on the screen at the end of
-    /// the pane, it is there. Events that came meanwhile are new rows for a pane that follows them; the keys in the list
-    /// pin it over them (V7).
-    fn bring_back_in_place(&mut self, mark: &Bookmark) {
+    /// The bookmark's block is known again: it is selected as it was. What its opening protects goes on; the refusal does
+    /// not, the renewed connection may be asked again.
+    fn bring_back(&mut self, mark: &Bookmark) {
         self.blocks.restore(&mark.anchor, mark.base, mark.expanded);
+        self.transcript.opening = mark.opening.clone();
+    }
+
+    /// The same, with its row in the window: when that was on the screen at the end of the pane, it is there. Events
+    /// that came meanwhile are new rows for a pane that follows them; the keys in the list pin it over them (V7).
+    fn bring_back_in_place(&mut self, mark: &Bookmark) {
+        self.bring_back(mark);
         let Some(last) = mark.seen else { return };
         let pinned = self.stack.contains(&Layer::Body);
         let newer = self.transcript.entries.range(last + 1..);
@@ -660,7 +671,7 @@ impl App {
         }
         let known = self.blocks.version(&mark.anchor.block_id);
         debug_assert!(known >= Some(mark.version), "what was read back is known");
-        self.blocks.restore(&mark.anchor, mark.base, mark.expanded);
+        self.bring_back(mark);
         // The anchored block is a separate view. Its seq is not an
         // adjacent transcript range and cannot increase the loaded count.
         // It is drawn only while no row of the block is ([`App::preview`]).
@@ -851,7 +862,7 @@ impl App {
     }
 
     /// A known fullscreen block replaces the entire pane in frame_blocks.
-    fn covered(&self) -> bool {
+    pub(super) fn covered(&self) -> bool {
         let id = self.blocks.fullscreen();
         id.is_some_and(|id| self.blocks.knows(id))
     }
@@ -898,13 +909,17 @@ impl App {
 
     /// The pane is seen again when no block covers it any more: its rows are where they were.
     pub(super) fn uncover(&mut self) {
-        if !self.covered() {
-            let Some(place) = self.transcript.beneath.take() else {
-                return;
-            };
+        if self.covered() {
+            return;
+        }
+        if let Some(place) = self.transcript.beneath.take() {
             self.reanchor(Some(place));
             // What came after the place may have left: its rows then end the pane, and the reader is not at the end.
             self.transcript.away |= self.lacks_newest();
+        }
+        // A page for the Focus came meanwhile: the Focus is seen again, its place is settled now (T04PRE-R-450).
+        if let Some(scroll) = self.focus_wants.take() {
+            self.place_focus(scroll);
         }
     }
 
@@ -1327,14 +1342,23 @@ impl App {
             stays.extend(texts.map(|(index, _)| index));
         }
         let events = opening.and_then(|opening| opening.events);
-        let window = window.map(|now| match events {
-            Some((first, last)) => Reading {
-                first: first.min(now.first),
-                last: last.max(now.last),
-                ..now
-            },
-            None => now,
-        });
+        let window = if self.covered() {
+            // A fullscreen block is all there is to see. Of what was read under it one event stays, from which the page
+            // keys go on (T04PRE-R-452).
+            self.place_beneath().map(|place| Reading {
+                last: place.first,
+                ..place
+            })
+        } else {
+            window.map(|now| match events {
+                Some((first, last)) => Reading {
+                    first: first.min(now.first),
+                    last: last.max(now.last),
+                    ..now
+                },
+                None => now,
+            })
+        };
         let keep = (own.is_none() && self.pinned_block() != Some(id))
             .then(|| self.blocks.version(id))
             .flatten()
@@ -1344,8 +1368,6 @@ impl App {
             metadata: 0,
             slots: self.transcript.slots,
         };
-        // A fullscreen block is all there is to see.
-        let window = window.filter(|_| !self.covered());
         let Some(leaving) = self.plan(held, Admission::Open { window, keep }, &stays) else {
             return false;
         };
@@ -1412,10 +1434,10 @@ impl App {
             return Some((plan, texts));
         }
         let follows = matches!(admission, Admission::Live(None) | Admission::Unordered);
-        // The event `keep` stays, whatever leaves for an opened block. So does the last one beside a transcript that is
-        // on the screen: the next page is read from there.
+        // The event `keep` stays, whatever leaves for an opened block. So does the last one of the
+        // window: the next page is read from there.
         let (opening, keep, least) = match admission {
-            Admission::Open { keep, window } => (true, keep, usize::from(window.is_some())),
+            Admission::Open { keep, .. } => (true, keep, 1),
             _ => (false, None, 0),
         };
         let at_the_end = follows
@@ -1426,7 +1448,9 @@ impl App {
         let choices = tx.victims(admission);
         let choices = choices.take_while(|seq| !ends || Some(*seq) != keep);
         let choices = choices.filter(|seq| Some(*seq) != keep);
-        let mut choices = choices.take(tx.entries.len() - least).peekable();
+        let mut choices = choices
+            .take(tx.entries.len().saturating_sub(least))
+            .peekable();
         let mut beside = None;
         // A settled text without an echo here has no event to leave with. It leaves in its place among them, and after
         // all of them while older rows are read.
