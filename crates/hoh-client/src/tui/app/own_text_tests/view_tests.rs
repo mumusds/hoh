@@ -1556,6 +1556,44 @@ fn view1_r604_end_lets_a_kept_window_go() {
     assert_eq!(text(&scene.model), shown);
 }
 
+/// VIEW1-STOP-1: the first row of a tall last block stays, so its end is reached by keys: End goes to the end of the
+/// open block's text, and once that is shown to the end of the list, where what follows the text is.
+#[test]
+fn view1_stop1_end_goes_on_from_the_end_of_the_block_to_the_end_of_the_list() {
+    let mut scene = scene_in((96, 27), 10);
+    scene.enter();
+    let a = scene.a.clone();
+    arrives(&mut scene.model, &a);
+    scene.late();
+    assert!(text(&scene.model).contains("alpha 00"));
+    scene.model.app.key(key(KeyCode::End));
+    let shown = text(&scene.model);
+    assert!(shown.contains("alpha 59"), "{shown}");
+    assert!(!shown.contains("beta 11"), "{shown}");
+    assert_eq!(scene.keeps("the end of its text"), top(&scene.model));
+    scene.model.app.key(key(KeyCode::End));
+    let shown = text(&scene.model);
+    assert!(shown.contains("beta 11"), "{shown}");
+    // Home is the block's again, and one more End its end.
+    scene.model.app.key(key(KeyCode::Home));
+    scene.model.app.key(key(KeyCode::End));
+    assert_eq!(scene.model.app.blocks.anchored(), Some(a));
+}
+
+/// The body of the open block is still read: End waits for it as before, the list does not move.
+#[test]
+fn view1_stop1_end_does_not_leave_a_block_whose_body_is_not_here() {
+    let mut scene = scene_in((96, 27), 10);
+    scene.late();
+    scene.enter();
+    let start = text(&scene.model);
+    assert!(start.contains("读取中"), "{start}");
+    for _ in 0..2 {
+        scene.model.app.key(key(KeyCode::End));
+        assert_eq!(text(&scene.model), start);
+    }
+}
+
 // The matrix (a): what a reader's movement does to a protection.
 
 /// Where the pane is that the views share: at its end, or at a row of its document. What is drawn says so while the pane

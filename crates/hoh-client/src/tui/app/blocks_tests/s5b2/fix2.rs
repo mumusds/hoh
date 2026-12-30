@@ -101,6 +101,39 @@ fn s5b12_fix2_r103_an_end_asked_on_the_old_version_never_moves_the_new_one() {
     );
 }
 
+/// VIEW1-STOP-1: End is the block's while the page it asked for is read, and until its end is shown.
+#[test]
+fn view1_stop1_end_is_the_blocks_until_its_last_page_is_shown() {
+    let (mut blocks, _) = opened();
+    assert!(blocks.end(), "asked for");
+    assert_eq!(blocks.in_flight(), 1);
+    assert!(blocks.end(), "still read");
+    drain(&mut blocks, "End");
+    assert!(!blocks.end(), "it is shown");
+    assert!(blocks.jump(false));
+    drain(&mut blocks, "Home");
+    assert!(blocks.end(), "away from it again");
+}
+
+/// The same while other blocks take every slot: the last page waits its turn, and the page shown until then has a body.
+#[test]
+fn view1_stop1_end_is_the_blocks_while_its_last_page_waits_for_a_slot() {
+    let (mut blocks, store) = opened();
+    for seq in 0..crate::block_action::MAX_IN_FLIGHT_PAGES {
+        let id = format!("other-{seq}");
+        let event = segmented(&store, 10 + seq as i64, &id, &marked_at(5 * MIB, &[]));
+        add(&mut blocks, &store, &event);
+        blocks.select(&id);
+        blocks.open();
+    }
+    blocks.select("big");
+    assert!(blocks.end(), "asked for");
+    assert!(blocks.has_body("big"), "the page shown before");
+    assert!(blocks.end(), "still waits");
+    drain(&mut blocks, "all of them");
+    assert!(!blocks.end(), "it is shown");
+}
+
 #[test]
 fn s5b12_fix2_r104_a_failed_retired_window_never_fails_the_block() {
     let (mut blocks, store) = opened();
