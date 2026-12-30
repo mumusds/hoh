@@ -1,6 +1,9 @@
 //! T05-VIEW-1 (AC-012-01, AC-012-04) and T07S5B-R-581, T04PRE-R-450, R-451, R-452 (AC-015-03, AC-064-02): what a reader
 //! sees of a selected block stays (ADR-041 decision 45). The scenes run on the model of [`super`], through the App's own
 //! keys, clicks and answers; what is seen is read off the drawn screen.
+//!
+//! T07S5B-R-600 to R-604 and the matrix of the second correction: (a) every movement against every protected state, (b)
+//! the orders of two answers and a movement, (c) what grows against the new rows, Enter and what is below.
 use super::*;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Condvar, Mutex};
@@ -99,7 +102,11 @@ fn first(model: &Model, id: &str) -> Option<usize> {
     let shown = model.draw();
     let frame = model.app.frame_body.borrow();
     let mut hits = frame.hits.iter().filter(|(_, hit)| hit == id);
-    let own = |row: &str| said(row).contains("public.message") || row.contains("你：");
+    let own = |row: &str| {
+        said(row).contains("public.message")
+            || row.contains("你：")
+            || row.contains("测试 observed")
+    };
     hits.find(|(at, _)| own(&shown[usize::from(at.y)]))
         .map(|(at, _)| usize::from(at.y))
 }
@@ -1124,4 +1131,1142 @@ fn view1_r452_a_window_without_an_event_has_none_to_keep() {
         assert_eq!(model.app.blocks.loaded_body(&id).is_none(), sent, "{shown}");
         assert_eq!(shown.contains("没有空间读取正文"), sent, "{shown}");
     }
+}
+
+// DC-VIEW-1 Amendment 2 (T07S5B-R-600 to R-604): the reviewer's five sequences, then the matrix of the rule.
+
+/// The host of a [`Gate`] that answers the first read of a body with 503.
+#[derive(Debug)]
+struct Busy {
+    host: Arc<Host>,
+    first: std::sync::atomic::AtomicBool,
+}
+
+impl blocks::SegmentFetch for Busy {
+    fn range(
+        &self,
+        segment: &crate::artifact::BodySegment,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, crate::block_cache::ReaderError> {
+        if self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::block_cache::ReaderError {
+                kind: crate::block_cache::ReaderErrorKind::DbBusy,
+                detail: "503 DB_BUSY".to_owned(),
+            });
+        }
+        self.host.range(segment, start, end)
+    }
+
+    fn immediate(&self) -> bool {
+        true
+    }
+}
+
+impl Busy {
+    fn on(model: &mut Model) {
+        model.app.set_block_fetch(Arc::new(Self {
+            host: model.host.clone(),
+            first: true.into(),
+        }));
+    }
+}
+
+/// The part of the message `id` from the byte `at` on, by reference.
+fn part(model: &mut Model, id: &str, at: usize, body: &str, last: bool) -> Value {
+    let seq = i64::try_from(model.log.len()).expect("seq") + 1;
+    let payload = json!({"speaker":"assistant","role":"cto","block_id":id,"stream":"text",
+        "first_offset":at,"complete":last});
+    let mut event = event(seq, "public.message", payload);
+    model.by_reference(&mut event, body.to_owned());
+    let event = model.record(event);
+    model.app.event(&event);
+    event
+}
+
+fn enter(model: &mut Model) {
+    model.app.key(key(KeyCode::Enter));
+    model.polls();
+}
+
+/// The wheel over the block `over`, or beside every block.
+fn wheel(model: &mut Model, up: bool, over: Option<&str>) {
+    use ratatui::crossterm::event::MouseEventKind;
+    let at = {
+        let frame = model.app.frame_body.borrow();
+        let own = |(_, id): &&(Rect, String)| over == Some(id.as_str());
+        let hit = frame.hits.iter().find(own).map(|(at, _)| (at.x, at.y));
+        // The last row of the screen is none of the pane.
+        hit.or(over.is_none().then_some((1, model.size.1 - 1)))
+    };
+    let (column, row) = at.expect("a row of the block");
+    let kind = if up {
+        MouseEventKind::ScrollUp
+    } else {
+        MouseEventKind::ScrollDown
+    };
+    let event = MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    model.app.dispatch(Input::Mouse(event, Instant::now()));
+}
+
+/// R-600: Enter on the selected block that is the last one of the pane, again after a 503 or for the part that came
+/// since, leaves its first row where it was, or at the top. The block is taller than the window; events that came while
+/// it was pinned are below it or are not.
+#[test]
+fn view1_r600_enter_on_the_last_block_keeps_its_first_row() {
+    for (below, pinned) in [(1, 0), (0, 0), (0, 1), (0, 3)] {
+        let mut model = Model::bytes(false);
+        model.size = (94, 16);
+        Busy::on(&mut model);
+        rows(&mut model, 31);
+        let id = id_of(&lines(&mut model, "orchard"));
+        rows(&mut model, below);
+        select(&mut model, &id);
+        model.draw();
+        enter(&mut model);
+        assert!(text(&model).contains("DB_BUSY"), "{}", text(&model));
+        rows(&mut model, pinned);
+        let what = format!("503, {below} rows below, {pinned} new ones");
+        seen_first(&model, &id, &what);
+        enter(&mut model);
+        assert!(model.app.blocks.loaded_body(&id).is_some());
+        assert_eq!(seen_first(&model, &id, &what), top(&model), "{what}");
+        assert!(text(&model).contains("orchard 00"), "{what}");
+    }
+    for between in [0, 1] {
+        let mut model = Model::bytes(false);
+        model.size = (94, 16);
+        rows(&mut model, 24);
+        let head = part(&mut model, "parts", 0, "uno\n", false)["seq"].clone();
+        rows(&mut model, between);
+        select(&mut model, "parts");
+        model.draw();
+        enter(&mut model);
+        model.draw();
+        let tail: String = (0..42).map(|n| format!("tail {n:02}\n")).collect();
+        part(&mut model, "parts", 4, &tail, true);
+        model.polls();
+        let shown = numbers(&model);
+        assert!(shown.contains(&head.as_i64().expect("seq")), "{shown:?}");
+        enter(&mut model);
+        assert!(model.app.blocks.loaded_body("parts").is_some());
+        let shown = text(&model);
+        let head = format!("#{head} public.message");
+        assert!(shown.contains(&head), "{between} rows between:\n{shown}");
+    }
+}
+
+/// The host's first page of the Timeline, 99 rows, came after the reader had left it; they go there again.
+fn timeline_list(model: &mut Model) {
+    model.app.apply_action(Action::Timeline);
+    let query = model.app.take_pending_timeline_read().expect("a read");
+    model.draw();
+    model.app.key(key(KeyCode::Esc));
+    let items: Vec<_> = (4..=102)
+        .map(|n| {
+            json!({"seq":n,"run_id":"R","block_id":format!("b{n}"),"kind":"run.mode_changed",
+            "summary":format!("record {n}"),"refs":[]})
+        })
+        .collect();
+    let page: hoh_core::persistence::TimelinePage =
+        serde_json::from_value(json!({"items":items,"watermark":143,"next_cursor":null}))
+            .expect("page");
+    let fold = crate::timeline::TimelineFold::from_snapshot(&[page]).expect("fold");
+    model.app.apply_timeline_read(&query, Ok(fold));
+    model.app.apply_action(Action::Timeline);
+    model.draw();
+}
+
+/// R-601: the wheel in the Timeline moves the place that the panes share, as its page key does: what the opening
+/// protected ends, and the block is read.
+#[test]
+fn view1_r601_the_wheel_in_the_timeline_is_a_step() {
+    for keyed in [true, false] {
+        let (mut model, id) = outside_the_window(40);
+        timeline_list(&mut model);
+        assert_eq!(guards(&model), (true, true));
+        assert!(model.app.body_scroll > 0);
+        for _ in 0..3 {
+            if keyed {
+                model.app.key(key(KeyCode::PageDown));
+            } else {
+                wheel(&mut model, false, None);
+            }
+            model.draw();
+        }
+        assert_eq!(model.app.body_scroll, 0, "keyed: {keyed}");
+        assert_eq!(guards(&model), (false, false), "keyed: {keyed}");
+        model.app.key(key(KeyCode::Esc));
+        for _ in 0..2 {
+            model.draw();
+            model.polls();
+        }
+        let loaded = model.app.blocks.loaded_body(&id).is_some();
+        assert!(loaded, "keyed: {keyed}:\n{}", text(&model));
+    }
+}
+
+/// An input was delivered to `attempt`: the Focus of that attempt is read again. The read that is asked.
+fn delivered(scene: &mut FocusScene, attempt: &str) -> Option<crate::focus::FocusQuery> {
+    let payload = json!({"input_id":"I1","from":"QUEUED","to":"DELIVERED","attempt_id":attempt});
+    let event = scene.model.commit("input.delivered", payload);
+    scene.model.app.event(&event);
+    scene.model.app.take_pending_focus_read()
+}
+
+/// R-602: a refresh of the same target, asked after the page for the covered Focus was accepted, does not take the place
+/// that page waits for. One for another attempt asks nothing.
+#[test]
+fn view1_r602_a_refresh_keeps_the_place_that_waits_for_the_focus() {
+    for attempt in ["A", "B"] {
+        let mut late = focus_scene();
+        late.model.app.key(key(KeyCode::Char('f')));
+        late.model.draw();
+        let place = late.model.app.body_scroll;
+        late.answer(true);
+        let asked = delivered(&mut late, attempt);
+        assert_eq!(asked.is_some(), attempt == "A");
+        late.model.draw();
+        assert_eq!(late.model.app.body_scroll, place, "{attempt}: covered");
+        assert_eq!(guards(&late.model), (true, true), "{attempt}: covered");
+        late.model.app.key(key(KeyCode::Esc));
+        assert_eq!(late.model.app.body_scroll, 0, "{attempt}: the page's place");
+        assert_eq!(guards(&late.model), (false, false), "{attempt}");
+        // It is used once.
+        late.model.app.key(key(KeyCode::Char(' ')));
+        late.model.draw();
+        late.model.app.key(key(KeyCode::PageUp));
+        let moved = late.model.app.body_scroll;
+        assert!(moved > 0);
+        late.model.polls();
+        late.model.draw();
+        late.model.polls();
+        assert_eq!(late.model.app.body_scroll, moved, "{attempt}: used once");
+    }
+}
+
+/// R-602: another target, the reader's own new opening of the Focus and leaving it end the place that waits.
+#[test]
+fn view1_r602_another_target_a_new_opening_and_leaving_end_the_place_that_waits() {
+    type Act = fn(&mut App);
+    let acts: [(&str, Act); 5] = [
+        ("another target", |app| {
+            app.focus_target.as_mut().expect("a target").attempt_id = Some("B".to_owned());
+        }),
+        ("the session", |app| app.apply_action(Action::FocusSession)),
+        ("opened again", |app| app.apply_action(Action::Focus)),
+        ("left", |app| app.apply_action(Action::Workspace)),
+        ("left and opened again", |app| {
+            app.apply_action(Action::Workspace);
+            app.apply_action(Action::Focus);
+        }),
+    ];
+    for (what, act) in acts {
+        // The same with a page that asks for no place: a refresh has the same rows.
+        let ends = |waits: bool| {
+            let mut scene = focus_scene();
+            scene.model.app.key(key(KeyCode::Char('f')));
+            scene.model.draw();
+            if waits {
+                scene.answer(true);
+            } else {
+                let view = focus_items(2, &block("C0"), false, scene.model.log.len());
+                let app = &mut scene.model.app;
+                app.accept_focus_page(&scene.query, None, Ok(view));
+            }
+            act(&mut scene.model.app);
+            scene.model.draw();
+            scene.model.app.key(key(KeyCode::Esc));
+            assert!(scene.model.app.blocks.fullscreen().is_none(), "{what}");
+            (place(&scene.model), guards(&scene.model))
+        };
+        assert_eq!(ends(true), ends(false), "{what}");
+        assert!(ends(true).1.0, "{what}");
+    }
+}
+
+/// The connection is renewed while a block waits for its body; its event, #3, is not in the window that comes and is read
+/// by itself. That read.
+fn waits_for_its_event(model: &mut Model) -> transcript::Bookmark {
+    model.app.reset_blocks();
+    let last = i64::try_from(model.log.len()).expect("seq");
+    let mut window = window(last, model.log[3..].to_vec());
+    window.older = true;
+    model.app.install_window(window);
+    assert!(!model.app.anchor_back(&Default::default()));
+    model.app.take_anchor().expect("the read of its event")
+}
+
+/// The answer to that read: the event, #3.
+fn its_event(model: &mut Model, asked: &transcript::Bookmark) {
+    let page = json!({"items":[model.log[2].clone()],"next_cursor":null,"watermark":3});
+    let said = model
+        .app
+        .anchor_read(&Default::default(), asked, Ok(page))
+        .map(|failure| failure.message);
+    assert_eq!(said, None);
+}
+
+/// R-603: the reader went to the end while the event of the block was read. The answer brings the block back, but not
+/// what its opening protected before: it is read, as when the reader goes there after the answer.
+#[test]
+fn view1_r603_what_the_reader_left_is_not_brought_back_by_a_late_answer() {
+    for moved in ["not", "before the answer", "after it"] {
+        for keyed in [false, true] {
+            let (mut model, id, _, _) = pushed_off(31, true);
+            while model.log.len() < 103 {
+                model.filler();
+            }
+            let asked = waits_for_its_event(&mut model);
+            model.draw();
+            let away = |model: &mut Model| {
+                for _ in 0..10 {
+                    if keyed {
+                        model.app.scroll_body(false);
+                    } else {
+                        wheel(model, false, None);
+                    }
+                    model.draw();
+                }
+                assert_eq!(model.app.body_scroll, 0);
+            };
+            if moved == "before the answer" {
+                away(&mut model);
+            }
+            its_event(&mut model, &asked);
+            assert_eq!(model.app.blocks.anchored(), Some(id.clone()));
+            assert_eq!(
+                guards(&model).0,
+                moved != "before the answer",
+                "{moved}, keyed: {keyed}"
+            );
+            model.draw();
+            if moved == "after it" {
+                away(&mut model);
+            }
+            for _ in 0..2 {
+                model.polls();
+                model.draw();
+            }
+            let loaded = model.app.blocks.loaded_body(&id).is_some();
+            assert_eq!(loaded, moved != "not", "{moved}:\n{}", text(&model));
+        }
+    }
+}
+
+/// R-603 for V8: the first row of the block was on the screen at the end of the pane when the connection was lost. A
+/// reader who went to the end by a key, or sent a text, before the block is known again stays there.
+#[test]
+fn view1_r603_a_reader_at_the_end_is_not_taken_back_to_the_block() {
+    type Act = fn(&mut Model);
+    let acts: [(&str, bool, Act); 4] = [
+        ("nothing", true, |_| ()),
+        ("PageDown", false, |m| m.app.scroll_body(false)),
+        ("up and down", false, |m| {
+            m.app.scroll_body(true);
+            m.draw();
+            m.app.scroll_body(false);
+        }),
+        ("a text", false, |m| {
+            m.app.paste("ab");
+            m.app.key(key(KeyCode::Enter));
+        }),
+    ];
+    for (what, back, act) in acts {
+        let mut scene = scene();
+        scene.late();
+        scene.keeps("grown");
+        scene.model.app.reset_blocks();
+        scene.model.draw();
+        act(&mut scene.model);
+        scene.model.draw();
+        // More was missed than the pane has rows.
+        for _ in 0..40 {
+            scene.model.filler();
+        }
+        installs(&mut scene.model, "R");
+        assert!(scene.model.app.anchor_back(&Default::default()), "{what}");
+        assert_eq!(scene.model.app.blocks.anchored(), Some(scene.a.clone()));
+        let shown = text(&scene.model);
+        let there = first(&scene.model, &scene.a).is_some();
+        assert_eq!(there, back, "{what}:\n{shown}");
+    }
+}
+
+/// R-604: End in the list, the selected block folded, goes to the end from a window that was kept over it, as PageDown
+/// does. In an open block it is the block's own key; where nothing is kept it does what it did.
+#[test]
+fn view1_r604_end_lets_a_kept_window_go() {
+    for code in [KeyCode::PageDown, KeyCode::End] {
+        let mut scene = scene_in((96, 27), 10);
+        scene.late();
+        assert_eq!(scene.keeps("grown"), top(&scene.model));
+        assert!(!text(&scene.model).contains("beta 11"));
+        for _ in 0..2 {
+            scene.model.app.key(key(code));
+            scene.model.draw();
+        }
+        let shown = text(&scene.model);
+        assert!(shown.contains("beta 11"), "{code:?}:\n{shown}");
+        // The reader's end stands when more comes.
+        rows(&mut scene.model, 1);
+        let shown = text(&scene.model);
+        assert_eq!(first(&scene.model, &scene.a), None, "{code:?}:\n{shown}");
+    }
+    // In an open block, and from there Home.
+    let mut scene = scene_in((96, 27), 10);
+    scene.enter();
+    let a = scene.a.clone();
+    arrives(&mut scene.model, &a);
+    scene.late();
+    let start = text(&scene.model);
+    assert!(start.contains("alpha 00"), "{start}");
+    scene.model.app.key(key(KeyCode::End));
+    let shown = text(&scene.model);
+    assert!(shown.contains("alpha 59"), "{shown}");
+    scene.model.app.key(key(KeyCode::Home));
+    assert_eq!(text(&scene.model), start);
+    // Away from the end it moves nothing.
+    let mut scene = self::scene();
+    scene.model.app.key(key(KeyCode::PageUp));
+    let shown = text(&scene.model);
+    scene.model.app.key(key(KeyCode::End));
+    assert_eq!(text(&scene.model), shown);
+}
+
+// The matrix (a): what a reader's movement does to a protection.
+
+/// Where the pane is that the views share: at its end, or at a row of its document. What is drawn says so while the pane
+/// is on the screen.
+fn place(model: &Model) -> Option<usize> {
+    model.draw();
+    let app = &model.app;
+    let frame = app.frame_body.borrow();
+    let (from_end, doc) = if app.timeline_active() || app.covered() {
+        (app.body_scroll, app.scroll_doc)
+    } else {
+        let overflow = frame.reveal.question_overflow.min(app.body_scroll);
+        (frame.reveal.from_end + overflow, frame.doc_len)
+    };
+    (from_end > 0).then(|| doc.saturating_sub(from_end))
+}
+
+const PLACES: [&str; 8] = [
+    "the list",
+    "the end of the list",
+    "the end over new rows",
+    "the Timeline's list",
+    "the Timeline's detail",
+    "the Focus alone",
+    "the Focus split",
+    "fullscreen",
+];
+
+/// An opened block whose body is waited for, was refused, or is to come back with the renewed connection, whose read of
+/// the block's event is out; the block is #3 or #63.
+struct Protected {
+    model: Model,
+    _opened: Option<Opened>,
+    id: String,
+    asked: Option<transcript::Bookmark>,
+}
+
+fn protected(state: &str, place: &str) -> Protected {
+    let at_end = place.starts_with("the end");
+    let mut opened = None;
+    let (mut model, id) = if state == "waits" {
+        if at_end {
+            // The block below grew over the end: the window is kept above it.
+            let mut scene = scene_in((100, 40), 24);
+            let own = |e: &&Value| e["payload"]["block_id"].as_str() == Some(&*scene.a);
+            let body = scene.model.log.iter().find(own).expect("its event").clone();
+            scene.late();
+            scene.keeps("grown");
+            scene.gate.hold(&body);
+            scene.enter();
+            let Scene {
+                model, _opened, a, ..
+            } = scene;
+            opened = Some(_opened);
+            (model, a)
+        } else {
+            let mut model = Model::bytes(false);
+            let gate = Gate::on(&mut model);
+            let body = lines(&mut model, "alpha");
+            gate.hold(&body);
+            opened = Some(Opened(gate));
+            rows(&mut model, 60);
+            let id = id_of(&body);
+            open(&mut model, &id);
+            (model, id)
+        }
+    } else if at_end {
+        let mut model = Model::bytes(false);
+        let body = model.message("x".repeat(3 * BIG));
+        model.live(&body);
+        rows(&mut model, 4);
+        summary(&mut model, 1_200_000);
+        let id = id_of(&body);
+        open(&mut model, &id);
+        // Its first row is above the end of the pane: the reader goes down to that.
+        model.app.scroll_body(false);
+        for _ in 0..400 {
+            if model.app.body_scroll == 0 {
+                break;
+            }
+            model.draw();
+            model.app.scroll_body(false);
+        }
+        assert_eq!(model.app.body_scroll, 0);
+        model.app.key(key(KeyCode::Char(' ')));
+        model.polls();
+        model.draw();
+        enter(&mut model);
+        (model, id)
+    } else {
+        let (model, id, _, _) = pushed_off(31, true);
+        (model, id)
+    };
+    model.app.poll_blocks();
+    model.draw();
+    model.app.poll_blocks();
+    if place == "the Focus alone" {
+        model.size = (90, 40);
+        model.draw();
+    }
+    let asked = (state == "renewed").then(|| waits_for_its_event(&mut model));
+    assert_eq!(model.app.body_scroll == 0, at_end, "{state}, {place}");
+    match place {
+        "the end over new rows" => {
+            // The keys in the list hold the window over them (V7).
+            rows(&mut model, 3);
+            model.draw();
+        }
+        "the Timeline's list" => timeline_list(&mut model),
+        "the Timeline's detail" => {
+            timeline_list(&mut model);
+            assert!(!model.app.frame_body.borrow().hits.is_empty());
+            model.app.key(key(KeyCode::Enter));
+            model.draw();
+            // A detail has no row of a block.
+            assert!(model.app.frame_body.borrow().hits.is_empty());
+        }
+        "the Focus alone" | "the Focus split" => {
+            model.app.focus_target = Some(focus_target());
+            model.app.apply_action(Action::Focus);
+            if place == "the Focus split" {
+                model.size = (180, 40);
+                model.app.apply_action(Action::Split);
+            }
+            let query = model.app.take_pending_focus_read().expect("its page");
+            let view = focus_items(3, &id, true, model.log.len());
+            model.app.accept_focus_page(&query, None, Ok(view));
+            model.draw();
+            let split = model.app.focus_room.get().is_some();
+            assert_eq!(split, place == "the Focus split");
+        }
+        "fullscreen" if asked.is_none() => {
+            model.app.key(key(KeyCode::Char('f')));
+            assert!(model.app.blocks.fullscreen().is_some());
+        }
+        _ => {}
+    }
+    model.draw();
+    let expected = (asked.is_none(), state == "refused");
+    assert_eq!(guards(&model), expected, "{state}, {place}");
+    Protected {
+        model,
+        _opened: opened,
+        id,
+        asked,
+    }
+}
+
+/// One movement of the reader. `Err`: why it cannot be made there.
+fn moves(scene: &mut Protected, movement: &str) -> Result<(), &'static str> {
+    let Protected { model, id, .. } = scene;
+    let id = id.clone();
+    let own = {
+        let frame = model.app.frame_body.borrow();
+        frame.hits.iter().any(|(_, hit)| *hit == id)
+    };
+    let code = match movement {
+        "PageUp" => KeyCode::PageUp,
+        "PageDown" => KeyCode::PageDown,
+        "Up" => KeyCode::Up,
+        "Down" => KeyCode::Down,
+        "End" => KeyCode::End,
+        "Tab" => KeyCode::Tab,
+        "Esc" => KeyCode::Esc,
+        // The keys are the editor's, the pane stays where it is: the page keys are the pane's, also beside an opened block.
+        "the editor's PageUp" | "the editor's PageDown" => {
+            if model.app.timeline_active() {
+                return Err("the read-only Timeline gives its keys to no editor");
+            }
+            model.app.pop_layer(Layer::Body);
+            model.app.focus_bookmark = None;
+            if movement == "the editor's PageUp" {
+                KeyCode::PageUp
+            } else {
+                KeyCode::PageDown
+            }
+        }
+        "wheel up beside" | "wheel down beside" => {
+            wheel(model, movement == "wheel up beside", None);
+            return Ok(());
+        }
+        "wheel up over" | "wheel down over" => {
+            if !own {
+                return Err("no row of the block is on the screen");
+            }
+            wheel(model, movement == "wheel up over", Some(&id));
+            return Ok(());
+        }
+        "a click" => {
+            let other = {
+                let frame = model.app.frame_body.borrow();
+                let other = frame.hits.iter().find(|(_, hit)| *hit != id);
+                other.map(|(_, hit)| hit.clone())
+            };
+            let Some(other) = other else {
+                return Err("no other block is on the screen");
+            };
+            press(&mut model.app, &other);
+            return Ok(());
+        }
+        "a text" => {
+            if model.app.timeline_active() {
+                return Err("the read-only Timeline has no editor");
+            }
+            model.app.paste("ab");
+            KeyCode::Enter
+        }
+        other => unreachable!("{other}"),
+    };
+    model.app.key(key(code));
+    Ok(())
+}
+
+const MOVEMENTS: [&str; 15] = [
+    "PageUp",
+    "PageDown",
+    "the editor's PageUp",
+    "the editor's PageDown",
+    "wheel up over",
+    "wheel down over",
+    "wheel up beside",
+    "wheel down beside",
+    "Up",
+    "Down",
+    "End",
+    "Tab",
+    "Esc",
+    "a click",
+    "a text",
+];
+
+/// The matrix (a), one state and one place: a movement of the reader ends the opening, the refusal and what is kept for
+/// the bookmark's block exactly when the pane has another place after the whole of it, or another block is selected. Not
+/// a cell is left out silently: the returned list names the ones that cannot occur.
+fn movements(state: &str, place_of: &str) -> (Vec<String>, Vec<String>) {
+    let (mut wrong, mut cannot) = (Vec::new(), Vec::new());
+    for movement in MOVEMENTS {
+        let cell = format!("{state}, {place_of}, {movement}");
+        let mut scene = protected(state, place_of);
+        let at = |scene: &Protected| (place(&scene.model), scene.model.app.blocks.anchored());
+        // A block that closes takes its own rows along: the place that the reader has is the recorded one.
+        let kept = |scene: &Protected| {
+            let app = &scene.model.app;
+            (
+                app.blocks.is_expanded(&scene.id),
+                app.body_scroll,
+                app.scroll_doc,
+            )
+        };
+        let held = kept(&scene);
+        let before = (at(&scene), guards(&scene.model));
+        if let Err(why) = moves(&mut scene, movement) {
+            cannot.push(format!("{cell}: {why}"));
+            continue;
+        }
+        let guarded = guards(&scene.model);
+        let after = at(&scene);
+        let folds = held.0 && kept(&scene) == (false, held.1, held.2);
+        let ended = before.0 != after && !folds;
+        let expected = if ended { (false, false) } else { before.1 };
+        if guarded != expected {
+            wrong.push(format!(
+                "{cell}: {:?} -> {after:?}, protected {guarded:?}, not {expected:?}",
+                before.0
+            ));
+        }
+        // What is kept for the block shows when its event was read.
+        if let Some(asked) = scene.asked.take() {
+            its_event(&mut scene.model, &asked);
+            let back = guards(&scene.model).0;
+            if back == ended {
+                wrong.push(format!(
+                    "{cell}: {:?} -> {after:?}, brought back: {back}",
+                    before.0
+                ));
+            }
+        }
+    }
+    (wrong, cannot)
+}
+
+/// Every cell of one place, and why the ones that cannot occur do not.
+fn movements_in(at: &str) {
+    assert!(PLACES.contains(&at));
+    let mut wrong = Vec::new();
+    for state in ["waits", "refused", "renewed"] {
+        if state == "renewed" && at == "fullscreen" {
+            // The renewed connection has no selected block before the answer, so none covers the pane.
+            continue;
+        }
+        let (bad, cannot) = movements(state, at);
+        wrong.extend(bad);
+        for cell in cannot {
+            println!("cannot occur: {cell}");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn view1_matrix_a_movements_in_the_list() {
+    movements_in("the list");
+}
+
+#[test]
+fn view1_matrix_a_movements_at_the_end_of_the_list() {
+    movements_in("the end of the list");
+}
+
+#[test]
+fn view1_matrix_a_movements_at_the_end_over_new_rows() {
+    movements_in("the end over new rows");
+}
+
+#[test]
+fn view1_matrix_a_movements_in_the_timelines_list() {
+    movements_in("the Timeline's list");
+}
+
+#[test]
+fn view1_matrix_a_movements_in_the_timelines_detail() {
+    movements_in("the Timeline's detail");
+}
+
+#[test]
+fn view1_matrix_a_movements_in_the_focus_alone() {
+    movements_in("the Focus alone");
+}
+
+#[test]
+fn view1_matrix_a_movements_in_the_focus_split() {
+    movements_in("the Focus split");
+}
+
+#[test]
+fn view1_matrix_a_movements_in_fullscreen() {
+    movements_in("fullscreen");
+}
+
+// The matrix (b): the orders of what comes at the same time.
+
+/// The orders of `events` in which `legal` holds.
+fn orders(events: &[char], legal: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut all = vec![String::new()];
+    for _ in events {
+        all = all
+            .iter()
+            .flat_map(|order| {
+                let left = events.iter().filter(|e| !order.contains(**e));
+                left.map(move |e| format!("{order}{e}"))
+            })
+            .collect();
+    }
+    all.retain(|order| legal(order));
+    all
+}
+
+fn comes_before(order: &str, first: char, then: char) -> bool {
+    order.find(first) < order.find(then)
+}
+
+/// The page for the covered Focus (p), an input delivered to the same target (d) and the answer to the read it asks (a),
+/// Esc (x). `a` is after `d`, which asks it, and after `p`: one read of the Focus is out at a time, a later one replaces
+/// it and its answer is dropped (`pages::Reads::focus`). Every order ends as the one without a race: the page, the
+/// refresh, both while the Focus is seen.
+#[test]
+fn view1_matrix_b_a_page_for_the_covered_focus_in_every_order() {
+    let ends = |order: &str, older: bool| {
+        let mut scene = focus_scene();
+        scene.seek.older = older;
+        scene.model.app.key(key(KeyCode::Char('f')));
+        scene.model.draw();
+        for event in order.chars() {
+            match event {
+                'p' => scene.answer(true),
+                'd' => assert_eq!(delivered(&mut scene, "A").as_ref(), Some(&scene.query)),
+                'a' => {
+                    let view = focus_items(3, &scene.id, true, scene.model.log.len());
+                    let app = &mut scene.model.app;
+                    app.accept_focus_page(&scene.query, None, Ok(view));
+                }
+                _ => {
+                    scene.model.app.key(key(KeyCode::Esc));
+                }
+            }
+            scene.model.draw();
+        }
+        assert!(scene.model.app.blocks.fullscreen().is_none());
+        let guards = guards(&scene.model);
+        let screen = scene.model.draw();
+        scene.model.polls();
+        scene.model.draw();
+        scene.model.polls();
+        let loaded = scene.model.app.blocks.loaded_body(&scene.id).is_some();
+        (guards, screen, scene.model.draw(), loaded)
+    };
+    let all = orders(&['p', 'd', 'a', 'x'], |order| {
+        comes_before(order, 'd', 'a') && comes_before(order, 'p', 'a')
+    });
+    assert_eq!(all.len(), 8);
+    for older in [true, false] {
+        let calm = ends("xpda", older);
+        assert_eq!(calm.0, (false, false), "older: {older}");
+        for order in &all {
+            let end = ends(order, older);
+            assert_eq!(end.0, calm.0, "{order}, older: {older}: the protection");
+            assert_eq!(end.1, calm.1, "{order}, older: {older}: the screen");
+            assert_eq!(
+                (&end.2, end.3),
+                (&calm.2, calm.3),
+                "{order}, older: {older}"
+            );
+        }
+    }
+}
+
+/// The window of the renewed connection (w), the answer to the read of the bookmark's event (a), a movement (m). `a` is
+/// after `w`, which asks it. Every order ends in the same protection and with the same selection as the one without a
+/// race, the movement last. With Up before `w` nothing is asked: the block that the reader chose is the bookmark (R-105).
+#[test]
+fn view1_matrix_b_a_movement_beside_the_bookmarks_answer_in_every_order() {
+    let ends = |order: &str, movement: &str| {
+        let (mut model, id, _, _) = pushed_off(31, true);
+        let events = model.log[3..].to_vec();
+        model.app.reset_blocks();
+        model.draw();
+        let mut asked = None;
+        for event in order.chars() {
+            match event {
+                'w' => {
+                    let last = i64::try_from(model.log.len()).expect("seq");
+                    let mut window = window(last, events.clone());
+                    window.older = true;
+                    model.app.install_window(window);
+                    let chosen = order == "mwa" && movement == "Up";
+                    assert_eq!(
+                        model.app.anchor_back(&Default::default()),
+                        chosen,
+                        "{order}"
+                    );
+                    asked = model.app.take_anchor();
+                }
+                'a' => match asked.take() {
+                    Some(asked) => its_event(&mut model, &asked),
+                    // The block that the reader chose is in the window: its event is not read by itself.
+                    None => assert_eq!((order, movement), ("mwa", "Up")),
+                },
+                _ => match movement {
+                    "a page down" => wheel(&mut model, false, None),
+                    "to the end" => {
+                        for _ in 0..10 {
+                            wheel(&mut model, false, None);
+                            model.draw();
+                        }
+                    }
+                    "Tab" => model.leave(),
+                    "Up" => {
+                        model.app.key(key(KeyCode::Up));
+                    }
+                    other => unreachable!("{other}"),
+                },
+            }
+            model.draw();
+        }
+        let guards = guards(&model);
+        let end = model.app.body_scroll == 0;
+        for _ in 0..2 {
+            model.polls();
+            model.draw();
+        }
+        let loaded = model.app.blocks.loaded_body(&id).is_some();
+        let own = model.app.blocks.anchored().as_ref() == Some(&id);
+        (guards, own, end, loaded)
+    };
+    let all = orders(&['w', 'a', 'm'], |order| comes_before(order, 'w', 'a'));
+    assert_eq!(all, ["wam", "wma", "mwa"]);
+    for movement in ["a page down", "to the end", "Tab", "Up"] {
+        let calm = ends("wam", movement);
+        assert_eq!(calm.0, (false, false), "{movement}");
+        for order in &all {
+            let end = ends(order, movement);
+            assert_eq!(end.0, calm.0, "{order}, {movement}: the protection");
+            assert_eq!(end, calm, "{order}, {movement}");
+        }
+    }
+}
+
+// The matrix (c): what grows.
+
+/// The first row of the selected block, at the top of the list when the block is taller than the window.
+fn stays(model: &Model, id: &str, what: &str) -> Result<(), String> {
+    let Some(at) = first(model, id) else {
+        return Err(format!("{what}: gone:\n{}", text(model)));
+    };
+    let frame = model.app.frame_body.borrow();
+    let (first, last) = frame.reveal.owners.bounds(id).expect("its rows");
+    if last + 1 - first > frame.reveal.room && at != usize::from(frame.main.y) {
+        return Err(format!(
+            "{what}: taller, its first row at {at}:\n{}",
+            text(model)
+        ));
+    }
+    Ok(())
+}
+
+const RECEIPT: [&str; 3] = [
+    "copied to file alpha.txt",
+    "sha256 of the copy",
+    "bytes of it 539",
+];
+
+/// One cell: `kind` grows, with `new` events below while the keys pin the window, or with the keys in the editor. Enter is
+/// also pressed at `again`: before the events, between them and the growth, or after it.
+fn grows(
+    kind: &str,
+    size: (u16, u16),
+    new: Option<usize>,
+    again: &str,
+    below: usize,
+) -> Result<(), String> {
+    let what = format!("{kind}, {size:?}, new rows {new:?}, Enter {again}, {below} rows below");
+    let mut model = Model::bytes(false);
+    model.size = size;
+    let gate = Gate::on(&mut model);
+    let _opened = Opened(gate.clone());
+    if kind == "its own retry" {
+        Busy::on(&mut model);
+    }
+    rows(&mut model, 40);
+    let above = lines(&mut model, "north");
+    let own = match kind {
+        "its own second part" => part(&mut model, "parts", 0, "uno\n", false),
+        "an observation" => {
+            let mut event = model.check();
+            let seen: Vec<_> = (0..12)
+                .map(|n| json!({"test_id":format!("TEST-901-{n:02}"),"status":"PASS"}))
+                .collect();
+            event["payload"]["observations"] = json!(seen);
+            // A check of its own, with what it observed.
+            event["seq"] = json!(model.log.len() + 1);
+            event["payload"]["evidence_id"] = json!("observed");
+            let event = model.record(event);
+            model.app.event(&event);
+            event
+        }
+        _ => lines(&mut model, "alpha"),
+    };
+    let id = blocks_of(&own).last().expect("its block").clone();
+    rows(&mut model, below);
+    // With no rows below, the block is the last one of the pane.
+    let south = (below > 0 || kind == "the block below").then(|| lines(&mut model, "south"));
+    let neighbour = match kind {
+        "the block above" => Some(above),
+        "the block below" => south,
+        _ => None,
+    };
+    model.draw();
+    if let Some(event) = &neighbour {
+        gate.hold(event);
+        let other = id_of(event);
+        press(&mut model.app, &other);
+        press(&mut model.app, &other);
+        assert!(model.app.blocks.is_expanded(&other), "{what}");
+        model.app.poll_blocks();
+    }
+    select(&mut model, &id);
+    assert_eq!(model.app.body_scroll, 0, "{what}: at the end");
+    if new.is_none() {
+        // The keys are the editor's again: the pane follows its end.
+        model.leave();
+    }
+    model.draw();
+    let _ = first(&model, &id).ok_or_else(|| format!("{what}: not there:\n{}", text(&model)))?;
+    // What has to be there before the growth.
+    match kind {
+        "its own body" => {
+            gate.hold(&own);
+            model.app.open_block();
+        }
+        "its own retry" => {
+            model.app.open_block();
+            model.polls();
+            assert!(text(&model).contains("DB_BUSY"), "{}", text(&model));
+        }
+        "its own second part" | "a copy's receipt" => {
+            model.app.open_block();
+            arrives(&mut model, &id);
+            model.draw();
+            if kind == "its own second part" {
+                let tail: String = (0..42).map(|n| format!("tail {n:02}\n")).collect();
+                let event = part(&mut model, "parts", 4, &tail, true);
+                gate.hold(&event);
+                model.app.poll_blocks();
+                stays(&model, &id, &format!("{what}: the part came"))?;
+                model.app.open_block();
+            }
+        }
+        _ => {}
+    }
+    model.app.poll_blocks();
+    stays(&model, &id, &format!("{what}: before"))?;
+    let press = |model: &mut Model, when: &str| {
+        // On the observations Enter is what makes them grow.
+        if when == again && kind != "an observation" {
+            model.app.open_block();
+            model.app.poll_blocks();
+            stays(model, &id, &format!("{what}: Enter {when}"))?;
+        }
+        Ok::<(), String>(())
+    };
+    press(&mut model, "before")?;
+    rows(&mut model, new.unwrap_or(0));
+    stays(&model, &id, &format!("{what}: the new rows"))?;
+    press(&mut model, "between")?;
+    match kind {
+        "its own retry" | "an observation" => {
+            model.app.open_block();
+            model.polls();
+        }
+        "a copy's receipt" => {
+            model.app.blocks.copy();
+            let jobs = model.app.take_block_jobs();
+            assert_eq!(jobs.len(), 1);
+            let done = jobs[0].copied(RECEIPT.map(str::to_owned).to_vec());
+            model.app.block_job_done(done);
+        }
+        _ => {
+            gate.let_go();
+            let grown = neighbour.as_ref().map_or_else(|| id.clone(), id_of);
+            arrives(&mut model, &grown);
+        }
+    }
+    if kind == "a copy's receipt" {
+        // The one growth that shows the end instead: of a block that is taller than the window.
+        let shown = text(&model);
+        for row in RECEIPT {
+            if !shown.contains(row) {
+                return Err(format!("{what}: its receipt is not seen:\n{shown}"));
+            }
+        }
+        let tall = {
+            let frame = model.app.frame_body.borrow();
+            let (first, last) = frame.reveal.owners.bounds(&id).expect("its rows");
+            last + 1 - first > frame.reveal.room
+        };
+        if !tall {
+            stays(&model, &id, &format!("{what}: both have room"))?;
+        }
+        for _ in 0..3 {
+            model.app.poll_blocks();
+            if text(&model) != shown {
+                return Err(format!("{what}: idle:\n{shown}\n{}", text(&model)));
+            }
+        }
+        return Ok(());
+    }
+    stays(&model, &id, &format!("{what}: grown"))?;
+    press(&mut model, "after")?;
+    if again == "after" && neighbour.is_some() {
+        arrives(&mut model, &id);
+        stays(&model, &id, &format!("{what}: its body came"))?;
+    }
+    let shown = text(&model);
+    for _ in 0..3 {
+        model.app.poll_blocks();
+        if text(&model) != shown {
+            return Err(format!("{what}: idle:\n{shown}\n{}", text(&model)));
+        }
+    }
+    Ok(())
+}
+
+fn growths(kind: &str) {
+    let mut wrong = Vec::new();
+    for size in [(100, 40), (94, 16)] {
+        for new in [Some(0), Some(1), Some(3), None] {
+            for again in ["before", "between", "after"] {
+                for below in [0, 2] {
+                    wrong.extend(grows(kind, size, new, again, below).err());
+                }
+            }
+        }
+    }
+    println!("{}", wrong.join("\n\n"));
+    assert!(
+        wrong.is_empty(),
+        "{} cells:\n{}\n\nthe first:\n{}",
+        wrong.len(),
+        wrong
+            .iter()
+            .map(|cell| cell.lines().next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        wrong[0]
+    );
+}
+
+#[test]
+fn view1_matrix_c_its_own_body_grows() {
+    growths("its own body");
+}
+
+#[test]
+fn view1_matrix_c_its_own_retry_grows() {
+    growths("its own retry");
+}
+
+#[test]
+fn view1_matrix_c_its_own_second_part_grows() {
+    growths("its own second part");
+}
+
+#[test]
+fn view1_matrix_c_the_block_above_grows() {
+    growths("the block above");
+}
+
+#[test]
+fn view1_matrix_c_the_block_below_grows() {
+    growths("the block below");
+}
+
+#[test]
+fn view1_matrix_c_an_observation_grows() {
+    growths("an observation");
+}
+
+#[test]
+fn view1_matrix_c_a_copys_receipt_grows() {
+    growths("a copy's receipt");
 }
