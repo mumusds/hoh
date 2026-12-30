@@ -1,5 +1,6 @@
 //! AC-016-03 through the real App dispatcher, with isolated project configuration.
 use super::*;
+use crate::tui::style_tests::evidence::{self, assert, assert_eq, assert_ne, claim_eq, wrong_if};
 use crate::tui::tests::{ctrl, key, screen, typed};
 
 fn project(ui: &str) -> tempfile::TempDir {
@@ -165,6 +166,114 @@ fn test_016_03_client_conflict_keeps_external_file_and_effective_map() {
     app.key(key(KeyCode::Esc));
     app.key(ctrl('p'));
     assert!(app.palette.is_some());
+}
+
+/// Whether a request for an exclusive flock on `file`'s inode waits (`/proc/locks`, a `->` row).
+fn a_writer_waits_for(file: &std::fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let inode = format!(":{}", file.metadata().unwrap().ino());
+    let locks = std::fs::read_to_string("/proc/locks").unwrap();
+    locks.lines().any(|row| {
+        let fields: Vec<_> = row.split_whitespace().collect();
+        fields.get(1) == Some(&"->")
+            && fields.get(2) == Some(&"FLOCK")
+            && fields.iter().any(|field| field.ends_with(&inode))
+    })
+}
+
+/// T07AU-R-101: the save behind the user's Enter in the key dialog (or behind the reset action) takes the writers'
+/// lock. Another writer holds it, sees the App wait without touching the file, writes and lets go: the App refuses.
+fn saved_against_a_writer_with_the_lock(act: impl FnOnce(&mut App) + Send) {
+    use rustix::fs::{FlockOperation, flock};
+    let dir = project("[ui]\nkeybindings = [{action='list.search',scope='list',key='Ctrl+F'}]\n");
+    let path = dir.path().join(hoh_core::config::FILE);
+    let before = std::fs::read(&path).unwrap();
+    let external = "config_version = '1.0'\n# the other writer\n[ui]\nmouse = true\n";
+    let mut app = App::open(dir.path());
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.path().join(".hoh/config.toml.lock"))
+        .unwrap();
+    flock(&lock, FlockOperation::LockExclusive).unwrap();
+    std::thread::scope(|scope| {
+        let saving = scope.spawn(|| act(&mut app));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !a_writer_waits_for(&lock) && !saving.is_finished() {
+            assert!(
+                std::time::Instant::now() < end,
+                "the save neither waits nor ends"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let waited = !saving.is_finished();
+        let meanwhile = std::fs::read(&path).unwrap();
+        std::fs::write(&path, external).unwrap();
+        flock(&lock, FlockOperation::Unlock).unwrap();
+        saving.join().unwrap();
+        assert!(
+            waited,
+            "the save did not wait for the writer that holds the lock"
+        );
+        assert_eq!(
+            meanwhile, before,
+            "the file changed under the other writer's lock"
+        );
+    });
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+    let shown = screen(&app, 120, 30).join("\n");
+    assert!(shown.contains("concurrently"), "{shown}");
+    assert_eq!(bound_key(&app, "palette.open"), "Ctrl+P");
+    assert_eq!(bound_key(&app, "list.search"), "Ctrl+F");
+}
+
+#[test]
+fn test_016_03_the_key_dialogs_enter_saves_under_the_writers_lock() {
+    saved_against_a_writer_with_the_lock(|app| {
+        choose(app, "keybindings.edit");
+        typed(app, "palette.open global Ctrl+O");
+        app.key(key(KeyCode::Enter));
+    });
+}
+
+#[test]
+fn test_016_03_the_reset_action_saves_under_the_writers_lock() {
+    saved_against_a_writer_with_the_lock(|app| choose(app, "keybindings.reset"));
+}
+
+/// T07AU-R-101: the same save replaces the file by a rename: who opened it before still reads every old byte, and the
+/// name shows a new file with the whole new text; no temporary file stays.
+#[test]
+fn test_016_03_the_key_dialogs_enter_replaces_the_file_in_one_step() {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = project("# keep me\n[ui]\nmouse = false\n");
+    let path = dir.path().join(hoh_core::config::FILE);
+    let before = std::fs::read(&path).unwrap();
+    let mut reader = std::fs::File::open(&path).unwrap();
+    let mut app = App::open(dir.path());
+    choose(&mut app, "keybindings.edit");
+    typed(&mut app, "palette.open global Ctrl+O");
+    app.key(key(KeyCode::Enter));
+    assert_eq!(bound_key(&app, "palette.open"), "Ctrl+O");
+    let mut old = Vec::new();
+    reader.read_to_end(&mut old).unwrap();
+    assert_eq!(old, before, "a reader of the old file saw the save");
+    let now = std::fs::metadata(&path).unwrap();
+    assert_ne!(now.ino(), reader.metadata().unwrap().ino());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("# keep me") && text.contains("Ctrl+O"),
+        "{text}"
+    );
+    let mut names: Vec<_> = std::fs::read_dir(dir.path().join(".hoh"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("config") || name.starts_with(".config"))
+        .collect();
+    names.sort();
+    assert_eq!(names, ["config.toml", "config.toml.lock"]);
 }
 
 #[test]
@@ -544,11 +653,9 @@ fn seeded() -> tempfile::TempDir {
         .tempdir()
         .unwrap();
     std::fs::create_dir(dir.path().join(".hoh")).unwrap();
-    std::fs::write(
-        dir.path().join(hoh_core::config::FILE),
-        "config_version = \"1.0\"\n# keep me\n[team.developer]\nmodel = \"kept-model\"\n[ui]\nmouse = false\nmode_cycle = ['BUILD', 'PLAN']\n[budget]\nmax_iterations = 7\n",
-    )
-    .unwrap();
+    let config = "config_version = \"1.0\"\n# keep me\n[team.developer]\nmodel = \"kept-model\"\n[ui]\nmouse = false\nmode_cycle = ['BUILD', 'PLAN']\n[budget]\nmax_iterations = 7\n";
+    evidence::input(format!("the project's configuration {config:?}"));
+    std::fs::write(dir.path().join(hoh_core::config::FILE), config).unwrap();
     dir
 }
 
@@ -607,7 +714,7 @@ fn refuse(
     dir: &std::path::Path,
     app: &mut App,
     bindings: &[hoh_core::config::Keybinding],
-) -> crate::keymap::KeymapError {
+) -> bindings::KeyRefusal {
     app.keymap
         .apply_overrides(&[kb("list.search", "list", "Ctrl+F")])
         .expect("list.search list Ctrl+F is a legal non-default override");
@@ -639,9 +746,10 @@ fn refuse(
     );
     let path = dir.join(hoh_core::config::FILE);
     let before_bytes = std::fs::read(&path).unwrap();
-    let err = match hoh_core::config::ui_save::update_keybindings(dir, bindings, |bindings| {
-        app.keymap.validate_overrides(bindings).map(|_| ())
-    }) {
+    evidence::action(format!("save refused in the key dialog: {bindings:?}"));
+    evidence::file("project-config.toml", before_bytes.clone());
+    let check = |bindings: &[_]| bindings::accepts(&app.keymap, bindings);
+    let err = match hoh_core::config::ui_save::update_keybindings(dir, bindings, check) {
         Err(hoh_core::config::ui_save::UiSaveError::InvalidKeymap(err)) => err,
         other => panic!("expected InvalidKeymap, got {other:?}"),
     };
@@ -660,6 +768,10 @@ fn refuse(
         app.binding_dialog.is_some(),
         "a refused save closed the key dialog"
     );
+    let said = screen(app, 120, 40);
+    evidence::screen("dialog", &said.join("\n"), serde_json::Value::Null);
+    let details = format!("{err}: {}", err.details_json());
+    evidence::action(format!("the refusal: {details}"));
     err
 }
 
@@ -668,6 +780,7 @@ fn save_ok(dir: &std::path::Path, app: &App, bindings: &[hoh_core::config::Keybi
         app.keymap.validate_overrides(bindings).map(|_| ())
     })
     .unwrap_or_else(|err| panic!("legal save refused: {err}"));
+    evidence::action(format!("saved: {bindings:?}"));
     let reloaded = App::open(dir);
     assert!(
         reloaded.configuration_error.is_none(),
@@ -680,10 +793,17 @@ fn save_ok(dir: &std::path::Path, app: &App, bindings: &[hoh_core::config::Keybi
     assert!(text.contains("# keep me"), "{text}");
     assert!(text.contains("kept-model"), "{text}");
     assert!(text.contains("max_iterations = 7"), "{text}");
+    evidence::file("project-config.toml", text);
 }
 
 #[test]
 fn test_016_02_same_scope_same_key_is_refused_and_the_save_is_wholly_rejected() {
+    let case = evidence::case(
+        "TEST-016-02",
+        "app",
+        "same_scope_same_key_is_refused_and_the_save_is_wholly_rejected",
+        "fixture",
+    );
     let dir = seeded();
     let mut app = App::open(dir.path());
     let err = refuse(
@@ -698,10 +818,17 @@ fn test_016_02_same_scope_same_key_is_refused_and_the_save_is_wholly_rejected() 
     assert_eq!(details["b"]["action"], "help");
     assert_eq!(details["b"]["scope"], "list");
     assert_eq!(details["b"]["key"], "c");
+    case.done().unwrap();
 }
 
 #[test]
 fn test_016_02_global_overlapping_editor_is_refused_and_the_save_is_wholly_rejected() {
+    let case = evidence::case(
+        "TEST-016-02",
+        "app",
+        "global_overlapping_editor_is_refused_and_the_save_is_wholly_rejected",
+        "fixture",
+    );
     let dir = seeded();
     let mut app = App::open(dir.path());
     let err = refuse(
@@ -716,10 +843,17 @@ fn test_016_02_global_overlapping_editor_is_refused_and_the_save_is_wholly_rejec
     assert_eq!(details["b"]["action"], "history.search");
     assert_eq!(details["b"]["scope"], "editor");
     assert_eq!(details["b"]["key"], "Ctrl+P");
+    case.done().unwrap();
 }
 
 #[test]
 fn test_016_02_unknown_key_action_and_scope_are_refused_with_exact_details() {
+    let case = evidence::case(
+        "TEST-016-02",
+        "app",
+        "unknown_key_action_and_scope_are_refused_with_exact_details",
+        "fixture",
+    );
     let dir = seeded();
     let mut app = App::open(dir.path());
     let unknown_key = refuse(dir.path(), &mut app, &[kb("help", "list", "F99")]).details_json();
@@ -744,10 +878,17 @@ fn test_016_02_unknown_key_action_and_scope_are_refused_with_exact_details() {
     assert_eq!(unknown_scope["action"], "help");
     assert_eq!(unknown_scope["scope"], "sidebar");
     assert_eq!(unknown_scope["key"], "c");
+    case.done().unwrap();
 }
 
 #[test]
 fn test_016_02_reserved_keys_are_refused_in_every_scope() {
+    let case = evidence::case(
+        "TEST-016-02",
+        "app",
+        "reserved_keys_are_refused_in_every_scope",
+        "fixture",
+    );
     let dir = seeded();
     let mut app = App::open(dir.path());
     for key in ["Ctrl+C", "Esc", "Enter", "Ctrl+J"] {
@@ -759,10 +900,17 @@ fn test_016_02_reserved_keys_are_refused_in_every_scope() {
             assert_eq!(details["key"], key, "{details}");
         }
     }
+    case.done().unwrap();
 }
 
 #[test]
 fn test_016_02_editor_and_list_may_share_a_key_and_ctrl_o_rebind_is_allowed() {
+    let case = evidence::case(
+        "TEST-016-02",
+        "app",
+        "editor_and_list_may_share_a_key_and_ctrl_o_rebind_is_allowed",
+        "fixture",
+    );
     let shared = seeded();
     let app = App::open(shared.path());
     save_ok(
@@ -780,22 +928,62 @@ fn test_016_02_editor_and_list_may_share_a_key_and_ctrl_o_rebind_is_allowed() {
         &app,
         &[kb("palette.open", "global", "Ctrl+O")],
     );
+    case.done().unwrap();
 }
 
 #[test]
 fn test_016_02_a_map_with_no_palette_entry_is_refused() {
-    let dir = seeded();
-    let mut app = App::open(dir.path());
-    let details = refuse(
-        dir.path(),
-        &mut app,
-        &[kb("palette.open", "list", "Ctrl+O")],
-    )
-    .details_json();
+    let case = evidence::case(
+        "TEST-016-02",
+        "app",
+        "a_map_with_no_palette_entry_is_refused",
+        "fixture",
+    );
+    // T08AU-R-006: the override that took the palette's key away is the one to name, with its action, scope and key.
+    for (scope, moved) in [
+        ("list", "Ctrl+O"),
+        ("editor", "Ctrl+Y"),
+        ("dialog", "Ctrl+Y"),
+    ] {
+        let dir = seeded();
+        let mut app = App::open(dir.path());
+        let taken = [kb("help", "list", "c"), kb("palette.open", scope, moved)];
+        let refusal = refuse(dir.path(), &mut app, &taken);
+        let details = refusal.details_json();
+        assert_eq!(details["kind"], "missing_palette_global_key", "{details}");
+        assert_eq!(details["action"], "palette.open");
+        assert_eq!(details["scope"], scope);
+        assert_eq!(details["key"], moved);
+        assert_eq!(details["missing"]["action"], "palette.open");
+        assert_eq!(details["missing"]["scope"], "global");
+        let said = refusal.to_string();
+        let named = format!("(palette.open, {scope}, {moved})");
+        assert!(said.contains(&named), "{said}");
+        // What the user reads in the key dialog, from the keys typed there.
+        app.key(key(KeyCode::Esc));
+        choose(&mut app, "keybindings.edit");
+        assert!(!screen(&app, 180, 40).join("\n").contains(&named));
+        typed(&mut app, &format!("palette.open {scope} {moved}"));
+        app.key(key(KeyCode::Enter));
+        let shown = screen(&app, 180, 40).join("\n");
+        assert!(shown.contains(&named), "{shown}");
+    }
+    // Nothing took it: the list has no entry for the palette at all, so there is no override and no key to name.
+    let unbound = [kb("help", "list", "c")];
+    let known = ["help", "palette.open"];
+    let error =
+        crate::keymap::Keymap::validate_complete(known, "palette.open", &unbound).unwrap_err();
+    let refusal = bindings::KeyRefusal::of(error, &unbound);
+    let details = refusal.details_json();
     assert_eq!(details["kind"], "missing_palette_global_key");
     assert_eq!(details["action"], "palette.open");
     assert_eq!(details["scope"], "global");
-    assert!(details.get("key").is_none(), "{details}");
+    assert_eq!(
+        details.get("key"),
+        Some(&serde_json::Value::Null),
+        "{details}"
+    );
+    case.done().unwrap();
 }
 
 /// DC-T08S3A-EFFECT E1. Registry order. `(id, precondition, observable name)`.
@@ -1309,6 +1497,12 @@ fn effect_observable(app: &App, action: Action) -> String {
 
 #[test]
 fn test_016_02_every_default_action_is_reachable_from_the_palette() {
+    let case = evidence::case(
+        "TEST-016-02",
+        "app",
+        "every_default_action_is_reachable_from_the_palette",
+        "fixture",
+    );
     assert_eq!(
         PALETTE_EFFECTS.iter().map(|row| row.0).collect::<Vec<_>>(),
         ACTIONS
@@ -1335,22 +1529,40 @@ fn test_016_02_every_default_action_is_reachable_from_the_palette() {
             continue;
         }
         let preamble = loop_work(&mut app);
-        if !preamble.is_empty() {
-            failures.push(format!("{label}: loop work before Enter {preamble:?}"));
-        }
+        wrong_if!(
+            failures,
+            !preamble.is_empty(),
+            format!("{label}: loop work before Enter {preamble:?}")
+        );
         let before = effect_observable(&app, action);
         let before_mode = app.mode().to_owned();
         app.key(key(KeyCode::Enter));
         let requests = app.take_requests();
-        if !requests.is_empty() {
-            failures.push(format!("{label}: queued {requests:?}"));
-        }
+        wrong_if!(
+            failures,
+            !requests.is_empty(),
+            format!("{label}: queued {requests:?}")
+        );
         let after = effect_observable(&app, action);
-        if before == after {
-            failures.push(format!(
+        evidence::action(format!(
+            "{id}: Ctrl+P, Down {index} times, Enter, from [{precondition}]"
+        ));
+        evidence::screen("palette", &shown, serde_json::Value::Null);
+        let now = screen(&app, 120, 40).join("\n");
+        evidence::screen("after", &now, serde_json::Value::Null);
+        evidence::compared(
+            observable_name,
+            &after,
+            &evidence::Not(&before),
+            before != after,
+        );
+        wrong_if!(
+            failures,
+            before == after,
+            format!(
                 "{id} ({label}) precondition [{precondition}] observable {observable_name} unchanged: {before}"
-            ));
-        }
+            )
+        );
         let ran = match action {
             Action::Timeline => app.timeline_active(),
             Action::Workspace => app.view == View::Workspace && !app.split,
@@ -1424,24 +1636,30 @@ fn test_016_02_every_default_action_is_reachable_from_the_palette() {
             }
             Action::Reconnect => app.reconnect_pending,
         };
-        if !ran {
-            failures.push(format!(
+        wrong_if!(
+            failures,
+            !ran,
+            format!(
                 "{label}: Enter did not run it:\n{}",
                 screen(&app, 120, 40).join("\n")
-            ));
-        }
+            )
+        );
         let work = loop_work(&mut app);
         let want = expected_work(action);
-        if work != want {
-            failures.push(format!(
-                "{label}: loop work {work:?}, want exactly {want:?}"
-            ));
-        }
-        if !matches!(action, Action::PaletteOpen) && app.palette.is_some() {
-            failures.push(format!("{label}: palette stayed open"));
-        }
+        claim_eq!(
+            failures,
+            work,
+            want,
+            format!("{label}: loop work {work:?}, want exactly {want:?}")
+        );
+        wrong_if!(
+            failures,
+            !matches!(action, Action::PaletteOpen) && app.palette.is_some(),
+            format!("{label}: palette stayed open")
+        );
     }
     assert!(failures.is_empty(), "{failures:#?}");
+    case.done().unwrap();
 }
 
 /// A run as list_runs gives it (docs/adr/ADR-031.md decision 13).
