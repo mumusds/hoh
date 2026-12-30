@@ -453,6 +453,7 @@ impl Fixture {
             pty,
             baseline,
             record,
+            fences: Vec::new(),
         };
         tui.screen_until("the Workspace connected", |s| s.contains("host 已连接"))?;
         let end = Instant::now() + WAIT;
@@ -552,6 +553,8 @@ struct Tui {
     pty: Pty,
     baseline: String,
     record: PathBuf,
+    /// How much had been written to the terminal at the end of each [`Tui::fence`].
+    fences: Vec<usize>,
 }
 
 impl Tui {
@@ -619,6 +622,7 @@ impl Tui {
         // Same gap as the keyboard fence: the record is published before the reader drains
         // the bytes after SHOW_CURSOR (FLAKE-70).
         self.pty.drained(WAIT)?;
+        self.fences.push(self.pty.output().len());
         Ok(())
     }
 
@@ -882,6 +886,44 @@ fn error_on_frames(
     Ok(judged)
 }
 
+/// The judge of every error view as it stood at 02d22bb92 (there a loop in [`unreadable_check`]), called beside
+/// [`error_on_frames`]: a frame has to pass both (T04GA-R-350). It panics at the first frame that says `status error` and is
+/// not that view whole; how many error views of each title.
+fn error_on_frames_02d22bb92(
+    frames: Vec<(usize, String)>,
+    [expanded, full]: [String; 2],
+    wrong: &[String],
+) -> [usize; 2] {
+    let mut judged = [0, 0];
+    for (_, frame) in frames {
+        for (title, judged) in [&expanded, &full].into_iter().zip(&mut judged) {
+            let shown = block_rows(&frame, title);
+            if shown.iter().any(|row| row.contains("status error")) {
+                *judged += 1;
+                let mut lines = vec![title.clone()];
+                lines.extend(wrong.iter().cloned());
+                these_lines(&shown, &lines);
+            }
+        }
+    }
+    judged
+}
+
+/// Both judges of the error view, the one of 02d22bb92 beside the present one: what either refuses is refused
+/// (T04GA-R-350).
+fn error_on_every_frame(
+    frames: &[(usize, String)],
+    spans: &[(usize, usize, usize)],
+    titles: [&String; 2],
+    (lines, reading): (&[String], &[String]),
+) -> R<[usize; 2]> {
+    let before = error_on_frames_02d22bb92(frames.to_vec(), titles.map(String::clone), lines);
+    if before[0] <= 1 || before[1] == 0 {
+        return Err(format!("{before:?} error views").into());
+    }
+    error_on_frames(frames, spans, titles.map(String::as_str), (lines, reading))
+}
+
 /// [`error_on_frames`]: a frame of the interval that hides the error's own line, or says an outcome, is judged as every
 /// other (T04GA-R-254).
 #[test]
@@ -898,7 +940,7 @@ fn an_error_view_is_whole_on_every_frame_until_the_retry() -> R {
     };
     let whole = |title| view(title, &lines);
     // Read, failed at 3, in full screen (and read again) from 7, failed again at 9, expanded again from 10.
-    let judged = |changed: usize, other: &str| {
+    let frames_of = |changed: usize, other: &str| -> Vec<(usize, String)> {
         let mut all = vec![
             "HoH\n BUILD │ H43 │ other\n> draft".to_owned(),
             view(0, &["  读取中…".to_owned()]),
@@ -915,9 +957,11 @@ fn an_error_view_is_whole_on_every_frame_until_the_retry() -> R {
             view(0, &read),
         ];
         all[changed] = other.to_owned();
-        let frames: Vec<_> = all.into_iter().enumerate().collect();
-        let spans = [(3, 6, 0), (9, 9, 1), (10, 10, 0)];
-        error_on_frames(&frames, &spans, TITLES, (&lines, &read))
+        all.into_iter().enumerate().collect()
+    };
+    let spans = [(3, 6, 0), (9, 9, 1), (10, 10, 0)];
+    let judged = |changed: usize, other: &str| {
+        error_on_frames(&frames_of(changed, other), &spans, TITLES, (&lines, &read))
     };
     assert_eq!(judged(4, &whole(0))?, [6, 2]);
     assert_eq!(judged(7, &whole(1))?, [6, 3]);
@@ -947,6 +991,22 @@ fn an_error_view_is_whole_on_every_frame_until_the_retry() -> R {
         judged(9, &view(1, &read)).is_err(),
         "read again after its answer"
     );
+    // Beside the judge of 02d22bb92, which panics: the first error frame, before its answer is known to be taken in, that
+    // still says it reads (T04GA-R-350).
+    let both = |other: &str| {
+        let frames = frames_of(1, other);
+        let titles = TITLES.map(str::to_owned);
+        std::panic::catch_unwind(|| {
+            error_on_every_frame(&frames, &spans, titles.each_ref(), (&lines, &read))
+                .map_err(|why| why.to_string())
+        })
+        .unwrap_or_else(|_| Err("refused by the judge of 02d22bb92".to_owned()))
+    };
+    assert_eq!(both(&whole(0))?, [7, 2]);
+    for more in ["  读取中…", "  detail 解析中失败"] {
+        let wrong = whole(0).replace("  error 404 GONE", &format!("  error 404 GONE\n{more}"));
+        assert!(both(&wrong).is_err(), "passed:\n{wrong}");
+    }
     Ok(())
 }
 
@@ -1353,7 +1413,7 @@ fn unreadable_check(
     spans.push((back, output_now.len(), 0));
     let mut reading = own(true)?;
     reading.push(format!("  读取中 0/{} 字节", stdout.len()));
-    let judged = error_on_frames(
+    let judged = error_on_every_frame(
         &pty::frames_at(&output_now, from, ROWS, COLS)?,
         &spans,
         [&expanded, &full],
@@ -2590,7 +2650,8 @@ impl List {
         }
     }
 
-    /// The selected block, `what` it is, opened and refused with `detail`, then closed: the three screens of that.
+    /// The selected block, `what` it is, opened and refused with `detail`, then closed: the screens of that. The first
+    /// refusal is on the connection before hoh takes in the block's own answer: a frame may be drawn between the two.
     fn refused(&mut self, what: &str, reading: &str, detail: &str, screens: &mut Vec<Want>) {
         let id = what.split_once(' ').map_or(what, |(_, id)| id);
         let title = format!("  展开 {what} · Space 折叠 · Esc 返回");
@@ -2604,6 +2665,7 @@ impl List {
                 "[~]：草稿与上次快照保留，不再发送任何请求；在命令面板中选「重新连接」（connection.reconnect）重新读取凭据"
                     .to_owned(),
             ]);
+            screens.push(self.want(true));
         }
         let error = [
             &title,
@@ -2777,6 +2839,140 @@ fn refusal_on_frames(
     super::never_back(frames.iter().map(|(_, frame)| frame.as_str()))
 }
 
+/// [`refusal_on_frames`] as it stood at 02d22bb92, called beside the present one: a frame has to pass both (T04GA-R-351).
+///
+/// AC-012-03's 403 on every one of `frames` (each with the byte it ended before) from the byte `from`, before the refusal,
+/// on. Until the answer of the reconnect's getRun was passed on (at the byte `answered`) every place that says the mode,
+/// the event number, the snapshot's H or the connection is the old `state` whole, and from the first refusal on both
+/// places of the connection say it. Such a frame is judged whole too: it is one of the screens the scene stood still on
+/// (`fences`, [`Tui::fence`]) but for the elapsed time, or on the way from one to the next: rows of such screens, or of a read
+/// waited for, with every row that both have. From the refusal on no row says a success. Once a frame holds the answer both places say the connection is there, and
+/// none goes back: not to the refusal, not to an older H or event number.
+fn refusal_on_frames_02d22bb92(
+    frames: &[(usize, String)],
+    from: usize,
+    fences: &[usize],
+    answered: usize,
+    state: &[String],
+) -> R {
+    const WAITING: [&str; 3] = ["读取中 0/66560 字节", "解析中（只读查询）", "读取中…"];
+    const SUCCESS: [&str; 4] = ["PASS", "通过", "已连接", "（正文为空）"];
+    let still = |frame: &str| -> Vec<String> {
+        let clock = |field: &&str| !field.trim().starts_with("elapsed ");
+        frame
+            .lines()
+            .map(|row| {
+                row.split(" │ ")
+                    .filter(clock)
+                    .collect::<Vec<_>>()
+                    .join(" │ ")
+            })
+            .collect()
+    };
+    // Each fence with the last frame before it.
+    let stood: Vec<(usize, Vec<String>)> = fences
+        .iter()
+        .filter_map(|&fence| {
+            let (_, frame) = frames.iter().rfind(|(drawn, _)| *drawn <= fence)?;
+            Some((fence, still(frame)))
+        })
+        .collect();
+    if stood.is_empty() {
+        return Err("no screen the scene stood still on".into());
+    }
+    let frames = &frames[frames.partition_point(|(drawn, _)| *drawn < from)..];
+    let h_old = frames
+        .first()
+        .and_then(|(_, frame)| snapshot_watermark(frame));
+    let (mut stale, mut held, mut last) = (0, 0, (h_old, None));
+    for (at, (drawn, frame)) in frames.iter().enumerate() {
+        let so_far = (stale, held);
+        let wrong = |what: &str| -> R {
+            let of = frames.len();
+            Err(format!("frame {at} of {of} {so_far:?} refused and after: {what}:\n{frame}").into())
+        };
+        let places = refused_places(frame)?;
+        let says = run_state(frame)?;
+        if held == 0 && (*drawn <= answered || places[0]) {
+            if says != state {
+                return wrong("not the old snapshot");
+            }
+            if places != [stale > 0; 2] && places != [true; 2] {
+                return wrong(&format!("refused at {places:?}"));
+            }
+            let mut rows = frame
+                .lines()
+                .filter(|row| !test_row(row.trim_start_matches("> ")));
+            if places[0] && rows.any(|row| SUCCESS.iter().any(|word| row.contains(word))) {
+                return wrong("a success while refused");
+            }
+            // Before the refusal the stream alone is lost for a moment.
+            let now = still(&match places[0] {
+                false => frame.replace(" · stale [~]", ""),
+                true => frame.clone(),
+            });
+            let next = stood.partition_point(|(fence, _)| fence < drawn);
+            let seen = &stood[..stood.len().min(next + 1)];
+            if !seen.iter().any(|(_, screen)| *screen == now) {
+                // On its way: rows the scene stood still with, or a read waited for. What both sides have stays, but for
+                // the block's own lines (indented) while it is read; with no screen after it (hoh waits for the
+                // reconnect) what the one before has around an open palette or drawer stays.
+                let waits = |row: &String| WAITING.contains(&row.trim_matches([' ', '│']));
+                let reads = now.iter().any(waits);
+                let odd = now
+                    .iter()
+                    .find(|row| !waits(row) && !seen.iter().any(|(_, s)| s.contains(row)));
+                let one = &stood[next.saturating_sub(1)].1;
+                let gone = one.iter().find(|row| {
+                    let both = match stood.get(next) {
+                        Some((_, two)) => two.contains(row),
+                        None => !row.starts_with(['┌', '│', '└']),
+                    };
+                    both && !(reads && row.starts_with("  ")) && !now.contains(row)
+                });
+                if odd.is_some() || gone.is_some() {
+                    return wrong(&format!(
+                        "a row of no such screen {odd:?}, or one missing {gone:?}"
+                    ));
+                }
+            }
+            stale += usize::from(places[0]);
+        } else {
+            held += 1;
+            if places != [false; 2] {
+                return wrong("refused still");
+            }
+            let now = (snapshot_watermark(frame), event_number(frame));
+            // The window with the new snapshot comes after the connection: until then the old one is there whole.
+            if now.0 <= h_old && says != state {
+                return wrong("not the old snapshot, and no newer one");
+            }
+            if now.0 < last.0 || now.1 < last.1 {
+                return wrong(&format!("{now:?} after {last:?}"));
+            }
+            last = now;
+            if says.iter().filter(|f| f.ends_with("BUILD")).count() != 3 {
+                return wrong("the mode");
+            }
+        }
+    }
+    if stale <= 10 || held == 0 {
+        return Err(format!("{stale} refused, {held} after").into());
+    }
+    super::never_back(frames.iter().map(|(_, frame)| frame.as_str()))
+}
+
+/// Both judges of the refusal, the one of 02d22bb92 beside the present one: what either refuses is refused (T04GA-R-351).
+fn refusal_on_every_frame(
+    frames: &[(usize, String)],
+    (from, fences, answered): (usize, &[usize], usize),
+    state: &[String],
+    of: (&[String], &[Want]),
+) -> R {
+    refusal_on_frames_02d22bb92(frames, from, fences, answered, state)?;
+    refusal_on_frames(frames, from, answered, state, of)
+}
+
 /// [`refusal_on_frames`]: the refusal lasts to the answer, and every frame of it is the screen the keys lead to, row by row
 /// (T04GA-R-202, T04GA-R-252).
 #[test]
@@ -2814,12 +3010,12 @@ fn the_refusal_lasts_until_the_answer_and_every_frame_of_it_is_whole() -> R {
             body.join("\n")
         )
     };
-    let [first, reading, error, closed, palette, last] = &screens[..] else {
+    let [first, reading, between, error, closed, palette, last] = &screens[..] else {
         return Err("the screens".into());
     };
     let state = run_state(&draw(first, false, 43, 9))?;
     // Two frames before the refusal, twelve of it, and the answer passed on after `answered`; the seventh is another one.
-    let judged = |answered: usize, seventh: Option<&str>, order: &[&Want]| {
+    let frames_of = |seventh: Option<&str>, order: &[&Want]| {
         let mut frames = vec![draw(first, false, 43, 9), draw(reading, false, 43, 9)];
         frames.extend(order.iter().map(|screen| draw(screen, true, 43, 9)));
         if let Some(frame) = seventh {
@@ -2827,6 +3023,10 @@ fn the_refusal_lasts_until_the_answer_and_every_frame_of_it_is_whole() -> R {
         }
         frames.extend([draw(last, false, 43, 9), draw(last, false, 44, 9)]);
         let frames: Vec<(usize, String)> = (1..).zip(frames).collect();
+        frames
+    };
+    let judged = |answered: usize, seventh: Option<&str>, order: &[&Want]| {
+        let frames = frames_of(seventh, order);
         refusal_on_frames(&frames, 0, answered, &state, (&events, &screens))
     };
     let order = [
@@ -2835,6 +3035,12 @@ fn the_refusal_lasts_until_the_answer_and_every_frame_of_it_is_whole() -> R {
     let whole = draw(closed, true, 43, 9);
     judged(14, None, &order)?;
     judged(14, Some(&whole), &order)?;
+    // The connection is refused, the block's answer not taken in yet: once, and not after that answer.
+    let mut before = order;
+    before[0] = between;
+    judged(14, None, &before)?;
+    before.swap(0, 1);
+    assert!(judged(14, None, &before).is_err(), "the read comes back");
     judged(14, Some(&whole.replace("elapsed 1s", "elapsed 2s")), &order)?;
     // The same screen in less room, scrolled so that the selected row is in view.
     judged(14, Some(&draw(closed, true, 43, 5)), &order)?;
@@ -2888,6 +3094,23 @@ fn the_refusal_lasts_until_the_answer_and_every_frame_of_it_is_whole() -> R {
             wrong != whole && judged(14, Some(&wrong), &order).is_err(),
             "passed:\n{wrong}"
         );
+    }
+    // Beside the judge of 02d22bb92, with the scene standing still at the last frame of each screen: what the present one
+    // does not see (T04GA-R-351).
+    let both = |seventh: &str| {
+        let still = [1, 4, 8, 11, 14];
+        let (frames, of) = (
+            frames_of(Some(seventh), &order),
+            (&events[..], &screens[..]),
+        );
+        refusal_on_every_frame(&frames, (0, &still, 14), &state, of)
+    };
+    both(&whole)?;
+    for wrong in [
+        whole.replace("> 甲乙", "> 伪造草稿\n  任意内容\n> 甲乙"),
+        whole.replace("host 认证失效 [~]", "host 认证失效 [~] │ host 正常"),
+    ] {
+        assert!(wrong != whole && both(&wrong).is_err(), "passed:\n{wrong}");
     }
     Ok(())
 }
@@ -3240,10 +3463,9 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
             screens.push(list.want(false));
         }
     }
-    refusal_on_frames(
+    refusal_on_every_frame(
         &frames,
-        state_from,
-        answered,
+        (state_from, &tui.fences, answered),
         &state,
         (&committed, &screens),
     )?;
