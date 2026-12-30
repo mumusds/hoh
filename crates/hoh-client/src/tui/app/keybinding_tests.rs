@@ -714,7 +714,7 @@ fn refuse(
     dir: &std::path::Path,
     app: &mut App,
     bindings: &[hoh_core::config::Keybinding],
-) -> bindings::KeyRefusal {
+) -> crate::keymap::KeymapError {
     app.keymap
         .apply_overrides(&[kb("list.search", "list", "Ctrl+F")])
         .expect("list.search list Ctrl+F is a legal non-default override");
@@ -932,6 +932,25 @@ fn test_016_02_editor_and_list_may_share_a_key_and_ctrl_o_rebind_is_allowed() {
 }
 
 #[test]
+fn t08au_r006_load_names_the_override_that_moved_the_palette() {
+    for scope in ["editor", "list", "dialog"] {
+        let dir = project(&format!(
+            "[ui]\nkeybindings = [{{action='help',scope='list',key='c'}},\n\
+             {{action='palette.open',scope='{scope}',key='Ctrl+O'}}]\n"
+        ));
+        let Err(error) = crate::tui::actions::load(dir.path()) else {
+            panic!("loaded a map without a global palette key");
+        };
+        assert_eq!(error.key.as_deref(), Some("ui.keybindings[1].key"));
+        assert!(
+            error
+                .message
+                .contains(&format!("(palette.open, {scope}, Ctrl+O)"))
+        );
+    }
+}
+
+#[test]
 fn test_016_02_a_map_with_no_palette_entry_is_refused() {
     let case = evidence::case(
         "TEST-016-02",
@@ -973,7 +992,7 @@ fn test_016_02_a_map_with_no_palette_entry_is_refused() {
     let known = ["help", "palette.open"];
     let error =
         crate::keymap::Keymap::validate_complete(known, "palette.open", &unbound).unwrap_err();
-    let refusal = bindings::KeyRefusal::of(error, &unbound);
+    let refusal = error.with_overrides(&unbound);
     let details = refusal.details_json();
     assert_eq!(details["kind"], "missing_palette_global_key");
     assert_eq!(details["action"], "palette.open");

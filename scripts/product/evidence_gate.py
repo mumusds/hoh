@@ -88,7 +88,8 @@ def judge_record(place: Path, name: str, least: dict) -> list[str]:
     sidecar = place / "record.sha256"
     noted = sidecar.read_text(encoding="utf-8", errors="replace").strip() if sidecar.is_file() else ""
     if noted != hashlib.sha256(raw).hexdigest():
-        return ["record.json is not the one its record.sha256 was made of"]
+        reason = "" if sidecar.is_file() else "there is no record.sha256: "
+        return [reason + "record.json is not the one its record.sha256 was made of"]
     try:
         record = json.loads(raw)
     except ValueError as error:

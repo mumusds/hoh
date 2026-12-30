@@ -28,67 +28,11 @@ pub(super) struct FocusBookmark {
     doc: usize,
 }
 
-/// Why the App refuses a set of overrides. When the palette lost its last global key because an override moved it to
-/// another scope, that override is named by action, scope and key (AC-016-02).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct KeyRefusal {
-    error: KeymapError,
-    moved: Option<Box<Keybinding>>,
-}
-
-impl KeyRefusal {
-    pub(super) fn of(error: KeymapError, overrides: &[Keybinding]) -> Self {
-        let moved = match &error {
-            KeymapError::MissingPaletteGlobalKey { action } => overrides
-                .iter()
-                .find(|own| own.action == *action)
-                .cloned()
-                .map(Box::new),
-            _ => None,
-        };
-        Self { error, moved }
-    }
-
-    /// The keymap's own details; for a palette without a global key also the override that took it. `key` is null when
-    /// no override did: then nothing holds a key that could be named.
-    #[cfg(test)]
-    pub(super) fn details_json(&self) -> serde_json::Value {
-        let mut details = self.error.details_json();
-        if let KeymapError::MissingPaletteGlobalKey { action } = &self.error {
-            details["missing"] =
-                serde_json::json!({"action": action, "scope": Scope::Global.as_str()});
-            details["key"] = serde_json::Value::Null;
-            if let Some(moved) = &self.moved {
-                details["scope"] = moved.scope.as_str().into();
-                details["key"] = moved.key.as_str().into();
-            }
-        }
-        details
-    }
-}
-
-impl std::fmt::Display for KeyRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.error.fmt(f)?;
-        match &self.moved {
-            Some(own) => write!(
-                f,
-                "; the override ({}, {}, {}) took it away",
-                own.action, own.scope, own.key
-            ),
-            None => Ok(()),
-        }
-    }
-}
-
-impl std::error::Error for KeyRefusal {}
-
 /// The App's own check of the overrides a save would commit.
-pub(super) fn accepts(map: &Keymap, overrides: &[Keybinding]) -> Result<(), KeyRefusal> {
-    match map.validate_overrides(overrides) {
-        Ok(_) => Ok(()),
-        Err(error) => Err(KeyRefusal::of(error, overrides)),
-    }
+pub(super) fn accepts(map: &Keymap, overrides: &[Keybinding]) -> Result<(), KeymapError> {
+    map.validate_overrides(overrides)
+        .map(drop)
+        .map_err(|error| error.with_overrides(overrides))
 }
 
 impl App {
@@ -505,7 +449,7 @@ impl App {
 
     pub(super) fn finish_key_save(
         &mut self,
-        result: Result<ui_save::SaveOutcome, ui_save::UiSaveError<KeyRefusal>>,
+        result: Result<ui_save::SaveOutcome, ui_save::UiSaveError<KeymapError>>,
     ) {
         let (outcome, warning) = match result {
             Ok(outcome) => (outcome, None),

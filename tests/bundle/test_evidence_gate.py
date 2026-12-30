@@ -96,6 +96,10 @@ class EvidenceGateTest(unittest.TestCase):
         (self.root / MADE / "record.json").unlink()
         self.refused("there is no record.json")
 
+    def test_a_missing_record_digest_is_named(self) -> None:
+        (self.root / MADE / "record.sha256").unlink()
+        self.refused("there is no record.sha256")
+
     def test_a_removed_case_is_refused(self) -> None:
         at = self.root / MADE
         for one in at.iterdir():
@@ -301,9 +305,10 @@ class RequiredListTest(unittest.TestCase):
             "  python3 scripts/product/evidence_gate.py --check "
         )
         pty = (ROOT / "scripts/product/tui-pty.sh").read_text(encoding="utf-8")
-        self.assertEqual(pty.count(call + "tui-pty "), 1)
-        self.assertIn('--log "$log" --log "$matrix_log"', pty[pty.index(call):])
-        self.assertGreater(pty.index(call), pty.rindex("cargo test "))
+        pty_call = call.replace(" && -d crates/hoh-app/tests", "")
+        self.assertEqual(pty.count(pty_call + "tui-pty "), 1)
+        self.assertIn('--log "$log" --log "$matrix_log"', pty[pty.index(pty_call):])
+        self.assertGreater(pty.index(pty_call), pty.rindex("cargo test "))
         cargo = (ROOT / "scripts/product/cargo-tests.sh").read_text(encoding="utf-8")
         self.assertEqual(cargo.count(call + '"$1" '), 1)
         self.assertGreater(cargo.index(call), cargo.rindex("cargo test "))

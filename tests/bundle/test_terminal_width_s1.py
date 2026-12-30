@@ -432,6 +432,7 @@ class CheckPhase(unittest.TestCase):
         # The real gate behind a stand-in that records when it ran.
         shutil.copy(ROOT / 'scripts' / 'product' / 'tui_matrix_gate.py', product / 'real_gate.py')
         (product / 'tui_matrix_gate.py').write_text(STAND_IN + FAKE_GATE, encoding='utf-8')
+        (product / 'evidence_gate.py').write_text(STAND_IN + FAKE_EVIDENCE, encoding='utf-8')
         install_m4_stand_in(product)
         (self.repo / 'Cargo.toml').write_text('[workspace]\nmembers = []\n', encoding='utf-8')
         manifests = self.repo / 'tests' / 'fixtures' / 'tui-matrix'
@@ -493,6 +494,14 @@ class CheckPhase(unittest.TestCase):
     def order(self):
         return [json.loads(line) for line in self.order_file.read_text(encoding='utf-8').splitlines()]
 
+    def test_t07au_both_gates_judge_the_tests_even_when_one_refuses(self):
+        for missing, refused in ((True, 0), (False, 17), (True, 17)):
+            with self.subTest(missing=missing, refused=refused):
+                code, order, _, stderr = self.run_script({'drop_variant': missing, 'evidence_exit': refused})
+                self.assertEqual(order[4:], [['gate'], ['evidence']])
+                self.assertEqual(code, 1 if missing else refused)
+                self.assertIn(f'tui-pty: matrix gate exit {int(missing)}, evidence gate exit {refused}', stderr)
+
     def test_t07s4b2c_phase_runs_last_with_the_binary_of_this_build(self):
         for name, target in (('unset', None), ('set', self.work / 'elsewhere')):
             with self.subTest(CARGO_TARGET_DIR=name):
@@ -503,7 +512,7 @@ class CheckPhase(unittest.TestCase):
                 code, order, _stdout, stderr = self.run_script(target=target)
                 self.assertEqual(code, 0, stderr[-800:])
                 self.assertEqual(order, [
-                    ['draw-path guard'], ['embedded tables'], ['cargo test'], ['cargo test matrix'], ['gate'], ['cargo build', *BUILD],
+                    ['draw-path guard'], ['embedded tables'], ['cargo test'], ['cargo test matrix'], ['gate'], ['evidence'], ['cargo build', *BUILD],
                     ['driver', '--side-by-side', '--slot-held', '--binary', str(binary),
                      '--out', str(self.evidence / 'terminal-width')]])
                 self.assertEqual(binary.read_text(encoding='utf-8'), 'fresh')
@@ -536,9 +545,9 @@ class CheckPhase(unittest.TestCase):
     def test_t07s4b2c_phase_waits_for_every_earlier_gate(self):
         cases = (({'tests_exit': 101}, 101, 'cargo test', None),
                  ({'matrix_exit': 101}, 101, 'cargo test matrix', None),
-                 ({'drop_variant': True}, 1, 'gate',
+                 ({'drop_variant': True}, 1, 'evidence',
                   'tui_matrix: ssh-tmux (tmux mouse on): no finished-variant record'),
-                 ({'all_ignored': True}, 3, 'gate',
+                 ({'all_ignored': True}, 3, 'evidence',
                   'NO_TESTS: the tui-pty check passed 0 executed tests; an empty or all-ignored suite is not evidence.'))
         for plan, expected, last, line in cases:
             with self.subTest(plan=plan):
@@ -615,6 +624,14 @@ note('gate')
 # An all-ignored suite never passes the real gate, so the NO_TESTS case answers for it.
 if not plan.get('all_ignored'):
     runpy.run_path(str(Path(__file__).with_name('real_gate.py')), run_name='__main__')
+'''
+
+FAKE_EVIDENCE = r'''
+note('evidence')
+assert args[:4] == ['--check', 'tui-pty', '--evidence', os.environ['HOH_EVIDENCE_DIR']]
+assert len(args) == 8 and args[4::2] == ['--log', '--log']
+assert 'test_001_01' in Path(args[5]).read_text() and 'test_015_01' in Path(args[7]).read_text()
+sys.exit(plan.get('evidence_exit', 0))
 '''
 
 FAKE_DRIVER = r'''

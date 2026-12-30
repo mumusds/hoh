@@ -5,6 +5,7 @@
 //! after ratatui's absolute MoveTo says where hoh put it, not how wide the cluster is.
 
 use super::corpus::Cell;
+use super::evidence::{self, assert_eq, fail_if, fail_ne};
 use super::pictures::{self, Anew, in_time, to_the_end, until};
 use super::tables::{
     Item, Pieces, cut, docs_paragraph, picked, pieces, scalars, text_of, ui_glyphs, wrapped,
@@ -35,6 +36,8 @@ pub(super) const QUIET: Duration = Duration::from_millis(120);
 /// The screens at one settled moment: the outer terminal, and on a tmux path the pane.
 pub(super) struct Look {
     screen: vt100::Screen,
+    /// Only during the real observation. The same judge also runs on damaged copies.
+    recording: bool,
     pub(super) pane: Option<Vec<String>>,
     /// The bytes and the sizes it was made of.
     pub(super) at: usize,
@@ -170,6 +173,7 @@ impl Eyes {
     pub(super) fn look(&self, pane: Option<Vec<String>>) -> Look {
         Look {
             screen: self.parser.screen().clone(),
+            recording: false,
             pane,
             at: self.fed,
             sized: self.sized,
@@ -196,6 +200,24 @@ impl Eyes {
 }
 
 impl Look {
+    fn check(&mut self, what: &str, judge: &Judge) -> Result<(), String> {
+        self.recording = evidence::recording("TEST-015-01");
+        if self.recording {
+            evidence::file(
+                "look.json",
+                serde_json::json!({
+                    "what": what, "offset": self.at, "size": self.size(),
+                    "outer": super::cells(&self.screen), "pane": self.pane
+                })
+                .to_string(),
+            );
+        }
+        let result = judge(self);
+        self.recording = false;
+        evidence::compared(what, &result, &Ok::<(), String>(()), result.is_ok());
+        result
+    }
+
     pub(super) fn size(&self) -> (u16, u16) {
         let (rows, cols) = self.screen.size();
         (rows.get(), cols.get())
@@ -228,7 +250,16 @@ impl Look {
         let (at, end) = (screen.cursor_position(), x + item.span);
         let cells: Vec<Cell> = (x..end).map(|x| Cell::at(screen, y, x)).collect();
         let wide = |two: &[Cell]| matches!(two, [Cell::Wide(_), Cell::Rest]);
-        if at != (y, end) || !cells.chunks(2).all(wide) || !holds(&cells, &pieces(&item.text)) {
+        let due = pieces(&item.text);
+        let fits = cells.chunks(2).all(wide) && holds(&cells, &due);
+        evidence::compared("printed cluster cells", &cells, &due, fits);
+        evidence::compared(
+            "cursor immediately after print",
+            &at,
+            &(y, end),
+            at == (y, end),
+        );
+        if at != (y, end) || !fits {
             return Err(format!(
                 "behind {item:?} printed at {:?} the cursor is at {at:?}, the cells are {cells:?}",
                 (y, x)
@@ -466,6 +497,9 @@ pub(super) fn judge(look: &Look, want: &[Row], cursor: Option<(u16, u16)>) -> Re
             Row::Counts(due) => (uncounted(&got) == uncounted(due), due.clone()),
             Row::Own => (true, got.clone()),
         };
+        if look.recording && !matches!(row, Row::Own) {
+            evidence::compared("outer row and spans", &(y, &got), &(y, &text), fits);
+        }
         let computed = match row {
             Row::Is(_) => true,
             Row::As(other, at) => other.computed.borrow().contains(at),
@@ -488,13 +522,19 @@ pub(super) fn judge(look: &Look, want: &[Row], cursor: Option<(u16, u16)>) -> Re
             Row::Counts(..) => uncounted(got) == uncounted(&text),
             _ => got.trim_end_matches(' ') == text.trim_end_matches(' '),
         };
+        if look.recording {
+            evidence::compared("pane row", &(y, got), &(y, &text), fits);
+        }
         if !fits {
             wrong.push(format!("pane row {y} must be {text:?}, is {got:?}"));
         }
     }
     wrong.extend(asked(look, &known));
-    if look.cursor() != cursor {
-        let is = look.cursor();
+    let is = look.cursor();
+    if look.recording {
+        evidence::compared("outer cursor", &is, &cursor, is == cursor);
+    }
+    if is != cursor {
         wrong.push(format!("the cursor must be at {cursor:?}, is at {is:?}"));
     }
     if wrong.is_empty() {
@@ -579,9 +619,11 @@ impl Seat {
     fn close(&mut self) -> R {
         let changes = self.eyes.sizes.len() - 1;
         let judged = self.judged.len();
-        if judged != changes {
-            return Err(format!("{changes} changes of size, {judged} judged").into());
-        }
+        fail_ne!(
+            judged,
+            changes,
+            format!("{changes} changes of size, {judged} judged")
+        );
         in_time("the end", WAIT, |_| self.client.close())?;
         pictures::the_rest(&|| self.own(), &self.judged, Instant::now() + WAIT)
     }
@@ -605,12 +647,20 @@ impl Seat {
         let end = Instant::now() + WAIT;
         let look = self.eyes.rest(&|| client.pty.output(), &pane, &there, end);
         let mut look = look.map_err(|e| format!("{what}: {e}"))?;
-        judge(&look).map_err(|e| format!("{what}: {e}"))?;
+        look.check(what, judge)
+            .map_err(|e| format!("{what}: {e}"))?;
         // The first behind a change of size: what hoh drew before the output came to rest (S3-30).
         if let Some(from) = self.changed.take() {
             let since = self.since.ok_or("no look before the change of size")?;
             let anew = pictures::judged(&|| self.own(), (from, since), &look, judge, end);
+            evidence::compared(
+                "first redraw after resize",
+                &anew.is_ok(),
+                &true,
+                anew.is_ok(),
+            );
             let anew = anew.map_err(|e| format!("{what}: {e}"))?;
+            evidence::file("redraw.pty.bin", anew.bytes.as_slice());
             self.judged.push((from, from + anew.bytes.len()));
             look.anew = Some(Rc::new(anew));
         }
@@ -625,8 +675,8 @@ impl Seat {
         there: impl Fn(&Look) -> bool,
         judge: &Judge,
     ) -> R<Look> {
+        let sql = "SELECT seq, kind, payload_json FROM events ORDER BY seq";
         let there = |look: &Look| {
-            let sql = "SELECT seq, kind, payload_json FROM events ORDER BY seq";
             let Ok(events) = fixture.world.rows(sql) else {
                 return false;
             };
@@ -634,6 +684,7 @@ impl Seat {
             there(look) && look.follows()
         };
         let look = self.look(what, there, judge)?;
+        evidence::rows(sql, &look.events.borrow());
         self.since = look.events.borrow().last().and_then(|e| e["seq"].as_u64());
         Ok(look)
     }
@@ -646,6 +697,7 @@ impl Seat {
 
     /// Give the terminal, and on a tmux path the pane, another size from the next byte on.
     fn resize(&mut self, rows: u16, cols: u16) -> R {
+        evidence::action(format!("resize to {cols}x{rows}"));
         if let Some(sup) = &self.client.supervision {
             // `latest` would give the pane its first size back with the client's next SIGWINCH.
             sup.tmux(&["set-option", "-w", "-t", "s3b:0", "window-size", "manual"])?;
@@ -727,18 +779,21 @@ impl Seat {
         let wrong = self
             .eyes
             .altered(&stream, look, &format!("\x1b7{outer}\x1b8"))?;
-        if judge(&wrong).is_ok() {
-            return Err(format!("accepted with {outer:?} on it:\n{wrong}").into());
-        }
+        fail_if!(
+            judge(&wrong).is_ok(),
+            format!("accepted with {outer:?} on it:\n{wrong}")
+        );
         let mut wrong = self.eyes.altered(&stream, look, "")?;
         judge(&wrong).map_err(|e| format!("the look itself, made again: {e}"))?;
         if let Some(pane) = &mut wrong.pane {
             let row = pane.iter_mut().find(|row| row.contains(old));
             let row = row.ok_or_else(|| format!("no {old:?} in the pane"))?;
             *row = row.replacen(old, new, 1);
-            if judge(&wrong).is_ok() {
-                return Err(format!("accepted with {new:?} for {old:?} in the pane").into());
-            }
+            let accepts_pane = judge(&wrong).is_ok();
+            fail_if!(
+                accepts_pane,
+                format!("accepted with {new:?} for {old:?} in the pane")
+            );
         }
         Ok(())
     }
@@ -1193,12 +1248,14 @@ fn submit_bytes(idle: Option<Duration>) -> R<Duration> {
     })?;
     let took = key.elapsed();
     exported(&exports, Some((&file, original.as_bytes())))?;
-    if !copied_since(&opened, &seat.client.pty.output())? {
-        return Err("a receipt is not found in the bytes".into());
-    }
-    if list(&done, "> ", &open).is_ok() || list(&opened, "> ", &copied).is_ok() {
-        return Err("the receipt makes no difference to the judge".into());
-    }
+    fail_if!(
+        !copied_since(&opened, &seat.client.pty.output())?,
+        "a receipt is not found in the bytes"
+    );
+    fail_if!(
+        list(&done, "> ", &open).is_ok() || list(&opened, "> ", &copied).is_ok(),
+        "the receipt makes no difference to the judge"
+    );
     let path = transport::active_kind().id();
     eprintln!("S3_CAPTURE submit {path} y {block} sha256 {sha} after {took:?}");
     seat.close()?;
@@ -1242,9 +1299,11 @@ fn exported(dir: &Path, want: Option<(&str, &[u8])>) -> R {
         .iter()
         .map(|(name, bytes)| (name.into(), bytes.to_vec()))
         .collect();
-    if found != due {
-        return Err(format!("the exports are {found:?}, due are {due:?}").into());
-    }
+    fail_ne!(
+        found,
+        due,
+        format!("the exports are {found:?}, due are {due:?}")
+    );
     Ok(())
 }
 
@@ -1496,19 +1555,31 @@ fn retained(panic: bool) -> R {
     };
     let before = std::fs::read_to_string(dir.join("stty-before"))?;
     let after = std::fs::read_to_string(dir.join("stty-after"))?;
-    judge_stty(&before, &after)?;
+    let restored = judge_stty(&before, &after);
+    evidence::compared(
+        "stty while wrapper lives",
+        &after.trim(),
+        &before.trim(),
+        restored.is_ok(),
+    );
+    restored?;
     let status = std::fs::read_to_string(dir.join("shell-status"))?;
-    if status.trim() != code.to_string() {
-        return Err(format!("the shell saw status {status:?}, expected {code}").into());
-    }
-    modes(&own)?;
+    fail_ne!(
+        status.trim(),
+        code.to_string(),
+        format!("the shell saw status {status:?}, expected {code}")
+    );
+    evidence::file("application.pty.bin", own.as_slice());
+    let paired = modes(&own);
+    evidence::compared("mode pairs", &paired, &Ok::<(), String>(()), paired.is_ok());
+    paired?;
     let pane = (SENTINEL_AFTER, "S3SENTINEL-AFTER S3SENTINEL-AFTER");
     seat.refuses(&waiting, "\x1b[1;1H|", pane, &shell)?;
 
     release.now()?;
     seat.finish(code)?;
     seat.eyes.feed(&seat.client.pty.output())?;
-    let last = seat.eyes.look(None);
+    let mut last = seat.eyes.look(None);
     let left = |look: &Look| {
         all_off(&look.screen)?;
         match tmux {
@@ -1516,7 +1587,7 @@ fn retained(panic: bool) -> R {
             false => shell(look),
         }
     };
-    left(&last)?;
+    last.check("outer terminal after wrapper exit", &left)?;
     for on in [
         "\x1b[?1049h",
         "\x1b[?2004h",
@@ -1555,6 +1626,13 @@ fn said_only(look: &Look, lines: &[&str]) -> Result<(), String> {
 }
 
 pub(crate) fn run(clause: &str) -> R {
+    let kept = evidence::case(
+        "TEST-015-01",
+        transport::active_kind().id(),
+        clause,
+        "product",
+    );
+    evidence::input(clause);
     let started = Instant::now();
     let result = match clause {
         "docs03" => docs(),
@@ -1571,7 +1649,9 @@ pub(crate) fn run(clause: &str) -> R {
         transport::active_kind().id(),
         started.elapsed().as_secs_f64()
     );
-    result
+    result?;
+    kept.done()?;
+    Ok(())
 }
 
 // ---- Permanent negatives: they pass when a clause's own judge refuses, and open no PTY.

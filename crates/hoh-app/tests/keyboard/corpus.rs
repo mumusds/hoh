@@ -25,8 +25,8 @@
 //! Every wide, verbatim item appears twice in its frame. Its second copy ends at the screen edge. Its ruler is a
 //! separate canvas slot at the beginning of the following row, before any interior slot (CR048-001).
 
-use super::WAIT;
 use super::transport::{self, Kind, Launched, Slave};
+use super::{WAIT, evidence};
 use crate::pty::R;
 use hoh_width_oracle::{IndependentVerdict, RawCommittedTable, verdict};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -1374,6 +1374,8 @@ struct Outcome {
     drawn_rulers: usize,
     asked: usize,
     answered: usize,
+    /// Raw replies in wire order, including any late bytes after the first frame.
+    answers: Vec<u8>,
     samples: Vec<Value>,
     /// The first [`SHOWN`] frames with a finding: hoh's bytes, the reports, the terminal's bytes and both screens.
     wrong: Vec<Value>,
@@ -1394,8 +1396,12 @@ fn run(
     let mut session = Session::open(&list(drawn.iter().map(Vec::as_slice))?, COLUMNS)?;
     let mut out = Outcome::default();
     let mut before = Before::first();
+    let recording = evidence::recording("TEST-015-01");
     let late = |n: usize, late: &str, out: &mut Outcome| {
         if !late.is_empty() {
+            if recording {
+                out.answers.extend_from_slice(late.as_bytes());
+            }
             let what = format!("more than the reports asked for came back: {late:?}");
             out.findings.push((n, Finding { key: None, what }));
         }
@@ -1416,6 +1422,9 @@ fn run(
         let (mut record, rest) = session.frame(n)?;
         if n > 0 {
             late(n - 1, &rest, &mut out);
+        }
+        if recording {
+            out.answers.extend_from_slice(record.reports.as_bytes());
         }
         if fault(n) == Some(Fault::Received) {
             session.wire.received.push(b' ');
@@ -1641,7 +1650,12 @@ fn kinds() -> R<[Item; 5]> {
 /// The whole corpus on the active path, recorded for the gate.
 pub(crate) fn run_corpus() -> R {
     let path = transport::active_kind().id();
+    let kept = evidence::case("TEST-015-01", path, "corpus", "product");
     let Corpus { items, seconds } = corpus()?;
+    evidence::input(format!(
+        "terminal-width/corpus.json: {} items at {COLUMNS}x{ROWS}",
+        items.len()
+    ));
     let kinds = kinds()?;
     let samples: Vec<&str> = kinds.iter().map(|i| i.key.as_str()).collect();
     let started = Instant::now();
@@ -1668,6 +1682,10 @@ pub(crate) fn run_corpus() -> R {
         .iter()
         .map(|frame| frame.iter().map(Slot::of).collect())
         .collect();
+    evidence::action(format!(
+        "draw {} frames and compare heads, terminal replies, cells and cursors",
+        expected.len()
+    ));
     let out = run(
         &expected,
         &drawn,
@@ -1679,7 +1697,7 @@ pub(crate) fn run_corpus() -> R {
     let unique: BTreeSet<&String> = out.judged.iter().collect();
     let status = std::fs::read_to_string("/proc/self/status")?;
     let own_peak = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
-    transport::record_width(&json!({
+    let counts = json!({
         "path": path, "wrong_frames": out.wrong,
         "corpus": {
             "items": items.len(),
@@ -1703,15 +1721,38 @@ pub(crate) fn run_corpus() -> R {
         "hoh_vmhwm_kib": out.peak_kib,
         "test_vmhwm": own_peak.map(str::trim),
         "samples": out.samples,
-    }))?;
+    });
+    if evidence::recording("TEST-015-01") {
+        // Keep the complete list, even on a failed run. Only the expensive frame
+        // captures and the human-readable diagnostic are limited to SHOWN.
+        let problems: Vec<_> = out
+            .findings
+            .iter()
+            .map(|(frame, finding)| json!({"frame":frame, "key":finding.of(), "what":finding.what}))
+            .collect();
+        evidence::file("corpus.json", counts.to_string());
+        evidence::file("findings.json", serde_json::to_vec(&problems)?);
+        // The recorder hashes the actual replies, so the digest can be checked again.
+        evidence::file("answers.pty.bin", out.answers);
+    }
+    transport::record_width(&counts)?;
+    evidence::compared("findings", &out.findings.len(), &0, out.findings.is_empty());
     if !out.findings.is_empty() {
         return Err(say(path, &out.findings).into());
     }
-    accounted(items, &out.judged)?;
-    accounted(&wide, &out.edges)?;
-    assert_eq!(out.drawn, items.len());
-    assert_eq!(out.drawn_edges, wide.len());
-    assert_eq!(out.drawn_rulers, wide.len());
+    for (what, corpus, judged) in [
+        ("each item once", items.as_slice(), &out.judged),
+        ("each exact fit once", wide.as_slice(), &out.edges),
+    ] {
+        let result = accounted(corpus, judged);
+        evidence::compared(what, &result, &Ok::<(), String>(()), result.is_ok());
+        result?;
+    }
+    evidence::assert_eq!(out.answered, out.asked);
+    evidence::assert_eq!(out.drawn, items.len());
+    evidence::assert_eq!(out.drawn_edges, wide.len());
+    evidence::assert_eq!(out.drawn_rulers, wide.len());
+    kept.done()?;
     Ok(())
 }
 
@@ -2126,7 +2167,7 @@ pub(crate) mod table_cases {
     //! table set draw the same neighbour and target, first alone, then with a ruler,
     //! under the committed intersection and the deliberately disagreeing one.
 
-    use super::super::width::proof::Proof;
+    use super::super::{evidence, width::Checks};
     use super::{COLUMNS, Cell, R, Record, Session, fixtures, reports, runs, source, transport};
     use hoh_width_oracle::{
         IndepCaseResult, IndepCaseResults, IndependentVerdict, RawCommittedTable,
@@ -2321,30 +2362,35 @@ pub(crate) mod table_cases {
         let path = transport::active_kind().id();
         let mut done = Vec::new();
         for (i, (name, target)) in CASES.into_iter().enumerate() {
+            let kept = evidence::case("TEST-015-01", path, name, "product");
+            for given in [NEIGHBOUR, target, "tables.json"] {
+                evidence::input(given);
+            }
             let mut check = Comparison::default();
-            for j in 0..4 {
+            for (j, action) in [
+                "committed",
+                "committed with ruler",
+                "synthetic",
+                "synthetic with ruler",
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let n = 4 * i + j;
+                evidence::action(action);
                 let (record, late) = session.frame(n)?;
-                check.proof.frame(n);
-                check.proof.equal("no late reports", json!(""), json!(late));
+                check.checks.frame(n);
+                check
+                    .checks
+                    .equal("no late reports", json!(""), json!(late));
                 check.frame(&mut session, &record, n, target, j >= 2, j % 2 == 1)?;
                 session.step()?;
             }
-            check.proof.finish(
-                path,
-                name,
-                json!([NEIGHBOUR, target, "tables.json"]),
-                &[
-                    "committed",
-                    "committed with ruler",
-                    "synthetic",
-                    "synthetic with ruler",
-                ],
-                &[
-                    ("tables.json", &sets[i]),
-                    ("frames.json", &json!(check.raw)),
-                ],
-            )?;
+            check.checks.verify(&[
+                ("tables.json", &sets[i]),
+                ("frames.json", &json!(check.raw)),
+            ])?;
+            kept.done()?;
             done.push(name);
         }
         assert_eq!(session.close()?, "");
@@ -2353,7 +2399,7 @@ pub(crate) mod table_cases {
 
     #[derive(Default)]
     struct Comparison {
-        proof: Proof,
+        checks: Checks,
         raw: Vec<Value>,
     }
 
@@ -2392,7 +2438,7 @@ pub(crate) mod table_cases {
             };
             let text = format!("{NEIGHBOUR}{shown}{mark}");
             let end = X + heads.iter().map(|(_, span)| span).sum::<u16>();
-            self.proof.equal(
+            self.checks.equal(
                 "canvas heads and spans",
                 json!([(row, X, &heads)]),
                 json!(record.heads),
@@ -2407,7 +2453,7 @@ pub(crate) mod table_cases {
                     expected.push((row, end - 1, "|".into()));
                 }
             }
-            self.proof
+            self.checks
                 .equal("application PTY runs", json!(expected), json!(written));
             let mut after = vec![(row, X + 2), (row, end)];
             if ruler && !negative {
@@ -2416,9 +2462,9 @@ pub(crate) mod table_cases {
             let answers = reports(&record.reports)?;
             let asked =
                 record.clear.matches(super::ASK).count() + record.items.matches(super::ASK).count();
-            self.proof
+            self.checks
                 .equal("DSR count", json!(asked), json!(answers.len()));
-            self.proof.equal(
+            self.checks.equal(
                 "DSR after each run",
                 json!(after),
                 json!(answers.get(record.clear.matches(super::ASK).count() + 1..)),
@@ -2449,17 +2495,17 @@ pub(crate) mod table_cases {
                 }
                 x += usize::from(*span);
             }
-            self.proof.equal(
+            self.checks.equal(
                 "outer cells",
                 json!(want),
                 json!(cells.iter().map(held).collect::<Vec<_>>()),
             );
-            self.proof.equal(
+            self.checks.equal(
                 "outer cursor",
                 json!([row, end]),
                 json!(screen.cursor_position()),
             );
-            self.proof
+            self.checks
                 .equal("full-screen redraws", json!(0), json!(session.redrawn()));
             let pane = session.pane()?;
             let mut cursor = None;
@@ -2476,7 +2522,7 @@ pub(crate) mod table_cases {
                     "s3b:0.0",
                     "#{cursor_y} #{cursor_x}",
                 ])?;
-                self.proof.equal(
+                self.checks.equal(
                     "pane cursor",
                     json!(format!("{row} {end}")),
                     json!(cursor.as_deref().map(str::trim)),
@@ -2485,7 +2531,7 @@ pub(crate) mod table_cases {
                     .as_ref()
                     .and_then(|r| r.get(usize::from(row)))
                     .ok_or("pane row")?;
-                self.proof.equal(
+                self.checks.equal(
                     "pane cells",
                     json!(format!("{}{text}", " ".repeat(X.into()))),
                     json!(line.trim_end_matches(' ')),
@@ -2493,13 +2539,13 @@ pub(crate) mod table_cases {
                 // capture-pane -N retains initialized blanks, up to the last
                 // allocated cell. Its allocation size is not the pane width.
                 let blanks = line.len() - line.trim_end_matches(' ').len();
-                self.proof.equal(
+                self.checks.equal(
                     "pane trailing cells fit the row",
                     json!(true),
                     json!(blanks <= usize::from(COLUMNS - end)),
                 );
             } else {
-                self.proof.equal(
+                self.checks.equal(
                     "bytes received",
                     json!(format!("{}{}", record.clear, record.items).as_bytes()),
                     json!(session.wire.received),

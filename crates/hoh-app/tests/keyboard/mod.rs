@@ -783,14 +783,20 @@ impl Client {
     /// first send, not just the host's DB commit, before typing the second body.
     fn wait_draft(&self, expected: &str) -> R {
         let end = Instant::now() + WAIT;
-        while self.draft()? != expected {
+        loop {
+            let draft = self.draft()?;
+            let settled = draft == expected;
+            // Record the deadline condition even if the first read already matched.
             assert!(
-                Instant::now() < end,
+                settled || Instant::now() < end,
                 "client did not settle its accepted draft"
             );
+            if settled {
+                evidence::compared("settled draft", &draft, expected, settled);
+                return Ok(());
+            }
             std::thread::yield_now();
         }
-        Ok(())
     }
 
     /// Binding is on the draw thread before its worker can POST. This closes the window where
