@@ -467,12 +467,13 @@ fn test_013_01_range_every_order_of_pages_reloads_and_lost_answers() -> R {
 }
 
 /// A connection that is lost while a range is asked for refuses nothing: the range is asked for again, and what the
-/// host then says is what is shown (T06RNG-R-101).
+/// host then says is what is shown (T06RNG-R-101). So does a host that came back with another token (T06RNG-R-150).
 #[test]
 fn test_013_01_range_is_asked_for_again_after_a_lost_connection() {
     for lost in [
         "UNREACHABLE: the host did not answer: connection reset",
         "HTTP 503 DB_BUSY: database is busy",
+        "HTTP 403 FORBIDDEN: the token is not the one of this host",
         "Timeline: worker unavailable",
     ] {
         let (_dir, mut app) = load(9);
