@@ -48,6 +48,8 @@ pub(in crate::tui) struct Bookmark {
     /// The newest version of the block that this client has seen, whether or not its event is still in the window.
     pub(in crate::tui) version: u64,
     expanded: bool,
+    /// Its first row was on the screen at the end of the pane, over the events up to this one (V8).
+    seen: Option<i64>,
 }
 
 /// What the answer to the exact read of the bookmark's event says (T04PRE-R-103).
@@ -502,9 +504,33 @@ impl App {
                 base,
                 version,
                 expanded: self.blocks.is_expanded(&anchor.block_id),
+                seen: self.shown_at_end(&anchor.block_id),
                 anchor,
             });
         }
+    }
+
+    /// The first row of the block `id` is on the screen at the end of the list, or was when another view or a fullscreen
+    /// block came over it. The newest event that is known.
+    fn shown_at_end(&self, id: &str) -> Option<i64> {
+        let painted = self.painted.borrow();
+        let end = self.body_scroll == 0 && painted.at_end && !self.let_go;
+        let shown = painted.back.as_deref() == Some(id) || painted.above(id).is_some();
+        let newest = self.transcript.entries.last_key_value();
+        (end && shown).then(|| newest.map_or(0, |(seq, _)| *seq))
+    }
+
+    /// The bookmark's block is known again: it is selected as it was. When its first row was on the screen at the end of
+    /// the pane, it is there. Events that came meanwhile are new rows for a pane that follows them; the keys in the list
+    /// pin it over them (V7).
+    fn bring_back_in_place(&mut self, mark: &Bookmark) {
+        self.blocks.restore(&mark.anchor, mark.base, mark.expanded);
+        let Some(last) = mark.seen else { return };
+        let pinned = self.stack.contains(&Layer::Body);
+        let newer = self.transcript.entries.range(last + 1..);
+        let newer = newer.map(|(_, e)| e.rows.start).min();
+        let next = newer.filter(|_| !pinned).unwrap_or(self.next_row);
+        self.block_at_end(&mark.anchor.block_id, next);
     }
 
     /// What the readers saw is taken: in each round where the bookmark is judged ([`Self::bookmark_ends`]), and before
@@ -573,7 +599,7 @@ impl App {
         let Some((mark, _)) = self.bookmark_ends(note, None) else {
             return false;
         };
-        self.blocks.restore(&mark.anchor, mark.base, mark.expanded);
+        self.bring_back_in_place(&mark);
         true
     }
 
@@ -597,7 +623,7 @@ impl App {
         let judged = (!matches!(found, Found::NoAnswer)).then_some(asked);
         match (self.bookmark_ends(note, judged), found) {
             (Some((mark, true)), _) => {
-                self.blocks.restore(&mark.anchor, mark.base, mark.expanded);
+                self.bring_back_in_place(&mark);
                 None
             }
             (Some((mark, false)), Found::Block(event)) => {
@@ -882,6 +908,74 @@ impl App {
         }
     }
 
+    /// The rows of the transcript from `next` on, that end the document.
+    pub(super) fn rows_since(&self, owners: &viewport::Owners, next: u64) -> usize {
+        let mut appended = 0;
+        for (i, rows) in owners.events() {
+            if self.messages[i].id < next {
+                appended = 0;
+            } else {
+                appended += rows.len();
+            }
+        }
+        appended
+    }
+
+    /// The selected block whose first row the next frame at the end of the list keeps in its window (V8): the last one
+    /// had it there, and the rows of new events, which move the window by `moved`, do not push it out.
+    pub(super) fn kept_block(&self, painted: &Painted, moved: usize) -> Option<&str> {
+        let listed = self.view == View::Workspace && !self.timeline_active() && !self.covered();
+        if !listed || self.let_go || !painted.at_end || painted.size != self.drawn.get() {
+            return None;
+        }
+        let id = self.blocks.anchor()?.block_id.as_str();
+        let above = if painted.back.as_deref() == Some(id) {
+            0
+        } else {
+            painted.above(id)?
+        };
+        (above >= moved).then_some(id)
+    }
+
+    /// The list was painted: what the next frame keeps is judged on this one.
+    pub(super) fn note_painted(&self) {
+        let frame = self.frame_body.borrow();
+        let listed = self.view == View::Workspace && !self.timeline_active() && !self.covered();
+        if !listed || frame.reveal.room == 0 {
+            return;
+        }
+        let mut painted = self.painted.borrow_mut();
+        // Rows that a pinned window left below it are new for the pane that goes on without the pin.
+        let below = frame.reveal.pinned && frame.reveal.from_end > 0;
+        let next_row = if below {
+            painted.next_row
+        } else {
+            self.next_row
+        };
+        *painted = Painted {
+            at_end: self.body_scroll == 0,
+            size: self.drawn.get(),
+            doc: frame.doc_len,
+            from_end: frame.reveal.from_end,
+            room: frame.reveal.room,
+            owners: frame.reveal.owners.clone(),
+            order: frame.reveal.order,
+            next_row,
+            back: None,
+        };
+    }
+
+    /// The end of the pane shows the first row of the block `id`, as if it was painted there before the row `next_row`.
+    pub(super) fn block_at_end(&mut self, id: &str, next_row: u64) {
+        *self.painted.get_mut() = Painted {
+            at_end: true,
+            size: self.drawn.get(),
+            next_row,
+            back: Some(id.to_owned()),
+            ..Painted::default()
+        };
+    }
+
     /// The settled texts (their exchanges) with a row on the screen.
     fn texts_in(&self, pane: &Laid) -> Vec<usize> {
         let end = pane.doc_len.saturating_sub(pane.reveal.from_end);
@@ -1146,6 +1240,7 @@ impl App {
     pub(super) fn select_block(&mut self, id: &str) {
         let before = self.blocks.anchored();
         self.blocks.select(id);
+        self.let_go = false;
         if self.blocks.anchored() != before {
             self.end_opening();
         }

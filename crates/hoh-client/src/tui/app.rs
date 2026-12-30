@@ -543,9 +543,38 @@ struct Reveal {
     /// Rows above the dialogue (e.g. older input states) are not part
     /// of the distance to the oldest loaded Run event.
     before_dialogue: usize,
+    /// The selection pinned this window over new transcript rows (V7).
+    pinned: bool,
     /// The block whose notice this frame drew under its first row (S5AF2-R-200): a notice of another block is one row
     /// the next frame adds.
     noticed: Option<String>,
+}
+
+/// The last painted frame of the Workspace's list, and whether it was at the end of the pane: another view, a
+/// fullscreen block and a layout between two frames leave it as it is (T05-VIEW-1, ADR-041 decision 45).
+#[derive(Debug, Default)]
+struct Painted {
+    at_end: bool,
+    size: (u16, u16),
+    doc: usize,
+    from_end: usize,
+    room: usize,
+    owners: viewport::Owners,
+    order: Option<PageOrder>,
+    /// The rows of the transcript from this one on are new.
+    next_row: u64,
+    /// This block has its first row in the window, whatever `owners` say: the pane went to its end for it, or a
+    /// renewed attachment brought it back.
+    back: Option<String>,
+}
+
+impl Painted {
+    /// How many rows of the window were above the first one of the block `id`, when that was in it.
+    fn above(&self, id: &str) -> Option<usize> {
+        let (first, _) = self.owners.bounds(id)?;
+        let start = self.doc.saturating_sub(self.from_end + self.room);
+        first.checked_sub(start).filter(|above| *above < self.room)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -974,6 +1003,7 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     };
     let mut offset = doc_scroll;
     let mut appended_since = None;
+    let mut pinned = false;
     let mut growth = if doc_scroll == 0 {
         0
     } else {
@@ -988,7 +1018,7 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
             && frame.reveal.room == room
             && (old.prefix, old.inputs, old.extra) == (p, i, extra)
         {
-            let pinned = selected_tail.is_some() && old.selected_tail == selected_tail;
+            pinned = selected_tail.is_some() && old.selected_tail == selected_tail;
             if doc_scroll > 0 || pinned {
                 split = old.split;
             }
@@ -1026,36 +1056,81 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
             selected_tail,
         }),
         before_dialogue: split.older[0] + split.older[1],
+        pinned,
         ..Default::default()
     };
-    let bands = split.bands(groups, extra);
-    let mut base = 0;
-    for (group, range) in &bands {
-        let index = match group {
-            viewport::Source::Prefix => Some(&prefix_index),
-            viewport::Source::Dialogue => Some(notices),
-            viewport::Source::Exchange => Some(&exchange_index),
-            viewport::Source::Input => None,
-        };
-        if let Some(index) = index.filter(|_| !range.is_empty()) {
-            laid.reveal.owners.add(base, range.clone(), index);
+    let owners_in = |bands: &[(viewport::Source, std::ops::Range<usize>)]| {
+        let mut owners = viewport::Owners::default();
+        let mut base = 0;
+        for (group, range) in bands {
+            let index = match group {
+                viewport::Source::Prefix => Some(&prefix_index),
+                viewport::Source::Dialogue => Some(notices),
+                viewport::Source::Exchange => Some(&exchange_index),
+                viewport::Source::Input => None,
+            };
+            if let Some(index) = index.filter(|_| !range.is_empty()) {
+                owners.add(base, range.clone(), index);
+            }
+            base += range.len();
         }
-        base += range.len();
-    }
+        owners
+    };
+    let mut bands = split.bands(groups, extra);
+    laid.reveal.owners = owners_in(&bands);
     // A receipt or load can grow the selected block in the same frame
     // as an append. Only the new transcript suffix pins the tail (V7).
+    let mut appended = 0;
     if let Some(next) = appended_since {
-        let mut appended = 0;
-        for (i, rows) in laid.reveal.owners.events() {
-            if app.messages[i].id < next {
-                appended = 0;
-            } else {
-                appended += rows.len();
-            }
-        }
+        appended = app.rows_since(&laid.reveal.owners, next);
         growth = growth.min(appended);
     }
-    let from_end = offset.saturating_add(growth).min(max_from_end);
+    let mut from_end = offset.saturating_add(growth).min(max_from_end);
+    // A growth that is no new row of the transcript moves the selected block's first row up to the top of the window,
+    // never out of it (V8, T05-VIEW-1).
+    let painted = app.painted.borrow();
+    let kept = (main && scroll_from_end == 0 && app.blocks.anchor().is_some())
+        .then(|| {
+            // The new rows, and how many of them move the window: a pin holds it over those the document grew by.
+            let new = app.rows_since(&laid.reveal.owners, painted.next_row);
+            let (new, moved) = if pinned {
+                (appended, appended - growth)
+            } else {
+                (new, new)
+            };
+            app.kept_block(&painted, moved).map(|id| (id, new == 0))
+        })
+        .flatten();
+    let top = |owners: &viewport::Owners| {
+        // Nothing is below the block but rows that came while it was pinned: the follow view shows its end, however
+        // long it is.
+        let (first, last) = owners.bounds(kept.as_ref()?.0)?;
+        let later = app.rows_since(owners, painted.next_row);
+        (last + 1 + later < doc_len).then(|| max_from_end.saturating_sub(first))
+    };
+    if let Some((_, still)) = kept {
+        // Nothing new came: the window goes on from where it was painted.
+        if still {
+            let shrunk = painted.doc.saturating_sub(doc_len);
+            let before = painted.from_end.saturating_sub(shrunk);
+            from_end = from_end.max(before).min(max_from_end);
+        }
+        // What was painted above and below the block stays in that order around it.
+        if from_end.max(top(&laid.reveal.owners).unwrap_or(0)) > 0
+            && let Some(old) = painted.order
+            && painted.room == room
+            && (old.width, old.prefix, old.inputs, old.extra) == (width, p, i, extra)
+            && let Some(order) = &mut laid.reveal.order
+        {
+            order.split = old.split;
+            order.split.align(&prefix_index, notices);
+            laid.reveal.before_dialogue = order.split.older[0] + order.split.older[1];
+            bands = order.split.bands(groups, extra);
+            laid.reveal.owners = owners_in(&bands);
+        }
+    }
+    let held = top(&laid.reveal.owners).unwrap_or(0);
+    drop(painted);
     laid.reveal.from_end = from_end;
     // The measure is complete. The Timeline settles its window and anchor on it here, so each frame lays out the rows
     // of one window, once (decision 13, DC-T08ANC-2 D2a).
@@ -1073,6 +1148,7 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
         laid.reveal.pinned_parent = Some(from_end + question_overflow);
         laid.reveal.from_end = offset;
     }
+    laid.reveal.from_end = laid.reveal.from_end.max(held);
     let end = doc_len.saturating_sub(laid.reveal.from_end);
     let start = end.saturating_sub(room);
     // Prefer the previous page when following the tail. Near the beginning
@@ -2353,6 +2429,9 @@ pub struct App {
     local_seq: u64,
     /// The body laid out for the last frame. Paging reads it; the next frame replaces it.
     frame_body: std::cell::RefCell<FrameBody>,
+    painted: std::cell::RefCell<Painted>,
+    /// The reader went to the end of the pane by a key: no selected block is kept in the window until one is selected.
+    let_go: bool,
     /// Follow-up input-history page queued by body scroll (CTO Q6, not a user exchange).
     pending_inputs_page: Option<InputsPageRequest>,
     /// Every host-bound submission of this shell and its state, oldest first (ADR-041 S4 decisions
@@ -2524,6 +2603,8 @@ impl App {
             latest_id: None,
             local_seq: 0,
             frame_body: std::cell::RefCell::new(FrameBody::default()),
+            painted: Default::default(),
+            let_go: false,
             pending_inputs_page: None,
             submissions: Vec::new(),
             seen_receipts: Vec::new(),
@@ -4145,6 +4226,9 @@ impl App {
         .min(max_from_end);
         if from_end == 0 {
             self.go_to_end();
+            if self.view == View::Workspace {
+                self.block_at_end(block_id, self.next_row);
+            }
         } else {
             self.body_scroll = from_end + overflow;
         }
@@ -5259,6 +5343,14 @@ impl App {
         {
             current = frame.reveal.from_end + frame.reveal.question_overflow;
         }
+        let listed = self.view == View::Workspace && !self.timeline_active();
+        if listed && self.body_scroll == 0 && !self.let_go {
+            // The window that was kept over the end is what the reader pages from (V8).
+            let painted = self.painted.borrow();
+            if painted.at_end && painted.from_end > 0 {
+                current = painted.from_end + frame.reveal.question_overflow;
+            }
+        }
         drop(frame);
         let next = if older {
             current.saturating_add(page)
@@ -5287,6 +5379,7 @@ impl App {
         if self.body_scroll != current {
             self.end_opening();
         }
+        self.let_go |= listed && !older && self.body_scroll == 0;
         self.scroll_doc = doc;
         let near_edge = if older {
             max.saturating_sub(self.body_scroll).saturating_sub(leading) <= page * 2
@@ -5616,6 +5709,7 @@ impl App {
         self.pop_layer(Layer::Slash);
         self.browsing = None;
         self.return_to_end();
+        self.let_go = true;
         match self.history.append(&text) {
             Err(e) => self.note(format!("输入历史未能保存：{e}")),
             Ok(Some(diagnostic)) => self.note(format!("项目状态目录的权限未能收紧：{diagnostic}")),
@@ -5715,6 +5809,7 @@ impl App {
         self.pop_layer(Layer::Slash);
         self.browsing = None;
         self.return_to_end();
+        self.let_go = true;
         self.local_seq = self.local_seq.saturating_add(1);
         let id = format!("local-{}", self.local_seq);
         let command = raw.trim().to_owned();
@@ -7563,6 +7658,7 @@ impl App {
         let mut planned = self.plan_frame(area);
         planned.reveal.noticed = self.blocks.notice_named().map(str::to_owned);
         *self.frame_body.borrow_mut() = planned;
+        self.note_painted();
         let class = self.frame_body.borrow().class;
         match class {
             FrameClass::Tiny => self.paint_tiny(frame),
