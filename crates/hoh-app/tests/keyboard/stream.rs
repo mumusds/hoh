@@ -5,6 +5,7 @@
 //! (this module also compiles inside `tui_matrix`, which does not run the wrappers).
 
 use super::R;
+use super::evidence::{self, assert, assert_eq};
 
 /// One forbidden sequence. `params` is the CSI parameter bytes only, never an environment value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,44 +154,73 @@ fn csi(final_byte: u8, params: &str) -> Vec<u8> {
 }
 
 fn assert_refused(bytes: &[u8]) {
+    evidence::bytes_action("a stream", bytes);
     assert!(check(bytes).is_err(), "expected a refusal, got Ok");
 }
 
 fn assert_allowed(bytes: &[u8]) {
-    check(bytes).unwrap_or_else(|violation| panic!("allowed sequence refused: {violation}"));
+    evidence::bytes_action("a stream", bytes);
+    let refused = check(bytes).err().map(|violation| violation.to_string());
+    assert_eq!(refused, None, "allowed sequence refused");
 }
 
 pub(crate) fn test_016_01_stream_refuses_sgr_38_5_6_semicolon() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "stream-rule",
+        "refuses_sgr_38_5_6_semicolon",
+        "fixture",
+    );
     assert_refused(&csi(b'm', "38;5;6"));
-    Ok(())
+    Ok(case.done()?)
 }
 
 pub(crate) fn test_016_01_stream_refuses_sgr_38_5_6_colon() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "stream-rule",
+        "refuses_sgr_38_5_6_colon",
+        "fixture",
+    );
     assert_refused(&csi(b'm', "38:5:6"));
-    Ok(())
+    Ok(case.done()?)
 }
 
 pub(crate) fn test_016_01_stream_refuses_sgr_90() -> R {
+    let case = evidence::case("TEST-016-01", "stream-rule", "refuses_sgr_90", "fixture");
     assert_refused(&csi(b'm', "90"));
-    Ok(())
+    Ok(case.done()?)
 }
 
 pub(crate) fn test_016_01_stream_refuses_sgr_100() -> R {
+    let case = evidence::case("TEST-016-01", "stream-rule", "refuses_sgr_100", "fixture");
     assert_refused(&csi(b'm', "100"));
-    Ok(())
+    Ok(case.done()?)
 }
 
 pub(crate) fn test_016_01_stream_refuses_select_then_reset() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "stream-rule",
+        "refuses_select_then_reset",
+        "fixture",
+    );
     let mut bytes = csi(b'm', "31");
     bytes.extend(csi(b'm', "0"));
     assert_refused(&bytes);
     let mut empty_reset = csi(b'm', "38;5;6");
     empty_reset.extend(csi(b'm', ""));
     assert_refused(&empty_reset);
-    Ok(())
+    Ok(case.done()?)
 }
 
 pub(crate) fn test_016_01_stream_refuses_every_other_colour_sgr_and_mouse_enable() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "stream-rule",
+        "refuses_every_other_colour_sgr_and_mouse_enable",
+        "fixture",
+    );
     for number in 0u16..=107 {
         let colour = (30..=38).contains(&number)
             || (40..=48).contains(&number)
@@ -226,10 +256,16 @@ pub(crate) fn test_016_01_stream_refuses_every_other_colour_sgr_and_mouse_enable
     let mut enable_then_disable = csi(b'h', "?1000");
     enable_then_disable.extend(csi(b'l', "?1000"));
     assert_refused(&enable_then_disable);
-    Ok(())
+    Ok(case.done()?)
 }
 
 pub(crate) fn test_016_01_stream_allows_reset_noncolour_mouse_disable_and_osc() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "stream-rule",
+        "allows_reset_noncolour_mouse_disable_and_osc",
+        "fixture",
+    );
     for params in [
         "", "0", "39", "49", "59", "1", "22", "7", "27", "1;22", "7;27", "0;1;22",
     ] {
@@ -259,5 +295,5 @@ pub(crate) fn test_016_01_stream_allows_reset_noncolour_mouse_disable_and_osc() 
     assert_allowed(&osc);
     assert_allowed(b"\x1b[31");
     assert_allowed(b"\x1b[?1000");
-    Ok(())
+    Ok(case.done()?)
 }

@@ -5,13 +5,14 @@
 //! 160 or more, ADR-041), and narrows it back. Each test checks its whole byte stream with S3a's helper (decision 80)
 //! and closes its client through `Client::close` (the stty check).
 //!
-//! Record format (one JSON object per action, kept in the test and written to `HOH_S1_EVIDENCE/<label>/records.jsonl`
-//! when that directory is given): `id`, `via` (`key <name>` or `palette row <n>`), `state` (the precondition in which
+//! Record format (one JSON object per action, `action.json` beside the action's own record, evidence.rs, which has the
+//! terminal's screens before and after it): `id`, `via` (`key <name>` or `palette row <n>`), `state` (the precondition in which
 //! the action has an effect), `observable` (its name), `before` and `after` (its value), `posts` (the client's command
 //! trace added by the action), `commands` (host command rows added) and `effect` (the observable changed to the wanted
 //! value). A missing record, an unchanged observable or an unexpected command fails the test.
 
 use super::*;
+use crate::keyboard::evidence::{self, assert, assert_eq, assert_ne, claim_eq, wrong_if};
 use std::path::Path;
 
 /// The registry as the palette draws it, in order: `(id, label, owner)`. The owner is the sibling test that invokes
@@ -68,24 +69,12 @@ const UP: &[u8] = b"\x1b[A";
 const WIDE: u16 = 160;
 
 fn screen_at(client: &Client, cols: u16) -> R<String> {
-    pty::snapshot(&client.pty.output(), S3A_ROWS, cols)
+    client.looked(S3A_ROWS, cols)
 }
 
 /// The debug record the client rewrites after each draw (`HOH_DEBUG_TUI_DRAFT`): draft, block anchor, layers, load.
 pub(in crate::keyboard) fn debug_record(client: &Client) -> R<Value> {
     Ok(serde_json::from_slice(&std::fs::read(&client.draft)?)?)
-}
-
-fn evidence_dir(label: &str) -> Option<PathBuf> {
-    std::env::var_os("HOH_S1_EVIDENCE").map(|root| PathBuf::from(root).join(label))
-}
-
-/// A screen kept beside the records when an evidence directory is given (diagnostic only).
-fn keep_screen(label: &str, seq: usize, tag: &str, screen: &str) {
-    if let Some(at) = evidence_dir(label) {
-        let _ = std::fs::create_dir_all(&at);
-        let _ = std::fs::write(at.join(format!("screen-{seq:03}-{tag}.txt")), screen);
-    }
 }
 
 fn registry_row(id: &str) -> R<(usize, &'static str)> {
@@ -168,6 +157,12 @@ const PICKER: &str = "选择 Run - Enter 附着 - Esc 返回";
 /// after Esc and after reopening, and after B is chosen; nothing is posted before the choice; choosing B only attaches
 /// B's snapshot and stream: B stays INCOMPLETE and no ResumeRun, PauseRun, CancelRun, Task or Attempt is added.
 pub(crate) fn test_016_01_palette_resume_keeps_the_draft_and_a_choice_only_attaches() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "keyboard",
+        "palette_resume_keeps_the_draft_and_a_choice_only_attaches",
+        "product",
+    );
     let fixture = Fixture::s3a()?;
     let mut problems = Vec::new();
     let commands_before = fixture.command_rows()?;
@@ -189,66 +184,89 @@ pub(crate) fn test_016_01_palette_resume_keeps_the_draft_and_a_choice_only_attac
     let draft = "甲".as_bytes();
     let draft_is = |client: &Client, when: &str, problems: &mut Vec<String>| -> R {
         let now = client.draft()?;
-        if now.as_bytes() != draft {
-            problems.push(format!("the draft {when} is {now:?}, expected 甲"));
-        }
+        claim_eq!(
+            problems,
+            now.as_bytes(),
+            draft,
+            format!("the draft {when} is {now:?}, expected 甲")
+        );
         Ok(())
     };
     draft_is(&client, "before the palette", &mut problems)?;
     let nothing_sent = |client: &Client, when: &str, problems: &mut Vec<String>| -> R {
         let posts = client.posts()?;
-        if !posts.is_empty() {
-            problems.push(format!("POST {when}: {posts:?}"));
-        }
+        wrong_if!(
+            problems,
+            !posts.is_empty(),
+            format!("POST {when}: {posts:?}")
+        );
         let log = client.command_log()?;
-        if !log.is_empty() {
-            problems.push(format!("bound command {when}: {log}"));
-        }
+        wrong_if!(
+            problems,
+            !log.is_empty(),
+            format!("bound command {when}: {log}")
+        );
         let rows = fixture.command_rows()?;
-        if rows != commands_before {
-            problems.push(format!("host commands {when}: {rows:?}"));
-        }
+        claim_eq!(
+            problems,
+            rows,
+            commands_before,
+            format!("host commands {when}: {rows:?}")
+        );
         let a_now = fixture.world.query(&a_sql)?;
-        if a_now != a_row {
-            problems.push(format!("A's run row {when}: {a_row:?} -> {a_now:?}"));
-        }
+        claim_eq!(
+            problems,
+            a_now,
+            a_row,
+            format!("A's run row {when}: {a_row:?} -> {a_now:?}")
+        );
         Ok(())
     };
     let row = palette_resume(&mut client)?;
     let opened = shown(&client)?;
-    if !opened.contains(PICKER) {
-        problems.push(format!(
-            "the palette row {row} did not open the selector:\n{opened}"
-        ));
-    }
-    if !opened.contains(b8) {
-        problems.push(format!("B {b8} is not listed:\n{opened}"));
-    }
-    if !opened.contains(&format!("run {a8}")) {
-        problems.push(format!("not still attached to A ({a8}):\n{opened}"));
-    }
+    wrong_if!(
+        problems,
+        !opened.contains(PICKER),
+        format!("the palette row {row} did not open the selector:\n{opened}")
+    );
+    wrong_if!(
+        problems,
+        !opened.contains(b8),
+        format!("B {b8} is not listed:\n{opened}")
+    );
+    wrong_if!(
+        problems,
+        !opened.contains(&format!("run {a8}")),
+        format!("not still attached to A ({a8}):\n{opened}")
+    );
     draft_is(&client, "while the selector is open", &mut problems)?;
     nothing_sent(&client, "before a choice", &mut problems)?;
     client.escaped()?;
     let closed = shown(&client)?;
-    if closed.contains(PICKER) {
-        problems.push(format!("Esc did not close the selector:\n{closed}"));
-    }
-    if !closed.contains(&format!("run {a8}")) || closed.contains("run.result") {
-        problems.push(format!("after Esc the view is not A's:\n{closed}"));
-    }
+    wrong_if!(
+        problems,
+        closed.contains(PICKER),
+        format!("Esc did not close the selector:\n{closed}")
+    );
+    wrong_if!(
+        problems,
+        !closed.contains(&format!("run {a8}")) || closed.contains("run.result"),
+        format!("after Esc the view is not A's:\n{closed}")
+    );
     draft_is(&client, "after Esc", &mut problems)?;
     nothing_sent(&client, "after Esc", &mut problems)?;
     let again = palette_resume(&mut client)?;
-    if again != row {
-        problems.push(format!("the /resume row moved: {row} then {again}"));
-    }
-    if !shown(&client)?.contains(PICKER) {
-        problems.push(format!(
-            "reopening did not open the selector:\n{}",
-            shown(&client)?
-        ));
-    }
+    claim_eq!(
+        problems,
+        again,
+        row,
+        format!("the /resume row moved: {row} then {again}")
+    );
+    wrong_if!(
+        problems,
+        !shown(&client)?.contains(PICKER),
+        format!("reopening did not open the selector:\n{}", shown(&client)?)
+    );
     draft_is(&client, "after reopening", &mut problems)?;
     let mut picked = false;
     for _ in 0..8 {
@@ -258,9 +276,11 @@ pub(crate) fn test_016_01_palette_resume_keeps_the_draft_and_a_choice_only_attac
         }
         client.send(DOWN)?;
     }
-    if !picked {
-        problems.push(format!("could not select B {b8}:\n{}", shown(&client)?));
-    }
+    wrong_if!(
+        problems,
+        !picked,
+        format!("could not select B {b8}:\n{}", shown(&client)?)
+    );
     draft_is(&client, "before choosing B", &mut problems)?;
     nothing_sent(&client, "before choosing B", &mut problems)?;
     choose_b(&fixture, &mut client, &trace)?;
@@ -271,31 +291,39 @@ pub(crate) fn test_016_01_palette_resume_keeps_the_draft_and_a_choice_only_attac
             && !screen.contains("S1 keyboard fixture")
     })
     .unwrap_or_else(|error| error.to_string());
-    if !attached.contains(&format!("run {b8}")) || !attached.contains("run.result") {
-        problems.push(format!(
-            "choosing B did not attach B's snapshot:\n{attached}"
-        ));
-    }
-    if attached.contains(&format!("run {a8}")) || attached.contains("S1 keyboard fixture") {
-        problems.push(format!(
-            "A is still on screen after choosing B:\n{attached}"
-        ));
-    }
+    wrong_if!(
+        problems,
+        !attached.contains(&format!("run {b8}")) || !attached.contains("run.result"),
+        format!("choosing B did not attach B's snapshot:\n{attached}")
+    );
+    wrong_if!(
+        problems,
+        attached.contains(&format!("run {a8}")) || attached.contains("S1 keyboard fixture"),
+        format!("A is still on screen after choosing B:\n{attached}")
+    );
     draft_is(&client, "after choosing B", &mut problems)?;
     let b_state = fixture.world.query(&b_state_sql)?;
-    if b_state != "INCOMPLETE" {
-        problems.push(format!("B's state is {b_state}, expected INCOMPLETE"));
-    }
+    claim_eq!(
+        problems,
+        b_state,
+        "INCOMPLETE",
+        format!("B's state is {b_state}, expected INCOMPLETE")
+    );
     let posts = client.posts()?;
-    if !posts.is_empty() {
-        problems.push(format!("POST after choosing B: {posts:?}"));
-    }
+    wrong_if!(
+        problems,
+        !posts.is_empty(),
+        format!("POST after choosing B: {posts:?}")
+    );
     let rows = fixture.command_rows()?;
-    if rows != commands_before {
-        problems.push(format!(
+    claim_eq!(
+        problems,
+        rows,
+        commands_before,
+        format!(
             "host commands after choosing B (ResumeRun, PauseRun, CancelRun or any other): {rows:?}"
-        ));
-    }
+        )
+    );
     for (what, sql, before) in [
         ("tasks", "SELECT count(*) FROM tasks", &tasks_before),
         (
@@ -305,9 +333,7 @@ pub(crate) fn test_016_01_palette_resume_keeps_the_draft_and_a_choice_only_attac
         ),
     ] {
         let now = fixture.world.query(sql)?;
-        if &now != before {
-            problems.push(format!("{what} {before} -> {now}"));
-        }
+        claim_eq!(problems, &now, before, format!("{what} {before} -> {now}"));
     }
     // The stream follows B (DC-T08S3A-EFFECT E3): an A-only event produced now does not reach the view.
     let queued_sql = format!(
@@ -325,11 +351,11 @@ pub(crate) fn test_016_01_palette_resume_keeps_the_draft_and_a_choice_only_attac
         shown(&client)
     }) {
         Ok(screen) => {
-            if screen.contains("input.queued") || !screen.contains(&format!("run {b8}")) {
-                problems.push(format!(
-                    "the view did not stay on B after A's event:\n{screen}"
-                ));
-            }
+            wrong_if!(
+                problems,
+                screen.contains("input.queued") || !screen.contains(&format!("run {b8}")),
+                format!("the view did not stay on B after A's event:\n{screen}")
+            );
         }
         Err(error) => problems.push(format!("A-only probe: {error}")),
     }
@@ -342,7 +368,7 @@ pub(crate) fn test_016_01_palette_resume_keeps_the_draft_and_a_choice_only_attac
     if !problems.is_empty() {
         return Err(problems.join("\n").into());
     }
-    Ok(())
+    Ok(case.done()?)
 }
 
 /// The list focus moved Down, then Up, one key at a time until the selected block's id (the debug record's `block`)
@@ -387,7 +413,15 @@ struct Walk<'a> {
     cols: u16,
     records: Vec<Value>,
     problems: Vec<String>,
-    screens: usize,
+}
+
+/// One action's record while it is open.
+struct Entry {
+    case: evidence::Recording,
+    before: String,
+    from: usize,
+    /// The problems of the walk before it.
+    had: usize,
 }
 
 impl<'a> Walk<'a> {
@@ -402,19 +436,40 @@ impl<'a> Walk<'a> {
             cols: S3A_COLS,
             records: Vec::new(),
             problems: Vec::new(),
-            screens: 0,
         })
     }
 
-    fn screen(&mut self, tag: &str) -> R<String> {
-        let screen = screen_at(&self.client, self.cols)?;
-        self.keep(tag, &screen);
-        Ok(screen)
+    fn screen(&self) -> R<String> {
+        screen_at(&self.client, self.cols)
     }
 
-    fn keep(&mut self, tag: &str, screen: &str) {
-        self.screens += 1;
-        keep_screen(self.label, self.screens, tag, screen);
+    /// An action's own record opens: the screen before it and where its bytes begin.
+    fn entry(&self, name: &str) -> R<Entry> {
+        let view = self.label.trim_start_matches("s3b-trav-");
+        let case = evidence::case("TEST-016-01", view, name, "product");
+        Ok(Entry {
+            case,
+            before: self.screen()?,
+            from: self.client.pty.output().len(),
+            had: self.problems.len(),
+        })
+    }
+
+    /// The action's record is written, unless a problem came up since it opened: then it failed. `action.json` says
+    /// what it did, with the screens before and after it, also when they are the same, and the commands it sent, also
+    /// when there are none.
+    fn close_entry(&mut self, entry: Entry, record: Value) -> R {
+        let rows = |screen: &str| json!(screen.lines().collect::<Vec<_>>());
+        let mut whole = record.clone();
+        whole["screen_before"] = rows(&entry.before);
+        whole["screen_after"] = rows(&self.screen()?);
+        evidence::file("action.json", whole.to_string());
+        evidence::file("action.pty.bin", &self.client.pty.output()[entry.from..]);
+        self.records.push(record);
+        if self.problems.len() == entry.had {
+            entry.case.done()?;
+        }
+        Ok(())
     }
 
     /// A setup key (not a record).
@@ -447,6 +502,8 @@ impl<'a> Walk<'a> {
         want: &dyn Fn(&str) -> bool,
         commands: &[&str],
     ) -> R {
+        let entry = self.entry(id)?;
+        evidence::input(format!("state: {state}"));
         let before = look(&self.client)?;
         let read_start = match id {
             "timeline" => Some(TimelineLoad::read(&self.client)?.settled),
@@ -484,7 +541,8 @@ impl<'a> Walk<'a> {
             std::thread::sleep(Duration::from_millis(50));
             after = look(&self.client)?;
         }
-        let shot = self.screen(id)?;
+        evidence::action(format!("invoked by {how}"));
+        let shot = self.screen()?;
         let posts: Vec<String> = self.client.posts()?[posts_before..].to_vec();
         let added: Vec<String> = self.fixture.command_rows()?[rows_before..]
             .iter()
@@ -495,24 +553,34 @@ impl<'a> Walk<'a> {
             "id": id, "via": how, "state": state, "observable": observable,
             "before": before, "after": after, "posts": posts, "commands": added, "effect": effect,
         });
-        if !effect {
-            self.problems.push(format!(
+        evidence::compared(observable, &after, &evidence::Not(&before), before != after);
+        wrong_if!(
+            self.problems,
+            !effect,
+            format!(
                 "{id} ({how}) in [{state}]: {observable} {before:?} -> {after:?}, no wanted effect:\n{shot}"
-            ));
-        }
-        if posts != commands || added != commands {
-            self.problems.push(format!(
-                "{id} ({how}): posts {posts:?}, host commands {added:?}, want exactly {commands:?}"
-            ));
-        }
+            )
+        );
+        claim_eq!(
+            self.problems,
+            posts,
+            commands,
+            format!("{id} ({how}): posts {posts:?}, want exactly {commands:?}")
+        );
+        claim_eq!(
+            self.problems,
+            added,
+            commands,
+            format!("{id} ({how}): host commands {added:?}, want exactly {commands:?}")
+        );
         let draft = self.client.draft()?;
-        if draft != "甲" {
-            self.problems.push(format!(
-                "{id} ({how}) left the draft {draft:?}, expected 甲"
-            ));
-        }
-        self.records.push(record);
-        Ok(())
+        claim_eq!(
+            self.problems,
+            draft,
+            "甲",
+            format!("{id} ({how}) left the draft {draft:?}, expected 甲")
+        );
+        self.close_entry(entry, record)
     }
 
     /// Every id of `part` has exactly one record with an effect; the records are kept; the client closes through
@@ -527,24 +595,22 @@ impl<'a> Walk<'a> {
                 .iter()
                 .filter(|r| r["id"] == *id && r["effect"] == true)
                 .count();
-            if effects != 1 {
-                self.problems.push(format!(
-                    "{id}: {effects} effect records, expected exactly 1"
-                ));
-            }
-        }
-        if let Some(at) = evidence_dir(self.label) {
-            std::fs::create_dir_all(&at)?;
-            let lines: Vec<String> = self.records.iter().map(Value::to_string).collect();
-            std::fs::write(at.join("records.jsonl"), lines.join("\n") + "\n")?;
+            claim_eq!(
+                self.problems,
+                effects,
+                1,
+                format!("{id}: {effects} effect records, expected exactly 1")
+            );
         }
         for record in &self.records {
             eprintln!("S3b record {}: {record}", self.label);
         }
-        if self.cols != S3A_COLS {
-            self.problems
-                .push(format!("the terminal is left at {} columns", self.cols));
-        }
+        claim_eq!(
+            self.problems,
+            self.cols,
+            S3A_COLS,
+            format!("the terminal is left at {} columns", self.cols)
+        );
         self.client.close()?;
         if let Err(error) = stream_ok(&self.client) {
             self.problems.push(error.to_string());
@@ -594,16 +660,25 @@ fn anchor_line(client: &Client) -> R<String> {
 /// state in which it has an effect, each with a record (lead rulings Q2, Q8, A1). It first reads every palette row:
 /// the drawn rows must be [`REGISTRY`]'s labels in order. No submission here (Q8: the Ctrl+R test submits once).
 pub(crate) fn test_016_01_keyboard_traversal_no_colour_sgr_and_mouse_off() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "keyboard",
+        "keyboard_traversal_no_colour_sgr_and_mouse_off",
+        "product",
+    );
     let fixture = Fixture::start(UI_C, true)?;
     let config = fixture.world.project().join(hoh_core::config::FILE);
     let mut walk = Walk::open(&fixture, "s3b-trav-views")?;
     let drawn = palette_rows(&mut walk.client)?;
     let table: Vec<&str> = REGISTRY.iter().map(|(_, label, _)| *label).collect();
-    if drawn != table {
-        walk.problems.push(format!(
+    claim_eq!(
+        walk.problems,
+        drawn,
+        table,
+        format!(
             "the palette rows are not the traversal's table:\n drawn {drawn:?}\n table {table:?}"
-        ));
-    }
+        )
+    );
     // palette.open: its key, from the editor with no layer.
     walk.act(
         "palette.open",
@@ -652,7 +727,7 @@ pub(crate) fn test_016_01_keyboard_traversal_no_colour_sgr_and_mouse_off() -> R 
     )?;
     // The developer's role session: choose it in the Focus picker.
     for _ in 0..8 {
-        if walk.screen("focus-pick")?.contains("> developer") {
+        if walk.screen()?.contains("> developer") {
             break;
         }
         walk.key(DOWN)?;
@@ -756,13 +831,14 @@ pub(crate) fn test_016_01_keyboard_traversal_no_colour_sgr_and_mouse_off() -> R 
         &[],
     )?;
     let after_statusline = std::fs::read_to_string(&config)?;
-    if after_statusline == before_statusline
-        || !after_statusline.contains("# s3b keep this comment")
-    {
-        walk.problems.push(format!(
+    wrong_if!(
+        walk.problems,
+        after_statusline == before_statusline
+            || !after_statusline.contains("# s3b keep this comment"),
+        format!(
             "statusline.cycle did not save the ui-only setting with the comment kept:\n{after_statusline}"
-        ));
-    }
+        )
+    );
     walk.act(
         "keybindings.edit",
         Via::Palette,
@@ -854,12 +930,13 @@ pub(crate) fn test_016_01_keyboard_traversal_no_colour_sgr_and_mouse_off() -> R 
         &[],
     )?;
     let reset = std::fs::read_to_string(&config)?;
-    if !reset.contains("# s3b keep this comment") || !reset.contains("mode_cycle") {
-        walk.problems.push(format!(
-            "keybindings.reset changed more than the key overrides:\n{reset}"
-        ));
-    }
-    walk.finish(Part::Views)
+    wrong_if!(
+        walk.problems,
+        !reset.contains("# s3b keep this comment") || !reset.contains("mode_cycle"),
+        format!("keybindings.reset changed more than the key overrides:\n{reset}")
+    );
+    walk.finish(Part::Views)?;
+    Ok(case.done()?)
 }
 
 /// A folded retry can clear its failure before resolution completes, and
@@ -946,13 +1023,19 @@ fn t08s3b_r101_a_closed_path_gets_its_mode_back_after_a_panic() -> R {
 /// first match for `list.next`, and a selected block whose state a renewed connection starts again for
 /// `connection.reconnect` (DC-T05S5A-FIX1 rule 2).
 pub(crate) fn test_016_01_keyboard_traversal_blocks_no_colour_sgr_and_mouse_off() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "keyboard",
+        "keyboard_traversal_blocks_no_colour_sgr_and_mouse_off",
+        "product",
+    );
     let fixture = Fixture::start(UI_C, true)?;
     let exports = fixture.world.project().join(".hoh/exports");
     let socket = fixture.world.project().join(".hoh/host.sock");
     let mut walk = Walk::open(&fixture, "s3b-trav-blocks")?;
     walk.key(b"\t")?;
     walk.select("entity:task:")?;
-    walk.screen("selected")?;
+    walk.screen()?;
     let load = |client: &Client| -> R<String> {
         let record = debug_record(client)?;
         Ok(format!(
@@ -981,7 +1064,7 @@ pub(crate) fn test_016_01_keyboard_traversal_blocks_no_colour_sgr_and_mouse_off(
     }
     opened?;
     walk.key(b" ")?;
-    walk.screen("failed-folded")?;
+    walk.screen()?;
     walk.act(
         "list.retry",
         Via::Palette,
@@ -1074,7 +1157,7 @@ pub(crate) fn test_016_01_keyboard_traversal_blocks_no_colour_sgr_and_mouse_off(
             .unwrap_or_default())
     };
     let first = at(&walk.client)?;
-    walk.screen("search")?;
+    walk.screen()?;
     walk.act(
         "list.next",
         Via::Key(b"n", "n"),
@@ -1104,7 +1187,8 @@ pub(crate) fn test_016_01_keyboard_traversal_blocks_no_colour_sgr_and_mouse_off(
         &|value| !value.contains("search"),
         &[],
     )?;
-    walk.finish(Part::Blocks)
+    walk.finish(Part::Blocks)?;
+    Ok(case.done()?)
 }
 
 /// At 80x32 the Timeline has no Workspace band. The top bar is row 1, the
@@ -1184,6 +1268,12 @@ fn timeline_frame(client: &mut Client, key: &str, minimum: u64) -> R<(u64, Strin
 
 #[test]
 fn test_016_01_timeline_pending_or_old_frame_cannot_settle_a_key() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "timeline-rule",
+        "timeline_pending_or_old_frame_cannot_settle_a_key",
+        "fixture",
+    );
     let old = TimelineLoad {
         pending: false,
         settled: 3,
@@ -1207,17 +1297,24 @@ fn test_016_01_timeline_pending_or_old_frame_cannot_settle_a_key() -> R {
         ),
     ]
     .into_iter();
+    evidence::input(format!("the frames in order: {:?}", frames.as_slice()));
     let (count, frame) = wait_timeline("i", 4, || {
         let (load, screen, next) = frames.next().ok_or("missed the completed read")?;
         Ok((load, screen.to_owned(), next))
     })?;
     assert_eq!(count, 5, "the wait accepted an old or pending frame");
     assert!(frame.contains("Iteration A/iteration/1"));
-    Ok(())
+    Ok(case.done()?)
 }
 
 #[test]
-fn test_016_01_timeline_clock_tick_is_not_a_key_effect() {
+fn test_016_01_timeline_clock_tick_is_not_a_key_effect() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "timeline-rule",
+        "timeline_clock_tick_is_not_a_key_effect",
+        "fixture",
+    );
     let mut frame = [""; S3A_ROWS as usize];
     frame[0] = "布局 单区 | HoH";
     frame[1] = "Timeline Project - #59";
@@ -1228,6 +1325,9 @@ fn test_016_01_timeline_clock_tick_is_not_a_key_effect() {
     frame[29] = " blocked=0 open=0 reopened=0 | H66 | elapsed 3s";
     frame[30] = "> 甲";
     frame[31] = " BUILD | 事件 40 - #66";
+    evidence::input(format!(
+        "a frame of the Timeline, only row 30 of it told apart: {frame:?}"
+    ));
     let before = timeline_observable(&frame.join("\n"));
     frame[29] = " blocked=0 open=0 reopened=0 | H66 | elapsed 4s";
     assert_eq!(
@@ -1237,6 +1337,7 @@ fn test_016_01_timeline_clock_tick_is_not_a_key_effect() {
     );
     frame[3] = "锚 event:project:59:0/0";
     assert_ne!(before, timeline_observable(&frame.join("\n")));
+    Ok(case.done()?)
 }
 
 /// Input, name, required visible effect. The fixture has one iteration,
@@ -1427,10 +1528,17 @@ fn timeline_effect(
 }
 
 #[test]
-fn test_016_01_timeline_no_effect_keys_reject_a_changed_body() {
+fn test_016_01_timeline_no_effect_keys_reject_a_changed_body() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "timeline-rule",
+        "timeline_no_effect_keys_reject_a_changed_body",
+        "fixture",
+    );
     for key in ["]", "[", "PageDown (detail)", "PageUp (detail)", "R"] {
         let before = "Timeline Project - #59\n锚 event:project:1:0/0";
         let after = "Timeline Project - #59\n锚 event:project:2:0/0";
+        evidence::input(format!("{key}: {before:?}, then {after:?}"));
         assert!(
             matches!(
                 timeline_effect(key, false, before, before, "A", "B"),
@@ -1443,13 +1551,21 @@ fn test_016_01_timeline_no_effect_keys_reject_a_changed_body() {
             "{key} accepted a changed body"
         );
     }
+    Ok(case.done()?)
 }
 
 /// An empty page passes only for the keys that reach one, and only without an anchor or an event (PK5A-R-101).
 #[test]
-fn test_016_01_timeline_empty_page_is_only_for_the_agent_keys() {
+fn test_016_01_timeline_empty_page_is_only_for_the_agent_keys() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "timeline-rule",
+        "timeline_empty_page_is_only_for_the_agent_keys",
+        "fixture",
+    );
     let listed = "Timeline Project - #59\n锚 event:project:59:0/0\n> #59 note";
     let empty = "Timeline Agent - #0\nRun A\nAgent 无\n无匹配";
+    evidence::input(format!("a page {listed:?}, an empty one {empty:?}"));
     assert!(timeline_page(listed).is_ok_and(|page| page.is_some()));
     assert!(timeline_page(empty).is_ok_and(|page| page.is_none()));
     for bad in [
@@ -1474,12 +1590,19 @@ fn test_016_01_timeline_empty_page_is_only_for_the_agent_keys() {
     let still = |body| timeline_effect("Enter (empty)", false, body, body, "A", "B");
     assert!(matches!(still(empty), Ok(false)));
     assert!(still(listed).is_err());
+    Ok(case.done()?)
 }
 
 /// The Timeline entry and its fixed keys (Q3). All comparisons are between
 /// settled bodies. End makes the selection visible for its neighbours and
 /// detail, Home takes it back to #1, and PageUp leaves room for PageDown.
 pub(crate) fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mouse_off() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "keyboard",
+        "keyboard_traversal_timeline_keys_no_colour_sgr_and_mouse_off",
+        "product",
+    );
     let fixture = Fixture::s3a()?;
     let mut walk = Walk::open(&fixture, "s3b-trav-timeline")?;
     walk.act(
@@ -1498,6 +1621,7 @@ pub(crate) fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mou
     let _ = timeline_frame(&mut walk.client, "Home (setup)", minimum)?;
     for &(bytes, name, changes) in TIMELINE_KEYS {
         // Refresh/reselection completes a read even when the settled body stays the same.
+        let entry = walk.entry(&format!("key-{name}"))?;
         let reads = matches!(name, "Enter" | "i" | "]" | "[" | "a" | "r" | "p" | "R");
         let (count, screen) = timeline_frame(&mut walk.client, name, minimum)?;
         let before = timeline_observable(&screen);
@@ -1510,14 +1634,23 @@ pub(crate) fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mou
         }
         minimum = count + u64::from(reads);
         let (settled, screen) = timeline_frame(&mut walk.client, name, minimum)?;
-        walk.keep(&format!("timeline-{}", name.replace(' ', "_")), &screen);
         let after = timeline_observable(&screen);
         let effect = timeline_effect(name, changes, &before, &after, &fixture.run, &fixture.run_b)
-            .unwrap_or_else(|error| {
-                walk.problems
-                    .push(format!("{error}:\n{before}\n->\n{after}"));
-                false
-            });
+            .map_err(|error| error.to_string());
+        evidence::compared(
+            "the key's effect on the settled body",
+            &effect,
+            &Ok::<_, ()>(changes),
+            effect == Ok(changes),
+        );
+        let effect = effect.unwrap_or_else(|error| {
+            walk.problems
+                .push(format!("{error}:\n{before}\n->\n{after}"));
+            false
+        });
+        evidence::input(format!(
+            "state: the Timeline's body before the key:\n{before}"
+        ));
         let record = json!({
             "id": format!("timeline key {name}"), "via": format!("key {name}"),
             "state": "Timeline view", "observable": "settled Timeline body (rows 2-28)",
@@ -1526,34 +1659,53 @@ pub(crate) fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mou
             "posts": walk.client.posts()?[posts..].to_vec(),
             "commands": fixture.command_rows()?[rows..].to_vec(),
         });
-        if !after.contains(LIST_HINT) && !after.contains(DETAIL_HINT) {
-            walk.problems
-                .push(format!("timeline key {name} left the Timeline:\n{after}"));
-        }
-        if walk.client.posts()?.len() != posts || fixture.command_rows()?.len() != rows {
-            walk.problems
-                .push(format!("timeline key {name} sent a command"));
-        }
-        walk.records.push(record);
+        claim_eq!(
+            walk.problems,
+            record["posts"],
+            json!([]),
+            format!("timeline key {name} posted")
+        );
+        claim_eq!(
+            walk.problems,
+            record["commands"],
+            json!([]),
+            format!("timeline key {name} sent a command")
+        );
+        wrong_if!(
+            walk.problems,
+            !after.contains(LIST_HINT) && !after.contains(DETAIL_HINT),
+            format!("timeline key {name} left the Timeline:\n{after}")
+        );
+        wrong_if!(
+            walk.problems,
+            walk.client.posts()?.len() != posts || fixture.command_rows()?.len() != rows,
+            format!("timeline key {name} sent a command")
+        );
+        walk.close_entry(entry, record)?;
     }
     walk.client.send(b"\x03")?;
-    let menu = walk.screen("timeline-ctrl-c")?;
-    if !menu.contains("脱离") {
-        walk.problems
-            .push(format!("timeline Ctrl+C did not open the menu:\n{menu}"));
-    }
+    let menu = walk.screen()?;
+    wrong_if!(
+        walk.problems,
+        !menu.contains("脱离"),
+        format!("timeline Ctrl+C did not open the menu:\n{menu}")
+    );
     walk.client.escaped()?;
     walk.client.escaped()?;
-    let left = walk.screen("timeline-esc")?;
-    if left.contains("p Project - i Iteration") {
-        walk.problems
-            .push(format!("Esc did not leave the Timeline:\n{left}"));
-    }
-    if walk.client.draft()? != "甲" {
-        walk.problems
-            .push("the Timeline changed the draft".to_owned());
-    }
-    walk.finish(Part::Timeline)
+    let left = walk.screen()?;
+    wrong_if!(
+        walk.problems,
+        left.contains("p Project - i Iteration"),
+        format!("Esc did not leave the Timeline:\n{left}")
+    );
+    claim_eq!(
+        walk.problems,
+        walk.client.draft()?,
+        "甲",
+        "the Timeline changed the draft".to_owned()
+    );
+    walk.finish(Part::Timeline)?;
+    Ok(case.done()?)
 }
 
 /// S3BF1-D-001, the audit's long project: the Timeline follow view shows the tail, and
@@ -1769,6 +1921,12 @@ fn copy_with(client: &mut Client, key: &[u8]) -> R<u64> {
 /// ConfigureTeam), after which `c` is unbound and `y` copies. Last, the host stops: the status line says so with its
 /// status word and ASCII mark (AC-016-01, T08AU-M-001).
 pub(crate) fn test_016_01_copy_conflict_refused_then_restore_defaults_y_copies() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "keyboard",
+        "copy_conflict_refused_then_restore_defaults_y_copies",
+        "product",
+    );
     let mut fixture = Fixture::start(UI_C, true)?;
     let project = fixture.world.project();
     // Opened before the client, so dropped after it: see where it is locked.
@@ -1810,12 +1968,8 @@ pub(crate) fn test_016_01_copy_conflict_refused_then_restore_defaults_y_copies()
     // c copies: the file is the task row's public text, named by its sha256.
     copy_with(&mut client, b"c")?;
     let files = export_files(&exports)?;
-    let (status, page) = fixture.runtime.block_on(world::exchange(
-        fixture.host.as_ref().ok_or("host")?,
-        "GET",
-        &format!("/v1/runs/{}/tasks?limit=100", fixture.run),
-        None,
-    ))?;
+    let tasks = format!("/v1/runs/{}/tasks?limit=100", fixture.run);
+    let (status, page) = fixture.ask("GET", &tasks, None)?;
     let row = page["items"]
         .as_array()
         .and_then(|items| items.iter().find(|item| item["task_id"] == task.as_str()))
@@ -1825,16 +1979,18 @@ pub(crate) fn test_016_01_copy_conflict_refused_then_restore_defaults_y_copies()
         [file] => {
             let bytes = std::fs::read(file)?;
             let copied: Value = serde_json::from_slice(&bytes)?;
-            if copied != row {
-                problems.push(format!("the copy is not the task row:\n{copied}\n{row}"));
-            }
+            claim_eq!(
+                problems,
+                copied,
+                row,
+                format!("the copy is not the task row:\n{copied}\n{row}")
+            );
             let name = format!("{}.txt", sha256_hex(&bytes));
-            if file.file_name().and_then(|n| n.to_str()) != Some(name.as_str()) {
-                problems.push(format!(
-                    "the copy's name is not its sha256: {}",
-                    file.display()
-                ));
-            }
+            wrong_if!(
+                problems,
+                file.file_name().and_then(|n| n.to_str()) != Some(name.as_str()),
+                format!("the copy's name is not its sha256: {}", file.display())
+            );
         }
         other => problems.push(format!("c made {} export files: {other:?}", other.len())),
     }
@@ -1850,56 +2006,77 @@ pub(crate) fn test_016_01_copy_conflict_refused_then_restore_defaults_y_copies()
     client.send(b"\r")?;
     let refused = shown(&client)?;
     for needle in ["键位设置", "list.copy", "list.fold", "conflict"] {
-        if !refused.contains(needle) {
-            problems.push(format!("the refusal does not show {needle:?}:\n{refused}"));
-        }
+        wrong_if!(
+            problems,
+            !refused.contains(needle),
+            format!("the refusal does not show {needle:?}:\n{refused}")
+        );
     }
-    if std::fs::read_to_string(&config)? != original {
-        problems.push(format!(
+    claim_eq!(
+        problems,
+        std::fs::read_to_string(&config)?,
+        original,
+        format!(
             "the refused save changed the file:\n{}",
             std::fs::read_to_string(&config)?
-        ));
-    }
+        )
+    );
     let names_after = names_in(&hoh_dir)?;
-    if names_after != names {
-        problems.push(format!(
+    claim_eq!(
+        problems,
+        names_after,
+        names,
+        format!(
             "the refused save changed the names in .hoh/: added {:?}, removed {:?}",
             names_after.difference(&names).collect::<Vec<_>>(),
             names.difference(&names_after).collect::<Vec<_>>()
-        ));
-    }
-    if !client.posts()?.is_empty() || fixture.command_rows()? != commands {
-        problems.push("the refused save sent a command".to_owned());
-    }
-    if fixture.world.rows(&runs_sql)? != runs {
-        problems.push("the refused save changed Run A or B".to_owned());
-    }
+        )
+    );
+    wrong_if!(
+        problems,
+        !client.posts()?.is_empty() || fixture.command_rows()? != commands,
+        "the refused save sent a command".to_owned()
+    );
+    claim_eq!(
+        problems,
+        fixture.world.rows(&runs_sql)?,
+        runs,
+        "the refused save changed Run A or B".to_owned()
+    );
     client.escaped()?;
     let after_refusal = settled(&client)?;
     match copy_with(&mut client, b"c") {
-        Ok(now) if now > after_refusal => {}
-        Ok(now) => problems.push(format!(
-            "c after the refusal: settled {after_refusal} -> {now}"
-        )),
+        Ok(now) => wrong_if!(
+            problems,
+            now <= after_refusal,
+            format!("c after the refusal: settled {after_refusal} -> {now}")
+        ),
         Err(error) => problems.push(format!("c no longer copies after the refusal: {error}")),
     }
-    if export_files(&exports)? != files {
-        problems.push("the second copy of the same row is not the same file".to_owned());
-    }
+    claim_eq!(
+        problems,
+        export_files(&exports)?,
+        files,
+        "the second copy of the same row is not the same file".to_owned()
+    );
 
     // Restore the defaults: only the override goes.
     let (row_reset, label_reset) = registry_row("keybindings.reset")?;
     palette_run(&mut client, S3A_COLS, row_reset, label_reset)?;
     let restored = std::fs::read_to_string(&config)?;
     let expected = original.replacen(override_line, "", 1);
-    if restored != expected {
-        problems.push(format!(
-            "restore changed more than the override:\n{restored}\nexpected:\n{expected}"
-        ));
-    }
-    if std::fs::read_to_string(&prompt_path)? != prompt {
-        problems.push("restore changed the Prompt file".to_owned());
-    }
+    claim_eq!(
+        problems,
+        restored,
+        expected,
+        format!("restore changed more than the override:\n{restored}\nexpected:\n{expected}")
+    );
+    claim_eq!(
+        problems,
+        std::fs::read_to_string(&prompt_path)?,
+        prompt,
+        "restore changed the Prompt file".to_owned()
+    );
     // The elapsed time alone can tick between frames. Compare all other screen text,
     // including the list focus, and the entire draw record (anchor, offset and layers).
     let list = |client: &Client| -> R<(String, Value)> {
@@ -1926,37 +2103,53 @@ pub(crate) fn test_016_01_copy_conflict_refused_then_restore_defaults_y_copies()
     client.fence()?;
     assert_eq!(list(&client)?, original_list, "unbound c changed the list");
     let after_c = settled(&client)?;
-    if after_c != before_c {
-        problems.push(format!(
-            "c still copies after restore: settled {before_c} -> {after_c}"
-        ));
-    }
+    claim_eq!(
+        problems,
+        after_c,
+        before_c,
+        format!("c still copies after restore: settled {before_c} -> {after_c}")
+    );
     match copy_with(&mut client, b"y") {
-        Ok(now) if now > after_c => {}
-        Ok(now) => problems.push(format!("y after restore: settled {after_c} -> {now}")),
+        Ok(now) => wrong_if!(
+            problems,
+            now <= after_c,
+            format!("y after restore: settled {after_c} -> {now}")
+        ),
         Err(error) => problems.push(format!("y does not copy after restore: {error}")),
     }
-    if export_files(&exports)? != files {
-        problems.push("y's copy of the same row is not the same file".to_owned());
-    }
-    if client.draft()? != "甲" {
-        problems.push(format!("the draft is {:?}, expected 甲", client.draft()?));
-    }
-    if !client.posts()?.is_empty() || fixture.command_rows()? != commands {
-        problems.push(format!(
+    claim_eq!(
+        problems,
+        export_files(&exports)?,
+        files,
+        "y's copy of the same row is not the same file".to_owned()
+    );
+    claim_eq!(
+        problems,
+        client.draft()?,
+        "甲",
+        format!("the draft is {:?}, expected 甲", client.draft()?)
+    );
+    wrong_if!(
+        problems,
+        !client.posts()?.is_empty() || fixture.command_rows()? != commands,
+        format!(
             "a command was sent: posts {:?}, rows {:?}",
             client.posts()?,
             fixture.command_rows()?
-        ));
-    }
-    if fixture.world.query(team_sql)? != team_count
-        || fixture.world.query(revision_sql)? != revision
-    {
-        problems.push("a ui-only save made a ConfigureTeam or a team revision".to_owned());
-    }
-    if fixture.world.rows(&runs_sql)? != runs {
-        problems.push("Run A or B changed".to_owned());
-    }
+        )
+    );
+    wrong_if!(
+        problems,
+        fixture.world.query(team_sql)? != team_count
+            || fixture.world.query(revision_sql)? != revision,
+        "a ui-only save made a ConfigureTeam or a team revision".to_owned()
+    );
+    claim_eq!(
+        problems,
+        fixture.world.rows(&runs_sql)?,
+        runs,
+        "Run A or B changed".to_owned()
+    );
 
     // The status line of a client whose stream ended (T08AU-M-001). With the stream up it does not say stale; then the
     // host stops, and the row says `stale [~]`: the link's own word and the ASCII mark of STALE, side by side (ADR-041
@@ -1985,13 +2178,14 @@ pub(crate) fn test_016_01_copy_conflict_refused_then_restore_defaults_y_copies()
     .and_then(|()| shown(&client));
     match stale {
         Ok(screen) => {
-            keep_screen("s3b-copy", 1, "stale", &screen);
             let row = screen.lines().last().unwrap_or_default();
-            if !row.contains("事件 ") || !row.contains("stale [~]") {
-                problems.push(format!(
+            wrong_if!(
+                problems,
+                !row.contains("事件 ") || !row.contains("stale [~]"),
+                format!(
                     "the status line does not say `stale [~]` once the host stopped: {row:?}\n{screen}"
-                ));
-            }
+                )
+            );
         }
         Err(error) => problems.push(format!("the host stopped, no stale status line: {error}")),
     }
@@ -2002,5 +2196,5 @@ pub(crate) fn test_016_01_copy_conflict_refused_then_restore_defaults_y_copies()
     if !problems.is_empty() {
         return Err(problems.join("\n").into());
     }
-    Ok(())
+    Ok(case.done()?)
 }

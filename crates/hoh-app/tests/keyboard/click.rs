@@ -6,6 +6,7 @@
 //! scripted Team, no live agent. A self-test of the slice, not AC-015-02's matrix (no test_015_02_* name): the
 //! tui_pty binary runs it through direct_names.
 
+use super::evidence::{self, assert, assert_eq};
 use super::{COLS, Client, Fixture, ROWS, WAIT};
 use crate::pty::{self, R};
 use serde_json::json;

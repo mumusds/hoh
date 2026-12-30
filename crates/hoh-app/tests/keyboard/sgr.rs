@@ -13,6 +13,7 @@ pub(crate) fn run_sgr_clauses() -> R {
     s3_fix1_a_sigwinch_stream_never_keeps_an_unfinished_sequence_open()
 }
 
+use super::evidence::{self, assert, assert_eq};
 use super::{Client, Fixture, WAIT};
 use crate::pty::{self, R};
 use serde_json::{Value, json};
@@ -93,6 +94,7 @@ fn ch(c: char) -> Value {
 
 /// A complete SGR report at column 300, written in the same write(2) as the next key: the key is not swallowed.
 pub(crate) fn s3_sgr_coordinate_300_then_the_next_key_is_not_swallowed() -> R {
+    super::transport::began("sgr-coordinate-300");
     let f = fixture()?;
     let mut c = f.open("sgr-enter")?;
     c.mouse_enabled()?;
@@ -138,6 +140,7 @@ pub(crate) fn s3_sgr_coordinate_300_then_the_next_key_is_not_swallowed() -> R {
 /// A truncated SGR report ends at an Enter or a UTF-8 start byte, which is decoded as itself, in one write or in
 /// two; an X10 report is skipped whole, its three raw bytes (here CR, `!`, a UTF-8 lead) never becoming keys.
 pub(crate) fn s3_truncated_sgr_hands_the_key_back_and_x10_is_skipped_whole() -> R {
+    super::transport::began("sgr-truncated-x10");
     let f = fixture()?;
     let mut c = f.open("sgr-truncated")?;
     c.mouse_enabled()?;
@@ -179,6 +182,7 @@ pub(crate) fn s3_truncated_sgr_hands_the_key_back_and_x10_is_skipped_whole() -> 
 /// (no unbounded swallowing); a report trickled in 300 ms pieces is dropped at its 500 ms deadline, so its last
 /// piece is typed text, not part of a mouse event.
 pub(crate) fn s3_malformed_sgr_is_bounded_in_bytes_and_time() -> R {
+    super::transport::began("sgr-bounded");
     let f = fixture()?;
     let mut c = f.open("sgr-64")?;
     c.mouse_enabled()?;
@@ -197,9 +201,9 @@ pub(crate) fn s3_malformed_sgr_is_bounded_in_bytes_and_time() -> R {
     c.send(b"\x1b[<0;3")?;
     let read = Instant::now();
     super::until(read + Duration::from_millis(300));
-    c.pty.send(b"00")?;
+    c.raw(b"00")?;
     super::until(read + Duration::from_millis(600));
-    c.pty.send(b";5Mx")?;
+    c.raw(b";5Mx")?;
     let end = Instant::now() + WAIT;
     while !c.draft()?.ends_with(";5Mx") {
         assert!(
@@ -254,18 +258,20 @@ fn decoded_alt(c: char, modifiers: u64) -> Value {
 /// byte, the last piece would land 350 ms into it and form Down(Left) at (299, 4).
 pub(crate) fn s3_fix1_a_report_split_right_after_esc_bracket_forms_no_event_after_its_deadline() -> R
 {
+    super::transport::began("sgr-split-after-csi");
     let f = fixture()?;
     let mut c = f.open("sgr-split-esc-bracket")?;
     c.mouse_enabled()?;
     let at = c.decoded()?.len();
     c.same_process()?;
+    evidence::bytes_action("sgr-split-esc-bracket: bytes, waited until read", b"\x1b[");
     c.pty.send_and_wait_until_read(&c.child, b"\x1b[", WAIT)?;
     let read = Instant::now();
     super::until(read + Duration::from_millis(250));
-    c.pty.send(b"<0;3")?;
+    c.raw(b"<0;3")?;
     let middle = read.elapsed();
     super::until(read + Duration::from_millis(600));
-    c.pty.send(b"00;5Mx")?;
+    c.raw(b"00;5Mx")?;
     let last = read.elapsed();
     let end = Instant::now() + WAIT;
     while !c.draft()?.ends_with('x') {
@@ -297,6 +303,7 @@ pub(crate) fn s3_fix1_a_report_split_right_after_esc_bracket_forms_no_event_afte
 /// decision 1), while the signals go on: they end the loop's waits but never restart them. A key typed after the stream is decoded as
 /// itself, not swallowed as the sequence's final byte.
 pub(crate) fn s3_fix1_a_sigwinch_stream_never_keeps_an_unfinished_sequence_open() -> R {
+    super::transport::began("sgr-winch-stream");
     let f = fixture()?;
     for (label, start, settled) in [
         ("winch-csi", &b"\x1b["[..], decoded_alt('[', 4)),
@@ -306,6 +313,7 @@ pub(crate) fn s3_fix1_a_sigwinch_stream_never_keeps_an_unfinished_sequence_open(
         c.mouse_enabled()?;
         let at = c.decoded()?.len();
         c.same_process()?;
+        evidence::bytes_action(&format!("{label}: bytes, waited until read"), start);
         c.pty.send_and_wait_until_read(&c.child, start, WAIT)?;
         let read = Instant::now();
         let mut winches = 0;
@@ -316,6 +324,7 @@ pub(crate) fn s3_fix1_a_sigwinch_stream_never_keeps_an_unfinished_sequence_open(
             winches += 1;
         }
         let typed = read.elapsed();
+        evidence::action(format!("{label}: SIGWINCH every 100 ms, {winches} times"));
         // Settled at its deadline while the signals went on, not only once the next key came: a wait restarted by
         // each signal would still hold the sequence here, and the key would merely settle it late.
         let during = c.events_since(at)?;

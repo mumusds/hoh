@@ -3,6 +3,7 @@
 //! and copies it to `.hoh/exports`. [`Refusing`] stands between that client and the host's socket and makes a request
 //! of the client's as large as a refused one. The tests are in m4t07_s5h.rs (integration only).
 
+use super::evidence::{self, assert, assert_eq};
 use super::*;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -137,6 +138,7 @@ impl Reader {
         loop {
             let rows = self.rows();
             if holds(&rows) {
+                self.saw(&rows);
                 return Ok(rows);
             }
             if Instant::now() > end {
@@ -150,6 +152,13 @@ impl Reader {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// The screen a clause was judged on, into the open case.
+    fn saw(&self, rows: &[String]) {
+        let (row, col) = self.screen.screen().cursor_position();
+        let at = json!({"cursor": [row, col], "pty_bytes": self.fed});
+        evidence::screen(&self.client.label, rows.join("\n").trim_end(), at);
     }
 
     pub(crate) fn key(&mut self, bytes: &[u8]) -> R {
@@ -245,7 +254,9 @@ impl Reader {
             rows.iter().any(|r| r.starts_with(&head)) && rows.iter().any(|r| r.starts_with("  L"))
         })?;
         self.client.fence()?;
-        body_rows(&self.rows(), &head)
+        let rows = self.rows();
+        self.saw(&rows);
+        body_rows(&rows, &head)
     }
 
     fn fold(&mut self) -> R {

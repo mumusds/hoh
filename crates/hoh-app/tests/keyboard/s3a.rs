@@ -1,6 +1,7 @@
 //! TEST-016-01 S3a PTY clauses. Product client, scripted host, not live agents.
 //! NO_COLOR=1, ui.mouse=false, ui.icons=ascii, 80×32. Each test checks its whole byte stream.
 
+use super::evidence::{self, assert, assert_eq, claim_eq, wrong_if};
 use super::pty;
 use super::stream;
 use super::*;
@@ -14,7 +15,7 @@ const S3A_ROWS: u16 = 32;
 const S3A_COLS: u16 = 80;
 
 fn shown(client: &Client) -> R<String> {
-    pty::snapshot(&client.pty.output(), S3A_ROWS, S3A_COLS)
+    client.looked(S3A_ROWS, S3A_COLS)
 }
 
 /// open_s3a waits for A's title. Wait for its events too before taking a
@@ -41,7 +42,11 @@ fn wait_attached(fixture: &Fixture, mut client: Client) -> R<Client> {
 }
 
 fn stream_ok(client: &Client) -> R {
-    stream::require(&client.pty.output())
+    let judged = stream::require(&client.pty.output());
+    let said = judged.as_ref().map_err(ToString::to_string);
+    let what = "every byte of the terminal's stream: no colour, no mouse mode";
+    evidence::compared(what, &said, &Ok::<_, ()>(()), said.is_ok());
+    judged
 }
 
 fn kind_count(fixture: &Fixture, kind: &str) -> R<usize> {
@@ -143,10 +148,8 @@ fn controls(
 fn post_reply(fixture: &Fixture, run_id: &str, command_id: &str, text: &str) -> R {
     let revision_sql = format!("SELECT revision FROM runs WHERE run_id={}", quote(run_id));
     let mut revision: i64 = fixture.world.query(&revision_sql)?.parse()?;
-    let host = fixture.host.as_ref().ok_or("host")?;
     for _ in 0..3 {
-        let (status, body) = fixture.runtime.block_on(super::world::exchange(
-            host,
+        let (status, body) = fixture.ask(
             "POST",
             "/v1/commands",
             Some(&serde_json::json!({
@@ -162,7 +165,7 @@ fn post_reply(fixture: &Fixture, run_id: &str, command_id: &str, text: &str) -> 
                     "input_kind": "REPLY"
                 }
             })),
-        ))?;
+        )?;
         if status == 202 {
             return Ok(());
         }
@@ -278,6 +281,12 @@ fn b_event(fixture: &Fixture, client: &Client, trace: &std::path::Path) -> R {
 }
 
 pub(crate) fn test_016_01_ctrl_r_recalls_without_send_then_explicit_enter_submits() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "keyboard",
+        "ctrl_r_recalls_without_send_then_explicit_enter_submits",
+        "product",
+    );
     let fixture = Fixture::s3a()?;
     write_history(&fixture)?;
     let send_before = kind_count(&fixture, "SendInput")?;
@@ -307,10 +316,16 @@ pub(crate) fn test_016_01_ctrl_r_recalls_without_send_then_explicit_enter_submit
     assert_eq!(kind_count(&fixture, "SendInput")?, send_before + 1);
     client.close()?;
     stream_ok(&client)?;
-    Ok(())
+    Ok(case.done()?)
 }
 
 pub(crate) fn test_016_01_ctrl_r_escape_restores_the_draft_and_sends_nothing() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "keyboard",
+        "ctrl_r_escape_restores_the_draft_and_sends_nothing",
+        "product",
+    );
     let fixture = Fixture::s3a()?;
     write_history(&fixture)?;
     let send_before = kind_count(&fixture, "SendInput")?;
@@ -332,10 +347,16 @@ pub(crate) fn test_016_01_ctrl_r_escape_restores_the_draft_and_sends_nothing() -
     assert_eq!(kind_count(&fixture, "SendInput")?, send_before);
     client.close()?;
     stream_ok(&client)?;
-    Ok(())
+    Ok(case.done()?)
 }
 
 pub(crate) fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_only_attaches() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "keyboard",
+        "resume_without_a_choice_posts_nothing_and_a_choice_only_attaches",
+        "product",
+    );
     let fixture = Fixture::s3a()?;
     let mut problems = Vec::new();
     let resume_before = kind_count(&fixture, "ResumeRun")?;
@@ -355,9 +376,12 @@ pub(crate) fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_onl
     let (mut client, trace) = open_resume(&fixture, "s3a-resume")?;
     client.send("甲".as_bytes())?;
     client.escaped()?;
-    if client.draft()? != "甲" {
-        problems.push(format!("draft before /resume is {:?}", client.draft()?));
-    }
+    claim_eq!(
+        problems,
+        client.draft()?,
+        "甲",
+        format!("draft before /resume is {:?}", client.draft()?)
+    );
     let attached_status = shown(&client)?
         .lines()
         .last()
@@ -374,67 +398,85 @@ pub(crate) fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_onl
     // is chosen.
     client.send("\u{7f}/resume\r".as_bytes())?;
     let opened = shown(&client)?;
-    if !opened.contains("选择 Run") {
-        problems.push(format!("picker did not open:\n{opened}"));
-    }
+    wrong_if!(
+        problems,
+        !opened.contains("选择 Run"),
+        format!("picker did not open:\n{opened}")
+    );
     let b8 = prefix(&fixture.run_b);
-    if !opened.contains(b8) {
-        problems.push(format!("B {b8} is not listed:\n{opened}"));
-    }
+    wrong_if!(
+        problems,
+        !opened.contains(b8),
+        format!("B {b8} is not listed:\n{opened}")
+    );
     let a8 = prefix(&fixture.run);
-    if !opened.contains(&format!("run {a8}")) {
-        problems.push(format!("not still attached to A ({a8}):\n{opened}"));
-    }
+    wrong_if!(
+        problems,
+        !opened.contains(&format!("run {a8}")),
+        format!("not still attached to A ({a8}):\n{opened}")
+    );
     let draft = client.draft()?;
-    if !draft.is_empty() {
-        problems.push(format!("editor after Enter is {draft:?}, expected empty"));
-    }
+    wrong_if!(
+        problems,
+        !draft.is_empty(),
+        format!("editor after Enter is {draft:?}, expected empty")
+    );
     let posts = client.posts()?;
-    if !posts.is_empty() {
-        problems.push(format!("POST before a choice: {posts:?}"));
-    }
+    wrong_if!(
+        problems,
+        !posts.is_empty(),
+        format!("POST before a choice: {posts:?}")
+    );
     for (kind, before) in [
         ("ResumeRun", resume_before),
         ("PauseRun", pause_before),
         ("CancelRun", cancel_before),
     ] {
         let now = kind_count(&fixture, kind)?;
-        if now != before {
-            problems.push(format!("{kind} before a choice: {before} -> {now}"));
-        }
+        claim_eq!(
+            problems,
+            now,
+            before,
+            format!("{kind} before a choice: {before} -> {now}")
+        );
     }
     let a_now = fixture.world.query(&a_sql)?;
-    if a_now != a_row {
-        problems.push(format!("A's run row changed: {a_row:?} -> {a_now:?}"));
-    }
+    claim_eq!(
+        problems,
+        a_now,
+        a_row,
+        format!("A's run row changed: {a_row:?} -> {a_now:?}")
+    );
     client.escaped()?;
     let closed = shown(&client)?;
-    if closed.contains("选择 Run") {
-        problems.push(format!("Esc did not close the picker:\n{closed}"));
-    }
-    if attached_status.is_empty() || !closed.contains(attached_status.as_str()) {
-        problems.push(format!(
-            "after Esc the status is not A's {attached_status:?}:\n{closed}"
-        ));
-    }
-    if closed.contains("run.result") {
-        problems.push(format!(
-            "A's view already shows the B-only event run.result:\n{closed}"
-        ));
-    }
+    wrong_if!(
+        problems,
+        closed.contains("选择 Run"),
+        format!("Esc did not close the picker:\n{closed}")
+    );
+    wrong_if!(
+        problems,
+        attached_status.is_empty() || !closed.contains(attached_status.as_str()),
+        format!("after Esc the status is not A's {attached_status:?}:\n{closed}")
+    );
+    wrong_if!(
+        problems,
+        closed.contains("run.result"),
+        format!("A's view already shows the B-only event run.result:\n{closed}")
+    );
     let draft_after = client.draft()?;
-    if !draft_after.is_empty() {
-        problems.push(format!(
-            "editor after Esc is {draft_after:?}, expected empty"
-        ));
-    }
+    wrong_if!(
+        problems,
+        !draft_after.is_empty(),
+        format!("editor after Esc is {draft_after:?}, expected empty")
+    );
     client.send("/resume\r".as_bytes())?;
     let reopened = client.draft()?;
-    if !reopened.is_empty() {
-        problems.push(format!(
-            "editor after reopen is {reopened:?}, expected empty"
-        ));
-    }
+    wrong_if!(
+        problems,
+        !reopened.is_empty(),
+        format!("editor after reopen is {reopened:?}, expected empty")
+    );
     let mut picked = false;
     for _ in 0..8 {
         let screen = shown(&client)?;
@@ -444,15 +486,17 @@ pub(crate) fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_onl
         }
         client.send(b"\x1b[B")?;
     }
-    if !picked {
-        problems.push(format!("could not select B {b8}:\n{}", shown(&client)?));
-    }
+    wrong_if!(
+        problems,
+        !picked,
+        format!("could not select B {b8}:\n{}", shown(&client)?)
+    );
     let before_choice = client.draft()?;
-    if !before_choice.is_empty() {
-        problems.push(format!(
-            "editor before choosing B is {before_choice:?}, expected empty"
-        ));
-    }
+    wrong_if!(
+        problems,
+        !before_choice.is_empty(),
+        format!("editor before choosing B is {before_choice:?}, expected empty")
+    );
     choose_b(&fixture, &mut client, &trace)?;
     let attached = pty::screen_until(&client.pty, S3A_ROWS, S3A_COLS, WAIT, |screen| {
         screen.contains(&format!("run {b8}"))
@@ -461,42 +505,60 @@ pub(crate) fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_onl
             && !screen.contains("S1 keyboard fixture")
     })
     .unwrap_or_else(|error| error.to_string());
-    if !attached.contains(&format!("run {b8}")) {
-        problems.push(format!("choosing B did not attach:\n{attached}"));
-    }
-    if !attached.contains("run.result") {
-        problems.push(format!(
-            "choosing B did not show B's run.result:\n{attached}"
-        ));
-    }
-    if attached.contains(&format!("run {a8}")) {
-        problems.push(format!("still showing A's run id:\n{attached}"));
-    }
-    if attached.contains("S1 keyboard fixture") || attached.contains("不另作假设") {
-        problems.push(format!("A's snapshot is still on screen:\n{attached}"));
-    }
+    wrong_if!(
+        problems,
+        !attached.contains(&format!("run {b8}")),
+        format!("choosing B did not attach:\n{attached}")
+    );
+    wrong_if!(
+        problems,
+        !attached.contains("run.result"),
+        format!("choosing B did not show B's run.result:\n{attached}")
+    );
+    wrong_if!(
+        problems,
+        attached.contains(&format!("run {a8}")),
+        format!("still showing A's run id:\n{attached}")
+    );
+    wrong_if!(
+        problems,
+        attached.contains("S1 keyboard fixture") || attached.contains("不另作假设"),
+        format!("A's snapshot is still on screen:\n{attached}")
+    );
     let b_state = fixture.world.query(&b_state_sql)?;
-    if b_state != "INCOMPLETE" {
-        problems.push(format!("B's state is {b_state}, expected INCOMPLETE"));
-    }
+    claim_eq!(
+        problems,
+        b_state,
+        "INCOMPLETE",
+        format!("B's state is {b_state}, expected INCOMPLETE")
+    );
     for (kind, before) in [
         ("ResumeRun", resume_before),
         ("PauseRun", pause_before),
         ("CancelRun", cancel_before),
     ] {
         let now = kind_count(&fixture, kind)?;
-        if now != before {
-            problems.push(format!("{kind} after choosing B: {before} -> {now}"));
-        }
+        claim_eq!(
+            problems,
+            now,
+            before,
+            format!("{kind} after choosing B: {before} -> {now}")
+        );
     }
     let tasks_now = fixture.world.query("SELECT count(*) FROM tasks")?;
     let attempts_now = fixture.world.query("SELECT count(*) FROM attempts")?;
-    if tasks_now != tasks_before {
-        problems.push(format!("tasks {tasks_before} -> {tasks_now}"));
-    }
-    if attempts_now != attempts_before {
-        problems.push(format!("attempts {attempts_before} -> {attempts_now}"));
-    }
+    claim_eq!(
+        problems,
+        tasks_now,
+        tasks_before,
+        format!("tasks {tasks_before} -> {tasks_now}")
+    );
+    claim_eq!(
+        problems,
+        attempts_now,
+        attempts_before,
+        format!("attempts {attempts_before} -> {attempts_now}")
+    );
     // Harness POST to running A, after the switch. The TUI does not send it.
     // B's history has no input.queued; a link that stayed on A would paint it.
     let queued_sql = format!(
@@ -514,17 +576,21 @@ pub(crate) fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_onl
         shown(&client)
     }) {
         Ok(screen) => {
-            if screen.contains("input.queued") {
-                problems.push(format!(
-                    "A-only input.queued appeared after the switch to B:\n{screen}"
-                ));
-            }
-            if !screen.contains("run.result") {
-                problems.push(format!("B-only run.result left the view:\n{screen}"));
-            }
-            if !screen.contains(&format!("run {b8}")) {
-                problems.push(format!("the view left run {b8} after A's event:\n{screen}"));
-            }
+            wrong_if!(
+                problems,
+                screen.contains("input.queued"),
+                format!("A-only input.queued appeared after the switch to B:\n{screen}")
+            );
+            wrong_if!(
+                problems,
+                !screen.contains("run.result"),
+                format!("B-only run.result left the view:\n{screen}")
+            );
+            wrong_if!(
+                problems,
+                !screen.contains(&format!("run {b8}")),
+                format!("the view left run {b8} after A's event:\n{screen}")
+            );
         }
         Err(error) => problems.push(format!("A-only probe: {error}")),
     }
@@ -534,8 +600,12 @@ pub(crate) fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_onl
         ("CancelRun", cancel_before),
     ] {
         match kind_count(&fixture, kind) {
-            Ok(now) if now == before => {}
-            Ok(now) => problems.push(format!("{kind} after the A-only probe: {before} -> {now}")),
+            Ok(now) => claim_eq!(
+                problems,
+                now,
+                before,
+                format!("{kind} after the A-only probe: {before} -> {now}")
+            ),
             Err(error) => problems.push(format!("{kind} after the A-only probe: {error}")),
         }
     }
@@ -547,10 +617,16 @@ pub(crate) fn test_016_01_resume_without_a_choice_posts_nothing_and_a_choice_onl
     if !problems.is_empty() {
         return Err(problems.join("\n").into());
     }
-    Ok(())
+    Ok(case.done()?)
 }
 
 pub(crate) fn test_016_01_each_explicit_control_is_one_command() -> R {
+    let case = evidence::case(
+        "TEST-016-01",
+        "keyboard",
+        "each_explicit_control_is_one_command",
+        "product",
+    );
     let fixture = Fixture::s3a()?;
     let before = fixture.command_rows()?;
     let pause_before = kind_count(&fixture, "PauseRun")?;
@@ -614,5 +690,5 @@ pub(crate) fn test_016_01_each_explicit_control_is_one_command() -> R {
     detach.finish_exit(0)?;
     controls(&fixture, &detach, &before_detach, &[], window)?;
     stream_ok(&detach)?;
-    Ok(())
+    Ok(case.done()?)
 }

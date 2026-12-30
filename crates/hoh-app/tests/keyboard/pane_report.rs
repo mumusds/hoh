@@ -13,6 +13,7 @@
 //! fit the same answers, in every case. The cells are [`super::width`]'s and the corpus tests' matter, not looked at here.
 
 use super::corpus::{Record, Session, reports, runs};
+use super::evidence::{self, assert, assert_eq};
 use super::transport;
 use super::width::{COLUMNS, Case, cases, clusters};
 use crate::pty::R;
@@ -108,7 +109,16 @@ pub(crate) fn run_reports() -> R {
         "{path}: the manifest's widths"
     );
     for width in COLUMNS {
+        let view = format!("{path}-reports");
+        let kept = evidence::case("TEST-015-01", &view, &width.to_string(), "product");
         let cases = cases(width, picked);
+        for case in &cases {
+            let (text, span) = (&case.cluster.text, case.cluster.span);
+            evidence::input(format!(
+                "{}: {text:?}, {span} columns, at {:?}",
+                case.name, case.at
+            ));
+        }
         let mut session = Session::open(&list(width, &cases)?, width)?;
         let mut done = Vec::new();
         let mut captured = serde_json::Map::new();
@@ -118,6 +128,13 @@ pub(crate) fn run_reports() -> R {
             if n > 0 {
                 assert_eq!(late, "", "{path}, {width} columns, before {}", case.name);
             }
+            evidence::action(format!(
+                "frame {n}: {} drawn, the pane asked behind every run",
+                case.name
+            ));
+            let raw =
+                json!({"items": record.items, "clear": record.clear, "reports": record.reports});
+            evidence::file(&format!("{}.frame.json", case.name), raw.to_string());
             let said = |span: u16| {
                 let mut case = case.clone();
                 case.cluster.span = span;
@@ -128,6 +145,13 @@ pub(crate) fn run_reports() -> R {
                 let what = case.cluster.text.escape_unicode();
                 format!("{path}, {width} columns, {} ({what}): {e}", case.name)
             })?;
+            let (y, x) = case.at;
+            assert_eq!(
+                seen["report"],
+                json!([usize::from(ROW) + y, x + span]),
+                "{}",
+                case.name
+            );
             for wrong in [span - 1, span + 1] {
                 assert!(
                     said(wrong).is_err(),
@@ -145,6 +169,7 @@ pub(crate) fn run_reports() -> R {
             "path": path,
             "pane_reports": {"columns": width, "cases": done, "captured": captured},
         }))?;
+        kept.done()?;
     }
     Ok(())
 }

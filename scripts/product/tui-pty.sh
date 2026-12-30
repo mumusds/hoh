@@ -127,4 +127,10 @@ if [[ -f Cargo.toml ]]; then
   fi
   [[ -z "$tw_parent" ]] || rm -rf -- "$tw_parent"
 fi
+# The records of TEST-015-01, 015-02, 015-04, 016-01 and 016-03 (T07AU-R-015, T08AU-R-005): each listed case left its own,
+# whole and as it was written. Without an evidence directory there are none to judge; the bundle's stand-in
+# trees have no crates, so nothing there could leave them.
+if [[ -n "${HOH_EVIDENCE_DIR:-}" && -d crates/hoh-app/tests ]]; then
+  python3 scripts/product/evidence_gate.py --check tui-pty --evidence "$HOH_EVIDENCE_DIR" --log "$log" --log "$matrix_log"
+fi
 echo "tui-pty: $passed tests passed." >&2
