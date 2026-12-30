@@ -13,6 +13,7 @@
 //!
 //! `test_015_01_<path>` (M4-T07 S4b-2 2b-1) is the last column and the exact fit at 80, 120 and 180 columns on that
 //! path (`keyboard/width.rs`; CR-048 decision 2 proof 2, CR048-001), one record per width for the same gate.
+//! `test_015_01_tables_<path>` draws the four synthetic disagreements and their committed controls.
 //! `test_015_01_corpus_<path>` (2b-2 S2) is every item of the corpus drawn and judged on that path
 //! (`keyboard/corpus.rs`), one record for the same gate.
 //! `test_015_01_reports_<path>` (2b-2 S4), on the two tmux paths, is what tmux itself reports directly behind the cluster
@@ -137,6 +138,34 @@ fn t07s4b2b_the_direct_measurement_leaves_no_directory() -> R {
     transport::measure(Kind::Direct)?;
     assert_eq!(owned()?, before, "owned directories of this process");
     Ok(())
+}
+
+/// A disagreement is visible only if the product actually paints under the synthetic intersection.
+fn run_tables(kind: Kind) -> R {
+    let _scope = transport::PathScope::enter();
+    transport::enforce();
+    transport::install(kind)?;
+    keyboard::corpus::table_cases::run()
+}
+
+#[test]
+fn test_015_01_tables_direct() -> R {
+    run_tables(Kind::Direct)
+}
+
+#[test]
+fn test_015_01_tables_ssh() -> R {
+    run_tables(Kind::Ssh)
+}
+
+#[test]
+fn test_015_01_tables_tmux() -> R {
+    run_tables(Kind::Tmux { mouse: false })
+}
+
+#[test]
+fn test_015_01_tables_ssh_tmux() -> R {
+    run_tables(Kind::SshTmux { mouse: false })
 }
 
 /// Every item of the corpus on `kind`, after the path's identity and delivery table (`install`), as the tests above.

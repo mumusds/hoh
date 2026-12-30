@@ -136,7 +136,7 @@ fn expand(doc: &Value) -> R<Vec<Vec<u32>>> {
     Ok(out)
 }
 
-/// The corpus file's items and the four committed raw tables.
+/// The corpus file's items and every platform's four committed raw tables.
 struct Source {
     points: Vec<Vec<u32>>,
     tables: Vec<RawCommittedTable>,
@@ -156,13 +156,32 @@ fn read_source() -> R<Source> {
         )
         .into());
     }
-    let platform = transport::platform_id()?;
+    let manifest: Value = serde_json::from_slice(&read(fixtures().join("manifest.json"))?)?;
+    let platforms = manifest["measurements"].as_object().ok_or("platforms")?;
+    if !platforms.contains_key(&transport::platform_id()?) {
+        return Err("no measurements for this platform".into());
+    }
     let mut tables = Vec::new();
-    for path in hoh_terminal_width::PATHS {
-        let file = fixtures().join(&platform).join(format!("{path}.json"));
-        tables.push(RawCommittedTable::from_json_bytes(&read(file)?));
+    for (platform, entry) in platforms {
+        let paths = entry["tables"].as_object().ok_or("path tables")?;
+        if paths.len() != hoh_terminal_width::PATHS.len() {
+            return Err(format!("{platform}: expected the four path tables").into());
+        }
+        for path in hoh_terminal_width::PATHS {
+            let file = fixtures().join(platform).join(format!("{path}.json"));
+            let bytes = read(file)?;
+            if entry["tables"][path]["sha256"] != crate::world::sha256_hex(&bytes) {
+                return Err(format!("{platform}/{path}: missing table or wrong digest").into());
+            }
+            tables.push(RawCommittedTable::from_json_bytes(&bytes));
+        }
     }
     Ok(Source { points, tables })
+}
+
+pub(super) fn classify(text: &str) -> R<IndependentVerdict> {
+    let points: Vec<_> = text.chars().map(u32::from).collect();
+    Ok(verdict(&points, &source()?.tables))
 }
 
 fn source() -> R<&'static Source> {
@@ -618,6 +637,10 @@ pub(super) struct Session {
 
 impl Session {
     pub(super) fn open(list: &str, columns: u16) -> R<Self> {
+        Self::open_with_tables(list, columns, None)
+    }
+
+    fn open_with_tables(list: &str, columns: u16, tables: Option<&Value>) -> R<Self> {
         let dir = tempfile::Builder::new().prefix("m4t07-s4b-").tempdir()?;
         let root = std::fs::canonicalize(dir.path())?;
         let (work, project) = (root.join("corpus"), root.join("p"));
@@ -626,6 +649,9 @@ impl Session {
         // No other entry of hoh gets past this file (exit 78), so nothing here can look for or start a host.
         std::fs::write(project.join(".hoh/config.toml"), "not a configuration\n")?;
         std::fs::write(work.join("slots"), list)?;
+        if let Some(sets) = tables {
+            std::fs::write(work.join("tables.json"), serde_json::to_vec(sets)?)?;
+        }
         let wire = Wire::new(columns)?;
         let env = [(
             "HOH_DEBUG_TUI_CORPUS".to_owned(),
@@ -2093,4 +2119,400 @@ fn t07s4b2c_every_item_is_accounted_for_once() -> R {
         assert_eq!(item.text.graphemes(true).count(), 1, "{item:?}");
     }
     Ok(())
+}
+
+pub(crate) mod table_cases {
+    //! AC-015-01, CR-028 §4 rules 3–5. One isolated corpus client per path. For each
+    //! table set draw the same neighbour and target, first alone, then with a ruler,
+    //! under the committed intersection and the deliberately disagreeing one.
+
+    use super::super::width::proof::Proof;
+    use super::{COLUMNS, Cell, R, Record, Session, fixtures, reports, runs, source, transport};
+    use hoh_width_oracle::{
+        IndepCaseResult, IndepCaseResults, IndependentVerdict, RawCommittedTable,
+        classify_four_cases, verdict,
+    };
+    use serde_json::{Value, json};
+    use std::fmt::Write as _;
+    use std::time::{Duration, Instant};
+
+    const CASES: [(&str, &str); 4] = [
+        ("tables-missing", "⌚\u{fe0e}"),
+        ("tables-path-span", "界"),
+        ("tables-platform-span", "中"),
+        ("tables-unsafe-layer", "字"),
+    ];
+    const NEIGHBOUR: &str = "文";
+    const X: u16 = 4;
+
+    fn points(text: &str) -> Vec<u32> {
+        text.chars().map(u32::from).collect()
+    }
+
+    /// Retain the actual snapshots for printable ASCII, the neighbour and the target.
+    /// The disagreement in the unsafe case is *only* the pane's DSR at a non-zero
+    /// start. A one-column snapshot uses the table's own generic template for Z.
+    fn table(doc: &Value, platform: &str, name: &str, target: &[u32]) -> R<Value> {
+        let path = doc["path"].as_str().ok_or("table path")?;
+        let ranges = doc["ranges"].as_array().ok_or("ranges")?;
+        let observation = |cp: u32| -> R<Value> {
+            let r = ranges
+                .iter()
+                .find(|r| {
+                    r["first"].as_u64().is_some_and(|n| n <= cp.into())
+                        && r["last"].as_u64().is_some_and(|n| n >= cp.into())
+                })
+                .ok_or("missing template")?;
+            Ok(doc["observations"][r["observation"].as_u64().ok_or("index")? as usize].clone())
+        };
+        let mut rows = Vec::new();
+        let mut snapshots = Vec::new();
+        let mut add = |first: u32, last: u32, obs: Value| {
+            rows.push(json!({"first":first, "last":last, "observation":snapshots.len()}));
+            snapshots.push(obs);
+        };
+        for r in ranges {
+            let first = u32::try_from(r["first"].as_u64().ok_or("first")?)?;
+            if first > 126 {
+                break;
+            }
+            let last = u32::try_from(r["last"].as_u64().ok_or("last")?)?;
+            add(first, last.min(126), observation(first)?);
+        }
+        let neighbour = points(NEIGHBOUR)[0];
+        add(neighbour, neighbour, observation(neighbour)?);
+        let mut sequences = vec![];
+        if let [cp] = *target {
+            let mut obs = observation(cp)?;
+            match (name, path, platform) {
+                ("tables-path-span", "ssh", _) | ("tables-platform-span", _, "B") => {
+                    obs = observation(u32::from('Z'))?;
+                }
+                ("tables-unsafe-layer", "tmux", _) => {
+                    obs["cases"][1]["before_ruler"]["dsr"] = json!([1, 8]);
+                    obs["cells"] = Value::Null;
+                    obs["unsafe_reasons"] = json!(["layer-cursors-disagree"]);
+                }
+                _ => {}
+            }
+            add(cp, cp, obs);
+        } else if path != "ssh-tmux" {
+            let seq = doc["sequences"]
+                .as_array()
+                .ok_or("sequences")?
+                .iter()
+                .find(|r| r["item"] == json!(target))
+                .ok_or("missing sequence")?;
+            let index = seq["observation"].as_u64().ok_or("sequence observation")? as usize;
+            sequences.push(json!({"item":target, "observation":snapshots.len()}));
+            snapshots.push(doc["observations"][index].clone());
+        }
+        rows.sort_by_key(|r| r["first"].as_u64());
+        Ok(json!({
+            "schema_version":"1.0", "platform":platform, "path":path,
+            "repetitions":doc["repetitions"], "raw_file":doc["raw_file"], "raw_key":doc["raw_key"],
+            "observations":snapshots, "ranges":rows, "sequences":sequences
+        }))
+    }
+
+    fn synthetic(docs: &[Value], name: &str, target: &[u32]) -> R<Value> {
+        use IndependentVerdict::{Fallback, Rule3Safe};
+        let platforms = if name == "tables-platform-span" {
+            &["A", "B"][..]
+        } else {
+            &["A"][..]
+        };
+        let mut tables = Vec::new();
+        let mut raw = Vec::new();
+        for platform in platforms {
+            for doc in docs {
+                let table = table(doc, platform, name, target)?;
+                let one = RawCommittedTable::from_json_bytes(&serde_json::to_vec(&table)?);
+                let expected = match (name, table["path"].as_str(), *platform) {
+                    ("tables-path-span", Some("ssh"), _) | ("tables-platform-span", _, "B") => {
+                        Rule3Safe(1)
+                    }
+                    ("tables-missing", Some("ssh-tmux"), _) => {
+                        assert!(!one.sequences.contains_key(target));
+                        Fallback
+                    }
+                    ("tables-unsafe-layer", Some("tmux"), _) => {
+                        // A malformed snapshot would also give Fallback. Require
+                        // just the non-zero case to disagree, and for this reason.
+                        let index = one
+                            .ranges
+                            .iter()
+                            .find(|r| r.0 == target[0])
+                            .ok_or("target range")?
+                            .2;
+                        let cases = &one.observations[index].cases;
+                        use IndepCaseResult::{Safe, Unsafe};
+                        assert_eq!(
+                            classify_four_cases(one.path, cases, target),
+                            Some((
+                                None,
+                                IndepCaseResults {
+                                    start: Safe(2),
+                                    non_zero: Unsafe(vec!["layer-cursors-disagree".to_owned()]),
+                                    concatenation: Safe(2),
+                                    last_column: Safe(2),
+                                }
+                            ))
+                        );
+                        Fallback
+                    }
+                    _ => Rule3Safe(2),
+                };
+                assert_eq!(
+                    verdict(target, std::slice::from_ref(&one)),
+                    expected,
+                    "{name}/{platform}/{}",
+                    table["path"]
+                );
+                raw.push(one);
+                tables.push(table);
+            }
+        }
+        assert_eq!(verdict(target, &raw), Fallback);
+        assert_eq!(verdict(&points(NEIGHBOUR), &raw), Rule3Safe(2));
+        for c in "<>U+ 0123456789ABCDEF|".chars() {
+            assert_eq!(verdict(&[c.into()], &raw), Rule3Safe(1));
+        }
+        Ok(json!({"platforms":platforms,"tables":tables}))
+    }
+
+    pub(crate) fn run() -> R {
+        let docs = hoh_terminal_width::PATHS
+            .iter()
+            .map(|path| -> R<_> {
+                let file = fixtures()
+                    .join(transport::platform_id()?)
+                    .join(format!("{path}.json"));
+                Ok(serde_json::from_slice(&std::fs::read(file)?)?)
+            })
+            .collect::<R<Vec<Value>>>()?;
+        let mut list = String::new();
+        let mut sets = Vec::new();
+        let mut frames = Vec::new();
+        for (name, target) in CASES {
+            for text in [NEIGHBOUR, target] {
+                assert_eq!(
+                    verdict(&points(text), &source()?.tables),
+                    IndependentVerdict::Rule3Safe(2),
+                    "{name} control"
+                );
+            }
+            sets.push(synthetic(&docs, name, &points(target))?);
+            let key = points(&format!("{NEIGHBOUR}{target}"))
+                .iter()
+                .map(|p| format!("{p:04X}"))
+                .collect::<Vec<_>>()
+                .join("-");
+            for set in [None, Some(sets.len() - 1)] {
+                for ruler in [0, 1] {
+                    let n = frames.len();
+                    writeln!(list, "{n} {} {X} 64 {key} {ruler}", n + 1)?;
+                    frames.push(set);
+                }
+            }
+        }
+        let request = json!({"sets":sets, "frames":frames});
+        let mut session = Session::open_with_tables(&list, COLUMNS, Some(&request))?;
+        let path = transport::active_kind().id();
+        let mut done = Vec::new();
+        for (i, (name, target)) in CASES.into_iter().enumerate() {
+            let mut check = Comparison::default();
+            for j in 0..4 {
+                let n = 4 * i + j;
+                let (record, late) = session.frame(n)?;
+                check.proof.frame(n);
+                check.proof.equal("no late reports", json!(""), json!(late));
+                check.frame(&mut session, &record, n, target, j >= 2, j % 2 == 1)?;
+                session.step()?;
+            }
+            check.proof.finish(
+                path,
+                name,
+                json!([NEIGHBOUR, target, "tables.json"]),
+                &[
+                    "committed",
+                    "committed with ruler",
+                    "synthetic",
+                    "synthetic with ruler",
+                ],
+                &[
+                    ("tables.json", &sets[i]),
+                    ("frames.json", &json!(check.raw)),
+                ],
+            )?;
+            done.push(name);
+        }
+        assert_eq!(session.close()?, "");
+        transport::record_width(&json!({"path":path,"table_cases":done}))
+    }
+
+    #[derive(Default)]
+    struct Comparison {
+        proof: Proof,
+        raw: Vec<Value>,
+    }
+
+    impl Comparison {
+        fn frame(
+            &mut self,
+            session: &mut Session,
+            record: &Record,
+            n: usize,
+            target: &str,
+            negative: bool,
+            ruler: bool,
+        ) -> R {
+            let row = u16::try_from(n + 1)?;
+            let shown = if negative {
+                // CR-028 rule 4, independent of hoh-width and of its classification.
+                let hex = points(target)
+                    .iter()
+                    .map(|cp| format!("U+{cp:04X}"))
+                    .collect::<Vec<_>>();
+                format!("<{}>", hex.join(" "))
+            } else {
+                target.to_owned()
+            };
+            let mut heads = vec![(NEIGHBOUR.to_owned(), 2u16)];
+            if negative {
+                heads.extend(shown.chars().map(|c| (c.to_string(), 1)));
+            } else {
+                heads.push((shown.clone(), 2));
+            }
+            let mark = if ruler {
+                heads.push(("|".into(), 1));
+                "|"
+            } else {
+                ""
+            };
+            let text = format!("{NEIGHBOUR}{shown}{mark}");
+            let end = X + heads.iter().map(|(_, span)| span).sum::<u16>();
+            self.proof.equal(
+                "canvas heads and spans",
+                json!([(row, X, &heads)]),
+                json!(record.heads),
+            );
+            let sent = runs(&record.items)?;
+            let written: Vec<_> = sent.iter().map(|r| (r.row, r.column, &r.text)).collect();
+            let mut expected = vec![(row, X, NEIGHBOUR.to_string()), (row, X + 2, shown.clone())];
+            if ruler {
+                if negative {
+                    expected[1].2.push('|');
+                } else {
+                    expected.push((row, end - 1, "|".into()));
+                }
+            }
+            self.proof
+                .equal("application PTY runs", json!(expected), json!(written));
+            let mut after = vec![(row, X + 2), (row, end)];
+            if ruler && !negative {
+                after.insert(1, (row, end - 1));
+            }
+            let answers = reports(&record.reports)?;
+            let asked =
+                record.clear.matches(super::ASK).count() + record.items.matches(super::ASK).count();
+            self.proof
+                .equal("DSR count", json!(asked), json!(answers.len()));
+            self.proof.equal(
+                "DSR after each run",
+                json!(after),
+                json!(answers.get(record.clear.matches(super::ASK).count() + 1..)),
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while session.wire.screen().cursor_position() != (row, end) && Instant::now() < deadline
+            {
+                session.wire.pump(Duration::from_millis(5))?;
+            }
+            let screen = session.wire.screen();
+            let cells = (0..COLUMNS)
+                .map(|x| Cell::at(screen, row, x))
+                .collect::<Vec<_>>();
+            // An ASCII space inside a multi-code-point fallback is a
+            // written, one-column cell. Only untouched cells are null.
+            let held = |cell: &Cell| match cell {
+                Cell::Never => Value::Null,
+                Cell::One(s) => json!([s, 1]),
+                Cell::Wide(s) => json!([s, 2]),
+                Cell::Rest => json!("continuation"),
+            };
+            let mut want = vec![Value::Null; usize::from(COLUMNS)];
+            let mut x = usize::from(X);
+            for (symbol, span) in &heads {
+                want[x] = json!([symbol, span]);
+                if *span == 2 {
+                    want[x + 1] = json!("continuation");
+                }
+                x += usize::from(*span);
+            }
+            self.proof.equal(
+                "outer cells",
+                json!(want),
+                json!(cells.iter().map(held).collect::<Vec<_>>()),
+            );
+            self.proof.equal(
+                "outer cursor",
+                json!([row, end]),
+                json!(screen.cursor_position()),
+            );
+            self.proof
+                .equal("full-screen redraws", json!(0), json!(session.redrawn()));
+            let pane = session.pane()?;
+            let mut cursor = None;
+            if session.kind.tmux() {
+                let sup = session
+                    .launched
+                    .supervision
+                    .as_ref()
+                    .ok_or("missing tmux")?;
+                cursor = sup.tmux(&[
+                    "display-message",
+                    "-p",
+                    "-t",
+                    "s3b:0.0",
+                    "#{cursor_y} #{cursor_x}",
+                ])?;
+                self.proof.equal(
+                    "pane cursor",
+                    json!(format!("{row} {end}")),
+                    json!(cursor.as_deref().map(str::trim)),
+                );
+                let line = pane
+                    .as_ref()
+                    .and_then(|r| r.get(usize::from(row)))
+                    .ok_or("pane row")?;
+                self.proof.equal(
+                    "pane cells",
+                    json!(format!("{}{text}", " ".repeat(X.into()))),
+                    json!(line.trim_end_matches(' ')),
+                );
+                // capture-pane -N retains initialized blanks, up to the last
+                // allocated cell. Its allocation size is not the pane width.
+                let blanks = line.len() - line.trim_end_matches(' ').len();
+                self.proof.equal(
+                    "pane trailing cells fit the row",
+                    json!(true),
+                    json!(blanks <= usize::from(COLUMNS - end)),
+                );
+            } else {
+                self.proof.equal(
+                    "bytes received",
+                    json!(format!("{}{}", record.clear, record.items).as_bytes()),
+                    json!(session.wire.received),
+                );
+            }
+            self.raw.push(json!({
+            "frame":n, "negative":negative, "ruler":ruler,
+            "clear":record.clear, "items":record.items,"heads":record.heads,"dsr":record.reports,
+            "outer_bytes":session.wire.received, "outer_rows":screen.rows(0,COLUMNS).collect::<Vec<_>>(),
+            "cells":cells.iter().map(|c|format!("{c:?}")).collect::<Vec<_>>(),
+            "outer_cursor":screen.cursor_position(),"pane":pane,"pane_cursor":cursor,
+        }));
+            Ok(())
+        }
+    }
 }

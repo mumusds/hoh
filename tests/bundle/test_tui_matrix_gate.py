@@ -171,6 +171,13 @@ def width_records() -> list[dict]:
     ]
 
 
+TABLE_TESTS = tuple(f"test_015_01_tables_{path}" for path in ("direct", "ssh", "tmux", "ssh_tmux"))
+
+
+def table_records() -> list[dict]:
+    return [{"path": path, "table_cases": list(entry["table_cases"])} for path, entry in COMMITTED["paths"].items()]
+
+
 CORPUS_TESTS = tuple(f"test_015_01_corpus_{path}" for path in ("direct", "ssh", "tmux", "ssh_tmux"))
 CORPUS_COUNT = json.loads((ROOT / "tests/fixtures/terminal-width/corpus.json").read_text(encoding="utf-8"))["counts"]["items"]
 
@@ -252,10 +259,10 @@ class CorpusGateTests(unittest.TestCase):
         doc = copy.deepcopy(COMMITTED)
         for entry in doc["paths"].values():
             entry["not_applicable"] = entry["mouse_on_not_applicable"] = []
-        plain = [dict(r, not_applicable=[]) for r in records()] + width_records() + report_records() + clause_records()
+        plain = [dict(r, not_applicable=[]) for r in records()] + width_records() + table_records() + report_records() + clause_records()
         with tempfile.TemporaryDirectory(prefix="t07b2-gate-") as at:
             files = {name: Path(at) / name for name in ("log", "manifest", "record")}
-            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS, *REPORT_TESTS, *clause_names()), encoding="utf-8")
+            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *TABLE_TESTS, *CORPUS_TESTS, *REPORT_TESTS, *clause_names()), encoding="utf-8")
             files["manifest"].write_text(json.dumps(doc), encoding="utf-8")
             argv = [word for name, path in files.items() for word in (f"--{name}", str(path))]
             for recs, code in ((plain, 1), (plain + corpus_records(), 0)):
@@ -270,7 +277,7 @@ class CorpusGateTests(unittest.TestCase):
 
     def test_t07s2_r151_a_test_that_was_not_run_or_did_not_pass_is_refused(self) -> None:
         # T07S2-R-151: most of the matrix's tests have no line of their own in the gate; the summary counts them all.
-        whole = log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS)
+        whole = log_for(*ALL, *WIDTH_TESTS, *TABLE_TESTS, *CORPUS_TESTS)
         good = "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
         self.assertIn(good, whole)
         self.assertEqual(GATE.incomplete(whole), [])
@@ -350,10 +357,10 @@ class PaneReportGateTests(unittest.TestCase):
         doc = copy.deepcopy(COMMITTED)
         for entry in doc["paths"].values():
             entry["not_applicable"] = entry["mouse_on_not_applicable"] = []
-        plain = [dict(r, not_applicable=[]) for r in records()] + width_records() + corpus_records() + clause_records()
+        plain = [dict(r, not_applicable=[]) for r in records()] + width_records() + table_records() + corpus_records() + clause_records()
         with tempfile.TemporaryDirectory(prefix="t07b2-gate-") as at:
             files = {name: Path(at) / name for name in ("log", "manifest", "record")}
-            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS, *REPORT_TESTS, *clause_names()), encoding="utf-8")
+            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *TABLE_TESTS, *CORPUS_TESTS, *REPORT_TESTS, *clause_names()), encoding="utf-8")
             files["manifest"].write_text(json.dumps(doc), encoding="utf-8")
             argv = [word for name, path in files.items() for word in (f"--{name}", str(path))]
             for recs, code in ((plain, 1), (plain + report_records(), 0)):
@@ -434,9 +441,9 @@ class LastColumnGateTests(unittest.TestCase):
         plain = [dict(r, not_applicable=[]) for r in records()] + report_records()
         with tempfile.TemporaryDirectory(prefix="t07b1-gate-") as at:
             files = {name: Path(at) / name for name in ("log", "manifest", "record")}
-            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS, *REPORT_TESTS, *clause_names()), encoding="utf-8")
+            files["log"].write_text(log_for(*ALL, *WIDTH_TESTS, *TABLE_TESTS, *CORPUS_TESTS, *REPORT_TESTS, *clause_names()), encoding="utf-8")
             files["manifest"].write_text(json.dumps(doc), encoding="utf-8")
-            rest = corpus_records() + clause_records()
+            rest = corpus_records() + table_records() + clause_records()
             argv = [word for name, path in files.items() for word in (f"--{name}", str(path))]
             for recs, code in ((plain + rest, 1), (plain + width_records() + rest, 0)):
                 files["record"].write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
@@ -486,13 +493,14 @@ class ClauseGateTests(unittest.TestCase):
         problems = GATE.missing_clauses(log_for(*clause_names()), COMMITTED, recs)
         self.assertTrue(any("duplicate clause record" in problem for problem in problems), problems)
 
-    def verdict(self, recs: list | None = None, doc: dict | None = None, edit=None) -> tuple[int, str]:
-        """`GATE.main` on a complete run of all five parts, but for what is given."""
+    def verdict(self, recs: list | None = None, doc: dict | None = None, edit=None, tables=None) -> tuple[int, str]:
+        """`GATE.main` on a complete run of all six parts, but for what is given."""
         doc = copy.deepcopy(COMMITTED) if doc is None else doc
         for entry in doc["paths"].values():
             entry["not_applicable"] = entry["mouse_on_not_applicable"] = []
         rest = [dict(r, not_applicable=[]) for r in records()] + width_records() + corpus_records() + report_records()
-        log = log_for(*ALL, *WIDTH_TESTS, *CORPUS_TESTS, *REPORT_TESTS, *clause_names())
+        rest += table_records() if tables is None else tables
+        log = log_for(*ALL, *WIDTH_TESTS, *TABLE_TESTS, *CORPUS_TESTS, *REPORT_TESTS, *clause_names())
         with tempfile.TemporaryDirectory(prefix="t07b2s3-gate-") as at:
             files = {name: Path(at) / name for name in ("log", "manifest", "record")}
             files["log"].write_text(edit(log) if edit else log, encoding="utf-8")
@@ -507,6 +515,26 @@ class ClauseGateTests(unittest.TestCase):
         code, said = self.verdict(**given)
         self.assertEqual(code, 1, (given.keys(), said))
         self.assertIn(why, said)
+
+    def test_au_each_path_requires_the_table_run(self) -> None:
+        for path in COMMITTED["paths"]:
+            name = "test_015_01_tables_" + path.replace("-", "_")
+            self.refused(name, edit=lambda log, name=name: log.replace(f"test {name} ... ok", ""))
+
+    def test_au_table_cases_are_exact_on_every_path(self) -> None:
+        for record in table_records():
+            path = record["path"]
+            rest = [r for r in table_records() if r["path"] != path]
+            self.refused(f"{path}: table", tables=rest)
+            self.refused(f"{path}: table", tables=[*rest, record, record])
+            self.refused(f"{path}: table", tables=[*rest, dict(record, skipped=True)])
+            for case in record["table_cases"]:
+                fewer = [c for c in record["table_cases"] if c != case]
+                for cases in (fewer, fewer + [fewer[0]], fewer + ["extra"]):
+                    self.refused(f"{path}: table", tables=[*rest, dict(record, table_cases=cases)])
+                doc = copy.deepcopy(COMMITTED)
+                doc["paths"][path]["table_cases"] = fewer
+                self.refused(f"{path}: manifest table", doc=doc)
 
     def test_t07s4b2c_the_gate_asks_for_the_clauses(self) -> None:
         # T07S3-R-151: `main` without `missing_clauses` accepted a run with no clause record.
@@ -560,9 +588,9 @@ class ClauseGateTests(unittest.TestCase):
         ):
             with self.subTest(extra=extra):
                 self.refused(why, recs=[*clause_records(), extra])
-        of, problems = GATE.parts(records() + width_records() + corpus_records() + report_records() + clause_records())
+        of, problems = GATE.parts(records() + width_records() + table_records() + corpus_records() + report_records() + clause_records())
         self.assertEqual(problems, [])
-        self.assertEqual({part: len(found) for part, found in of.items()}, {"keyboard": 6, "width": 12, "corpus": 4, "reports": 6, "clause": 28})
+        self.assertEqual({part: len(found) for part, found in of.items()}, {"keyboard": 6, "width": 12, "corpus": 4, "reports": 6, "clause": 28, "tables": 4})
 
     def test_t07s4b2c_the_manifest_names_the_clauses(self) -> None:
         for path_id in COMMITTED["paths"]:
@@ -587,8 +615,8 @@ class ClauseGateTests(unittest.TestCase):
         tests = ROOT / "crates/hoh-app/tests"
         named = re.compile(r"\btest_015_01_\w+")
         found = named.findall(re.sub(r"(?m)^\s*//.*$", "", (tests / "tui_matrix.rs").read_text(encoding="utf-8")))
-        real = {*WIDTH_TESTS, *CORPUS_TESTS, *REPORT_TESTS, *clause_names()}
-        self.assertEqual(len(real), 38)
+        real = {*WIDTH_TESTS, *TABLE_TESTS, *CORPUS_TESTS, *REPORT_TESTS, *clause_names()}
+        self.assertEqual(len(real), 42)
         self.assertEqual(set(found), real)
         inside = {path.name: re.findall(r"\bfn (test_015_01_\w+)", path.read_text(encoding="utf-8"))
                   for path in sorted((tests / "keyboard").rglob("*.rs"))}

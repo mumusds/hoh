@@ -27,6 +27,91 @@ use std::io::{self, Stdin, Write};
 use std::path::Path;
 use std::time::Duration;
 
+/// Optional per-frame intersections for the isolated corpus client only. The
+/// test sends canonical observations, never a precomputed glyph or verdict.
+/// No file (the normal corpus run), or a null index, uses the committed tables.
+mod fixture {
+    use crate::width::{Intersection, PathTable};
+    use serde::Deserialize;
+    use std::io;
+    use std::path::Path;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Deserialize)]
+    struct Set {
+        platforms: Vec<String>,
+        tables: Vec<serde_json::Value>,
+    }
+
+    #[derive(Deserialize)]
+    struct Request {
+        sets: Vec<Set>,
+        frames: Vec<Option<usize>>,
+    }
+
+    struct Loaded {
+        sets: Vec<Intersection>,
+        frames: Vec<Option<usize>>,
+    }
+
+    static TABLES: OnceLock<Loaded> = OnceLock::new();
+    static FRAME: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    pub(super) fn load(dir: &Path) -> io::Result<()> {
+        let data = match std::fs::read(dir.join("tables.json")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
+        let Request { sets, frames } = serde_json::from_slice(&data)?;
+        let mut loaded = Vec::new();
+        for set in sets {
+            let mut tables = Vec::new();
+            for table in set.tables {
+                let bytes = serde_json::to_vec(&table)?;
+                tables.push(
+                    PathTable::from_measurements_json(&bytes)
+                        .map_err(|_| io::Error::other("invalid corpus observations"))?,
+                );
+            }
+            let platforms = set.platforms.iter().map(String::as_str).collect::<Vec<_>>();
+            let intersection = Intersection::of(&platforms, &tables)
+                .map_err(|_| io::Error::other("incomplete corpus tables"))?;
+            if !intersection.check_fallback().is_empty() {
+                return Err(io::Error::other("invalid corpus fallback"));
+            }
+            loaded.push(intersection);
+        }
+        if frames.iter().flatten().any(|&i| i >= loaded.len()) {
+            return Err(io::Error::other("unknown corpus table set"));
+        }
+        TABLES
+            .set(Loaded {
+                sets: loaded,
+                frames,
+            })
+            .map_err(|_| io::Error::other("corpus tables already loaded"))
+    }
+
+    pub(super) fn select(frame: usize) -> io::Result<()> {
+        if let Some(tables) = TABLES.get() {
+            if frame >= tables.frames.len() {
+                return Err(io::Error::other("missing corpus frame"));
+            }
+            FRAME.store(frame, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub(in crate::tui) fn selected() -> Option<&'static Intersection> {
+        let tables = TABLES.get()?;
+        let index = (*tables.frames.get(FRAME.load(Ordering::Relaxed))?)?;
+        Some(&tables.sets[index])
+    }
+}
+
+pub(super) use fixture::selected;
+
 const ASK: &[u8] = b"\x1b[6n";
 
 /// How long the terminal may be silent while it still owes an answer. The test counts what came.
@@ -56,6 +141,7 @@ pub(super) fn run(dir: &Path) -> u8 {
 }
 
 fn draw(dir: &Path) -> io::Result<()> {
+    fixture::load(dir)?;
     let slots = slots(&std::fs::read_to_string(dir.join("slots"))?)?;
     let mut frames = std::fs::File::create(dir.join("frames"))?;
     let sent = RefCell::new(Vec::new());
@@ -65,6 +151,7 @@ fn draw(dir: &Path) -> io::Result<()> {
     frames.write_all(b"{\"ready\":true}\n")?;
     let mut late = until_step(&stdin)?;
     for frame in slots.chunk_by(|a, b| a.frame == b.frame) {
+        fixture::select(frame[0].frame)?;
         let mut parts = Vec::new();
         let mut size = (0, 0);
         let mut heads = Vec::new();

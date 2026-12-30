@@ -33,6 +33,10 @@ pub(super) fn cached() -> Result<&'static Intersection, &'static TableError> {
 // run_with checks the cached result before entering the terminal. Unit tests
 // can also exercise the pure layout functions without entering a terminal.
 fn table() -> &'static Intersection {
+    #[cfg(debug_assertions)]
+    if let Some(table) = super::corpus::selected() {
+        return table;
+    }
     match cached() {
         Ok(table) => table,
         Err(_) => unreachable!("terminal entry requires the measured table"),

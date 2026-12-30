@@ -2044,9 +2044,8 @@ mod tests {
         assert_eq!((items, fallback), (158_821, 5065));
     }
 
-    /// The clusters the last-column cases of `tui_matrix` draw on the four paths (M4-T07 S4b-2 2b-1): this crate's test
-    /// has the independent classifier, hoh-app does not, so its choice from the committed tables is committed with the
-    /// tables' digests. A hand edit fails here; a table that changed fails here and in `tui_matrix`. Taken in order
+    /// The clusters the last-column cases of `tui_matrix` draw on the four paths (M4-T07 S4b-2 2b-1): the choice is
+    /// committed with the tables' digests. The PTY test also classifies what it draws across all platforms. A hand edit fails here; a table that changed fails here and in `tui_matrix`. Taken in order
     /// (sequences, then the first code point of each range) and only if one grapheme between two ASCII characters. The
     /// product's table is the intersection over every measured platform, so the choice stands only while these four
     /// tables are all there are (`measured_platform`, T07B1-R-151).
@@ -2098,6 +2097,10 @@ mod tests {
                 "safe4": cluster(of(IndependentVerdict::Rule3Safe(4)).next(), 4),
             },
         });
+        for name in ["eligible", "eligible_end"] {
+            let text = want["clusters"][name]["text"].as_str().unwrap();
+            assert!(text.contains('\u{fe0f}'), "{name} must be VS16");
+        }
         let file = root.join(format!("tui-matrix/{platform}.clusters.json"));
         let committed: Value =
             serde_json::from_slice(&std::fs::read(file).unwrap_or_default()).unwrap_or_default();
