@@ -24,6 +24,8 @@ use std::time::Instant;
 mod ioracle;
 /// M4-T05 S5b-1's eight-kind PTY case reuses this fixture.
 mod s5b1_kinds;
+/// T05-VIEW-1's PTY case: the answer for a neighbour comes after the selection.
+mod view1;
 
 const ROWS: u16 = 32;
 const COLS: u16 = 120;

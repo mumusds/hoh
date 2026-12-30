@@ -4221,3 +4221,5 @@ fn s5b_r500_a_live_event_takes_no_text_between_the_visible_events() {
     assert!(!model.app.exchanges[1].rows.is_empty(), "the text stands");
     model.held().expect("the bounds");
 }
+
+mod view_tests;
