@@ -1334,7 +1334,9 @@ pub(crate) struct Blocks {
     /// an explicit retry clears it; released budget permits another attempt. A copy may still resolve its source.
     resolution_budget: BTreeMap<String, usize>,
     /// Result lines of the last copy of a block (receipt or refusal).
-    results: BTreeMap<String, Vec<String>>,
+    results: BTreeMap<String, (u64, Vec<String>)>,
+    /// How many of them there were: each has its number.
+    receipts: u64,
     /// Each block's one outstanding copy (DC-T05S5A-COPY C1); the wait list holds only its place.
     copies: BTreeMap<String, CopyRecord>,
     /// Jobs already out own their slots by their full identity, even after an update ends their copy record (C2).
@@ -1984,6 +1986,7 @@ impl Blocks {
             resolving: BTreeMap::new(),
             resolution_budget: BTreeMap::new(),
             results: BTreeMap::new(),
+            receipts: 0,
             copies: BTreeMap::new(),
             copy_jobs: Vec::new(),
             waiting: Vec::new(),
@@ -2198,8 +2201,9 @@ impl Blocks {
         let held = std::mem::take(&mut self.held);
         let facts = held.iter().filter_map(|id| self.facts.remove_entry(id));
         let facts: Vec<_> = facts.collect();
+        let receipts = self.receipts;
         *self = Self::fresh(fetch, self.queue.clone(), generation, self.settled);
-        self.held = held;
+        (self.held, self.receipts) = (held, receipts);
         // References only, of an event that never changes; the event itself replaces them when the window has it.
         for (block_id, mut fact) in facts {
             fact.provisional = true;
@@ -4644,6 +4648,20 @@ impl Blocks {
         true
     }
 
+    pub(crate) fn receipts(&self) -> u64 {
+        self.receipts
+    }
+
+    /// The last receipt of a copy of `block_id` came after the first `receipts`.
+    pub(crate) fn receipt_since(&self, block_id: &str, receipts: u64) -> bool {
+        self.results.get(block_id).is_some_and(|r| r.0 > receipts)
+    }
+
+    fn receipt(&mut self, block_id: String, lines: Vec<String>) {
+        self.receipts += 1;
+        self.results.insert(block_id, (self.receipts, lines));
+    }
+
     /// Copy the selected block's public plain text to a file under `.hoh/exports` (CR-028 section 4). A copy the block
     /// state does not ask for is refused in the block, never a silent no-op (DC-T05S5A-FIX1 rule 7); while the block's
     /// copy record exists another asks nothing and the block says so (MEM-5, DC-T05S5A-COPY C1).
@@ -4653,11 +4671,11 @@ impl Blocks {
             return;
         };
         if self.copies.contains_key(&id) {
-            self.results.insert(id, vec![COPY_IN_PROGRESS.to_owned()]);
+            self.receipt(id, vec![COPY_IN_PROGRESS.to_owned()]);
             return;
         }
         if let Some(absent) = self.facts.get(&id).and_then(|f| f.absent.clone()) {
-            self.results.insert(
+            self.receipt(
                 id,
                 vec!["status error".to_owned(), format!("复制被拒绝：{absent}")],
             );
@@ -4666,7 +4684,7 @@ impl Blocks {
         match self.act(BlockAction::Copy) {
             Some(BlockEffect::RequestCopy(request)) => self.copy_block(&request.block_id),
             _ => {
-                self.results.insert(
+                self.receipt(
                     id,
                     vec![
                         "status error".to_owned(),
@@ -4752,8 +4770,7 @@ impl Blocks {
         let wait = Wait::Copy(block_id.to_owned());
         self.waiting.retain(|w| *w != wait);
         if visible {
-            self.results
-                .insert(block_id.to_owned(), vec![COPY_CANCELLED.to_owned()]);
+            self.receipt(block_id.to_owned(), vec![COPY_CANCELLED.to_owned()]);
         }
     }
 
@@ -5158,11 +5175,10 @@ impl Blocks {
                 }
                 match self.facts.get(&block_id).map(|f| f.seq) {
                     Some(now) if known && now == seq => {
-                        self.results.insert(block_id, lines);
+                        self.receipt(block_id, lines);
                     }
                     Some(_) if own => {
-                        self.results
-                            .insert(block_id, vec![COPY_CANCELLED.to_owned()]);
+                        self.receipt(block_id, vec![COPY_CANCELLED.to_owned()]);
                     }
                     _ => {}
                 }
@@ -5210,7 +5226,7 @@ impl Blocks {
                 self.results
                     .get(block_id)
                     .into_iter()
-                    .flatten()
+                    .flat_map(|(_, lines)| lines)
                     .map(|l| format!("  {l}")),
             );
             return rows;
@@ -5429,7 +5445,7 @@ impl Blocks {
             self.results
                 .get(block_id)
                 .into_iter()
-                .flatten()
+                .flat_map(|(_, lines)| lines)
                 .map(|l| format!("  {l}")),
         );
         rows

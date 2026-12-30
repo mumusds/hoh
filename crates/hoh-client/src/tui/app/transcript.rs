@@ -48,10 +48,6 @@ pub(in crate::tui) struct Bookmark {
     /// The newest version of the block that this client has seen, whether or not its event is still in the window.
     pub(in crate::tui) version: u64,
     expanded: bool,
-    /// Its first row was on the screen at the end of the pane, over the events up to this one (V8).
-    seen: Option<i64>,
-    /// What its opening protects while its body is waited for (T04PRE-R-451).
-    opening: Option<Opening>,
 }
 
 /// What the answer to the exact read of the bookmark's event says (T04PRE-R-103).
@@ -134,6 +130,16 @@ pub(super) struct Opening {
     texts: Vec<String>,
 }
 
+/// What a renewed attachment brings back with the bookmark's block, unless the reader moves first (M2, T04PRE-R-451).
+#[derive(Debug)]
+struct Returning {
+    id: String,
+    /// What its opening protects while its body is waited for.
+    opening: Option<Opening>,
+    /// Its first row was on the screen at the end of the pane, over the events up to this one (V8).
+    seen: Option<i64>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Transcript {
     entries: BTreeMap<i64, Entry>,
@@ -165,6 +171,8 @@ pub(super) struct Transcript {
     /// Kept until the opened block has its body or the reader goes elsewhere. A refusal does not end it: the block is
     /// tried again when something changed, and painting it is such a change (T07S5B-R-540).
     pub(super) opening: Option<Opening>,
+    /// The opening of the bookmark's block, until that is back: a step of the reader ends both ([`App::end_opening`]).
+    returning: Option<Returning>,
     /// What was read when a fullscreen block covered the pane, while it does ([`App::full_block`]).
     beneath: Option<Reading>,
     // Descriptor count, body and metadata capacity, resident part references.
@@ -182,7 +190,17 @@ impl Transcript {
             older,
             cap: self.cap,
             bookmark: self.bookmark.take(),
+            returning: self.returning.take(),
             high: self.high,
+            ..Self::default()
+        };
+    }
+
+    /// The transcript of another Run, or of the same one again: what waits for the bookmark's block goes on.
+    pub(super) fn attach(&mut self, again: bool) {
+        *self = Self {
+            bookmark: self.bookmark.take().filter(|_| again),
+            returning: self.returning.take().filter(|_| again),
             ..Self::default()
         };
     }
@@ -506,11 +524,14 @@ impl App {
                 base,
                 version,
                 expanded: self.blocks.is_expanded(&anchor.block_id),
-                seen: self.shown_at_end(&anchor.block_id),
-                opening: self.transcript.opening.clone().filter(|opening| {
-                    opening.id == anchor.block_id && !self.blocks.has_body(&opening.id)
-                }),
-                anchor,
+                anchor: anchor.clone(),
+            });
+            let id = anchor.block_id;
+            let opening = self.transcript.opening.clone();
+            self.transcript.returning = Some(Returning {
+                opening: opening.filter(|open| open.id == id && !self.blocks.has_body(&id)),
+                seen: self.shown_at_end(&id),
+                id,
             });
         }
     }
@@ -526,17 +547,21 @@ impl App {
     }
 
     /// The bookmark's block is known again: it is selected as it was. What its opening protects goes on; the refusal does
-    /// not, the renewed connection may be asked again.
-    fn bring_back(&mut self, mark: &Bookmark) {
+    /// not, the renewed connection may be asked again. The place it had, if the reader made no step since.
+    fn bring_back(&mut self, mark: &Bookmark) -> Option<i64> {
         self.blocks.restore(&mark.anchor, mark.base, mark.expanded);
-        self.transcript.opening = mark.opening.clone();
+        let returning = self.transcript.returning.take();
+        let returning = returning.filter(|back| back.id == mark.anchor.block_id)?;
+        self.transcript.opening = returning.opening;
+        returning.seen.filter(|_| !self.let_go)
     }
 
     /// The same, with its row in the window: when that was on the screen at the end of the pane, it is there. Events
     /// that came meanwhile are new rows for a pane that follows them; the keys in the list pin it over them (V7).
     fn bring_back_in_place(&mut self, mark: &Bookmark) {
-        self.bring_back(mark);
-        let Some(last) = mark.seen else { return };
+        let Some(last) = self.bring_back(mark) else {
+            return;
+        };
         let pinned = self.stack.contains(&Layer::Body);
         let newer = self.transcript.entries.range(last + 1..);
         let newer = newer.map(|(_, e)| e.rows.start).min();
@@ -689,6 +714,7 @@ impl App {
 
     /// The bookmark's block cannot be brought back: its neighbour in the window is selected (AC-012-04).
     fn replace_anchor(&mut self, bookmark: &Bookmark) {
+        self.transcript.returning = None;
         let own = self.own_texts();
         let window = self.transcript_blocks(&own).map(str::to_owned).collect();
         let (id, run) = (&bookmark.anchor.block_id, &bookmark.run);
@@ -867,7 +893,7 @@ impl App {
         id.is_some_and(|id| self.blocks.knows(id))
     }
 
-    fn history_layout(&self) -> Option<Laid> {
+    pub(super) fn history_layout(&self) -> Option<Laid> {
         let (single, width, height) = self.pane.get()?;
         // There are no transcript rows to locate: reading uses the place beneath the block, else its resident tail
         // fallback, and reanchor has nothing to move. Do not lay out the block twice per live event.
@@ -918,8 +944,8 @@ impl App {
             self.transcript.away |= self.lacks_newest();
         }
         // A page for the Focus came meanwhile: the Focus is seen again, its place is settled now (T04PRE-R-450).
-        if let Some(scroll) = self.focus_wants.take() {
-            self.place_focus(scroll);
+        if let Some((query, edge)) = self.focus_wants.take() {
+            self.place_focus(&query, &edge);
         }
     }
 
@@ -956,10 +982,13 @@ impl App {
     pub(super) fn note_painted(&self) {
         let frame = self.frame_body.borrow();
         let listed = self.view == View::Workspace && !self.timeline_active() && !self.covered();
+        let mut painted = self.painted.borrow_mut();
+        if frame.reveal.room > 0 && self.block_actions_live() {
+            painted.receipts = self.blocks.receipts();
+        }
         if !listed || frame.reveal.room == 0 {
             return;
         }
-        let mut painted = self.painted.borrow_mut();
         // Rows that a pinned window left below it are new for the pane that goes on without the pin.
         let below = frame.reveal.pinned && frame.reveal.from_end > 0;
         let next_row = if below {
@@ -977,6 +1006,7 @@ impl App {
             order: frame.reveal.order,
             next_row,
             back: None,
+            receipts: painted.receipts,
         };
     }
 
@@ -986,6 +1016,7 @@ impl App {
             at_end: true,
             size: self.drawn.get(),
             next_row,
+            receipts: self.blocks.receipts(),
             back: Some(id.to_owned()),
             ..Painted::default()
         };
@@ -1248,6 +1279,7 @@ impl App {
     /// (T07S5B-R-560). What the host sends, a paint or a new size never comes here (T07S5B-R-540).
     pub(super) fn end_opening(&mut self) {
         self.transcript.opening = None;
+        self.transcript.returning = None;
         self.transcript.refused = None;
     }
 
@@ -1898,6 +1930,15 @@ impl App {
             self.end_opening();
         }
         self.go_to_end();
+    }
+
+    /// The same by a key of the reader, who leaves the window that was kept over the end as well.
+    pub(super) fn leave_for_end(&mut self) {
+        if self.place() > 0 {
+            self.end_opening();
+        }
+        self.go_to_end();
+        self.let_go = true;
     }
 
     /// The newest event is not in the window.
