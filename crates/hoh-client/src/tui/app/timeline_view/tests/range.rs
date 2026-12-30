@@ -321,3 +321,44 @@ fn test_013_01_range_lifetime_discovery_replay_and_attach() {
     assert_eq!(other.run_id.as_deref(), Some("B"));
     parameters(&other.path(None, None), "level=project&limit=100");
 }
+
+/// A refused range takes only itself back: the level that was chosen while it was asked for is read without it.
+#[test]
+fn test_013_01_range_refused_after_another_level_reads_that_level() {
+    let (_dir, mut app) = load(50);
+    edit(&mut app, ["0", "51", "501"]);
+    let first = app.take_pending_timeline_read().expect("the range");
+    press(&mut app, KeyCode::Char('i'));
+    let no = || Err("HTTP 400 QUERY_INVALID: watermark 501 exceeds committed watermark 50".into());
+    app.apply_timeline_read(&first, no());
+    let both = app
+        .take_pending_timeline_read()
+        .expect("the level and the range");
+    assert!(both.path(None, None).contains("watermark=501"));
+    app.apply_timeline_read(&both, no());
+    let level = app
+        .take_pending_timeline_read()
+        .expect("the level without the range");
+    parameters(
+        &level.path(None, None),
+        "level=iteration&run_id=R&limit=100",
+    );
+    // The reason stays over that read, until the user goes on.
+    app.apply_timeline_read(&level, Ok(fold(50)));
+    let reason = "exceeds committed watermark 50";
+    assert!(draw(&app, 80, 24).join("\n").contains(reason));
+    press(&mut app, KeyCode::Char('p'));
+    assert!(!draw(&app, 80, 24).join("\n").contains(reason));
+}
+
+/// A refresh that was owed when the range was asked for went with its read: a refused range still owes it.
+#[test]
+fn test_013_01_range_refused_still_owes_the_refresh_it_took_along() {
+    let (_dir, mut app) = load(50);
+    app.timeline_changed();
+    edit(&mut app, ["0", "51", "501"]);
+    let asked = app.take_pending_timeline_read().expect("the range");
+    app.apply_timeline_read(&asked, Err("HTTP 400 QUERY_INVALID: watermark".into()));
+    let owed = app.take_pending_timeline_read().expect("the refresh");
+    parameters(&owed.path(None, None), "level=project&limit=100");
+}
