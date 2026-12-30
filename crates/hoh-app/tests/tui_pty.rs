@@ -3714,10 +3714,12 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
         // The history and the Focus are read after the first frame: the message stands in the main area, and in the Focus.
         let told = |s: &str, times: usize| s.matches(&long_text()[..8]).count() == times;
         let asked = |s: &str| named(s) && s.contains("问题：") && told(s, 1);
+        let mut widths = vec![(0, 180u16)];
         for cols in [180u16, 160] {
             let screen = if cols == 180 {
                 pty::screen_until(&pty, rows, cols, WAIT, asked)?
             } else {
+                widths.push((pty.output().len(), cols));
                 resized(&mut pty, rows, cols, asked)?
             };
             assert!(
@@ -3743,7 +3745,7 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
                 "the main area stops where a detail would begin at {cols}:\n{screen}"
             );
         }
-        let wide = pty.output().len();
+        widths.push((pty.output().len(), 120));
         resized(&mut pty, rows, 120, named)?;
         pty.send("尚未发送".as_bytes())?;
         pty::screen_until(&pty, rows, 120, WAIT, |s| s.contains("尚未发送"))?;
@@ -3795,13 +3797,8 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
                     .starts_with("> developer · ")
             })
         })?;
-        let output = pty.output();
-        let mut frames = pty::frames(&output, wide, rows, 120)?;
-        assert!(!frames.is_empty(), "no frame at 120 columns");
+        let frames = stretches(&pty.output(), rows, &widths)?;
         never_back(frames.iter().map(String::as_str))?;
-        for cols in [180u16, 160] {
-            frames.extend(pty::frames(&output[..wide], 0, rows, cols)?);
-        }
         for frame in &frames {
             for role in &roles {
                 assert!(
@@ -3888,6 +3885,7 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
             } else {
                 1
             };
+            widths.push((pty.output().len(), cols));
             let screen = resized(&mut pty, rows, cols, |s| {
                 s.lines().next().is_some_and(|top| top.contains(label))
                     && s.contains("尚未发送")
@@ -3922,6 +3920,7 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
         assert_eq!(columns_drawn(&split, 180, "聚焦 developer")?, 3, "{split}");
         chosen_kept(&split, "分屏 at 180");
         // The same choice at 160, the other width that has three columns.
+        widths.push((pty.output().len(), 160));
         let split = resized(&mut pty, rows, 160, |s| {
             s.lines()
                 .next()
@@ -3932,6 +3931,7 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
         assert!(fits(&split, 160), "{split}");
         assert_eq!(columns_drawn(&split, 160, "聚焦 developer")?, 3, "{split}");
         chosen_kept(&split, "分屏 at 160");
+        widths.push((pty.output().len(), 180));
         resized(&mut pty, rows, 180, |s| s.contains("布局 三列"))?;
         pty.send(&[0x10])?;
         pty.send(b"\r")?;
@@ -3949,6 +3949,8 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
             s.contains("聚焦 developer") || s.contains("选择聚焦")
         })?;
         chosen_kept(&again, "Focus after the Workspace");
+        let frames = stretches(&pty.output(), rows, &widths)?;
+        never_back(frames.iter().map(String::as_str))?;
         assert_eq!(counts()?, before, "navigation must not post");
         assert_eq!(
             wire.writes(),
@@ -4394,6 +4396,26 @@ fn never_back<'a>(frames: impl IntoIterator<Item = &'a str>) -> R {
     Ok(())
 }
 
+/// The frames of `output` in the order they were drawn, each read at the width the terminal had: `widths` gives each width
+/// with the byte the output was at when it was set. The client clears the terminal for a new width: what it still drew
+/// before that is of the old one.
+fn stretches(output: &[u8], rows: u16, widths: &[(usize, u16)]) -> R<Vec<String>> {
+    let mut from: Vec<usize> = widths.iter().take(1).map(|(set, _)| *set).collect();
+    for &(set, _) in widths.iter().skip(1) {
+        from.push(find(output, b"\x1b[2J", set).ok_or("no clear for a width")?);
+    }
+    let mut frames = Vec::new();
+    for (n, &(_, cols)) in widths.iter().enumerate() {
+        let to = from.get(n + 1).map_or(output.len(), |at| *at);
+        let of = pty::frames(&output[..to], from[n], rows, cols)?;
+        if of.is_empty() {
+            return Err(format!("no frame at {cols} columns").into());
+        }
+        frames.extend(of);
+    }
+    Ok(frames)
+}
+
 /// AC-010-02's mode on every one of `frames`, each with the byte it ended before, in every place that says it: BUILD
 /// alone until the 202 was passed on (at the byte `accepted`), BUILD and the pending PLAN at the latest once the request's
 /// event (#`requested`) is read, PLAN alone from the frame on that has read the committed change (#`changed`) and on
@@ -4470,20 +4492,22 @@ struct InputEnd<'a> {
 /// gives an input's end is right for one of two reasons: the frame has read the event (the live form), or the client had
 /// taken in a page that says it, on a line of its record before the frame's, and the frame has that page's H (the page's
 /// form). A page is taken in only when it is of the watermark asked for, and it is what the host answered that request
-/// with (`wire`). From the first frame on that gives the end, each one does.
+/// about the attached `run` with (`wire`). From the first frame on that gives the end, each one does.
 fn ends_as_installed(
+    run: &str,
     record: &[serde_json::Value],
     frames: &[(usize, String)],
     wire: &[wire::Exchange],
     ends: &[InputEnd],
 ) -> R {
+    let inputs = format!("/v1/runs/{run}/inputs");
     let answers: Vec<(i64, usize, serde_json::Value)> = wire
         .iter()
         .filter(|e| e.method == "GET" && e.status() == Some(200))
         .filter_map(|e| {
             let (path, query) = e.path.split_once('?')?;
             let asked = query.split('&').find_map(|p| p.strip_prefix("watermark="));
-            let asked = asked.filter(|_| path.ends_with("/inputs"))?.parse().ok()?;
+            let asked = asked.filter(|_| path == inputs)?.parse().ok()?;
             Some((asked, e.drawn?, e.says()))
         })
         .collect();
@@ -4598,6 +4622,46 @@ fn plan_that_has_taken_effect_is_not_taken_back() {
     }
 }
 
+/// [`stretches`] with [`never_back`]: what was read does not go back at any width, nor across a resize (T04GA-R-251).
+#[test]
+fn what_was_read_never_goes_back_across_the_widths() -> R {
+    let judged = |read: [[i64; 3]; 3]| -> R {
+        let (mut output, mut widths, mut last) = (Vec::new(), Vec::new(), Vec::new());
+        for (seqs, cols) in read.into_iter().zip([180u16, 160, 120]) {
+            widths.push((output.len(), cols));
+            if cols != 180 {
+                // One more frame of the old width: it was under way when the terminal was resized.
+                output.extend_from_slice(&last);
+            }
+            for n in seqs {
+                // The bottom row's text ends at the last cell: read at another width it wraps or stands alone.
+                let end = usize::from(cols) - 20;
+                let frame = format!(
+                    "\x1b[2J\x1b[H BUILD │ H{n} │ other\r\n BUILD │ 事件 {n} · #{n}\x1b[1;{end}Hend\x1b[?25h"
+                );
+                output.extend_from_slice(frame.as_bytes());
+                last = frame.replace("\x1b[2J", "").into_bytes();
+            }
+        }
+        let frames = stretches(&output, 4, &widths)?;
+        assert_eq!(frames.len(), 11, "{frames:#?}");
+        never_back(frames.iter().map(String::as_str))
+    };
+    judged([[43, 44, 44], [44, 44, 45], [45, 46, 47]])?;
+    for wrong in [
+        // The reviewer's: back inside the first stretch, and inside the second.
+        [[44, 43, 45], [45, 45, 45], [45, 46, 47]],
+        [[43, 44, 44], [44, 43, 45], [45, 46, 47]],
+        // Across either resize.
+        [[43, 44, 45], [44, 45, 45], [45, 46, 47]],
+        [[43, 44, 44], [44, 44, 46], [45, 46, 47]],
+        [[43, 44, 44], [44, 44, 45], [45, 44, 47]],
+    ] {
+        assert!(judged(wrong).is_err(), "{wrong:?} passed");
+    }
+    Ok(())
+}
+
 /// [`ends_as_installed`]: a page's row is right only after the client had taken that very page in, and an end stays (T04GA-R-201).
 #[test]
 fn an_input_ends_when_its_page_was_taken_in() -> R {
@@ -4642,7 +4706,7 @@ fn an_input_ends_when_its_page_was_taken_in() -> R {
                 live: Some(LIVE),
                 page: PAGE,
             };
-            ends_as_installed(&record, &frames, wire, &[end])
+            ends_as_installed("R", &record, &frames, wire, &[end])
         };
     judged(&good, &[&page, &drawn], &[PAGE], 42)?;
     judged(
@@ -4671,6 +4735,17 @@ fn an_input_ends_when_its_page_was_taken_in() -> R {
         ),
     ] {
         wrong(what, judged(&[answer], &[&page, &drawn], &[PAGE], 44));
+    }
+    // The same answer to a request about another Run, or to another route (T04GA-R-250).
+    for path in [
+        "/v1/runs/S/inputs",
+        "/other/inputs",
+        "/v1/runs/R/issues",
+        "/v1/runs/R/x/inputs",
+    ] {
+        let mut other = answer(200, "one", "REJECTED", 44, 0);
+        other.path = format!("{path}?limit=100&watermark=44");
+        wrong(path, judged(&[other], &[&page, &drawn], &[PAGE], 44));
     }
     let older = json!({"inputs": [["one", "REJECTED"]], "asked": 44, "answered": 43});
     let gave = [answer(200, "one", "REJECTED", 43, 0)];
@@ -4722,6 +4797,18 @@ fn a_decision_is_named_again_only_by_an_events_own_text() {
     ] {
         assert!(!judged(wrong).is_empty(), "{wrong:?} passed");
     }
+    // The six rows the product breaks `[D-100] PASS` into at 120 columns, by where the id begins (T04GA-R-253).
+    let more = "[D-100] PASS";
+    for on_first in 1..=6 {
+        let first = format!("{}{}", "x".repeat(120 - on_first), &more[..on_first]);
+        let rows = ["#11 run.created", &first, &more[on_first..]];
+        assert!(!judged(&rows).is_empty(), "{rows:?} passed");
+    }
+    // A row that is not full ends there: what the next one begins with is another text.
+    assert_eq!(
+        judged(&["#11 run.created", "  see D-1", "00 rows"]),
+        Vec::<String>::new()
+    );
 }
 
 /// AC-010-02 (TEST-010-02). A writer attempt is running. `/plan` shows BUILD and a pending PLAN,
@@ -5258,7 +5345,7 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
         let (record, frames) = on_record(&pty, &times, rows, cols)?;
         let asked = frames.partition_point(|(drawn, _)| *drawn < asked_at);
         modes_as_read(&frames[asked..], asked_plan, requested, changed)?;
-        ends_as_installed(&record, &frames, &wire.log(), &ends(true)?)?;
+        ends_as_installed(&run, &record, &frames, &wire.log(), &ends(true)?)?;
         assert!(
             whole_row(&settled, &applied_line) && rejected_there(&settled),
             "{settled}"
@@ -5286,7 +5373,13 @@ fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_confl
         assert_eq!(modes_on(&reattached)?, ["PLAN"; 3], "{reattached}");
         // It shows inputs paged from GET /v1/runs/{run}/inputs: it was given them by no event.
         let (record, frames) = on_record(&pty2, &times2, rows, cols)?;
-        ends_as_installed(&record, &frames, &wire.log()[entered..], &ends(false)?)?;
+        ends_as_installed(
+            &run,
+            &record,
+            &frames,
+            &wire.log()[entered..],
+            &ends(false)?,
+        )?;
         never_back(frames.iter().map(|(_, frame)| frame.as_str()))?;
 
         // 6. An input with a boundary: a STEER to the developer, whose next Attempt would take it, rejected there when
@@ -10659,7 +10752,8 @@ fn s5_document(screens: &[Vec<String>]) -> Vec<String> {
 /// AC-010-01 「不计PASS」 and 「不捏造占位依据/影响」: of each decision there is one entry, and its rows are exactly
 /// `expected`'s (its own line, then each basis and effect line up to the next decision's), each line whole with its blanks
 /// ([`pty::wrapped`]), with nothing between them and nothing after them but the next row of the body. No other row of the
-/// body names the decision but one of an event's own text, whole (`events`: the seq and the text of each committed one).
+/// body names the decision, whole or over the rows a full one goes on in, but one of an event's own text, whole
+/// (`events`: the seq and the text of each committed one).
 #[cfg(debug_assertions)]
 fn s5_decisions_exact(
     document: &[String],
@@ -10668,6 +10762,7 @@ fn s5_decisions_exact(
     cols: u16,
     failures: &mut Vec<String>,
 ) {
+    use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
     let rows: Vec<&str> = document.iter().map(String::as_str).collect();
     // The rows the entry beginning at `at` goes on for, up to the next one's first row.
     let starts = |row: &str| {
@@ -10720,7 +10815,17 @@ fn s5_decisions_exact(
             if let Some((_, text)) = events.iter().find(|(of, _)| seq == Some(*of)) {
                 own = n + pty::wrapped(&rows[n..], text, usize::from(cols)).unwrap_or(0);
             }
-            if !(at..end).contains(&n) && n >= own && row.contains(id) {
+            // The row with what it goes on with: a row goes on in the next one when the next glyph did not fit on it.
+            let mut whole = (*row).to_owned();
+            for pair in rows[n..].windows(2) {
+                let next = pair[1].chars().next().and_then(|c| c.width());
+                if next.is_none_or(|next| pair[0].width() + next <= usize::from(cols)) {
+                    break;
+                }
+                whole.push_str(pair[1]);
+            }
+            let named = whole.match_indices(id).any(|(from, _)| from < row.len());
+            if !(at..end).contains(&n) && n >= own && named {
                 failures.push(format!("{} is also named by {row:?}", lines[0]));
             }
         }

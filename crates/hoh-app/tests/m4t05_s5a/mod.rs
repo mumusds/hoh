@@ -453,7 +453,6 @@ impl Fixture {
             pty,
             baseline,
             record,
-            fences: Vec::new(),
         };
         tui.screen_until("the Workspace connected", |s| s.contains("host 已连接"))?;
         let end = Instant::now() + WAIT;
@@ -553,8 +552,6 @@ struct Tui {
     pty: Pty,
     baseline: String,
     record: PathBuf,
-    /// How much had been written to the terminal at the end of each [`Tui::fence`].
-    fences: Vec<usize>,
 }
 
 impl Tui {
@@ -622,7 +619,6 @@ impl Tui {
         // Same gap as the keyboard fence: the record is published before the reader drains
         // the bytes after SHOW_CURSOR (FLAKE-70).
         self.pty.drained(WAIT)?;
-        self.fences.push(self.pty.output().len());
         Ok(())
     }
 
@@ -812,21 +808,146 @@ fn error_view(rows: &[&str], code: &str) {
 
 /// `rows` are `lines` and nothing else, each whole, in this order; rows without text after them are not a line.
 fn these_lines(rows: &[&str], lines: &[String]) {
+    if let Err(why) = are_lines(rows, lines) {
+        panic!("{why}");
+    }
+}
+
+/// Whether `rows` are [`these_lines`], or why not.
+fn are_lines(rows: &[&str], lines: &[String]) -> Result<(), String> {
     let mut at = 0;
     for line in lines {
-        let taken = pty::wrapped(&rows[at..], line, usize::from(COLS));
-        assert!(
-            taken.is_some(),
-            "row {at} does not begin {line:?}:\n{}",
-            rows.join("\n")
-        );
-        at += taken.unwrap_or_default();
+        let taken = pty::wrapped(&rows[at..], line, usize::from(COLS))
+            .ok_or_else(|| format!("row {at} does not begin {line:?}:\n{}", rows.join("\n")))?;
+        at += taken;
     }
-    assert!(
-        rows[at..].iter().all(|row| row.trim().is_empty()),
+    if rows[at..].iter().all(|row| row.trim().is_empty()) {
+        return Ok(());
+    }
+    Err(format!(
         "more than its lines, from row {at}:\n{}",
         rows.join("\n")
+    ))
+}
+
+/// The error view on every one of `frames` (each with the byte it ended before). Each of `spans` is from the byte by when
+/// the client had taken a failed answer in to the byte before the next key, with the title the block has then: on every
+/// frame of it the block is open under that title, and its rows are the title, `lines` and nothing else. Between two
+/// spans the key's own work is under way: the block has that view still, or already, or it is read again (`reading`,
+/// whole too). Before the first one it is not open, is read, or has that view. How many error views of each title.
+fn error_on_frames(
+    frames: &[(usize, String)],
+    spans: &[(usize, usize, usize)],
+    titles: [&str; 2],
+    (lines, reading): (&[String], &[String]),
+) -> R<[usize; 2]> {
+    let last = spans.last().ok_or("no span")?.1;
+    let mut judged = [0, 0];
+    for (at, (drawn, frame)) in frames.iter().enumerate() {
+        if *drawn > last {
+            break;
+        }
+        let first = *drawn < spans[0].0;
+        let rows = titles.map(|title| block_rows(frame, title));
+        let open = match rows.each_ref().map(|rows| rows.is_empty()) {
+            [true, true] if first => continue,
+            [false, true] => 0,
+            [true, false] => 1,
+            _ => return Err(format!("frame {at}: the block is not open once:\n{frame}").into()),
+        };
+        let is = |lines: &[String]| {
+            let mut own = vec![titles[open].to_owned()];
+            own.extend(lines.iter().cloned());
+            are_lines(&rows[open], &own).map_err(|why| format!("frame {at}: {why}"))
+        };
+        let within = spans
+            .iter()
+            .find(|(from, to, _)| from <= drawn && drawn <= to);
+        match within {
+            Some((_, _, title)) if *title != open => {
+                return Err(format!("frame {at}: not under its title:\n{frame}").into());
+            }
+            Some(_) => is(lines)?,
+            None => {
+                let reads =
+                    |row: &&str| row.trim_start().starts_with("读取中") || row.contains("解析中");
+                if first && rows[open].iter().any(reads) || is(reading).is_ok() {
+                    continue;
+                }
+                is(lines)?;
+            }
+        }
+        judged[open] += 1;
+    }
+    Ok(judged)
+}
+
+/// [`error_on_frames`]: a frame of the interval that hides the error's own line, or says an outcome, is judged as every
+/// other (T04GA-R-254).
+#[test]
+fn an_error_view_is_whole_on_every_frame_until_the_retry() -> R {
+    const TITLES: [&str; 2] = ["  展开 test T · Space 折叠", "全屏 test T · Esc 返回"];
+    let lines = ["  evidence E", "  status error", "  error 404 GONE"].map(str::to_owned);
+    let read = ["  evidence E，PASS", "  读取中 0/7 字节"].map(str::to_owned);
+    let view = |title: usize, lines: &[String]| {
+        format!(
+            "HoH\n{}\n{}\n BUILD │ H43 │ other\n> draft",
+            TITLES[title],
+            lines.join("\n")
+        )
+    };
+    let whole = |title| view(title, &lines);
+    // Read, failed at 3, in full screen (and read again) from 7, failed again at 9, expanded again from 10.
+    let judged = |changed: usize, other: &str| {
+        let mut all = vec![
+            "HoH\n BUILD │ H43 │ other\n> draft".to_owned(),
+            view(0, &["  读取中…".to_owned()]),
+            whole(0),
+            whole(0),
+            whole(0),
+            whole(0),
+            whole(0),
+            view(1, &read),
+            whole(1),
+            whole(1),
+            whole(0),
+            // Asked for again: this one is past the last interval.
+            view(0, &read),
+        ];
+        all[changed] = other.to_owned();
+        let frames: Vec<_> = all.into_iter().enumerate().collect();
+        let spans = [(3, 6, 0), (9, 9, 1), (10, 10, 0)];
+        error_on_frames(&frames, &spans, TITLES, (&lines, &read))
+    };
+    assert_eq!(judged(4, &whole(0))?, [6, 2]);
+    assert_eq!(judged(7, &whole(1))?, [6, 3]);
+    for wrong in [
+        whole(0).replace("status error", "status error PASS"),
+        // The reviewer's: the 404 stays and the state is a success.
+        whole(0).replace("status error", "status PASS"),
+        whole(0).replace("  status error\n", ""),
+        whole(0).replace("  evidence E", "  evidence E，PASS"),
+        whole(0).replace("展开", "收起"),
+        view(0, &["  读取中…".to_owned()]),
+        view(0, &read),
+        whole(1),
+    ] {
+        assert!(judged(4, &wrong).is_err(), "passed:\n{wrong}");
+    }
+    for wrong in [
+        // While it is read again: neither that view nor the error's.
+        view(1, &read[..1]),
+        view(1, &read).replace("PASS", "FAIL"),
+        whole(1).replace("status error", "status PASS"),
+        "HoH\n BUILD │ H43 │ other\n> draft".to_owned(),
+    ] {
+        assert!(judged(7, &wrong).is_err(), "passed:\n{wrong}");
+    }
+    assert!(
+        judged(9, &view(1, &read)).is_err(),
+        "read again after its answer"
     );
+    Ok(())
 }
 
 /// Restores an object file's bytes and mode when a step ends.
@@ -1190,6 +1311,7 @@ fn unreadable_check(
     let from = tui.pty.output().len();
     tui.key(b"\r")?;
     tui.settle(since, Some("failed"))?;
+    let mut spans = vec![(tui.pty.output().len(), 0, 0)];
     tui.same(&kept, "after the test's 404")?;
     let expanded = format!("  展开 test {block} · Space 折叠 · Esc 返回");
     let full = format!("全屏 test {block} · Esc 返回");
@@ -1206,7 +1328,12 @@ fn unreadable_check(
     );
     for title in [&expanded, &full] {
         if title == &full {
+            // In full screen the body is asked for again, and is still gone.
+            spans[0].1 = tui.pty.output().len();
+            let since = tui.settled()?;
             tui.key(b"f")?;
+            tui.settle(since, Some("failed"))?;
+            spans.push((tui.pty.output().len(), 0, 1));
         }
         let shown = tui.screen_until("the test's error", |s| {
             block_rows(s, title)
@@ -1218,19 +1345,20 @@ fn unreadable_check(
         these_lines(&block_rows(&shown, title), &lines);
     }
     // And so is it on every frame until the body is asked for again, not on these two alone.
-    let mut judged = [0, 0];
+    spans[1].1 = tui.pty.output().len();
     tui.esc(1)?;
-    for (_, frame) in pty::frames_at(&tui.pty.output(), from, ROWS, COLS)? {
-        for (title, judged) in [&expanded, &full].into_iter().zip(&mut judged) {
-            let shown = block_rows(&frame, title);
-            if shown.iter().any(|row| row.contains("status error")) {
-                *judged += 1;
-                let mut lines = vec![title.clone()];
-                lines.extend(wrong.iter().cloned());
-                these_lines(&shown, &lines);
-            }
-        }
-    }
+    let back = tui.pty.output().len();
+    tui.fence()?;
+    let output_now = tui.pty.output();
+    spans.push((back, output_now.len(), 0));
+    let mut reading = own(true)?;
+    reading.push(format!("  读取中 0/{} 字节", stdout.len()));
+    let judged = error_on_frames(
+        &pty::frames_at(&output_now, from, ROWS, COLS)?,
+        &spans,
+        [&expanded, &full],
+        (&wrong, &reading),
+    )?;
     assert!(judged[0] > 1 && judged[1] > 0, "{judged:?} error views");
     output.put(&output.bytes)?;
     let since = tui.settled()?;
@@ -2320,50 +2448,249 @@ fn event_number(screen: &str) -> Option<i64> {
         .ok()
 }
 
+/// The palette's rows with the default keys, in their order.
+const PALETTE: [&str; 31] = [
+    "工作区  [global · 未绑定]",
+    "团队  [global · 未绑定]",
+    "聚焦  [global · 未绑定]",
+    "分屏  [global · 未绑定]",
+    "状态  [global · 未绑定]",
+    "团队摘要 收起/展开  [global · 未绑定]",
+    "基线详情  [global · 未绑定]",
+    "Task 清单  [global · 未绑定]",
+    "Issue 清单  [global · 未绑定]",
+    "Evidence 清单  [global · 未绑定]",
+    "聚焦 会话筛选  [global · 未绑定]",
+    "状态行 切换档位  [global · 未绑定]",
+    "打开命令面板  [global Ctrl+P]",
+    "键位设置  [global · 未绑定]",
+    "恢复默认键位  [global · 未绑定]",
+    "切换模式  [global Shift+Tab]",
+    "历史搜索  [editor Ctrl+R]",
+    "下一个锚点  [editor Ctrl+N]",
+    "列表搜索  [list /]",
+    "帮助  [list ?]",
+    "切换焦点  [editor Tab · list Tab · dialog Tab]",
+    "展开  [list · 未绑定]",
+    "折叠  [list Space]",
+    "全屏  [list f]",
+    "复制到文件  [list y]",
+    "下一处  [list n]",
+    "上一处  [list N]",
+    "重试  [list · 未绑定]",
+    "附着 Run /resume  [global · 未绑定]",
+    "重新连接  [global · 未绑定]",
+    "Timeline 时间线  [global · 未绑定]",
+];
+/// The seeded Run's team, over the list, the palette and the drawer.
+const TEAM: [&str; 3] = [
+    "commander · codex · epoch 1 · session 无",
+    "cto · claude · epoch 1 · session 无",
+    "另 4 个职位 · 团队视图查看全部",
+];
+const STALE_BLOCK: &str =
+    "  连接认证失效（stale） [~] · 在命令面板中选「重新连接」，之后 Enter 重试";
+
+/// A screen that the keys typed and the committed events lead to, between the top bar and the status line.
+#[derive(Clone)]
+struct Want {
+    head: Vec<String>,
+    /// The list, the palette or the drawer in its order, and the row of it that is in view wherever it is scrolled to.
+    rows: Vec<String>,
+    at: usize,
+    foot: String,
+    /// A read under way: its answer may be there before the frame is.
+    passing: bool,
+}
+
+impl Want {
+    /// Whether `body` is this screen: the rows in their order and number, as many as there is room for, then nothing.
+    fn is(&self, body: &[&str]) -> bool {
+        let Some(room) = body.len().checked_sub(self.head.len() + 1) else {
+            return false;
+        };
+        let shown = room.min(self.rows.len());
+        let (head, rest) = body.split_at(self.head.len());
+        let (window, under) = rest.split_at(shown);
+        shown > 0
+            && self.head == head
+            && under[0] == self.foot
+            && under[1..].iter().all(|row| row.is_empty())
+            && (self.at.saturating_sub(shown - 1)..=self.at.min(self.rows.len() - shown))
+                .any(|from| self.rows[from..from + shown] == *window)
+    }
+
+    /// A box over the list: its title and `rows`, each as wide as the terminal.
+    fn boxed(title: &str, rows: &[String], at: usize) -> Self {
+        let wide = |text: &str| text.chars().map(|c| 1 + usize::from(c >= '\u{2e80}')).sum();
+        let fill = |text: String, with: &str, end: &str| {
+            let used: usize = wide(&text);
+            format!("{text}{}{end}", with.repeat(COLS as usize - 1 - used))
+        };
+        let mut head = TEAM.map(str::to_owned).to_vec();
+        head.push(fill(format!("┌ {title} "), "─", "┐"));
+        Self {
+            head,
+            rows: rows
+                .iter()
+                .enumerate()
+                .map(|(n, row)| {
+                    let mark = if n == at { '>' } else { ' ' };
+                    fill(format!("│{mark} {row}"), " ", "│")
+                })
+                .collect(),
+            at,
+            foot: fill("└".into(), "─", "┘"),
+            passing: false,
+        }
+    }
+
+    fn palette(at: usize) -> Self {
+        let title = "命令面板 · ↑↓ 选择 · Enter 执行 · Esc 返回";
+        Self::boxed(title, &PALETTE.map(str::to_owned), at)
+    }
+
+    /// The Task drawer (22 rows in this terminal) with `row` under the current Task.
+    fn drawer(h: i64, row: &str) -> Self {
+        let mut rows = vec![format!("当前 Task（ui.task @H{h}）：无"), row.to_owned()];
+        rows.resize(22, String::new());
+        Self::boxed("Task 清单 · ↑↓ 滚动 · Esc 返回", &rows, 0)
+    }
+}
+
+/// The list as the keys leave it: the committed events' rows, what stands under some of them, and hoh's own notices.
+#[derive(Clone)]
+struct List {
+    events: Vec<String>,
+    selected: usize,
+    under: std::collections::BTreeMap<usize, Vec<String>>,
+    notices: Vec<String>,
+    focus: &'static str,
+}
+
+impl List {
+    fn want(&self, passing: bool) -> Want {
+        let (mut rows, mut at) = (Vec::new(), 0);
+        for (n, event) in self.events.iter().enumerate() {
+            if n == self.selected {
+                at = rows.len();
+                rows.push(format!("> {event}"));
+            } else {
+                rows.push(event.clone());
+            }
+            rows.extend(self.under.get(&n).cloned().unwrap_or_default());
+        }
+        rows.extend(self.notices.iter().cloned());
+        Want {
+            head: TEAM.map(str::to_owned).to_vec(),
+            rows,
+            at,
+            foot: format!("> 焦点 {}", self.focus),
+            passing,
+        }
+    }
+
+    /// The selected block, `what` it is, opened and refused with `detail`, then closed: the three screens of that.
+    fn refused(&mut self, what: &str, reading: &str, detail: &str, screens: &mut Vec<Want>) {
+        let id = what.split_once(' ').map_or(what, |(_, id)| id);
+        let title = format!("  展开 {what} · Space 折叠 · Esc 返回");
+        self.under
+            .insert(self.selected, vec![title.clone(), format!("  {reading}")]);
+        screens.push(self.want(true));
+        if self.notices.is_empty() {
+            // The first refusal is the connection's too: from it on the notice stands under the events.
+            self.notices.extend([
+                "连接认证失效（host 答 403 FORBIDDEN）".to_owned(),
+                "[~]：草稿与上次快照保留，不再发送任何请求；在命令面板中选「重新连接」（connection.reconnect）重新读取凭据"
+                    .to_owned(),
+            ]);
+        }
+        let error = [
+            &title,
+            &format!("  block {id}"),
+            "  status error",
+            "  error 403 AUTH_REQUIRED",
+            &format!("  detail {detail}"),
+            "  actions return",
+            STALE_BLOCK,
+        ];
+        self.under
+            .insert(self.selected, error.map(str::to_owned).to_vec());
+        screens.push(self.want(false));
+        let closed = ["  读取失败 403 AUTH_REQUIRED · Enter 重试", STALE_BLOCK];
+        self.under
+            .insert(self.selected, closed.map(str::to_owned).to_vec());
+        screens.push(self.want(false));
+    }
+}
+
+/// The rows of R1's committed events, each made of the event alone; an evidence row has its check's row under it.
+fn committed_rows(events: &[hoh_core::persistence::EventRow]) -> R<Vec<String>> {
+    let mut rows = Vec::new();
+    for event in events {
+        let (seq, kind, said) = (event.seq, event.kind.as_str(), &event.payload);
+        let field = |name: &str| {
+            said[name]
+                .as_str()
+                .ok_or(format!("#{seq} {kind}: no {name}"))
+        };
+        rows.push(match kind {
+            "attempt.created" => {
+                let (attempt, task) = (field("attempt_id")?, field("task_id")?);
+                format!("#{seq} {kind} {attempt} PREPARED task {task}")
+            }
+            "candidate.frozen" => {
+                let commit = field("git_commit")?.get(..12).ok_or("a short commit")?;
+                format!("#{seq} {kind} {} {commit}", field("candidate_id")?)
+            }
+            "public.message" => {
+                let text = match said["text"].as_str() {
+                    Some(text) => text.to_owned(),
+                    None => format!("块引用 {}", field("block_id")?),
+                };
+                format!("助手 developer · #{seq} {kind} {text}")
+            }
+            _ => format!("#{seq} {kind}"),
+        });
+        if kind == "evidence.recorded" {
+            let (evidence, check) = (field("evidence_id")?, field("check_id")?);
+            let outcome = field("outcome")?;
+            rows.push(format!(
+                "  测试 {evidence} · {check} · {outcome} [+] · PASS 1 · TEST-901-01"
+            ));
+        }
+    }
+    Ok(rows)
+}
+
 /// AC-012-03's 403 on every one of `frames` (each with the byte it ended before) from the byte `from`, before the refusal,
 /// on. Until the answer of the reconnect's getRun was passed on (at the byte `answered`) every place that says the mode,
 /// the event number, the snapshot's H or the connection is the old `state` whole, and from the first refusal on both
-/// places of the connection say it. Such a frame is judged whole too: it is one of the screens the scene stood still on
-/// (`fences`, [`Tui::fence`]) but for the elapsed time, or on the way from one to the next: rows of such screens, or of a read
-/// waited for, with every row that both have. From the refusal on no row says a success. Once a frame holds the answer both places say the connection is there, and
-/// none goes back: not to the refusal, not to an older H or event number.
+/// places of the connection say it. Such a frame is judged whole too: it is one of `screens`, which the scene writes down
+/// from its keys and the committed events (never from a frame), row by row; they come in their order, and none but a read
+/// under way is left out. Not seen from outside: where a list is scrolled to, but that the selected row is in view, and the
+/// elapsed time. From the refusal on no row says a success but a committed event's own (`events`). Once a frame holds the
+/// answer both places say the connection is there, and none goes back: not to the refusal, not to an older H or event number.
 fn refusal_on_frames(
     frames: &[(usize, String)],
     from: usize,
-    fences: &[usize],
     answered: usize,
     state: &[String],
+    (events, screens): (&[String], &[Want]),
 ) -> R {
-    const WAITING: [&str; 3] = ["读取中 0/66560 字节", "解析中（只读查询）", "读取中…"];
     const SUCCESS: [&str; 4] = ["PASS", "通过", "已连接", "（正文为空）"];
-    let still = |frame: &str| -> Vec<String> {
-        let clock = |field: &&str| !field.trim().starts_with("elapsed ");
-        frame
-            .lines()
-            .map(|row| {
-                row.split(" │ ")
-                    .filter(clock)
-                    .collect::<Vec<_>>()
-                    .join(" │ ")
-            })
-            .collect()
-    };
-    // Each fence with the last frame before it.
-    let stood: Vec<(usize, Vec<String>)> = fences
-        .iter()
-        .filter_map(|&fence| {
-            let (_, frame) = frames.iter().rfind(|(drawn, _)| *drawn <= fence)?;
-            Some((fence, still(frame)))
-        })
-        .collect();
-    if stood.is_empty() {
-        return Err("no screen the scene stood still on".into());
-    }
+    const KEYS: &str = "Enter 发送 · ↑↓ 历史 · Ctrl+R 搜索 · Ctrl+C 清空/退出";
     let frames = &frames[frames.partition_point(|(drawn, _)| *drawn < from)..];
     let h_old = frames
         .first()
         .and_then(|(_, frame)| snapshot_watermark(frame));
+    let [.., mode, count, number] = state else {
+        return Err(format!("no mode, event count and number: {state:?}").into());
+    };
+    let followed = number.trim_start_matches('#');
     let (mut stale, mut held, mut last) = (0, 0, (h_old, None));
+    // How many of `screens` have been left or are on the terminal.
+    let mut seen = 0;
     for (at, (drawn, frame)) in frames.iter().enumerate() {
         let so_far = (stale, held);
         let wrong = |what: &str| -> R {
@@ -2379,45 +2706,54 @@ fn refusal_on_frames(
             if places != [stale > 0; 2] && places != [true; 2] {
                 return wrong(&format!("refused at {places:?}"));
             }
-            let mut rows = frame
-                .lines()
-                .filter(|row| !test_row(row.trim_start_matches("> ")));
-            if places[0] && rows.any(|row| SUCCESS.iter().any(|word| row.contains(word))) {
+            let rows: Vec<&str> = frame.lines().collect();
+            let own = |row: &str| events.iter().any(|event| event == row);
+            let mut others = rows
+                .iter()
+                .filter(|row| !own(row) && !row.strip_prefix("> ").is_some_and(own));
+            if places[0] && others.any(|row| SUCCESS.iter().any(|word| row.contains(word))) {
                 return wrong("a success while refused");
             }
             // Before the refusal the stream alone is lost for a moment.
-            let now = still(&match places[0] {
-                false => frame.replace(" · stale [~]", ""),
-                true => frame.clone(),
-            });
-            let next = stood.partition_point(|(fence, _)| fence < drawn);
-            let seen = &stood[..stood.len().min(next + 1)];
-            if !seen.iter().any(|(_, screen)| *screen == now) {
-                // On its way: rows the scene stood still with, or a read waited for. What both sides have stays, but for
-                // the block's own lines (indented) while it is read; with no screen after it (hoh waits for the
-                // reconnect) what the one before has around an open palette or drawer stays.
-                let waits = |row: &String| WAITING.contains(&row.trim_matches([' ', '│']));
-                let reads = now.iter().any(waits);
-                let odd = now
-                    .iter()
-                    .find(|row| !waits(row) && !seen.iter().any(|(_, s)| s.contains(row)));
-                let one = &stood[next.saturating_sub(1)].1;
-                let gone = one.iter().find(|row| {
-                    let both = match stood.get(next) {
-                        Some((_, two)) => two.contains(row),
-                        None => !row.starts_with(['┌', '│', '└']),
-                    };
-                    both && !(reads && row.starts_with("  ")) && !now.contains(row)
-                });
-                if odd.is_some() || gone.is_some() {
-                    return wrong(&format!(
-                        "a row of no such screen {odd:?}, or one missing {gone:?}"
-                    ));
-                }
+            let bottom = |lost: &str| {
+                rows.last().is_some_and(|row| {
+                    *row == format!(
+                        " {mode} │ {count} · {number}{lost} · 已跟到 {followed} │ {KEYS}"
+                    )
+                })
+            };
+            if !(places[0] && bottom(" · 认证失效 stale [~]")
+                || !places[0] && (bottom("") || bottom(" · stale [~]")))
+                || rows[rows.len() - 2] != "> 甲乙"
+            {
+                return wrong("another input row or bottom bar");
             }
+            let status = rows
+                .iter()
+                .position(|row| snapshot_watermark(row).is_some())
+                .ok_or("no status line")?;
+            let reached = screens
+                .iter()
+                .enumerate()
+                .skip(seen.max(1) - 1)
+                .take_while(|(n, _)| *n <= seen || screens[seen..*n].iter().all(|s| s.passing))
+                .find(|(_, screen)| screen.is(&rows[1..status]));
+            let Some((n, _)) = reached else {
+                let of = screens.len();
+                return wrong(&format!(
+                    "neither screen {seen} of the {of} that the keys lead to nor the next"
+                ));
+            };
+            seen = n + 1;
             stale += usize::from(places[0]);
         } else {
             held += 1;
+            if seen != screens.len() {
+                return wrong(&format!(
+                    "connected after screen {seen} of {}",
+                    screens.len()
+                ));
+            }
             if places != [false; 2] {
                 return wrong("refused still");
             }
@@ -2441,45 +2777,117 @@ fn refusal_on_frames(
     super::never_back(frames.iter().map(|(_, frame)| frame.as_str()))
 }
 
-/// [`refusal_on_frames`]: the refusal lasts to the answer, and no frame of it says a success or is another screen (T04GA-R-202).
+/// [`refusal_on_frames`]: the refusal lasts to the answer, and every frame of it is the screen the keys lead to, row by row
+/// (T04GA-R-202, T04GA-R-252).
 #[test]
 fn the_refusal_lasts_until_the_answer_and_every_frame_of_it_is_whole() -> R {
-    const STALE: &str = "HoH │ 模式 BUILD │ host 认证失效 [~]\n  one\n  测试 E1 · unit · PASS\n\
-         BUILD │ H43 │ RUNNING │ elapsed 1s\n> draft\nBUILD │ 事件 43 · #43 · 认证失效 stale [~]";
-    let connected = STALE
-        .replace("认证失效 [~]\n", "已连接\n")
-        .replace(" · 认证失效 stale [~]", "");
-    let new = connected.replace("43", "44");
-    let state = run_state(STALE)?;
-    // Twelve refused frames, fences at the 2nd and the 12th; the answer is passed on after `answered`.
-    let judged = |answered: usize, seventh: &str| {
-        let mut frames: Vec<(usize, String)> = (1..=12).map(|at| (at, STALE.to_owned())).collect();
-        frames[6].1 = seventh.to_owned();
-        frames.extend([(13, connected.clone()), (14, new.clone())]);
-        refusal_on_frames(&frames, 0, &[2, 12], answered, &state)
+    let events = [
+        "#41 run.created",
+        "#42 evidence.recorded",
+        "  测试 E1 · unit · PASS",
+        "#43 a",
+    ]
+    .map(str::to_owned);
+    let mut list = List {
+        events: events.to_vec(),
+        selected: 3,
+        under: Default::default(),
+        notices: Vec::new(),
+        focus: "list",
     };
-    judged(12, STALE)?;
-    judged(12, &STALE.replace("elapsed 1s", "elapsed 2s"))?;
-    judged(
-        12,
-        &STALE.replace("  one\n", "  one\n  解析中（只读查询）\n"),
-    )?;
+    let mut screens = vec![list.want(false)];
+    list.refused("message B1", "读取中…", "D", &mut screens);
+    screens.push(Want::palette(0));
+    screens.push(list.want(false));
+    let draw = |screen: &Want, refused: bool, h: i64, rows: usize| {
+        let (host, lost) = match refused {
+            true => ("认证失效 [~]", " · 认证失效 stale [~]"),
+            false => ("已连接", ""),
+        };
+        let shown = screen.rows.len().min(rows);
+        let from = screen.at.saturating_sub(shown - 1);
+        let mut body = [&screen.head[..], &screen.rows[from..from + shown]].concat();
+        body.push(screen.foot.clone());
+        body.resize(rows + screen.head.len() + 1, String::new());
+        format!(
+            "HoH │ 模式 BUILD │ host {host}\n{}\n BUILD │ H{h} │ RUNNING │ elapsed 1s\n> 甲乙\n BUILD │ 事件 {h} · #{h}{lost} · 已跟到 {h} │ Enter 发送 · ↑↓ 历史 · Ctrl+R 搜索 · Ctrl+C 清空/退出",
+            body.join("\n")
+        )
+    };
+    let [first, reading, error, closed, palette, last] = &screens[..] else {
+        return Err("the screens".into());
+    };
+    let state = run_state(&draw(first, false, 43, 9))?;
+    // Two frames before the refusal, twelve of it, and the answer passed on after `answered`; the seventh is another one.
+    let judged = |answered: usize, seventh: Option<&str>, order: &[&Want]| {
+        let mut frames = vec![draw(first, false, 43, 9), draw(reading, false, 43, 9)];
+        frames.extend(order.iter().map(|screen| draw(screen, true, 43, 9)));
+        if let Some(frame) = seventh {
+            frames[6] = frame.to_owned();
+        }
+        frames.extend([draw(last, false, 43, 9), draw(last, false, 44, 9)]);
+        let frames: Vec<(usize, String)> = (1..).zip(frames).collect();
+        refusal_on_frames(&frames, 0, answered, &state, (&events, &screens))
+    };
+    let order = [
+        error, error, closed, closed, closed, closed, palette, palette, palette, last, last, last,
+    ];
+    let whole = draw(closed, true, 43, 9);
+    judged(14, None, &order)?;
+    judged(14, Some(&whole), &order)?;
+    judged(14, Some(&whole.replace("elapsed 1s", "elapsed 2s")), &order)?;
+    // The same screen in less room, scrolled so that the selected row is in view.
+    judged(14, Some(&draw(closed, true, 43, 5)), &order)?;
     assert!(
-        judged(13, STALE).is_err(),
+        judged(15, None, &order).is_err(),
         "connected before the answer passed"
     );
+    let mut left_out = order;
+    left_out[6..9].fill(last);
+    assert!(
+        judged(14, None, &left_out).is_err(),
+        "a screen the keys lead to is not there"
+    );
+    let mut again = order;
+    again[9] = palette;
+    again[8] = last;
+    assert!(
+        judged(14, None, &again).is_err(),
+        "a screen after the next one"
+    );
     for wrong in [
-        STALE.replace("  one", "  status PASS"),
-        STALE.replace("  one", "  one 通过"),
-        STALE.replace("  one", "  two"),
-        STALE.replace("  one", ""),
-        STALE.replace("  one\n", "  one\n  解析中（只读查询）\n  two\n"),
-        STALE.replace(" · 认证失效 stale [~]", ""),
-        STALE.replace("认证失效 [~]\n", "已连接\n"),
-        STALE.replace("#43", "#42"),
-        connected.clone(),
+        // The reviewer's (T04GA-R-252): two rows changed over, a row twice, one more, one gone, another check's row, its outcome.
+        whole.replace(
+            "#41 run.created\n#42 evidence.recorded",
+            "#42 evidence.recorded\n#41 run.created",
+        ),
+        whole
+            .replace("#41 run.created\n", "#41 run.created\n#41 run.created\n")
+            .replace("> 焦点 list\n\n", "> 焦点 list\n"),
+        whole.replace("#41 run.created", "  unexpected"),
+        whole.replace("#41 run.created\n", ""),
+        whole
+            .replace("#41 run.created\n", "")
+            .replace("> 焦点 list\n", "> 焦点 list\n\n"),
+        whole.replace("#41 run.created", "  测试 通过 已连接 PASS"),
+        whole.replace("unit · PASS", "unit · FAIL"),
+        // Those of before.
+        whole.replace("#41 run.created", "  status PASS"),
+        whole.replace("#42 evidence.recorded", "#42 evidence.recorded 通过"),
+        whole.replace("#41 run.created", ""),
+        whole.replace("> #43 a", "#43 a"),
+        whole.replace(" · 认证失效 stale [~]", ""),
+        whole.replace("认证失效 [~]\n", "已连接\n"),
+        whole.replace("#43 ·", "#42 ·"),
+        whole.replace("> 甲乙", "> 甲"),
+        whole.replace("已跟到 43", "已跟到 42"),
+        draw(closed, false, 43, 9),
+        draw(reading, true, 43, 9),
     ] {
-        assert!(judged(12, &wrong).is_err(), "passed:\n{wrong}");
+        assert!(
+            wrong != whole && judged(14, Some(&wrong), &order).is_err(),
+            "passed:\n{wrong}"
+        );
     }
     Ok(())
 }
@@ -2544,6 +2952,17 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
     let kept = tui.kept()?;
     let old = host_token(&fixture.root())?;
     let (state, state_from) = (run_state(&tui.screen()?)?, tui.pty.output().len());
+    // The screens that the keys below lead to, from what is committed up to here ([`refusal_on_frames`]).
+    let committed = committed_rows(&fixture.events()?)?;
+    let row_with = |what: &str| committed.iter().position(|row| row.contains(what));
+    let mut list = List {
+        selected: row_with(&big).ok_or("no row of the message")?,
+        events: committed.clone(),
+        under: Default::default(),
+        notices: Vec::new(),
+        focus: "list",
+    };
+    let mut screens = vec![list.want(false)];
     assert!(
         state.iter().any(|field| field == "模式 BUILD")
             && state.contains(&format!("H{h_old}"))
@@ -2614,6 +3033,9 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
         &block_403,
         "  detail HTTP 403 FORBIDDEN (missing or wrong X-HoH-Token)",
     );
+    let (message, reading) = (format!("message {big}"), "读取中 0/66560 字节");
+    let forbidden = "HTTP 403 FORBIDDEN (missing or wrong X-HoH-Token)";
+    list.refused(&message, reading, forbidden, &mut screens);
     // The trigger left the block expanded; it is closed, so that the read below is one attempted while stale.
     tui.esc(0)?;
     let screen = tui.screen()?;
@@ -2649,6 +3071,30 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
     tui.screen_until("the drawer's read stopped", |s| {
         s.contains("未能读取：认证失效")
     })?;
+    let auth_stale = "AUTH_STALE the connection is stale after a 403; reconnect from the palette";
+    list.refused(&message, reading, auth_stale, &mut screens);
+    // Down to the last row (`live403`), then up to the evidence, which is over its check's row.
+    let evidence_at = row_with("evidence.recorded").ok_or("no row of the evidence")?;
+    for at in [committed.len() - 1]
+        .into_iter()
+        .chain((evidence_at..committed.len() - 1).rev())
+    {
+        list.selected = at;
+        screens.push(list.want(false));
+    }
+    let what = format!("evidence {evidence}");
+    list.refused(&what, "解析中（只读查询）", auth_stale, &mut screens);
+    screens.extend((0..=7).map(Want::palette));
+    let mut reads = Want::drawer(h_old, "读取中…");
+    reads.passing = true;
+    screens.push(reads);
+    screens.push(Want::drawer(
+        h_old,
+        "未能读取：认证失效（host 答 403 FORBIDDEN）：未发送；在命令面板中选「重新连接」（connection.reconnect）",
+    ));
+    screens.push(list.want(false));
+    list.focus = "editor";
+    screens.push(list.want(false));
     // Esc closes the drawer, then leaves the list for the editor.
     for _ in 0..4 {
         if tui.screen()?.contains("> 焦点 editor") {
@@ -2777,7 +3223,30 @@ fn test_012_03_403_marks_the_connection_stale_until_explicit_reconnect() -> R {
         })
         .ok_or("the second reconnect's getRun was not answered 200")?;
     let frames = pty::frames_at(&tui.pty.output(), 0, ROWS, COLS)?;
-    refusal_on_frames(&frames, state_from, &tui.fences, answered, &state)?;
+    list.notices.push(
+        "已返回编辑，未发送；修改草稿（可粘贴或接受历史），或按 Ctrl+J 换行后，再按 Enter 发送"
+            .into(),
+    );
+    screens.push(list.want(false));
+    // The palette to its end and one up (`palette_at_before_last`), and Enter there, twice; the first time in vain.
+    for failed in [true, false] {
+        screens.extend((0..PALETTE.len()).map(Want::palette));
+        screens.push(Want::palette(PALETTE.len() - 2));
+        screens.push(list.want(false));
+        if failed {
+            let at = list.notices.len() - 1;
+            let why = "重新连接失败：the host closed the connection；连接仍认证失效";
+            list.notices.insert(at, why.into());
+            screens.push(list.want(false));
+        }
+    }
+    refusal_on_frames(
+        &frames,
+        state_from,
+        answered,
+        &state,
+        (&committed, &screens),
+    )?;
     proxy.until("the stream opened again", |log| {
         log[mark..].iter().any(
             |seen| matches!(seen, Seen::Request { line, .. } if line.starts_with("GET /v1/events")),
