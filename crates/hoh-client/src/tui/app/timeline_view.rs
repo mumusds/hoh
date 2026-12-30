@@ -684,8 +684,8 @@ impl App {
             self.timeline.pending = true;
             return;
         }
-        // A lost connection or a busy host refused nothing: the range is asked for again with the next read.
-        let refused = |error: &String| error.starts_with("HTTP 4");
+        // A lost connection, a busy host or one with another token refused nothing: the next read asks for the range again.
+        let refused = |error: &String| error.starts_with("HTTP 400 ");
         let answered = result.as_ref().err().is_none_or(refused);
         let range_change = answered && self.timeline.requested_range.take().is_some();
         let fold = match result {
