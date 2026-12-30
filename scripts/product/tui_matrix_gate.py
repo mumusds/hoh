@@ -16,13 +16,14 @@ lists them again, and both must agree with what was recorded. The corpus tests
 path: every item of the terminal-width corpus drawn and judged, once, and none
 found wrong. The report tests (`test_015_01_reports_<path>`, its Amendment 5), on
 the tmux paths, append one record per terminal width: tmux's own report behind
-the cluster of every last-column case. The S3 clauses (`test_015_01_<clause>_<path>`,
+the cluster of every last-column case. The table tests (`test_015_01_tables_<path>`) require one record per
+path with every synthetic disagreement and its control. The S3 clauses (`test_015_01_<clause>_<path>`,
 keyboard/clauses.rs) append one record per clause: path, clause, and that clause as its
 only case, with no width and no tmux mouse; the manifest names the same clauses on every
 path. The log's one summary has every test of the matrix passed, none ignored and none
 filtered out. A missing path, test, variant, width, case or clause, a smaller count, an
 item judged twice, a skipped clause or a second record for the same path and clause is a
-non-zero exit, and so is a record that is not one of the five kinds above (`parts`).
+non-zero exit, and so is a record that is not one of the six kinds (`parts`).
 This is a diagnostic for the tui-pty check, not an acceptance seal.
 """
 
@@ -110,8 +111,10 @@ CLAUSE_PATHS = (
     ("ssh-tmux", "ssh_tmux"),
 )
 
-# The key that makes a record one of a part of this gate. Every record has exactly one of them (`parts`).
-KINDS = (("keyboard", "tmux_mouse"), ("width", "width_columns"), ("corpus", "corpus"), ("reports", "pane_reports"),
+TABLE_CASES = ("tables-missing", "tables-path-span", "tables-platform-span", "tables-unsafe-layer")
+
+# A record belongs to exactly one part (see `parts`).
+KINDS = (("tables", "table_cases"), ("keyboard", "tmux_mouse"), ("width", "width_columns"), ("corpus", "corpus"), ("reports", "pane_reports"),
          ("clause", "clause"))
 
 # (path, tmux mouse on) for every variant the matrix must finish.
@@ -309,6 +312,25 @@ def result_lines(log: str, name: str) -> list[str]:
     return re.findall(rf"^test {re.escape(name)} \.\.\. .*$", log, re.MULTILINE)
 
 
+def missing_tables(log: str, manifest: dict, records: list[dict]) -> list[str]:
+    """One successful test and exactly the complete set of comparisons per path."""
+    problems = []
+    paths = manifest.get("paths")
+    if not isinstance(paths, dict):
+        return ["platform manifest has no paths object"]
+    for path, suffix in CLAUSE_PATHS:
+        name = f"test_015_01_tables_{suffix}"
+        if result_lines(log, name) != [f"test {name} ... ok"]:
+            problems.append(f"{name} must pass exactly once")
+        entry = paths.get(path)
+        if not isinstance(entry, dict) or entry.get("table_cases") != list(TABLE_CASES):
+            problems.append(f"{path}: manifest table cases must equal {TABLE_CASES}")
+        found = [r for r in records if r.get("path") == path]
+        if found != [{"path": path, "table_cases": list(TABLE_CASES)}]:
+            problems.append(f"{path}: table cases must finish exactly once in order {TABLE_CASES}")
+    return problems
+
+
 def parts(records: list) -> tuple[dict[str, list[dict]], list[str]]:
     """The records of each part, and a problem for each record that is of no part, of several, or of no path of the matrix.
     The only place where a record is told to belong to a part."""
@@ -404,6 +426,7 @@ def main(argv: list[str] | None = None) -> int:
     problems += incomplete(log)
     problems += missing(log, manifest, of["keyboard"])
     problems += missing_widths(log, manifest, of["width"])
+    problems += missing_tables(log, manifest, of["tables"])
     problems += missing_corpus(log, manifest, of["corpus"])
     problems += missing_reports(log, manifest, of["reports"])
     problems += missing_clauses(log, manifest, of["clause"])
@@ -412,10 +435,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"tui_matrix: {problem}", file=sys.stderr)
         return 1
     print(
-        f"tui_matrix: {len(REQUIRED) + len(WIDTH_REQUIRED) + len(CORPUS_REQUIRED) + len(REPORTS_REQUIRED)} path tests passed, "
+        f"tui_matrix: {len(REQUIRED) + len(WIDTH_REQUIRED) + len(CORPUS_REQUIRED) + len(REPORTS_REQUIRED) + len(CLAUSE_PATHS)} path tests passed, "
         f"{len(VARIANTS)} variants finished, the last column at {len(WIDTH_COLUMNS)} widths on "
         f"{len(WIDTH_REQUIRED)} paths, {CORPUS_ITEMS} corpus items on {len(CORPUS_REQUIRED)} paths, "
         f"tmux's own reports on {len(REPORTS_REQUIRED)}, "
+        f"{len(TABLE_CASES)} table comparisons on {len(CLAUSE_PATHS)} paths, "
         f"{len(CLAUSES)} clauses on {len(CLAUSE_PATHS)} paths",
         file=sys.stderr,
     )

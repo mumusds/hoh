@@ -97,6 +97,15 @@ mod tests {
         let manifest: serde_json::Value =
             serde_json::from_slice(&std::fs::read(fixtures.join("manifest.json")).unwrap())
                 .unwrap();
+        // A count alone can hide a duplicated path in place of another one.
+        let mut missing = BTreeSet::new();
+        for (platform, entry) in manifest["measurements"].as_object().unwrap() {
+            assert_eq!(entry["tables"].as_object().unwrap().len(), 4);
+            for name in ["direct", "ssh", "tmux", "ssh-tmux"] {
+                missing.insert((platform.as_str(), name));
+            }
+        }
+        assert!(!missing.is_empty());
         for (platform, path, bytes) in embedded_table_bytes() {
             let path_name = match path {
                 TerminalPath::Direct => "direct",
@@ -104,6 +113,10 @@ mod tests {
                 TerminalPath::Tmux => "tmux",
                 TerminalPath::SshTmux => "ssh-tmux",
             };
+            assert!(
+                missing.remove(&(platform, path_name)),
+                "unexpected or repeated {platform}/{path_name}"
+            );
             let on_disk =
                 std::fs::read(fixtures.join(platform).join(format!("{path_name}.json"))).unwrap();
             assert_eq!(bytes, on_disk.as_slice(), "{platform}/{path_name}.json");
@@ -119,6 +132,8 @@ mod tests {
                 "sha256 mismatch for {platform}/{path_name}.json"
             );
         }
+
+        assert!(missing.is_empty(), "missing embedded tables: {missing:?}");
 
         // Negative proof: adding a new platform directory (as M7 will for Ubuntu 24.04) MUST fail.
         let tmp = tempfile::tempdir().unwrap();

@@ -810,7 +810,19 @@ fi
 # tui-pty.sh's first cargo is the draw-path guard (M4-T07 S4b-2 2b-1 fix 1, Amendment 4).
 if [[ " $* " == *" --test ui_glyph_inventory "* ]]; then
   names=(t07s4b2b_bypass_cell_width t07s4b2b_every_draw_path_goes_through_the_canvas)
-  case "${HOH_FAKE_GUARD:-}" in no-product-test) unset 'names[1]';; no-tests) names=();; esac
+  names+=(width_module_mir_has_no_env_or_path_hint_access t07s4b2b_client_environment_reads_are_accounted_for
+          tests::t07s4b2b_the_matrix_clusters_are_the_classifiers_choice)
+  case "${HOH_FAKE_GUARD:-}" in
+    no-width-env) unset 'names[2]';; no-client-env) unset 'names[3]';; no-classifier) unset 'names[4]';;
+    no-product-test) unset 'names[1]';; no-tests) names=();; esac
+elif [[ " $* " == *" -p hoh-width "* ]]; then
+  names=(client_tests::embedded::tests::embedded_intersection_loads_all_committed_platforms_and_paths
+         client_tests::embedded::tests::embedded_platforms_match_all_committed_platform_directories_and_manifest)
+  case "${HOH_FAKE_GUARD:-}" in
+    no-tables) unset 'names[0]';; no-platforms) unset 'names[1]';; no-embedded-tests) names=();;
+  esac
+fi
+if [[ " $* " == *" --test ui_glyph_inventory "* || " $* " == *" -p hoh-width "* ]]; then
   printf '\nrunning %d tests\n' "${#names[@]}"
   for name in "${names[@]}"; do printf 'test %s ... ' "$name"; printf 'ok'; printf '\n'; done
   printf '\ntest result: ok. %d passed; 0 failed; 0 ignored; 0 measured; 78 filtered out; finished in 0.01s\n\n' "${#names[@]}"
@@ -820,7 +832,7 @@ fi
 # tui-pty.sh's last cargo is the four-path matrix. Same stream split as the first stand-in.
 if [[ " $* " == *" --test tui_matrix "* ]]; then
   printf '     Running tests/tui_matrix.rs (target/debug/deps/tui_matrix-0)\n' >&2
-  printf '\nrunning 42 tests\n'
+  printf '\nrunning 46 tests\n'
   printf 'hoh host: origin lookup returned none: tcp_match missing' >&2
   # The corpus and tmux's own reports (2b-2) and the last column (2b-1) of M4-T07 S4b-2 on each path, before the keyboard set as libtest sorts them.
   printf 'test test_015_01_corpus_direct ... '; printf 'ok'; printf '\n'
@@ -830,7 +842,7 @@ if [[ " $* " == *" --test tui_matrix "* ]]; then
   # S3 clauses (M4-T07 S4b-2 2b-2 S3).
   clauses=(docs03 paste_two_crlf backspace_wide submit_bytes move_resize panic_exit stty_while_alive)
   paths=(direct ssh tmux ssh_tmux)
-  for clause in "${clauses[@]}"; do
+  for clause in "${clauses[@]}" tables; do
     for path_id in "${paths[@]}"; do
       printf 'test test_015_01_%s_%s ... ' "$clause" "$path_id"; printf 'ok'; printf '\n'
     done
@@ -865,6 +877,8 @@ with open(sys.argv[1], "a") as out:
                 "cursor-eligible-2", "cursor-safe-2", "cursor-safe-4", "narrow-safe-4"]}) + "\n")
             if "tmux" in path:
                 out.write(json.dumps({"path": path, "pane_reports": {"columns": columns, "cases": fits}}) + "\n")
+        out.write(json.dumps({"path": path, "table_cases": [
+            "tables-missing", "tables-path-span", "tables-platform-span", "tables-unsafe-layer"]}) + "\n")
         whole = {name: 158821 for name in ("items", "drawn", "judged", "unique")}
         fit = {name: 123032 for name in ("planned", "drawn", "rulers", "judged")}
         out.write(json.dumps({"path": path, "corpus": {**whole, "findings": 0, "seconds": 30.0}, "exact_fit": fit}) + "\n")
@@ -878,10 +892,10 @@ PY
   printf 'hoh host: verification reconciled host_epoch=3' >&2; printf '\n' >&2
   if [[ -n "${HOH_FAKE_MATRIX_FAIL:-}" ]]; then
     # A failed matrix: the variants that finished have still appended their records.
-    printf '\ntest result: FAILED. 41 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
+    printf '\ntest result: FAILED. 45 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
     exit 101
   fi
-  printf '\ntest result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
+  printf '\ntest result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n'
   exit 0
 fi
 printf '     Running tests/a.rs (target/debug/deps/a-0)\n' >&2
@@ -911,7 +925,7 @@ class TestLogStreams(unittest.TestCase):
                 row={'sent':'0d','received':'0d'}
                 committed=json.loads((ROOT/'tests/fixtures/tui-matrix/ubuntu-26.04-x86_64.json').read_text())
                 (man/f'{plat}.json').write_text(json.dumps({'platform':plat,'paths':{
-                    name:{'delivery':[row],**{part:committed['paths'][name][part] for part in ('last_column','corpus','pane_reports','clauses') if part in committed['paths'][name]}}
+                    name:{'delivery':[row],**{part:committed['paths'][name][part] for part in ('last_column','corpus','pane_reports','clauses','table_cases') if part in committed['paths'][name]}}
                     for name in ('direct','ssh','tmux','ssh-tmux')}}))
             if edit:
                 copy=product/script;before=copy.read_text();copy.write_text(edit(before))
@@ -939,9 +953,9 @@ class TestLogStreams(unittest.TestCase):
                 if script=='recovery.sh':
                     expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]*2
                 elif script=='tui-pty.sh':
-                    # The matrix cargo appends two TEST-015-01 rows (corpus, last column), one row per S3 clause (28) and one
+                    # The matrix cargo appends three TEST-015-01 rows (tables, corpus, last column), one row per S3 clause (28) and one
                     # TEST-015-02 row per path, and one TEST-015-01 row (tmux's reports) per tmux path. The stderr split is unchanged.
-                    expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]+[('TEST-015-01','PASS')]*38+[('TEST-015-02','PASS')]*4
+                    expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]+[('TEST-015-01','PASS')]*42+[('TEST-015-02','PASS')]*4
                 else:
                     expect=[('TEST-001-01','PASS'),('TEST-002-01','PASS')]
                 self.assertEqual(results,expect)
@@ -973,12 +987,12 @@ class TestLogStreams(unittest.TestCase):
         self.assertEqual(r.returncode,0,r.stdout+r.stderr)
         self.assertIn(self.GUARD,r.stdout)
         self.assertLess(r.stdout.index(self.GUARD),r.stdout.index('test test_001_01_first ... ok'))
-        self.assertIn('the draw-path guard: 2 tests passed',r.stderr)
-        self.assertEqual(len(results),44)
+        self.assertIn('the draw-path guard: 5 tests passed',r.stderr)
+        self.assertEqual(len(results),48)
     def test_t07s4b2b_tui_pty_fails_without_a_part_of_the_guard(self):
         """One part dropped at a time: the step itself, its exit code, every test, the test that reads the product. The
         check fails for that part and starts no PTY test."""
-        line='cargo test -p hoh-client --locked --test ui_glyph_inventory -- t07s4b2b_ | tee "$log" || rc=$?\n'
+        line='cargo test -p hoh-client --locked --test ui_glyph_inventory --test width_oracle -- t07s4b2b_ width_module_mir_has_no_env_or_path_hint_access | tee "$log" || rc=$?\n'
         for part,code,said,env_extra,edit in (
                 ('the step',3,'the draw-path guard ran 0 tests',{},lambda text:text.replace(line,'')),
                 ('exit code',101,'',{'HOH_FAKE_GUARD':'exit-code'},None),
@@ -990,6 +1004,14 @@ class TestLogStreams(unittest.TestCase):
                 self.assertIn(said,r.stderr)
                 self.assertNotIn('test_001_01_first',r.stdout)
                 self.assertEqual(results,[])
+    def test_au_missing_width_proof_stops_before_the_pty(self):
+        for part in ('no-width-env', 'no-client-env', 'no-classifier', 'no-tables', 'no-platforms', 'no-embedded-tests'):
+            with self.subTest(missing=part):
+                r, results = self.run_script('tui-pty.sh', env_extra={'HOH_FAKE_GUARD': part})
+                self.assertEqual(r.returncode, 3, r.stderr)
+                self.assertNotIn('test_001_01_first', r.stdout)
+                self.assertEqual(results, [])
+
     def test_qa018_a_build_error_fails_the_check_and_stays_visible(self):
         for script in self.SCRIPTS:
             with self.subTest(script=script):

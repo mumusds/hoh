@@ -2098,11 +2098,191 @@ struct MirBody {
     runs: Vec<Vec<String>>,
     trait_calls: Vec<(Vec<String>, String)>,
     forbidden_literals: Vec<String>,
+    client_inputs: Vec<String>,
     /// The drawing and measuring items this body names (`draw_items`), for the draw-path guard.
     draws: BTreeSet<String>,
 }
 
-/// Compile-time environment variables allowed in `hoh-client` `dep-info` (`crates/hoh-client/src/help.rs`).
+/// All non-test bodies of the client, including startup, helpers, closures and
+/// callbacks, are in scope. Checking only calls from the canvas misses an input
+/// read earlier and stored for it. Each exception is one read, in one exact body,
+/// of one fixed name. None of them selects a width or a terminal path.
+/// (body, API or literal, argument, reason). Debug hooks must vanish in release.
+type ClientRead = (&'static str, &'static str, &'static str, &'static str);
+
+#[rustfmt::skip]
+const CLIENT_READS: &[ClientRead] = &[
+    ("workspace", "current_dir", "", "resolve an implicit project"),
+    ("here", "current_dir", "", "resolve an implicit project"),
+    ("run", "current_dir", "", "resolve an implicit project"),
+    ("block_export::run_git", "var_os", "PATH", "locate git for the export ignore check"),
+    ("client::user_name", "var_os", "USER", "identify the user manager"),
+    ("client::manager_that_lingers", "var_os", "XDG_RUNTIME_DIR", "locate the user manager"),
+    ("client::scope_on", "split_paths", "", "find systemd-run"),
+    ("client::installed_command", "var_os", "HOME", "locate the installed executable"),
+    ("client::unit_for", "split_paths", "", "find systemctl"),
+    ("client::unit_for", "current_exe", "", "check the installed executable"),
+    ("client::start", "var_os", "PATH", "host startup tool search"),
+    ("client::supervised", "var_os", "XDG_RUNTIME_DIR", "supervised host diagnostics"),
+    ("client::launch_with", "current_exe", "", "start this host binary"),
+    ("client::ensure", "literal", "/proc/self/mountinfo", "project filesystem checks"),
+    ("doctor::examine", "var_os", "PATH", "look up tools for doctor"),
+    ("doctor::live::scratch", "temp_dir", "", "doctor's scratch directory"),
+    ("doctor::live::prepare", "literal", "/proc/sys/kernel/random/uuid", "doctor's turn identity"),
+    ("block_export::<impl>::helper", "literal", "LC_ALL", "set a stable locale on the export subprocess"),
+    ("tui::run_with", "var_os", "NO_COLOR", "disable colour only"),
+];
+
+#[rustfmt::skip]
+const DEBUG_READS: &[ClientRead] = &[
+    ("debug_hold::at", "var_os", "DIR_ENV", "HOH_DEBUG_HOLD_DIR test synchronization"),
+    ("debug_hold::mark", "var_os", "DIR_ENV", "publish a synchronization point"),
+    ("client::transport", "var_os", "HOH_DEBUG_TUI_TRANSPORT", "record transport events"),
+    ("client::request_until", "var_os", "HOH_DEBUG_TUI_TRANSPORT", "record request timing"),
+    ("client::debug_log_command", "var_os", "HOH_DEBUG_TUI_COMMAND_LOG", "record commands"),
+    ("client::debug_sse_last_event_id", "var", "HOH_DEBUG_TUI_SSE_LAST_EVENT_ID", "seed event replay"),
+    ("tui::terminal::debug_init_fail", "var_os", "HOH_DEBUG_TUI_INIT_FAIL", "exercise terminal setup failure"),
+    ("tui::terminal::debug_restore_gate", "var_os", "HOH_DEBUG_TUI_RESTORE_GATE", "hold restoration"),
+    ("tui::terminal::<impl>::flush", "var_os", "HOH_DEBUG_TUI_PARTIAL_OUTPUT", "simulate a partial write"),
+    ("tui::debug_drop_after_seq", "var", "HOH_DEBUG_TUI_DROP_AFTER_SEQ", "interrupt streaming"),
+    ("tui::debug_hold_link", "var_os", "HOH_DEBUG_TUI_LINK_GATE", "synchronize connection"),
+    ("tui::debug_hold_replay", "var_os", "HOH_DEBUG_TUI_REPLAY_GATE", "synchronize replay"),
+    ("tui::run", "var_os", "HOH_DEBUG_TUI_CORPUS", "enter the isolated corpus fixture"),
+    ("tui::debug_width_fail", "var_os", "HOH_DEBUG_TUI_WIDTH_FAIL", "fail before terminal entry"),
+    ("tui::debug_queued_control", "var_os", "HOH_DEBUG_TUI_COMMAND_LOG", "record control queue"),
+    ("tui::debug_paste_buffer", "var_os", "HOH_DEBUG_TUI_KEYS", "record paste buffer size"),
+    ("tui::debug_decoded_key", "var_os", "HOH_DEBUG_TUI_KEYS", "record decoded keys"),
+    ("tui::debug_decoded_mouse", "var_os", "HOH_DEBUG_TUI_KEYS", "record decoded mouse input"),
+    ("tui::debug_bound_command", "var_os", "HOH_DEBUG_TUI_COMMAND_LOG", "record command binding"),
+    ("tui::debug_worker_panic", "var_os", "HOH_DEBUG_TUI_WORKER_PANIC", "exercise worker panic"),
+    ("tui::event_loop", "var_os", "HOH_DEBUG_TUI_IO_AND_SIGNAL", "coordinate simultaneous I/O and signal"),
+    ("tui::event_loop::{closure#6}", "var_os", "HOH_DEBUG_TUI_TRANSPORT", "record event loop transport"),
+    ("tui::received_trace", "var_os", "HOH_DEBUG_TUI_SEQS", "record received sequence numbers"),
+    ("tui::inputs_page_limit", "var", "HOH_DEBUG_TUI_INPUTS_LIMIT", "limit the test page size"),
+    ("tui::debug_setmode_revision", "var", "HOH_DEBUG_TUI_SETMODE_REVISION", "exercise stale mode revision"),
+    ("tui::debug_sendinput_revision", "var", "HOH_DEBUG_TUI_SENDINPUT_REVISION", "exercise stale input revision"),
+    ("tui::trace_command", "var_os", "HOH_DEBUG_TUI_COMMANDS", "trace command dispatch"),
+    ("tui::debug_frame_path", "var_os", "HOH_DEBUG_TUI_FRAME", "export a frame"),
+    ("tui::write_debug_draft", "var_os", "HOH_DEBUG_TUI_DRAFT", "export the draft"),
+    ("tui::debug_panic", "var_os", "HOH_DEBUG_TUI_PANIC", "exercise terminal panic recovery"),
+];
+
+/// Keep only approved names, never an argument supplied by the program or an
+/// environment value. Reject indirect calls too, including taking a function
+/// pointer to a variable reader. rustc resolves aliases before emitting MIR.
+fn client_read(api: &str, line: &[Tok]) -> String {
+    let key = CLIENT_READS
+        .iter()
+        .chain(DEBUG_READS)
+        .find_map(|&(_, method, key, _)| {
+            (api == method
+                && (key.is_empty()
+                    || line.iter().any(|tok| match tok {
+                        Tok::Text(s) => s == key,
+                        Tok::Ident(s) => key == "DIR_ENV" && s == key,
+                        _ => false,
+                    })))
+            .then_some(key)
+        });
+    format!("{api} {}", key.unwrap_or("(unlisted)"))
+}
+
+fn client_hint(s: &str) -> bool {
+    forbidden_width_hint_str(s)
+        || matches!(
+            s,
+            "direct"
+                | "ssh"
+                | "tmux"
+                | "ssh-tmux"
+                | "ssh_tmux"
+                | "TERMINFO"
+                | "xterm"
+                | "screen"
+                | "KITTY_WINDOW_ID"
+        )
+        || s.starts_with("TERM_")
+        || s.starts_with("TMUX_")
+        || s.starts_with("xterm-")
+        || s.starts_with("tmux-")
+        || s.starts_with("screen-")
+}
+
+/// Include every client body, even if the caller was inlined or a function
+/// pointer hides the edge. An extra read in an otherwise approved body fails.
+fn client_input_problems(scan: &Scan) -> Vec<String> {
+    let mut problems = Vec::new();
+    for profile in ["dev", "release"] {
+        let mut expected = BTreeSet::new();
+        for &(body, api, key, why) in CLIENT_READS
+            .iter()
+            .chain(DEBUG_READS.iter().filter(|_| profile == "dev"))
+        {
+            assert!(!why.is_empty());
+            assert!(expected.insert((body.to_owned(), format!("{api} {key}"))));
+        }
+        for b in scan
+            .mir_bodies
+            .get(profile)
+            .into_iter()
+            .flatten()
+            .filter(|b| b.package == "hoh-client")
+        {
+            for read in &b.client_inputs {
+                let body = stable_body(&b.name);
+                if !expected.remove(&(body.clone(), read.clone())) {
+                    problems.push(format!("{profile} {body}: unexpected {read}"));
+                }
+            }
+        }
+        for (body, read) in expected {
+            problems.push(format!("{profile} {body}: stale {read}"));
+        }
+    }
+    problems
+}
+
+#[test]
+fn t07s4b2b_client_environment_reads_are_accounted_for() {
+    let (_, scan) = product().as_ref().unwrap();
+    let problems = client_input_problems(scan);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn t07s4b2b_helpers_startup_and_path_literals_are_client_inputs() {
+    let scan = draw_plant(
+        r#"
+        pub fn start() -> bool { helper() }
+        fn helper() -> bool { std::env::var_os("HOH_OTHER_WIDTH").is_some() }
+        pub fn compile() -> bool { option_env!("HOH_OTHER_WIDTH").is_some() }
+        "#,
+        r#"
+        pub fn hint() -> &'static str { "TMUX" }
+        pub fn term() -> bool { use std::env::var as read; read("TERM").is_ok() }
+        "#,
+        "",
+        "",
+    )
+    .unwrap();
+    let problems = client_input_problems(&scan);
+    for profile in DRAW_PROFILES {
+        for body in ["helper", "canvas::hint", "canvas::term"] {
+            let want = format!("{profile} tui::{body}: unexpected ");
+            assert!(problems.iter().any(|p| p.starts_with(&want)), "{want}");
+        }
+        assert!(
+            scan.width_env_hits
+                .iter()
+                .any(|(location, reason)| location.contains(profile)
+                    && reason == "compile-time env-dep HOH_OTHER_WIDTH")
+        );
+    }
+}
+
+/// `help::version` prints the package version and optional build commit.
+/// `run` in lib.rs prints the package version in the unsupported-command diagnostic.
+/// No other compile-time variables are inputs to this crate.
 const ALLOWED_HOH_CLIENT_ENV_DEPS: &[&str] = &["CARGO_PKG_VERSION", "HOH_BUILD_COMMIT"];
 
 /// Pure external crates allowed to be reachable from `hoh-client::width` in MIR (fail-closed allowlist).
@@ -2498,6 +2678,25 @@ fn check_hoh_client_dep_info(
         };
         let is_client_rs = abs.extension().is_some_and(|e| e == "rs")
             && (abs.starts_with(&prod_src) || abs.starts_with(&scratch_src));
+        // dep-info lists a name only once. A second use of a permitted key
+        // must not give a drawing helper a free compile-time switch.
+        if is_client_rs && let Ok(rel) = abs.strip_prefix(&prod_src) {
+            let text = std::fs::read_to_string(&abs)
+                .map_err(|e| format!("reading {}: {e}", abs.display()))?;
+            for key in ALLOWED_HOH_CLIENT_ENV_DEPS {
+                let allowed = match (rel.to_str(), *key) {
+                    (Some("help.rs" | "lib.rs"), "CARGO_PKG_VERSION") => 1,
+                    (Some("help.rs"), "HOH_BUILD_COMMIT") => 2, // version and its unit test
+                    _ => 0,
+                };
+                if text.matches(key).count() > allowed {
+                    scan.width_env_hits.insert((
+                        place.clone(),
+                        format!("extra use of {key} in {}", rel.display()),
+                    ));
+                }
+            }
+        }
         let is_allowed_data = abs == plugins_cfg || abs.starts_with(&width_fixtures);
         if !is_client_rs && !is_allowed_data {
             scan.width_env_hits.insert((
@@ -2945,6 +3144,8 @@ impl Reader<'_> {
         let mut body_runs: Vec<Vec<String>> = Vec::new();
         let mut body_trait_calls: Vec<(Vec<String>, String)> = Vec::new();
         let mut body_forbidden_literals: Vec<String> = Vec::new();
+        let mut client_inputs = Vec::new();
+        let client = !self.by_body && self.package == "hoh-client";
         let mut body_draws: BTreeSet<String> = BTreeSet::new();
         // Every ratatui path, by line and first token; the BorderType ones may be consumed by a border_type call.
         let mut mentions: Vec<(usize, usize, Option<String>)> = Vec::new();
@@ -2971,7 +3172,36 @@ impl Reader<'_> {
                 body_trait_calls.extend(extract_trait_calls(t));
                 body_draws.extend(draw_items(t));
             }
+            if client {
+                for tok in t {
+                    let text = match tok {
+                        Tok::Text(s) => Some(s.as_str()),
+                        Tok::Bytes(b) => std::str::from_utf8(b).ok(),
+                        _ => None,
+                    };
+                    if text.is_some_and(client_hint) {
+                        client_inputs.push(client_read("literal", std::slice::from_ref(tok)));
+                    }
+                }
+            }
+            let mut saw_current_dir = false;
             for r in runs(t) {
+                if client
+                    && let Some(api) = r.segs.last()
+                    // std::env calls, including function items passed to a
+                    // helper. Command::env writes to a child. VarError and
+                    // SplitPaths are types in declarations, not readers.
+                    && (r.segs.iter().rev().nth(1).is_some_and(|s| s == "env")
+                        && !matches!(api.as_str(), "VarError" | "SplitPaths")
+                        || matches!(api.as_str(), "getenv" | "secure_getenv" | "environ"))
+                {
+                    // map_or_else mentions its function item both as a type
+                    // parameter and an argument in the same MIR statement.
+                    if api != "current_dir" || !saw_current_dir {
+                        client_inputs.push(client_read(api, t));
+                        saw_current_dir |= api == "current_dir";
+                    }
+                }
                 if !self.by_body && r.segs.len() >= 2 {
                     body_runs.push(r.segs.clone());
                     // Amendment 11 D1 withdrew the unattributed-prefix rule. Real MIR call
@@ -3058,6 +3288,7 @@ impl Reader<'_> {
                     runs: body_runs,
                     trait_calls: body_trait_calls,
                     forbidden_literals: body_forbidden_literals,
+                    client_inputs,
                     draws: body_draws,
                 });
         }
@@ -7274,9 +7505,37 @@ fn forbidden_width_callee(callee: &str) -> bool {
         )
 }
 
+/// The debug-only corpus client consumes synthetic observations (AC-015-01).
+/// Its MIR edges are locked separately. Require the exact union of these and
+/// W9's unchanged production lock. No other caller, profile or builder is exempt.
+/// draw_hits also rejects *any* corpus body in release, even with no width edge.
 fn edge_lock_text(scan: &Scan) -> Result<String, String> {
+    let fixture = [
+        ("load", "Intersection"),
+        ("load", "Intersection::check_fallback"),
+        ("load", "Intersection::of"),
+        ("load", "PathTable"),
+        ("load", "TableError"),
+        ("load", "observed"),
+        ("load::{closure#0}", "TableError"),
+        ("load::{closure#1}", "TableError"),
+        ("load::{closure#2}", "Intersection"),
+        ("selected", "Intersection"),
+    ]
+    .map(|(body, item)| {
+        (
+            "dev".to_owned(),
+            "hoh-client".to_owned(),
+            format!("tui::corpus::fixture::{body}"),
+            format!("hoh_width::{item}"),
+        )
+    });
+    let fixture = BTreeSet::from(fixture);
+    if let Some(edge) = fixture.difference(&scan.production_edges).next() {
+        return Err(format!("missing debug corpus edge {edge:?}"));
+    }
     let mut rows = Vec::new();
-    for (profile, caller_crate, caller, callee) in &scan.production_edges {
+    for (profile, caller_crate, caller, callee) in scan.production_edges.difference(&fixture) {
         if forbidden_width_callee(callee) {
             return Err(format!(
                 "W9 edges: forbidden profile={profile} caller={caller} callee={callee}"
@@ -7414,14 +7673,12 @@ fn test_t07s4b2_w9_print_production_edge_lock() -> Result<(), String> {
     Ok(())
 }
 
-#[test]
-fn test_t07s4b2_w9_production_edges_match_lock() -> Result<(), String> {
+fn checked_width_edges(scan: &Scan) -> Result<String, String> {
     let path = repository().join("tests/fixtures/terminal-width/hoh-width-production-edges.json");
     if !path.is_file() {
         return Err("W9 edges: lock missing".to_owned());
     }
-    let pair = product().as_ref().map_err(|err| err.clone())?;
-    let rendered = edge_lock_text(&pair.1)?;
+    let rendered = edge_lock_text(scan)?;
     let locked = std::fs::read_to_string(&path).map_err(|err| format!("W9 edges: {err}"))?;
     if let Some(hit) = lock_text_forbidden_segment(&locked) {
         return Err(format!("W9 edges: lock forbidden {hit}"));
@@ -7430,6 +7687,13 @@ fn test_t07s4b2_w9_production_edges_match_lock() -> Result<(), String> {
         return Err("W9 edges: header".to_owned());
     }
     edge_diff(&rendered, &locked)?;
+    Ok(locked)
+}
+
+#[test]
+fn test_t07s4b2_w9_production_edges_match_lock() -> Result<(), String> {
+    let pair = product().as_ref().map_err(|err| err.clone())?;
+    let locked = checked_width_edges(&pair.1)?;
     let exe = std::env::current_exe().map_err(|err| format!("W9 edges: {err}"))?;
     let output = std::process::Command::new(exe)
         .args([
@@ -7630,6 +7894,7 @@ fn mir_body(package: &str, name: &str, runs: &[&[&str]]) -> MirBody {
             .collect(),
         trait_calls: Vec::new(),
         forbidden_literals: Vec::new(),
+        client_inputs: Vec::new(),
         draws: BTreeSet::new(),
     }
 }
@@ -10681,6 +10946,7 @@ fn t07s4b2b_a_canvas_function_that_does_not_cut_to_the_frame_is_named() {
 #[test]
 fn t07s4b2b_every_draw_path_goes_through_the_canvas() {
     let (ws, scan) = product().as_ref().unwrap();
+    checked_width_edges(scan).expect("width edges in both profiles");
     let mut problems = draw_coverage(scan, &["dev", "release"], CLIENT_BODIES_FLOOR);
     problems.extend(
         stale_listings(scan)

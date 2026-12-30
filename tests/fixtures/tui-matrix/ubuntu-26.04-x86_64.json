@@ -1,6 +1,12 @@
 {
   "paths": {
     "direct": {
+      "table_cases": [
+        "tables-missing",
+        "tables-path-span",
+        "tables-platform-span",
+        "tables-unsafe-layer"
+      ],
       "corpus": {
         "items": 158821
       },
@@ -136,6 +142,12 @@
       }
     },
     "ssh": {
+      "table_cases": [
+        "tables-missing",
+        "tables-path-span",
+        "tables-platform-span",
+        "tables-unsafe-layer"
+      ],
       "corpus": {
         "items": 158821
       },
@@ -285,6 +297,12 @@
       }
     },
     "ssh-tmux": {
+      "table_cases": [
+        "tables-missing",
+        "tables-path-span",
+        "tables-platform-span",
+        "tables-unsafe-layer"
+      ],
       "corpus": {
         "items": 158821
       },
@@ -569,6 +587,12 @@
       }
     },
     "tmux": {
+      "table_cases": [
+        "tables-missing",
+        "tables-path-span",
+        "tables-platform-span",
+        "tables-unsafe-layer"
+      ],
       "corpus": {
         "items": 158821
       },
