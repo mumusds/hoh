@@ -3156,8 +3156,12 @@ mod retain_tests {
         let pid = child.id();
         let start = hoh_agents::identity::start_id(pid)?.ok_or("start time")?;
         let end = Instant::now() + WAIT;
-        while standing(Path::new("/proc"), pid, &start) != Standing::Zombie {
-            assert!(Instant::now() < end, "the child does not end");
+        loop {
+            let ended = standing(Path::new("/proc"), pid, &start) == Standing::Zombie;
+            assert!(ended || Instant::now() < end, "the child does not end");
+            if ended {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
         let status = reaped_by(child, Instant::now());

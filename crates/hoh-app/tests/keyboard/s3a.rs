@@ -224,7 +224,12 @@ fn choose_b(fixture: &Fixture, client: &mut Client, trace: &std::path::Path) -> 
             .ok_or("transport trace replaced")?;
         // The last line may be half written.
         let after = after.rfind('\n').map_or("", |end| &after[..end]);
-        if let Some((reads, rest)) = after.split_once(&stream) {
+        let opened = after.split_once(&stream);
+        assert!(
+            opened.is_some() || Instant::now() < end,
+            "no stream for B: {seen}"
+        );
+        if let Some((reads, rest)) = opened {
             assert!(
                 reads.lines().any(|line| line == snapshot),
                 "B snapshot missing: {seen}"
@@ -236,7 +241,6 @@ fn choose_b(fixture: &Fixture, client: &mut Client, trace: &std::path::Path) -> 
             );
             break;
         }
-        assert!(Instant::now() < end, "no stream for B: {seen}");
         std::thread::yield_now();
     }
     assert_eq!(

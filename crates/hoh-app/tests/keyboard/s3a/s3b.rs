@@ -1694,9 +1694,9 @@ pub(crate) fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mou
     let commands = fixture.command_rows()?.len();
     walk.key(b"g")?;
     let dialog = walk.screen()?;
-    for field in ["大于 seq", "小于 seq", "截至水位"] {
-        assert!(dialog.contains(field), "g: {dialog}");
-    }
+    assert!(dialog.contains("大于 seq"), "g: {dialog}");
+    assert!(dialog.contains("小于 seq"), "g: {dialog}");
+    assert!(dialog.contains("截至水位"), "g: {dialog}");
     walk.client.escaped()?;
     let (_, cancelled) = timeline_frame(&mut walk.client, "Esc (range)", count)?;
     assert_eq!(timeline_observable(&cancelled), before);
@@ -1711,13 +1711,15 @@ pub(crate) fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mou
     assert!(visible_events(&before).contains(&newest));
     assert!(!visible_events(&after).contains(&newest));
     assert!(!visible_events(&after).is_empty());
-    assert_eq!(walk.client.posts()?.len(), posts);
-    assert_eq!(fixture.command_rows()?.len(), commands);
+    let posted = walk.client.posts()?[posts..].to_vec();
+    let sent = fixture.command_rows()?[commands..].to_vec();
+    assert!(posted.is_empty(), "g posted: {posted:?}");
+    assert!(sent.is_empty(), "g sent a command: {sent:?}");
     let record = json!({
         "id":"timeline key g", "via":"key g, Esc, g, fields, Enter",
         "state":"Timeline view", "observable":"range and Project rows",
         "before":before, "dialog":dialog, "after":after, "effect":true,
-        "posts":[], "commands":[]
+        "posts":posted, "commands":sent
     });
     walk.close_entry(entry, record)?;
     let entry = walk.entry("key-G")?;
@@ -1727,12 +1729,14 @@ pub(crate) fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mou
     let whole = timeline_observable(&restored);
     assert_eq!(visible_events(&whole), visible_events(&before));
     assert!(!whole.contains("范围 >"));
-    assert_eq!(walk.client.posts()?.len(), posts);
-    assert_eq!(fixture.command_rows()?.len(), commands);
+    let posted = walk.client.posts()?[posts..].to_vec();
+    let sent = fixture.command_rows()?[commands..].to_vec();
+    assert!(posted.is_empty(), "G posted: {posted:?}");
+    assert!(sent.is_empty(), "G sent a command: {sent:?}");
     let record = json!({
         "id":"timeline key G", "via":"key G", "state":"Timeline view",
         "observable":"range and Project rows", "before":after, "after":whole, "effect":true,
-        "posts":[], "commands":[]
+        "posts":posted, "commands":sent
     });
     walk.close_entry(entry, record)?;
     walk.client.send(b"\x03")?;
