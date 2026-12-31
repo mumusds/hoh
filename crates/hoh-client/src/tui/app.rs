@@ -2128,11 +2128,13 @@ fn mode_after(cycle: &[String], current: &str) -> String {
 }
 
 /// What Shift+Tab asks for by the getRun `answer` alone (docs/adr/ADR-036.md): the mode after the one that waits there, or
-/// after the one in effect; none when it says no mode.
+/// after the one in effect; none when it says no mode, or an empty one.
 pub(super) fn next_mode_of(cycle: &[String], answer: &Value) -> Option<String> {
     let no_event = Default::default();
     let (mode, waits) = mode_state(answer, &no_event);
-    mode.map(|mode| mode_after(cycle, waits.unwrap_or(mode)))
+    let mode = mode.filter(|mode| !mode.is_empty())?;
+    let from = waits.unwrap_or(mode);
+    (!from.is_empty()).then(|| mode_after(cycle, from))
 }
 
 impl Attached {

@@ -1268,7 +1268,8 @@ fn test_010_02_another_clients_change_after_the_read_refuses_shift_tab_once() ->
 }
 
 /// R59 (2), (3): PLAN waits for all the client knows. The answer to Shift+Tab says that the Run ended, or that nothing
-/// waits by not having the key (an older host's); or there is no Run, no mode or no revision in it, and nothing is asked.
+/// waits by not having the key (an older host's); or there is no Run, no mode (also an empty one) or no revision in it, and
+/// nothing is asked.
 #[test]
 fn test_010_02_shift_tab_takes_nothing_that_its_answer_does_not_say() -> R {
     let first = waiting(
@@ -1289,6 +1290,9 @@ fn test_010_02_shift_tab_takes_nothing_that_its_answer_does_not_say() -> R {
             .expect("object")
             .remove(field);
         answer
+    };
+    let empty = |mode: &str, waits: &str| {
+        waiting(answer(42, mode, "进行中", &[], "?", "claude"), waits, 42)
     };
     let mut no_revision = without("");
     no_revision["revision"] = Value::Null;
@@ -1318,6 +1322,20 @@ fn test_010_02_shift_tab_takes_nothing_that_its_answer_does_not_say() -> R {
         (
             "no mode",
             (200, without("mode")),
+            accepted(),
+            vec![None],
+            nothing,
+        ),
+        (
+            "an empty mode",
+            (200, empty("", "BUILD")),
+            accepted(),
+            vec![None],
+            nothing,
+        ),
+        (
+            "an empty waiting mode",
+            (200, empty("AUTO", "")),
             accepted(),
             vec![None],
             nothing,
