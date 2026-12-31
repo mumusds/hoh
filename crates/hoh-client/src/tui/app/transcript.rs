@@ -134,7 +134,6 @@ pub(super) struct Opening {
 #[derive(Debug)]
 struct Returning {
     id: String,
-    /// What its opening protects while its body is waited for.
     opening: Option<Opening>,
     /// Its first row was on the screen at the end of the pane, over the events up to this one (V8).
     seen: Option<i64>,
@@ -196,13 +195,12 @@ impl Transcript {
         };
     }
 
-    /// The transcript of another Run, or of the same one again: what waits for the bookmark's block goes on.
+    /// The transcript of another Run, or of the same one `again`: a waiting bookmark and its opening stay then.
     pub(super) fn attach(&mut self, again: bool) {
-        *self = Self {
-            bookmark: self.bookmark.take().filter(|_| again),
-            returning: self.returning.take().filter(|_| again),
-            ..Self::default()
-        };
+        let old = std::mem::take(self);
+        if again {
+            (self.bookmark, self.returning) = (old.bookmark, old.returning);
+        }
     }
 
     /// Before a window is installed the stream count advances only on a
@@ -536,37 +534,30 @@ impl App {
         }
     }
 
-    /// The first row of the block `id` is on the screen at the end of the list, or was when another view or a fullscreen
-    /// block came over it. The newest event that is known.
+    /// The newest event that is known, when the first row of the block `id` was painted last at the end of the list.
     fn shown_at_end(&self, id: &str) -> Option<i64> {
         let painted = self.painted.borrow();
         let end = self.body_scroll == 0 && painted.at_end && !self.let_go;
-        let shown = painted.back.as_deref() == Some(id) || painted.above(id).is_some();
         let newest = self.transcript.entries.last_key_value();
-        (end && shown).then(|| newest.map_or(0, |(seq, _)| *seq))
+        (end && painted.above(id).is_some()).then(|| newest.map_or(0, |(seq, _)| *seq))
     }
 
-    /// The bookmark's block is known again: it is selected as it was. What its opening protects goes on; the refusal does
-    /// not, the renewed connection may be asked again. The place it had, if the reader made no step since.
-    fn bring_back(&mut self, mark: &Bookmark) -> Option<i64> {
+    /// The bookmark's block is selected again, and what its opening protects goes on. `placed`: its row is at the end of
+    /// the pane again when it was and no step came since; events that came meanwhile are new unless the pane is pinned.
+    fn bring_back(&mut self, mark: &Bookmark, placed: bool) {
         self.blocks.restore(&mark.anchor, mark.base, mark.expanded);
-        let returning = self.transcript.returning.take();
-        let returning = returning.filter(|back| back.id == mark.anchor.block_id)?;
-        self.transcript.opening = returning.opening;
-        returning.seen.filter(|_| !self.let_go)
-    }
-
-    /// The same, with its row in the window: when that was on the screen at the end of the pane, it is there. Events
-    /// that came meanwhile are new rows for a pane that follows them; the keys in the list pin it over them (V7).
-    fn bring_back_in_place(&mut self, mark: &Bookmark) {
-        let Some(last) = self.bring_back(mark) else {
+        let id = &mark.anchor.block_id;
+        let back = self.transcript.returning.take();
+        let Some(back) = back.filter(|b| b.id == *id) else {
             return;
         };
-        let pinned = self.stack.contains(&Layer::Body);
-        let newer = self.transcript.entries.range(last + 1..);
-        let newer = newer.map(|(_, e)| e.rows.start).min();
-        let next = newer.filter(|_| !pinned).unwrap_or(self.next_row);
-        self.block_at_end(&mark.anchor.block_id, next);
+        self.transcript.opening = back.opening;
+        if let Some(last) = back.seen.filter(|_| placed && !self.let_go) {
+            let newer = self.transcript.entries.range(last + 1..);
+            let newer = newer.map(|(_, e)| e.rows.start).min();
+            let newer = newer.filter(|_| !self.stack.contains(&Layer::Body));
+            self.block_at_end(id, newer.unwrap_or(self.next_row));
+        }
     }
 
     /// What the readers saw is taken: in each round where the bookmark is judged ([`Self::bookmark_ends`]), and before
@@ -635,7 +626,7 @@ impl App {
         let Some((mark, _)) = self.bookmark_ends(note, None) else {
             return false;
         };
-        self.bring_back_in_place(&mark);
+        self.bring_back(&mark, true);
         true
     }
 
@@ -659,7 +650,7 @@ impl App {
         let judged = (!matches!(found, Found::NoAnswer)).then_some(asked);
         match (self.bookmark_ends(note, judged), found) {
             (Some((mark, true)), _) => {
-                self.bring_back_in_place(&mark);
+                self.bring_back(&mark, true);
                 None
             }
             (Some((mark, false)), Found::Block(event)) => {
@@ -696,7 +687,7 @@ impl App {
         }
         let known = self.blocks.version(&mark.anchor.block_id);
         debug_assert!(known >= Some(mark.version), "what was read back is known");
-        self.bring_back(mark);
+        self.bring_back(mark, false);
         // The anchored block is a separate view. Its seq is not an
         // adjacent transcript range and cannot increase the loaded count.
         // It is drawn only while no row of the block is ([`App::preview`]).
@@ -916,8 +907,12 @@ impl App {
         self.reading_in(self.history_layout().as_ref(), true)
     }
 
-    fn place_beneath(&self) -> Option<Reading> {
+    pub(super) fn place_beneath(&self) -> Option<Reading> {
         self.transcript.beneath.filter(|_| self.covered())
+    }
+
+    pub(super) fn shows_list(&self) -> bool {
+        self.view == View::Workspace && !self.timeline_active() && !self.covered()
     }
 
     /// The reader is away from the end of the pane, which a block may cover.
@@ -943,7 +938,7 @@ impl App {
             // What came after the place may have left: its rows then end the pane, and the reader is not at the end.
             self.transcript.away |= self.lacks_newest();
         }
-        // A page for the Focus came meanwhile: the Focus is seen again, its place is settled now (T04PRE-R-450).
+        // The Focus is seen again: the page that came meanwhile settles its place (T04PRE-R-450).
         if let Some((query, edge)) = self.focus_wants.take() {
             self.place_focus(&query, &edge);
         }
@@ -953,70 +948,53 @@ impl App {
     pub(super) fn rows_since(&self, owners: &viewport::Owners, next: u64) -> usize {
         let mut appended = 0;
         for (i, rows) in owners.events() {
-            if self.messages[i].id < next {
-                appended = 0;
-            } else {
-                appended += rows.len();
-            }
+            let new = self.messages[i].id >= next;
+            appended = if new { appended + rows.len() } else { 0 };
         }
         appended
     }
 
     /// The selected block whose first row the next frame at the end of the list keeps in its window (V8): the last one
-    /// had it there, and the rows of new events, which move the window by `moved`, do not push it out.
+    /// had it there, and new rows, which move the window by `moved`, do not push it out.
     pub(super) fn kept_block(&self, painted: &Painted, moved: usize) -> Option<&str> {
-        let listed = self.view == View::Workspace && !self.timeline_active() && !self.covered();
-        if !listed || self.let_go || !painted.at_end || painted.size != self.drawn.get() {
-            return None;
-        }
+        let ends = painted.at_end && !self.let_go && painted.size == self.drawn.get();
         let id = self.blocks.anchor()?.block_id.as_str();
-        let above = if painted.back.as_deref() == Some(id) {
-            0
-        } else {
-            painted.above(id)?
-        };
-        (above >= moved).then_some(id)
+        (ends && self.shows_list() && painted.above(id)? >= moved).then_some(id)
     }
 
-    /// The list was painted: what the next frame keeps is judged on this one.
+    /// A frame was painted: what is decided until the next one is decided on it (V9).
     pub(super) fn note_painted(&self) {
         let frame = self.frame_body.borrow();
-        let listed = self.view == View::Workspace && !self.timeline_active() && !self.covered();
         let mut painted = self.painted.borrow_mut();
-        if frame.reveal.room > 0 && self.block_actions_live() {
-            painted.receipts = self.blocks.receipts();
-        }
-        if !listed || frame.reveal.room == 0 {
+        self.blocks
+            .painted
+            .set(Some(frame.reveal.body.map(|b| b.0)));
+        painted.receipts = self.blocks.receipts;
+        painted.hidden = self.covered() && !self.timeline_active();
+        painted.listed = self.shows_list();
+        if !painted.listed || frame.reveal.room == 0 {
             return;
         }
-        // Rows that a pinned window left below it are new for the pane that goes on without the pin.
+        // Rows below a pinned window are new for the pane that goes on without the pin.
         let below = frame.reveal.pinned && frame.reveal.from_end > 0;
-        let next_row = if below {
-            painted.next_row
-        } else {
-            self.next_row
-        };
-        *painted = Painted {
-            at_end: self.body_scroll == 0,
-            size: self.drawn.get(),
-            doc: frame.doc_len,
-            from_end: frame.reveal.from_end,
-            room: frame.reveal.room,
-            owners: frame.reveal.owners.clone(),
-            order: frame.reveal.order,
-            next_row,
-            back: None,
-            receipts: painted.receipts,
-        };
+        if !below {
+            painted.next_row = self.next_row;
+        }
+        painted.at_end = self.body_scroll == 0;
+        painted.size = self.drawn.get();
+        painted.doc = frame.doc_len;
+        painted.list = frame.reveal.clone();
+        painted.back = None;
     }
 
     /// The end of the pane shows the first row of the block `id`, as if it was painted there before the row `next_row`.
     pub(super) fn block_at_end(&mut self, id: &str, next_row: u64) {
         *self.painted.get_mut() = Painted {
+            listed: true,
             at_end: true,
             size: self.drawn.get(),
             next_row,
-            receipts: self.blocks.receipts(),
+            receipts: self.blocks.receipts,
             back: Some(id.to_owned()),
             ..Painted::default()
         };
@@ -1375,8 +1353,7 @@ impl App {
         }
         let events = opening.and_then(|opening| opening.events);
         let window = if self.covered() {
-            // A fullscreen block is all there is to see. Of what was read under it one event stays, from which the page
-            // keys go on (T04PRE-R-452).
+            // Of what was read under a fullscreen block one event stays: the page keys go on from it (T04PRE-R-452).
             self.place_beneath().map(|place| Reading {
                 last: place.first,
                 ..place
@@ -1480,9 +1457,8 @@ impl App {
         let choices = tx.victims(admission);
         let choices = choices.take_while(|seq| !ends || Some(*seq) != keep);
         let choices = choices.filter(|seq| Some(*seq) != keep);
-        let mut choices = choices
-            .take(tx.entries.len().saturating_sub(least))
-            .peekable();
+        let leaving = tx.entries.len().saturating_sub(least);
+        let mut choices = choices.take(leaving).peekable();
         let mut beside = None;
         // A settled text without an echo here has no event to leave with. It leaves in its place among them, and after
         // all of them while older rows are read.
@@ -1926,19 +1902,15 @@ impl App {
 
     /// The reader's own way to the end of the pane.
     pub(super) fn return_to_end(&mut self) {
-        if self.body_scroll > 0 {
-            self.end_opening();
-        }
-        self.go_to_end();
+        self.step(Self::go_to_end);
     }
 
-    /// The same by a key of the reader, who leaves the window that was kept over the end as well.
+    /// The same by a key, which leaves the window that was kept over the end as well.
     pub(super) fn leave_for_end(&mut self) {
-        if self.place() > 0 {
-            self.end_opening();
-        }
-        self.go_to_end();
-        self.let_go = true;
+        self.step(|app| {
+            app.go_to_end();
+            app.let_go = true;
+        });
     }
 
     /// The newest event is not in the window.

@@ -538,8 +538,9 @@ struct Reveal {
     from_end: usize,
     /// Original offset when this frame revealed a clipped expansion.
     pinned_parent: Option<usize>,
-    /// Question rows above the window, consumed by a scroll before the document.
+    /// Question rows above the window, consumed by a scroll before the document, and the ones below it.
     question_overflow: usize,
+    question_below: usize,
     /// Rows above the dialogue (e.g. older input states) are not part
     /// of the distance to the oldest loaded Run event.
     before_dialogue: usize,
@@ -548,34 +549,38 @@ struct Reveal {
     /// The block whose notice this frame drew under its first row (S5AF2-R-200): a notice of another block is one row
     /// the next frame adds.
     noticed: Option<String>,
+    /// The selected open block's body in this window, and the row of the document after its page.
+    body: Option<(blocks::Shown, usize)>,
 }
 
-/// The last painted frame of the Workspace's list, and whether it was at the end of the pane: another view, a
-/// fullscreen block and a layout between two frames leave it as it is (T05-VIEW-1, ADR-041 decision 45).
+/// The last painted frame, the only witness of what the reader sees (V9, ADR-041 decision 45); [`blocks::Blocks`] has
+/// its rows of the open block. From `at_end` on it is the Workspace's list, as it was painted last (T05-VIEW-1).
 #[derive(Debug, Default)]
 struct Painted {
+    /// A fullscreen block was the main pane; the list was.
+    hidden: bool,
+    listed: bool,
     at_end: bool,
     size: (u16, u16),
     doc: usize,
-    from_end: usize,
-    room: usize,
-    owners: viewport::Owners,
-    order: Option<PageOrder>,
-    /// The rows of the transcript from this one on are new.
+    list: Reveal,
+    /// The rows of the transcript from this one on are new, and the receipts of copies after so many (V8a).
     next_row: u64,
-    /// This block has its first row in the window, whatever `owners` say: the pane went to its end for it, or a
-    /// renewed attachment brought it back.
-    back: Option<String>,
-    /// The receipts of copies up to this one were painted, in the list, in fullscreen or in the Focus (V8a).
     receipts: u64,
+    /// This block has its first row in the window: the pane went to its end for it, or a renewed attachment did.
+    back: Option<String>,
 }
 
 impl Painted {
     /// How many rows of the window were above the first one of the block `id`, when that was in it.
     fn above(&self, id: &str) -> Option<usize> {
-        let (first, _) = self.owners.bounds(id)?;
-        let start = self.doc.saturating_sub(self.from_end + self.room);
-        first.checked_sub(start).filter(|above| *above < self.room)
+        if self.back.as_deref() == Some(id) {
+            return Some(0);
+        }
+        let room = self.list.room;
+        let start = self.doc.saturating_sub(self.list.from_end + room);
+        let above = self.list.owners.bounds(id)?.0.checked_sub(start);
+        above.filter(|above| *above < room)
     }
 }
 
@@ -1013,11 +1018,18 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     };
     if reading {
         let frame = app.frame_body.borrow();
+        let seen = app.painted.borrow();
+        // The list goes on from its own frame when what covered it has left.
+        let (reveal, doc) = if !seen.listed && app.shows_list() {
+            (&seen.list, seen.doc)
+        } else {
+            (&frame.reveal, frame.doc_len)
+        };
         // A reflow or paging in older input states needs a new measure. For
         // appends the old cuts keep the document prefix in exactly its order.
-        if let Some(old) = frame.reveal.order
+        if let Some(old) = reveal.order
             && old.width == width
-            && frame.reveal.room == room
+            && reveal.room == room
             && (old.prefix, old.inputs, old.extra) == (p, i, extra)
         {
             pinned = selected_tail.is_some() && old.selected_tail == selected_tail;
@@ -1027,13 +1039,10 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
             if pinned {
                 // Keep the prior append offset even on a repaint. A fold
                 // still undoes the offset added by the preceding open.
-                offset = frame
-                    .reveal
-                    .from_end
-                    .saturating_sub(frame.doc_len.saturating_sub(doc_len));
+                offset = reveal.from_end.saturating_sub(doc.saturating_sub(doc_len));
                 if old.next_row != app.next_row {
                     appended_since = Some(old.next_row);
-                    growth = doc_len.saturating_sub(frame.doc_len);
+                    growth = doc_len.saturating_sub(doc);
                 }
             }
         }
@@ -1048,6 +1057,7 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     laid.reveal = Reveal {
         room,
         question_overflow,
+        question_below: q_from_end,
         order: reading.then_some(PageOrder {
             split,
             width,
@@ -1088,46 +1098,40 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
         growth = growth.min(appended);
     }
     let mut from_end = offset.saturating_add(growth).min(max_from_end);
-    // A growth that is no new row of the transcript moves the selected block's first row up to the top of the window,
-    // never out of it (V8, T05-VIEW-1).
+    // New rows are followed. Any other growth never moves the selected block's first row out of the window (V8). A pin
+    // holds it over the new rows that the document grew by; the rest of them moves it.
     let painted = app.painted.borrow();
-    let kept = (main && scroll_from_end == 0 && app.blocks.anchor().is_some())
-        .then(|| {
-            // The new rows, and how many of them move the window: a pin holds it over those the document grew by.
-            let new = app.rows_since(&laid.reveal.owners, painted.next_row);
-            let (new, moved) = if pinned {
-                (appended, appended - growth)
-            } else {
-                (new, new)
-            };
-            app.kept_block(&painted, moved).map(|id| (id, new == 0))
-        })
-        .flatten();
-    let receipt = kept.is_some_and(|(id, _)| app.blocks.receipt_since(id, painted.receipts));
-    // The window that would end `from_end` rows above the tail, with the block's first row in it. A block taller than
-    // the window that has a new receipt of the reader's own copy shows its end instead (V8a).
+    let (new, moved) = if pinned {
+        (appended, appended - growth)
+    } else {
+        (app.rows_since(&laid.reveal.owners, painted.next_row), 0)
+    };
+    let kept = app
+        .kept_block(&painted, moved)
+        .filter(|_| main && scroll_from_end == 0 && (pinned || new == 0));
+    let receipt = kept.is_some_and(|id| app.blocks.receipt_since(id, painted.receipts));
+    // A new receipt of the reader's own copy in a block taller than the window shows the block's end instead (V8a).
     let keep = |from_end: usize, owners: &viewport::Owners| {
-        let Some((first, last)) = kept.and_then(|(id, _)| owners.bounds(id)) else {
+        let Some((first, last)) = kept.and_then(|id| owners.bounds(id)) else {
             return from_end;
         };
         let below = doc_len - last - 1;
         if receipt && last + 1 - first > room && (pinned || below < room) {
-            // The pane that follows its end goes on doing so; the pin holds the new rows below.
             return if pinned { below } else { 0 };
         }
         from_end.max(max_from_end.saturating_sub(first))
     };
-    if let Some((_, still)) = kept {
+    if kept.is_some() {
         // Nothing new came: the window goes on from where it was painted.
-        if still {
+        if new == 0 {
             let shrunk = painted.doc.saturating_sub(doc_len);
-            let before = painted.from_end.saturating_sub(shrunk);
+            let before = painted.list.from_end.saturating_sub(shrunk);
             from_end = from_end.max(before).min(max_from_end);
         }
         // What was painted above and below the block stays in that order around it.
         if keep(from_end, &laid.reveal.owners) > 0
-            && let Some(old) = painted.order
-            && painted.room == room
+            && let Some(old) = painted.list.order
+            && painted.list.room == room
             && (old.width, old.prefix, old.inputs, old.extra) == (width, p, i, extra)
             && let Some(order) = &mut laid.reveal.order
         {
@@ -1159,6 +1163,14 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     laid.reveal.from_end = keep(laid.reveal.from_end, &laid.reveal.owners);
     let end = doc_len.saturating_sub(laid.reveal.from_end);
     let start = end.saturating_sub(room);
+    if let Some(id) = app.blocks.anchored().filter(|_| !app.timeline_active()) {
+        // The open text of the latest exchange is in rows of its own under the document, all in the pane.
+        let held = exchange.as_ref().and_then(|e| e.id.as_ref()) == Some(&id);
+        let own = laid.reveal.owners.bounds(&id);
+        if own.is_some() || held && !summarized {
+            laid.reveal.body = app.blocks.cut(width, own, start..end);
+        }
+    }
     // Prefer the previous page when following the tail. Near the beginning
     // use the remaining prefetch allowance below the viewport instead.
     let above = start.min(room);
@@ -2398,8 +2410,7 @@ pub struct App {
     pub(super) focus_seek: Option<crate::focus::Seek>,
     // A split Focus pane has its own height, wrap points and distance from the tail.
     focus_scroll: usize,
-    /// The page that came under a fullscreen block and what it is a page of: the place the Focus shares with the
-    /// transcript's pane goes to it when the Focus is seen again (M3).
+    /// The page that came under a fullscreen block, and of what: the Focus goes to it when it is seen again (M3).
     focus_wants: Option<(crate::focus::FocusQuery, crate::focus::Seek)>,
     focus_room: std::cell::Cell<Option<(usize, usize)>>,
     /// The agent whose roles the open Focus picker lists.
@@ -4194,12 +4205,10 @@ impl App {
             (Some(i), false) => ids.get(i.saturating_sub(1)),
         };
         if let Some(id) = next.cloned() {
-            let before = self.place();
-            self.select_block(&id);
-            self.reveal_block(&id);
-            if self.place() != before {
-                self.end_opening();
-            }
+            self.step(|app| {
+                app.select_block(&id);
+                app.reveal_block(&id);
+            });
         }
     }
 
@@ -5328,33 +5337,63 @@ impl App {
         None
     }
 
-    /// Page toward older rows when `older` is set, otherwise toward the tail. A step that moves the place ends what the
-    /// opening of a block protects.
+    /// Page toward older rows when `older` is set, otherwise toward the tail.
     fn scroll_body(&mut self, older: bool) {
         let max = self.frame_body.borrow().scroll_max;
-        if self.page_step(older, max) {
-            self.end_opening();
+        self.step(|app| app.page_step(older, max));
+    }
+
+    /// Did it move (P4')? The window of the pane: rows above the tail, and rows of a question below it.
+    fn seen(&self) -> (usize, usize) {
+        match self.history_layout() {
+            Some(pane) => (pane.reveal.from_end, pane.reveal.question_below),
+            None if self.place_beneath().is_some() => (usize::MAX, usize::MAX),
+            // The Timeline shares the place. The end is one place.
+            None => (self.body_scroll, self.scroll_doc * self.body_scroll.min(1)),
         }
     }
 
-    /// The place the reader has in the pane, in rows above its tail: every step starts from here, and moved when this
-    /// changed.
-    fn place(&self) -> usize {
-        let frame = self.frame_body.borrow();
-        let shown = frame.reveal.from_end + frame.reveal.question_overflow;
-        if self.view == View::Workspace
-            && !self.timeline_active()
-            && self.body_scroll == 0
-            && !self.let_go
-        {
-            // The window that was kept over the end is what the reader pages from (V8).
-            let painted = self.painted.borrow();
-            if painted.at_end && painted.from_end > 0 {
-                return painted.from_end + frame.reveal.question_overflow;
+    /// One whole step of the reader: when it moved the window, what the opening of a block protects ends.
+    fn step(&mut self, act: impl FnOnce(&mut Self)) {
+        let before = self.seen();
+        act(self);
+        if self.seen() != before {
+            self.end_opening();
+            self.blocks.layout_revision += 1;
+        }
+    }
+
+    /// A key of the open block, false when it is the list's. Away from the end of the pane the window's place stays,
+    /// however long the page is now; after End (`last`) the body's last row is in the window.
+    fn block_key(&mut self, last: bool, key: impl FnOnce(&mut blocks::Blocks) -> bool) -> bool {
+        let end = |pane: &Laid| pane.doc_len.saturating_sub(pane.reveal.from_end);
+        let before = self.history_layout().filter(|_| self.place() > 0);
+        if !key(&mut self.blocks) {
+            return false;
+        }
+        if let Some((was, pane)) = before.zip(self.history_layout()) {
+            let row = match pane.reveal.body {
+                Some((shown, own)) if last && !shown.ended() => own,
+                _ if self.body_scroll > 0 => end(&was),
+                _ => end(&pane),
+            };
+            if row != end(&pane) {
+                self.body_scroll = pane.doc_len.saturating_sub(row) + pane.reveal.question_overflow;
+                self.scroll_doc = pane.doc_len;
+                self.let_go |= self.body_scroll == 0;
             }
         }
-        if self.covered() {
-            return self.body_scroll;
+        true
+    }
+
+    /// The place the reader has in the pane, in rows above its tail, also in a window kept over the end (V8).
+    fn place(&self) -> usize {
+        let frame = self.frame_body.borrow();
+        let painted = self.painted.borrow();
+        let list = self.view == View::Workspace && !self.timeline_active();
+        let held = painted.at_end && painted.list.from_end > 0 && !self.let_go;
+        if list && held && self.body_scroll == 0 {
+            return painted.list.from_end + frame.reveal.question_overflow;
         }
         // Keys can repeat before the next draw, so the step accumulates on the stored offset.
         // Lines appended since that offset was recorded are added first; otherwise a page already
@@ -5375,19 +5414,19 @@ impl App {
                     .order
                     .is_some_and(|o| o.selected_tail == Some(self.scroll_doc)))
         {
-            shown
+            frame.reveal.from_end + frame.reveal.question_overflow
         } else {
             current
         }
     }
 
-    /// One page of at most `max` rows above the tail, and whether it moved the place. It ends nothing: that is its
-    /// caller's, once for a whole step (M1). A block that covers the pane has its own pages.
-    ///
+    /// One page of at most `max` rows above the tail; what it ends is its caller's (M1). A pane that the last frame hid
+    /// does not move, the Focus beside it does (P3).
     /// The page and the bound are the last frame's layout. Nothing here measures width.
-    fn page_step(&mut self, older: bool, max: usize) -> bool {
-        if self.covered() {
-            return false;
+    fn page_step(&mut self, older: bool, max: usize) {
+        let hidden = self.painted.borrow().hidden;
+        if hidden && !(self.view == View::Focus && self.focus_room.get().is_some()) {
+            return;
         }
         let current = self.place();
         let frame = self.frame_body.borrow();
@@ -5418,15 +5457,13 @@ impl App {
         } else {
             next
         };
-        let moved = next != current;
         let at_end = next == 0 && self.view == View::Workspace && !self.timeline_active();
-        // A page that moves nothing in a pane that shares the place leaves it as the list recorded it. In the list the
-        // end is the end, also when what was recorded lies above a document that is shorter now.
-        if moved || at_end || self.body_scroll == 0 {
+        // Another pane that shares the place and moved nothing leaves it as the list recorded it.
+        if !hidden && (next != current || at_end || self.body_scroll == 0) {
             self.body_scroll = next;
             self.scroll_doc = doc;
         }
-        self.let_go |= at_end && !older;
+        self.let_go |= at_end && !older && !hidden;
         let near_edge = if older {
             max.saturating_sub(next).saturating_sub(leading) <= page * 2
         } else {
@@ -5481,7 +5518,6 @@ impl App {
                 cursor,
             });
         }
-        moved
     }
 
     /// A key while the selector is open: Up and Down choose, Enter attaches the run chosen, Esc closes the selector (or
@@ -5709,7 +5745,7 @@ impl App {
                     && self.blocks.anchored().is_some_and(|id| {
                         self.hit(event.column, event.row) == click::Target::Block(id)
                     });
-                if !(over_selected && self.blocks.page(!older)) {
+                if !(over_selected && self.block_key(false, |blocks| blocks.page(!older))) {
                     self.scroll_body(older);
                 }
             }
@@ -6341,7 +6377,8 @@ impl App {
             session_filter: false,
         });
         self.focus_view = None;
-        self.open_focus();
+        self.focus_wants = None;
+        self.request_focus_read();
     }
 
     fn unresolved_focus(&self, target: &FocusTarget) -> bool {
@@ -6392,12 +6429,6 @@ impl App {
         }
     }
 
-    /// The reader opens the Focus: no page that came before waits for it.
-    fn open_focus(&mut self) {
-        self.focus_wants = None;
-        self.request_focus_read();
-    }
-
     fn request_focus_read(&mut self) {
         self.focus_seek = None;
         self.focus_scroll = 0;
@@ -6427,7 +6458,6 @@ impl App {
             if self.focus_room.get().is_some() {
                 self.focus_scroll = if edge.older { 0 } else { usize::MAX };
             } else if self.covered() {
-                // Nobody sees the Focus: only its own data changes now.
                 self.focus_wants = Some((query.clone(), edge.clone()));
             } else {
                 self.place_focus(query, edge);
@@ -6436,8 +6466,7 @@ impl App {
         self.apply_focus_view(query, view);
     }
 
-    /// The Focus alone in the pane goes to the row its page was asked for, while it shows what that is a page of. The
-    /// transcript's pane shares this place.
+    /// The Focus alone in the pane goes to its page, while it shows what that is a page of.
     fn place_focus(&mut self, query: &crate::focus::FocusQuery, edge: &crate::focus::Seek) {
         let shown = self.view == View::Focus && self.focus_room.get().is_none();
         if !shown || self.focus_query().as_ref() != Some(query) {
@@ -6783,7 +6812,8 @@ impl App {
                 } else {
                     self.focus_at = None;
                     self.pop_layer(Layer::Focus);
-                    self.open_focus();
+                    self.focus_wants = None;
+                    self.request_focus_read();
                 }
             }
             Action::Split => self.split = true,
@@ -6813,7 +6843,8 @@ impl App {
                     self.focus_at = None;
                     self.pop_layer(Layer::Focus);
                     self.focus_view = None;
-                    self.open_focus();
+                    self.focus_wants = None;
+                    self.request_focus_read();
                 } else {
                     self.focus_at = Some(0);
                     self.push_layer(Layer::Focus);
@@ -7620,7 +7651,7 @@ impl App {
             .to_vec(),
         };
         let main = areas[0];
-        let laid = self.pane_lines(
+        let mut laid = self.pane_lines(
             panes == 1,
             usize::from(main.width),
             usize::from(main.height),
@@ -7646,6 +7677,7 @@ impl App {
             );
             self.focus_room
                 .set(Some((detail_lines.page.max(1), detail_lines.scroll_max)));
+            laid.reveal.body = detail_lines.reveal.body.or(laid.reveal.body);
             hits.extend(hit_rows(detail, &detail_lines.owners));
             extras.push((detail, detail_lines.lines));
         }
@@ -7721,13 +7753,13 @@ impl App {
         let mut planned = self.plan_frame(area);
         planned.reveal.noticed = self.blocks.notice_named().map(str::to_owned);
         *self.frame_body.borrow_mut() = planned;
-        self.note_painted();
         let class = self.frame_body.borrow().class;
         match class {
             FrameClass::Tiny => self.paint_tiny(frame),
             FrameClass::Compact => self.paint_compact(frame),
             FrameClass::Standard => self.paint_standard(frame),
         }
+        self.note_painted();
     }
 
     /// The top bar's and the status line's word for the connection (M4-T05 S5a-2).

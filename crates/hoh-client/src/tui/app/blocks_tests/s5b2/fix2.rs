@@ -109,6 +109,7 @@ fn view1_stop1_end_is_the_blocks_until_its_last_page_is_shown() {
     assert_eq!(blocks.in_flight(), 1);
     assert!(blocks.end(), "still read");
     drain(&mut blocks, "End");
+    let _ = blocks.rows("big", ROOM);
     assert!(!blocks.end(), "it is shown");
     assert!(blocks.jump(false));
     drain(&mut blocks, "Home");
@@ -131,6 +132,7 @@ fn view1_stop1_end_is_the_blocks_while_its_last_page_waits_for_a_slot() {
     assert!(blocks.has_body("big"), "the page shown before");
     assert!(blocks.end(), "still waits");
     drain(&mut blocks, "all of them");
+    let _ = blocks.rows("big", ROOM);
     assert!(!blocks.end(), "it is shown");
 }
 
