@@ -283,7 +283,11 @@ class RequiredListTest(unittest.TestCase):
         keys = re.search(r"TIMELINE_KEYS: .*?= &\[\n(.*?)\n\];", text, re.S)
         entries = re.findall(r"^    \(", keys[1], re.M) if keys else []
         ours = [name for name in self.required["cases"] if name.startswith("test-016-01/timeline/key-")]
-        self.assertEqual(len(ours), len(entries))
+        # The range's two keys have a scene of their own behind the table (AC-013-01).
+        own = re.findall(r'walk\.entry\("(key-\w)"\)', text)
+        self.assertEqual(own, ["key-g", "key-G"])
+        self.assertLess({f"test-016-01/timeline/{key}" for key in own}, set(ours))
+        self.assertEqual(len(ours), len(entries) + len(own))
 
     def test_the_two_copies_of_the_recorder_are_one(self) -> None:
         ours = (TREE / "keyboard/evidence.rs").read_bytes()

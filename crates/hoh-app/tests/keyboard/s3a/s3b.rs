@@ -1685,13 +1685,15 @@ pub(crate) fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mou
     }
     // Q3: the fixed range keys in this same Project. Escape must leave
     // every cell alone. Exclude the newest row, then bring it back.
+    let entry = walk.entry("key-g")?;
+    evidence::input("range: after_seq 0, before_seq and watermark the newest seq");
     let (count, screen) = timeline_frame(&mut walk.client, "g (before)", minimum)?;
     let before = timeline_observable(&screen);
     let newest = timeline_header(&before).ok_or("Project header")?;
     let posts = walk.client.posts()?.len();
     let commands = fixture.command_rows()?.len();
     walk.key(b"g")?;
-    let dialog = walk.screen("timeline-g")?;
+    let dialog = walk.screen()?;
     for field in ["大于 seq", "小于 seq", "截至水位"] {
         assert!(dialog.contains(field), "g: {dialog}");
     }
@@ -1709,12 +1711,17 @@ pub(crate) fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mou
     assert!(visible_events(&before).contains(&newest));
     assert!(!visible_events(&after).contains(&newest));
     assert!(!visible_events(&after).is_empty());
-    walk.keep("timeline-range", &limited);
-    walk.records.push(json!({
+    assert_eq!(walk.client.posts()?.len(), posts);
+    assert_eq!(fixture.command_rows()?.len(), commands);
+    let record = json!({
         "id":"timeline key g", "via":"key g, Esc, g, fields, Enter",
         "state":"Timeline view", "observable":"range and Project rows",
-        "before":before, "dialog":dialog, "after":after, "effect":true
-    }));
+        "before":before, "dialog":dialog, "after":after, "effect":true,
+        "posts":[], "commands":[]
+    });
+    walk.close_entry(entry, record)?;
+    let entry = walk.entry("key-G")?;
+    evidence::input("the range set by g");
     walk.key(b"G")?;
     let (_, restored) = timeline_frame(&mut walk.client, "G", count + 1)?;
     let whole = timeline_observable(&restored);
@@ -1722,11 +1729,12 @@ pub(crate) fn test_016_01_keyboard_traversal_timeline_keys_no_colour_sgr_and_mou
     assert!(!whole.contains("范围 >"));
     assert_eq!(walk.client.posts()?.len(), posts);
     assert_eq!(fixture.command_rows()?.len(), commands);
-    walk.keep("timeline-G", &restored);
-    walk.records.push(json!({
+    let record = json!({
         "id":"timeline key G", "via":"key G", "state":"Timeline view",
-        "observable":"range and Project rows", "before":after, "after":whole, "effect":true
-    }));
+        "observable":"range and Project rows", "before":after, "after":whole, "effect":true,
+        "posts":[], "commands":[]
+    });
+    walk.close_entry(entry, record)?;
     walk.client.send(b"\x03")?;
     let menu = walk.screen()?;
     wrong_if!(
