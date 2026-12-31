@@ -5284,7 +5284,7 @@ impl Blocks {
             let drawn = Drawn {
                 start,
                 width,
-                rows: room.rows.max(1),
+                rows: shown.len(),
                 next,
             };
             self.drawn.set(Some((fact.seq, drawn)));
