@@ -918,6 +918,9 @@ fn m4t04_pre_flk118_obs_the_place_is_back_when_the_covering_block_is_lost() -> R
     app.event(&object);
     arrive(&mut app, 202, 240);
     let _ = screen(&app, 120, 30);
+    // The selected block stays while the keys are in the list (ADR-041 decision 45): End leads to the end of the list.
+    assert_eq!(app.key(key(KeyCode::End)), None);
+    let _ = screen(&app, 120, 30);
     assert_eq!(app.key(key(KeyCode::PageUp)), None);
     app.blocks.select("b201");
     let read = body_rows(&screen(&app, 120, 30));

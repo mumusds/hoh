@@ -3650,6 +3650,36 @@ fn view1_r750_the_keys_in_the_list_keep_the_first_row_over_events_that_were_seen
     reviewed(&THREE, &left, RULES[2]);
 }
 
+/// The same in a window of events that is full: each new one takes an old one out, so the document does not grow.
+#[test]
+fn view1_r750_a_full_window_keeps_the_first_row_as_well() {
+    let mut wrong = Vec::new();
+    for keys in [true, false] {
+        for (many, each) in [(12, 1), (12, 12), (30, 1), (30, 30)] {
+            let mut model = Model::bytes(false);
+            model.size = (95, 17);
+            model.app.set_transcript_capacity(48);
+            rows(&mut model, 70);
+            let id = id_of(&lines(&mut model, "tower"));
+            rows(&mut model, 4);
+            model.draw();
+            press(&mut model.app, &id);
+            if keys {
+                model.app.key(key(KeyCode::Tab));
+            }
+            assert!(first(&model, &id).is_some());
+            for _ in 0..many / each {
+                rows(&mut model, each);
+                model.draw();
+            }
+            if (first(&model, &id).is_some(), newest(&model)) != (keys, !keys) {
+                wrong.push(format!("{keys}, {many} by {each}:\n{}", text(&model)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
 /// R-751: Tab and an event in one frame or in two, another size while the keys are in the list, the body in the frame of
 /// that size or in the next one: back in the editor the pane ends at the end, on one screen.
 #[test]

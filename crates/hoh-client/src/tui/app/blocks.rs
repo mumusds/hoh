@@ -1355,6 +1355,8 @@ pub(crate) struct Blocks {
     /// The selected block's page as it was laid out last (rule 4), and as the last frame painted it, once one did.
     laid: std::cell::Cell<Option<Shown>>,
     pub(super) painted: std::cell::Cell<Option<Option<Shown>>>,
+    /// The rows seen of the last page that filled its room or the pane, for this fact, pane and geometry.
+    stride: std::cell::Cell<Option<(PageOf, usize)>>,
     /// Only display paging may resume inside an ASCII expansion.
     continuation: Option<(u64, Offset)>,
     /// The window of the selected block follows the search's current match until a page step moves it.
@@ -1930,6 +1932,9 @@ fn row_window(body: &str, width: usize, upto: Offset, keep: usize) -> (VecDeque<
     (window, last)
 }
 
+/// What a page's rows were seen of: the fact's seq, whether fullscreen, and the geometry.
+type PageOf = (u64, bool, (usize, usize));
+
 /// The page of the selected open block's body as a pane laid it out, cut to the rows that a frame painted (V9).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Shown {
@@ -2010,6 +2015,7 @@ impl Blocks {
             settled,
             laid: std::cell::Cell::new(None),
             painted: std::cell::Cell::new(None),
+            stride: std::cell::Cell::new(None),
             continuation: None,
             follow_match: false,
             notice: None,
@@ -2917,10 +2923,12 @@ impl Blocks {
         let Some(id) = self.anchored() else {
             return false;
         };
-        if !(self.is_expanded(&id) || self.fullscreen() == Some(id.as_str())) {
+        let full = self.fullscreen() == Some(id.as_str());
+        if !(full || self.is_expanded(&id)) {
             return false;
         }
         self.follow_match = false;
+        self.stride(self.facts.get(&id).map_or(0, |f| f.seq), full);
         if self.big(&id) {
             let len = self.facts.get(&id).map_or(0, Fact::body_len);
             let (base, at) = if last {
@@ -2965,6 +2973,20 @@ impl Blocks {
         let seq = self.facts.get(&self.anchor()?.block_id)?.seq;
         let page = self.painted.get().unwrap_or_else(|| self.laid.get());
         page.filter(|page| page.seq == seq)
+    }
+
+    /// The rows PageUp goes back: a short last page is no measure of a page (T04GA-F1-001), nor is the room a page is laid
+    /// out in where the pane cuts it (R-651). None until a page was seen that filled either.
+    fn stride(&self, seq: u64, full: bool) -> Option<usize> {
+        let here = (seq, full, self.geometry());
+        let fills = |s: &Shown| s.rows > 0 && (s.above + s.below > 0 || s.rows >= here.2.1);
+        if let Some(seen) = self.page_seen().filter(fills) {
+            self.stride.set(Some((here, seen.rows)));
+        }
+        self.stride
+            .get()
+            .filter(|(of, _)| *of == here)
+            .map(|(_, rows)| rows)
     }
 
     /// The rows of a body's last page: where the pane cut the end of the page off, the ones up to there.
@@ -4671,6 +4693,7 @@ impl Blocks {
         // Of a page that no frame showed a row of, all of it counts.
         let seen = self.page_seen().filter(|s| s.rows > 0);
         let Shown { above, rows, .. } = seen.unwrap_or(page);
+        let back = self.stride(seq, full).unwrap_or(rows).max(rows);
         let width = self.geometry().0;
         let start = self.page_start(&id, seq);
         let rest = &body[byte_offset_for_grapheme(body, start.at)..];
@@ -4709,7 +4732,7 @@ impl Blocks {
             next.min(window.front().copied().unwrap_or_default())
                 .max(start)
         } else {
-            let (window, _) = row_window(body, width, start, rows.max(1) + 1);
+            let (window, _) = row_window(body, width, start, back.max(1) + 1);
             window.front().copied().unwrap_or_default()
         };
         self.follow_match = false;
