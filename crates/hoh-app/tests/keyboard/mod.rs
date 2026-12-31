@@ -854,7 +854,13 @@ impl Client {
         let end = Instant::now() + WAIT;
         loop {
             let keys = self.decoded()?;
-            if keys.len() > before {
+            let read = keys.len() > before;
+            // Told on every look, the first one too: a record's count must not hang on the machine's speed.
+            assert!(
+                read || Instant::now() < end,
+                "decoded key observation timed out"
+            );
+            if read {
                 assert_eq!(
                     keys[before],
                     json!({"code":code,"modifiers":modifiers}),
@@ -862,7 +868,6 @@ impl Client {
                 );
                 return Ok(());
             }
-            assert!(Instant::now() < end, "decoded key observation timed out");
             std::thread::yield_now();
         }
     }
@@ -1464,13 +1469,14 @@ pub(crate) fn s1_keyboard_ctrl_c_clear_and_choices() -> R {
         }
         let end = Instant::now() + WAIT;
         loop {
-            if c.child.0.try_wait()?.is_some() || !c.command_log()?.is_empty() {
-                break;
-            }
+            let done = c.child.0.try_wait()?.is_some() || !c.command_log()?.is_empty();
             assert!(
-                Instant::now() < end,
+                done || Instant::now() < end,
                 "menu produced neither exit nor control"
             );
+            if done {
+                break;
+            }
             std::thread::yield_now();
         }
         if let Some(kind) = kind {
@@ -1488,8 +1494,15 @@ pub(crate) fn s1_keyboard_ctrl_c_clear_and_choices() -> R {
                 "exactly the selected control queued"
             );
             let end = Instant::now() + WAIT;
-            while f.command_rows()?.len() == f.commands.len() {
-                assert!(Instant::now() < end, "queued control never reached host");
+            loop {
+                let reached = f.command_rows()?.len() != f.commands.len();
+                assert!(
+                    reached || Instant::now() < end,
+                    "queued control never reached host"
+                );
+                if reached {
+                    break;
+                }
                 std::thread::yield_now();
             }
             c.pty.wait_for(&format!("{kind} 已受理"), 0, WAIT)?;

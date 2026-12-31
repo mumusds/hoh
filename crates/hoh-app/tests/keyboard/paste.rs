@@ -337,13 +337,14 @@ pub(crate) fn s5_unfinished_paste_then_signal_exits_without_sending() -> R {
             let end = Instant::now() + WAIT;
             loop {
                 let held = held_since(&c, from)?;
-                if held.iter().any(|&h| h > 0) && held.last() == Some(&0) {
-                    break;
-                }
+                let dropped = held.iter().any(|&h| h > 0) && held.last() == Some(&0);
                 assert!(
-                    Instant::now() < end,
+                    dropped || Instant::now() < end,
                     "{label}: the over-limit paste was not dropped"
                 );
+                if dropped {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
             transport::wait_app_queue_empty(c.app_pid, WAIT)?;

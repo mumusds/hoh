@@ -205,13 +205,17 @@ pub(crate) fn s3_malformed_sgr_is_bounded_in_bytes_and_time() -> R {
     super::until(read + Duration::from_millis(600));
     c.raw(b";5Mx")?;
     let end = Instant::now() + WAIT;
-    while !c.draft()?.ends_with(";5Mx") {
+    loop {
+        let dropped = c.draft()?.ends_with(";5Mx");
         assert!(
-            Instant::now() < end,
+            dropped || Instant::now() < end,
             "the trickled report was not dropped at its deadline: draft {:?}, mouse {:?}",
             c.draft()?,
             c.mice()?
         );
+        if dropped {
+            break;
+        }
         std::thread::yield_now();
     }
     c.fence()?;
@@ -274,13 +278,17 @@ pub(crate) fn s3_fix1_a_report_split_right_after_esc_bracket_forms_no_event_afte
     c.raw(b"00;5Mx")?;
     let last = read.elapsed();
     let end = Instant::now() + WAIT;
-    while !c.draft()?.ends_with('x') {
+    loop {
+        let settled = c.draft()?.ends_with('x');
         assert!(
-            Instant::now() < end,
+            settled || Instant::now() < end,
             "draft {:?}, events {:?}",
             c.draft()?,
             c.events_since(at)?
         );
+        if settled {
+            break;
+        }
         std::thread::yield_now();
     }
     c.fence()?;

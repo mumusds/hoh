@@ -284,10 +284,18 @@ class RequiredListTest(unittest.TestCase):
         entries = re.findall(r"^    \(", keys[1], re.M) if keys else []
         ours = [name for name in self.required["cases"] if name.startswith("test-016-01/timeline/key-")]
         # The range's two keys have a scene of their own behind the table (AC-013-01).
-        own = re.findall(r'walk\.entry\("(key-\w)"\)', text)
+        own = re.findall(r'walk\.entry\("(key-[^"]+)"\)', text)
         self.assertEqual(own, ["key-g", "key-G"])
         self.assertLess({f"test-016-01/timeline/{key}" for key in own}, set(ours))
         self.assertEqual(len(ours), len(entries) + len(own))
+
+    def test_a_wait_tells_its_limit_on_every_look(self) -> None:
+        """T07AU-R-200: the list's counts hold a wait's limit; told only when the first look came too early, a quick
+        answer would leave a record one short."""
+        for path in sorted((TREE / "keyboard").rglob("*.rs")):
+            text = path.read_text(encoding="utf-8")
+            only_late = re.findall(r"\bassert!\(\s*(?:std::time::)?Instant::now\(\) < .*", text)
+            self.assertEqual(only_late, [], path.name)
 
     def test_the_two_copies_of_the_recorder_are_one(self) -> None:
         ours = (TREE / "keyboard/evidence.rs").read_bytes()
