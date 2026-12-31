@@ -3334,6 +3334,12 @@ impl Told {
         self.has(&format!("#{} run.mode_changed", self.model.log.len()))
     }
 
+    /// The last row of the list on the screen, above the text of the last exchange.
+    fn foot(&self) -> Option<String> {
+        let text = self.screen.iter().position(|row| row.contains("你："))?;
+        self.screen.get(text.checked_sub(1)?).cloned()
+    }
+
     /// A press on the first row or a line of the block, when the last frame shows one: it is selected again.
     fn clicks(&mut self) {
         let frame = self.model.app.frame_body.borrow();
@@ -3381,7 +3387,7 @@ impl Told {
     fn ends(&mut self) -> Result<(), String> {
         self.frame()?;
         let (own, last) = (self.id == self.grows, self.has("tower 59"));
-        let held = !self.newest();
+        let (held, foot) = (!self.newest(), self.foot());
         self.model.app.key(key(KeyCode::End));
         self.model.app.poll_blocks();
         if !self.keys || own && !self.late || !own && !held {
@@ -3389,9 +3395,11 @@ impl Told {
         }
         self.screen = self.model.draw();
         if own && !last {
-            // The block's: the list stands at its end when that is there too, or the first row, for which it is held.
+            // The block's: the list stands at its end when that is there too, or the first row, for which it is held. A
+            // window that was pinned above a new event keeps its last row.
             let first = self.has(&format!("#{} public.message", self.seq));
-            if !self.has("tower 59") || !self.newest() && !first {
+            let stays = held && foot.is_some() && self.foot() == foot;
+            if !self.has("tower 59") || !self.newest() && !first && !stays {
                 return Err(format!(
                     "End, not its last line:\n{}",
                     self.screen.join("\n")
@@ -3619,6 +3627,8 @@ fn view1_table_the_reader_went_to_the_end_of_the_list() {
     let below = [SCENES[1]];
     reviewed(&below, &["q.b.e.n.b"], RULES[5]);
     reviewed(&own, &["q.b.e.e.q", "qnb.e.eq.r", "q.b.ee.q.t"], RULES[3]);
+    // The first row had left before a new event came under the pinned window: the block's End moves neither.
+    reviewed(&own[..1], &["bqzne", "qbzne", "bqzn.e"], RULES[6]);
     reviewed(&below, &["q.b.e.q", "q.n.e.q.b", "qnb.eq.r"], RULES[3]);
     reviewed(&below, &["q.n.e.c.b", "q.n.e.c.q.q.b"], RULES[1]);
     reviewed(
