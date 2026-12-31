@@ -1420,8 +1420,8 @@ fn deliver_input(app: &mut App, exchange_id: &str, sent: Option<Sent>) {
     );
 }
 
-/// Record a SetMode the worker already submitted. A stale `expected_revision` is one refusal and does not
-/// submit again (AC-010-02). `None` means there was no attached run.
+/// Record a SetMode the worker already submitted, and take in the answer it read (`run`). A stale `expected_revision` is
+/// one refusal and does not submit again (AC-010-02). `None` means there was no attached run.
 fn set_mode(
     app: &mut App,
     conn: &Conn,
@@ -1437,16 +1437,14 @@ fn set_mode(
         );
         return;
     };
+    if let Some(run) = run.as_ref() {
+        take_run(app, conn, run);
+    }
     match result {
-        Ok(_) => {
-            if let Some(run) = run.as_ref() {
-                take_run(app, conn, run);
-            }
-            app.outcome(
-                exchange_id,
-                Outcome::answer(format!("SetMode {mode} 已受理")),
-            );
-        }
+        Ok(_) => app.outcome(
+            exchange_id,
+            Outcome::answer(format!("SetMode {mode} 已受理")),
+        ),
         Err(f) if f.is_unknown() => {
             app.outcome(exchange_id, Outcome::error("未能确认", f.message));
         }
@@ -1614,13 +1612,27 @@ fn execute(job: worker::Job) -> worker::Effect {
         }
         worker::Work::Bound(Request::SetMode(mode)) => {
             let mode = mode.clone();
-            let result = submit_set_mode(&port, &job.endpoint.run_id, &mode);
-            let run = if result.is_ok() {
-                port.run().ok().flatten()
-            } else {
-                None
-            };
-            worker::Done::SetMode { mode, result, run }
+            let result = run_of(&port).and_then(|run| {
+                let revision = run["revision"].as_i64().unwrap_or_default();
+                submit_set_mode(&port, &job.endpoint.run_id, &mode, revision)
+            });
+            set_mode_done(&port, mode, result, None)
+        }
+        worker::Work::NextMode(cycle) => {
+            // One read decides both what is asked for and the revision it is asked at; no second try.
+            let read = run_of(&port);
+            let next = read.as_ref().map_err(Clone::clone).and_then(|run| {
+                app::next_mode_of(cycle, run)
+                    .zip(run["revision"].as_i64())
+                    .ok_or_else(|| Failure::unreachable("read failed"))
+            });
+            let mode = next
+                .as_ref()
+                .map_or(String::new(), |(mode, _)| mode.clone());
+            let result = next.and_then(|(mode, revision)| {
+                submit_set_mode(&port, &job.endpoint.run_id, &mode, revision)
+            });
+            set_mode_done(&port, mode, result, read.ok())
         }
         worker::Work::Bound(Request::Input(text)) => worker::Done::Input(input_to(
             &port,
@@ -1750,11 +1762,30 @@ fn debug_worker_panic() {
     }
 }
 
-fn submit_set_mode(port: &impl Port, run_id: &str, mode: &str) -> Result<Value, Failure> {
-    let run = port
-        .run()?
-        .ok_or_else(|| Failure::unreachable("Run 不存在"))?;
-    let revision = debug_setmode_revision(run["revision"].as_i64().unwrap_or_default());
+fn run_of(port: &impl Port) -> Result<Value, Failure> {
+    port.run()?
+        .ok_or_else(|| Failure::unreachable("Run 不存在"))
+}
+
+/// What became of a SetMode, with the newest answer: the one read after its 202, else the one it was decided on.
+fn set_mode_done(
+    port: &impl Port,
+    mode: String,
+    result: Result<Value, Failure>,
+    read: Option<Value>,
+) -> worker::Done {
+    let after = result.is_ok().then(|| port.run().ok().flatten()).flatten();
+    let run = after.or(read);
+    worker::Done::SetMode { mode, result, run }
+}
+
+fn submit_set_mode(
+    port: &impl Port,
+    run_id: &str,
+    mode: &str,
+    revision: i64,
+) -> Result<Value, Failure> {
+    let revision = debug_setmode_revision(revision);
     trace_command("SetMode");
     port.submit(json!({
         "expected_revision": revision,
@@ -1858,7 +1889,7 @@ fn apply_effect(app: &mut App, conn: &Conn, link: &mut Option<Link>, effect: wor
                     line: format!("输入{line}"),
                 },
             ),
-            worker::Work::Bound(_) => {
+            worker::Work::Bound(_) | worker::Work::NextMode(_) => {
                 app.outcome(&exchange_id, Outcome::error("未能确认", line));
             }
         }
@@ -1887,6 +1918,11 @@ fn apply_effect(app: &mut App, conn: &Conn, link: &mut Option<Link>, effect: wor
                 return;
             }
             control(app, &kind, line);
+        }
+        worker::Work::NextMode(_) => {
+            if let worker::Done::SetMode { mode, result, run } = effect.done {
+                set_mode(app, conn, &exchange_id, &mode, Some(result), run);
+            }
         }
         worker::Work::Bound(request) => match (request, effect.done) {
             (Request::Start { .. }, worker::Done::Start(result)) => {
@@ -1974,23 +2010,6 @@ fn dispatch_one(
             Some(command_id),
         );
     }
-    if matches!(request, Request::CycleMode) {
-        let Some(current) = link.as_ref() else {
-            set_mode(app, conn, &exchange_id, "", None, None);
-            return false;
-        };
-        if let Ok(Some(run)) = current.run() {
-            take_run(app, conn, &run);
-        }
-        let mode = app.next_mode();
-        let endpoint = endpoint_of(current);
-        return send(
-            app,
-            endpoint,
-            worker::Work::Bound(Request::SetMode(mode)),
-            None,
-        );
-    }
     if blocks_on_submit(&request) {
         let Some(current) = link.as_ref() else {
             apply_unattached(app, conn, &exchange_id, request);
@@ -2006,7 +2025,11 @@ fn dispatch_one(
             }
             _ => None,
         };
-        return send(app, endpoint, worker::Work::Bound(request), command_id);
+        let work = match request {
+            Request::CycleMode => worker::Work::NextMode(app.mode_cycle.clone()),
+            request => worker::Work::Bound(request),
+        };
+        return send(app, endpoint, work, command_id);
     }
     perform(app, conn, link, &exchange_id, request);
     false
