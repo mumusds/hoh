@@ -5595,7 +5595,11 @@ impl ModeScene<'_> {
             hold(&holds, point, true)?;
         }
         let pty = Pty::new(SCENE.0, SCENE.1)?;
-        let mut env = vec![("HOH_DEBUG_HOLD_DIR", holds.as_os_str())];
+        let revision = holds.join("revision");
+        let mut env = vec![
+            ("HOH_DEBUG_HOLD_DIR", holds.as_os_str()),
+            ("HOH_DEBUG_TUI_SETMODE_REVISION", revision.as_os_str()),
+        ];
         env.extend_from_slice(more);
         let child = self.world.spawn_pty_with(
             &pty,
@@ -5620,12 +5624,22 @@ impl ModeScene<'_> {
         Ok(client)
     }
 
-    /// Shift+Tab at `client`, whose command's result is held: the screen of the answer it read before, and the mode of
-    /// the row its command left in the database.
+    /// Shift+Tab at `client`: the screen of the answer it read, and the mode of the row its command left in the database.
+    /// The first command names an older revision: the host refuses it, and that answer is the newest the screen has. The
+    /// second is let through.
     fn shift_tab(&self, client: &mut ModeClient) -> R<(String, String)> {
         let before = self.events()?.len();
-        let read = self.answer()?["watermark"].as_i64().ok_or("watermark")?;
-        hold(&client.holds, "worker-effect", true)?;
+        let now = self.answer()?;
+        let read = now["watermark"].as_i64().ok_or("watermark")?;
+        let older = now["revision"].as_i64().ok_or("revision")? - 1;
+        let revision = client.holds.join("revision");
+        std::fs::write(&revision, older.to_string())?;
+        client.pty.send(b"\x1b[Z")?;
+        let screen = client.until(|screen| {
+            screen.contains("模式未切换：STALE_REVISION") && watermark_on(screen) >= Some(read)
+        })?;
+        assert_eq!(self.events()?.len(), before, "refused");
+        std::fs::remove_file(&revision)?;
         client.pty.send(b"\x1b[Z")?;
         let more = format!(
             "SELECT count(*) > {before} FROM events WHERE run_id = '{}' \
@@ -5633,7 +5647,6 @@ impl ModeScene<'_> {
             self.run
         );
         self.world.wait(&more, "1", WAIT)?;
-        let screen = client.until(|screen| watermark_on(screen) >= Some(read))?;
         // One command: what it asked for, and that taking effect if the write task has just ended.
         let events = self.events()?;
         let new = &events[before..];
@@ -5643,7 +5656,6 @@ impl ModeScene<'_> {
                 && new.iter().all(|event| event.2 == submitted),
             "one command: {events:?}"
         );
-        hold(&client.holds, "worker-effect", false)?;
         Ok((screen, submitted))
     }
 
@@ -5872,6 +5884,54 @@ fn test_010_02_two_clients_go_to_plan_and_back_and_agree_on_the_next() -> R {
         );
         a.says("BUILD · 待 AUTO")?;
         b.says("BUILD · 待 AUTO")?;
+        scene.ends(a)?;
+        scene.ends(b)
+    })
+}
+
+/// AC-010-02, T04GA-R-400. Two clients of one Run at BUILD, whose write task runs. The first one presses Shift+Tab while
+/// its worker is held at the end of a Timeline read; before its command is sent, the second one asks for PLAN. What is
+/// next is decided by the one read the command is sent with, which says that PLAN waits: BUILD, not AUTO.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_02_shift_tab_goes_on_from_what_its_own_read_says() -> R {
+    mode_scene("mode-read", |scene| {
+        let mut a = scene.attach("a", &[], &[])?;
+        let mut b = scene.attach("b", &[], &[])?;
+        a.says("BUILD")?;
+        b.says("BUILD")?;
+        hold(&a.holds, "worker-effect", true)?;
+        t010_palette(&mut a.pty, SCENE.0, SCENE.1, "Timeline 时间线")?;
+        let reached = a.holds.join("worker-effect.reached");
+        a.until(|screen| reached.exists() && screen.contains("Timeline Project"))?;
+        a.pty.send(b"\x1b")?;
+        a.until(|screen| {
+            !screen.contains("Timeline Project")
+                && modes_on(screen).is_ok()
+                && !screen.contains("载入中")
+        })?;
+        a.from = a.pty.output().len();
+        a.pty.send(b"\x1b[Z")?;
+        a.until(|screen| screen.contains("你：切换模式"))?;
+        assert_eq!(scene.events()?, [], "the worker is held");
+        b.types("/plan")?;
+        b.says("BUILD · 待 PLAN")?;
+        a.says("BUILD · 待 PLAN")?;
+        hold(&a.holds, "worker-effect", false)?;
+        let both = format!(
+            "SELECT count(*) FROM events WHERE run_id = '{}' AND kind = 'run.mode_change_pending'",
+            scene.run
+        );
+        scene.world.wait(&both, "2", WAIT)?;
+        let asked: Vec<_> = scene.events()?.into_iter().map(|event| event.2).collect();
+        assert_eq!(
+            asked,
+            ["PLAN", "BUILD"],
+            "the second client's, then Shift+Tab's"
+        );
+        let screen = a.until(|screen| screen.contains("SetMode BUILD 已受理"))?;
+        assert_eq!(modes_on(&screen)?, mode_places("BUILD"), "{screen}");
+        b.says("BUILD")?;
         scene.ends(a)?;
         scene.ends(b)
     })
@@ -9277,7 +9337,7 @@ fn test_010_02_a_window_that_comes_after_a_newer_answer_takes_nothing_back() -> 
     let entered = find(&output, b"\x1b[?1049h", 0).ok_or("no alternate screen")?;
     let frames = pty::frames(&output, entered, 30, 100)?;
     never_back(frames.iter().map(String::as_str))?;
-    // From the first answer with the change in it on, there is no other mode (the key's own getRun is older than it).
+    // From the first answer with the change in it on, there is no other mode.
     let effect = frames
         .iter()
         .skip_while(|f| watermark_on(f) < Some(changed));

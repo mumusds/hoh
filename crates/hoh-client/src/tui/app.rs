@@ -2062,7 +2062,8 @@ const RENEWED: &str = "已重新连接：凭据已重新读取，快照已更新
 #[derive(Debug)]
 struct Attached {
     snapshot: Value,
-    /// The mode events after the shown answer's watermark, by seq: whether it took effect, and the mode ([`mode_state`]).
+    /// Of the mode events after the shown answer's watermark the last that took effect and the last after it that waits,
+    /// by seq: whether it took effect, and the mode ([`mode_state`]).
     modes: std::collections::BTreeMap<i64, (bool, String)>,
     run_id: String,
     label: String,
@@ -2120,6 +2121,20 @@ fn mode_state<'a>(
         })
 }
 
+/// The mode after `current` in `cycle`.
+fn mode_after(cycle: &[String], current: &str) -> String {
+    let at = cycle.iter().position(|mode| mode == current);
+    cycle[at.map_or(0, |at| (at + 1) % cycle.len())].clone()
+}
+
+/// What Shift+Tab asks for by the getRun `answer` alone (docs/adr/ADR-036.md): the mode after the one that waits there, or
+/// after the one in effect; none when it says no mode.
+pub(super) fn next_mode_of(cycle: &[String], answer: &Value) -> Option<String> {
+    let no_event = Default::default();
+    let (mode, waits) = mode_state(answer, &no_event);
+    mode.map(|mode| mode_after(cycle, waits.unwrap_or(mode)))
+}
+
 impl Attached {
     /// Whether the shown answer is of event `seq` or later and says `field` itself: the event is behind it there.
     fn answered(&self, seq: i64, field: &str) -> bool {
@@ -2132,6 +2147,11 @@ impl Attached {
     fn mode_event(&mut self, seq: i64, in_effect: bool, to: &str) {
         if self.snapshot["watermark"].as_i64().is_none_or(|h| seq > h) {
             self.modes.insert(seq, (in_effect, to.to_owned()));
+            // At no later H does any other event say anything.
+            let last = |kind| self.modes.iter().rfind(|(_, (is, _))| *is == kind);
+            let changed = last(true).map(|(seq, _)| *seq);
+            let kept = [changed, last(false).map(|(seq, _)| *seq).max(changed)];
+            self.modes.retain(|seq, _| kept.contains(&Some(*seq)));
         }
     }
 
@@ -2237,7 +2257,7 @@ pub struct App {
     settings: Option<super::settings::Settings>,
     project: String,
     mode: String,
-    mode_cycle: Vec<String>,
+    pub(super) mode_cycle: Vec<String>,
     editor: Editor,
     submit_guard: Guard,
     history: History,
@@ -2866,13 +2886,7 @@ impl App {
 
     pub fn next_mode(&self) -> String {
         let (mode, waits) = self.modes();
-        let current = waits.unwrap_or(mode);
-        let next = self
-            .mode_cycle
-            .iter()
-            .position(|m| m == current)
-            .map_or(0, |i| (i + 1) % self.mode_cycle.len());
-        self.mode_cycle[next].clone()
+        mode_after(&self.mode_cycle, waits.unwrap_or(mode))
     }
 
     fn has_run(&self) -> bool {

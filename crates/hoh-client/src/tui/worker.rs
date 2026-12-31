@@ -22,6 +22,8 @@ pub(super) struct Endpoint {
 #[derive(Clone)]
 pub(super) enum Work {
     Bound(Request),
+    /// Shift+Tab: SetMode for the mode after the one its own read says, in this order of modes.
+    NextMode(Vec<String>),
     Control(String),
     /// A read-only Timeline snapshot on the existing worker.
     Timeline(crate::timeline::TimelineQuery),
@@ -55,6 +57,7 @@ pub(super) enum Done {
     SetMode {
         mode: String,
         result: Result<serde_json::Value, Failure>,
+        /// The newest getRun answer the job read, whatever became of the command.
         run: Option<serde_json::Value>,
     },
     Input(super::Sent),

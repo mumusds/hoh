@@ -7,7 +7,9 @@ use crate::tui::t10tx_tests::{Peer, R, reply};
 use crate::tui::tests::screen;
 use crate::tui::{Got, Link, dispatch_one, feed, pages, resolve_target, set_mode, take_events};
 use serde_json::json;
+use std::io::{BufRead as _, BufReader, ErrorKind, Read as _};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// By which function of the shell an answer comes in.
@@ -23,7 +25,7 @@ enum Way {
     Answered,
     /// The draw thread's own read for `@role` (`resolve_target`).
     Target,
-    /// The draw thread's own read for the next mode (`dispatch_one`).
+    /// The worker's one read for the next mode, when the read after the 202 fails (`execute`).
     Cycle,
 }
 
@@ -123,6 +125,51 @@ fn window(snapshot: &Value, events: Vec<Value>) -> feed::Window {
 fn waiting(mut answer: Value, to: &str, seq: i64) -> Value {
     answer["projection"]["mode_pending"] = json!({"to":to,"seq":seq});
     answer
+}
+
+/// What the shell asked its host: a getRun, or a SetMode with its target and `expected_revision`.
+type Asked = Option<(String, i64)>;
+
+fn target_of(command: &Value) -> (String, i64) {
+    assert_eq!(command["kind"], "SetMode", "{command}");
+    let mode = command["payload"]["mode"].as_str().expect("a mode");
+    let revision = command["expected_revision"].as_i64().expect("a revision");
+    (mode.to_owned(), revision)
+}
+
+/// One request read whole: the command it posts, `None` for the Run's getRun.
+fn command_of(socket: &mut std::os::unix::net::UnixStream) -> R<Option<Value>> {
+    socket.set_nonblocking(false)?;
+    socket.set_read_timeout(Some(Duration::from_secs(6)))?;
+    let mut from = BufReader::new(socket);
+    let (mut first, mut length) = (String::new(), 0);
+    from.read_line(&mut first)?;
+    loop {
+        let mut line = String::new();
+        from.read_line(&mut line)?;
+        let line = line.trim().to_ascii_lowercase();
+        if line.is_empty() {
+            break;
+        }
+        if let Some(n) = line.strip_prefix("content-length:") {
+            length = n.trim().parse()?;
+        }
+    }
+    let mut body = vec![0; length];
+    from.read_exact(&mut body)?;
+    if first.starts_with("GET /v1/runs/R ") {
+        return Ok(None);
+    }
+    assert!(first.starts_with("POST /v1/commands "), "{first}");
+    Ok(Some(serde_json::from_slice(&body)?))
+}
+
+/// The host's answer when it cannot read now.
+fn busy() -> (u16, Value) {
+    (
+        503,
+        json!({"code":"DB_BUSY","message":"busy","retryable":true}),
+    )
 }
 
 struct Shell {
@@ -231,28 +278,87 @@ impl Shell {
                 self.app.take_bound_requests();
             }
             Way::Cycle => {
-                let (_put, link) = self.link();
-                let (jobs, taken) = std::sync::mpsc::channel();
-                let (app, peer) = (&mut self.app, &self.peer);
-                let sent = std::thread::scope(|s| {
-                    s.spawn(|| {
-                        let (mut socket, path) = peer.accept().expect("the read for the next mode");
-                        assert_eq!(path, "/v1/runs/R");
-                        reply(&mut socket, 200, value.clone()).expect("answered");
-                    });
-                    let mut link = Some(link);
-                    dispatch_one(app, conn, &mut link, &jobs, id, Request::CycleMode)
-                });
-                assert!(sent, "the next mode was not asked for");
-                let crate::tui::worker::Work::Bound(Request::SetMode(mode)) =
-                    taken.try_recv()?.work
-                else {
-                    panic!("Shift+Tab submitted something else");
-                };
+                let mut posted = false;
+                let asked = self.asks(id, Request::CycleMode, |command| {
+                    posted |= command.is_some();
+                    match command {
+                        Some(_) => (202, json!({"run_id":"R","status":"ACCEPTED"})),
+                        None if posted => busy(),
+                        None => (200, value.clone()),
+                    }
+                })?;
+                let mode = asked
+                    .into_iter()
+                    .find_map(|asked| Some(asked?.0))
+                    .expect("the next mode was not asked for");
                 self.submitted.push(mode);
             }
         }
         Ok(())
+    }
+
+    /// `request` as the event loop does it: [`dispatch_one`], the worker's own `execute`, the effect taken in. `host`
+    /// answers what comes over the socket: a getRun (`None`) or a command. What was asked, in order.
+    fn asks(
+        &mut self,
+        id: String,
+        request: Request,
+        mut host: impl FnMut(Option<&Value>) -> (u16, Value) + Send,
+    ) -> R<Vec<Asked>> {
+        let (_put, link) = self.link();
+        let (mut link, conn) = (Some(link), &self.peer.conn);
+        let (app, listener) = (&mut self.app, &self.peer.listener);
+        let (jobs, taken) = std::sync::mpsc::channel();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| -> R<Vec<Asked>> {
+            let served = s.spawn(|| {
+                let mut asked = Vec::new();
+                while !done.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut socket, _)) => {
+                            let command = command_of(&mut socket).expect("a request");
+                            asked.push(command.as_ref().map(target_of));
+                            let (status, body) = host(command.as_ref());
+                            reply(&mut socket, status, body).expect("answered");
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+                asked
+            });
+            if dispatch_one(app, conn, &mut link, &jobs, id, request) {
+                let effect = crate::tui::execute(taken.try_recv().expect("a job"));
+                crate::tui::apply_effect(app, conn, &mut link, effect);
+            }
+            done.store(true, Ordering::SeqCst);
+            Ok(served.join().expect("the host's side"))
+        })
+    }
+
+    /// The keys, then what they ask of the host ([`Shell::asks`]).
+    fn keys(
+        &mut self,
+        keys: &[KeyCode],
+        host: impl FnMut(Option<&Value>) -> (u16, Value) + Send,
+    ) -> R<Vec<Asked>> {
+        for code in keys {
+            self.app.key(crate::tui::tests::key(*code));
+        }
+        let (id, request) = self
+            .app
+            .take_held_requests()
+            .pop()
+            .ok_or("nothing asked for")?;
+        self.asks(id, request, host)
+    }
+
+    /// How many rows say `text`.
+    fn rows_with(&self, text: &str) -> usize {
+        let rows = screen(&self.app, 160, 40);
+        rows.iter().filter(|row| row.contains(text)).count()
     }
 
     fn sees(&mut self) -> Shown {
@@ -1016,5 +1122,360 @@ fn test_010_02_every_order_of_arrival_shows_the_hosts_mode_at_the_newest_seq_kno
         (14_688, 74_736),
         "the orders there are"
     );
+    Ok(())
+}
+
+/// What a key did: what was asked of the host, and what the screen then says of the mode and of the refusal.
+type Did = (Vec<Asked>, String, usize);
+
+/// R59, T04GA-R-400. BUILD, a write attempt runs, `/plan` is accepted and the getRun after it fails; then Shift+Tab, whose
+/// reads fail never, once or twice before one is answered. A failed read asks for nothing and says why; the one that is
+/// answered says that PLAN waits, so BUILD is asked for, at the revision of that answer.
+#[test]
+fn test_010_02_shift_tab_asks_for_the_next_of_the_one_answer_it_read() -> R {
+    let first = answer(40, "BUILD", "进行中", &[], "?", "claude");
+    let now = waiting(
+        answer(41, "BUILD", "进行中", &[], "?", "claude"),
+        "PLAN",
+        41,
+    );
+    let accepted = || (202, json!({"run_id":"R","status":"ACCEPTED"}));
+    let said = "模式未切换：GONE：the host answered 503";
+    let mut wrong = Vec::new();
+    for fails in 0..=2 {
+        let mut shell = Shell::attached(&first)?;
+        shell.installs(window(&first, Vec::new()))?;
+        crate::tui::tests::typed(&mut shell.app, "/plan");
+        let mut reads = 0;
+        let asked = shell.keys(&[KeyCode::Enter], |command| {
+            reads += usize::from(command.is_none());
+            match command {
+                Some(_) => accepted(),
+                None if reads == 1 => (200, first.clone()),
+                None => busy(),
+            }
+        })?;
+        assert_eq!(asked, [None, Some(("PLAN".to_owned(), 40)), None]);
+        // Nothing is guessed: what is known, and what was accepted.
+        assert_eq!(shell.sees().mode, says("BUILD"));
+        assert_eq!(shell.rows_with("SetMode PLAN 已受理"), 1);
+        let mut key = |mut failing: usize| -> R<Did> {
+            let mut posted = false;
+            let asked = shell.keys(&[KeyCode::BackTab], |command| {
+                posted |= command.is_some();
+                match command {
+                    Some(_) => accepted(),
+                    None if failing > 0 || posted => {
+                        failing = failing.saturating_sub(1);
+                        busy()
+                    }
+                    None => (200, now.clone()),
+                }
+            })?;
+            let mode = shell.sees().mode[0].clone();
+            Ok((asked, mode, shell.rows_with(said)))
+        };
+        for failed in 1..=fails {
+            let did = key(1)?;
+            if did != (vec![None], "BUILD".to_owned(), failed) {
+                wrong.push(format!("{fails} reads fail, key {failed}: {did:?}"));
+            }
+        }
+        let did = key(0)?;
+        let build = Some(("BUILD".to_owned(), 41));
+        // The getRun after the 202 fails too: the answer the target came from is what the screen says.
+        let is = (vec![None, build, None], "BUILD · 待 PLAN".to_owned(), fails);
+        if did != is {
+            wrong.push(format!(
+                "{fails} reads failed, then one is answered: {did:?}"
+            ));
+        }
+        if shell.rows_with("SetMode BUILD 已受理") != 1 {
+            wrong.push(format!("{fails} reads failed: BUILD was not accepted once"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// R59 (1), (3), against a real host's store: another client asks for PLAN after this one's read and before its command.
+/// The command names the revision of that read, so it is refused, said once and not sent again; the Run is in the other
+/// client's mode.
+#[test]
+fn test_010_02_another_clients_change_after_the_read_refuses_shift_tab_once() -> R {
+    use crate::client;
+    let dir = tempfile::Builder::new().prefix("hoh").tempdir_in("/tmp")?;
+    let project = dir.path().join("p");
+    std::fs::create_dir_all(&project)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(client::tests::start_when_free(client::tests::config(
+        &project,
+    )?))?;
+    let of = client::running(&project).ok_or("no host")?;
+    let submit = |command: Value| {
+        client::submit(&project, &of, command).map_err(|f| format!("{}: {}", f.code, f.message))
+    };
+    let start = json!({"goal":"x","mode":"BUILD","interactive":true});
+    let started =
+        submit(json!({"expected_revision":0,"kind":"StartRun","run_id":null,"payload":start}))?;
+    let run = started["run_id"].as_str().ok_or("no run_id")?;
+    // The host's own answers; its Run is the shell's R.
+    let read = || -> (u16, Value) {
+        let reply = client::call(&of, "GET", &format!("/v1/runs/{run}"), None).expect("getRun");
+        let body = reply.json().to_string().replace(run, "R");
+        let mut body: Value = serde_json::from_str(&body).expect("json");
+        // Only getRun and the command come over this socket, no page of inputs.
+        body["projection"]["ui"] = json!({});
+        (reply.status, body)
+    };
+    let first = read().1;
+    let at = first["revision"].as_i64().ok_or("revision")?;
+    let mut shell = Shell::attached(&first)?;
+    shell.installs(window(&first, Vec::new()))?;
+    let mut others = Value::Null;
+    let asked = shell.keys(&[KeyCode::BackTab], |command| {
+        let Some(command) = command else {
+            let answer = read();
+            if others.is_null() {
+                let plan = json!({"expected_revision":at,"kind":"SetMode","run_id":run,"payload":{"mode":"PLAN"}});
+                submit(plan).expect("the other client's PLAN");
+                others = read().1;
+            }
+            return answer;
+        };
+        let body = command.to_string().replace("\"R\"", &format!("\"{run}\""));
+        let reply = client::call(&of, "POST", "/v1/commands", Some(body.as_bytes())).expect("POST");
+        (reply.status, reply.json())
+    })?;
+    let now = read().1;
+    let refused = shell.rows_with("模式未切换：STALE_REVISION：");
+    let of_run = |run: &Value| (run["projection"]["mode"].clone(), run["revision"].clone());
+    let left = (of_run(&now), refused);
+    runtime.block_on(host.shutdown());
+    assert_eq!(others["projection"]["mode"], "PLAN");
+    assert_eq!(
+        (asked, left),
+        (
+            vec![None, Some(("AUTO".to_owned(), at))],
+            (of_run(&others), 1)
+        ),
+        "what was asked; the Run's mode and revision, and how often the refusal is said"
+    );
+    Ok(())
+}
+
+/// R59 (2), (3): PLAN waits for all the client knows. The answer to Shift+Tab says that the Run ended, or that nothing
+/// waits by not having the key (an older host's); or there is no Run, no mode or no revision in it, and nothing is asked.
+#[test]
+fn test_010_02_shift_tab_takes_nothing_that_its_answer_does_not_say() -> R {
+    let first = waiting(
+        answer(41, "BUILD", "进行中", &[], "?", "claude"),
+        "PLAN",
+        41,
+    );
+    let mut ended = answer(42, "BUILD", "已取消", &[], "?", "claude");
+    ended["state"] = json!("CANCELLED");
+    let without = |field: &str| {
+        let mut answer = waiting(
+            answer(42, "AUTO", "进行中", &[], "?", "claude"),
+            "BUILD",
+            42,
+        );
+        answer["projection"]
+            .as_object_mut()
+            .expect("object")
+            .remove(field);
+        answer
+    };
+    let mut no_revision = without("");
+    no_revision["revision"] = Value::Null;
+    let over = || {
+        let body = json!({"code":"ILLEGAL_TRANSITION","message":"ended","retryable":false});
+        (409, body)
+    };
+    let accepted = || (202, json!({"run_id":"R","status":"ACCEPTED"}));
+    let gone = json!({"code":"NOT_FOUND","message":"no run","retryable":false});
+    let auto = |to: &str| vec![None, Some((to.to_owned(), 42))];
+    let nothing = "模式未切换：GONE：read failed";
+    let cases = [
+        (
+            "ended",
+            (200, ended),
+            over(),
+            auto("AUTO"),
+            "模式未切换：ILLEGAL_TRANSITION：ended",
+        ),
+        (
+            "no Run",
+            (404, gone),
+            over(),
+            vec![None],
+            "模式未切换：GONE：Run 不存在",
+        ),
+        (
+            "no mode",
+            (200, without("mode")),
+            accepted(),
+            vec![None],
+            nothing,
+        ),
+        (
+            "no revision",
+            (200, no_revision),
+            accepted(),
+            vec![None],
+            nothing,
+        ),
+        (
+            "no mode_pending",
+            (200, without("mode_pending")),
+            accepted(),
+            [auto("PLAN"), vec![None]].concat(),
+            "SetMode PLAN 已受理",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, read, post, is, said) in cases {
+        let mut shell = Shell::attached(&first)?;
+        shell.installs(window(&first, Vec::new()))?;
+        assert_eq!(shell.sees().mode, says("BUILD · 待 PLAN"));
+        let asked = shell.keys(&[KeyCode::BackTab], |command| match command {
+            Some(_) => post.clone(),
+            None => read.clone(),
+        })?;
+        let rows = shell.rows_with(said);
+        if (&asked, rows) != (&is, 1) {
+            wrong.push(format!(
+                "{name}: asked {asked:?}, not {is:?}; {rows} rows say {said}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// One mode event: its seq, whether it took effect, the mode.
+type Fact = (i64, bool, String);
+
+/// The rule by itself, over the whole list: the mode and the waiting one that `facts` after `h` leave of what the answer of
+/// `h` says.
+fn folded(h: i64, facts: &[Fact]) -> (String, Option<String>) {
+    let mut facts: Vec<_> = facts.iter().filter(|(seq, ..)| *seq > h).collect();
+    facts.sort();
+    let mut now = (format!("H{h}"), Some(format!("P{h}")));
+    for (_, in_effect, to) in facts {
+        if *in_effect {
+            now = (to.clone(), None);
+        } else {
+            now.1 = Some(to.clone());
+        }
+    }
+    now
+}
+
+/// Every order of `0..n`.
+fn orders(n: usize) -> Vec<Vec<usize>> {
+    let mut all = vec![Vec::new()];
+    for next in 0..n {
+        all = all
+            .iter()
+            .flat_map(|order: &Vec<usize>| {
+                (0..=order.len()).map(move |at| {
+                    let mut order = order.clone();
+                    order.insert(at, next);
+                    order
+                })
+            })
+            .collect();
+    }
+    all
+}
+
+/// R59 (5), T04GA-R-401: of the mode events after H no more than two are kept, and they say what the whole list says: for
+/// every history of up to six (each mode of its own name, so a wrong event is seen whatever modes there are), in every
+/// order of arrival, after each event, and after an answer of every later H that comes last; up to four events, also after
+/// one that comes at any point between them.
+#[test]
+fn test_010_02_two_mode_events_say_what_the_whole_list_says() -> R {
+    let mut shell = Shell::attached(&answer(0, "BUILD", "进行中", &[], "?", "claude"))?;
+    let app = &mut shell.app;
+    let at = |h: i64| {
+        let mut answer = answer(h, "", "进行中", &[], "?", "claude");
+        answer["projection"]["mode"] = json!(format!("H{h}"));
+        waiting(answer, &format!("P{h}"), h)
+    };
+    let answers: Vec<Value> = (0..=6).map(at).collect();
+    let (mut checked, mut wrong) = (0, Vec::new());
+    for n in 0..=6_usize {
+        let orders = orders(n);
+        for history in 0..1_u32 << n {
+            let facts: Vec<Fact> = (0..n)
+                .map(|i| (i as i64 + 1, (history >> i) & 1 == 1, format!("M{}", i + 1)))
+                .collect();
+            for order in &orders {
+                let run = app.run.as_mut().ok_or("no run")?;
+                run.snapshot = answers[0].clone();
+                run.modes.clear();
+                let mut come = Vec::new();
+                for step in 0..=n {
+                    let run = app.run.as_ref().ok_or("no run")?;
+                    let kept = (run.snapshot.clone(), run.modes.clone());
+                    let mut check = |run: &Attached, h: i64, come: &[Fact]| {
+                        let (mode, waits) = mode_state(&run.snapshot, &run.modes);
+                        let seen = (
+                            mode.unwrap_or_default().to_owned(),
+                            waits.map(str::to_owned),
+                        );
+                        checked += 1;
+                        if seen != folded(h, come) || run.modes.len() > 2 {
+                            wrong.push(format!(
+                                "{facts:?} in the order {order:?}, {} came, H{h}: {seen:?} of {}",
+                                come.len(),
+                                run.modes.len()
+                            ));
+                        }
+                    };
+                    check(run, 0, &come);
+                    // An answer of every H that comes now, and then the events that are still to come.
+                    let answered = if step == n || n <= 4 { 0..n + 1 } else { 0..0 };
+                    for later in answered {
+                        app.projection(&answers[later]);
+                        let mut come = come.clone();
+                        for next in std::iter::once(None).chain(order[step..].iter().map(Some)) {
+                            let run = app.run.as_mut().ok_or("no run")?;
+                            if let Some(next) = next {
+                                let (seq, in_effect, to) = &facts[*next];
+                                run.mode_event(*seq, *in_effect, to);
+                                come.push(facts[*next].clone());
+                            }
+                            check(run, later as i64, &come);
+                        }
+                        let run = app.run.as_mut().ok_or("no run")?;
+                        (run.snapshot, run.modes) = kept.clone();
+                    }
+                    if let Some(next) = order.get(step) {
+                        let (seq, in_effect, to) = &facts[*next];
+                        let run = app.run.as_mut().ok_or("no run")?;
+                        run.mode_event(*seq, *in_effect, to);
+                        come.push(facts[*next].clone());
+                    }
+                }
+            }
+        }
+    }
+    let first = wrong[..wrong.len().min(4)].join("\n");
+    assert!(wrong.is_empty(), "{} of {checked}:\n{first}", wrong.len());
+    // While no answer comes, the events of a long time take no more room than those of a short one.
+    app.projection(&answers[0]);
+    app.run.as_mut().ok_or("no run")?.modes.clear();
+    for seq in 1..=4096 {
+        let kind = ["run.mode_change_pending", "run.mode_changed"][usize::from(seq % 5 == 0)];
+        app.event(&mode_event(seq, kind, "BUILD", &format!("M{seq}")));
+        assert!(app.run.as_ref().ok_or("no run")?.modes.len() <= 2, "{seq}");
+    }
+    assert_eq!(app.modes(), ("M4095", Some("M4096")));
     Ok(())
 }
