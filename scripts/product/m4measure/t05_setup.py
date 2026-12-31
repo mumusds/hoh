@@ -30,8 +30,10 @@ if x != sys.argv[-1] or Path('t05-work.txt').read_text() != x + '\\n' + ''.join(
         f'diff · {i:04} public text\\n' for i in range(200)) + x + '\\n':
     raise SystemExit('unexpected work file')
 print(x + '\\n' + ''.join(f'test · {i:04} public text\\n' for i in range(200)) + x, end='')
-result = dict(schema_version='1.0', test_id='TEST-901-01', name='t05 fixture work', status='PASS')
-(Path(os.environ['HOH_EVIDENCE_DIR']) / 'test-results.jsonl').write_text(json.dumps(result) + '\\n')
+results = [dict(schema_version='1.0', test_id=f'TEST-{n}-01', name='t05 fixture work', status='PASS')
+           for n in (901, 902, 903)]
+(Path(os.environ['HOH_EVIDENCE_DIR']) / 'test-results.jsonl').write_text(
+    ''.join(json.dumps(result) + '\\n' for result in results))
 """
 
 
