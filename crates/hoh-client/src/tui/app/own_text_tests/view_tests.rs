@@ -2,6 +2,9 @@
 //! sees of a selected block stays (ADR-041 decision 45). The scenes run on the model of [`super`], through the App's own
 //! keys, clicks and answers; what is seen is read off the drawn screen.
 //!
+//! T07S5B-R-650 to R-657 (Amendment 4, V9): every decision reads the last painted frame. What is expected is read off the
+//! screen, in the matrices too, and a walk of random steps holds what must hold of any screen.
+//!
 //! T07S5B-R-600 to R-604 and the matrix of the second correction: (a) every movement against every protected state, (b)
 //! the orders of two answers and a movement, (c) what grows against the new rows, Enter and what is below.
 use super::*;
@@ -1594,24 +1597,491 @@ fn view1_stop1_end_does_not_leave_a_block_whose_body_is_not_here() {
     }
 }
 
-// The matrix (a): what a reader's movement does to a protection.
+// T07S5B-R-650 to R-655 (Amendment 4, V9): the last painted frame is the only witness.
 
-/// Where the pane is that the views share: at its end, or at a row of its document. What is drawn says so while the pane
-/// is on the screen.
-fn place(model: &Model) -> Option<usize> {
+/// The selected block, open and read, with `below` new rows since. Its lines are `page <n>`.
+fn opened(size: (u16, u16), before: usize, below: usize) -> (Model, String) {
+    let mut model = Model::bytes(false);
+    model.size = size;
+    rows(&mut model, before);
+    let id = id_of(&lines(&mut model, "page"));
+    select(&mut model, &id);
     model.draw();
-    let app = &model.app;
-    let frame = app.frame_body.borrow();
-    let (from_end, doc) = if app.timeline_active() || app.covered() {
-        (app.body_scroll, app.scroll_doc)
-    } else {
-        let overflow = frame.reveal.question_overflow.min(app.body_scroll);
-        (frame.reveal.from_end + overflow, frame.doc_len)
-    };
-    (from_end > 0).then(|| doc.saturating_sub(from_end))
+    enter(&mut model);
+    arrives(&mut model, &id);
+    model.draw();
+    rows(&mut model, below);
+    let shown = text(&model);
+    assert!(shown.contains("page 00"), "{size:?}, {below}:\n{shown}");
+    (model, id)
 }
 
-const PLACES: [&str; 8] = [
+/// The lines of its body that are on the screen.
+fn lines_seen(model: &Model) -> Vec<usize> {
+    let shown = text(model);
+    let seen = (0..60).filter(|n| shown.contains(&format!("page {n:02}")));
+    seen.collect()
+}
+
+fn newest(model: &Model) -> bool {
+    text(model).contains(&format!("#{} run.mode_changed", model.log.len()))
+}
+
+/// R-650: the Timeline is the pane that is drawn, whatever block is open under it: it pages by key and by wheel.
+#[test]
+fn view1_r650_a_timeline_over_a_fullscreen_block_pages() {
+    for (full, keyed) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (mut model, _) = opened((96, 26), 33, 0);
+        if full {
+            model.app.key(key(KeyCode::Char('f')));
+            assert!(text(&model).contains("全屏 "));
+        }
+        model.app.apply_action(Action::Timeline);
+        let query = model.app.take_pending_timeline_read().expect("a read");
+        model.draw();
+        let items: Vec<_> = (2..=34)
+            .map(|n| {
+                json!({"seq":n,"run_id":"R","block_id":format!("b{n}"),"kind":"run.mode_changed",
+                "summary":format!("record {n}."),"refs":[]})
+            })
+            .collect();
+        let page: hoh_core::persistence::TimelinePage =
+            serde_json::from_value(json!({"items":items,"watermark":36,"next_cursor":null}))
+                .expect("page");
+        let fold = crate::timeline::TimelineFold::from_snapshot(&[page]).expect("fold");
+        model.app.apply_timeline_read(&query, Ok(fold));
+        model.draw();
+        let records = |model: &Model| {
+            let shown = model.draw();
+            let rows = shown.into_iter().filter(|row| row.contains("record "));
+            rows.collect::<Vec<_>>()
+        };
+        let start = records(&model);
+        assert!(start.iter().any(|row| row.contains("record 34.")));
+        if !keyed {
+            // Before a page key the wheel has moved only the shared place, not this list, as before this package.
+            for code in [KeyCode::PageUp, KeyCode::PageDown] {
+                model.app.key(key(code));
+                model.draw();
+            }
+        }
+        let mut shown = records(&model);
+        for up in [true, false] {
+            match (keyed, up) {
+                (true, true) => _ = model.app.key(key(KeyCode::PageUp)),
+                (true, false) => _ = model.app.key(key(KeyCode::PageDown)),
+                (false, up) => wheel(&mut model, up, None),
+            }
+            let now = records(&model);
+            assert_ne!(now, shown, "fullscreen {full}, keyed {keyed}, up {up}");
+            shown = now;
+        }
+    }
+}
+
+/// R-650: the Focus beside a fullscreen block is drawn: the wheel and the editor's page key move it, and nothing else.
+#[test]
+fn view1_r650_a_focus_beside_a_fullscreen_block_pages() {
+    for (full, keyed) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (mut model, _) = opened((180, 32), 75, 0);
+        model.app.focus_target = Some(focus_target());
+        model.app.apply_action(Action::Focus);
+        model.app.apply_action(Action::Split);
+        let query = model.app.take_pending_focus_read().expect("its page");
+        model
+            .app
+            .accept_focus_page(&query, None, Ok(cities(72, model.log.len())));
+        model.draw();
+        body_keys(&mut model);
+        if full {
+            model.app.key(key(KeyCode::Char('f')));
+            assert!(text(&model).contains("全屏 "));
+        }
+        if keyed {
+            model.app.key(key(KeyCode::Tab));
+        }
+        let start = model.draw();
+        let width = usize::from(model.app.frame_body.borrow().main.width);
+        let side = |rows: &[String], main: bool| -> Vec<String> {
+            let part = |row: &String| {
+                let row = row.chars();
+                if main {
+                    row.take(width / 2).collect()
+                } else {
+                    row.filter(|own| !own.is_whitespace()).collect::<String>()
+                }
+            };
+            let own = rows.iter().filter(|row| main || row.contains("City"));
+            own.map(part).collect()
+        };
+        assert!(start.iter().any(|row| row.contains("City 7")), "{start:?}");
+        if keyed {
+            model.app.key(key(KeyCode::PageUp));
+        } else {
+            wheel(&mut model, true, None);
+        }
+        let moved = model.draw();
+        let what = format!("fullscreen {full}, keyed {keyed}");
+        assert_ne!(side(&moved, false), side(&start, false), "{what}");
+        if full {
+            assert_eq!(side(&moved, true), side(&start, true), "{what}");
+        }
+    }
+}
+
+/// A page of the Focus with a row `City <n>` for #3 to #`last`.
+fn cities(last: usize, watermark: usize) -> crate::focus::FocusView {
+    let items: Vec<_> = (3..=last)
+        .map(|n| {
+            json!({"seq":n,"run_id":"R","level":"agent","event_id":format!("E{n}"),"kind":"public.message",
+            "role":"developer","role_epoch":1,"attempt_id":"A","session_id":"S1","block_id":format!("f{n}"),
+            "summary":format!("City {n:02}"),"refs":[]})
+        })
+        .collect();
+    let page: hoh_core::persistence::TimelinePage =
+        serde_json::from_value(json!({"items":items,"watermark":watermark,"next_cursor":null}))
+            .expect("page");
+    let mut view = crate::focus::fold_focus_pages(std::slice::from_ref(&page), Some("A"))
+        .expect("a page of the Focus");
+    view.edges = crate::focus::Edges::from_page(&page, None);
+    view
+}
+
+/// R-651: PageDown goes on at the row after the last one that was painted, PageUp ends before the first one: every line
+/// is seen, in a pane that cuts the page that was laid out too. Two keys before a frame are two such pages.
+#[test]
+fn view1_r651_page_keys_leave_no_line_of_a_cut_page_out() {
+    let mut wrong = Vec::new();
+    for height in [16, 19, 22, 40] {
+        let (mut model, _) = opened((94, height), 20, 0);
+        for (code, to) in [(KeyCode::PageDown, 59), (KeyCode::PageUp, 0)] {
+            let mut seen = BTreeSet::new();
+            for _ in 0..60 {
+                let now = lines_seen(&model);
+                seen.extend(now.iter().copied());
+                if now.contains(&to) {
+                    break;
+                }
+                model.app.key(key(code));
+            }
+            let missing: Vec<_> = (0..60).filter(|n| !seen.contains(n)).collect();
+            if !missing.is_empty() {
+                wrong.push(format!("height {height}, {code:?}: {missing:?}"));
+            }
+        }
+        let (mut model, _) = opened((94, height), 20, 0);
+        let painted = lines_seen(&model).len();
+        for _ in 0..2 {
+            model.app.key(key(KeyCode::PageDown));
+        }
+        let now = lines_seen(&model);
+        if now.first() != Some(&(2 * painted)) {
+            wrong.push(format!(
+                "height {height}, two keys over {painted} lines: {now:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// R-652: End shows the last line of the open body, however much of its page the pane cuts off; the next one the end of the
+/// list. Two before a frame show the body's end: nothing was painted between them.
+#[test]
+fn view1_r652_end_shows_the_last_line_before_the_end_of_the_list() {
+    let mut wrong = Vec::new();
+    for height in [12, 14, 16, 18, 20, 22, 24, 26] {
+        for below in [0, 1, 3, 10] {
+            let what = format!("height {height}, {below} rows below");
+            let (mut model, _) = opened((94, height), 40, below);
+            model.app.key(key(KeyCode::End));
+            if !lines_seen(&model).contains(&59) {
+                wrong.push(format!("{what}: End {:?}", lines_seen(&model)));
+            }
+            model.app.key(key(KeyCode::End));
+            if below > 0 && !newest(&model) {
+                wrong.push(format!("{what}: End again: not the end of the list"));
+            }
+            let (mut model, _) = opened((94, height), 40, below);
+            model.app.key(key(KeyCode::End));
+            model.app.key(key(KeyCode::End));
+            if !lines_seen(&model).contains(&59) {
+                wrong.push(format!("{what}: twice {:?}", lines_seen(&model)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// R-652: away from the pane's end too: End brings the last line on the screen, then the end of the list, which the pane
+/// follows from there.
+#[test]
+fn view1_r652_end_in_the_history_shows_the_last_line_first() {
+    let mut wrong = Vec::new();
+    for height in [16, 20, 27] {
+        let (mut model, id) = opened((94, height), 30, 11);
+        let start = model.draw();
+        wheel(&mut model, true, None);
+        model.draw();
+        wheel(&mut model, false, None);
+        assert_eq!(model.draw(), start, "out and back");
+        assert!(model.app.body_scroll > 0);
+        model.app.key(key(KeyCode::End));
+        if !lines_seen(&model).contains(&59) || newest(&model) {
+            wrong.push(format!("height {height}: End\n{}", text(&model)));
+        }
+        assert_eq!(model.app.blocks.anchored().as_ref(), Some(&id));
+        model.app.key(key(KeyCode::End));
+        model.draw();
+        model.leave();
+        rows(&mut model, 1);
+        if !newest(&model) {
+            wrong.push(format!("height {height}: End again\n{}", text(&model)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// R-652: the last line was painted by PageDown: one End is the list's. What came for the block since that frame, or a
+/// key, makes it the block's again.
+#[test]
+fn view1_r652_end_is_the_lists_only_for_the_page_that_was_painted() {
+    for since in ["nothing", "a key", "a newer version"] {
+        let mut model = Model::bytes(false);
+        model.size = (94, 20);
+        rows(&mut model, 30);
+        let body: Vec<_> = (0..60).map(|n| format!("page {n:02}")).collect();
+        let body = body.join("\n");
+        part(&mut model, "parts", 0, &body, false);
+        select(&mut model, "parts");
+        model.draw();
+        enter(&mut model);
+        arrives(&mut model, "parts");
+        model.draw();
+        rows(&mut model, 10);
+        for _ in 0..30 {
+            if lines_seen(&model).contains(&59) {
+                break;
+            }
+            model.app.key(key(KeyCode::PageDown));
+        }
+        assert!(lines_seen(&model).contains(&59) && !newest(&model));
+        match since {
+            "a key" => _ = model.app.key(key(KeyCode::PageUp)),
+            "a newer version" => _ = part(&mut model, "parts", body.len(), "\nmore", true),
+            _ => {}
+        }
+        model.app.key(key(KeyCode::End));
+        let shown = text(&model);
+        if since == "a newer version" {
+            assert!(
+                !newest(&model) && shown.contains("public.message"),
+                "{shown}"
+            );
+        } else {
+            assert_eq!(newest(&model), since == "nothing", "{since}:\n{shown}");
+        }
+    }
+}
+
+/// R-653: the keys are the editor's and the pane is at its end: new events are seen, whatever body came with them in the
+/// same frame, and the screen is the one of two frames.
+#[test]
+fn view1_r653_new_rows_are_followed_with_a_body_in_the_same_frame() {
+    let mut wrong = Vec::new();
+    for own in [true, false] {
+        for n in [1, 3, 12] {
+            let ends = |together: bool| {
+                let mut model = Model::bytes(false);
+                model.size = (94, 16);
+                let gate = Gate::on(&mut model);
+                let _opened = Opened(gate.clone());
+                rows(&mut model, 35);
+                let selected = lines(&mut model, "moon");
+                let id = id_of(&selected);
+                let grown = if own {
+                    selected
+                } else {
+                    lines(&mut model, "sun")
+                };
+                let grows = id_of(&grown);
+                gate.hold(&grown);
+                model.draw();
+                press(&mut model.app, &grows);
+                press(&mut model.app, &grows);
+                model.app.poll_blocks();
+                model.draw();
+                if !own {
+                    press(&mut model.app, &id);
+                }
+                assert_eq!(model.app.blocks.anchored(), Some(id));
+                assert_ne!(model.app.stack.last(), Some(&Layer::Body));
+                gate.let_go();
+                arrives(&mut model, &grows);
+                if !together {
+                    model.draw();
+                }
+                rows(&mut model, n);
+                model.draw();
+                (newest(&model), text(&model))
+            };
+            let (together, two) = (ends(true), ends(false));
+            if !together.0 || together != two {
+                wrong.push(format!(
+                    "own {own}, {n} rows: {}, {}:\n{}\n{}",
+                    together.0, two.0, together.1, two.1
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// R-654: Tab goes from a page of a question that is taller than its room to the end of it: a step, though no row above the
+/// tail moved. What the opening protected ends.
+#[test]
+fn view1_r654_tab_from_a_page_of_a_question_is_a_step() {
+    let asks = |model: &mut Model, rows: usize, width: usize| {
+        let text: String = (0..rows)
+            .map(|n| format!("choice {n:03} {}", "x".repeat(width)))
+            .collect();
+        let questions = json!([{"question_id":"q","text":text,"choices":[
+            {"choice_id":"a","label":"first"},{"choice_id":"b","label":"second"}]}]);
+        model.app.projection(&json!({"run_id":"R","state":"RUNNING",
+            "projection":{"mode":"AUTO","questions":questions}}));
+    };
+    for tall in [true, false] {
+        let mut model;
+        let _opened;
+        if tall {
+            model = pushed_off(31, true).0;
+            _opened = None;
+            model.size = (96, 24);
+            model.draw();
+            asks(&mut model, 260, 85);
+        } else {
+            model = Model::bytes(false);
+            model.size = (80, 16);
+            let gate = Gate::on(&mut model);
+            _opened = Some(Opened(gate.clone()));
+            rows(&mut model, 10);
+            let event = lines(&mut model, "page");
+            gate.hold(&event);
+            rows(&mut model, 14);
+            select(&mut model, &id_of(&event));
+            model.draw();
+            model.app.key(key(KeyCode::Enter));
+            model.app.poll_blocks();
+            model.draw();
+            asks(&mut model, 28, 69);
+        }
+        let start = text(&model);
+        assert!(!start.contains("second"), "{start}");
+        assert!(guards(&model).0);
+        assert_eq!(model.app.stack.last(), Some(&Layer::Body));
+        model.app.key(key(KeyCode::Tab));
+        let end = text(&model);
+        assert!(end != start && end.contains("second"), "{end}");
+        assert_eq!(guards(&model), (false, false), "tall {tall}:\n{end}");
+    }
+}
+
+/// R-655: a receipt that came while another view was drawn is not new in the list: the first row stays. One that comes
+/// into the list is.
+#[test]
+fn view1_r655_a_receipt_that_another_view_counted_is_no_news() {
+    for away in ["nothing", "the Timeline", "fullscreen"] {
+        let (mut model, id) = opened((94, 16), 30, 0);
+        let done = copy(&mut model);
+        match away {
+            "the Timeline" => timeline(&mut model),
+            "fullscreen" => _ = model.app.key(key(KeyCode::Char('f'))),
+            _ => {}
+        }
+        model.draw();
+        model.app.block_job_done(done);
+        model.draw();
+        if away != "nothing" {
+            model.app.key(key(KeyCode::Esc));
+        }
+        let shown = text(&model);
+        let news = away == "nothing";
+        assert_eq!(shown.contains(RECEIPT[2]), news, "{away}:\n{shown}");
+        assert_eq!(first(&model, &id).is_none(), news, "{away}:\n{shown}");
+    }
+}
+
+/// The pane that a fullscreen block truly hides does not move: by the wheel, or by the page keys of the editor. It is seen
+/// again as it was.
+#[test]
+fn view1_r650_the_pane_that_a_fullscreen_block_hides_does_not_move() {
+    let ends = |keyed: bool, moved: bool| {
+        let mut scene = protected("refused", "the list");
+        let model = &mut scene.model;
+        model.app.key(key(KeyCode::Char('f')));
+        if keyed {
+            model.app.key(key(KeyCode::Tab));
+        }
+        model.draw();
+        for up in [true, true, false, true].into_iter().filter(|_| moved) {
+            match (keyed, up) {
+                (true, true) => _ = model.app.key(key(KeyCode::PageUp)),
+                (true, false) => _ = model.app.key(key(KeyCode::PageDown)),
+                (false, up) => wheel(model, up, None),
+            }
+            model.draw();
+        }
+        let guards = guards(model);
+        uncovered(model);
+        (guards, place(model))
+    };
+    for keyed in [false, true] {
+        assert_eq!(ends(keyed, true), ends(keyed, false), "keyed {keyed}");
+    }
+    assert_eq!(ends(false, true).0, (true, true));
+}
+
+// The matrix (a): what a reader's movement does to a protection.
+
+/// Where the list is, read off the screen: the last row that it shows, and the whole of it when that row is no event's.
+/// A selection only marks a row.
+fn place(model: &Model) -> Vec<String> {
+    let shown = model.draw();
+    let (x, y, width) = {
+        let main = model.app.frame_body.borrow().main;
+        (main.x, usize::from(main.y), usize::from(main.width))
+    };
+    let below = ["你：", "已接受", "> 焦点", "提交中"];
+    let rows = shown[y..].iter().map(|row| {
+        // The list is the left pane; its rows are ASCII but for the ones that end it and an event's head.
+        assert_eq!(x, 0);
+        row.chars().take(width).collect::<String>()
+    });
+    let rows = rows.take_while(|row| !below.iter().any(|end| row.starts_with(end)));
+    let mut rows: Vec<String> = rows.map(|row| said(&row)).collect();
+    if rows.last().is_some_and(|row| row.contains('#')) {
+        rows.drain(..rows.len() - 1);
+    }
+    rows
+}
+
+/// The Timeline and a fullscreen block leave the pane that they hide: its rows are seen again.
+fn uncovered(model: &mut Model) {
+    model.draw();
+    while model.app.timeline_active() || model.app.blocks.fullscreen().is_some() {
+        if !model.app.timeline_active() && model.app.stack.last() != Some(&Layer::Body) {
+            model.app.key(key(KeyCode::Tab));
+        }
+        model.app.key(key(KeyCode::Esc));
+        model.draw();
+    }
+    // The event loop goes round: what the block covered is put back.
+    for _ in 0..3 {
+        model.app.poll_blocks();
+        model.draw();
+    }
+}
+
+const PLACES: [&str; 10] = [
     "the list",
     "the end of the list",
     "the end over new rows",
@@ -1620,6 +2090,8 @@ const PLACES: [&str; 8] = [
     "the Focus alone",
     "the Focus split",
     "fullscreen",
+    "the Timeline over fullscreen",
+    "the Focus beside fullscreen",
 ];
 
 /// An opened block whose body is waited for, was refused, or is to come back with the renewed connection, whose read of
@@ -1703,6 +2175,13 @@ fn protected(state: &str, place: &str) -> Protected {
             model.draw();
         }
         "the Timeline's list" => timeline_list(&mut model),
+        "the Timeline over fullscreen" => {
+            model.app.key(key(KeyCode::Char('f')));
+            model.draw();
+            timeline_list(&mut model);
+            assert!(model.app.blocks.fullscreen().is_some());
+            assert!(text(&model).contains("record "));
+        }
         "the Timeline's detail" => {
             timeline_list(&mut model);
             assert!(!model.app.frame_body.borrow().hits.is_empty());
@@ -1711,10 +2190,10 @@ fn protected(state: &str, place: &str) -> Protected {
             // A detail has no row of a block.
             assert!(model.app.frame_body.borrow().hits.is_empty());
         }
-        "the Focus alone" | "the Focus split" => {
+        "the Focus alone" | "the Focus split" | "the Focus beside fullscreen" => {
             model.app.focus_target = Some(focus_target());
             model.app.apply_action(Action::Focus);
-            if place == "the Focus split" {
+            if place != "the Focus alone" {
                 model.size = (180, 40);
                 model.app.apply_action(Action::Split);
             }
@@ -1723,7 +2202,12 @@ fn protected(state: &str, place: &str) -> Protected {
             model.app.accept_focus_page(&query, None, Ok(view));
             model.draw();
             let split = model.app.focus_room.get().is_some();
-            assert_eq!(split, place == "the Focus split");
+            assert_eq!(split, place != "the Focus alone");
+            if place == "the Focus beside fullscreen" {
+                model.app.key(key(KeyCode::Char('f')));
+                let shown = text(&model);
+                assert!(shown.contains("全屏 ") && shown.contains("shown here"));
+            }
         }
         "fullscreen" if asked.is_none() => {
             model.app.key(key(KeyCode::Char('f')));
@@ -1763,8 +2247,8 @@ fn moves(scene: &mut Protected, movement: &str) -> Result<(), &'static str> {
             if model.app.timeline_active() {
                 return Err("the read-only Timeline gives its keys to no editor");
             }
-            model.app.pop_layer(Layer::Body);
             model.app.focus_bookmark = None;
+            model.app.leave_body_focus();
             if movement == "the editor's PageUp" {
                 KeyCode::PageUp
             } else {
@@ -1826,49 +2310,52 @@ const MOVEMENTS: [&str; 15] = [
 ];
 
 /// The matrix (a), one state and one place: a movement of the reader ends the opening, the refusal and what is kept for
-/// the bookmark's block exactly when the pane has another place after the whole of it, or another block is selected. Not
-/// a cell is left out silently: the returned list names the ones that cannot occur.
+/// the bookmark's block exactly when the list shows another place after the whole of it, or another block is selected.
+/// What it shows is read off the screen; a hidden list's rows are seen when what hides it has left, with the movement
+/// and without. Not a cell is left out silently: the returned list names the ones that cannot occur.
 fn movements(state: &str, place_of: &str) -> (Vec<String>, Vec<String>) {
     let (mut wrong, mut cannot) = (Vec::new(), Vec::new());
+    let hidden = place_of.contains("Timeline") || place_of.contains("fullscreen");
+    let still = {
+        let mut scene = protected(state, place_of);
+        uncovered(&mut scene.model);
+        place(&scene.model)
+    };
     for movement in MOVEMENTS {
         let cell = format!("{state}, {place_of}, {movement}");
         let mut scene = protected(state, place_of);
-        let at = |scene: &Protected| (place(&scene.model), scene.model.app.blocks.anchored());
-        // A block that closes takes its own rows along: the place that the reader has is the recorded one.
-        let kept = |scene: &Protected| {
-            let app = &scene.model.app;
-            (
-                app.blocks.is_expanded(&scene.id),
-                app.body_scroll,
-                app.scroll_doc,
-            )
-        };
-        let held = kept(&scene);
-        let before = (at(&scene), guards(&scene.model));
+        let chosen = scene.model.app.blocks.anchored();
+        let open = scene.model.app.blocks.is_expanded(&scene.id);
+        let protects = guards(&scene.model);
         if let Err(why) = moves(&mut scene, movement) {
             cannot.push(format!("{cell}: {why}"));
             continue;
         }
         let guarded = guards(&scene.model);
-        let after = at(&scene);
-        let folds = held.0 && kept(&scene) == (false, held.1, held.2);
-        let ended = before.0 != after && !folds;
-        let expected = if ended { (false, false) } else { before.1 };
+        let selects = scene.model.app.blocks.anchored() != chosen;
+        // Esc folds an open block, which takes its own rows along: the reader stays where they are.
+        let folds = movement == "Esc" && open && !scene.model.app.blocks.is_expanded(&scene.id);
+        let after = if hidden {
+            let mut seen = protected(state, place_of);
+            moves(&mut seen, movement).expect("as before");
+            uncovered(&mut seen.model);
+            place(&seen.model)
+        } else {
+            place(&scene.model)
+        };
+        let ended = (after != still || selects) && !folds;
+        let expected = if ended { (false, false) } else { protects };
+        let ends = |rows: &[String]| rows.last().cloned().unwrap_or_default();
+        let told = format!("{cell}: {:?} -> {:?}", ends(&still), ends(&after));
         if guarded != expected {
-            wrong.push(format!(
-                "{cell}: {:?} -> {after:?}, protected {guarded:?}, not {expected:?}",
-                before.0
-            ));
+            wrong.push(format!("{told}, protected {guarded:?}, not {expected:?}"));
         }
         // What is kept for the block shows when its event was read.
         if let Some(asked) = scene.asked.take() {
             its_event(&mut scene.model, &asked);
             let back = guards(&scene.model).0;
             if back == ended {
-                wrong.push(format!(
-                    "{cell}: {:?} -> {after:?}, brought back: {back}",
-                    before.0
-                ));
+                wrong.push(format!("{told}, brought back: {back}"));
             }
         }
     }
@@ -1880,7 +2367,7 @@ fn movements_in(at: &str) {
     assert!(PLACES.contains(&at));
     let mut wrong = Vec::new();
     for state in ["waits", "refused", "renewed"] {
-        if state == "renewed" && at == "fullscreen" {
+        if state == "renewed" && at.contains("fullscreen") {
             // The renewed connection has no selected block before the answer, so none covers the pane.
             continue;
         }
@@ -1931,6 +2418,16 @@ fn view1_matrix_a_movements_in_the_focus_split() {
 #[test]
 fn view1_matrix_a_movements_in_fullscreen() {
     movements_in("fullscreen");
+}
+
+#[test]
+fn view1_matrix_a_movements_in_the_timeline_over_fullscreen() {
+    movements_in("the Timeline over fullscreen");
+}
+
+#[test]
+fn view1_matrix_a_movements_in_the_focus_beside_fullscreen() {
+    movements_in("the Focus beside fullscreen");
 }
 
 // The matrix (b): the orders of what comes at the same time.
@@ -2011,8 +2508,12 @@ fn view1_matrix_b_a_page_for_the_covered_focus_in_every_order() {
 }
 
 /// The window of the renewed connection (w), the answer to the read of the bookmark's event (a), a movement (m). `a` is
-/// after `w`, which asks it. Every order ends in the same protection and with the same selection as the one without a
-/// race, the movement last. With Up before `w` nothing is asked: the block that the reader chose is the bookmark (R-105).
+/// after `w`, which asks it. Every order ends in the same protection, on the same screen and with the same selection as
+/// the one without a race, the movement last, but for two that rightly end elsewhere, each on a screen of its own:
+/// - a page down before `w`: it ended inside the long text of #35, and a renewed window keeps the event that is read, not
+///   the row in it (as before this package): the screen is the one without the movement;
+/// - Up without a selection takes the last block of the list, not the one above the bookmark's: before `a` there is none.
+///   Before `w` nothing is asked then: the block that the reader chose is the bookmark (R-105).
 #[test]
 fn view1_matrix_b_a_movement_beside_the_bookmarks_answer_in_every_order() {
     let ends = |order: &str, movement: &str| {
@@ -2058,25 +2559,53 @@ fn view1_matrix_b_a_movement_beside_the_bookmarks_answer_in_every_order() {
             }
             model.draw();
         }
-        let guards = guards(&model);
-        let end = model.app.body_scroll == 0;
+        let (guards, screen) = (guards(&model), model.draw());
         for _ in 0..2 {
             model.polls();
             model.draw();
         }
         let loaded = model.app.blocks.loaded_body(&id).is_some();
-        let own = model.app.blocks.anchored().as_ref() == Some(&id);
-        (guards, own, end, loaded)
+        let selected = model.app.blocks.anchored().expect("a selection");
+        assert_eq!(id, "m3");
+        (guards, (selected, loaded), screen, model.draw())
     };
     let all = orders(&['w', 'a', 'm'], |order| comes_before(order, 'w', 'a'));
     assert_eq!(all, ["wam", "wma", "mwa"]);
     for movement in ["a page down", "to the end", "Tab", "Up"] {
         let calm = ends("wam", movement);
         assert_eq!(calm.0, (false, false), "{movement}");
+        let selected = if movement == "Up" { "m35" } else { "m3" };
+        assert_eq!(calm.1.0, selected, "{movement}");
         for order in &all {
             let end = ends(order, movement);
             assert_eq!(end.0, calm.0, "{order}, {movement}: the protection");
-            assert_eq!(end, calm, "{order}, {movement}");
+            let expected = match (order.as_str(), movement) {
+                ("mwa", "a page down") => {
+                    let rests = ends("wa", movement);
+                    assert_ne!(rests.2, calm.2, "the page moves the screen");
+                    (calm.1.clone(), rests.2, rests.3)
+                }
+                ("wma" | "mwa", "Up") => {
+                    let last = (block("C0"), false);
+                    assert_eq!(end.1, last, "{order}, {movement}");
+                    let marked = |row: &String| row.starts_with("> 你：same words");
+                    assert!(end.2.iter().any(marked), "{}", end.2.join("\n"));
+                    let other = ends(if order == "wma" { "mwa" } else { "wma" }, movement);
+                    (last, other.2, other.3)
+                }
+                _ => (calm.1.clone(), calm.2.clone(), calm.3.clone()),
+            };
+            assert_eq!(end.1, expected.0, "{order}, {movement}: the selection");
+            let same = |now: &[String], then: &[String], what: &str| {
+                let (now, then) = (now.join("\n"), then.join("\n"));
+                assert_eq!(now, then, "{order}, {movement}: {what}\n{now}\n\n{then}");
+            };
+            same(&end.2, &expected.1, "the screen");
+            same(
+                &end.3,
+                &expected.2,
+                "the screen when nothing is read any more",
+            );
         }
     }
 }
@@ -2105,8 +2634,25 @@ const RECEIPT: [&str; 3] = [
     "bytes of it 539",
 ];
 
+/// `y` on the selected block; the job's receipt, which is not shown yet.
+fn copy(model: &mut Model) -> blocks::JobDone {
+    model.app.blocks.copy();
+    let jobs = model.app.take_block_jobs();
+    assert_eq!(jobs.len(), 1);
+    jobs[0].copied(RECEIPT.map(str::to_owned).to_vec())
+}
+
+/// The keys of the list are the selected block's.
+fn body_keys(model: &mut Model) {
+    if model.app.stack.last() != Some(&Layer::Body) {
+        model.app.key(key(KeyCode::Tab));
+    }
+    assert_eq!(model.app.stack.last(), Some(&Layer::Body));
+}
+
 /// One cell: `kind` grows, with `new` events below while the keys pin the window, or with the keys in the editor. Enter is
-/// also pressed at `again`: before the events, between them and the growth, or after it.
+/// also pressed at `again`: before the events, between them and the growth, or after it. Only a new receipt of the block's
+/// own copy may take the first row of a block that is taller than the window.
 fn grows(
     kind: &str,
     size: (u16, u16),
@@ -2124,6 +2670,7 @@ fn grows(
     }
     rows(&mut model, 40);
     let above = lines(&mut model, "north");
+    let above_block = above.clone();
     let own = match kind {
         "its own second part" => part(&mut model, "parts", 0, "uno\n", false),
         "an observation" => {
@@ -2165,6 +2712,16 @@ fn grows(
         // The keys are the editor's again: the pane follows its end.
         model.leave();
     }
+    let receipt = (kind == "another block's receipt").then(|| {
+        select(&mut model, &id_of(&above_block));
+        model.draw();
+        let done = copy(&mut model);
+        select(&mut model, &id);
+        if new.is_none() {
+            model.leave();
+        }
+        done
+    });
     model.draw();
     let _ = first(&model, &id).ok_or_else(|| format!("{what}: not there:\n{}", text(&model)))?;
     // What has to be there before the growth.
@@ -2173,12 +2730,23 @@ fn grows(
             gate.hold(&own);
             model.app.open_block();
         }
+        "its own body under an old receipt" => {
+            let done = copy(&mut model);
+            model.app.block_job_done(done);
+            assert!(text(&model).contains(RECEIPT[2]), "{}", text(&model));
+            gate.hold(&own);
+            model.app.open_block();
+        }
         "its own retry" => {
             model.app.open_block();
             model.polls();
             assert!(text(&model).contains("DB_BUSY"), "{}", text(&model));
         }
-        "its own second part" | "a copy's receipt" => {
+        "its own second part"
+        | "a copy's receipt"
+        | "another block's receipt"
+        | "a receipt that the Timeline hid"
+        | "a receipt that fullscreen hid" => {
             model.app.open_block();
             arrives(&mut model, &id);
             model.draw();
@@ -2196,8 +2764,7 @@ fn grows(
     model.app.poll_blocks();
     stays(&model, &id, &format!("{what}: before"))?;
     let press = |model: &mut Model, when: &str| {
-        // On the observations Enter is what makes them grow.
-        if when == again && kind != "an observation" {
+        if when == again {
             model.app.open_block();
             model.app.poll_blocks();
             stays(model, &id, &format!("{what}: Enter {when}"))?;
@@ -2214,11 +2781,28 @@ fn grows(
             model.polls();
         }
         "a copy's receipt" => {
-            model.app.blocks.copy();
-            let jobs = model.app.take_block_jobs();
-            assert_eq!(jobs.len(), 1);
-            let done = jobs[0].copied(RECEIPT.map(str::to_owned).to_vec());
+            let done = copy(&mut model);
             model.app.block_job_done(done);
+        }
+        "another block's receipt" => {
+            model.app.block_job_done(receipt.expect("its receipt"));
+        }
+        // It came, and was counted by the frame of the other view: back in the list it is no news.
+        "a receipt that the Timeline hid" => {
+            let done = copy(&mut model);
+            timeline(&mut model);
+            model.app.block_job_done(done);
+            model.draw();
+            model.app.key(key(KeyCode::Esc));
+        }
+        "a receipt that fullscreen hid" => {
+            let done = copy(&mut model);
+            body_keys(&mut model);
+            model.app.key(key(KeyCode::Char('f')));
+            assert!(text(&model).contains("全屏 "), "{}", text(&model));
+            model.app.block_job_done(done);
+            model.draw();
+            model.app.key(key(KeyCode::Esc));
         }
         _ => {
             gate.let_go();
@@ -2242,11 +2826,22 @@ fn grows(
         if !tall {
             stays(&model, &id, &format!("{what}: both have room"))?;
         }
+        if again == "after" {
+            // The block is open and read: Enter changes nothing.
+            model.app.open_block();
+        }
         for _ in 0..3 {
             model.app.poll_blocks();
             if text(&model) != shown {
                 return Err(format!("{what}: idle:\n{shown}\n{}", text(&model)));
             }
+        }
+        return Ok(());
+    }
+    if kind == "a receipt that the Timeline hid" && new > Some(0) {
+        // The keys are the editor's again: the pane follows the new rows (P6), which take the first row of a tall block.
+        if !newest(&model) {
+            return Err(format!("{what}: not followed:\n{}", text(&model)));
         }
         return Ok(());
     }
@@ -2324,4 +2919,638 @@ fn view1_matrix_c_an_observation_grows() {
 #[test]
 fn view1_matrix_c_a_copys_receipt_grows() {
     growths("a copy's receipt");
+}
+
+#[test]
+fn view1_matrix_c_its_body_grows_under_an_old_receipt() {
+    growths("its own body under an old receipt");
+}
+
+#[test]
+fn view1_matrix_c_another_blocks_receipt_grows() {
+    growths("another block's receipt");
+}
+
+#[test]
+fn view1_matrix_c_a_receipt_that_the_timeline_hid() {
+    growths("a receipt that the Timeline hid");
+}
+
+#[test]
+fn view1_matrix_c_a_receipt_that_fullscreen_hid() {
+    growths("a receipt that fullscreen hid");
+}
+
+// The walk (DC-VIEW-1 Amendment 4): random keys, wheel, answers, events, receipts, views and sizes. What must hold is
+// read off the drawn screen and nothing else.
+
+/// One step of the walk. Its number chooses among what the screen offers, so a shorter sequence still means something.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Key(KeyCode),
+    /// The same key twice before a frame.
+    Twice(KeyCode),
+    /// Up or down, over the selected block or beside every block.
+    Wheel(bool, bool),
+    Click(usize),
+    /// So many events without a block.
+    Events(usize),
+    /// A message of so many lines, its body held or not, and a row after it.
+    Message(usize, bool),
+    /// The held bodies come; so many events in the same frame.
+    Late(usize),
+    /// `y` on the selected block: its receipt comes with a later step.
+    Copy,
+    Receipt,
+    Question,
+    View(usize),
+    Size(u16, u16),
+    /// The rules that a sequence of keys states.
+    ReadsThrough,
+    Ends,
+    Again,
+    Hides,
+}
+
+struct Walk {
+    model: Model,
+    gate: Arc<Gate>,
+    _opened: Opened,
+    /// The messages: the number of the event, the lines of the body.
+    texts: std::collections::BTreeMap<i64, usize>,
+    held: Vec<String>,
+    copies: Vec<(i64, blocks::JobDone)>,
+    asked: bool,
+    /// The keys are the editor's and the pane stood at its end; only the host has done something since.
+    follows: bool,
+    shown: Vec<String>,
+}
+
+/// The line `n` of the body of the message #`seq`.
+fn line_of(seq: i64, n: usize) -> String {
+    format!("w{seq:04} {n:02}")
+}
+
+impl Walk {
+    fn new(size: (u16, u16), before: usize) -> Self {
+        let mut model = Model::bytes(false);
+        model.size = size;
+        let gate = Gate::on(&mut model);
+        rows(&mut model, before);
+        let shown = model.draw();
+        Self {
+            _opened: Opened(gate.clone()),
+            gate,
+            model,
+            texts: std::collections::BTreeMap::new(),
+            held: Vec::new(),
+            copies: Vec::new(),
+            asked: false,
+            follows: true,
+            shown,
+        }
+    }
+
+    /// Every read that is not held comes; then a frame.
+    fn settles(&mut self) {
+        let end = Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let changed = self.model.app.poll_blocks();
+            let waits = self.texts.keys().any(|seq| {
+                let id = format!("m{seq}");
+                let load = self.model.app.blocks.body_load(&id);
+                let loads = matches!(load, Some(crate::block_cache::BodyLoad::Loading { .. }));
+                loads && !self.held.contains(&id)
+            });
+            if !changed && !waits {
+                break;
+            }
+            assert!(Instant::now() < end, "the reads do not end");
+            std::thread::yield_now();
+        }
+        self.shown = self.model.draw();
+    }
+
+    fn key(&mut self, code: KeyCode) {
+        self.model.app.key(key(code));
+        self.settles();
+    }
+
+    fn has(&self, text: &str) -> bool {
+        self.shown.iter().any(|row| row.contains(text))
+    }
+
+    /// The list of the Workspace is on the screen. Which view the reader asked for is no number that is judged.
+    fn listed(&self) -> bool {
+        let app = &self.model.app;
+        app.view == View::Workspace && !app.timeline_active() && !self.has("全屏 ")
+    }
+
+    fn keys_in_the_list(&self) -> bool {
+        self.has("> 焦点 list")
+    }
+
+    /// The event whose block is marked, with its first row on the screen.
+    fn marked(&self) -> Option<i64> {
+        let row = self
+            .shown
+            .iter()
+            .find(|row| row.starts_with("> 助手 cto · #"));
+        let row = row?.strip_prefix("> 助手 cto · #")?;
+        row.split(' ').next()?.parse().ok()
+    }
+
+    /// The marked block is open under its first row, and a line of its body is on the screen.
+    fn reads(&self) -> Option<(i64, usize)> {
+        let seq = self.marked()?;
+        let lines = *self.texts.get(&seq)?;
+        let open = self.has(&format!("  展开 message m{seq} "));
+        let any = (0..lines).any(|n| self.has(&line_of(seq, n)));
+        (open && any).then_some((seq, lines))
+    }
+
+    /// The row of the newest event is on the screen, and so is the end of the list: no row of it is below that.
+    fn at_its_end(&self) -> bool {
+        let newest = format!("#{} run.mode_changed", self.model.log.len());
+        let at = self.shown.iter().position(|row| row.starts_with(&newest));
+        let below = at.and_then(|at| self.shown.get(at + 1));
+        below.is_some_and(|row| {
+            ["你：", "已接受", "> 焦点", ">"]
+                .iter()
+                .any(|own| row.starts_with(own))
+        })
+    }
+
+    fn newest(&self) -> bool {
+        let newest = format!("#{} run.mode_changed", self.model.log.len());
+        self.shown.iter().any(|row| row.starts_with(&newest))
+    }
+
+    /// The first event of the log is on the screen.
+    fn oldest(&self) -> bool {
+        self.shown
+            .iter()
+            .any(|row| row.starts_with("#1 run.mode_changed"))
+    }
+
+    fn fails(&self, rule: &str, before: &[String]) -> Result<(), String> {
+        let screen = |rows: &[String]| {
+            let rows = rows.iter().map(|row| format!("    |{}", row.trim_end()));
+            rows.collect::<Vec<_>>().join("\n")
+        };
+        Err(format!(
+            "{rule}\n  before:\n{}\n  after:\n{}",
+            screen(before),
+            screen(&self.shown)
+        ))
+    }
+
+    fn takes(&mut self, step: Step) -> Result<(), String> {
+        let before = self.shown.clone();
+        let marked = self.marked();
+        let listed = self.listed();
+        // I3 and I6 speak of what the host does.
+        let mut host = false;
+        let mut others = false;
+        let events = self.model.log.len();
+        match step {
+            Step::Key(code) => {
+                self.key(code);
+                // I5: a page of the Timeline's list, whatever block is open under it.
+                let edge = match code {
+                    KeyCode::PageUp => " record 1.",
+                    KeyCode::PageDown => " record 60.",
+                    _ => "",
+                };
+                let list = self.model.app.timeline_active() && self.has(" record ");
+                if list && !edge.is_empty() && self.shown == before && !self.has(edge) {
+                    return self.fails("I5: a page of the Timeline moves nothing", &before);
+                }
+            }
+            Step::Twice(code) => {
+                self.model.app.key(key(code));
+                self.key(code);
+            }
+            Step::Wheel(up, over) => {
+                let id = self.model.app.blocks.anchored().filter(|_| over);
+                let hit = {
+                    let frame = self.model.app.frame_body.borrow();
+                    id.filter(|id| frame.hits.iter().any(|(_, hit)| hit == id))
+                };
+                wheel(&mut self.model, up, hit.as_deref());
+                self.settles();
+                let still = self.shown == before;
+                if hit.is_none() && still && listed && !self.asked {
+                    // I5: beside a block the wheel moves the pane that is drawn.
+                    if up && !self.oldest() {
+                        return self.fails("I5: the wheel up moves nothing", &before);
+                    }
+                    let last = format!("#{} ", self.model.log.len());
+                    // The open text of the last exchange may be all that a small pane shows at its end.
+                    let exchange = self.has("  展开 message C0/input/public ");
+                    if !up
+                        && !exchange
+                        && !self.has(&last)
+                        && !self.has(&line_of(self.model.log.len() as i64, 0))
+                    {
+                        return self.fails("I5: the wheel down moves nothing", &before);
+                    }
+                }
+            }
+            Step::Click(n) => {
+                let ids: Vec<String> = {
+                    let frame = self.model.app.frame_body.borrow();
+                    frame.hits.iter().map(|(_, id)| id.clone()).collect()
+                };
+                if let Some(id) = ids.get(n % ids.len().max(1)) {
+                    press(&mut self.model.app, id);
+                    if n % 2 == 1 {
+                        press(&mut self.model.app, id);
+                    }
+                }
+                self.settles();
+            }
+            Step::Events(n) => {
+                rows(&mut self.model, n);
+                (host, others) = (true, false);
+                self.settles();
+            }
+            Step::Message(lines, hold) => {
+                let seq = self.model.log.len() as i64 + 1;
+                let body: Vec<_> = (0..lines).map(|n| line_of(seq, n)).collect();
+                let event = self.model.message(body.join("\n"));
+                if hold && self.held.is_empty() {
+                    self.gate.hold(&event);
+                    self.held.push(id_of(&event));
+                }
+                self.model.app.event(&event);
+                self.texts.insert(seq, lines);
+                rows(&mut self.model, 1);
+                host = true;
+                self.settles();
+            }
+            Step::Late(n) => {
+                if self.held.is_empty() && n == 0 {
+                    return Ok(());
+                }
+                self.gate.let_go();
+                let came = std::mem::take(&mut self.held);
+                // The bodies are read before the events of the same frame.
+                let end = Instant::now() + std::time::Duration::from_secs(30);
+                let loads = |app: &App, id: &String| {
+                    let load = app.blocks.body_load(id);
+                    matches!(load, Some(crate::block_cache::BodyLoad::Loading { .. }))
+                };
+                while came.iter().any(|id| loads(&self.model.app, id)) {
+                    assert!(Instant::now() < end, "the held bodies do not come");
+                    self.model.app.poll_blocks();
+                    std::thread::yield_now();
+                }
+                rows(&mut self.model, n);
+                (host, others) = (true, n == 0);
+                self.settles();
+            }
+            Step::Copy => {
+                let id = self.model.app.blocks.anchored();
+                let seq = id.and_then(|id| id.strip_prefix('m')?.parse().ok());
+                let out = self.copies.iter().any(|(own, _)| Some(*own) == seq);
+                if let Some(seq) = seq.filter(|_| !out) {
+                    self.model.app.blocks.copy();
+                    for job in self.model.app.take_block_jobs() {
+                        let lines = RECEIPT.map(str::to_owned).to_vec();
+                        self.copies.push((seq, job.copied(lines)));
+                    }
+                }
+                self.settles();
+            }
+            Step::Receipt => {
+                if let Some((seq, done)) = self.copies.pop() {
+                    let selected = self.model.app.blocks.anchored();
+                    self.model.app.block_job_done(done);
+                    (host, others) = (true, selected != Some(format!("m{seq}")));
+                }
+                self.settles();
+            }
+            Step::Question => {
+                self.asked = !self.asked;
+                let questions = if self.asked {
+                    json!([{"question_id":"q","text":"which one ".repeat(12),"choices":[
+                        {"choice_id":"a","label":"the first"},{"choice_id":"b","label":"the second"}]}])
+                } else {
+                    json!([])
+                };
+                self.model
+                    .app
+                    .projection(&json!({"run_id":"R","state":"RUNNING",
+                    "projection":{"mode":"AUTO","questions":questions}}));
+                self.settles();
+            }
+            Step::View(n) => {
+                self.goes(n);
+                self.settles();
+            }
+            Step::Size(width, height) => {
+                self.model.size = (width, height);
+                self.settles();
+            }
+            Step::ReadsThrough => self.reads_through()?,
+            Step::Ends => self.ends()?,
+            Step::Again => self.again()?,
+            Step::Hides => self.hides()?,
+        }
+        let came = self.model.log.len() > events;
+        if came && self.follows && self.listed() && !self.asked && !self.newest() {
+            return self.fails("I3: the newest event is not on the screen", &before);
+        }
+        if others && listed && marked.is_some() && self.marked() != marked {
+            return self.fails("I6: the first row of the selected block left", &before);
+        }
+        // A click, a question or another size leave the pane where it is; the way down leads to its end.
+        let stays = host || matches!(step, Step::Click(_) | Step::Question | Step::Size(..));
+        let down = [Step::Key(KeyCode::PageDown), Step::Twice(KeyCode::PageDown)].contains(&step)
+            || matches!(step, Step::Wheel(false, _));
+        self.follows = self.listed()
+            && !self.keys_in_the_list()
+            && (stays && self.follows || down && self.at_its_end());
+        // Nothing happens: the same screen.
+        let shown = self.shown.clone();
+        self.settles();
+        if self.shown != shown {
+            return self.fails("I0: painted again it is another screen", &shown);
+        }
+        Ok(())
+    }
+
+    fn goes(&mut self, n: usize) {
+        let model = &mut self.model;
+        match n % 4 {
+            0 => model.app.apply_action(Action::Workspace),
+            1 => {
+                model.app.apply_action(Action::Timeline);
+                let Some(query) = model.app.take_pending_timeline_read() else {
+                    return;
+                };
+                let items: Vec<_> = (1..=60)
+                    .map(|n| {
+                        json!({"seq":n,"run_id":"R","block_id":format!("b{n}"),"kind":"run.mode_changed",
+                        "summary":format!("record {n}."),"refs":[]})
+                    })
+                    .collect();
+                let page: hoh_core::persistence::TimelinePage = serde_json::from_value(
+                    json!({"items":items,"watermark":60,"next_cursor":null}),
+                )
+                .expect("page");
+                let fold = crate::timeline::TimelineFold::from_snapshot(&[page]).expect("fold");
+                model.app.apply_timeline_read(&query, Ok(fold));
+            }
+            n => {
+                model.app.focus_target = Some(focus_target());
+                model.app.apply_action(Action::Focus);
+                if n == 3 {
+                    model.app.apply_action(Action::Split);
+                }
+                let Some(query) = model.app.take_pending_focus_read() else {
+                    return;
+                };
+                let items: Vec<Value> = (3..=50)
+                    .map(|i| {
+                        json!({"seq":i,"run_id":"R","level":"agent","event_id":format!("E{i}"),
+                        "kind":"public.message","role":"developer","role_epoch":1,"attempt_id":"A",
+                        "session_id":"S1","block_id":format!("f{i}"),"summary":format!("City {i:02}"),"refs":[]})
+                    })
+                    .collect();
+                let page: hoh_core::persistence::TimelinePage = serde_json::from_value(
+                    json!({"items":items,"watermark":50,"next_cursor":null}),
+                )
+                .expect("page");
+                let mut view =
+                    crate::focus::fold_focus_pages(std::slice::from_ref(&page), Some("A"))
+                        .expect("a page of the Focus");
+                view.edges = crate::focus::Edges::from_page(&page, None);
+                model.app.accept_focus_page(&query, None, Ok(view));
+            }
+        }
+    }
+
+    /// I1: from the first row of an opened body to its end by PageDown, and back by PageUp: every line is seen.
+    fn reads_through(&mut self) -> Result<(), String> {
+        let Some((seq, lines)) = self.reads() else {
+            return Ok(());
+        };
+        if !self.keys_in_the_list() || !self.has(&line_of(seq, 0)) {
+            return Ok(());
+        }
+        for (code, to) in [(KeyCode::PageDown, lines - 1), (KeyCode::PageUp, 0)] {
+            let start = self.shown.clone();
+            let mut seen = BTreeSet::new();
+            for _ in 0..2 * lines + 4 {
+                seen.extend((0..lines).filter(|n| self.has(&line_of(seq, *n))));
+                if self.has(&line_of(seq, to)) {
+                    break;
+                }
+                self.key(code);
+            }
+            let missing: Vec<_> = (0..lines).filter(|n| !seen.contains(n)).collect();
+            if !missing.is_empty() {
+                let rule = format!("I1: {code:?} through #{seq} leaves out {missing:?}");
+                return self.fails(&rule, &start);
+            }
+        }
+        Ok(())
+    }
+
+    /// I2: the end of the open body is seen after at most two End keys and before the end of the list, which one more
+    /// brings.
+    fn ends(&mut self) -> Result<(), String> {
+        let Some((seq, lines)) = self.reads() else {
+            return Ok(());
+        };
+        if !self.keys_in_the_list() || self.asked {
+            return Ok(());
+        }
+        let start = self.shown.clone();
+        let there = self.newest();
+        let last = line_of(seq, lines - 1);
+        let mut seen = self.has(&last);
+        for n in 1..=3 {
+            self.key(KeyCode::End);
+            seen |= self.has(&last);
+            if !seen && (n == 2 || !there && self.newest()) {
+                return self.fails(&format!("I2: End {n}: no end of #{seq}"), &start);
+            }
+        }
+        let filler = !self.texts.contains_key(&(self.model.log.len() as i64));
+        if filler && self.listed() && !self.newest() {
+            return self.fails("I2: End does not reach the end of the list", &start);
+        }
+        Ok(())
+    }
+
+    /// I4: Enter once more on the block that is open and read.
+    fn again(&mut self) -> Result<(), String> {
+        if self.reads().is_none() || !self.keys_in_the_list() {
+            return Ok(());
+        }
+        let start = self.shown.clone();
+        self.key(KeyCode::Enter);
+        if self.shown != start {
+            return self.fails("I4: Enter on the open block changes the screen", &start);
+        }
+        Ok(())
+    }
+
+    /// I5: the pane under a fullscreen block is where it was when the block leaves.
+    fn hides(&mut self) -> Result<(), String> {
+        if self.reads().is_none() || !self.keys_in_the_list() || !self.listed() {
+            return Ok(());
+        }
+        let start = self.shown.clone();
+        self.key(KeyCode::Char('f'));
+        for up in [true, true, false, true] {
+            wheel(&mut self.model, up, None);
+            self.settles();
+        }
+        self.key(KeyCode::Esc);
+        // The first row of the pane may have become the head of its exchange, as before this package.
+        if self.shown[2..] != start[2..] {
+            return self.fails("I5: the hidden pane moved", &start);
+        }
+        Ok(())
+    }
+}
+
+/// A sequence of numbers that a seed gives (splitmix64).
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) % n as u64) as usize
+    }
+
+    fn step(&mut self) -> Step {
+        const KEYS: [KeyCode; 12] = [
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Up,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Enter,
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::End,
+            KeyCode::Home,
+            KeyCode::Esc,
+            KeyCode::Char('f'),
+        ];
+        match self.below(40) {
+            0..=11 => Step::Key(KEYS[self.below(KEYS.len())]),
+            12 => Step::Twice([KeyCode::PageUp, KeyCode::PageDown, KeyCode::End][self.below(3)]),
+            13..=16 => Step::Wheel(self.below(2) == 0, self.below(2) == 0),
+            17 | 18 => Step::Click(self.below(40)),
+            19 | 20 => Step::Events(1 + self.below(3)),
+            21..=24 => Step::Message(1 + self.below(45), self.below(2) == 0),
+            25..=27 => Step::Late(self.below(3)),
+            28 => Step::Copy,
+            29 => Step::Receipt,
+            30 => Step::Question,
+            31 | 32 => Step::View(self.below(4)),
+            33 => Step::Size(40 + self.below(141) as u16, 10 + self.below(31) as u16),
+            34 | 35 => Step::ReadsThrough,
+            36 | 37 => Step::Ends,
+            38 => Step::Again,
+            _ => Step::Hides,
+        }
+    }
+}
+
+type Start = ((u16, u16), usize);
+
+/// The steps in one new App; what failed and at which of them.
+fn walks((size, before): Start, steps: &[Step]) -> Result<(), (usize, String)> {
+    let mut walk = Walk::new(size, before);
+    for (n, step) in steps.iter().enumerate() {
+        walk.takes(*step).map_err(|why| (n, why))?;
+    }
+    Ok(())
+}
+
+/// A shorter sequence that fails for the same rule.
+fn shortened(start: Start, mut steps: Vec<Step>, why: String) -> (Vec<Step>, String) {
+    let rule = |why: &str| why[..3].to_owned();
+    let mut told = why;
+    let mut size = steps.len().div_ceil(2);
+    while size > 0 {
+        let mut at = 0;
+        let mut less = false;
+        while at < steps.len() {
+            let mut fewer = steps.clone();
+            fewer.drain(at..(at + size).min(fewer.len()));
+            match walks(start, &fewer) {
+                Err((n, why)) if rule(&why) == rule(&told) => {
+                    fewer.truncate(n + 1);
+                    (steps, told, less) = (fewer, why, true);
+                }
+                _ => at += size,
+            }
+        }
+        if size == 1 && !less {
+            break;
+        }
+        size = if size == 1 { 1 } else { size.div_ceil(2) };
+    }
+    (steps, told)
+}
+
+/// Walks of [`STEPS_OF_A_WALK`] steps, each from its own seed, until `time` is over; at least `least` of them. The
+/// failures, shortened, at most `most`.
+fn walk_from(seed: u64, least: u64, time: std::time::Duration, most: usize) {
+    const STEPS_OF_A_WALK: usize = 60;
+    let begin = Instant::now();
+    let (mut walked, mut failures) = (0, Vec::new());
+    while walked < least || begin.elapsed() < time {
+        let own = seed.wrapping_add(walked);
+        walked += 1;
+        let mut dice = Dice(own.wrapping_mul(0x2545_f491_4f6c_dd1d));
+        let size = (40 + dice.below(141) as u16, 10 + dice.below(31) as u16);
+        let start = (size, 2 + dice.below(50));
+        let steps: Vec<_> = (0..STEPS_OF_A_WALK).map(|_| dice.step()).collect();
+        let Err((n, why)) = walks(start, &steps) else {
+            continue;
+        };
+        let (steps, why) = shortened(start, steps[..=n].to_vec(), why);
+        failures.push(format!("seed {own}, from {start:?}: {steps:?}\n  {why}"));
+        if failures.len() == most {
+            break;
+        }
+    }
+    println!(
+        "seed {seed}: {walked} walks of {STEPS_OF_A_WALK} steps in {:?}, {} failed",
+        begin.elapsed(),
+        failures.len()
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// The permanent form: a fixed seed and a fixed number of walks.
+#[test]
+fn view1_walk_holds_what_the_screen_shows() {
+    walk_from(4130, 12, std::time::Duration::ZERO, 4);
+}
+
+/// The long form, by hand: `HOH_VIEW1_WALK=<seed>:<minutes>`.
+#[test]
+#[ignore = "runs for minutes"]
+fn view1_walk_long() {
+    const SEED_AND_MINUTES: (u64, u64) = (1_000_000, 20);
+    let given = std::env::var("HOH_VIEW1_WALK").ok();
+    let given = given.and_then(|given| {
+        let (seed, minutes) = given.split_once(':')?;
+        Some((seed.parse().ok()?, minutes.parse().ok()?))
+    });
+    let (seed, minutes) = given.unwrap_or(SEED_AND_MINUTES);
+    walk_from(seed, 1, std::time::Duration::from_secs(60 * minutes), 12);
 }
