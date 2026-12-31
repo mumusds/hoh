@@ -135,8 +135,8 @@ pub(super) struct Opening {
 struct Returning {
     id: String,
     opening: Option<Opening>,
-    /// Its first row was on the screen at the end of the pane, over the events up to this one (V8).
-    seen: Option<i64>,
+    /// Its first row was on the screen at the end of the pane (V8).
+    seen: bool,
 }
 
 #[derive(Debug, Default)]
@@ -172,6 +172,8 @@ pub(super) struct Transcript {
     pub(super) opening: Option<Opening>,
     /// The opening of the bookmark's block, until that is back: a step of the reader ends both ([`App::end_opening`]).
     returning: Option<Returning>,
+    /// The rows before this one were written with the window: its notice is no new row.
+    pub(super) installed: u64,
     /// What was read when a fullscreen block covered the pane, while it does ([`App::full_block`]).
     beneath: Option<Reading>,
     // Descriptor count, body and metadata capacity, resident part references.
@@ -534,16 +536,14 @@ impl App {
         }
     }
 
-    /// The newest event that is known, when the first row of the block `id` was painted last at the end of the list.
-    fn shown_at_end(&self, id: &str) -> Option<i64> {
+    /// The first row of the block `id` was painted last at the end of the list.
+    fn shown_at_end(&self, id: &str) -> bool {
         let painted = self.painted.borrow();
-        let end = self.body_scroll == 0 && painted.at_end && !painted.let_go;
-        let newest = self.transcript.entries.last_key_value();
-        (end && painted.above(id).is_some()).then(|| newest.map_or(0, |(seq, _)| *seq))
+        self.body_scroll == 0 && painted.at_end && painted.above(id).is_some()
     }
 
     /// The bookmark's block is selected again, and what its opening protects goes on. `placed`: its row is at the end of
-    /// the pane again when it was and no step came since; events that came meanwhile are new unless the pane is pinned.
+    /// the pane again when it was and no step came since. What the reader had seen and did stands.
     fn bring_back(&mut self, mark: &Bookmark, placed: bool) {
         self.blocks.restore(&mark.anchor, mark.base, mark.expanded);
         let id = &mark.anchor.block_id;
@@ -552,12 +552,8 @@ impl App {
             return;
         };
         self.transcript.opening = back.opening;
-        let follows = self.painted.get_mut().let_go;
-        if let Some(last) = back.seen.filter(|_| placed && !follows) {
-            let newer = self.transcript.entries.range(last + 1..);
-            let newer = newer.map(|(_, e)| e.rows.start).min();
-            let newer = newer.filter(|_| !self.stack.contains(&Layer::Body));
-            self.block_at_end(id, newer.unwrap_or(self.next_row));
+        if back.seen && placed {
+            self.block_at_end(id);
         }
     }
 
@@ -955,12 +951,38 @@ impl App {
         appended
     }
 
+    /// The newest rows of the list among those with a line from the document row `start` on.
+    fn newest_from(&self, owners: &viewport::Owners, start: usize) -> Newest {
+        let rows = owners.events();
+        let rows = rows.filter(|(_, rows)| !rows.is_empty() && rows.end > start);
+        let mut rows: BTreeSet<_> = rows.map(|(i, _)| self.messages[i].id).collect();
+        let mut event = 0;
+        for (seq, entry) in &self.transcript.entries {
+            if entry.rows.clone().filter(|id| rows.remove(id)).count() > 0 {
+                event = *seq;
+            }
+        }
+        let others = rows.range(self.transcript.installed..);
+        (event, others.last().copied().unwrap_or_default())
+    }
+
     /// The selected block whose first row the next frame at the end of the list keeps in its window (V8): the last one
-    /// had it there, and new rows, which move the window by `moved`, do not push it out.
-    pub(super) fn kept_block(&self, painted: &Painted, moved: usize) -> Option<&str> {
-        let ends = painted.at_end && !painted.let_go && painted.size == self.drawn.get();
+    /// had it there, the reader has not gone to the end since, and the `keys` are in the list or no row came that they
+    /// had not seen when they selected it.
+    pub(super) fn kept_block(
+        &self,
+        painted: &Painted,
+        keys: bool,
+        owners: &viewport::Owners,
+    ) -> Option<&str> {
+        let ends = painted.at_end && !self.reader.gone && painted.size == self.drawn.get();
         let id = self.blocks.anchor()?.block_id.as_str();
-        (ends && self.shows_list() && painted.above(id)? >= moved).then_some(id)
+        let there = ends && self.shows_list() && painted.above(id).is_some();
+        let calm = || {
+            let (now, seen) = (self.newest_from(owners, 0), self.reader.seen);
+            now.0 <= seen.0 && now.1 <= seen.1
+        };
+        (there && (keys || calm())).then_some(id)
     }
 
     /// A frame was painted: what V9 names is decided on it until the next one.
@@ -977,16 +999,11 @@ impl App {
             return;
         }
         painted.at_end = self.body_scroll == 0;
-        // New rows were painted at the end while the keys are not in the list: the pane follows them from here (W1).
-        let pin = frame.reveal.order.and_then(|order| order.selected_tail);
-        let free = painted.at_end && pin.is_none() && self.blocks.anchor().is_some();
-        painted.let_go |= free
-            && painted.next_row > 0
-            && self.rows_since(&frame.reveal.owners, painted.next_row) > 0;
-        // Rows below a pinned window are new for the pane that goes on without the pin.
-        let below = frame.reveal.pinned && frame.reveal.from_end > 0;
-        if !below {
-            painted.next_row = self.next_row;
+        if frame.reveal.from_end == 0 {
+            let start = frame.doc_len.saturating_sub(frame.reveal.room);
+            let now = self.newest_from(&frame.reveal.owners, start);
+            let old = painted.newest;
+            painted.newest = (old.0.max(now.0), old.1.max(now.1));
         }
         painted.size = self.drawn.get();
         painted.doc = frame.doc_len;
@@ -994,13 +1011,14 @@ impl App {
         painted.back = None;
     }
 
-    /// The end of the pane shows the first row of the block `id`, as if it was painted there before the row `next_row`.
-    pub(super) fn block_at_end(&mut self, id: &str, next_row: u64) {
-        *self.painted.get_mut() = Painted {
+    /// The end of the pane shows the first row of the block `id`, as if it was painted there.
+    pub(super) fn block_at_end(&mut self, id: &str) {
+        let painted = self.painted.get_mut();
+        *painted = Painted {
             listed: true,
             at_end: true,
             size: self.drawn.get(),
-            next_row,
+            newest: painted.newest,
             receipts: self.blocks.receipts,
             back: Some(id.to_owned()),
             ..Painted::default()
@@ -1272,7 +1290,10 @@ impl App {
     pub(super) fn select_block(&mut self, id: &str) {
         let before = self.blocks.anchored();
         self.blocks.select(id);
-        self.painted.get_mut().let_go = false;
+        self.reader = Reader {
+            seen: self.painted.get_mut().newest,
+            gone: false,
+        };
         if self.blocks.anchored() != before {
             self.end_opening();
         }
@@ -1921,7 +1942,7 @@ impl App {
     pub(super) fn leave_for_end(&mut self) {
         self.step(|app| {
             app.go_to_end();
-            app.painted.get_mut().let_go = true;
+            app.reader.gone = true;
         });
     }
 
