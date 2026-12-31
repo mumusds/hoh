@@ -590,7 +590,7 @@ impl App {
         // above every block it would show the oldest one again, a key without an effect. Detail paging keeps the
         // stored offset and leaves the list's selection alone.
         let list = !self.timeline_detail_open();
-        let before = (self.body_scroll, self.scroll_doc);
+        let before = self.seen();
         if list {
             (self.body_scroll, self.scroll_doc) = if older {
                 self.page_position()
@@ -613,9 +613,8 @@ impl App {
         if !list || room > 0 {
             self.page_step(older, max);
         }
-        // The whole step moved the place that the panes share, or it did not (T07S5B-R-581). The end is one place.
-        let after = (self.body_scroll, self.scroll_doc);
-        if before != after && (before.0, after.0) != (0, 0) {
+        // The whole step moved the place that the panes share, or it did not (T07S5B-R-581).
+        if self.seen() != before {
             self.end_opening();
         }
         if list && room > 0 {

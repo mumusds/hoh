@@ -2970,6 +2970,8 @@ enum Step {
     Ends,
     Again,
     Hides,
+    /// The scene of I6: so many lines wait, and one of the blocks on the screen is selected.
+    Waits(usize, usize),
 }
 
 struct Walk {
@@ -2983,6 +2985,14 @@ struct Walk {
     asked: bool,
     /// The keys are the editor's and the pane stood at its end; only the host has done something since.
     follows: bool,
+    /// A step of the reader led away from the end, and none back since. The window holds its place then, not the block's
+    /// first row, also when another size or a question brought the end into it: as before this package. V8 speaks of the
+    /// end.
+    away: bool,
+    /// The same when the keys went to the list: leaving it brings that place back.
+    entered: bool,
+    /// The reader went to the end by a key or the wheel, which lets the selected block go until one is selected (V8).
+    let_go: bool,
     shown: Vec<String>,
 }
 
@@ -3007,6 +3017,9 @@ impl Walk {
             copies: Vec::new(),
             asked: false,
             follows: true,
+            away: false,
+            entered: false,
+            let_go: false,
             shown,
         }
     }
@@ -3109,6 +3122,8 @@ impl Walk {
         let before = self.shown.clone();
         let marked = self.marked();
         let listed = self.listed();
+        let keys = self.keys_in_the_list();
+        let paged = keys && self.reads().is_some();
         // I3 and I6 speak of what the host does.
         let mut host = false;
         let mut others = false;
@@ -3257,18 +3272,29 @@ impl Walk {
             Step::Ends => self.ends()?,
             Step::Again => self.again()?,
             Step::Hides => self.hides()?,
+            Step::Waits(lines, other) => self.waits(lines, other)?,
         }
-        let came = self.model.log.len() > events;
+        let came = host && self.model.log.len() > events;
         if came && self.follows && self.listed() && !self.asked && !self.newest() {
             return self.fails("I3: the newest event is not on the screen", &before);
         }
-        if others && listed && marked.is_some() && self.marked() != marked {
+        let left = marked.is_some() && self.marked() != marked;
+        if others && listed && left && !self.away && !self.let_go {
             return self.fails("I6: the first row of the selected block left", &before);
         }
-        // A click, a question or another size leave the pane where it is; the way down leads to its end.
+        if !host {
+            self.stands(step, marked, paged);
+            match (keys, self.keys_in_the_list()) {
+                (false, true) => self.entered = self.away,
+                (true, false) if step != Step::Question => self.away = self.entered,
+                _ => {}
+            }
+        }
+        // A click, a question or another size leave the pane where it is; the way down leads to its end. Over the open
+        // block the wheel turns its page.
         let stays = host || matches!(step, Step::Click(_) | Step::Question | Step::Size(..));
         let down = [Step::Key(KeyCode::PageDown), Step::Twice(KeyCode::PageDown)].contains(&step)
-            || matches!(step, Step::Wheel(false, _));
+            || step == Step::Wheel(false, false);
         self.follows = self.listed()
             && !self.keys_in_the_list()
             && (stays && self.follows || down && self.at_its_end());
@@ -3279,6 +3305,28 @@ impl Walk {
             return self.fails("I0: painted again it is another screen", &shown);
         }
         Ok(())
+    }
+
+    /// Where the reader stands after a `step` of their own, by what is drawn. `paged`: the open block had the page keys.
+    fn stands(&mut self, step: Step, marked: Option<i64>, paged: bool) {
+        use KeyCode::{Down, End, Enter, Esc, PageDown, Tab, Up};
+        let end = self.newest() && !self.asked;
+        match step {
+            Step::Key(PageDown) | Step::Twice(PageDown) if paged => {}
+            Step::Key(PageDown | End) | Step::Twice(PageDown | End) | Step::Wheel(false, _) => {
+                (self.away, self.let_go) = (!end, true);
+            }
+            Step::Ends | Step::ReadsThrough | Step::Hides => {
+                (self.away, self.let_go) = (!end, true);
+            }
+            Step::Key(Enter | Tab | Esc) | Step::Click(_) | Step::Question | Step::View(_) => {}
+            Step::Size(..) | Step::Again | Step::Waits(..) => {}
+            _ => self.away |= !end,
+        }
+        let selects = matches!(step, Step::Key(Up | Down) | Step::Click(_));
+        if selects && self.marked().is_some() && self.marked() != marked {
+            self.let_go = false;
+        }
     }
 
     fn goes(&mut self, n: usize) {
@@ -3399,6 +3447,35 @@ impl Walk {
         Ok(())
     }
 
+    /// I6: at the end of the list a message that is open waits for its body, a block on the screen is selected with the
+    /// mouse, this one or another, and the body comes.
+    fn waits(&mut self, lines: usize, other: usize) -> Result<(), String> {
+        self.takes(Step::Late(0))?;
+        if !self.listed() || self.asked {
+            return Ok(());
+        }
+        for _ in 0..40 {
+            if self.at_its_end() {
+                break;
+            }
+            wheel(&mut self.model, false, None);
+            self.settles();
+        }
+        if !self.at_its_end() {
+            return Ok(());
+        }
+        self.away = false;
+        self.takes(Step::Message(lines, true))?;
+        let own = format!("m{}", self.model.log.len() - 1);
+        for _ in 0..2 {
+            press(&mut self.model.app, &own);
+            self.settles();
+        }
+        self.takes(Step::Click(2 * other))?;
+        self.let_go &= self.marked().is_none();
+        self.takes(Step::Late(0))
+    }
+
     /// I5: the pane under a fullscreen block is where it was when the block leaves.
     fn hides(&mut self) -> Result<(), String> {
         if self.reads().is_none() || !self.keys_in_the_list() || !self.listed() {
@@ -3411,8 +3488,7 @@ impl Walk {
             self.settles();
         }
         self.key(KeyCode::Esc);
-        // The first row of the pane may have become the head of its exchange, as before this package.
-        if self.shown[2..] != start[2..] {
+        if self.shown != start {
             return self.fails("I5: the hidden pane moved", &start);
         }
         Ok(())
@@ -3446,7 +3522,7 @@ impl Dice {
             KeyCode::Esc,
             KeyCode::Char('f'),
         ];
-        match self.below(40) {
+        match self.below(43) {
             0..=11 => Step::Key(KEYS[self.below(KEYS.len())]),
             12 => Step::Twice([KeyCode::PageUp, KeyCode::PageDown, KeyCode::End][self.below(3)]),
             13..=16 => Step::Wheel(self.below(2) == 0, self.below(2) == 0),
@@ -3462,7 +3538,8 @@ impl Dice {
             34 | 35 => Step::ReadsThrough,
             36 | 37 => Step::Ends,
             38 => Step::Again,
-            _ => Step::Hides,
+            39 => Step::Hides,
+            _ => Step::Waits(1 + self.below(45), self.below(40)),
         }
     }
 }
@@ -3538,7 +3615,7 @@ fn walk_from(seed: u64, least: u64, time: std::time::Duration, most: usize) {
 /// The permanent form: a fixed seed and a fixed number of walks.
 #[test]
 fn view1_walk_holds_what_the_screen_shows() {
-    walk_from(4130, 12, std::time::Duration::ZERO, 4);
+    walk_from(5038, 12, std::time::Duration::ZERO, 4);
 }
 
 /// The long form, by hand: `HOH_VIEW1_WALK=<seed>:<minutes>`.

@@ -314,26 +314,19 @@ impl App {
     }
 
     pub(super) fn leave_body_focus(&mut self) {
-        // The window that is seen, also when the pin of the keys held it over new rows; the place where none is.
-        let window = |app: &Self| {
-            let pane = app.history_layout();
-            pane.map_or(app.body_scroll, |pane| pane.reveal.from_end)
-        };
-        let before = window(self);
-        self.pop_layer(Layer::Body);
-        if let Some(saved) = self.focus_bookmark.take() {
-            self.anchor_identity = saved.identity;
-            self.anchor_pinned = saved.pinned;
-            self.anchor_offset = saved.offset;
-            if saved.scroll == 0 {
-                self.go_to_end();
+        self.step(|app| {
+            app.pop_layer(Layer::Body);
+            if let Some(saved) = app.focus_bookmark.take() {
+                app.anchor_identity = saved.identity;
+                app.anchor_pinned = saved.pinned;
+                app.anchor_offset = saved.offset;
+                if saved.scroll == 0 {
+                    app.go_to_end();
+                }
+                app.body_scroll = saved.scroll;
+                app.scroll_doc = saved.doc;
             }
-            self.body_scroll = saved.scroll;
-            self.scroll_doc = saved.doc;
-        }
-        if window(self) != before {
-            self.end_opening();
-        }
+        });
         self.focus_visible = true;
     }
 
@@ -369,18 +362,18 @@ impl App {
             // Enter opens the selected block; on a failed one it retries (lead ruling Q4).
             KeyCode::Enter if has_blocks => self.open_block(),
             KeyCode::PageUp | KeyCode::PageDown
-                if self.block_actions_live() && self.blocks.page(key.code == KeyCode::PageDown) => {
-            }
+                if self.block_actions_live()
+                    && self.block_key(false, |b| b.page(key.code == KeyCode::PageDown)) => {}
             // Home/End: the selected open block's first or last page (M4-T05 S5b-2: any offset of a body above the
-            // 4 MiB bound is reachable, after any eviction). An End that finds the last page shown is the list's.
+            // 4 MiB bound is reachable, after any eviction). An End that finds its last row painted is the list's.
             KeyCode::Home if self.block_actions_live() && self.blocks.jump(false) => {}
-            KeyCode::End if self.block_actions_live() && self.blocks.end() => {}
-            // At the end of the pane, a window that is kept over it goes there (M4), and the pin of the keys with it.
+            KeyCode::End
+                if self.block_actions_live() && self.block_key(true, blocks::Blocks::end) => {}
+            // From there, or from a window that is kept over the end of the pane (M4), it goes to that end.
             KeyCode::End
                 if self.view == View::Workspace
-                    && !self.covered()
-                    && self.body_scroll == 0
-                    && self.place() > 0 =>
+                    && !self.painted.borrow().hidden
+                    && (self.blocks.ended() || self.body_scroll == 0 && self.place() > 0) =>
             {
                 self.leave_for_end();
                 self.scroll_doc = self.frame_body.borrow().doc_len;

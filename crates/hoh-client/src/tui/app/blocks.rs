@@ -1322,7 +1322,7 @@ impl Fact {
 /// The Workspace's blocks: the bounded list and what each block's body is read from.
 #[derive(Debug)]
 pub(crate) struct Blocks {
-    layout_revision: u64,
+    pub(super) layout_revision: u64,
     list: BlockList<BodyReader>,
     facts: BTreeMap<String, Fact>,
     /// A resolution that failed (evidence or task route), shown as the block's error view until a retry.
@@ -1336,7 +1336,7 @@ pub(crate) struct Blocks {
     /// Result lines of the last copy of a block (receipt or refusal).
     results: BTreeMap<String, (u64, Vec<String>)>,
     /// How many of them there were: each has its number.
-    receipts: u64,
+    pub(super) receipts: u64,
     /// Each block's one outstanding copy (DC-T05S5A-COPY C1); the wait list holds only its place.
     copies: BTreeMap<String, CopyRecord>,
     /// Jobs already out own their slots by their full identity, even after an update ends their copy record (C2).
@@ -1352,8 +1352,9 @@ pub(crate) struct Blocks {
     queue: BlockQueue,
     /// Reads, resolutions and copies finished so far, for `HOH_DEBUG_TUI_DRAFT` (rule 8).
     settled: u64,
-    /// The selected block's window as the last frame drew it: the page steps' geometry (rule 4).
-    drawn: std::cell::Cell<Option<(u64, Drawn)>>,
+    /// The selected block's page as it was laid out last (rule 4), and as the last frame painted it, once one did.
+    laid: std::cell::Cell<Option<Shown>>,
+    pub(super) painted: std::cell::Cell<Option<Option<Shown>>>,
     /// Only display paging may resume inside an ASCII expansion.
     continuation: Option<(u64, Offset)>,
     /// The window of the selected block follows the search's current match until a page step moves it.
@@ -1444,8 +1445,8 @@ struct Seek {
 enum Back {
     /// The view starts at the byte's row.
     None,
-    /// The screen above the byte's row (PageUp across a window's start).
-    Above,
+    /// The rows above the byte's row (over a window's start): so many, None for a screen of them.
+    Above(Option<usize>),
     /// The last screen, the byte's row the last (End).
     Ending,
     /// This many graphemes after the byte: the place kept over a renewed attachment ([`Blocks::restore`]).
@@ -1929,12 +1930,23 @@ fn row_window(body: &str, width: usize, upto: Offset, keep: usize) -> (VecDeque<
     (window, last)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Drawn {
-    start: Offset,
-    width: usize,
+/// The page of the selected open block's body as a pane laid it out, cut to the rows that a frame painted (V9).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Shown {
+    seq: u64,
+    version: (u64, u64),
+    /// Rows of the page above the window, in it and below it, and of the block after the page.
+    above: usize,
     rows: usize,
-    next: Offset,
+    below: usize,
+    after: usize,
+    ends: bool,
+}
+
+impl Shown {
+    pub(super) fn ended(&self) -> bool {
+        self.ends && self.rows > 0 && self.below == 0
+    }
 }
 
 /// The geometry a block's body rows are laid out in: the cells of a row and the rows its window may take.
@@ -1996,7 +2008,8 @@ impl Blocks {
             layout_revision: 0,
             queue,
             settled,
-            drawn: std::cell::Cell::new(None),
+            laid: std::cell::Cell::new(None),
+            painted: std::cell::Cell::new(None),
             continuation: None,
             follow_match: false,
             notice: None,
@@ -2719,7 +2732,6 @@ impl Blocks {
         }
         Some((anchor, base))
     }
-    /// The body of the block `id` is here.
     pub(super) fn has_body(&self, id: &str) -> bool {
         matches!(self.list.body_load(id), Some(BodyLoad::Loaded))
     }
@@ -2924,7 +2936,7 @@ impl Blocks {
             return true;
         };
         let target = if last {
-            let (width, rows) = self.geometry();
+            let (width, rows) = (self.geometry().0, self.last_page());
             let end = crate::block_action::grapheme_count(body);
             row_window(body, width, Offset::from(end), rows)
                 .0
@@ -2938,21 +2950,49 @@ impl Blocks {
         true
     }
 
-    /// The End key in the open block: false when it shows the end of its body already, and the key is the list's.
+    /// The End key in the open block: its last page. False when that was painted, and the key is the list's.
     pub(crate) fn end(&mut self) -> bool {
-        let before = self.shown_from();
-        self.jump(true) && (before.is_none() || self.shown_from() != before)
+        !self.ended() && self.jump(true)
     }
 
-    /// Where the selected block's body is shown from. None while there is no body, or another page is still read.
-    fn shown_from(&self) -> Option<(u64, Offset)> {
-        let anchor = self.anchor()?;
-        let id = &anchor.block_id;
-        if self.seeks.contains_key(id) || !self.has_body(id) {
-            return None;
+    /// The last painted frame showed the last row of the open block's body, and nothing moved or changed since (V9).
+    pub(crate) fn ended(&self) -> bool {
+        self.page_seen()
+            .is_some_and(|p| p.ended() && p.version == self.layout_version())
+    }
+
+    fn page_seen(&self) -> Option<Shown> {
+        let seq = self.facts.get(&self.anchor()?.block_id)?.seq;
+        let page = self.painted.get().unwrap_or_else(|| self.laid.get());
+        page.filter(|page| page.seq == seq)
+    }
+
+    /// The rows of a body's last page: where the pane cut the end of the page off, the ones up to there.
+    fn last_page(&self) -> usize {
+        let rows = self.geometry().1;
+        let cut = self.page_seen().filter(|p| p.rows > 0 && p.below > 0);
+        cut.map_or(rows, |p| rows.min(p.above + p.rows))
+    }
+
+    /// The page in the rows `window` of the document of a pane of `width`, and the row after it. The block's rows are
+    /// `own`; without them the whole page is in the window.
+    pub(super) fn cut(
+        &self,
+        width: usize,
+        own: Option<(usize, usize)>,
+        window: std::ops::Range<usize>,
+    ) -> Option<(Shown, usize)> {
+        let now = (self.layout_version(), width.saturating_sub(2).max(1));
+        let page = self.laid.get();
+        let mut page = page.filter(|p| (p.version, self.geometry().0) == now)?;
+        let end = own.map_or(0, |(_, last)| (last + 1).saturating_sub(page.after));
+        if own.is_some() {
+            let start = end.saturating_sub(page.rows);
+            page.above = window.start.saturating_sub(start).min(page.rows);
+            page.below = end.saturating_sub(window.end).min(page.rows - page.above);
+            page.rows -= page.above + page.below;
         }
-        let at = Offset::from(anchor.grapheme_offset);
-        Some((self.base(id), self.continuation.map_or(at, |(_, at)| at)))
+        Some((page, end))
     }
 
     /// Shows `block_id`'s body above the bound from the window at byte `base`, its anchor at the body byte `at` (as
@@ -3015,10 +3055,10 @@ impl Blocks {
                 };
                 start <= seek.at && seek.at.saturating_add(reach) <= end
             }
-            Back::Above | Back::Place(_) => false,
+            Back::Above(_) | Back::Place(_) => false,
             Back::Ending => {
                 let text = self.list.state().loaded_body(block_id)?;
-                let (width, rows) = self.geometry();
+                let (width, rows) = (self.geometry().0, self.last_page());
                 end == seek.at
                     && (start == 0
                         || row_window(text, width, Offset::from(usize::MAX), rows)
@@ -3046,8 +3086,9 @@ impl Blocks {
         let mut g = Offset::from(crate::block_action::grapheme_count(&text[..at]));
         let keep = match seek.back {
             Back::None | Back::Place(_) => 0,
-            Back::Above => self.geometry().1 + 1,
-            Back::Ending => self.geometry().1,
+            Back::Above(Some(rows)) => rows + 1,
+            Back::Above(None) => self.geometry().1 + 1,
+            Back::Ending => self.last_page(),
         };
         if keep > 0 {
             g = row_window(text, self.geometry().0, g, keep)
@@ -4607,10 +4648,10 @@ impl Blocks {
         });
     }
 
-    /// PageUp/PageDown inside the selected expanded or fullscreen block, by the window the last frame drew (rule 4):
-    /// forward to the grapheme after its last row (never past the body's last row), back by as many rows of the body's
-    /// row grid. The grid is scanned keeping one window of row starts, not one per body row (MEM-7). False when the
-    /// block is neither expanded nor fullscreen (the list scrolls).
+    /// PageUp/PageDown inside the selected expanded or fullscreen block, from where its page is now by as many rows as
+    /// the last frame painted of it (V9, P1): forward never past the body's last row. The grid is scanned keeping one
+    /// window of row starts, not one per body row (MEM-7). False when the list scrolls: the block is neither expanded
+    /// nor fullscreen, or the page is the body's first and the pane cut its first rows off.
     pub(crate) fn page(&mut self, forward: bool) -> bool {
         self.layout_revision += 1;
         let Some(id) = self.anchored() else {
@@ -4624,40 +4665,51 @@ impl Blocks {
             return true;
         };
         let seq = self.facts.get(&id).map_or(0, |f| f.seq);
-        let Some(drawn) = self
-            .drawn
-            .get()
-            .filter(|(drawn_seq, _)| *drawn_seq == seq)
-            .map(|(_, drawn)| drawn)
-        else {
+        let Some(page) = self.laid.get().filter(|page| page.seq == seq) else {
             return true;
         };
+        // Of a page that no frame showed a row of, all of it counts.
+        let seen = self.page_seen().filter(|s| s.rows > 0);
+        let Shown { above, rows, .. } = seen.unwrap_or(page);
+        let width = self.geometry().0;
+        let start = self.page_start(&id, seq);
+        let rest = &body[byte_offset_for_grapheme(body, start.at)..];
         if self.big(&id)
-            && let Some((start, len)) = self.list.window(&id)
+            && let Some((base, len)) = self.list.window(&id)
         {
-            let (start, len) = (start as u64, len as u64);
+            let (base, len) = (base as u64, len as u64);
             let body_len = self.facts.get(&id).map_or(0, Fact::body_len);
-            let end = drawn.next.at;
-            if forward && end >= crate::block_action::grapheme_count(body) && start + len < body_len
-            {
-                // The frame reached the window's end: the next window starts where it ends.
+            let half = MAX_PAGE_BYTES as u64 / 2;
+            let until = page_rows(rest, start, width, above + rows).1;
+            let end = base + len;
+            if forward && until.at >= crate::block_action::grapheme_count(body) && end < body_len {
+                // The frame reached the window's end: the next page starts where it ends.
                 self.follow_match = false;
-                self.seek_window(&id, start + len, start + len, Back::None, None);
+                let (base, back) = match above {
+                    0 => (end, Back::None),
+                    cut => (end.saturating_sub(half), Back::Above(Some(cut))),
+                };
+                self.seek_window(&id, base, end, back, None);
                 return true;
             }
-            if !forward && drawn.start == Offset::default() && start > 0 {
+            if !forward && start == Offset::default() && base > 0 {
                 // PageUp at the window's start: the window before, one screen above this one's first row.
                 self.follow_match = false;
-                let base = start.saturating_sub(MAX_PAGE_BYTES as u64 / 2);
-                self.seek_window(&id, base, start, Back::Above, None);
+                let cut = seen.filter(|s| s.above + s.below > 0).map(|_| rows);
+                self.seek_window(&id, base.saturating_sub(half), base, Back::Above(cut), None);
                 return true;
             }
         }
+        if !forward && start == Offset::default() && above > 0 && !full {
+            return false;
+        }
         let target = if forward {
-            let (_, last) = row_window(body, drawn.width, drawn.start, 1);
-            drawn.next.min(last).max(drawn.start)
+            let next = page_rows(rest, start, width, rows).1;
+            let (window, _) = row_window(body, width, usize::MAX.into(), above + 1);
+            next.min(window.front().copied().unwrap_or_default())
+                .max(start)
         } else {
-            let (window, _) = row_window(body, drawn.width, drawn.start, drawn.rows.max(1) + 1);
+            let (window, _) = row_window(body, width, start, rows.max(1) + 1);
             window.front().copied().unwrap_or_default()
         };
         self.follow_match = false;
@@ -4665,11 +4717,6 @@ impl Blocks {
         true
     }
 
-    pub(crate) fn receipts(&self) -> u64 {
-        self.receipts
-    }
-
-    /// The last receipt of a copy of `block_id` came after the first `receipts`.
     pub(crate) fn receipt_since(&self, block_id: &str, receipts: u64) -> bool {
         self.results.get(block_id).is_some_and(|r| r.0 > receipts)
     }
@@ -5296,11 +5343,7 @@ impl Blocks {
         rows
     }
 
-    /// The rows of the loaded body of `block_id` from its place on, in `room`; none for a body not loaded.
-    fn body_rows(&self, block_id: &str, fact: &Fact, room: Room) -> Vec<String> {
-        let Some(body) = self.list.state().loaded_body(block_id) else {
-            return Vec::new();
-        };
+    fn page_start(&self, block_id: &str, seq: u64) -> Offset {
         let start = match (self.search(), self.anchor()) {
             (Some(search), _) if self.follow_match && search.block_id() == block_id => {
                 search.current_match().map_or(0, |m| m.grapheme_offset)
@@ -5308,24 +5351,37 @@ impl Blocks {
             (_, Some(anchor)) if anchor.block_id == block_id => anchor.grapheme_offset,
             _ => 0,
         };
-        let from = byte_offset_for_grapheme(body, start);
+        self.continuation
+            .filter(|(own, o)| *own == seq && o.at == start && !self.follow_match)
+            .map_or_else(|| Offset::from(start), |(_, o)| o)
+    }
+
+    /// The rows of the loaded body of `block_id` from its place on, in `room`; none for a body not loaded.
+    fn body_rows(&self, block_id: &str, fact: &Fact, room: Room) -> Vec<String> {
+        let Some(body) = self.list.state().loaded_body(block_id) else {
+            return Vec::new();
+        };
+        let start = self.page_start(block_id, fact.seq);
+        let from = byte_offset_for_grapheme(body, start.at);
         // Two cells of indent; the rest is the window's width.
         let indent = room.width.saturating_sub(1).min(2);
         let width = room.width.saturating_sub(indent);
-        let start = self
-            .continuation
-            .filter(|(seq, o)| *seq == fact.seq && o.at == start && !self.follow_match)
-            .map_or_else(|| Offset::from(start), |(_, o)| o);
-        let (shown, next) = page_rows(&body[from..], start, width, room.rows.max(1));
+        // One row more tells whether the body goes on.
+        let most = room.rows.max(1);
+        let mut shown = page_rows(&body[from..], start, width, most + 1).0;
         if self.anchored().as_deref() == Some(block_id) {
-            let drawn = Drawn {
-                start,
-                width,
-                rows: shown.len(),
-                next,
-            };
-            self.drawn.set(Some((fact.seq, drawn)));
+            let window = self.list.window(block_id);
+            let end = window.map_or(usize::MAX, |(start, len)| start + len) as u64;
+            let whole = !self.big(block_id) || end >= fact.body_len();
+            self.laid.set(Some(Shown {
+                seq: fact.seq,
+                version: self.layout_version(),
+                rows: shown.len().min(most),
+                ends: whole && shown.len() <= most,
+                ..Shown::default()
+            }));
         }
+        shown.truncate(most);
         let mut rows: Vec<String> = shown
             .into_iter()
             .map(|l| format!("{:indent$}{l}", ""))
@@ -5346,7 +5402,9 @@ impl Blocks {
         icons: IconSet,
     ) -> Vec<String> {
         let dot = Icon::Dot.glyph(icons);
-        if self.anchored().as_deref() == Some(block_id) {
+        let own = self.anchored().as_deref() == Some(block_id);
+        if own {
+            self.laid.set(None);
             // L6: the geometry a late answer is placed in, the body read or not.
             self.room.set(Some((
                 room.width.saturating_sub(2).max(1),
@@ -5379,6 +5437,7 @@ impl Blocks {
                 fact.body_len()
             ));
         }
+        let body = rows.len();
         if let Some(error) = error {
             let candidate = fact
                 .identity
@@ -5465,6 +5524,11 @@ impl Blocks {
                 .flat_map(|(_, lines)| lines)
                 .map(|l| format!("  {l}")),
         );
+        if let Some(mut page) = self.laid.get().filter(|_| own) {
+            let wrapped = |line: &String| super::canvas::rows(line, room.width, true).len();
+            page.after = rows.iter().skip(body + page.rows).map(wrapped).sum();
+            self.laid.set(Some(page));
+        }
         rows
     }
 
