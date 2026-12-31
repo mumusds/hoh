@@ -2137,6 +2137,7 @@ const CLIENT_READS: &[ClientRead] = &[
 const DEBUG_READS: &[ClientRead] = &[
     ("debug_hold::at", "var_os", "DIR_ENV", "HOH_DEBUG_HOLD_DIR test synchronization"),
     ("debug_hold::mark", "var_os", "DIR_ENV", "publish a synchronization point"),
+    ("debug_hold::timed", "var_os", "HOH_DEBUG_TUI_TIMES", "record when posts, frames and pages of inputs came"),
     ("client::transport", "var_os", "HOH_DEBUG_TUI_TRANSPORT", "record transport events"),
     ("client::request_until", "var_os", "HOH_DEBUG_TUI_TRANSPORT", "record request timing"),
     ("client::debug_log_command", "var_os", "HOH_DEBUG_TUI_COMMAND_LOG", "record commands"),

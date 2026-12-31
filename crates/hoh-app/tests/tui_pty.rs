@@ -5640,6 +5640,12 @@ impl ModeScene<'_> {
         })?;
         assert_eq!(self.events()?.len(), before, "refused");
         std::fs::remove_file(&revision)?;
+        Ok((screen, self.press(client)?))
+    }
+
+    /// One Shift+Tab at `client`, and the mode of the row its command left in the database.
+    fn press(&self, client: &mut ModeClient) -> R<String> {
+        let before = self.events()?.len();
         client.pty.send(b"\x1b[Z")?;
         let more = format!(
             "SELECT count(*) > {before} FROM events WHERE run_id = '{}' \
@@ -5656,7 +5662,7 @@ impl ModeScene<'_> {
                 && new.iter().all(|event| event.2 == submitted),
             "one command: {events:?}"
         );
-        Ok((screen, submitted))
+        Ok(submitted)
     }
 
     /// Once everything has arrived, `client` says what the host does, and no frame before said a mode the Run was not
@@ -5808,6 +5814,37 @@ fn test_010_02_a_newer_answer_ends_what_the_window_said_waits() -> R {
 #[test]
 fn test_010_02_a_window_after_the_newer_answer_brings_nothing_back() -> R {
     a_newer_answer_ends_what_waited("tx-snapshot")
+}
+
+/// AC-010-02, T04GA-R-501. The same with no refusal before it: the screen still says BUILD and that PLAN waits when the
+/// first Shift+Tab is pressed, and what is asked for is the mode after the host's AUTO.
+#[cfg(debug_assertions)]
+fn the_first_key_asks_for_the_next_of_the_hosts_mode(held: &str) -> R {
+    mode_scene("mode-first", |scene| {
+        scene.set("first-plan", "PLAN")?;
+        let mut client = scene.attach("a", &[held], &[])?;
+        client.says("BUILD · 待 PLAN")?;
+        scene.set("then-auto", "AUTO")?;
+        scene.safe_point("AUTO")?;
+        assert_eq!(scene.press(&mut client)?, "PLAN", "{:?}", scene.events()?);
+        client.says("AUTO · 待 PLAN")?;
+        hold(&client.holds, held, false)?;
+        scene.ends(client)
+    })
+}
+
+/// The window that said PLAN waits is in before the key.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_02_the_first_key_after_the_window_goes_on_from_the_hosts_mode() -> R {
+    the_first_key_asks_for_the_next_of_the_hosts_mode("tx-tail")
+}
+
+/// The window comes after the key.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_02_the_first_key_before_the_window_goes_on_from_the_hosts_mode() -> R {
+    the_first_key_asks_for_the_next_of_the_hosts_mode("tx-snapshot")
 }
 
 /// AC-010-02, T04GA-R-301. The client asks for AUTO, then for PLAN, while its stream is held; then the event of the
