@@ -1361,19 +1361,22 @@ fn test_010_02_shift_tab_takes_nothing_that_its_answer_does_not_say() -> R {
 type Fact = (i64, bool, String);
 
 /// The rule by itself, over the whole list: the mode and the waiting one that `facts` after `h` leave of what the answer of
-/// `h` says.
-fn folded(h: i64, facts: &[Fact]) -> (String, Option<String>) {
+/// `h` says, and the seqs of those that say it: the last change, and the last request after it.
+fn folded(h: i64, facts: &[Fact]) -> ((String, Option<String>), Vec<i64>) {
     let mut facts: Vec<_> = facts.iter().filter(|(seq, ..)| *seq > h).collect();
     facts.sort();
     let mut now = (format!("H{h}"), Some(format!("P{h}")));
-    for (_, in_effect, to) in facts {
+    let (mut changed, mut asked) = (None, None);
+    for (seq, in_effect, to) in facts {
         if *in_effect {
             now = (to.clone(), None);
+            (changed, asked) = (Some(*seq), None);
         } else {
             now.1 = Some(to.clone());
+            asked = Some(*seq);
         }
     }
-    now
+    (now, changed.into_iter().chain(asked).collect())
 }
 
 /// Every order of `0..n`.
@@ -1430,11 +1433,11 @@ fn test_010_02_two_mode_events_say_what_the_whole_list_says() -> R {
                             waits.map(str::to_owned),
                         );
                         checked += 1;
-                        if seen != folded(h, come) || run.modes.len() > 2 {
+                        let kept: Vec<i64> = run.modes.keys().copied().collect();
+                        if (seen.clone(), kept.clone()) != folded(h, come) {
                             wrong.push(format!(
-                                "{facts:?} in the order {order:?}, {} came, H{h}: {seen:?} of {}",
-                                come.len(),
-                                run.modes.len()
+                                "{facts:?} in the order {order:?}, {} came, H{h}: {seen:?} of {kept:?}",
+                                come.len()
                             ));
                         }
                     };
