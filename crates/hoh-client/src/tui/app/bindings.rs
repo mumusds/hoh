@@ -376,7 +376,7 @@ impl App {
                     && (self.blocks.ended() || self.body_scroll == 0 && self.place() > 0) =>
             {
                 self.leave_for_end();
-                self.scroll_doc = self.frame_body.borrow().doc_len;
+                self.scroll_doc = self.tail_doc();
             }
             KeyCode::Up | KeyCode::PageUp => self.scroll_body(true),
             KeyCode::Down | KeyCode::PageDown => self.scroll_body(false),

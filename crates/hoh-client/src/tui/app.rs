@@ -553,8 +553,9 @@ struct Reveal {
     body: Option<(blocks::Shown, usize)>,
 }
 
-/// The last painted frame, the only witness of what the reader sees (V9, ADR-041 decision 45); [`blocks::Blocks`] has
-/// its rows of the open block. From `at_end` on it is the Workspace's list, as it was painted last (T05-VIEW-1).
+/// The last painted frame: it decides whether a pane is covered, which receipts are old and what V8 keeps (V9, ADR-041
+/// decision 45); [`blocks::Blocks`] has its rows of the open block. From `at_end` on it is the Workspace's list, as it
+/// was painted last (T05-VIEW-1).
 #[derive(Debug, Default)]
 struct Painted {
     /// A fullscreen block was the main pane; the list was.
@@ -569,6 +570,9 @@ struct Painted {
     receipts: u64,
     /// This block has its first row in the window: the pane went to its end for it, or a renewed attachment did.
     back: Option<String>,
+    /// The pane follows its end: the reader went there by a key, or new rows were painted there without a pin (W1). No
+    /// selected block is kept in the window until one is selected.
+    let_go: bool,
 }
 
 impl Painted {
@@ -2452,8 +2456,6 @@ pub struct App {
     /// The body laid out for the last frame. Paging reads it; the next frame replaces it.
     frame_body: std::cell::RefCell<FrameBody>,
     painted: std::cell::RefCell<Painted>,
-    /// The reader went to the end of the pane by a key: no selected block is kept in the window until one is selected.
-    let_go: bool,
     /// Follow-up input-history page queued by body scroll (CTO Q6, not a user exchange).
     pending_inputs_page: Option<InputsPageRequest>,
     /// Every host-bound submission of this shell and its state, oldest first (ADR-041 S4 decisions
@@ -2627,7 +2629,6 @@ impl App {
             local_seq: 0,
             frame_body: std::cell::RefCell::new(FrameBody::default()),
             painted: Default::default(),
-            let_go: false,
             pending_inputs_page: None,
             submissions: Vec::new(),
             seen_receipts: Vec::new(),
@@ -4205,10 +4206,16 @@ impl App {
             (Some(i), false) => ids.get(i.saturating_sub(1)),
         };
         if let Some(id) = next.cloned() {
-            self.step(|app| {
+            let go = |app: &mut Self| {
                 app.select_block(&id);
                 app.reveal_block(&id);
-            });
+            };
+            if self.blocks.anchored().as_ref() == Some(&id) {
+                return self.step(go);
+            }
+            // Another block ends the opening whether the window moves or not: no layout is needed to know it.
+            go(self);
+            self.blocks.layout_revision += 1;
         }
     }
 
@@ -5364,10 +5371,11 @@ impl App {
     }
 
     /// A key of the open block, false when it is the list's. Away from the end of the pane the window's place stays,
-    /// however long the page is now; after End (`last`) the body's last row is in the window.
+    /// however long the page is now; after End (`last`) the body's last row is in the window, wherever that was (W2).
     fn block_key(&mut self, last: bool, key: impl FnOnce(&mut blocks::Blocks) -> bool) -> bool {
         let end = |pane: &Laid| pane.doc_len.saturating_sub(pane.reveal.from_end);
-        let before = self.history_layout().filter(|_| self.place() > 0);
+        let before = self.history_layout();
+        let before = before.filter(|_| last || self.place() > 0);
         if !key(&mut self.blocks) {
             return false;
         }
@@ -5380,10 +5388,21 @@ impl App {
             if row != end(&pane) {
                 self.body_scroll = pane.doc_len.saturating_sub(row) + pane.reveal.question_overflow;
                 self.scroll_doc = pane.doc_len;
-                self.let_go |= self.body_scroll == 0;
+                self.painted.get_mut().let_go |= self.body_scroll == 0;
             }
         }
         true
+    }
+
+    /// What names the end of the pane where a key of the reader leads now: not what a pinned window is held by.
+    fn tail_doc(&self) -> usize {
+        let frame = self.frame_body.borrow();
+        let pin = frame.reveal.order.and_then(|order| order.selected_tail);
+        if pin == Some(frame.doc_len) {
+            0
+        } else {
+            frame.doc_len
+        }
     }
 
     /// The place the reader has in the pane, in rows above its tail, also in a window kept over the end (V8).
@@ -5391,7 +5410,7 @@ impl App {
         let frame = self.frame_body.borrow();
         let painted = self.painted.borrow();
         let list = self.view == View::Workspace && !self.timeline_active();
-        let held = painted.at_end && painted.list.from_end > 0 && !self.let_go;
+        let held = painted.at_end && painted.list.from_end > 0 && !painted.let_go;
         if list && held && self.body_scroll == 0 {
             return painted.list.from_end + frame.reveal.question_overflow;
         }
@@ -5461,9 +5480,9 @@ impl App {
         // Another pane that shares the place and moved nothing leaves it as the list recorded it.
         if !hidden && (next != current || at_end || self.body_scroll == 0) {
             self.body_scroll = next;
-            self.scroll_doc = doc;
+            self.scroll_doc = if next == 0 { self.tail_doc() } else { doc };
         }
-        self.let_go |= at_end && !older && !hidden;
+        self.painted.get_mut().let_go |= at_end && !older && !hidden;
         let near_edge = if older {
             max.saturating_sub(next).saturating_sub(leading) <= page * 2
         } else {
@@ -7512,6 +7531,8 @@ impl App {
     /// The body rectangle and its lines, once. Compact uses the full frame width. Standard splits
     /// columns from that same rectangle, so the scroll bound cannot use a different width.
     fn plan_frame(&self, area: Rect) -> FrameBody {
+        // Only the pane that this frame has beside the list leaves its room (W4).
+        self.focus_room.set(None);
         if area.width < 2 || area.height < 2 {
             let laid = self.pane_lines(true, usize::from(area.width), 0);
             return FrameBody {
@@ -7658,7 +7679,6 @@ impl App {
         );
         let mut extras = Vec::new();
         let mut hits = hit_rows(main, &laid.owners);
-        self.focus_room.set(None);
         if let Some(detail) = areas.get(1).copied() {
             // The Focus's rows name their blocks here too (M4-T05 S5a): the same routing rows act on them.
             let focus = self.focus_body(false, |_| true);

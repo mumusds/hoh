@@ -537,7 +537,7 @@ impl App {
     /// The newest event that is known, when the first row of the block `id` was painted last at the end of the list.
     fn shown_at_end(&self, id: &str) -> Option<i64> {
         let painted = self.painted.borrow();
-        let end = self.body_scroll == 0 && painted.at_end && !self.let_go;
+        let end = self.body_scroll == 0 && painted.at_end && !painted.let_go;
         let newest = self.transcript.entries.last_key_value();
         (end && painted.above(id).is_some()).then(|| newest.map_or(0, |(seq, _)| *seq))
     }
@@ -552,7 +552,8 @@ impl App {
             return;
         };
         self.transcript.opening = back.opening;
-        if let Some(last) = back.seen.filter(|_| placed && !self.let_go) {
+        let follows = self.painted.get_mut().let_go;
+        if let Some(last) = back.seen.filter(|_| placed && !follows) {
             let newer = self.transcript.entries.range(last + 1..);
             let newer = newer.map(|(_, e)| e.rows.start).min();
             let newer = newer.filter(|_| !self.stack.contains(&Layer::Body));
@@ -957,12 +958,12 @@ impl App {
     /// The selected block whose first row the next frame at the end of the list keeps in its window (V8): the last one
     /// had it there, and new rows, which move the window by `moved`, do not push it out.
     pub(super) fn kept_block(&self, painted: &Painted, moved: usize) -> Option<&str> {
-        let ends = painted.at_end && !self.let_go && painted.size == self.drawn.get();
+        let ends = painted.at_end && !painted.let_go && painted.size == self.drawn.get();
         let id = self.blocks.anchor()?.block_id.as_str();
         (ends && self.shows_list() && painted.above(id)? >= moved).then_some(id)
     }
 
-    /// A frame was painted: what is decided until the next one is decided on it (V9).
+    /// A frame was painted: what V9 names is decided on it until the next one.
     pub(super) fn note_painted(&self) {
         let frame = self.frame_body.borrow();
         let mut painted = self.painted.borrow_mut();
@@ -975,12 +976,18 @@ impl App {
         if !painted.listed || frame.reveal.room == 0 {
             return;
         }
+        painted.at_end = self.body_scroll == 0;
+        // New rows were painted at the end while the keys are not in the list: the pane follows them from here (W1).
+        let pin = frame.reveal.order.and_then(|order| order.selected_tail);
+        let free = painted.at_end && pin.is_none() && self.blocks.anchor().is_some();
+        painted.let_go |= free
+            && painted.next_row > 0
+            && self.rows_since(&frame.reveal.owners, painted.next_row) > 0;
         // Rows below a pinned window are new for the pane that goes on without the pin.
         let below = frame.reveal.pinned && frame.reveal.from_end > 0;
         if !below {
             painted.next_row = self.next_row;
         }
-        painted.at_end = self.body_scroll == 0;
         painted.size = self.drawn.get();
         painted.doc = frame.doc_len;
         painted.list = frame.reveal.clone();
@@ -1265,7 +1272,7 @@ impl App {
     pub(super) fn select_block(&mut self, id: &str) {
         let before = self.blocks.anchored();
         self.blocks.select(id);
-        self.let_go = false;
+        self.painted.get_mut().let_go = false;
         if self.blocks.anchored() != before {
             self.end_opening();
         }
@@ -1902,6 +1909,11 @@ impl App {
 
     /// The reader's own way to the end of the pane.
     pub(super) fn return_to_end(&mut self) {
+        let there = (self.body_scroll, self.scroll_doc) == (0, 0);
+        if there && !self.transcript.away && self.transcript.beneath.is_none() {
+            // Nothing that a window hangs on changes: no layout is needed to know that it stays.
+            return self.go_to_end();
+        }
         self.step(Self::go_to_end);
     }
 
@@ -1909,7 +1921,7 @@ impl App {
     pub(super) fn leave_for_end(&mut self) {
         self.step(|app| {
             app.go_to_end();
-            app.let_go = true;
+            app.painted.get_mut().let_go = true;
         });
     }
 
