@@ -563,8 +563,9 @@ fn view1_an_answer_behind_another_view_leaves_the_place() {
     }
 }
 
-/// The connection is lost and renewed, `missed` events later, with frames in between; the window has the whole log.
-fn renewed(model: &mut Model, missed: usize) {
+/// The connection is lost and renewed, `missed` events later, with frames in between; the window has the whole log. The
+/// frame of the renewed list before the selected block is known again.
+fn renewed(model: &mut Model, missed: usize) -> Vec<String> {
     model.app.set_connection(Some("host answered 403"));
     model.app.reset_blocks();
     model.draw();
@@ -574,8 +575,9 @@ fn renewed(model: &mut Model, missed: usize) {
         model.filler();
     }
     installs(model, "R");
-    model.draw();
+    let shown = model.draw();
     model.app.anchor_back(&Default::default());
+    shown
 }
 
 /// The connection is renewed while the selected block is on the screen: it comes back open, its body late. Its first row
@@ -2916,17 +2918,37 @@ fn body_keys(model: &mut Model) {
     assert_eq!(model.app.stack.last(), Some(&Layer::Body));
 }
 
+/// The Enter key on the selected block, through the App: the keys go to the list for it and back to where they were. On a
+/// block that is open, read or still read, it changes nothing on the screen (R-755).
+fn enters(model: &mut Model, id: &str, what: &str) -> Result<(), String> {
+    let editor = model.app.stack.last() != Some(&Layer::Body);
+    body_keys(model);
+    assert_eq!(model.app.blocks.anchored().as_deref(), Some(id), "{what}");
+    let before = text(model);
+    assert!(before.contains("> 焦点 list"), "{what}:\n{before}");
+    let open = model.app.blocks.is_expanded(id) && !before.contains("DB_BUSY");
+    model.app.key(key(KeyCode::Enter));
+    let after = text(model);
+    if open && after != before {
+        return Err(format!("{what}: Enter moves:\n{before}\n{after}"));
+    }
+    if editor {
+        model.app.key(key(KeyCode::Tab));
+    }
+    Ok(())
+}
+
 /// One cell: `kind` grows, with `new` events below while the keys pin the window, or with the keys in the editor. Enter is
-/// also pressed at `again`: before the events, between them and the growth, or after it, in every cell; with the keys in
-/// the editor that is a double click, which selects the block again (W1). Only a new receipt of the block's own copy, and
-/// new rows under a pane that follows them, may take the first row of a block that is taller than the window.
+/// also pressed at `again`: before the events, between them and the growth, or after it, in every cell, by the key. Only a
+/// new receipt of the block's own copy, and new rows under a pane that follows them, may take the first row of a block that
+/// is taller than the window. Returns whether that Enter was pressed.
 fn grows(
     kind: &str,
     size: (u16, u16),
     new: Option<usize>,
     again: &str,
     below: usize,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let what = format!("{kind}, {size:?}, new rows {new:?}, Enter {again}, {below} rows below");
     let mut model = Model::bytes(false);
     model.size = size;
@@ -2990,34 +3012,22 @@ fn grows(
         done
     });
     model.draw();
-    let enters = |model: &mut Model| {
-        if new.is_none() {
-            let frame = model.app.frame_body.borrow();
-            assert!(
-                frame.hits.iter().any(|(_, hit)| *hit == id),
-                "{what}: a row"
-            );
-            drop(frame);
-            crate::tui::app::own_text_tests::press(&mut model.app, &id);
-        }
-        model.app.open_block();
-    };
     let _ = first(&model, &id).ok_or_else(|| format!("{what}: not there:\n{}", text(&model)))?;
     // What has to be there before the growth.
     match kind {
         "its own body" => {
             gate.hold(&own);
-            model.app.open_block();
+            enters(&mut model, &id, &what)?;
         }
         "its own body under an old receipt" => {
             let done = copy(&mut model);
             model.app.block_job_done(done);
             assert!(text(&model).contains(RECEIPT[2]), "{}", text(&model));
             gate.hold(&own);
-            model.app.open_block();
+            enters(&mut model, &id, &what)?;
         }
         "its own retry" => {
-            model.app.open_block();
+            enters(&mut model, &id, &what)?;
             model.polls();
             assert!(text(&model).contains("DB_BUSY"), "{}", text(&model));
         }
@@ -3026,7 +3036,7 @@ fn grows(
         | "another block's receipt"
         | "a receipt that the Timeline hid"
         | "a receipt that fullscreen hid" => {
-            model.app.open_block();
+            enters(&mut model, &id, &what)?;
             arrives(&mut model, &id);
             model.draw();
             if kind == "its own second part" {
@@ -3035,7 +3045,16 @@ fn grows(
                 gate.hold(&event);
                 model.app.poll_blocks();
                 stays(&model, &id, &format!("{what}: the part came"))?;
-                enters(&mut model);
+                // This Enter reads the part, so lines may change under the first row; those after it change nothing.
+                // It is an event of its own: a pane that follows would go on with it, so the reader clicks the block first.
+                if new.is_none() {
+                    press(&mut model.app, &id);
+                }
+                body_keys(&mut model);
+                model.app.key(key(KeyCode::Enter));
+                if new.is_none() {
+                    model.leave();
+                }
             }
         }
         _ => {}
@@ -3045,7 +3064,7 @@ fn grows(
     let mut pressed = false;
     let mut press = |model: &mut Model, when: &str| {
         if when == again {
-            enters(model);
+            enters(model, &id, &what)?;
             model.app.poll_blocks();
             stays(model, &id, &format!("{what}: Enter {when}"))?;
             pressed = true;
@@ -3058,7 +3077,7 @@ fn grows(
     press(&mut model, "between")?;
     match kind {
         "its own retry" | "an observation" => {
-            model.app.open_block();
+            enters(&mut model, &id, &what)?;
             model.polls();
         }
         "a copy's receipt" => {
@@ -3109,7 +3128,7 @@ fn grows(
         }
         if again == "after" {
             // The block is open and read: Enter changes nothing.
-            enters(&mut model);
+            enters(&mut model, &id, &what)?;
             pressed = true;
         }
         for _ in 0..3 {
@@ -3118,27 +3137,26 @@ fn grows(
                 return Err(format!("{what}: idle:\n{shown}\n{}", text(&model)));
             }
         }
-        assert!(pressed, "{what}: Enter");
-        return Ok(());
+        return Ok(pressed);
     }
     if kind == "a receipt that the Timeline hid" && new > Some(0) {
         // The keys are the editor's again: the pane follows the new rows (P6), which take the first row of a tall block.
         // Enter on it, open and read, changes nothing of that.
         let shown = text(&model);
         if again == "after" {
-            enters(&mut model);
+            enters(&mut model, &id, &what)?;
             model.app.poll_blocks();
             pressed = true;
         }
         if !newest(&model) || text(&model) != shown {
             return Err(format!("{what}: not followed:\n{}", text(&model)));
         }
-        assert!(pressed, "{what}: Enter");
-        return Ok(());
+        return Ok(pressed);
     }
     stays(&model, &id, &format!("{what}: grown"))?;
     press(&mut model, "after")?;
-    if again == "after" && neighbour.is_some() {
+    // Enter opened it as well: its body comes when it is read, at the latest here.
+    if neighbour.is_some() {
         arrives(&mut model, &id);
         stays(&model, &id, &format!("{what}: its body came"))?;
     }
@@ -3149,17 +3167,19 @@ fn grows(
             return Err(format!("{what}: idle:\n{shown}\n{}", text(&model)));
         }
     }
-    assert!(pressed, "{what}: Enter");
-    Ok(())
+    Ok(pressed)
 }
 
 fn growths(kind: &str) {
-    let mut wrong = Vec::new();
+    let (mut wrong, mut pressed) = (Vec::new(), 0);
     for size in [(100, 40), (94, 16)] {
         for new in [Some(0), Some(1), Some(3), None] {
             for again in ["before", "between", "after"] {
                 for below in [0, 2] {
-                    wrong.extend(grows(kind, size, new, again, below).err());
+                    match grows(kind, size, new, again, below) {
+                        Ok(enter) => pressed += usize::from(enter),
+                        Err(why) => wrong.push(why),
+                    }
                 }
             }
         }
@@ -3176,6 +3196,8 @@ fn growths(kind: &str) {
             .join("\n"),
         wrong[0]
     );
+    // There is no cell that cannot press it.
+    assert_eq!(pressed, 2 * 4 * 3 * 2, "{kind}: the key in every cell");
 }
 
 #[test]
@@ -3233,6 +3255,504 @@ fn view1_matrix_c_a_receipt_that_fullscreen_hid() {
     growths("a receipt that fullscreen hid");
 }
 
+// THE RULE (Amendment 6), over every order of what can happen to a block that was selected with the mouse at the end of
+// the list. What is expected comes from the acts alone: the newest event on the screen when the reader selected, whether
+// they went to the end since, whether the keys are in the list, and whether the first row of the block was in the last
+// frame of the list, at the same size. What is there is read off the screen.
+
+/// An event (n), the late body (b), a frame (.), Tab (q), a renewed connection (r), one that missed an event (R), another
+/// size and back (z), the Timeline and back (t), a click on the same block (c), End (e).
+const ACTS: [char; 10] = ['n', 'b', '.', 'q', 'r', 'R', 'z', 't', 'c', 'e'];
+
+/// What the table judges, each at least once.
+const RULES: [&str; 7] = [
+    "the first row: nothing newer than what they had seen",
+    "the first row: the keys are in the list",
+    "the end: a newer event",
+    "the end: the reader went there",
+    "the end: the first row was not in the last window of this size",
+    "none: the reader went to the end, the keys are in the list",
+    "none: not in the last window of this size, the keys are in the list",
+];
+
+struct Told {
+    model: Model,
+    gate: Arc<Gate>,
+    _opened: Opened,
+    /// The selected block's event, and the block that waits for its body: itself or the one below.
+    seq: i64,
+    id: String,
+    grows: String,
+    size: (u16, u16),
+    late: bool,
+    /// The newest event on the screen at the end of the list, and what that was when the reader selected.
+    painted: i64,
+    seen: i64,
+    gone: bool,
+    keys: bool,
+    /// The size of the last frame of the list, when it was at its end and had the first row.
+    there: Option<(u16, u16)>,
+    screen: Vec<String>,
+    /// The rule of the last frame, and how often each was.
+    rule: &'static str,
+    judged: Judged,
+}
+
+impl Told {
+    fn new(size: (u16, u16), own: bool) -> Self {
+        let (mut model, gate, opened, id, grows) = clicked(size, own);
+        // The newest row of the list is an event's own, which no body pushes up.
+        rows(&mut model, 1);
+        let screen = model.draw();
+        let mut told = Self {
+            seq: id[1..].parse().expect("its number"),
+            painted: model.log.len() as i64,
+            seen: 0,
+            model,
+            gate,
+            _opened: opened,
+            id,
+            grows,
+            size,
+            late: false,
+            gone: false,
+            keys: false,
+            there: Some(size),
+            screen,
+            rule: "",
+            judged: Judged::new(),
+        };
+        told.clicks();
+        told
+    }
+
+    fn has(&self, text: &str) -> bool {
+        self.screen.iter().any(|row| row.contains(text))
+    }
+
+    fn newest(&self) -> bool {
+        self.has(&format!("#{} run.mode_changed", self.model.log.len()))
+    }
+
+    /// A press on the first row or a line of the block, when the last frame shows one: it is selected again.
+    fn clicks(&mut self) {
+        let frame = self.model.app.frame_body.borrow();
+        let hit = frame.hits.iter().any(|(_, hit)| *hit == self.id);
+        drop(frame);
+        if hit {
+            // No second press of a pair, which would open it.
+            self.model.app.clicks.reset();
+            press(&mut self.model.app, &self.id);
+            (self.seen, self.gone) = (self.painted, false);
+        }
+    }
+
+    /// A frame of the list, judged by the rule.
+    fn frame(&mut self) -> Result<(), String> {
+        self.screen = self.model.draw();
+        assert_eq!(self.has("> 焦点 list"), self.keys, "{}", text(&self.model));
+        let first = self.has(&format!("#{} public.message", self.seq));
+        let newest = self.newest();
+        let there = self.there == Some(self.model.size);
+        let newer = self.model.log.len() as i64 > self.seen;
+        let (rule, holds) = match (self.keys, self.gone) {
+            (true, true) => (RULES[5], true),
+            (false, true) => (RULES[3], newest),
+            (true, _) if !there => (RULES[6], true),
+            (false, _) if !there => (RULES[4], newest),
+            (true, _) => (RULES[1], first),
+            (false, _) if newer => (RULES[2], newest),
+            (false, _) => (RULES[0], first),
+        };
+        self.rule = rule;
+        *self.judged.entry(rule).or_default() += 1;
+        if !holds {
+            return Err(format!("{rule}:\n{}", self.screen.join("\n")));
+        }
+        self.there = first.then_some(self.model.size);
+        if newest {
+            self.painted = self.model.log.len() as i64;
+        }
+        Ok(())
+    }
+
+    /// End with the keys in the list. The open block takes it until its last line was on the screen; from there, and from
+    /// a window that is kept over the end, it leads to the end of the list.
+    fn ends(&mut self) -> Result<(), String> {
+        self.frame()?;
+        let (own, last) = (self.id == self.grows, self.has("tower 59"));
+        let held = !self.newest();
+        self.model.app.key(key(KeyCode::End));
+        self.model.app.poll_blocks();
+        if !self.keys || own && !self.late || !own && !held {
+            return self.frame();
+        }
+        self.screen = self.model.draw();
+        if own && !last {
+            // The block's: the list stands at its end when that is there too, or the first row, for which it is held.
+            let first = self.has(&format!("#{} public.message", self.seq));
+            if !self.has("tower 59") || !self.newest() && !first {
+                return Err(format!(
+                    "End, not its last line:\n{}",
+                    self.screen.join("\n")
+                ));
+            }
+        } else {
+            self.gone = true;
+            if !self.newest() {
+                return Err(format!("End, not the end:\n{}", self.screen.join("\n")));
+            }
+        }
+        self.frame()
+    }
+
+    fn act(&mut self, act: char) -> Result<(), String> {
+        match act {
+            'n' => rows(&mut self.model, 1),
+            'b' => {
+                self.late = true;
+                self.gate.let_go();
+                if self.model.app.blocks.is_expanded(&self.grows) {
+                    arrives(&mut self.model, &self.grows);
+                }
+            }
+            '.' => self.frame()?,
+            'q' => {
+                self.model.app.key(key(KeyCode::Tab));
+                self.keys = !self.keys;
+            }
+            'r' | 'R' => {
+                let first = format!("#{} public.message", self.seq);
+                let shown = renewed(&mut self.model, usize::from(act == 'R'));
+                // The renewed list was drawn before the block is known again: its last frame, with that row or without.
+                if shown.iter().any(|row| row.contains(&first)) {
+                    self.there = Some(self.model.size);
+                }
+                self.model.app.poll_blocks();
+                if self.late && self.id == self.grows {
+                    arrives(&mut self.model, &self.grows);
+                }
+                self.painted = self.model.log.len() as i64;
+            }
+            'z' => {
+                self.act('Z')?;
+                self.frame()?;
+                self.model.size = self.size;
+                self.frame()?;
+            }
+            // Another size, to stay.
+            'Z' => self.model.size = (self.size.0 - 10, self.size.1 + 2),
+            't' => {
+                timeline(&mut self.model);
+                self.model.app.key(key(KeyCode::Esc));
+                self.keys = false;
+                self.frame()?;
+            }
+            'c' => self.clicks(),
+            _ => self.ends()?,
+        }
+        Ok(())
+    }
+
+    /// The acts one after the other, the body at the end when it was not among them, and a last frame, which stays.
+    fn goes(&mut self, order: &str) -> Result<(), String> {
+        for (n, act) in order.chars().enumerate() {
+            let what = |why| format!("{order:?}, act {n} {act:?}: {why}");
+            self.act(act).map_err(what)?;
+        }
+        if !self.late {
+            self.act('b')?;
+        }
+        self.frame()
+            .map_err(|why| format!("{order:?}, the last frame: {why}"))?;
+        self.model.app.poll_blocks();
+        if self.model.draw() != self.screen {
+            return Err(format!(
+                "{order:?}: painted again\n{}",
+                self.screen.join("\n")
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Every order of `ACTS` of up to `longest`, the body at most once, the shorter ones first.
+fn orders_of(longest: u32) -> Vec<String> {
+    let mut all = Vec::new();
+    let mut last = vec![String::new()];
+    for _ in 0..longest {
+        let longer = last.iter().flat_map(|order| {
+            let next = ACTS
+                .iter()
+                .filter(|act| **act != 'b' || !order.contains('b'));
+            next.map(move |act| format!("{order}{act}"))
+        });
+        last = longer.collect();
+        all.extend(last.iter().cloned());
+    }
+    all
+}
+
+/// The orders in one scene: what failed, the shortest first, and how often each rule was judged.
+fn table(size: (u16, u16), own: bool, orders: &[String]) -> (Vec<String>, Judged) {
+    let (mut wrong, mut judged) = (Vec::new(), Judged::new());
+    for order in orders {
+        let mut told = Told::new(size, own);
+        if let Err(why) = told.goes(order) {
+            wrong.push(format!("{size:?}, own body {own}, {why}"));
+        }
+        for (rule, times) in told.judged {
+            *judged.entry(rule).or_default() += times;
+        }
+    }
+    (wrong, judged)
+}
+
+fn told(wrong: &[String]) -> String {
+    let heads = wrong.iter().take(40).filter_map(|cell| cell.lines().next());
+    let heads: Vec<_> = heads.collect();
+    format!(
+        "{} orders:\n{}\n\nthe first:\n{}",
+        wrong.len(),
+        heads.join("\n"),
+        wrong[0]
+    )
+}
+
+const SCENES: [((u16, u16), bool); 4] = [
+    ((95, 17), true),
+    ((95, 17), false),
+    ((116, 28), true),
+    ((116, 28), false),
+];
+
+/// All orders of up to three acts in the scene `n`.
+fn table_of(n: usize) {
+    let (size, own) = SCENES[n];
+    let (wrong, judged) = table(size, own, &orders_of(3));
+    println!("{judged:#?}");
+    assert!(wrong.is_empty(), "{}", told(&wrong));
+    for rule in &RULES[..3] {
+        assert!(judged.contains_key(rule), "{size:?}, {own}: {rule}");
+    }
+}
+
+#[test]
+fn view1_table_its_own_body_in_a_small_pane() {
+    table_of(0);
+}
+
+#[test]
+fn view1_table_the_body_below_in_a_small_pane() {
+    table_of(1);
+}
+
+#[test]
+fn view1_table_its_own_body_in_a_large_pane() {
+    table_of(2);
+}
+
+#[test]
+fn view1_table_the_body_below_in_a_large_pane() {
+    table_of(3);
+}
+
+/// The long form, by hand: all orders of up to `HOH_VIEW1_TABLE` acts, 5 without it.
+#[test]
+#[ignore = "runs for minutes"]
+fn view1_table_long() {
+    let longest = std::env::var("HOH_VIEW1_TABLE").map_or(5, |n| n.parse().expect("a number"));
+    let (begin, orders) = (Instant::now(), orders_of(longest));
+    // The shortest order that fails is the first one told.
+    let parts: Vec<Vec<String>> = (0..2)
+        .map(|part| orders.iter().skip(part).step_by(2).cloned().collect())
+        .collect();
+    let mut found = std::thread::scope(|threads| {
+        let cells = SCENES
+            .iter()
+            .flat_map(|scene| parts.iter().map(move |part| (scene, part)));
+        let cells: Vec<_> = cells
+            .map(|((size, own), part)| threads.spawn(|| table(*size, *own, part)))
+            .collect();
+        let done = cells.into_iter().map(|cell| cell.join().expect("a table"));
+        done.collect::<Vec<_>>()
+    });
+    let mut wrong: Vec<_> = found.iter_mut().flat_map(|cell| cell.0.drain(..)).collect();
+    wrong.sort_by_key(|cell| cell.split('"').nth(1).map_or(0, str::len));
+    println!(
+        "{} orders in {} scenes: {:?}",
+        orders.len(),
+        SCENES.len(),
+        begin.elapsed()
+    );
+    for rule in RULES {
+        let times = found.iter().filter_map(|cell| cell.1.get(rule));
+        println!("  {:>8} {rule}", times.sum::<usize>());
+    }
+    assert!(wrong.is_empty(), "{}", told(&wrong));
+}
+
+/// The orders of the review of round 4, a space of it a frame, each with the rule that its last frame was judged by.
+fn reviewed(scenes: &[((u16, u16), bool)], orders: &[&str], last: &str) {
+    let mut wrong = Vec::new();
+    for (size, own) in scenes {
+        for order in orders {
+            let mut scene = Told::new(*size, *own);
+            if let Err(why) = scene.goes(order) {
+                wrong.push(format!("{size:?}, own body {own}, {why}"));
+            } else if scene.rule != last {
+                wrong.push(format!(
+                    "{size:?}, own body {own}, {order:?}: {}",
+                    scene.rule
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", told(&wrong));
+}
+
+/// Longer ones: the way to the end of the list ends what is kept, the next selection ends that, and no Tab does either.
+#[test]
+fn view1_table_the_reader_went_to_the_end_of_the_list() {
+    let own = [SCENES[0], SCENES[2]];
+    // The large pane has room for both blocks: End finds nothing below its window there.
+    let below = [SCENES[1]];
+    reviewed(&below, &["q.b.e.n.b"], RULES[5]);
+    reviewed(&own, &["q.b.e.e.q", "qnb.e.eq.r", "q.b.ee.q.t"], RULES[3]);
+    reviewed(&below, &["q.b.e.q", "q.n.e.q.b", "qnb.eq.r"], RULES[3]);
+    reviewed(&below, &["q.n.e.c.b", "q.n.e.c.q.q.b"], RULES[1]);
+    reviewed(
+        &below,
+        &["q.n.e.q.c.b", "q.n.e.c.q.b", "qq.b", "q.q.qq.b"],
+        RULES[0],
+    );
+}
+
+const THREE: [((u16, u16), bool); 3] = [((95, 17), false), ((100, 21), false), ((79, 14), false)];
+
+/// R-750: a new event was painted under a clicked block, then the keys go to the list: its first row stays there when the
+/// block below grows late. Back in the editor the new event is followed again.
+#[test]
+fn view1_r750_the_keys_in_the_list_keep_the_first_row_over_events_that_were_seen() {
+    let pinned = ["q.n.b", "n.q.b", "n.q.c.b", "n.q.n.b", "nq.b", "n.qb"];
+    reviewed(&THREE, &pinned, RULES[1]);
+    let left = ["n.q.b.q", "n.q.n.b.q", "n.q.bq", "n.b"];
+    reviewed(&THREE, &left, RULES[2]);
+}
+
+/// R-751: Tab and an event in one frame or in two, another size while the keys are in the list, the body in the frame of
+/// that size or in the next one: back in the editor the pane ends at the end, on one screen.
+#[test]
+fn view1_r751_leaving_the_list_follows_what_came_whatever_was_painted_between() {
+    let own = |own| [(95, 17), (87, 16), (98, 18)].map(|size| (size, own));
+    let scenes = [own(true), own(false)].concat();
+    reviewed(&scenes, &["qn.b.q", "q.n.b.q"], RULES[2]);
+    // At another size nothing is kept for a frame.
+    let orders = ["q.n.bZ.q.", "q.n.Z.b.q."];
+    for (size, own) in scenes {
+        let ends = orders.map(|order| {
+            let mut scene = Told::new(size, own);
+            scene
+                .goes(order)
+                .unwrap_or_else(|why| panic!("{size:?}, {own}, {why}"));
+            assert!(scene.newest(), "{order}:\n{}", scene.screen.join("\n"));
+            scene.screen.join("\n")
+        });
+        assert_eq!(ends[0], ends[1], "{size:?}, own body {own}");
+    }
+}
+
+/// R-752: the connection is renewed (R: an event was missed) beside an event, the late body and Tab: the event is newer
+/// than what the reader had seen, whatever was painted before the connection was lost.
+#[test]
+fn view1_r752_a_renewed_connection_forgets_no_event_that_is_followed() {
+    let orders = [
+        "n.r.b",
+        "nr.b",
+        "nrb",
+        "r.n.b",
+        "rnb",
+        "R.b",
+        "Rb",
+        "q.R.q.b",
+        "q.R.b.q",
+        "q.n.r.q.b",
+        "q.n.q.r.b",
+        "q.n.rq.b",
+        "q.n.q.b",
+        "q.n.b.q",
+    ];
+    reviewed(&[((95, 17), true)], &orders, RULES[2]);
+    // Nothing came: the notice of the renewal is no news, and what the reader had left stays left.
+    let calm = ["r.b", "rb", "q.r.q.b", "r.r.b", "n.c.r.b", "R.c.r.b"];
+    reviewed(&[((95, 17), true)], &calm, RULES[0]);
+}
+
+/// The same Run attached again keeps what the reader had seen and that they went to the end.
+#[test]
+fn view1_r752_the_same_run_attached_again_keeps_both_facts() {
+    for (missed, gone) in [(0, false), (1, false), (0, true)] {
+        let what = format!("missed {missed}, at the end {gone}");
+        let (mut model, gate, _opened, id, _) = clicked((95, 17), true);
+        rows(&mut model, 1);
+        model.draw();
+        model.app.clicks.reset();
+        press(&mut model.app, &id);
+        if gone {
+            wheel(&mut model, false, None);
+        }
+        model.draw();
+        model.app.attach("R", "RUNNING");
+        model.draw();
+        for _ in 0..missed {
+            model.filler();
+        }
+        installs(&mut model, "R");
+        model.draw();
+        assert!(model.app.anchor_back(&Default::default()), "{what}");
+        gate.let_go();
+        arrives(&mut model, &id);
+        let kept = first(&model, &id).is_some();
+        let follows = missed > 0 || gone;
+        let shown = text(&model);
+        assert_eq!(
+            (kept, newest(&model)),
+            (!follows, follows),
+            "{what}:\n{shown}"
+        );
+    }
+}
+
+/// Another Run counts its events from the first one: what was seen of the former is nothing seen of it.
+#[test]
+fn view1_r752_another_run_starts_with_nothing_seen() {
+    let (mut model, gate, _opened, id, _) = clicked((95, 17), true);
+    let last = model.log.len() + 1;
+    rows(&mut model, 10);
+    model.draw();
+    let mut events = model.log.clone();
+    for event in &mut events {
+        event["run_id"] = json!("Q");
+    }
+    model.app.attach("Q", "RUNNING");
+    let seq = i64::try_from(last).expect("seq");
+    let mut window = window(seq, events[..last].to_vec());
+    window.snapshot["run_id"] = json!("Q");
+    model.app.install_window(window);
+    model.draw();
+    model.app.clicks.reset();
+    press(&mut model.app, &id);
+    press(&mut model.app, &id);
+    model.app.poll_blocks();
+    model.draw();
+    model.app.event(&events[last]);
+    gate.let_go();
+    arrives(&mut model, &id);
+    let shown = text(&model);
+    let new = format!("#{} run.mode_changed", last + 1);
+    assert!(shown.contains(&new), "{new}:\n{shown}");
+}
+
 // The walk (DC-VIEW-1 Amendments 4 and 5): random keys, wheel, answers, events, receipts, views and sizes. What must hold
 // is read off the drawn screen and nothing else, after every step, and it is counted how often each rule was judged.
 
@@ -3271,6 +3791,32 @@ enum Step {
     Waits(usize, usize),
 }
 
+/// Whether the first row of the selected block was in the last frame of the list at its end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum There {
+    /// It was not.
+    Nothing,
+    /// The text of the last exchange is selected, which the walk does not follow.
+    Text,
+    /// The screen did not tell whether the list stood at its end.
+    Unknown,
+    First(i64),
+}
+
+/// What a step finds on the screen.
+struct Stood {
+    listed: bool,
+    keys: bool,
+    dialog: bool,
+    /// Lines of the marked open block are there; its last one is; it is folded.
+    reads: bool,
+    last: bool,
+    folded: bool,
+    end: bool,
+    draft: bool,
+    timeline: bool,
+}
+
 struct Walk {
     model: Model,
     gate: Arc<Gate>,
@@ -3280,19 +3826,21 @@ struct Walk {
     held: Vec<String>,
     copies: Vec<(i64, blocks::JobDone)>,
     asked: bool,
-    /// The keys are the editor's and the pane stood at its end; only the host has done something since, or another view
-    /// was shown.
-    follows: bool,
-    /// New events came since a block was selected, or none is: a pane that follows its end goes on with them (W1).
-    since: bool,
-    /// A step of the reader led away from the end, and none back since. The window holds its place then, not the block's
-    /// first row, also when another size or a question brought the end into it: as before this package. V8 speaks of the
-    /// end.
+    /// The newest event on the screen when the list stood at its end; none known when a small pane cut that end.
+    painted: Option<i64>,
+    /// The three facts of THE RULE. What that was when the reader selected, by the act, the same block too.
+    seen: Option<i64>,
+    /// They went to the end of the list by a key, the wheel or a text since; none known when the screen does not tell
+    /// whether the open block or the list took the key.
+    gone: Option<bool>,
+    /// The keys are in the list. A question that waits leaves them there.
+    keys: bool,
+    /// The reader stands away from the end, by the screen after their own step, and did when the keys went to the list:
+    /// leaving it brings that place back.
     away: bool,
-    /// The same when the keys went to the list: leaving it brings that place back.
     entered: bool,
-    /// The reader went to the end by a key or the wheel, which lets the selected block go until one is selected (V8).
-    let_go: bool,
+    /// The last frame of the list and its size, and whether the list stood at its end in it, as far as the screen told.
+    last: (Vec<String>, (u16, u16), bool),
     shown: Vec<String>,
     /// How often a rule was judged, by what it was judged of.
     judged: Judged,
@@ -3347,11 +3895,13 @@ impl Walk {
             held: Vec::new(),
             copies: Vec::new(),
             asked: false,
-            follows: true,
-            since: true,
+            painted: Some(before as i64 + 3),
+            seen: None,
+            gone: Some(false),
+            keys: false,
             away: false,
             entered: false,
-            let_go: false,
+            last: (shown.clone(), size, true),
             shown,
             judged: Judged::new(),
         }
@@ -3444,6 +3994,27 @@ impl Walk {
         self.shown.iter().any(|row| row.starts_with(&newest))
     }
 
+    /// The layer of a question really takes the keys.
+    fn questioned(&self) -> bool {
+        let others = self.model.app.timeline_active();
+        self.asked && !others && (self.has("> 焦点 dialog") || !self.has("> 焦点 "))
+    }
+
+    /// The rows of the list, without marks and without the bars that name the mode and the keys.
+    fn list(rows: &[String]) -> Vec<String> {
+        let rows = rows.iter().skip(1);
+        let rows = rows.filter(|row| !row.contains("焦点 ") && !row.contains("已载入"));
+        rows.map(|row| said(row)).collect()
+    }
+
+    /// A row of an event is on the screen. In a pane of a few rows the last exchange may take all of them.
+    fn tells(&self) -> bool {
+        let own = ["#", "助手 cto · #", "> 助手 cto · #", "  w"];
+        self.shown
+            .iter()
+            .any(|row| own.iter().any(|own| row.starts_with(own)))
+    }
+
     /// The first event of the log is on the screen.
     fn oldest(&self) -> bool {
         self.shown
@@ -3490,15 +4061,12 @@ impl Walk {
             };
             let (up, down) = (!self.has("City 03"), !self.has("City 50"));
             (which, rows("City "), up, down)
-        } else if self.listed() && !self.asked {
+        } else if self.listed() && !self.questioned() {
             let last = self.model.log.len() as i64;
             // A small pane may have no row of an event: all of it is the row over the list or the last exchange.
-            let tells = |row: &&String| {
-                ["#", "助手 cto · #", "> 助手 cto · #", "  w"]
-                    .iter()
-                    .any(|own| row.starts_with(own))
-            };
-            self.shown.iter().find(tells)?;
+            if !self.tells() {
+                return None;
+            }
             // The open text of the last exchange may be all that a small pane shows at its end.
             let end = self.has(&format!("#{last} "))
                 || self.has("  展开 message C0/input/public ")
@@ -3520,7 +4088,7 @@ impl Walk {
         };
         // A page may have none of its rows, as the head of the Focus.
         let after = self.pane().map(|(_, rows, ..)| rows);
-        if !(if older { up } else { down }) || self.asked {
+        if !(if older { up } else { down }) || self.questioned() {
             return Ok(());
         }
         let own = |rule: &&&str| rule.contains(which) && rule.contains("page key") == keyed;
@@ -3548,24 +4116,19 @@ impl Walk {
 
     fn takes(&mut self, step: Step) -> Result<(), String> {
         let before = self.shown.clone();
-        let marked = self.marked();
-        let listed = self.listed();
-        let keys = self.keys_in_the_list();
-        let paged = keys && self.reads().is_some();
-        // I6 speaks of what the host does, but for a receipt of the reader's own copy.
-        let mut host = false;
-        let mut others = true;
-        let mut selects = false;
+        let was = self.stood();
+        // The one growth that may show the end of the block instead: the receipt of the reader's own copy (V8a).
+        let mut receipt = None;
         let events = self.model.log.len();
         match step {
             Step::Key(code) => {
                 self.key(code);
-                self.page_keys(code, keys, &before)?;
+                self.page_keys(code, was.keys, &before)?;
             }
             Step::Twice(code) => {
                 self.model.app.key(key(code));
                 self.key(code);
-                self.page_keys(code, keys, &before)?;
+                self.page_keys(code, was.keys, &before)?;
             }
             Step::Wheel(up, over) => {
                 let id = self.model.app.blocks.anchored().filter(|_| over);
@@ -3586,13 +4149,14 @@ impl Walk {
                     if twice {
                         press(&mut self.model.app, id);
                     }
-                    selects = !self.model.app.timeline_active();
+                    if !self.model.app.timeline_active() {
+                        self.selects();
+                    }
                 }
                 self.settles();
             }
             Step::Events(n) => {
                 rows(&mut self.model, n);
-                host = true;
                 self.settles();
             }
             Step::Message(lines, hold) => {
@@ -3606,7 +4170,6 @@ impl Walk {
                 self.model.app.event(&event);
                 self.texts.insert(seq, lines);
                 rows(&mut self.model, 1);
-                host = true;
                 self.settles();
             }
             Step::Late(n) => {
@@ -3624,7 +4187,6 @@ impl Walk {
                     std::thread::yield_now();
                 }
                 rows(&mut self.model, n);
-                host = true;
                 self.settles();
             }
             Step::Copy => {
@@ -3644,7 +4206,7 @@ impl Walk {
                 if let Some((seq, done)) = self.copies.pop() {
                     let selected = self.model.app.blocks.anchored();
                     self.model.app.block_job_done(done);
-                    (host, others) = (true, selected != Some(format!("m{seq}")));
+                    receipt = Some(selected == Some(format!("m{seq}")));
                 }
                 self.settles();
             }
@@ -3670,61 +4232,20 @@ impl Walk {
                 self.model.size = (width, height);
                 self.settles();
             }
-            Step::Opens(lines) => self.opens(lines)?,
+            // Each of their steps is judged for itself.
+            Step::Opens(lines) => return self.opens(lines),
+            Step::Pages(view, full) => return self.pages_in(view, full),
+            Step::Waits(lines, other) => return self.waits(lines, other),
             Step::ReadsThrough => self.reads_through()?,
             Step::Ends => self.ends()?,
             Step::Again => self.again()?,
             Step::Hides => self.hides()?,
-            Step::Pages(view, full) => self.pages_in(view, full)?,
-            Step::Waits(lines, other) => self.waits(lines, other)?,
         }
-        let came = host && self.model.log.len() > events;
-        selects |= keys && matches!(step, Step::Key(KeyCode::Up | KeyCode::Down));
-        self.since = (self.since || came) && !selects;
-        // A click, a question, another view or another size leave the pane where it is.
-        let stays = host
-            || matches!(
-                step,
-                Step::Click(..) | Step::Question | Step::Size(..) | Step::View(_)
-            );
-        // I3: a pane that follows its end shows the newest event in every frame, whatever is still read (W1).
-        if stays && self.follows && self.since && self.listed() && !self.asked {
-            self.judges(match (came, self.held.is_empty()) {
-                (true, true) => "I3 the newest event, when it came",
-                (true, false) => "I3 the newest event, while a body is still read",
-                _ => "I3 the newest event, later",
-            });
-            if !self.newest() {
-                return self.fails("I3: the newest event is not on the screen", &before);
-            }
-        }
-        // I6: the first row stays in the pinned list, and at the end of a pane that no new event came to since the block
-        // was selected.
-        let holds = host && others && listed && marked.is_some() && !self.away && !self.let_go;
-        if holds && (keys || !self.since) {
-            self.judges(match (keys, came) {
-                (true, true) => "I6 the first row in the pinned list, over new events",
-                (true, false) => "I6 the first row in the pinned list",
-                _ => "I6 the first row in a pane at its end",
-            });
-            if self.marked() != marked {
-                return self.fails("I6: the first row of the selected block left", &before);
-            }
-        }
-        if !host {
-            self.stands(step, marked, paged);
-            match (keys, self.keys_in_the_list()) {
-                (false, true) => self.entered = self.away,
-                (true, false) if step != Step::Question => self.away = self.entered,
-                _ => {}
-            }
-        }
-        // The way down leads to its end. Over the open block the wheel turns its page.
-        let down = [Step::Key(KeyCode::PageDown), Step::Twice(KeyCode::PageDown)].contains(&step)
-            || step == Step::Wheel(false, false);
-        let there = self.listed() && down && self.at_its_end();
-        self.follows = !self.keys_in_the_list() && (stays && self.follows || there);
-        self.since |= there;
+        let moved = self.stands(step, &was, &before);
+        let came = self.model.log.len() > events;
+        let judged = self.judge(&before, moved, came, receipt);
+        self.sees();
+        judged?;
         // Nothing happens: the same screen.
         let shown = self.shown.clone();
         self.settles();
@@ -3734,25 +4255,238 @@ impl Walk {
         Ok(())
     }
 
-    /// Where the reader stands after a `step` of their own, by what is drawn. `paged`: the open block had the page keys.
-    fn stands(&mut self, step: Step, marked: Option<i64>, paged: bool) {
-        use KeyCode::{Down, End, Enter, Esc, PageDown, Tab, Up};
-        let end = self.newest() && !self.asked;
-        match step {
-            Step::Key(PageDown) | Step::Twice(PageDown) if paged => {}
-            Step::Key(PageDown | End) | Step::Twice(PageDown | End) | Step::Wheel(false, _) => {
-                (self.away, self.let_go) = (!end, true);
-            }
-            Step::Ends | Step::ReadsThrough | Step::Hides => {
-                (self.away, self.let_go) = (!end, true);
-            }
-            Step::Key(Enter | Tab | Esc) | Step::Click(..) | Step::Question | Step::View(_) => {}
-            Step::Size(..) | Step::Again | Step::Waits(..) | Step::Pages(..) | Step::Opens(_) => {}
-            _ => self.away |= !end,
+    /// The reader selects a block: what they had seen by then is the newest event that was painted.
+    fn selects(&mut self) {
+        (self.seen, self.gone) = (self.painted, Some(false));
+    }
+
+    fn stood(&self) -> Stood {
+        let reads = self.reads();
+        let last = reads.is_some_and(|(seq, lines)| self.has(&line_of(seq, lines - 1)));
+        Stood {
+            listed: self.listed(),
+            keys: self.keys_in_the_list(),
+            dialog: self.questioned(),
+            reads: reads.is_some(),
+            last,
+            folded: self
+                .marked()
+                .is_some_and(|seq| !self.has(&format!("  展开 message m{seq} "))),
+            end: self.newest(),
+            draft: !self.model.app.editor_text().is_empty(),
+            timeline: self.model.app.timeline_active(),
         }
-        let selects = matches!(step, Step::Key(Up | Down) | Step::Click(..));
-        if selects && self.marked().is_some() && self.marked() != marked {
-            self.let_go = false;
+    }
+
+    /// Where the reader stands after a `step` of their own, by what is drawn, and whether it was one that can move them.
+    fn stands(&mut self, step: Step, was: &Stood, before: &[String]) -> bool {
+        use KeyCode::{Down, End, Enter, Home, PageDown, PageUp, Up};
+        // Under a question that leaves the list no row the same screen does not tell that nothing moved.
+        let hidden = self.asked && !self.tells();
+        let same = !hidden && Self::list(before) == Self::list(&self.shown);
+        // At the end of the list: yes, no, or a small pane that does not tell.
+        let end = if !self.listed() {
+            None
+        } else if self.at_its_end() {
+            Some(true)
+        } else {
+            (self.tells() && !self.newest()).then_some(false)
+        };
+        // Down in the open block turns its page, and the list is where it was; so it is when nothing moved.
+        let block = was.keys && !was.folded;
+        let mut moves = true;
+        match step {
+            // The Timeline and the Focus share the place with the list; it is told when the list is seen again.
+            Step::Key(Up | Down | PageUp | PageDown | Home | End)
+            | Step::Twice(_)
+            | Step::Wheel(..)
+                if !was.listed =>
+            {
+                let selects = matches!(step, Step::Key(Up | Down) | Step::Twice(Up | Down));
+                if selects && was.keys && !self.model.app.timeline_active() {
+                    self.selects();
+                }
+                self.away = true;
+            }
+            // A list that is whole on the screen shows nothing of a place above its end.
+            _ if !was.listed && self.away && self.listed() => {
+                self.away = end != Some(true) || self.oldest();
+            }
+            Step::Key(Up | Down) | Step::Twice(Up | Down) if was.keys => {
+                if !self.model.app.timeline_active() {
+                    self.selects();
+                }
+                // A block that does not end in the window is shown from its first row on: that is above the end of the list.
+                let cut = self
+                    .reads()
+                    .is_some_and(|(seq, n)| !self.has(&line_of(seq, n - 1)));
+                self.away = if same && !cut {
+                    self.away
+                } else {
+                    end != Some(true)
+                };
+            }
+            // Beside every block the wheel is the list's; so are the page keys, but in the open block.
+            Step::Wheel(false, false) if was.listed => {
+                self.away = end != Some(true);
+                self.gone = if end == Some(false) { self.gone } else { end };
+            }
+            Step::Key(PageDown) | Step::Twice(PageDown) if was.listed && !block => {
+                self.away = end != Some(true);
+                self.gone = if end == Some(false) { self.gone } else { end };
+            }
+            Step::Key(PageDown) | Step::Twice(PageDown) | Step::Wheel(false, true)
+                if was.listed =>
+            {
+                if !(was.reads && was.keys && step != Step::Wheel(false, true)) {
+                    self.away = if same { self.away } else { end != Some(true) };
+                    self.gone = self.gone.filter(|gone| *gone);
+                }
+            }
+            Step::Key(End) | Step::Twice(End) if was.keys && was.listed => {
+                // The list's when the last line of the block was painted, or when it is folded and the window was held.
+                let lists = step == Step::Key(End) && (was.last || was.folded && !was.end);
+                self.away = if same { self.away } else { end != Some(true) };
+                if lists && end == Some(true) {
+                    self.gone = Some(true);
+                } else {
+                    self.gone = self.gone.filter(|gone| *gone);
+                }
+            }
+            Step::ReadsThrough | Step::Ends => {
+                self.away = if same { self.away } else { end != Some(true) };
+                // An End at the end of the list goes there too and moves nothing.
+                if !same || step == Step::Ends {
+                    self.gone = self.gone.filter(|gone| *gone);
+                }
+            }
+            // A text that is sent leads to the end; a dialog's Enter is its own.
+            Step::Key(Enter) if !was.keys => {
+                moves = was.draft || was.dialog;
+                if moves {
+                    self.away = if same { self.away } else { end != Some(true) };
+                    self.gone = self.gone.filter(|gone| *gone);
+                }
+            }
+            Step::Key(PageUp | Home) | Step::Twice(PageUp) | Step::Wheel(true, _) if was.listed => {
+                self.away = if same { self.away } else { end != Some(true) };
+            }
+            _ => moves = false,
+        }
+        // The Timeline has the keys for itself: no place is kept when it takes them or gives them back.
+        let keys = self.keys_in_the_list();
+        if !was.timeline && !self.model.app.timeline_active() {
+            match (self.keys, keys) {
+                (false, true) => self.entered = self.away,
+                (true, false) => self.away = self.entered,
+                _ => {}
+            }
+        }
+        self.keys = keys;
+        moves
+    }
+
+    /// Each frame of the list is judged by one of I3 and I6, or it is counted why it is not.
+    fn judge(
+        &mut self,
+        before: &[String],
+        moved: bool,
+        came: bool,
+        receipt: Option<bool>,
+    ) -> Result<(), String> {
+        if !self.listed() {
+            return Ok(());
+        }
+        let log = self.model.log.len() as i64;
+        let there = self.there();
+        let first = match there {
+            There::First(seq) if self.last.1 == self.model.size => Some(seq),
+            _ => None,
+        };
+        let newest = match (came, self.held.is_empty()) {
+            (true, true) => "I3 the newest event, when it came",
+            (true, false) => "I3 the newest event, while a body is still read",
+            _ => "I3 the newest event, later",
+        };
+        let rule = if self.questioned() {
+            "- a question has the keys"
+        } else if self.away {
+            "- the reader stands away from the end"
+        } else if moved {
+            "- a step of the reader"
+        } else if receipt == Some(true) {
+            "- the receipt of their own copy"
+        } else if receipt.is_some() && self.asked {
+            "- another block's receipt beside a question (VIEW1-STOP-3)"
+        } else if !self.tells() {
+            "- the last exchange fills the pane"
+        } else if there == There::Text {
+            "- the text of the last exchange is selected"
+        } else if self.keys {
+            match (self.gone, there, first) {
+                (Some(true), ..) => "- GONE, the keys in the list",
+                (None, ..) => "- the screen did not tell whose key it was",
+                (_, There::Unknown, _) => "- the screen did not tell where the list stood",
+                (_, There::Nothing, _) => "- F was not in the last window",
+                (_, _, None) => "- another size",
+                _ if came => "I6 the first row in the pinned list, over new events",
+                _ => "I6 the first row in the pinned list",
+            }
+        } else {
+            match (self.gone, there, first, self.seen) {
+                // Nothing is kept: the pane ends at its end.
+                (Some(true), ..) | (_, There::Nothing, ..) => newest,
+                (_, There::First(..), None, _) => newest,
+                (_, There::Unknown, ..) => "- the screen did not tell where the list stood",
+                (.., Some(seen)) if self.gone.is_some() && log <= seen => {
+                    "I6 the first row in a pane at its end"
+                }
+                (.., Some(seen)) if log > seen => newest,
+                _ => "- the screen did not tell what they had seen",
+            }
+        };
+        self.judges(rule);
+        if rule.starts_with("I3") && !self.newest() {
+            return self.fails("I3: the newest event is not on the screen", before);
+        }
+        if rule.starts_with("I6") && self.marked() != first {
+            return self.fails("I6: the first row of the selected block left", before);
+        }
+        Ok(())
+    }
+
+    /// Whether the block that is selected now had its first row in the last frame.
+    fn there(&self) -> There {
+        let Some(id) = self.model.app.blocks.anchored() else {
+            return There::Nothing;
+        };
+        let Some(seq) = id.strip_prefix('m').and_then(|seq| seq.parse().ok()) else {
+            return There::Text;
+        };
+        let (rows, _, end) = &self.last;
+        let own = format!("助手 cto · #{seq} ");
+        match rows.iter().any(|row| said(row).starts_with(&own)) {
+            true if *end => There::First(seq),
+            true => There::Unknown,
+            false => There::Nothing,
+        }
+    }
+
+    /// What this frame leaves for the next one to be judged by.
+    fn sees(&mut self) {
+        if !self.listed() {
+            return;
+        }
+        // A question may leave the list no row: whether that was a window of the list the screen does not tell.
+        if self.asked && !self.tells() {
+            self.last.2 = false;
+            return;
+        }
+        self.last = (self.shown.clone(), self.model.size, !self.away);
+        if self.at_its_end() && !self.away {
+            self.painted = Some(self.model.log.len() as i64);
+        } else if self.newest() {
+            self.painted = None;
         }
     }
 
@@ -3890,7 +4624,7 @@ impl Walk {
         let Some((seq, lines)) = self.reads() else {
             return Ok(());
         };
-        if !self.keys_in_the_list() || self.asked {
+        if !self.keys_in_the_list() || self.questioned() {
             return Ok(());
         }
         let start = self.shown.clone();
@@ -3948,21 +4682,18 @@ impl Walk {
             self.takes(Step::Click(at, true))?;
         }
         self.takes(Step::Click(other, false))?;
-        self.let_go &= self.marked().is_none();
         self.takes(Step::Late(0))
     }
 
     /// The wheel goes to the end of the list, when that is what the screen shows.
     fn at_the_lists_end(&mut self) -> Result<bool, String> {
         for _ in 0..40 {
-            if !self.listed() || self.asked || self.at_its_end() {
+            if !self.listed() || self.questioned() || self.at_its_end() {
                 break;
             }
             self.takes(Step::Wheel(false, false))?;
         }
-        let there = self.listed() && !self.asked && self.at_its_end();
-        self.away &= !there;
-        Ok(there)
+        Ok(self.listed() && !self.questioned() && self.at_its_end())
     }
 
     fn opens(&mut self, lines: usize) -> Result<(), String> {
@@ -3986,7 +4717,6 @@ impl Walk {
         let own = format!("m{}", self.model.log.len() - 1);
         if let Some(at) = self.hits().iter().position(|id| *id == own) {
             self.takes(Step::Click(at, true))?;
-            self.let_go &= self.marked().is_none();
             self.takes(Step::Key(KeyCode::Tab))?;
         }
         Ok(())
@@ -4151,16 +4881,27 @@ fn walk_from(seed: u64, least: u64, time: std::time::Duration, most: usize) -> J
         failures.len()
     );
     for (rule, times) in &judged {
-        println!("  {times:>7} {rule}");
+        println!("  {times:>8} {rule}");
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
     judged
 }
 
-/// The permanent form: a fixed seed and a fixed number of walks, in which every rule was judged.
+/// The permanent form: a fixed seed and a fixed number of walks, in which every rule was judged. Three threads share the
+/// 24 paths (R-756).
 #[test]
 fn view1_walk_holds_what_the_screen_shows() {
-    let judged = walk_from(5038, 24, std::time::Duration::ZERO, 4);
+    let judged = std::thread::scope(|threads| {
+        let parts = [5038, 5046, 5054]
+            .map(|seed| threads.spawn(move || walk_from(seed, 8, std::time::Duration::ZERO, 4)));
+        let mut judged = Judged::new();
+        for part in parts {
+            for (rule, times) in part.join().expect("a part of the walks") {
+                *judged.entry(rule).or_default() += times;
+            }
+        }
+        judged
+    });
     let never = JUDGED.iter().filter(|rule| !judged.contains_key(**rule));
     assert_eq!(never.collect::<Vec<_>>(), Vec::<&&str>::new());
 }
@@ -4199,6 +4940,81 @@ fn view1_r707_the_walk_judges_a_body_that_comes_after_an_event() {
         };
         assert!(judged.contains_key(later), "{what}: {judged:?}");
     }
+}
+
+/// The steps in one walk; how often `rule` was judged by the last one.
+fn judged_last(start: Start, steps: &[Step], rule: &str) -> (Walk, usize) {
+    let mut walk = Walk::new(start.0, start.1);
+    let mut before = 0;
+    for step in steps {
+        before = walk.judged.get(rule).copied().unwrap_or_default();
+        if let Err(why) = walk.takes(*step) {
+            panic!("{steps:?}, {step:?}: {why}");
+        }
+    }
+    let now = walk.judged.get(rule).copied().unwrap_or_default();
+    (walk, now - before)
+}
+
+/// R-753: the keys were in the list when an event came, and at another size or at the same one they left it: the walk
+/// judges that the pane goes on with it when the body comes.
+#[test]
+fn view1_r753_the_walk_judges_a_pane_that_the_keys_left() {
+    let tab = Step::Key(KeyCode::Tab);
+    let scene = [
+        Step::Message(1, false),
+        Step::Message(45, true),
+        Step::Click(1, true),
+        tab,
+        Step::Events(1),
+    ];
+    for height in [Some(19), Some(17), Some(16), Some(12), None] {
+        let size = height.map(|height| Step::Size(85, height));
+        let rest = size.into_iter().chain([tab, Step::Late(0)]);
+        let steps: Vec<_> = scene.into_iter().chain(rest).collect();
+        let (walk, judged) = judged_last(((95, 17), 41), &steps, "I3 the newest event, later");
+        assert!(
+            walk.newest() && judged == 1,
+            "{height:?}: {:?}",
+            walk.judged
+        );
+    }
+}
+
+/// R-753: the same block is selected again after the reader went to the end: the walk judges that its first row stays.
+#[test]
+fn view1_r753_the_walk_judges_a_block_that_is_selected_again() {
+    let again = [Step::Wheel(false, false), Step::Click(0, false)];
+    for again in [&again[..], &[]] {
+        let mut steps = vec![
+            Step::Message(1, false),
+            Step::Message(45, true),
+            Step::Click(1, true),
+            Step::Click(0, false),
+        ];
+        steps.extend(again);
+        steps.push(Step::Late(0));
+        let rule = "I6 the first row in a pane at its end";
+        let (walk, judged) = judged_last(((95, 17), 41), &steps, rule);
+        assert!(judged == 1, "{again:?}: {:?}", walk.judged);
+    }
+}
+
+/// R-754: a question waits, but the Timeline has the keys and the wheel: the walk judges what they move.
+#[test]
+fn view1_r754_the_walk_judges_the_timeline_while_a_question_waits() {
+    let steps = [
+        Step::Question,
+        Step::View(1),
+        Step::Key(KeyCode::PageUp),
+        Step::Wheel(false, false),
+    ];
+    let rule = "I5 the wheel in the Timeline's list";
+    let (walk, judged) = judged_last(((80, 19), 43), &steps, rule);
+    assert!(judged == 1, "{:?}", walk.judged);
+    let rule = "I5 a page key in the Timeline's list";
+    let (walk, judged) = judged_last(((80, 19), 43), &steps[..3], rule);
+    assert!(judged == 1, "{:?}", walk.judged);
 }
 
 /// R-707: the Timeline from #60, PageUp, the wheel down: the walk says that it does not judge the wheel there
