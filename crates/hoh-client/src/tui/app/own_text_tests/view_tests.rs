@@ -2468,6 +2468,123 @@ fn view1_r801_end_over_a_block_that_is_whole_keeps_the_first_row() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// R-801: a list that is pinned at its end keeps its order while the selected block grows. End lets it go: as far above the
+/// end as before, the window has another row. That is a movement, and the pane follows.
+#[test]
+fn view1_r801_end_that_shows_another_row_at_the_same_end_moved() {
+    let mut model = Model::bytes(false);
+    model.size = (95, 21);
+    let gate = Gate::on(&mut model);
+    let _opened = Opened(gate.clone());
+    rows(&mut model, 41);
+    let whole = model.message("page 00\npage 01\npage 02".to_owned());
+    model.app.event(&whole);
+    let late = lines(&mut model, "south");
+    gate.hold(&late);
+    let (whole, late) = (id_of(&whole), id_of(&late));
+    model.draw();
+    press(&mut model.app, &late);
+    press(&mut model.app, &late);
+    model.app.poll_blocks();
+    model.draw();
+    model.app.clicks.reset();
+    press(&mut model.app, &whole);
+    model.app.key(key(KeyCode::Tab));
+    model.draw();
+    enter(&mut model);
+    arrives(&mut model, &whole);
+    let shown = model.draw();
+    let place = |model: &Model| {
+        let frame = model.app.frame_body.borrow();
+        (model.app.body_scroll, frame.reveal.from_end)
+    };
+    assert_eq!(lines_seen(&model), [0, 1, 2], "{}", text(&model));
+    assert_eq!(place(&model), (0, 0));
+    model.app.key(key(KeyCode::End));
+    assert_ne!(model.draw(), shown, "{}", text(&model));
+    assert_eq!(place(&model), (0, 0));
+    assert!(first(&model, &whole).is_some(), "{}", text(&model));
+    gate.let_go();
+    arrives(&mut model, &late);
+    assert_eq!(first(&model, &whole), None, "{}", text(&model));
+}
+
+/// R-801: End over the selected open block is the block's, and it leads the window to the end of the list when the block is
+/// the last one. From above the end that is a movement, and the pane follows when more of the block is read; at the end it
+/// moves nothing, and the first row stays.
+#[test]
+fn view1_r801_end_of_the_last_block_leads_to_the_end_only_by_moving() {
+    let mut wrong = Vec::new();
+    for moves in [false, true] {
+        let what = format!("moves {moves}");
+        let mut model = Model::bytes(false);
+        model.size = (95, 19);
+        let gate = Gate::on(&mut model);
+        let _opened = Opened(gate.clone());
+        rows(&mut model, 40);
+        let id = id_of(&part(&mut model, "parts", 0, "uno\ndos\n", false));
+        model.draw();
+        // The keys go to the list when the body is read: the order that they pin is the one of the end.
+        press(&mut model.app, &id);
+        press(&mut model.app, &id);
+        arrives(&mut model, &id);
+        model.app.key(key(KeyCode::Tab));
+        let end = model.draw();
+        assert!(first(&model, &id).is_some(), "{what}:\n{}", text(&model));
+        if moves {
+            wheel(&mut model, true, None);
+            assert_ne!(model.draw(), end, "{what}");
+        }
+        model.app.key(key(KeyCode::End));
+        assert_eq!(model.draw(), end, "{what}");
+        let tail: String = (0..42).map(|n| format!("tail {n:02}\n")).collect();
+        let more = part(&mut model, "parts", 8, &tail, true);
+        gate.hold(&more);
+        model.app.poll_blocks();
+        seen_first(&model, &id, &what);
+        model.app.key(key(KeyCode::Enter));
+        gate.let_go();
+        arrives(&mut model, &id);
+        assert!(
+            text(&model).contains("  tail "),
+            "{what}:\n{}",
+            text(&model)
+        );
+        if first(&model, &id).is_some() == moves {
+            wrong.push(format!("{what}:\n{}", text(&model)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// VR2: a text that is sent leads to the end of the list where nothing moves too: the selected block's first row is not
+/// kept over the body that comes late below it.
+#[test]
+fn view1_vr2_a_text_that_is_sent_leads_to_the_end_without_a_movement() {
+    let mut wrong = Vec::new();
+    for sent in [false, true] {
+        for keys in [false, true] {
+            let what = format!("sent {sent}, the keys in the list then {keys}");
+            let (mut model, gate, _opened, id, grows) = clicked((95, 19), false);
+            if sent {
+                model.submit_text("sent".to_owned());
+            }
+            if keys {
+                model.app.key(key(KeyCode::Tab));
+            }
+            model.draw();
+            assert!(first(&model, &id).is_some(), "{what}:\n{}", text(&model));
+            gate.let_go();
+            arrives(&mut model, &grows);
+            assert!(text(&model).contains("south "), "{what}");
+            if first(&model, &id).is_some() == sent {
+                wrong.push(format!("{what}:\n{}", text(&model)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// R-701: the list is at its end and the open block out of sight: End is the block's still and brings its last line on the
 /// screen, the next one is the list's.
 #[test]

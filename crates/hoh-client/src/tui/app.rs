@@ -549,6 +549,8 @@ struct Reveal {
     noticed: Option<String>,
     /// The selected open block's body in this window, and the row of the document after its page.
     body: Option<(blocks::Shown, usize)>,
+    /// The rows of the document in this window: an order that was pinned can end where the next one does, over others.
+    rows: viewport::Rows,
 }
 
 /// The last painted frame: it decides whether a pane is covered, which receipts are old and what V8 keeps (V9, ADR-041
@@ -579,7 +581,7 @@ type Newest = (i64, u64);
 struct Reader {
     /// The newest row that had been painted at the end of the list when they selected a block.
     seen: Newest,
-    /// They went to the end of the list since: no block is kept in the window.
+    /// A step moved the window to the end of the list since, or they sent a text: no block is kept in it.
     gone: bool,
 }
 
@@ -1195,6 +1197,7 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
                 ..range.start + view.end.saturating_sub(base).min(range.len())
         };
         let visible = intersect(start..end);
+        laid.reveal.rows.push((group, visible.clone()));
         match group {
             Source::Prefix => {
                 for &i in &prefix[visible] {
@@ -5354,21 +5357,25 @@ impl App {
         self.step(|app| app.page_step(older, max));
     }
 
-    /// Did it move (P4')? The window of the pane: rows above the tail, and rows of a question below it.
-    fn seen(&self) -> (usize, usize) {
+    /// Did it move (P4')? The window of the pane: rows above the tail, rows of a question below it, and its own rows.
+    fn seen(&self) -> (usize, usize, viewport::Rows) {
         match self.history_layout() {
-            Some(pane) => (pane.reveal.from_end, pane.reveal.question_below),
-            None if self.place_beneath().is_some() => (usize::MAX, usize::MAX),
+            Some(Laid { reveal, .. }) => (reveal.from_end, reveal.question_below, reveal.rows),
+            None if self.place_beneath().is_some() => (usize::MAX, usize::MAX, vec![]),
             // The Timeline shares the place. The end is one place.
-            None => (self.body_scroll, self.scroll_doc * self.body_scroll.min(1)),
+            None if self.body_scroll == 0 => (0, 0, vec![]),
+            None => (self.body_scroll, self.scroll_doc, vec![]),
         }
     }
 
-    /// One whole step of the reader: when it moved the window, what the opening of a block protects ends.
+    /// One whole step of the reader: when it moved the window, what the opening of a block protects ends. When it did
+    /// not, it led nowhere, to the end of the list neither (R-801).
     fn step(&mut self, act: impl FnOnce(&mut Self)) {
-        let before = self.seen();
+        let (before, gone) = (self.seen(), self.reader.gone);
         act(self);
-        if self.seen() != before {
+        let moved = self.seen() != before;
+        self.reader.gone &= moved || gone;
+        if moved {
             self.end_opening();
             self.blocks.layout_revision += 1;
         }
@@ -5818,7 +5825,7 @@ impl App {
         self.slash = None;
         self.pop_layer(Layer::Slash);
         self.browsing = None;
-        self.leave_for_end();
+        self.leave_for_end(true);
         match self.history.append(&text) {
             Err(e) => self.note(format!("输入历史未能保存：{e}")),
             Ok(Some(diagnostic)) => self.note(format!("项目状态目录的权限未能收紧：{diagnostic}")),
@@ -5917,7 +5924,7 @@ impl App {
         self.slash = None;
         self.pop_layer(Layer::Slash);
         self.browsing = None;
-        self.leave_for_end();
+        self.leave_for_end(true);
         self.local_seq = self.local_seq.saturating_add(1);
         let id = format!("local-{}", self.local_seq);
         let command = raw.trim().to_owned();

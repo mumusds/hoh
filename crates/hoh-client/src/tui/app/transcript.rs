@@ -953,17 +953,23 @@ impl App {
 
     /// The newest rows of the list among those with a line from the document row `start` on.
     fn newest_from(&self, owners: &viewport::Owners, start: usize) -> Newest {
-        let rows = owners.events();
-        let rows = rows.filter(|(_, rows)| !rows.is_empty() && rows.end > start);
-        let mut rows: BTreeSet<_> = rows.map(|(i, _)| self.messages[i].id).collect();
-        let mut event = 0;
-        for (seq, entry) in &self.transcript.entries {
-            if entry.rows.clone().filter(|id| rows.remove(id)).count() > 0 {
-                event = *seq;
+        let (event, other) = *owners.newest.get_or_init(|| {
+            let rows = owners.events().filter(|(_, rows)| !rows.is_empty());
+            let rows = rows.map(|(i, rows)| (self.messages[i].id, rows.end));
+            let mut rows: BTreeMap<_, _> = rows.collect();
+            let mut event = (0, 0);
+            for (seq, entry) in &self.transcript.entries {
+                let last = entry.rows.clone().filter_map(|id| rows.remove(&id)).last();
+                event = last.map_or(event, |end| (*seq, end));
             }
-        }
-        let others = rows.range(self.transcript.installed..);
-        (event, others.last().copied().unwrap_or_default())
+            let other = rows.range(self.transcript.installed..).last();
+            (event, other.map_or((0, 0), |(id, end)| (*id, *end)))
+        });
+        // A row above `start` counts as none.
+        (
+            event.0 * i64::from(event.1 > start),
+            other.0 * u64::from(other.1 > start),
+        )
     }
 
     /// The selected block whose first row the next frame at the end of the list keeps in its window (V8): the last one
@@ -1938,12 +1944,15 @@ impl App {
         self.step(Self::go_to_end);
     }
 
-    /// The same by a key, which leaves the window that was kept over the end as well.
-    pub(super) fn leave_for_end(&mut self) {
+    /// The same by End, which leaves the window that was kept over the end as well, or by a text that is `sent`: that is
+    /// a way to the end where nothing moves too (VR2).
+    pub(super) fn leave_for_end(&mut self, sent: bool) {
         self.step(|app| {
             app.go_to_end();
+            app.scroll_doc = app.tail_doc();
             app.reader.gone = true;
         });
+        self.reader.gone |= sent;
     }
 
     /// The newest event is not in the window.
