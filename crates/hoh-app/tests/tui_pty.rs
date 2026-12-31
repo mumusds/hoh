@@ -9381,7 +9381,6 @@ fn test_010_02_a_window_that_comes_after_a_newer_answer_takes_nothing_back() -> 
     for frame in effect {
         assert_eq!(modes_on(frame)?, ["PLAN"; 3], "taken back:\n{frame}");
     }
-    a.session.pty.send(b"\x03")?;
     assert_eq!(a.session.detach()?, Some(0));
     let _ = a.host.child.kill();
     let _ = a.host.child.wait();
