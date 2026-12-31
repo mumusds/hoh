@@ -196,6 +196,8 @@ impl<'a> Content<'a> {
 #[derive(Debug, Default, Clone)]
 pub(super) struct Owners {
     bands: Vec<Band>,
+    /// The newest event and other row of these, each with the row after it: one scan a frame (R-805).
+    pub(super) newest: std::cell::OnceCell<((i64, usize), (u64, usize))>,
 }
 
 type Band = (Range<usize>, usize, Arc<Vec<Slot>>);
@@ -938,13 +940,15 @@ pub(super) fn block_bytes(b: &BodyBlock) -> usize {
         _ => 0,
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Source {
     Prefix,
     Input,
     Dialogue,
     Exchange,
 }
+
+pub(super) type Rows = Vec<(Source, Range<usize>)>;
 
 /// DC-S5B3-VIEW. Store cuts from the beginning of each group, never distances
 /// from its moving tail. A frozen split costs no retained text or row index.
