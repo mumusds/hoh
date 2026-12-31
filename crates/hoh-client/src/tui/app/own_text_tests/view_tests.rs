@@ -3301,7 +3301,7 @@ struct Walk {
 type Judged = std::collections::BTreeMap<&'static str, usize>;
 
 /// What the quick walk judges, each at least once.
-const JUDGED: [&str; 22] = [
+const JUDGED: [&str; 23] = [
     "I1 every line of an open block, over pages",
     "I2 the last line of a block that did not show it",
     "I2 the end of the list after it",
@@ -3312,6 +3312,7 @@ const JUDGED: [&str; 22] = [
     "I5 a page key in the list",
     "I5 the wheel in the list",
     "I5 a page key in the Timeline's list",
+    "I5 the wheel in the Timeline's list",
     "I5 a page key in the Timeline's detail",
     "I5 the wheel in the Timeline's detail",
     "I5 a page key in the Focus alone",
@@ -3325,10 +3326,6 @@ const JUDGED: [&str; 22] = [
     "I6 the first row in the pinned list",
     "I6 the first row in a pane at its end",
 ];
-
-/// VIEW1-STOP-2: the wheel in the Timeline's list is not judged, it is counted. As before this package a selected record
-/// takes the window back to itself: a page key moves it, the wheel may not.
-const NOT_JUDGED: &str = "I5 the wheel in the Timeline's list: not judged";
 
 /// The line `n` of the body of the message #`seq`.
 fn line_of(seq: i64, n: usize) -> String {
@@ -3524,10 +3521,6 @@ impl Walk {
         // A page may have none of its rows, as the head of the Focus.
         let after = self.pane().map(|(_, rows, ..)| rows);
         if !(if older { up } else { down }) || self.asked {
-            return Ok(());
-        }
-        if which == "the Timeline's list" && !keyed {
-            self.judges(NOT_JUDGED);
             return Ok(());
         }
         let own = |rule: &&&str| rule.contains(which) && rule.contains("page key") == keyed;
@@ -4211,7 +4204,7 @@ fn view1_r707_the_walk_judges_a_body_that_comes_after_an_event() {
 /// R-707: the Timeline from #60, PageUp, the wheel down: the walk says that it does not judge the wheel there
 /// (VIEW1-STOP-2), and judges the page key.
 #[test]
-fn view1_r707_the_walk_counts_a_wheel_in_the_timeline() {
+fn view1_r707_the_walk_judges_a_wheel_in_the_timeline() {
     let mut walk = Walk::new((80, 14), 43);
     for step in [
         Step::View(1),
@@ -4221,7 +4214,7 @@ fn view1_r707_the_walk_counts_a_wheel_in_the_timeline() {
         walk.takes(step).unwrap_or_else(|why| panic!("{why}"));
     }
     assert_eq!(walk.judged["I5 a page key in the Timeline's list"], 1);
-    assert_eq!(walk.judged[NOT_JUDGED], 1);
+    assert_eq!(walk.judged["I5 the wheel in the Timeline's list"], 1);
 }
 
 /// The ends of a small pane: the walk takes neither a pane at its end or its top for one with more rows there, nor one

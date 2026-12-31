@@ -585,7 +585,7 @@ impl App {
         }
     }
 
-    fn scroll_timeline(&mut self, older: bool) {
+    pub(super) fn scroll_timeline(&mut self, older: bool) {
         // PageUp starts from the logical position (D7). PageDown starts from the window on screen: from a position
         // above every block it would show the oldest one again, a key without an effect. Detail paging keeps the
         // stored offset and leaves the list's selection alone.

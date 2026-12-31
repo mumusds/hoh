@@ -5765,7 +5765,11 @@ impl App {
                         self.hit(event.column, event.row) == click::Target::Block(id)
                     });
                 if !(over_selected && self.block_key(false, |blocks| blocks.page(!older))) {
-                    self.scroll_body(older);
+                    if self.timeline_active() {
+                        self.scroll_timeline(older);
+                    } else {
+                        self.scroll_body(older);
+                    }
                 }
             }
             Some(Layer::Settings) => {
