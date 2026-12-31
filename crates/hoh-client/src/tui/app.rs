@@ -544,8 +544,6 @@ struct Reveal {
     /// Rows above the dialogue (e.g. older input states) are not part
     /// of the distance to the oldest loaded Run event.
     before_dialogue: usize,
-    /// The selection pinned this window over new transcript rows (V7).
-    pinned: bool,
     /// The block whose notice this frame drew under its first row (S5AF2-R-200): a notice of another block is one row
     /// the next frame adds.
     noticed: Option<String>,
@@ -565,14 +563,24 @@ struct Painted {
     size: (u16, u16),
     doc: usize,
     list: Reveal,
-    /// The rows of the transcript from this one on are new, and the receipts of copies after so many (V8a).
-    next_row: u64,
+    /// The newest row painted in a window that reached the end of the list.
+    newest: Newest,
+    /// The receipts of copies after so many are new (V8a).
     receipts: u64,
     /// This block has its first row in the window: the pane went to its end for it, or a renewed attachment did.
     back: Option<String>,
-    /// The pane follows its end: the reader went there by a key, or new rows were painted there without a pin (W1). No
-    /// selected block is kept in the window until one is selected.
-    let_go: bool,
+}
+
+/// The newest event, by its seq, which a renewed connection keeps, and the newest row that is none, by its id.
+type Newest = (i64, u64);
+
+/// What the reader did, written by their own acts and by no paint (V8, ADR-041 decision 45).
+#[derive(Debug, Default)]
+struct Reader {
+    /// The newest row that had been painted at the end of the list when they selected a block.
+    seen: Newest,
+    /// They went to the end of the list since: no block is kept in the window.
+    gone: bool,
 }
 
 impl Painted {
@@ -1072,7 +1080,6 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
             selected_tail,
         }),
         before_dialogue: split.older[0] + split.older[1],
-        pinned,
         ..Default::default()
     };
     let owners_in = |bands: &[(viewport::Source, std::ops::Range<usize>)]| {
@@ -1096,23 +1103,16 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     laid.reveal.owners = owners_in(&bands);
     // A receipt or load can grow the selected block in the same frame
     // as an append. Only the new transcript suffix pins the tail (V7).
-    let mut appended = 0;
     if let Some(next) = appended_since {
-        appended = app.rows_since(&laid.reveal.owners, next);
-        growth = growth.min(appended);
+        growth = growth.min(app.rows_since(&laid.reveal.owners, next));
     }
     let mut from_end = offset.saturating_add(growth).min(max_from_end);
-    // New rows are followed. Any other growth never moves the selected block's first row out of the window (V8). A pin
-    // holds it over the new rows that the document grew by; the rest of them moves it.
+    // Rows that the reader had not seen are followed. Nothing else moves the selected block's first row out of the
+    // window, and nothing at all does while the keys are in the list (V8).
     let painted = app.painted.borrow();
-    let (new, moved) = if pinned {
-        (appended, appended - growth)
-    } else {
-        (app.rows_since(&laid.reveal.owners, painted.next_row), 0)
-    };
-    let kept = app
-        .kept_block(&painted, moved)
-        .filter(|_| main && scroll_from_end == 0 && (pinned || new == 0));
+    let kept = (main && scroll_from_end == 0)
+        .then(|| app.kept_block(&painted, selected_tail.is_some(), &laid.reveal.owners))
+        .flatten();
     let receipt = kept.is_some_and(|id| app.blocks.receipt_since(id, painted.receipts));
     // A new receipt of the reader's own copy in a block taller than the window shows the block's end instead (V8a).
     let keep = |from_end: usize, owners: &viewport::Owners| {
@@ -1126,12 +1126,10 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
         from_end.max(max_from_end.saturating_sub(first))
     };
     if kept.is_some() {
-        // Nothing new came: the window goes on from where it was painted.
-        if new == 0 {
-            let shrunk = painted.doc.saturating_sub(doc_len);
-            let before = painted.list.from_end.saturating_sub(shrunk);
-            from_end = from_end.max(before).min(max_from_end);
-        }
+        // The window goes on from where it was painted.
+        let shrunk = painted.doc.saturating_sub(doc_len);
+        let before = painted.list.from_end.saturating_sub(shrunk);
+        from_end = from_end.max(before).min(max_from_end);
         // What was painted above and below the block stays in that order around it.
         if keep(from_end, &laid.reveal.owners) > 0
             && let Some(old) = painted.list.order
@@ -2456,6 +2454,7 @@ pub struct App {
     /// The body laid out for the last frame. Paging reads it; the next frame replaces it.
     frame_body: std::cell::RefCell<FrameBody>,
     painted: std::cell::RefCell<Painted>,
+    reader: Reader,
     /// Follow-up input-history page queued by body scroll (CTO Q6, not a user exchange).
     pending_inputs_page: Option<InputsPageRequest>,
     /// Every host-bound submission of this shell and its state, oldest first (ADR-041 S4 decisions
@@ -2629,6 +2628,7 @@ impl App {
             local_seq: 0,
             frame_body: std::cell::RefCell::new(FrameBody::default()),
             painted: Default::default(),
+            reader: Default::default(),
             pending_inputs_page: None,
             submissions: Vec::new(),
             seen_receipts: Vec::new(),
@@ -2815,6 +2815,7 @@ impl App {
             self.messages.retain(|row| row.id != id);
             self.note(RENEWED.to_owned());
         }
+        self.transcript.installed = self.next_row;
     }
 
     /// A getRun answer, whoever read it: the one way in for all that it replaces (the snapshot, the mode, the label, the
@@ -3122,6 +3123,9 @@ impl App {
         // Another Run: none of the former's blocks, layers, search or jobs (DC-T05S5A-FIX1 rule 2). The same one again
         // is a renewed attachment: the bookmark waits on, and may be read once more (T04PRE-R-155).
         self.reset_blocks();
+        if !again {
+            (self.painted, self.reader) = Default::default();
+        }
         self.transcript.attach(again);
         self.account();
     }
@@ -4257,7 +4261,7 @@ impl App {
         if from_end == 0 {
             self.go_to_end();
             if self.view == View::Workspace {
-                self.block_at_end(block_id, self.next_row);
+                self.block_at_end(block_id);
             }
         } else {
             self.body_scroll = from_end + overflow;
@@ -5388,7 +5392,7 @@ impl App {
             if row != end(&pane) {
                 self.body_scroll = pane.doc_len.saturating_sub(row) + pane.reveal.question_overflow;
                 self.scroll_doc = pane.doc_len;
-                self.painted.get_mut().let_go |= self.body_scroll == 0;
+                self.reader.gone |= self.body_scroll == 0;
             }
         }
         true
@@ -5410,7 +5414,7 @@ impl App {
         let frame = self.frame_body.borrow();
         let painted = self.painted.borrow();
         let list = self.view == View::Workspace && !self.timeline_active();
-        let held = painted.at_end && painted.list.from_end > 0 && !painted.let_go;
+        let held = painted.at_end && painted.list.from_end > 0 && !self.reader.gone;
         if list && held && self.body_scroll == 0 {
             return painted.list.from_end + frame.reveal.question_overflow;
         }
@@ -5482,7 +5486,7 @@ impl App {
             self.body_scroll = next;
             self.scroll_doc = if next == 0 { self.tail_doc() } else { doc };
         }
-        self.painted.get_mut().let_go |= at_end && !older && !hidden;
+        self.reader.gone |= at_end && !older && !hidden;
         let near_edge = if older {
             max.saturating_sub(next).saturating_sub(leading) <= page * 2
         } else {
