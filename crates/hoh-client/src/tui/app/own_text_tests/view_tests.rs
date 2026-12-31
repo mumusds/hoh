@@ -2524,11 +2524,34 @@ fn leads(movement: &str, selects: bool) -> bool {
 /// The matrix (a), one state and one place: a movement of the reader ends the opening, the refusal and what is kept for
 /// the bookmark's block exactly when the list shows another place after the whole of it, or another block is selected.
 /// What it shows is read off the screen; a hidden list's rows are seen when what hides it has left, with the movement
-/// and without. Under a fullscreen block that is every row of it: only [`leads`] may change them. Not a cell is left out
-/// silently: the returned list names the ones that cannot occur.
+/// and without. Under a fullscreen block that is every row of it: only [`leads`] may change them, and after Tab neither a
+/// page key nor the wheel. Not a cell is left out silently: the returned list names the ones that cannot occur.
 fn movements(state: &str, place_of: &str) -> (Vec<String>, Vec<String>) {
     let (mut wrong, mut cannot) = (Vec::new(), Vec::new());
     let hidden = place_of.contains("Timeline") || place_of.contains("fullscreen");
+    if place_of.ends_with("fullscreen") && !place_of.contains("Timeline") {
+        // After Tab nothing puts the list back when the block leaves: a movement that reached it would be seen.
+        let after_tab = |movement: Option<&str>| {
+            let mut scene = protected(state, place_of);
+            scene.model.app.key(key(KeyCode::Tab));
+            scene.model.draw();
+            if let Some(movement) = movement {
+                moves(&mut scene, movement).expect("a pane has its page keys and its wheel");
+            }
+            uncovered(&mut scene.model);
+            list_rows(&scene.model)
+        };
+        let tab = after_tab(None);
+        for movement in ["PageUp", "PageDown", "wheel up beside", "wheel down beside"] {
+            let now = after_tab(Some(movement));
+            if now != tab {
+                let (then, now) = (tab.join("\n"), now.join("\n"));
+                wrong.push(format!(
+                    "{state}, {place_of}, Tab, {movement}: the hidden rows:\n{then}\n\n{now}"
+                ));
+            }
+        }
+    }
     let (still, rows) = {
         let mut scene = protected(state, place_of);
         uncovered(&mut scene.model);
@@ -3399,16 +3422,24 @@ impl Walk {
         (open && any).then_some((seq, lines))
     }
 
-    /// The row of the newest event is on the screen, and so is the end of the list: no row of it is below that.
+    /// The row of the newest event is on the screen, and so is the end of the list: no row of it is below that. At its end
+    /// the list has the row of the open input in its window, and the last exchange whole: from a draft or an answer on its
+    /// way on that is in the list, and its state is its last row.
     fn at_its_end(&self) -> bool {
         let newest = format!("#{} run.mode_changed", self.model.log.len());
         let at = self.shown.iter().position(|row| row.starts_with(&newest));
-        let below = at.and_then(|at| self.shown.get(at + 1));
-        below.is_some_and(|row| {
-            ["你：", "已接受", "> 焦点", ">"]
-                .iter()
-                .any(|own| row.starts_with(own))
-        })
+        let below = self.shown.iter().skip(at.map_or(usize::MAX, |at| at + 1));
+        let mut below = below.map(|row| row.trim_end().trim_start_matches("> "));
+        let whole = match below.next() {
+            Some(row) if row.starts_with("你：") => {
+                let mut rest = below
+                    .take_while(|row| !row.starts_with("你：") && !row.starts_with("已接受 · "));
+                rest.any(|row| row == "已接受")
+            }
+            Some(row) => row == "已接受" || row.starts_with("焦点") || row.starts_with('>'),
+            None => false,
+        };
+        whole && self.has("输入 C0/input ")
     }
 
     fn newest(&self) -> bool {
@@ -3464,6 +3495,13 @@ impl Walk {
             (which, rows("City "), up, down)
         } else if self.listed() && !self.asked {
             let last = self.model.log.len() as i64;
+            // A small pane may have no row of an event: all of it is the row over the list or the last exchange.
+            let tells = |row: &&String| {
+                ["#", "助手 cto · #", "> 助手 cto · #", "  w"]
+                    .iter()
+                    .any(|own| row.starts_with(own))
+            };
+            self.shown.iter().find(tells)?;
             // The open text of the last exchange may be all that a small pane shows at its end.
             let end = self.has(&format!("#{last} "))
                 || self.has("  展开 message C0/input/public ")
@@ -4184,6 +4222,76 @@ fn view1_r707_the_walk_counts_a_wheel_in_the_timeline() {
     }
     assert_eq!(walk.judged["I5 a page key in the Timeline's list"], 1);
     assert_eq!(walk.judged[NOT_JUDGED], 1);
+}
+
+/// The ends of a small pane: the walk takes neither a pane at its end or its top for one with more rows there, nor one
+/// with the last exchange below for a pane at its end.
+#[test]
+fn view1_the_walk_knows_the_end_of_a_small_pane() {
+    use KeyCode::{Char, Enter, Esc, PageDown, PageUp, Tab, Up};
+    let at_its_end = [
+        Step::Click(37, true),
+        Step::Size(40, 11),
+        Step::Key(Char('f')),
+        Step::Key(Enter),
+        Step::Key(Esc),
+        Step::Key(Enter),
+        Step::Opens(19),
+    ];
+    let above_its_end = [
+        Step::Opens(39),
+        Step::Click(14, true),
+        Step::Opens(6),
+        Step::Key(Up),
+        Step::Key(Enter),
+        Step::Key(Esc),
+        Step::Wheel(true, false),
+        Step::Key(Enter),
+        Step::Wheel(true, false),
+        Step::Waits(36, 20),
+    ];
+    // The one row of the list that has room is the one over its events.
+    let at_its_top = [
+        Step::Key(Up),
+        Step::Opens(22),
+        Step::View(2),
+        Step::Key(Enter),
+        Step::Click(6, true),
+        Step::Key(PageDown),
+        Step::Pages(0, true),
+    ];
+    // The last exchange is cut, and the row of the open input is the one below the newest event.
+    let cut_exchange = [
+        Step::Key(Up),
+        Step::Opens(32),
+        Step::View(3),
+        Step::Click(22, true),
+        Step::Pages(2, true),
+        Step::Key(PageUp),
+        Step::Size(64, 10),
+        Step::View(2),
+        Step::Key(Esc),
+        Step::Key(Enter),
+        Step::Opens(15),
+    ];
+    let one_row_above = [
+        Step::Key(Up),
+        Step::Waits(19, 25),
+        Step::Key(Enter),
+        Step::Wheel(true, true),
+        Step::Key(Tab),
+        Step::Key(Esc),
+        Step::Opens(14),
+    ];
+    for (start, steps) in [
+        (((42, 13), 44), &cut_exchange[..]),
+        (((79, 10), 34), &one_row_above[..]),
+        (((132, 33), 6), &at_its_end[..]),
+        (((105, 10), 39), &above_its_end[..]),
+        (((76, 11), 50), &at_its_top[..]),
+    ] {
+        walks(start, steps).unwrap_or_else(|(n, why)| panic!("{:?}: {why}", steps[n]));
+    }
 }
 
 /// The long form, by hand, each seed in a thread of its own: `HOH_VIEW1_WALK=<minutes>:<seed>,<seed>`.
