@@ -998,6 +998,7 @@ impl App {
         self.blocks
             .painted
             .set(Some(frame.reveal.body.map(|b| b.0)));
+        self.blocks.stepped.set(false);
         painted.receipts = self.blocks.receipts;
         painted.hidden = self.covered() && !self.timeline_active();
         painted.listed = self.shows_list();

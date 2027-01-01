@@ -909,10 +909,14 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
     }
     let mut exchange_index = viewport::Index::default();
     for (i, block) in exchange_blocks.iter().enumerate() {
-        match block {
-            BodyBlock::Owned { id, text } => exchange_index.plain(i, text, Some(id), width),
-            BodyBlock::Notice(text) => exchange_index.plain(i, text, None, width),
+        let (id, text) = match block {
+            BodyBlock::Owned { id, text } => (Some(id.as_str()), text),
+            BodyBlock::Notice(text) => (None, text),
             _ => unreachable!("an exchange has only text rows"),
+        };
+        match app.long_breaks(text, width) {
+            Some(breaks) => exchange_index.long(i, breaks, id),
+            None => exchange_index.plain(i, text, id, width),
         }
     }
     let exchange_rows = exchange_index.len();
@@ -1353,6 +1357,18 @@ pub(super) fn text_width(text: &str) -> usize {
     text.graphemes(true).map(cells).sum()
 }
 
+/// The width of `text`, read no further than `limit` cells: a long one is not measured to its end for one line.
+fn cells_to(text: &str, limit: usize) -> usize {
+    let mut used = 0;
+    for g in text.graphemes(true) {
+        used += text_width(g);
+        if used >= limit {
+            break;
+        }
+    }
+    used
+}
+
 /// One summary line. Order is the error title, the answer, then the user text. The user text
 /// yields first. The title keeps one cell while anything of it remains.
 fn exchange_summary(
@@ -1381,7 +1397,11 @@ fn exchange_summary(
     if items.is_empty() {
         return String::new();
     }
-    let mut budget: Vec<usize> = items.iter().map(|(text, _, _)| text_width(text)).collect();
+    // Nothing wider than the line counts.
+    let mut budget: Vec<usize> = items
+        .iter()
+        .map(|(text, _, _)| cells_to(text, width.saturating_add(1)))
+        .collect();
     loop {
         let present: Vec<usize> = (0..items.len())
             .filter(|&index| budget[index] > 0)
@@ -1506,7 +1526,7 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
 /// `text` within `width` cells: whole graphemes, then the ellipsis icon when some had to go (cut further when the
 /// icon's ASCII form is wider than the room left).
 fn cut(text: &str, width: usize, icons: IconSet) -> String {
-    if text.graphemes(true).map(cells).sum::<usize>() <= width {
+    if cells_to(text, width.saturating_add(1)) <= width {
         return text.to_owned();
     }
     let ellipsis = Icon::Ellipsis.glyph(icons);
@@ -2373,10 +2393,15 @@ pub struct App {
     transcript: transcript::Transcript,
     history_index: std::cell::RefCell<viewport::Index>,
     page_heights: std::cell::RefCell<viewport::Heights>,
+    /// The breaks of the long texts of the last exchange, by digest, length and width.
+    long_breaks: std::cell::RefCell<Vec<viewport::LongBreaks>>,
     #[cfg(any(debug_assertions, test))]
     paint_cost: std::cell::Cell<[usize; 6]>,
     #[cfg(test)]
     formatted: std::cell::Cell<[usize; 2]>,
+    /// How often the rows of the list, and how often a long text, were measured.
+    #[cfg(test)]
+    measured: std::cell::Cell<[usize; 2]>,
     #[cfg(debug_assertions)]
     owner_peaks: std::cell::RefCell<Vec<usize>>,
     /// The text read back of the anchored block, and the version it is (T04PRE-R-400).
@@ -2581,10 +2606,13 @@ impl App {
             transcript: Default::default(),
             history_index: Default::default(),
             page_heights: Default::default(),
+            long_breaks: Default::default(),
             #[cfg(any(debug_assertions, test))]
             paint_cost: Default::default(),
             #[cfg(test)]
             formatted: Default::default(),
+            #[cfg(test)]
+            measured: Default::default(),
             #[cfg(debug_assertions)]
             owner_peaks: Default::default(),
             transcript_preview: None,
@@ -4222,7 +4250,7 @@ impl App {
             }
             // Another block ends the opening whether the window moves or not: no layout is needed to know it.
             go(self);
-            self.blocks.layout_revision += 1;
+            self.blocks.stepped.set(true);
         }
     }
 
@@ -5377,7 +5405,7 @@ impl App {
         self.reader.gone &= moved || gone;
         if moved {
             self.end_opening();
-            self.blocks.layout_revision += 1;
+            self.blocks.stepped.set(true);
         }
     }
 

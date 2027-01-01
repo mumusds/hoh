@@ -2127,6 +2127,130 @@ fn clicked(size: (u16, u16), own: bool) -> (Model, Arc<Gate>, Opened, String, St
     (model, gate, opened, id, grows)
 }
 
+/// A step that only moves the window measures no row of the list again, whatever is open there; the long text of the last
+/// exchange is walked once for its frames and its keys together (T07S5B-R-950).
+#[test]
+fn view1_r950_a_step_measures_no_row_again() {
+    type Act = fn(&mut App);
+    let acts: [(&str, Act); 3] = [
+        ("older", |app| app.scroll_body(true)),
+        ("newer", |app| app.scroll_body(false)),
+        ("end", App::return_to_end),
+    ];
+    let mut wrong = Vec::new();
+    for what in ["rows", "an open block", "a long text"] {
+        let mut model = Model::bytes(false);
+        model.size = (95, 19);
+        let _opened = if what == "an open block" {
+            let (open, gate, opened, _, grows) = clicked((95, 19), false);
+            model = open;
+            gate.let_go();
+            arrives(&mut model, &grows);
+            Some(opened)
+        } else {
+            rows(&mut model, 41);
+            None
+        };
+        if what == "a long text" {
+            submit(&mut model.app, &"long words ".repeat(20_000), "C0");
+        }
+        model.draw();
+        for (name, act) in acts {
+            model.app.return_to_end();
+            for _ in 0..2 {
+                model.app.scroll_body(true);
+                model.draw();
+            }
+            let (before, screen) = (model.app.measured.get(), text(&model));
+            act(&mut model.app);
+            model.draw();
+            let measured = model.app.measured.get();
+            assert!(text(&model) != screen, "{what}, {name}: nothing moved");
+            if measured != before {
+                wrong.push(format!("{what}, {name}: {before:?}, {measured:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A line of the screen reads no more of a text than it shows, and is the line of the whole text (T07S5B-R-950).
+#[test]
+fn view1_r950_one_line_of_a_long_text_reads_no_more_than_it_shows() {
+    let long = "中x".repeat(1 << 16);
+    for width in [1, 2, 7, 80] {
+        let read = cells_to(&long, width + 1);
+        assert!((width + 1..width + 3).contains(&read), "{width}: {read}");
+        let short: String = long.chars().take(200).collect();
+        for icons in [IconSet::Auto, IconSet::Ascii] {
+            assert_eq!(cut(&long, width, icons), cut(&short, width, icons));
+            let line = |user: &str| exchange_summary(user, Some(user), Some(user), width, icons);
+            assert_eq!(line(&long), line(&short), "{width}");
+            let line = |user: &str| exchange_summary(user, Some("answer"), None, width, icons);
+            assert_eq!(line(&long), line(&short), "{width}");
+            // What fits is there whole.
+            let fits = "x".repeat(width);
+            let whole = exchange_summary(&fits, None, None, width, icons);
+            assert_eq!(whole, fits);
+        }
+    }
+    assert_eq!(cells_to("中x", 9), 3);
+}
+
+/// Two keys without a frame between them: a block that is selected again turns its page with the next key (T07S5B-R-951),
+/// and Down and Up bring the block back on the screen that they left (T07S5B-R-952).
+#[test]
+fn view1_r951_r952_two_keys_before_a_frame_act_on_the_block_of_the_second() {
+    for size in [(95, 19), (120, 40)] {
+        let (mut model, first_id) = opened(size, 28, 0);
+        let second = id_of(&lines(&mut model, "second"));
+        model.draw();
+        model.app.key(key(KeyCode::Down));
+        enter(&mut model);
+        arrives(&mut model, &second);
+        model.draw();
+        assert_eq!(model.app.blocks.anchored(), Some(second), "{size:?}");
+        model.app.key(key(KeyCode::Up));
+        assert_eq!(model.app.blocks.anchored(), Some(first_id), "{size:?}");
+        model.app.key(key(KeyCode::PageDown));
+        let seen = lines_seen(&model);
+        assert!(
+            seen.contains(&12) && !seen.contains(&0),
+            "{size:?}: {seen:?}\n{}",
+            text(&model)
+        );
+    }
+    for size in [(167, 10), (95, 19)] {
+        let (mut model, id) = opened(size, 41, 0);
+        let below = id_of(&lines(&mut model, "south"));
+        model.draw();
+        model.app.key(key(KeyCode::Down));
+        assert_eq!(model.app.blocks.anchored(), Some(below), "{size:?}");
+        model.app.key(key(KeyCode::Up));
+        assert_eq!(model.app.blocks.anchored().as_ref(), Some(&id), "{size:?}");
+        seen_first(&model, &id, "Down and Up");
+    }
+}
+
+/// A wheel step up and End before the next frame: End is the block's again, and the one after it the list's
+/// (T07S5B-R-954).
+#[test]
+fn view1_r954_end_after_a_wheel_step_before_a_frame_is_the_blocks() {
+    for height in [19, 25] {
+        let (mut model, _) = opened((95, height), 41, 6);
+        model.app.key(key(KeyCode::End));
+        assert!(lines_seen(&model).contains(&59), "{height}");
+        model.app.poll_blocks();
+        model.draw();
+        wheel(&mut model, true, None);
+        model.app.key(key(KeyCode::End));
+        let seen = lines_seen(&model);
+        assert!(seen.contains(&59) && !newest(&model), "{height}: {seen:?}");
+        model.app.key(key(KeyCode::End));
+        assert!(newest(&model), "{height}:\n{}", text(&model));
+    }
+}
+
 // T07S5B-R-800, R-801, R-806 (Amendment 7): PageUp goes back the rows that were painted, and only a step that moved the
 // window leads to the end.
 

@@ -1355,6 +1355,8 @@ pub(crate) struct Blocks {
     /// The selected block's page as it was laid out last (rule 4), and as the last frame painted it, once one did.
     laid: std::cell::Cell<Option<Shown>>,
     pub(super) painted: std::cell::Cell<Option<Option<Shown>>>,
+    /// The reader moved the window since that frame. No part of the layout: a step measures no row again (R-950).
+    pub(super) stepped: std::cell::Cell<bool>,
     /// Only display paging may resume inside an ASCII expansion.
     continuation: Option<(u64, Offset)>,
     /// The window of the selected block follows the search's current match until a page step moves it.
@@ -2010,6 +2012,7 @@ impl Blocks {
             settled,
             laid: std::cell::Cell::new(None),
             painted: std::cell::Cell::new(None),
+            stepped: std::cell::Cell::new(false),
             continuation: None,
             follow_match: false,
             notice: None,
@@ -2957,8 +2960,8 @@ impl Blocks {
 
     /// The last painted frame showed the last row of the open block's body, and nothing moved or changed since (V9).
     pub(crate) fn ended(&self) -> bool {
-        self.page_seen()
-            .is_some_and(|p| p.ended() && p.version == self.layout_version())
+        let page = self.page_seen().filter(|_| !self.stepped.get());
+        page.is_some_and(|p| p.ended() && p.version == self.layout_version())
     }
 
     fn page_seen(&self) -> Option<Shown> {
