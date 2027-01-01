@@ -5385,6 +5385,7 @@ impl App {
     /// however long the page is now; after End (`last`) the body's last row is in the window, wherever that was (W2).
     fn block_key(&mut self, last: bool, key: impl FnOnce(&mut blocks::Blocks) -> bool) -> bool {
         let end = |pane: &Laid| pane.doc_len.saturating_sub(pane.reveal.from_end);
+        let seen = self.seen();
         let before = self.history_layout();
         let before = before.filter(|_| last || self.place() > 0);
         if !key(&mut self.blocks) {
@@ -5402,6 +5403,9 @@ impl App {
                 self.reader.gone |= self.body_scroll == 0;
             }
         }
+        // The last page may be shorter: the window went to the end by itself (R-852).
+        let now = self.seen();
+        self.reader.gone |= last && self.body_scroll == 0 && now.0 == 0 && now != seen;
         true
     }
 
