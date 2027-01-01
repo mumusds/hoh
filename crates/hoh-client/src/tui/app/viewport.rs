@@ -162,14 +162,9 @@ impl<'a> Content<'a> {
         let split = self.head.len();
         let left = offset.at.min(split);
         let right = offset.at.saturating_sub(split);
-        let glyphs = self.head[left..]
-            .grapheme_indices(true)
+        let glyphs = canvas::heads(&self.head[left..])
             .map(|(i, g)| (i + left, g, ()))
-            .chain(
-                self.text[right..]
-                    .grapheme_indices(true)
-                    .map(|(i, g)| (i + right + split, g, ())),
-            );
+            .chain(canvas::heads(&self.text[right..]).map(|(i, g)| (i + right + split, g, ())));
         canvas::walk(
             glyphs,
             width,
@@ -1117,7 +1112,74 @@ mod tests {
             }
         }
         assert!(app.long_breaks.borrow().len() <= 4);
-        assert!(app.long_breaks("short", 9).is_none());
+        assert!(app.long_breaks(&"x".repeat(4095), 9).is_none());
+        assert!(app.long_breaks(&"x".repeat(4096), 9).is_some());
+    }
+
+    /// What a run of control characters repeats is left out of a text, and its rows are the same: every drawn cluster in its
+    /// row and column, from its place in the text, and every row from where it starts (T07S5B-R-1012).
+    #[test]
+    fn view1_r1012_the_rows_of_a_text_are_the_same_without_its_repeated_controls() {
+        let parts = [
+            "\n",
+            "\n\n\n",
+            "\t\t",
+            "\r\n\r\n",
+            "\r\r\n",
+            "\u{7}\u{7}",
+            "\u{0}\u{7f}",
+            "\u{b}\u{1b}\t",
+            "\u{85}\u{85}",
+            " ",
+            "  ",
+            "a",
+            "word",
+            "中",
+            "a\u{301}",
+            "\u{301}",
+            "👩‍💻",
+            "\u{200d}",
+            "\u{1f1e9}\u{1f1ea}",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut left_out = 0;
+        for _ in 0..4000 {
+            let mut text = String::new();
+            for _ in 0..12 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                text.push_str(parts[(state >> 32) as usize % parts.len()]);
+            }
+            let all: Vec<_> = text.grapheme_indices(true).collect();
+            let heads: Vec<_> = canvas::heads(&text).collect();
+            assert!(heads.iter().all(|head| all.contains(head)), "{text:?}");
+            left_out += all.len() - heads.len();
+            for width in [1, 2, 5, 9] {
+                for limit in [1, 3, usize::MAX] {
+                    let (mut rows, mut starts) = ([vec![], vec![]], [vec![], vec![]]);
+                    let count =
+                        [&all, &heads].map(|glyphs| glyphs.iter().map(|(at, g)| (*at, *g, ())));
+                    let mut each = 0;
+                    let count = count.map(|glyphs| {
+                        let (rows, starts) = (&mut rows[each], &mut starts[each]);
+                        each += 1;
+                        canvas::walk(glyphs, width, 0, limit, true, 0, |row, at, s, x, n, ()| {
+                            if starts.len() == row {
+                                starts.push(at);
+                            }
+                            if n > 0 {
+                                rows.push((row, at, s.to_owned(), x, n));
+                            }
+                        })
+                    });
+                    assert_eq!(count[0], count[1], "{text:?} {width} {limit}");
+                    assert_eq!(rows[0], rows[1], "{text:?} {width} {limit}");
+                    assert_eq!(starts[0], starts[1], "{text:?} {width} {limit}");
+                }
+            }
+        }
+        assert!(left_out > 4000, "{left_out}");
     }
 
     /// DC-PK5A-ROWS W2, W4: a Timeline or Focus continuation row starts with a gutter of plain blanks, whatever the text

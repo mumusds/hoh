@@ -1349,6 +1349,8 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
 
 /// Display width of a grapheme in terminal cells.
 fn cells(g: &str) -> usize {
+    #[cfg(test)]
+    canvas::READ.with(|read| read.update(|[rows, line]| [rows, line + 1]));
     grapheme_cells(g)
 }
 
@@ -1360,7 +1362,7 @@ pub(super) fn text_width(text: &str) -> usize {
 /// The width of `text`, read no further than `limit` cells: a long one is not measured to its end for one line.
 fn cells_to(text: &str, limit: usize) -> usize {
     let mut used = 0;
-    for g in text.graphemes(true) {
+    for (_, g) in canvas::heads(text) {
         used += text_width(g);
         if used >= limit {
             break;
@@ -1524,16 +1526,16 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
 }
 
 /// `text` within `width` cells: whole graphemes, then the ellipsis icon when some had to go (cut further when the
-/// icon's ASCII form is wider than the room left).
+/// icon's ASCII form is wider than the room left). What a run of control characters repeats is left out.
 fn cut(text: &str, width: usize, icons: IconSet) -> String {
     if cells_to(text, width.saturating_add(1)) <= width {
-        return text.to_owned();
+        return canvas::heads(text).map(|(_, g)| g).collect();
     }
     let ellipsis = Icon::Ellipsis.glyph(icons);
     let mark = text_width(ellipsis);
     let mut out = String::new();
     let mut used = 0;
-    for g in text.graphemes(true) {
+    for (_, g) in canvas::heads(text) {
         if used + cells(g) + mark > width {
             break;
         }

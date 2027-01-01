@@ -2188,6 +2188,25 @@ fn view1_r950_one_line_of_a_long_text_reads_no_more_than_it_shows() {
             assert_eq!(line(&long), line(&short), "{width}");
             let line = |user: &str| exchange_summary(user, Some("answer"), None, width, icons);
             assert_eq!(line(&long), line(&short), "{width}");
+            // Whatever of the line is long, and whatever a long text begins with, as much is measured (R-1011, R-1012).
+            for c in ["中x", "\n", "\t", "\r\n", "\u{7}"] {
+                let long = format!("S{}{long}", c.repeat(1 << 16));
+                let work = |act: &dyn Fn() -> String| {
+                    canvas::READ.set([0; 2]);
+                    act();
+                    canvas::READ.get()[1]
+                };
+                let read = [
+                    work(&|| cut(&long, width, icons)),
+                    work(&|| exchange_summary(&long, None, None, width, icons)),
+                    work(&|| exchange_summary("user", Some(&long), None, width, icons)),
+                    work(&|| exchange_summary("user", Some("answer"), Some(&long), width, icons)),
+                ];
+                assert!(
+                    read.iter().all(|read| *read < 8 * (width + 8)),
+                    "{c:?} {width}: {read:?}"
+                );
+            }
             // What fits is there whole.
             let fits = "x".repeat(width);
             let whole = exchange_summary(&fits, None, None, width, icons);
@@ -2195,6 +2214,77 @@ fn view1_r950_one_line_of_a_long_text_reads_no_more_than_it_shows() {
         }
     }
     assert_eq!(cells_to("中x", 9), 3);
+    let cut = |width| cut("ab\n\n中c\td", width, IconSet::Auto);
+    let cuts = [0, 1, 2, 3, 4, 5, 6].map(cut);
+    let wants = ["", "…", "a…", "ab\n…", "ab\n…", "ab\n中…", "ab\n中c\td"];
+    assert_eq!(cuts, wants);
+}
+
+/// Keys and frames over a long last text read no more of it than a screen shows, and the screen has the rows of the whole
+/// wrap (T07S5B-R-1010, R-1011); a run of characters that draw nothing is no work either (T07S5B-R-1012).
+#[test]
+fn view1_r1010_keys_and_frames_read_only_what_a_screen_shows_of_a_long_text() {
+    const LONG: usize = 1 << 18;
+    const MOST: usize = 1 << 16;
+    let words: String = (0..LONG / 8).map(|n| format!("w{n:06} ")).collect();
+    let blank = |c: &str| format!("S{}{}F", c.repeat(LONG), "a".repeat(4096));
+    let texts = [("words", words), ("LF", blank("\n")), ("TAB", blank("\t"))];
+    let mut wrong = Vec::new();
+    for (what, long) in texts {
+        let mut model = Model::bytes(false);
+        model.size = (100, 30);
+        rows(&mut model, 41);
+        model.submit_text(long.clone());
+        assert!(model.step('2') && model.step('e'));
+        let id = block("C1");
+        let screen = model.draw();
+        assert!(!owned(&model.app, &screen, &id).is_empty(), "{what}");
+        press(&mut model.app, &id);
+        assert_eq!(model.app.blocks.anchored(), Some(id), "{what}");
+        model.draw();
+        let mut shown = 0;
+        for (n, code) in [KeyCode::PageDown, KeyCode::PageUp, KeyCode::PageUp]
+            .into_iter()
+            .enumerate()
+        {
+            if n == 1 {
+                model.body();
+                model.draw();
+            }
+            canvas::READ.set([0; 2]);
+            model.app.key(key(code));
+            let of_key = canvas::READ.replace([0; 2]);
+            let screen = model.draw();
+            let of_frame = canvas::READ.get();
+            if what == "words" {
+                let of_text =
+                    |row: &&String| row.starts_with('w') && row[1..7].parse::<usize>().is_ok();
+                let drawn: Vec<_> = screen
+                    .iter()
+                    .filter(of_text)
+                    .map(|row| row.trim_end())
+                    .collect();
+                // Twelve words fill a row of these columns; the last row has the rest.
+                assert!(long.contains(&drawn.join(" ")), "{n}: {screen:#?}");
+                let full = drawn
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .all(|row| row.len() == 12 * 8 - 1);
+                assert!(full, "{n}: {screen:#?}");
+                shown += drawn.len();
+            } else {
+                shown += screen.iter().filter(|row| row.starts_with("aaaa")).count();
+            }
+            for (of, read) in [("key", of_key), ("frame", of_frame)] {
+                if read.iter().any(|read| *read > MOST) {
+                    wrong.push(format!("{what}, {n}, {of}: {read:?}"));
+                }
+            }
+        }
+        assert!(shown > 1, "{what}: no row of the text was on a screen");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Two keys without a frame between them: a block that is selected again turns its page with the next key (T07S5B-R-951),
@@ -2248,6 +2338,59 @@ fn view1_r954_end_after_a_wheel_step_before_a_frame_is_the_blocks() {
         assert!(seen.contains(&59) && !newest(&model), "{height}: {seen:?}");
         model.app.key(key(KeyCode::End));
         assert!(newest(&model), "{height}:\n{}", text(&model));
+    }
+}
+
+/// After a reconnection the open block is laid out before any frame showed it. A step of the reader counts there as it does
+/// after a frame: End is the block's, its last row comes back, and the screen is the one of a loop that drew first
+/// (T07S5B-R-1013).
+#[test]
+fn view1_r1013_a_step_before_the_first_frame_is_a_step() {
+    type Act = fn(&mut Model);
+    let acts: [(&str, Act); 5] = [
+        ("up", |model| wheel(model, true, None)),
+        ("up, up", |model| {
+            wheel(model, true, None);
+            wheel(model, true, None);
+        }),
+        ("up, down", |model| {
+            wheel(model, true, None);
+            wheel(model, false, None);
+        }),
+        ("up, a page down", |model| {
+            wheel(model, true, None);
+            model.app.key(key(KeyCode::PageDown));
+        }),
+        ("up, other pane", |model| {
+            wheel(model, true, None);
+            model.leave();
+            model.body();
+        }),
+    ];
+    for size in [(95, 19), (95, 25), (120, 40)] {
+        for (what, act) in acts {
+            let after = |first: bool| {
+                let (mut model, id) = opened(size, 41, 6);
+                model.app.key(key(KeyCode::End));
+                assert!(lines_seen(&model).contains(&59), "{size:?}");
+                model.app.poll_blocks();
+                model.draw();
+                model.reconnect(model.log.len());
+                arrives(&mut model, &id);
+                assert!(model.app.blocks.is_expanded(&id), "{size:?}");
+                assert!(model.app.blocks.painted.get().is_none(), "{size:?}");
+                if first {
+                    model.draw();
+                }
+                act(&mut model);
+                assert!(!model.app.blocks.ended(), "{size:?}, {what}, {first}");
+                model.app.key(key(KeyCode::End));
+                text(&model)
+            };
+            let shown = after(false);
+            assert!(shown.contains("page 59"), "{size:?}, {what}:\n{shown}");
+            assert_eq!(shown, after(true), "{size:?}, {what}");
+        }
     }
 }
 
