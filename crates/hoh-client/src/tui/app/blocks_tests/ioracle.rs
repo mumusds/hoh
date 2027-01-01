@@ -111,6 +111,30 @@ fn ioracle_a_check_block_names_each_files_bytes() {
     one_row(&shown, "  引用 stdout.log stdout 0 字节 sha256 sha-out-1");
 }
 
+/// T07S5B-R-852, the other side: the last block is taller than the pane, its first row is kept, and its one line of
+/// output is below the pane. End turns no page of it and leads to the end of the list all the same: the kept row lets go.
+#[test]
+fn ioracle_end_over_a_kept_check_taller_than_the_pane_shows_its_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, fake) = workspace(dir.path());
+    fake.put("out-1", Ok(b"iora out\n".to_vec()));
+    let files = json!([file("out-1", "stdout", "stdout.log", 9)]);
+    check(&mut app, 5, "E1", every_eighth_fails(30), files);
+    rows(&app, 24);
+    select_by_keys(&mut app, "entity:test:E1");
+    rows(&app, 24);
+    app.key(key(KeyCode::Enter));
+    read(&mut app);
+    let kept = rows(&app, 24);
+    let has = |shown: &[String], text: &str| shown.iter().any(|row| row.contains(text));
+    assert!(has(&kept, "展开 test entity:test:E1"), "{kept:#?}");
+    assert!(!has(&kept, "iora out"), "{kept:#?}");
+    app.key(key(KeyCode::End));
+    let shown = rows(&app, 24);
+    assert!(has(&shown, "iora out"), "{shown:#?}");
+    assert!(!has(&shown, "展开 test entity:test:E1"), "{shown:#?}");
+}
+
 /// IAUD-004 (T4): the fullscreen check block says how many observations it does not show: those shown and those said
 /// to be left are the fixture's 25.
 #[test]

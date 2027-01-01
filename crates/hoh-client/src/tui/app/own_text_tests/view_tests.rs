@@ -2557,6 +2557,73 @@ fn view1_r801_end_of_the_last_block_leads_to_the_end_only_by_moving() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// R-852: End in the open last block turns to its last page, and that page is shorter: the window is at the end of the
+/// list now, with other rows of the body in it. That is a movement too, and the pane follows when more of the body is read.
+#[test]
+fn view1_r852_end_that_turns_to_a_shorter_last_page_leads_to_the_end() {
+    let mut wrong = Vec::new();
+    for filler in [0, 40] {
+        for lines in [9, 10] {
+            for way in ["End", "End twice", "End, up, down", "End, up, End twice"] {
+                let what = format!("{filler} events, {lines} lines, {way}");
+                let mut model = Model::bytes(false);
+                model.size = (95, 16);
+                let gate = Gate::on(&mut model);
+                let _opened = Opened(gate.clone());
+                rows(&mut model, filler);
+                let body: String = (0..lines).map(|n| format!("page {n:02}\n")).collect();
+                let id = id_of(&part(&mut model, "parts", 0, &body, false));
+                model.draw();
+                press(&mut model.app, &id);
+                press(&mut model.app, &id);
+                arrives(&mut model, &id);
+                model.app.key(key(KeyCode::Tab));
+                let start = model.draw();
+                assert_eq!(lines_seen(&model).first(), Some(&0), "{what}");
+                model.app.key(key(KeyCode::End));
+                let end = model.draw();
+                assert_ne!(end, start, "{what}");
+                assert_eq!(lines_seen(&model).last(), Some(&(lines - 1)), "{what}");
+                match way {
+                    "End twice" => {
+                        model.app.key(key(KeyCode::End));
+                    }
+                    "End, up, down" => {
+                        wheel(&mut model, true, None);
+                        model.draw();
+                        wheel(&mut model, false, None);
+                    }
+                    "End, up, End twice" => {
+                        wheel(&mut model, true, None);
+                        model.draw();
+                        // The first one is the block's still.
+                        model.app.key(key(KeyCode::End));
+                        model.draw();
+                        model.app.key(key(KeyCode::End));
+                    }
+                    _ => {}
+                }
+                // At the end of both, wherever the last page begins.
+                model.draw();
+                assert_eq!(lines_seen(&model).last(), Some(&(lines - 1)), "{what}");
+                assert_eq!(model.app.body_scroll, 0, "{what}");
+                let more = format!("page {lines:02}\n");
+                let more = part(&mut model, "parts", body.len(), &more, true);
+                gate.hold(&more);
+                model.app.poll_blocks();
+                model.draw();
+                model.app.key(key(KeyCode::Enter));
+                gate.let_go();
+                arrives(&mut model, &id);
+                if lines_seen(&model).last() != Some(&lines) {
+                    wrong.push(format!("{what}:\n{}", text(&model)));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// VR2: a text that is sent leads to the end of the list where nothing moves too: the selected block's first row is not
 /// kept over the body that comes late below it.
 #[test]
@@ -4451,6 +4518,8 @@ struct Walk {
     /// leaving it brings that place back.
     away: bool,
     entered: bool,
+    /// The selected block is not open: by the last screen that told, and no act since selected or opened one.
+    shut: bool,
     /// The last frame of the list and its size, and whether the list stood at its end in it, as far as the screen told.
     last: (Vec<String>, (u16, u16), bool),
     shown: Vec<String>,
@@ -4515,6 +4584,7 @@ impl Walk {
             keys: false,
             away: false,
             entered: false,
+            shut: false,
             last: (shown.clone(), size, true),
             shown,
             drawn: 0,
@@ -4582,12 +4652,31 @@ impl Walk {
         row.split(' ').next()?.parse().ok()
     }
 
-    /// The marked block is not open: the row of another event follows its first row.
-    fn folded(&self) -> bool {
+    /// The marked block is not open, for the row of another event follows its first row, or it is. None when the screen
+    /// does not tell.
+    fn folded(&self) -> Option<bool> {
         let mut rows = self.shown.iter();
         rows.any(|row| row.starts_with("> 助手 cto · #"));
-        let next = rows.next();
-        next.is_some_and(|row| row.starts_with('#') || row.starts_with("助手 cto · #"))
+        let next = rows.next()?;
+        if next.starts_with("  展开 message ") {
+            return Some(false);
+        }
+        (next.starts_with('#') || next.starts_with("助手 cto · #")).then_some(true)
+    }
+
+    /// Out of sight the block is as it was, until a step that selects or opens one (R-851).
+    fn folds(&mut self, step: Step, was: &Stood) {
+        use KeyCode::{Down, End, Esc, Home, PageDown, PageUp, Tab, Up};
+        let told = self.folded().filter(|_| self.listed());
+        let stays = match step {
+            Step::Key(PageUp | PageDown | Home | End | Tab | Esc) => true,
+            Step::Twice(code) => !matches!(code, Up | Down) || was.listed && !was.keys,
+            Step::Key(_) => was.listed && !was.keys,
+            Step::Wheel(..) | Step::Events(_) | Step::Message(..) | Step::Late(_) => true,
+            Step::Copy | Step::Receipt | Step::Question | Step::View(_) | Step::Size(..) => true,
+            _ => false,
+        };
+        self.shut = told.unwrap_or(self.shut && stays);
     }
 
     /// The marked block is open under its first row, and a line of its body is on the screen.
@@ -4873,6 +4962,7 @@ impl Walk {
             Step::Hides => self.hides()?,
         }
         let moved = self.stands(step, &was, &before);
+        self.folds(step, &was);
         let came = self.model.log.len() > events;
         while self.drawn > usize::from(self.listed()) {
             self.names("- a key inside a rule of several keys");
@@ -4914,7 +5004,7 @@ impl Walk {
             dialog: self.questioned(),
             reads: reads.is_some(),
             last,
-            folded: self.folded(),
+            folded: self.shut,
             end: self.newest(),
             draft: !self.model.app.editor_text().is_empty(),
             timeline: self.model.app.timeline_active(),
@@ -5037,6 +5127,10 @@ impl Walk {
             }
         }
         self.keys = keys;
+        // A list with more rows than its pane, and its end is there: that is the place, whatever was known of it (R-850).
+        if self.listed() && self.tells() && self.at_its_end() && !self.oldest() {
+            self.away = false;
+        }
         moves
     }
 
@@ -5703,6 +5797,33 @@ fn view1_r802_the_walk_judges_a_body_that_comes_after_end() {
     }
 }
 
+/// R-850: the list was whole on the screen when the reader came back to it from the Timeline, where nothing tells their
+/// place. Once it is longer than its pane and its end is there they stand at the end: the walk judges the first row again.
+#[test]
+fn view1_r850_the_walk_learns_the_place_when_the_screen_tells_it() {
+    for events in [0, 3] {
+        for lines in [9, 12, 45] {
+            let mut steps = vec![Step::View(1), Step::Key(KeyCode::PageDown), Step::View(0)];
+            steps.extend((events > 0).then_some(Step::Events(events)));
+            steps.extend([
+                Step::Message(lines, true),
+                Step::Click(0, true),
+                Step::Key(KeyCode::Tab),
+                Step::Key(KeyCode::End),
+                Step::Late(0),
+            ]);
+            let rule = "I6 the first row in the pinned list";
+            let (walk, judged) = judged_last(((92, 16), 5), &steps, rule);
+            let own = 8 + events as i64;
+            assert!(
+                judged == 1 && walk.marked() == Some(own),
+                "{events} events, {lines} lines: {:?}",
+                walk.judged
+            );
+        }
+    }
+}
+
 /// R-803: a question waits, the keys are in the list and its selected block is not open: a page key and the wheel over
 /// that block are the list's, and the walk judges what they move.
 #[test]
@@ -5722,6 +5843,36 @@ fn view1_r803_the_walk_judges_the_list_over_a_folded_block() {
             steps.push(last);
             let (walk, judged) = judged_last(((92, 22), 28), &steps, rule);
             assert!(judged == 1, "asked {asked}, {last:?}: {:?}", walk.judged);
+        }
+    }
+}
+
+/// R-851: the selected block that is not open went out of sight with the first step: it is folded still, and the walk
+/// judges the next step of the list, with a question that waits and without one.
+#[test]
+fn view1_r851_the_walk_knows_a_folded_block_that_is_out_of_sight() {
+    for height in [17, 22] {
+        for asked in [true, false] {
+            for (last, rule) in [
+                (Step::Key(KeyCode::PageUp), "I5 a page key in the list"),
+                (Step::Wheel(true, true), "I5 the wheel in the list"),
+                (Step::Wheel(true, false), "I5 the wheel in the list"),
+            ] {
+                let mut steps = vec![
+                    Step::Message(1, false),
+                    Step::Click(0, false),
+                    Step::Key(KeyCode::Tab),
+                    Step::Key(KeyCode::PageUp),
+                ];
+                steps.extend(asked.then_some(Step::Question));
+                steps.push(last);
+                let (walk, judged) = judged_last(((92, height), 48), &steps, rule);
+                assert!(
+                    judged == 1 && walk.marked().is_none(),
+                    "height {height}, asked {asked}, {last:?}: {:?}",
+                    walk.judged
+                );
+            }
         }
     }
 }
