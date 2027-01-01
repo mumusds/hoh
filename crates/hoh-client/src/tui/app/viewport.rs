@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+/// A plain text from here on keeps its breaks.
+const LONG_TEXT: usize = 4096;
 const STRIDE: usize = 64;
 
 /// A Timeline/Focus page already owns the summaries. Frame construction
@@ -115,6 +117,9 @@ impl Heights {
         (lines, text.capacity())
     }
 }
+
+/// A text by its digest, its length and the width it is laid out in, and where its rows break.
+pub(super) type LongBreaks = ((u64, usize, usize), Arc<Breaks>);
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct Breaks {
@@ -355,6 +360,7 @@ pub(super) struct Index {
     // message must not decode the stride before its window again.
     shown: RefCell<BTreeMap<usize, Offset>>,
     transient: usize,
+    long: BTreeMap<usize, Arc<Breaks>>,
     #[cfg(any(debug_assertions, test))]
     owner_bytes: usize,
     #[cfg(any(debug_assertions, test))]
@@ -391,11 +397,35 @@ impl App {
         };
         if self.history_index.borrow().key.as_ref() != Some(&key) {
             let mut index = Index::default();
+            #[cfg(test)]
+            self.measured.update(|[list, text]| [list + 1, text]);
             index.measure(self, &key.own, width, height);
             index.key = Some(key);
             self.history_index.replace(index);
         }
         self.history_index.borrow()
+    }
+
+    /// Where the rows of a long `text` break. It is walked once: a layout of every key and frame needs it (R-950).
+    pub(super) fn long_breaks(&self, text: &str, width: usize) -> Option<Arc<Breaks>> {
+        use std::hash::{DefaultHasher, Hasher};
+        if text.len() < LONG_TEXT {
+            return None;
+        }
+        let mut digest = DefaultHasher::new();
+        digest.write(text.as_bytes());
+        let key = (digest.finish(), text.len(), width);
+        let mut known = self.long_breaks.borrow_mut();
+        if let Some((_, breaks)) = known.iter().find(|(known, _)| *known == key) {
+            return Some(breaks.clone());
+        }
+        #[cfg(test)]
+        self.measured.update(|[list, text]| [list, text + 1]);
+        let mut breaks = Breaks::default();
+        Content::plain(text).measure(width, &mut breaks);
+        known.truncate(3);
+        known.insert(0, (key, Arc::new(breaks)));
+        Some(known[0].1.clone())
     }
 
     fn event_text(&self, i: usize, block: Option<&str>) -> Content<'_> {
@@ -479,6 +509,12 @@ impl Index {
             item,
             owner: owner.map(str::to_owned),
         });
+    }
+
+    /// A text whose breaks are known.
+    pub(super) fn long(&mut self, i: usize, breaks: Arc<Breaks>, owner: Option<&str>) {
+        self.push(Item::Plain(i), owner, breaks.len);
+        self.long.insert(i, breaks);
     }
 
     pub(super) fn plain(&mut self, i: usize, text: &str, owner: Option<&str>, width: usize) {
@@ -771,15 +807,14 @@ impl Index {
             } else {
                 self.with_text(app, blocks, slot, |content, charge| {
                     paint.transient = paint.transient.max(charge);
-                    paint.emit(
-                        content,
-                        width,
-                        first,
-                        Offset::default(),
-                        lo..hi,
-                        owner,
-                        laid,
-                    );
+                    let n = (lo - first) / STRIDE;
+                    let start = match slot.item {
+                        Item::Plain(row) => self.long.get(&row).and_then(|b| b.starts.get(n)),
+                        _ => None,
+                    };
+                    let (base, offset) =
+                        start.map_or((first, Offset::default()), |at| (first + n * STRIDE, *at));
+                    paint.emit(content, width, base, offset, lo..hi, owner, laid);
                 });
             }
             first = slot.end;
@@ -1039,6 +1074,50 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// A long text of the last exchange is walked once for a width, and every window of it is the whole wrap's: another
+    /// text of the same length and another width are others (T07S5B-R-950).
+    #[test]
+    fn view1_r950_a_long_text_is_walked_once_and_each_window_is_the_whole_wraps() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let app = App::new("test".to_owned(), History::load(dir.path())).with_global_root(None);
+        let long = |sample: &str| sample.repeat(LONG_TEXT.div_ceil(sample.len()));
+        let texts = [
+            long("界a\u{301}👩‍💻 短 字"),
+            long("x  ab cdefghij k "),
+            long("one\ntwo words\n\n"),
+            long("abcdefgh"),
+            long("hgfedcba"),
+        ];
+        for text in &texts {
+            for width in [1, 9, 100] {
+                // A drawn line has no line feed.
+                let whole = wrap_text(text, width);
+                let whole: Vec<_> = whole.iter().map(|row| row.replace('\n', "")).collect();
+                let before = app.measured.get()[1];
+                for from in (0..whole.len()).step_by(61) {
+                    let range = from..whole.len().min(from + 17);
+                    let mut index = Index::default();
+                    let breaks = app.long_breaks(text, width).expect("a long text");
+                    index.long(0, breaks, None);
+                    assert_eq!(index.len(), whole.len());
+                    let (mut laid, mut paint) = (Laid::empty(0, 0, 0), Paint::default());
+                    let blocks = [BodyBlock::Notice(text.clone())];
+                    index.render(&app, &blocks, width, range.clone(), &mut paint, &mut laid);
+                    let drawn: Vec<_> = laid.lines.iter().map(ToString::to_string).collect();
+                    assert_eq!(
+                        drawn,
+                        whole[range],
+                        "{:?} {width} {from}",
+                        text.chars().next()
+                    );
+                }
+                assert_eq!(app.measured.get()[1], before + 1, "{width}");
+            }
+        }
+        assert!(app.long_breaks.borrow().len() <= 4);
+        assert!(app.long_breaks("short", 9).is_none());
     }
 
     /// DC-PK5A-ROWS W2, W4: a Timeline or Focus continuation row starts with a gutter of plain blanks, whatever the text
