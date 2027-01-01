@@ -1355,7 +1355,8 @@ pub(crate) struct Blocks {
     /// The selected block's page as it was laid out last (rule 4), and as the last frame painted it, once one did.
     laid: std::cell::Cell<Option<Shown>>,
     pub(super) painted: std::cell::Cell<Option<Option<Shown>>>,
-    /// The reader moved the window since that frame. No part of the layout: a step measures no row again (R-950).
+    /// The reader moved the window since that frame. Before a first frame it is a step
+    /// as well (R-1013). No part of the layout: a step measures no row again (R-950).
     pub(super) stepped: std::cell::Cell<bool>,
     /// Only display paging may resume inside an ASCII expansion.
     continuation: Option<(u64, Offset)>,

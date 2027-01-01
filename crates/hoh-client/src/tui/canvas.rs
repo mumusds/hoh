@@ -12,6 +12,12 @@ use std::num::NonZeroU16;
 use std::sync::OnceLock;
 use unicode_segmentation::UnicodeSegmentation;
 
+#[cfg(test)]
+thread_local! {
+    /// The graphemes read since a test set it: to wrap rows, and to measure the width of a line.
+    pub(super) static READ: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
 static TABLE: OnceLock<Result<Intersection, TableError>> = OnceLock::new();
 
 pub(super) fn load() -> Result<(), ()> {
@@ -66,6 +72,28 @@ pub(super) fn glyph(g: &str, width: usize) -> Drawn<'_> {
     }
 }
 
+/// The graphemes of `text` and where they start, without the repeats in a run of ASCII control characters. Each of these
+/// stands alone in any text and takes no column, and after the first one the next of its kind (white space or not) changes
+/// nothing in a row: a million line feeds are one (T07S5B-R-1012).
+pub(super) fn heads(text: &str) -> impl Iterator<Item = (usize, &str)> + Clone {
+    let kind = |b: u8| b.is_ascii_control().then_some(matches!(b, b'\t'..=b'\r'));
+    let (mut from, mut rest) = (0, text.grapheme_indices(true));
+    std::iter::from_fn(move || {
+        let (at, g) = rest.next()?;
+        let (at, next) = (from + at, from + at + g.len());
+        let run = kind(text.as_bytes()[at]);
+        if run.is_some() {
+            let more = text.as_bytes()[next..].iter();
+            let more = more.take_while(|b| kind(**b) == run).count();
+            if more > 0 {
+                from = next + more;
+                rest = text[from..].grapheme_indices(true);
+            }
+        }
+        Some((at, g))
+    })
+}
+
 /// Source boundary (byte or block grapheme index) plus the number of ASCII
 /// fallback cells already displayed. Raw offsets remain valid across edits
 /// only as long as the owning text and width remain unchanged.
@@ -102,7 +130,7 @@ pub(crate) fn pieces(
 /// than the text columns takes what it needs of the gutter and shares its
 /// row with no other head (PK5A-R-300).
 pub(super) fn walk<'a, T: Copy>(
-    mut input: impl Iterator<Item = (usize, &'a str, T)> + Clone,
+    input: impl Iterator<Item = (usize, &'a str, T)> + Clone,
     width: usize,
     mut skip: usize,
     limit: usize,
@@ -113,6 +141,9 @@ pub(super) fn walk<'a, T: Copy>(
     if width == 0 || limit == 0 {
         return limit.min(1);
     }
+    #[cfg(test)]
+    let input = input.inspect(|_| READ.with(|read| read.update(|[rows, line]| [rows + 1, line])));
+    let mut input = input;
     let gutter = gutter.min(width.saturating_sub(2));
     let (mut row, mut start, mut x, mut space, mut any) = (0, 0, 0, true, false);
     while let Some((at, g, style)) = input.next() {
