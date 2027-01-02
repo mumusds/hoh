@@ -1141,6 +1141,37 @@ mod tests {
             "\u{200d}",
             "\u{1f1e9}\u{1f1ea}",
         ];
+        // The rows of `text` from all its graphemes and from those given out; how many were left out.
+        let same = |text: &str| {
+            let all: Vec<_> = text.grapheme_indices(true).collect();
+            let heads: Vec<_> = canvas::heads(text).collect();
+            assert!(heads.iter().all(|head| all.contains(head)), "{text:?}");
+            for width in [1, 2, 5, 9] {
+                for limit in [1, 3, usize::MAX] {
+                    let rows = |glyphs: &[(usize, &str)]| {
+                        let (mut rows, mut starts) = (vec![], vec![]);
+                        let glyphs = glyphs.iter().map(|(at, g)| (*at, *g, ()));
+                        let emit = |row, at, s: &str, x, n, ()| {
+                            if starts.len() == row {
+                                starts.push(at);
+                            }
+                            if n > 0 {
+                                rows.push((row, at, s.to_owned(), x, n));
+                            }
+                        };
+                        let count = canvas::walk(glyphs, width, 0, limit, true, 0, emit);
+                        (count, rows, starts)
+                    };
+                    assert_eq!(rows(&all), rows(&heads), "{text:?} {width} {limit}");
+                }
+            }
+            all.len() - heads.len()
+        };
+        // Every pair of ASCII control characters, where the second one may end a word that the first one does not (R-1053).
+        let controls = || (0..=0x1f).chain([0x7f]).map(char::from);
+        for (a, b) in controls().flat_map(|a| controls().map(move |b| (a, b))) {
+            same(&format!("a{a}{b}xy"));
+        }
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         let mut left_out = 0;
         for _ in 0..4000 {
@@ -1151,33 +1182,7 @@ mod tests {
                 state ^= state << 17;
                 text.push_str(parts[(state >> 32) as usize % parts.len()]);
             }
-            let all: Vec<_> = text.grapheme_indices(true).collect();
-            let heads: Vec<_> = canvas::heads(&text).collect();
-            assert!(heads.iter().all(|head| all.contains(head)), "{text:?}");
-            left_out += all.len() - heads.len();
-            for width in [1, 2, 5, 9] {
-                for limit in [1, 3, usize::MAX] {
-                    let (mut rows, mut starts) = ([vec![], vec![]], [vec![], vec![]]);
-                    let count =
-                        [&all, &heads].map(|glyphs| glyphs.iter().map(|(at, g)| (*at, *g, ())));
-                    let mut each = 0;
-                    let count = count.map(|glyphs| {
-                        let (rows, starts) = (&mut rows[each], &mut starts[each]);
-                        each += 1;
-                        canvas::walk(glyphs, width, 0, limit, true, 0, |row, at, s, x, n, ()| {
-                            if starts.len() == row {
-                                starts.push(at);
-                            }
-                            if n > 0 {
-                                rows.push((row, at, s.to_owned(), x, n));
-                            }
-                        })
-                    });
-                    assert_eq!(count[0], count[1], "{text:?} {width} {limit}");
-                    assert_eq!(rows[0], rows[1], "{text:?} {width} {limit}");
-                    assert_eq!(starts[0], starts[1], "{text:?} {width} {limit}");
-                }
-            }
+            left_out += same(&text);
         }
         assert!(left_out > 4000, "{left_out}");
     }

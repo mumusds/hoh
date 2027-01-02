@@ -14,7 +14,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(test)]
 thread_local! {
-    /// The graphemes read since a test set it: to wrap rows, and to measure the width of a line.
+    /// Since a test set it: the graphemes [`heads`] gave out, whoever asked, and those whose [`columns`] were looked up.
     pub(super) static READ: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
@@ -50,6 +50,8 @@ fn table() -> &'static Intersection {
 }
 
 pub(super) fn columns(g: &str) -> usize {
+    #[cfg(test)]
+    READ.with(|read| read.update(|[given, measured]| [given, measured + 1]));
     if g.chars().any(char::is_control) {
         0
     } else {
@@ -78,18 +80,22 @@ pub(super) fn glyph(g: &str, width: usize) -> Drawn<'_> {
 pub(super) fn heads(text: &str) -> impl Iterator<Item = (usize, &str)> + Clone {
     let kind = |b: u8| b.is_ascii_control().then_some(matches!(b, b'\t'..=b'\r'));
     let (mut from, mut rest) = (0, text.grapheme_indices(true));
+    // Where the control character given out last ends, and its kind: its repeats are passed over when the next is asked for.
+    let mut last = None;
     std::iter::from_fn(move || {
-        let (at, g) = rest.next()?;
-        let (at, next) = (from + at, from + at + g.len());
-        let run = kind(text.as_bytes()[at]);
-        if run.is_some() {
-            let more = text.as_bytes()[next..].iter();
-            let more = more.take_while(|b| kind(**b) == run).count();
+        if let Some((end, run)) = last.take() {
+            let more = text.as_bytes()[end..].iter();
+            let more = more.take_while(|b| kind(**b) == Some(run)).count();
             if more > 0 {
-                from = next + more;
+                from = end + more;
                 rest = text[from..].grapheme_indices(true);
             }
         }
+        let (at, g) = rest.next()?;
+        #[cfg(test)]
+        READ.with(|read| read.update(|[given, measured]| [given + 1, measured]));
+        let at = from + at;
+        last = kind(text.as_bytes()[at]).map(|run| (at + g.len(), run));
         Some((at, g))
     })
 }
@@ -141,8 +147,6 @@ pub(super) fn walk<'a, T: Copy>(
     if width == 0 || limit == 0 {
         return limit.min(1);
     }
-    #[cfg(test)]
-    let input = input.inspect(|_| READ.with(|read| read.update(|[rows, line]| [rows + 1, line])));
     let mut input = input;
     let gutter = gutter.min(width.saturating_sub(2));
     let (mut row, mut start, mut x, mut space, mut any) = (0, 0, 0, true, false);
