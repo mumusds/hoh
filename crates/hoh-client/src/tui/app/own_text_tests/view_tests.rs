@@ -12,6 +12,7 @@
 use super::*;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 /// The model's host, whose Range answers of the bodies named in `held` wait until they are let go. No test waits by time.
 #[derive(Debug)]
@@ -2194,7 +2195,7 @@ fn view1_r950_one_line_of_a_long_text_reads_no_more_than_it_shows() {
                 let work = |act: &dyn Fn() -> String| {
                     canvas::READ.set([0; 2]);
                     act();
-                    canvas::READ.get()[1]
+                    canvas::READ.get().into_iter().sum::<usize>()
                 };
                 let read = [
                     work(&|| cut(&long, width, icons)),
@@ -2285,6 +2286,119 @@ fn view1_r1010_keys_and_frames_read_only_what_a_screen_shows_of_a_long_text() {
         assert!(shown > 1, "{what}: no row of the text was on a screen");
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The processor time of this thread.
+fn cpu() -> Duration {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    now.try_into().expect("a time since the thread began")
+}
+
+/// The least processor time of some goes at `act`.
+fn least(mut act: impl FnMut()) -> Duration {
+    let goes = (0..3).map(|_| {
+        let from = cpu();
+        act();
+        cpu() - from
+    });
+    goes.min().expect("a go")
+}
+
+/// However the code reads a text: a key, a frame and a summary line over a long last text take the processor time that
+/// they take over a short one, and not that of reading the long one through (T07S5B-R-1050, R-1051, R-1012).
+#[test]
+fn view1_r1050_r1051_a_long_text_takes_the_time_of_a_short_one() {
+    type Text<'a> = dyn Fn(usize) -> String + 'a;
+    const KEYS: [KeyCode; 3] = [KeyCode::PageDown, KeyCode::PageUp, KeyCode::PageUp];
+    // The time of each key and of the frame after it, in a pane that laid the text out before.
+    let steps = |text: &str| {
+        let mut model = Model::bytes(false);
+        model.size = (100, 30);
+        rows(&mut model, 41);
+        model.submit_text(text.to_owned());
+        assert!(model.step('2') && model.step('e'));
+        let id = block("C1");
+        model.draw();
+        let mut least = [Duration::MAX; 2 * KEYS.len()];
+        for _ in 0..3 {
+            model.app.return_to_end();
+            model.draw();
+            press(&mut model.app, &id);
+            assert_eq!(model.app.blocks.anchored().as_ref(), Some(&id));
+            model.draw();
+            for (n, code) in KEYS.into_iter().enumerate() {
+                if n == 1 {
+                    model.body();
+                    model.draw();
+                }
+                let from = cpu();
+                model.app.key(key(code));
+                let keyed = cpu();
+                model.draw();
+                let drawn = cpu();
+                least[2 * n] = least[2 * n].min(keyed - from);
+                least[2 * n + 1] = least[2 * n + 1].min(drawn - keyed);
+            }
+        }
+        least
+    };
+    let line = |text: &str| {
+        let line = |user: &str, answer, title| {
+            least(|| drop(exchange_summary(user, answer, title, 80, IconSet::Auto)))
+        };
+        [
+            least(|| drop(cut(text, 80, IconSet::Auto))),
+            line(text, None, None),
+            line("user", Some(text), None),
+            line("user", Some("answer"), Some(text)),
+        ]
+    };
+    let words = |bytes: usize| -> String { (0..bytes / 8).map(|n| format!("w{n:06} ")).collect() };
+    let blank = |c: &str, bytes| format!("S{}{}F", c.repeat(bytes - 4098), "a".repeat(4096));
+    // What a key may take more, in quarters of a reading of the whole text. The repeats of a control character are passed
+    // over byte by byte: 1 ms for these in an optimised build, but a third of that reading in an unoptimised one.
+    let texts: [(&str, u32, &Text); 3] = [
+        ("words", 1, &words),
+        ("LF", 20, &|bytes| blank("\n", bytes)),
+        ("TAB", 20, &|bytes| blank("\t", bytes)),
+    ];
+    for (what, quarters, text) in texts {
+        let (long, short) = (text(1 << 20), text(1 << 13));
+        // The least that a reader of the whole text does: it finds its graphemes.
+        let whole = least(|| assert_eq!(long.graphemes(true).count(), 1 << 20));
+        let of = |text: &str| [steps(text).as_slice(), &line(text)].concat();
+        let (of_long, of_short) = (of(&long), of(&short));
+        let times = format!("{what}, whole {whole:?}\nlong {of_long:?}\nshort {of_short:?}");
+        println!("{times}");
+        let mut each = of_long.iter().zip(&of_short);
+        assert!(
+            each.all(|(long, short)| *long < *short + whole * quarters / 4),
+            "{times}"
+        );
+    }
+}
+
+/// The line of the pinned anchor is the one of its own text, whatever control characters an id has: what stands on two
+/// lines of it is not joined to one character (T07S5B-R-1052).
+#[test]
+fn view1_r1052_the_anchor_line_keeps_the_characters_of_its_id() {
+    for (id, shown) in [
+        ("a\t\te\n\u{301}Z", "锚 ae<U+0301>Z/input/public/1"),
+        ("a\te\n\u{301}Z", "锚 ae<U+0301>Z/input/public/1"),
+        ("a\n\nb\n\u{200d}Z", "锚 ab<U+200D>Z/input/public/1"),
+        ("abc\t\t🇨\n🇳!", "锚 abc🇨🇳!/input/public/1"),
+        ("abc\t\txy", "锚 abcxy/input/public/1"),
+    ] {
+        let dir = tempfile::tempdir().expect("directory");
+        let mut app = app(dir.path());
+        app.event(&echo(1, id, "visible"));
+        draw(&app, 95, 19);
+        app.key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert_eq!(app.anchor_identity, Some(block(id)));
+        let screen = draw(&app, 95, 19);
+        let row = screen.iter().find(|row| row.contains('锚'));
+        assert_eq!(row.map(|row| row.trim_end()), Some(shown), "{id:?}");
+    }
 }
 
 /// Two keys without a frame between them: a block that is selected again turns its page with the next key (T07S5B-R-951),

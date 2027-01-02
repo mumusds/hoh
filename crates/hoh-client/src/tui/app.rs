@@ -145,7 +145,7 @@ impl Listed {
     /// [`Self::spans`] cut to `width` cells. The run picker uses this; the body layout cuts its own copy.
     fn line(&self, width: usize, look: Look) -> Line<'static> {
         let line = self.spans(look);
-        let shown = cut(&line.to_string(), width, look.icons);
+        let shown = cut_source(&line.to_string(), width, look.icons);
         clip(line, &shown)
     }
 }
@@ -1207,7 +1207,7 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
                 for &i in &prefix[visible] {
                     match &blocks[i] {
                         BodyBlock::Prefix(line) => laid.push(
-                            clip(line.clone(), &cut(&line.to_string(), width, icons)),
+                            clip(line.clone(), &cut_source(&line.to_string(), width, icons)),
                             None,
                         ),
                         BodyBlock::OwnedPrefix { id, text } => {
@@ -1349,8 +1349,6 @@ fn layout_body(app: &App, main: bool, mut blocks: Vec<BodyBlock>, window: BodyWi
 
 /// Display width of a grapheme in terminal cells.
 fn cells(g: &str) -> usize {
-    #[cfg(test)]
-    canvas::READ.with(|read| read.update(|[rows, line]| [rows, line + 1]));
     grapheme_cells(g)
 }
 
@@ -1525,31 +1523,38 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     canvas::rows(text, width, true)
 }
 
-/// `text` within `width` cells: whole graphemes, then the ellipsis icon when some had to go (cut further when the
-/// icon's ASCII form is wider than the room left). What a run of control characters repeats is left out.
+/// [`cut_source`] without what a run of control characters repeats.
 fn cut(text: &str, width: usize, icons: IconSet) -> String {
+    let source = cut_source(text, width, icons);
+    canvas::heads(&source).map(|(_, g)| g).collect()
+}
+
+/// `text` within `width` cells: whole graphemes, then the ellipsis icon when some had to go (cut further when the
+/// icon's ASCII form is wider than the room left). What is kept is the start of `text` as it stands there.
+fn cut_source(text: &str, width: usize, icons: IconSet) -> String {
     if cells_to(text, width.saturating_add(1)) <= width {
-        return canvas::heads(text).map(|(_, g)| g).collect();
+        return text.to_owned();
     }
     let ellipsis = Icon::Ellipsis.glyph(icons);
     let mark = text_width(ellipsis);
-    let mut out = String::new();
     let mut used = 0;
-    for (_, g) in canvas::heads(text) {
-        if used + cells(g) + mark > width {
+    let mut end = text.len();
+    for (at, g) in canvas::heads(text) {
+        if used + text_width(g) + mark > width {
+            end = at;
             break;
         }
-        used += cells(g);
-        out.push_str(g);
+        used += text_width(g);
     }
+    let mut out = text[..end].to_owned();
     if width >= used + mark {
         out.push_str(ellipsis);
     }
     out
 }
 
-/// `line` as [`cut`] left its text (`shown`): its spans, with their styles, over the part of its text kept, then the
-/// rest of `shown` (the ellipsis) unstyled. The text drawn is `shown` exactly.
+/// `line` as [`cut_source`] left its text (`shown`): its spans, with their styles, over the part of its text kept, then
+/// the rest of `shown` (the ellipsis) unstyled. The text drawn is `shown` exactly.
 fn clip(line: Line<'static>, shown: &str) -> Line<'static> {
     let style = line.style;
     let mut kept = 0usize;
